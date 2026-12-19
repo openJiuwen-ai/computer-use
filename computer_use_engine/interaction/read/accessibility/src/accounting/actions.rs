@@ -16,6 +16,7 @@ fn get<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
 
 fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
     let actions = seq(get(fields, "actions"));
+    let commands = crate::facts::provider::CommandContext::new(actions);
     let role = get(fields, "role").and_then(Value::as_str).unwrap_or_default();
     let selectable = truthy(get(fields, "selectable"));
     let pressable = truthy(get(fields, "pressable"));
@@ -25,17 +26,14 @@ fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
         "popUpButton" | "comboBox" | "textField" | "textArea" | "row") || pressable
         || truthy(get(fields, "_factBacked")) && click;
     let menu = matches!(role, "menuItem" | "menuBarItem");
-    let invoke = actions.iter().any(|item| field(item, "kind").or_else(|| field(item, "name")) == Some("invoke"));
     actions.iter().filter_map(|action| {
         let name = field(action, "name")?;
         let kind = field(action, "kind").unwrap_or(name);
         let primary = match kind {
-            "invoke" if !selectable && !crate::facts::provider::separate_invoke(action, actions) => {
+            "invoke" if !selectable && !commands.separate_invoke(action) => {
                 if capabilities.is_some() { click } else { ordinary || menu }
             }
             "select" if !selectable => capabilities.is_none() && menu,
-            "show_menu" if !selectable && pressable && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
-                (capabilities.is_none() || click) && !invoke,
             "expand" | "collapse" => truthy(get(fields, "expandable")) && capabilities.is_none(),
             _ => false,
         };

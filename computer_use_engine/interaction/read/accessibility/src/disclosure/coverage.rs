@@ -13,6 +13,7 @@ pub(crate) struct CoverageBlock<'a, B> {
     pub(crate) primary: Option<NodeId>,
     pub(crate) source_refs: &'a [NodeId],
     pub(crate) children: &'a [B],
+    pub(crate) logical_records: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -20,6 +21,15 @@ pub(crate) struct SharedCoverage {
     pub(crate) refs: Vec<NodeId>,
     pub(crate) detail: String,
     pub(crate) scope: NodeId,
+    pub(crate) inspection: Inspection,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Inspection {
+    None,
+    Row,
+    First { start: i64, end: i64, columns: Vec<i64> },
+    Following,
 }
 
 #[derive(Debug)]
@@ -95,6 +105,76 @@ fn common_prefix<B: Eq>(shared: &mut Vec<B>, next: &[B]) {
     shared.truncate(common);
 }
 
+/// No cursor or read count can be invented for missing children. Share
+/// only the explanation, with the actual recovery call for every member.
+fn unread_cell<'a>(source: &Projection, coverage: &'a Coverage, id: NodeId) -> Option<(NodeId, &'a str, Option<i64>)> {
+    if coverage.total.is_some() || coverage.read.is_some_and(|n| n != 0)
+        || coverage.start.is_some() || coverage.end.is_some() || coverage.next.is_some()
+        || coverage.unexpanded_menu || coverage.enumeration_unsupported || coverage.observation_only
+        || !coverage.omissions.is_empty()
+    { return None; }
+    let reason = coverage.reason.as_deref().filter(|s| !s.is_empty())?;
+    let node = source.node(id)?;
+    let parent = node.parent?;
+    if !node.children.is_empty() || node.field("role")?.as_str() != Some("cell")
+        || node.field("partialReason")?.as_str() != Some(reason)
+        || node.field("blockedBy") != source.node(parent)?.field("blockedBy")
+        || node.scope != source.node(parent)?.scope
+    { return None; }
+    Some((parent, reason, coverage.read))
+}
+
+/// Keep the recipients on their own records. Only share the reason and a
+/// concrete call when a rectangle of observed, unit-span cells has the same gap.
+fn cell_run(source: &Projection, group: &SharedCoverage) -> Option<(NodeId, i64, Vec<i64>)> {
+    let first = source.node(*group.refs.first()?)?;
+    let table = first.parent?;
+    let mut row = None;
+    let mut columns = Vec::with_capacity(group.refs.len());
+    for &id in &group.refs {
+        let cell = source.node(id)?;
+        if cell.parent != Some(table) || cell.scope != group.scope { return None; }
+        let coordinate = |key| {
+            let range = cell.field(key)?;
+            let start = range.get("location")?.as_i64()?.checked_add(1)?;
+            (start > 0 && range.get("length")?.as_i64()? == 1).then_some(start)
+        };
+        let current = coordinate("rowRange")?;
+        let column = coordinate("columnRange")?;
+        if *row.get_or_insert(current) != current || columns.last().is_some_and(|last| *last >= column) {
+            return None;
+        }
+        columns.push(column);
+    }
+    Some((table, row?, columns))
+}
+
+fn factor_cell_runs<B>(source: &Projection, rows: &mut [(B, Vec<SharedCoverage>)]) {
+    if rows.len() < 3 { return; }
+    let mut run = 0;
+    while run < rows.len() {
+        let [first] = rows[run].1.as_slice() else { run += 1; continue };
+        let Some((table, start, columns)) = cell_run(source, first) else { run += 1; continue };
+        let mut stop = run + 1;
+        let mut end = start;
+        while let Some((_, groups)) = rows.get(stop) {
+            let [next] = groups.as_slice() else { break };
+            if first.scope != next.scope || first.detail != next.detail { break; }
+            let Some((parent, number, slots)) = cell_run(source, next) else { break };
+            if table != parent || end.checked_add(1) != Some(number) || columns != slots { break; }
+            end = number;
+            stop += 1;
+        }
+        if stop - run >= 3 && columns.len() <= 8 {
+            rows[run].1[0].inspection = Inspection::First { start, end, columns };
+            for (_, groups) in &mut rows[run + 1..stop] {
+                groups[0].inspection = Inspection::Following;
+            }
+        }
+        run = stop;
+    }
+}
+
 pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
     source: &Projection,
     atoms: &AtomPlan,
@@ -102,29 +182,73 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
     target_refs: &[NodeId],
     block: impl Fn(B) -> Option<CoverageBlock<'a, B>>,
 ) -> Result<CoveragePlan<B>, CoverageError> {
+    let mut pages = HashMap::new();
+    let mut unread = HashMap::new();
+    for &reference in target_refs {
+        let coverage = &atoms.atoms.get(&reference).ok_or(CoverageError::MissingAtom)?.coverage;
+        if let Some(page) = partial_page(source, coverage, reference) {
+            pages.insert(reference, page);
+        } else if let Some(cell) = unread_cell(source, coverage, reference) {
+            unread.insert(reference, cell);
+        }
+    }
+    if pages.len() < 2 && unread.len() < 2 { return Ok(CoveragePlan::default()); }
+    let mut plan = CoveragePlan::default();
     let mut paths = HashMap::<NodeId, Vec<B>>::new();
     let mut scopes = HashMap::new();
     let mut visited = HashSet::new();
-    let mut pending: Vec<_> = roots.iter().rev().map(|id| (*id, Vec::new(), *id)).collect();
-    while let Some((id, mut path, mut scope)) = pending.pop() {
+    // Retain a single DFS stack. Complete branches never need a path copy.
+    let mut path = Vec::new();
+    let mut pending: Vec<_> = roots.iter().rev().map(|id| (*id, 0, *id)).collect();
+    while let Some((id, depth, mut scope)) = pending.pop() {
         if !visited.insert(id) { return Err(CoverageError::InvalidForest); }
         let entry = block(id).ok_or(CoverageError::MissingBlock)?;
         if let Some(reference) = entry.primary {
             let node = source.node(reference).ok_or(CoverageError::MissingSource)?;
             if boundary(node.field("role")) { scope = id; }
         }
+        path.truncate(depth);
         path.push(id);
         for reference in entry.source_refs {
+            if !pages.contains_key(reference) { continue; }
             paths.insert(*reference, path.clone());
             scopes.insert(*reference, scope);
         }
-        pending.extend(entry.children.iter().rev().map(|child| (*child, path.clone(), scope)));
+        // Only the logical table writer emits a row/column coverage
+        // heading. Never infer a table from some native range fields, or
+        // allow two separate table blocks to share an explanation.
+        if entry.logical_records && unread.len() >= 2 {
+            let first = plan.by_block.len();
+            for &row in entry.children {
+                let record = block(row).ok_or(CoverageError::MissingBlock)?;
+                let mut groups = Vec::<Vec<NodeId>>::new();
+                let mut positions = HashMap::new();
+                for &child in record.children {
+                    let Some(reference) = block(child).and_then(|cell| cell.primary) else { continue };
+                    let Some(&key) = unread.get(&reference) else { continue };
+                    let index = *positions.entry(key).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
+                    groups[index].push(reference);
+                }
+                let mut shared = Vec::new();
+                for refs in groups.into_iter().filter(|group| group.len() >= 2) {
+                    let atom = &atoms.atoms[&refs[0]];
+                    let lines = coverage_lines(atom);
+                    let [detail, _] = lines.as_slice() else { continue };
+                    let Some(detail) = detail.strip_prefix("Children: ") else { continue };
+                    let scope = source.node(refs[0]).ok_or(CoverageError::MissingSource)?.scope;
+                    plan.omitted_refs.extend(refs.iter().copied());
+                    shared.push(SharedCoverage { refs, scope, detail: detail.to_owned(), inspection: Inspection::Row });
+                }
+                if !shared.is_empty() { plan.by_block.push((row, shared)); }
+            }
+            factor_cell_runs(source, &mut plan.by_block[first..]);
+        }
+        pending.extend(entry.children.iter().rev().map(|child| (*child, depth + 1, scope)));
     }
     let mut keys = HashMap::new();
     let mut candidates: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
     for reference in target_refs {
-        let coverage = &atoms.atoms.get(reference).ok_or(CoverageError::MissingAtom)?.coverage;
-        let Some(page) = partial_page(source, coverage, *reference) else { continue };
+        let Some(&page) = pages.get(reference) else { continue };
         let scope = original_scope(source, *reference)?;
         let shown_scope = scopes.get(reference).ok_or(CoverageError::MissingBlock)?;
         let index = *keys.entry((scope, *shown_scope, page)).or_insert_with(|| {
@@ -133,7 +257,6 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
         });
         candidates[index].1.push(*reference);
     }
-    let mut plan = CoveragePlan::default();
     let mut owner_indexes = HashMap::new();
     for (scope, refs) in candidates {
         if refs.len() < 2 { continue; }
@@ -157,7 +280,7 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
             plan.by_block.len() - 1
         });
         plan.omitted_refs.extend(refs.iter().copied());
-        plan.by_block[index].1.push(SharedCoverage { refs, detail: detail.to_owned(), scope });
+        plan.by_block[index].1.push(SharedCoverage { refs, detail: detail.to_owned(), scope, inspection: Inspection::None });
     }
     Ok(plan)
 }
@@ -184,6 +307,17 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_tree_does_not_need_a_second_ancestry_index() {
+        let aliases = (0..2).map(|n| (n.to_string(), NodeId(n))).collect();
+        let source = Projection::prepare(node("0", "window", vec![
+            node("1", "group", vec![], None),
+        ], None), &aliases, Default::default()).unwrap();
+        let atoms = crate::render::atoms::plan_atoms(&source, &Default::default()).unwrap();
+        let result = plan(&source, &atoms, &[0], &atoms.order, |_| panic!("no coverage claim to place")).unwrap();
+        assert!(result.by_block.is_empty());
+    }
+
+    #[test]
     fn nearest_common_ancestor_receives_equivalent_hints_without_menu_boundary_leaks() {
         let aliases = (0..4).map(|id| (id.to_string(), NodeId(id))).collect();
         let source = Projection::prepare(node("0", "window", vec![
@@ -197,6 +331,7 @@ mod tests {
         let plan = plan(&source, &atoms, &[0], &refs, |id| {
             refs.get(id).map(|reference| CoverageBlock {
                 primary: Some(*reference),
+                logical_records: false,
                 source_refs: std::slice::from_ref(reference),
                 children: if id == 0 { &blocks } else { &[] },
             })
@@ -221,6 +356,7 @@ mod tests {
         let result = plan(&source, &atoms, &[0], &refs, |id| {
             refs.get(id).map(|reference| CoverageBlock {
                 primary: Some(*reference),
+                logical_records: false,
                 source_refs: std::slice::from_ref(reference),
                 children: if id == 0 { &children } else { &[] },
             })

@@ -337,7 +337,9 @@ fn has_status(facts: &Value, property: &str) -> bool {
     })
 }
 
-fn diagnostic_fields(source: &Source<'_, '_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
+fn diagnostic_fields(
+    source: &Source<'_, '_>, evidence: &CompressionEvidence, incidental_empty_values: &HashSet<NodeId>, result: &mut AtomDetailPolicy,
+) -> Result<()> {
     let mut issues = HashMap::<_, Vec<_>>::new();
     for issue in source.snapshot.observation.seq("issues") {
         let path = issue.seq("path");
@@ -385,8 +387,11 @@ fn diagnostic_fields(source: &Source<'_, '_>, evidence: &CompressionEvidence, re
             ("roleDescription", "role_description", &["role_description"][..]),
         ] {
             if attribute == "value" && (
-                !matches!(node.text("role"), Some("group" | "splitGroup" | "row" | "toolbar" | "scrollArea" | "outline" | "list"))
-                || evidence.concrete_inputs.contains(id) || evidence.semantic_regions.contains(id)
+                !incidental_empty_values.contains(id)
+                    && !matches!(node.text("role"), Some("group" | "splitGroup" | "row" | "toolbar" | "scrollArea" | "outline" | "list"))
+                || evidence.concrete_inputs.contains(id)
+                || evidence.semantic_regions.contains(id)
+                    && !(incidental_empty_values.contains(id) && CompressionEvidence::only_row_index(native))
                 || evidence.contested_sources.contains(id) || evidence.incomplete_content.contains(id)
                 || ["editable", "protected", "focused", "selected", "valueExpected"].iter().any(|key| node.flag(key))
                 || node.text("valueKind") == Some("document")
@@ -448,6 +453,7 @@ pub(crate) fn plan(
     projection: &Projection,
     evidence: &CompressionEvidence,
     summarized: &HashSet<NodeId>,
+    incidental_empty_values: &HashSet<NodeId>,
 ) -> Result<AtomDetailPolicy> {
     let mut result = AtomDetailPolicy::new();
     if !projection.options.compact || !projection.options.public_api {
@@ -458,7 +464,7 @@ pub(crate) fn plan(
     if !projection.options.share_descriptions || projection.options.subtree.is_some() {
         return Ok(result);
     }
-    diagnostic_fields(&source, evidence, &mut result)?;
+    diagnostic_fields(&source, evidence, incidental_empty_values, &mut result)?;
     code_descriptions(&source, evidence, &mut result)?;
     empty_selected_text(&source, evidence, summarized, &mut result)?;
     Ok(result)

@@ -90,6 +90,7 @@ pub(crate) struct OutlineCellPresentation {
     pub(crate) reference: NodeId,
     pub(crate) folded_wrappers: Vec<NodeId>,
     pub(crate) fields: Vec<Slot>,
+    pub(crate) label_value: Option<NodeId>,
 }
 
 #[derive(Debug)]
@@ -231,10 +232,16 @@ pub(crate) struct FlatRecords {
     pub(crate) row_count: Option<usize>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeaderCoverage {
+    Columns,
+    ColumnsAndCells,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CollectionDocument {
     pub(crate) flat: HashMap<String, FlatRecords>,
-    pub(crate) column_header_groups: HashSet<NodeId>,
+    pub(crate) column_header_groups: HashMap<NodeId, HeaderCoverage>,
     pub(crate) tables: HashMap<NodeId, TablePlan>,
     pub(crate) order: Vec<NodeId>,
     pub(crate) rejected: Vec<CollectionRejection>,
@@ -736,7 +743,8 @@ fn cell(
 fn row(source: &Source<'_>, reference: NodeId, table: NodeId, indexed: bool) -> Option<TableRowPlan> {
     let native = source.native_node(reference)?;
     let data_row = text(native, "role") == Some("row") && source.clean(reference, &["role"]);
-    if !data_row && !(indexed && matches!(text(native, "role"), None | Some("unknown" | "group"))) {
+    let indexed_item = indexed && text(native, "role") == Some("list_item") && source.clean(reference, &["role"]);
+    if !data_row && !indexed_item && !(indexed && matches!(text(native, "role"), None | Some("unknown" | "group"))) {
         return None;
     }
     let member = source.projected(reference)?;
@@ -988,7 +996,7 @@ fn table(
     const IDENTITY: &str = "logical table identity or source scope is unavailable";
     let native = source.native_node(reference).ok_or(IDENTITY)?;
     let role_name = text(native, "role")
-        .filter(|role| matches!(*role, "table" | "tree" | "grid"))
+        .filter(|role| matches!(*role, "table" | "tree" | "grid" | "list"))
         .ok_or(IDENTITY)?;
     let scope = source
         .scope(reference)
@@ -1025,6 +1033,12 @@ fn table(
     }
     // Native ranges take precedence. Measured positions never fill holes
     // in a partially indexed table.
+    // The list role says nothing about its columns. Only let a list
+    // enter through the indexed route, with actual grid owners. A list
+    // of visually aligned cards is not enough to infer a table.
+    if role_name == "list" && (!indexed || !column_count.is_some_and(|count| count >= 2)) {
+        return Err("a list has no confirmed indexed columns");
+    }
     let measured = if role_name != "tree" && !positioned {
         bands::select(source, reference, geometry)
     } else {
@@ -1205,7 +1219,8 @@ pub(crate) fn select<'a>(
         .filter(|plan| matches!(plan.kind, "grid" | "cards" | "logical-cells"))
         .map(|plan| plan.owner_ref).collect();
     let targets: Vec<_> = interface.target_refs.iter().copied().filter(|id| {
-        projection.node(*id).is_some_and(|node| matches!(role(node), "table" | "outline" | "grid"))
+        projection.node(*id).is_some_and(|node| matches!(role(node), "table" | "outline" | "grid")
+            || role(node) == "list" && node.field("columnCount").and_then(Value::as_i64).is_some_and(|n| n > 1))
             && !structured.contains(id) && demand.full(*id)
     }).collect();
     if targets.is_empty() && !interface.geometric_patterns.iter().any(|p| p.kind == "logical-cells") {
@@ -1255,8 +1270,8 @@ pub(crate) fn select<'a>(
         {
             Ok(plan) => {
                 demand.collection_details.extend(plan.detail_fields.iter().map(|field| (field.reference, field.key)));
-                if let Some(group) = bands::sort_headers(&source, &plan, geometry) {
-                    document.column_header_groups.insert(group);
+                if let Some((group, coverage)) = bands::sort_headers(&source, &plan, geometry) {
+                    document.column_header_groups.insert(group, coverage);
                 }
                 document.order.push(reference);
                 document.tables.insert(reference, plan);

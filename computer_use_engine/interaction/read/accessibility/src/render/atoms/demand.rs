@@ -32,6 +32,7 @@ type Key = &'static str;
 pub(super) enum Payload {
     Native,
     Text(Key),
+    Popup(Key),
     Reference,
     ErrorTargets,
     Capability,
@@ -149,6 +150,20 @@ impl Selector<'_> {
     }
 }
 
+// A combo box or a row can disclose one thing and open a menu for
+// another. Only combine reports describing the same popup control.
+fn popup_state(node: &ProjectionNode) -> Option<Key> {
+    if !matches!(role(node), "popUpButton" | "menuButton")
+        || !node.flag("hasPopup") || node.field("expansionReport").is_some()
+    {
+        return None;
+    }
+    let state = node.disclosure_state()?;
+    let open = state == "expanded";
+    (matches!(state, "expanded" | "collapsed") && ["disclosing", "expanded"].into_iter()
+        .filter_map(|key| node.field(key)).all(|v| v.as_bool() == Some(open))).then_some(state)
+}
+
 fn select_fields(
     projection: &Projection,
     node: &ProjectionNode,
@@ -174,7 +189,11 @@ fn select_fields(
     let toggle = binary_value(node);
 
     if node.text("name").is_some_and(|name| !name.is_empty()) {
-        builder.add("name", None, Payload::Native, Text, Caption, None);
+        if demand.part_content.contains_key(&node.id) {
+            builder.defer_known("name");
+        } else {
+            builder.add("name", None, Payload::Native, Text, Caption, None);
+        }
     }
     for (key, label) in [
         ("readOnly", "Value read-only"),
@@ -299,7 +318,16 @@ fn select_fields(
         ("canSelectMultiple", "Multiple selection", Literal),
         ("selectionRequired", "Selection required", Literal),
     ] {
-        if options.windows_compact
+        if attribute == "hasPopup" && options.compact && options.captured_details {
+            if let Some(state) = popup_state(node) {
+                builder.add(attribute, Some("Popup"), Payload::Popup(state), Text, InLine, Some("state"));
+                continue;
+            }
+        }
+        let inactive_step = matches!(attribute, "rangeSmallStep" | "rangeLargeStep")
+            && options.compact && options.captured_details && demand.fixed_ranges.contains(&node.id)
+            && node.field(attribute).is_some();
+        if inactive_step || options.windows_compact
             && matches!(attribute, "protected" | "offscreen")
             && node.field(attribute) == Some(&Value::Bool(false))
         {
@@ -315,12 +343,17 @@ fn select_fields(
         builder.items.push(Choice::SharedStatus);
     }
     builder.nonempty("fullDescription", "Full description");
+    let detail_value = builder.defer("value");
     for (attribute, label) in [("valueDescription", "Value description"), ("rangeDescription", "Range description")] {
         if node.field(attribute).is_some()
             && !node.shared_description_destinations.iter().any(|(name, _)| name == attribute)
             && !builder.defer(attribute)
         {
-            builder.ordinary(attribute, label, Text, None);
+            if !detail_value && show_value && toggle.is_none() && demand.literal_descriptions.contains(&(node.id, attribute)) {
+                builder.equivalent(attribute, "value", None);
+            } else {
+                builder.ordinary(attribute, label, Text, None);
+            }
         }
     }
     builder.nonempty("localizedLandmarkType", "Landmark");
@@ -334,7 +367,6 @@ fn select_fields(
         })
         .filter(|_| node.field("_partialTextValues").and_then(|fields| fields.get("value")).is_none());
     let mut value_destination = None;
-    let detail_value = builder.defer("value");
     if !detail_value && (show_value || node.field("value").is_some() && caption.is_none()) {
         let value = node.field("value").unwrap_or(&Value::Null);
         let absent = toggle.is_none() && *value == Value::Null;
@@ -469,36 +501,33 @@ fn collection(node: &ProjectionNode) -> bool {
 
 /// Sharing a wrapper's name keeps its ID and commands. Redirect equivalent
 /// uses of the exact same caption as well (e.g. a matching description).
-fn share_name(
+fn share_title(
     projection: &Projection,
     subject: &Subject,
     items: &mut [Choice],
+    attribute: Key,
     target: NodeId,
     options: &AtomOptions<'_>,
     context: &AtomFinalizeOptions<'_>,
 ) {
-    let (Some(wrapper), Some(control), Some(evidence)) =
-        (projection.node(subject.id), projection.node(target), context.evidence)
+    let (Some(wrapper), Some(control)) = (projection.node(subject.id), projection.node(target))
     else {
         return;
     };
-    if !projection.wrapper_title(wrapper, control, evidence) {
-        return;
-    }
-    for node in [wrapper, control] {
-        let Some(name) = node.text("name").filter(|name| !name.is_empty()) else { return };
+    for (node, key) in [(wrapper, attribute), (control, "name")] {
+        let Some(name) = node.text(key).filter(|name| !name.is_empty()) else { return };
         if options.compact && options.captured_details && embedded(name).is_some()
-            || context.disclosure.is_some_and(|plan| plan.get(node.id, "name").is_some())
+            || context.disclosure.is_some_and(|plan| plan.get(node.id, key).is_some())
         {
             return;
         }
     }
     for item in &mut items[subject.choices.clone()] {
         match *item {
-            Choice::Show(Field { key: "name", .. }) => {
-                *item = Choice::Equivalent { key: "name", slot: "name", target: Some(target) };
+            Choice::Show(Field { key, .. }) if key == attribute => {
+                *item = Choice::Equivalent { key, slot: "name", target: Some(target) };
             }
-            Choice::Equivalent { key, slot: "name", target: None } => {
+            Choice::Equivalent { key, slot, target: None } if slot == attribute => {
                 *item = Choice::Equivalent { key, slot: "name", target: Some(target) };
             }
             _ => {}
@@ -579,14 +608,26 @@ pub(crate) fn select(
         }
         if !demand.full(id) {
             if !node.children.is_empty() {
-                return Err(TextError::Invalid("owned caption must be a leaf"));
+                let owner = demand.inline[&id];
+                if owner.mode != MemberMode::Template || !node.children.iter().all(|child| {
+                    demand.inline.get(child).is_some_and(|source| source.owner == owner.owner)
+                }) {
+                    return Err(TextError::Invalid("unaccounted children of an inline source"));
+                }
+                pending.extend(node.children.iter().rev().map(|id| (*id, Some(node), ancestor_collection)));
             }
             continue;
         }
         let in_collection = ancestor_collection || collection(node);
         let mut subject = select_fields(projection, node, parent, options, &demand, &mut choices, in_collection)?;
-        if let Some(&target) = wrappers.get(&id) {
-            share_name(projection, &subject, &mut choices, target, options, context);
+        if let Some((attribute, target)) = demand.fitted.get(&id).and_then(|item| item.shared_field()) {
+            share_title(projection, &subject, &mut choices, attribute, target, options, context);
+        } else if let Some(&target) = wrappers.get(&id) {
+            if context.evidence.is_some_and(|e| projection.node(target).is_some_and(|child| {
+                projection.wrapper_title(node, child, e)
+            })) {
+                share_title(projection, &subject, &mut choices, "name", target, options, context);
+            }
         } else if let Some(label) = shared_label(projection, node, &demand, context) {
             let fields = &mut choices[subject.choices.clone()];
             if !fields.iter().any(|item| matches!(item, Choice::Equivalent { slot: "name", .. })) {

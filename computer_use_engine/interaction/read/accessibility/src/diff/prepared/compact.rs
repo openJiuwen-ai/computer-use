@@ -254,7 +254,7 @@ fn readable_signatures(
             Value::Seq(style.block_slots.iter().map(|key| string(key)).collect()),
             Value::Seq(style.note_actions.iter().copied().map(number).collect()),
             style.toggle_slot.map_or(Value::Null, string),
-            style.glyph.map_or(Value::Null, string),
+            style.toggle.map_or(Value::Null, |toggle| string(toggle.literal())),
             Value::Bool(style.notes_only),
             references(projection, &style.visual_row)?,
         ]);
@@ -333,6 +333,10 @@ fn field_signatures(root: &CompactRoot, out: &mut HashMap<String, Value>, budget
                 MemberMode::CaptionReference => "caption-reference",
                 MemberMode::DisplayText => "display-text",
                 MemberMode::Decoration => "decoration",
+                MemberMode::RepeatedCaption => "repeated-caption",
+                MemberMode::EmptyOffscreen => "empty-offscreen",
+                MemberMode::Template => "template",
+                MemberMode::ContextTitle => "context-title",
             };
             let slots = member.consumed_slots.iter().map(|slot| string(slot)).collect();
             out.insert(reference(&root.projection, member.source)?.to_owned(), Value::Seq(vec![
@@ -457,7 +461,7 @@ mod tests {
             let atom = root.atoms.atoms.get_mut(&id).unwrap();
             atom.actions = vec![Action {
                 source: id, reference: atom.reference.clone(), name: "Apply".into(), label: "Apply".into(),
-                ambiguous: false, toolbar_invoke: false, item_invoke: false, catalogue_index: 0,
+                ambiguous: false, toolbar_invoke: false, item_invoke: false, description_alias: false, catalogue_index: 0,
                 record: Value::Map(vec![
                     ("name".into(), string("Apply")), ("kind".into(), string("custom")),
                     ("available".into(), Value::Bool(available)), ("target".into(), Value::Seq(vec![string(target)])),

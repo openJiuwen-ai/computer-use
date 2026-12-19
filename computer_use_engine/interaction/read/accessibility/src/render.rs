@@ -30,6 +30,7 @@ pub(super) struct RenderedNode {
     pub(super) layout: Vec<(String, String)>,
     pub(super) omitted_action_keys: OmittedActionKeys,
     pub(super) enablement: lines::Enablement,
+    pub(super) implicit_invocation: bool,
 }
 
 // Generated field names and display aliases only. The previous value of a
@@ -38,6 +39,16 @@ pub(super) struct RenderedNode {
 pub(crate) struct SharedField {
     pub label: String,
     pub members: Vec<String>,
+}
+
+impl SharedField {
+    fn subtree_calls(&self) -> String {
+        self.members.iter().map(|id| atoms::subtree_call(id)).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn subtree_targets(&self) -> String {
+        format!("Inspect children of elements {}", self.members.join(", "))
+    }
 }
 
 const SHARED_WITHDRAWAL: &str = "no longer shared in this read.";
@@ -73,8 +84,9 @@ pub(super) struct CellCaption {
     text: String,
 }
 
-// Byte ranges exclude indentation. Keep one fingerprint per pair of
-// adjacent independent controls to bound the cost of long toolbars.
+// Byte ranges exclude indentation. Bound the cost of long toolbars by
+// pairing adjacent controls. Short strips with local values need to know
+// which single command changed without making its neighbours repeat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ControlRow {
     pub(super) cells: Vec<(String, std::ops::Range<usize>)>,
@@ -83,7 +95,7 @@ pub(super) struct ControlRow {
 impl ControlRow {
     pub(super) fn groups(&self) -> impl DoubleEndedIterator<Item = (&str, std::ops::Range<usize>)> {
         // The first alias indexes the pair in the detached baseline.
-        self.cells.chunks(2).map(|group| {
+        self.cells.chunks(if self.cells.len() < 8 { 1 } else { 2 }).map(|group| {
             let (id, first) = &group[0];
             (id.as_str(), first.start..group[group.len() - 1].1.end)
         })
@@ -95,7 +107,11 @@ impl ControlRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecordContext {
     Controls(ControlRow),
+    // Only simple, fully displayed cells. The aliases remain valid when
+    // reading order changes the positions of their standalone records.
+    CellValues(Vec<String>),
     Fields(usize),
+    NamedFields(usize),
     FirstCell(CellCaption),
     // Line offsets relative to the row header, after the first cell and its children.
     Columns { caption: CellCaption, remaining: std::ops::Range<usize> },
@@ -105,10 +121,14 @@ pub(super) enum RecordContext {
 pub(super) struct RenderedSection {
     pub(super) decorations: std::collections::HashMap<String, (String, char)>,
     pub(super) shared: SharedFields,
+    // Only completed declarations of this body, never retained by the diff baseline.
+    pub(super) retry_details: std::collections::HashMap<usize, String>,
     pub(super) selection_literals: Vec<SelectionLiteral>,
-    // Only renderer-added column padding is absent from the comparison
-    // key. The delivered row itself and all source whitespace are retained.
-    pub(super) alignment_keys: std::collections::HashMap<String, String>,
+    // Ignore only renderer-added padding. Include a column's inherited
+    // input policy in the comparison of the actual cells it describes.
+    pub(super) comparison_keys: std::collections::HashMap<String, String>,
+    // Values proved empty and omitted here, never unknown or unread.
+    pub(super) empty_values: HashSet<String>,
     pub(super) record_fields: Vec<(String, RecordContext)>,
     // Current, locally reported sources, including folded captions. Only used
     // to distinguish a withdrawn status from a change in its presentation.
@@ -303,7 +323,7 @@ pub(super) fn field(text: &str) -> String {
         })
         || text.contains("(partial:")
         || text.contains("(showing ")
-        || text.starts_with("same text as element ")
+        || text.starts_with("same text as element ") || text.starts_with("same title as window ")
         || text.contains(|value| {
             matches!(value, ',' | '"' | '>' | '\\' | '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
         })

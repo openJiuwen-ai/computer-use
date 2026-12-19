@@ -307,6 +307,7 @@ def test_unconfirmed_enabled_keeps_independent_hints_on_unnamed_controls(
         for text in (hinted[1].text, delta(plain, hinted)):
             assert "enabled unknown" in text and expected in text
             assert "Click: deferred" not in text and "text-input" not in text and "replace-only" not in text
+            assert "supports text replacement" not in text
         assert expected not in delta(hinted, plain)
         assert delta(hinted, hinted) == "Tree: unchanged"
 

@@ -28,6 +28,19 @@ from computer_use.interaction.read.app import NativeAppReader
 from computer_use.interaction.read.presentation.document import DisplayDocument
 
 
+def command_list(count):
+    """Stress label resolution on a single owner independently of layout size."""
+    from regression.test_migrated_read_provider_facts import observation, property_row, provider_value
+
+    raw = observation("macos")
+    actions = [{"name": "AXPress"}]
+    actions.extend({"name": f"Feature_{i}", "description": f"do {i}"} for i in range(count))
+    raw["nodes"][0]["properties"].append(
+        property_row("toolkit", "actions", provider_value(actions), read={"complete": True})
+    )
+    return raw
+
+
 def controls(count, depth, *, menu=False, coincident=False):
     """E1, E2 and E5. Only one nested group can have an independent command."""
     from regression.test_migrated_read_projection import macos_node
@@ -365,7 +378,7 @@ def measure(wire, capabilities, mode, repeats):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cases = ("controls", "menu", "text", "excerpt", "rows", "cards", "flat", "dense", "coincident", "table", "wire")
-    parser.add_argument("case", choices=(*cases, "series"))
+    parser.add_argument("case", choices=(*cases, "commands", "series"))
     parser.add_argument("--input", type=Path)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--depth", type=int, default=0)
@@ -395,6 +408,8 @@ def main():
             raw = cards(args.count)
         elif args.case == "table":
             raw = table(args.count)
+        elif args.case == "commands":
+            raw = command_list(args.count)
         elif args.case in ("flat", "dense"):
             raw = flat_rows(args.count, coincident=args.case == "dense")
         else:

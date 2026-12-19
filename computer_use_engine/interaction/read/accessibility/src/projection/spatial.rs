@@ -68,11 +68,22 @@ fn available_region(node: &ProjectionNode) -> Result<bool> {
 }
 
 pub(super) fn logical_structure(fields: &Fields) -> bool {
+    field(fields, "disclosureLevel").is_some() || structural_membership(fields)
+}
+
+fn structural_membership(fields: &Fields) -> bool {
     let role = role(fields);
     COLLECTIONS.contains(&role)
         || matches!(role, "menu" | "menuBar" | "menuItem" | "menuBarItem")
-        || TABLE_FIELDS.iter().chain(["disclosureLevel", "disclosedBy", "incompleteDisclosureRelation"].iter())
+        || TABLE_FIELDS.iter().chain(["disclosedBy", "incompleteDisclosureRelation"].iter())
             .any(|name| field(fields, name).is_some())
+}
+
+impl ProjectionNode {
+    pub(crate) fn only_root_level(&self) -> bool {
+        field(&self.native_fields, "disclosureLevel") == Some(&Value::Int(0))
+            && !structural_membership(&self.native_fields)
+    }
 }
 
 fn visible_source_path(projection: &Projection, id: NodeId) -> Result<bool> {

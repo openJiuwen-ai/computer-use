@@ -1,9 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    alignment::{cmp, same_row, LayoutItem},
+    alignment::{cmp, fits_gap, same_row, x_key, LayoutItem, RowExtent},
     block_key, field_text, reading_scope, role,
     scopes::{
         comparable_members, document_flow_scope, linked_members, owners,
@@ -92,11 +92,16 @@ pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricCo
     }
     let block = plan.block(key)?;
     let path = block.layout == "record-path";
-    // A command and its own visual label already form one complete line.
-    // Packing several of these pairs makes a single label or padding
-    // change replay unrelated commands, sometimes the entire grid.
+    // A confirmed key face can take part in a measured row. An independent
+    // receiver or another kind of field still needs its own line. The writer
+    // binds the complete unit to its control and does not pad these rows.
     if let (Some(target), Some(label)) = (block.field_target_ref, block.label_ref) {
-        if plan.evidence.get(&target)?.independent && super::evidence::owned_visual_label(context, target) == Some(label) {
+        if plan.evidence.get(&target)?.independent && super::evidence::owned_visual_label(context, target) == Some(label)
+            && !(context.projection.options.compact && block.visual_unit
+                && role(context.projection.node(target)?) == "button"
+                && !context.projection.anchor(label)?.independent
+                && context.projection.node(label)?.field("textReadOnly") == Some(&Value::Bool(true)))
+        {
             return None;
         }
     }
@@ -122,6 +127,7 @@ pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricCo
             }
         }
     }
+    context.projection.work.count(context.projection.root, "row_unit_sources", sources.len());
     Some(RowUnit {
         target_ref: block.primary_ref.or(block.field_target_ref)?,
         sources,
@@ -306,6 +312,41 @@ fn flush(
     Ok(())
 }
 
+/// Incremental equivalent of row_geometry(..., false) while forming a
+/// run. The finished row is still checked by the independent validator.
+/// On a conflict the caller discards the whole proof and starts afresh.
+#[derive(Default)]
+struct RowRun {
+    first: Option<(NodeId, NodeId, super::evidence::ReadingScope)>,
+    members: HashSet<NodeId>,
+    regions: super::regions::RegionRun,
+    band: Option<RowExtent>,
+    occupied: BTreeMap<u64, Box>,
+}
+
+impl RowRun {
+    fn extend(&mut self, unit: &RowUnit, plan: &GeometricPlan, context: &GeometricContext<'_>) -> bool {
+        let bounds = &unit.bounds;
+        let band = self.band.map_or_else(|| RowExtent::new(bounds), |b| b.including(bounds));
+        if !band.fits() || self.occupied.first_key_value().is_some_and(|(_, first)| !first.comparable(bounds))
+            || !fits_gap(&self.occupied, bounds, |b| b) || !self.regions.extend(&plan.regions, &unit.sources)
+        { return false; }
+        for &id in &unit.sources {
+            if !self.members.insert(id) { return false; }
+            let Some(partition) = source_partition(plan, context, id) else { return false };
+            let scope = reading_scope(plan, context, id);
+            if let Some((first, original, reading)) = self.first {
+                if partition != original || scope != reading || !plan.same_scope(&[first, id], context) { return false; }
+            } else {
+                self.first = Some((id, partition, scope));
+            }
+        }
+        self.band = Some(band);
+        self.occupied.insert(x_key(bounds.x), bounds.clone());
+        true
+    }
+}
+
 pub(super) fn group_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
     if !plan.enabled {
         return Ok(());
@@ -326,7 +367,8 @@ pub(super) fn group_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_
             .collect();
         let mut output = Vec::new();
         let mut run = Vec::new();
-        let mut previous: Option<Box> = None;
+        let mut previous: Option<RowUnit> = None;
+        let mut proof = RowRun::default();
         for &key in &parent.children {
             let child = plan.block(key).ok_or(GeometryError::MissingBlock(key))?;
             let unit = if parent.label_ref.is_some() && child.primary_ref == parent.label_ref {
@@ -338,24 +380,22 @@ pub(super) fn group_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_
                 flush(owner, &mut run, &mut output, plan, context)?;
                 output.push(key);
                 previous = None;
+                proof = RowRun::default();
                 continue;
             };
-            if let Some(last) = run.last() {
+            if let (Some(last), Some(previous)) = (run.last(), previous.as_ref()) {
                 // A common vertical span is required for a row. Ignore
                 // the expensive full group checks for ordinary columns.
-                let disjoint = previous.as_ref().is_some_and(|bounds| {
-                    bounds.bottom() <= unit.bounds.y || unit.bounds.bottom() <= bounds.y
-                });
-                if disjoint || (!rows.is_empty() && rows.get(last) != rows.get(&key)) {
+                if previous.bounds.bottom() <= unit.bounds.y || unit.bounds.bottom() <= previous.bounds.y
+                    || !rows.is_empty() && rows.get(last) != rows.get(&key)
+                    || run.len() == 1 && !proof.extend(previous, plan, context)
+                    || !proof.extend(&unit, plan, context)
+                {
                     flush(owner, &mut run, &mut output, plan, context)?;
-                } else {
-                    let candidates: Vec<_> = run.iter().copied().chain(std::iter::once(key)).collect();
-                    if !row_geometry(&candidates, plan, context, false) {
-                        flush(owner, &mut run, &mut output, plan, context)?;
-                    }
+                    proof = RowRun::default();
                 }
             }
-            previous = Some(unit.bounds);
+            previous = Some(unit);
             run.push(key);
         }
         flush(owner, &mut run, &mut output, plan, context)?;

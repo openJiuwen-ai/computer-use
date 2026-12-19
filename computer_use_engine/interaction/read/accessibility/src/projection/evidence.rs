@@ -212,12 +212,13 @@ fn nonzero(value: Option<&Value>) -> bool {
 fn semantic_region(node: &Value) -> bool {
     node.get("structure").is_some_and(|structure| {
         ["row_index", "column_index", "row_span", "column_span"].iter().any(|name| present(structure.get(name)))
-    }) || contextual_region(node)
+    }) || contextual_region(node, true)
 }
 
-fn contextual_region(node: &Value) -> bool {
+fn contextual_region(node: &Value, include_index: bool) -> bool {
     if let Some(structure) = node.get("structure") {
-        if ["heading_level", "landmark", "landmark_description", "index", "set_size", "selected_count", "row_count",
+        if include_index && present(structure.get("index"))
+            || ["heading_level", "landmark", "landmark_description", "set_size", "selected_count", "row_count",
             "column_count", "collection_mode"]
             .iter().any(|name| present(structure.get(name)))
             || nonzero(structure.get("level"))
@@ -350,7 +351,17 @@ impl CompressionEvidence {
     /// Coordinates alone prevent folding a cell. They need not force its
     /// empty value to remain inline if the cell itself is still numbered.
     pub(crate) fn needs_local_value(&self, id: NodeId, source: &Value) -> bool {
-        self.semantic_regions.contains(&id) && (text(source, "role") != Some("cell") || contextual_region(source))
+        self.semantic_regions.contains(&id) && (text(source, "role") != Some("cell") || contextual_region(source, true))
+    }
+
+    /// A position within a list is relevant, but does not make the row
+    /// scalar a selection, heading or input. Only called for a verified
+    /// matching caption; other consumers keep the full region boundary.
+    pub(crate) fn only_row_index(source: &Value) -> bool {
+        text(source, "role") == Some("row") && source.get("structure").is_some_and(|s| {
+            present(s.get("index")) && ["row_index", "column_index", "row_span", "column_span"]
+                .iter().all(|key| !present(s.get(key)))
+        }) && !contextual_region(source, false)
     }
 
     pub(crate) fn capture(snapshot: &FactSnapshot, semantic: &Value, ids: &HashMap<String, NodeId>) -> Result<Self> {
@@ -464,7 +475,18 @@ impl CompressionEvidence {
             };
             // A selection can be echoed by several objects, each with a
             // different range. Only the complete source string may be shared.
-            if value.is_some_and(|value| field == "selectedText" || value.is_empty())
+            // Only a complete literal on the very same receiver can be
+            // covered by its primary value. Separate range values and
+            // nontrivial bounds make a range description independent.
+            let literal = field != "selectedText" && !global_gap && value.is_some_and(|s| !s.is_empty())
+                && value_fields.get(reference).and_then(|field| field.as_str()) == Some("control_value.value")
+                && node.get("control_value").and_then(|control| text(control, "value")) == value
+                && (field != "rangeDescription" || node.get("numeric_value").is_some_and(|range| {
+                    range.get("value").is_none() && range.get("minimum") == range.get("maximum")
+                        && range.get("allowed_values").is_none()
+                }))
+                && !issues.iter().any(|issue| overlaps(issue.local, &["control_value", "value"]));
+            if value.is_some_and(|value| field == "selectedText" || value.is_empty() || literal)
                 && node.get(path[0]).and_then(|group| text(group, path[1])) == value
                 && eq_path(seq(source.get("path")), &path)
                 && !rows(statuses).iter().any(|(status, _)| status == key
@@ -472,7 +494,12 @@ impl CompressionEvidence {
                     || key.strip_prefix(status).is_some_and(|suffix| suffix.starts_with('.')))
                 && !issues.iter().any(|issue| overlaps(issue.local, &path))
             {
-                complete.insert(FactKey { source: id, attribute: field.to_owned() });
+                if literal {
+                    let key = if field == "rangeDescription" { "rangeDescription" } else { "valueDescription" };
+                    evidence.literal_descriptions.push((id, key));
+                } else {
+                    complete.insert(FactKey { source: id, attribute: field.to_owned() });
+                }
             }
         }
         source_conflicts(&mut evidence, native, semantic, &aliases, ids, &issue_rows, &reference_tokens, &by_token)?;

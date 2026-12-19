@@ -51,6 +51,9 @@ pub(crate) struct TextSlicePlan {
 impl TextSlicePlan {
     pub(crate) fn statement(&self) -> String {
         use crate::render::{atoms::capitalize_key, quoted};
+        if self.source.slot == "name" {
+            return format!("same title as window {}", self.anchor.reference);
+        }
         let anchor = format!("element {}.{}", self.anchor.reference, capitalize_key(&self.anchor.slot));
         if self.mode == TextSliceMode::Same {
             return format!("same text as {anchor}");
@@ -336,7 +339,7 @@ pub(super) fn scalar_bytes(value: &str) -> usize {
         || value.contains([',', '"', '>', '\\', '|', ';', '{', '}'])
         || value.starts_with(['<', '+', '~', '|'])
         || value.contains("(partial:") || value.contains("(showing ")
-        || value.starts_with("same text as element ")
+        || value.starts_with("same text as element ") || value.starts_with("same title as window ")
         || value.chars().any(|character| matches!(character, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}'));
     if quote { quoted_bytes(value) } else { value.len() }
 }
@@ -344,6 +347,10 @@ pub(super) fn scalar_bytes(value: &str) -> usize {
 fn replacement_saving(plan: &TextSlicePlan, new_anchor: bool) -> usize {
     let source = &plan.source;
     let anchor = &plan.anchor;
+    if source.slot == "name" {
+        let extra = if new_anchor { "Name: ".len() } else { 0 };
+        return scalar_bytes(&source.value).saturating_sub(plan.statement().len() + extra);
+    }
     let reference = if plan.mode == TextSliceMode::Same {
         "same text as element .".len() + anchor.reference.len() + anchor.slot.len()
     } else {
@@ -518,6 +525,39 @@ fn unique_start(anchor: &str, child: &str) -> Option<usize> {
     (!anchor[next..].contains(child)).then_some(start)
 }
 
+// Full-size native frames can repeat one window name. Only a literal,
+// complete title qualifies. Never infer aliases from similar tab names,
+// from excerpts, or across an intervening region. Bound the walk for
+// arbitrarily deep providers, including the later validation walk.
+fn window_title(source: &TextSliceField, sources: &Sources<'_>, projection: &Projection) -> bool {
+    if source.id == source.scope || source.value.len() < 48 || source.input || source.multiline
+        || projection.options.subtree.is_some() || !projection.options.share_descriptions
+        || !projection.options.public_api || !projection.options.compact
+        || projection.node(source.scope).and_then(|n| n.field("role")).and_then(Value::as_str) != Some("window")
+    { return false; }
+    let mut id = source.id;
+    for _ in 0..8 {
+        let Some(node) = projection.node(id) else { return false };
+        let Some(anchor) = projection.anchor(id) else { return false };
+        let Some(&parent) = sources.parents.get(&id) else { return false };
+        let role = node.field("role").and_then(Value::as_str);
+        if !anchor.fills_parent || !anchor.visible_path || node.parent != Some(parent)
+            || anchor.in_collection || anchor.in_structure && !(role == Some("webArea") && node.only_root_level())
+            || !(role == Some("group") && !anchor.boundary || role == Some("webArea") && id == source.id)
+            || node.field("name").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != source.value.as_str())
+        { return false; }
+        if parent == source.scope { return true; }
+        id = parent;
+    }
+    false
+}
+
+fn profitable(plan: &TextSlicePlan, saving: usize) -> bool {
+    // A literal title refers directly to its visible window heading.
+    // Excerpts and text elsewhere still need the larger recovery margin.
+    saving >= if plan.source.slot == "name" { 48 } else { 64 }
+}
+
 fn choose(
     fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Projection, result: &mut TextSliceDocument,
 ) {
@@ -527,11 +567,13 @@ fn choose(
     let mut anchors = HashSet::new();
     for source in &fields {
         let source_key = key(source);
-        if source.slot != "value" || source.input || anchors.contains(&source_key) {
+        if source.input || anchors.contains(&source_key) {
             continue;
         }
         let direct = sources.parents.get(&source.id).copied();
-        let mut current = direct;
+        let title = source.slot == "name";
+        if title && !window_title(source, sources, projection) { continue; }
+        let mut current = if title { Some(source.scope) } else { direct };
         let mut seen = HashSet::from([source.id]);
         while let Some(parent) = current.filter(|id| seen.insert(*id)) {
             if !projection.node(parent).is_some_and(|node| node.scope == source.scope) {
@@ -541,6 +583,7 @@ fn choose(
             for slot in ["value", "name"] {
                 let anchor_key = (parent, slot.to_owned());
                 let Some(anchor) = lookup.get(&anchor_key) else { continue };
+                if title && (slot != "name" || source.value != anchor.value) { continue; }
                 if used.contains(&anchor_key) || slot == "value" && anchor.bare {
                     continue;
                 }
@@ -549,7 +592,7 @@ fn choose(
                     continue;
                 }
                 let (mode, start_utf16, fragments, contested) = if source.value == anchor.value {
-                    if direct == Some(parent) {
+                    if !title && direct == Some(parent) {
                         result.parent_matches.entry(source.id).or_insert((parent, slot));
                     }
                     (TextSliceMode::Same, 0, Vec::new(), false)
@@ -565,7 +608,7 @@ fn choose(
                     estimated_saved_bytes: 0, mode, fragments, contested,
                 };
                 let saving = replacement_saving(&plan, !anchors.contains(&anchor_key));
-                if saving < 64 {
+                if !profitable(&plan, saving) {
                     continue;
                 }
                 plan.estimated_saved_bytes = saving;
@@ -575,7 +618,7 @@ fn choose(
                 found = true;
                 break;
             }
-            if found { break; }
+            if title || found { break; }
             current = sources.parents.get(&parent).copied();
         }
     }
@@ -586,7 +629,7 @@ fn choose(
         }
         let anchor = key(&plan.anchor);
         let saving = replacement_saving(&plan, !result.anchors.contains(&anchor));
-        if saving >= 64 {
+        if profitable(&plan, saving) {
             plan.estimated_saved_bytes = saving;
             let source = key(&plan.source);
             result.anchors.insert(anchor);
@@ -648,7 +691,7 @@ fn validate(document: &TextSliceDocument, sources: &Sources<'_>) -> Result<()> {
             visible.entry((anchor.clone(), fragment_signature(plan))).or_default().insert(plan.source.value.as_str());
         }
         let saving = replacement_saving(plan, !anchors.contains(&anchor));
-        if saving < 64 || saving != plan.estimated_saved_bytes {
+        if !profitable(plan, saving) || saving != plan.estimated_saved_bytes {
             return Err(SharingError("text reuse must include actual recovery and excerpt costs"));
         }
         anchors.insert(anchor);

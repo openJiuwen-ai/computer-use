@@ -955,7 +955,8 @@ fn shared_member(part: &str) -> Option<(&str, &str)> {
                     | "selectable"
                     | "clickable"
                     | "text-input"
-                    | "replace-only"
+                    | crate::render::lines::TEXT_REPLACEMENT
+                    | crate::render::lines::TYPING_UNAVAILABLE
                     | "replace unavailable"
                     | "replace unknown"
                     | "submenu"

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::lines::Enablement;
 use super::{indent, NoteBudget, RecordContext, RenderedNode, RenderedPart, RenderedSection, RenderedSnapshot};
-use crate::diff::{visible, DeltaPlan, Mode, TreeDelta};
+use crate::diff::{visible, DeltaPlan, Mode, ReceiverEnablement, TreeDelta};
 use crate::line_layout::{ordered_reference_set, unquoted_positions};
 
 pub(super) fn render(
@@ -32,7 +32,39 @@ pub(super) fn render(
             .unwrap_or_else(|_| delta.unreported_status.join(", "));
         output.push(format!("Item status [elements {ids}]: <unknown>"));
     }
+    if !delta.empty_values.is_empty() {
+        let kind = if delta.empty_values.len() == 1 { "element" } else { "elements" };
+        let ids = ordered_reference_set(&delta.empty_values.iter().map(String::as_str).collect::<Vec<_>>());
+        output.push(format!("Value [{kind} {ids}]: \"\""));
+    }
+    for (state, value) in [
+        (ReceiverEnablement::Enabled, "true"), (ReceiverEnablement::Unreported, "<unknown>"),
+    ] {
+        let members: Vec<_> = delta.enablement_changes.iter().filter_map(|(id, report)| {
+            (*report == state).then_some(id.as_str())
+        }).collect();
+        if !members.is_empty() {
+            let ids = ordered_reference_set(&members);
+            output.push(format!("Enabled [elements {ids}]: {value}"));
+        }
+    }
+    if !delta.invocation_changes.is_empty() {
+        for (added, verb) in [(false, "no longer"), (true, "now")] {
+            for command in crate::diff::Invocation::KEYS {
+                let members: Vec<_> = delta.invocation_changes.iter().filter_map(|(id, old, new)| {
+                    let key = if added { new } else { old };
+                    (key.name() == Some(command)).then_some(id.as_str())
+                }).collect();
+                match members.as_slice() {
+                    [] => (),
+                    [id] => output.push(format!("Element {id} {verb} lists {command}.")),
+                    _ => output.push(format!("Elements {} {verb} list {command}.", ordered_reference_set(&members))),
+                }
+            }
+        }
+    }
     let mut left_missing = HashSet::new();
+    let mut left_children = Vec::new();
     for field in hunks.iter().flat_map(|hunk| &hunk.withdrawn) {
         // Status is accounted for by its current value or the withdrawal above.
         if field.label == "Item status" { continue; }
@@ -47,12 +79,21 @@ pub(super) fn render(
             left_missing.extend(field.members.iter().map(String::as_str));
             continue;
         }
+        if field.label == "Children" {
+            left_children.extend(field.members.iter().map(String::as_str));
+            continue;
+        }
         let ids = super::lines::reference_set(field.members.iter().map(String::as_str))
             .unwrap_or_else(|_| field.members.join(", "));
         output.push(format!("{} [elements {ids}]: {}", field.label, super::SHARED_WITHDRAWAL));
     }
+    if !left_children.is_empty() {
+        let ids = super::lines::reference_set(left_children.iter().copied()).unwrap_or_else(|_| left_children.join(", "));
+        output.push(format!("Children [elements {ids}]: {}", super::SHARED_WITHDRAWAL));
+    }
     let rows_start = output.len();
-    let changed_lines = append_rows(&mut output, snapshot, delta, hunks, depth);
+    let mut delivered_cells = HashSet::new();
+    let changed_lines = append_rows(&mut output, snapshot, delta, hunks, depth, &mut delivered_cells);
     let inline_records = if delta.action_catalogue_completed.is_empty() {
         HashSet::new()
     } else {
@@ -71,6 +112,7 @@ pub(super) fn render(
     let mut enabled = Vec::new();
     let mut unmarked = Vec::new();
     let mut changed_actions = Vec::new();
+    let mut disabled_actions = Vec::new();
     let mut rejoined = HashSet::new();
     for (id, field) in hunks.iter().flat_map(|h| &h.rejoined) {
         rejoined.insert((id.as_str(), field.as_str()));
@@ -80,6 +122,7 @@ pub(super) fn render(
     }
     for part in &snapshot.parts {
         let RenderedPart::Section(section) = part else { continue };
+        let retries = delivered_retries(section, &changed_lines);
         for node in &section.nodes {
             let id = &node.reference;
             if delta.changed_icons.contains(id) {
@@ -101,8 +144,13 @@ pub(super) fn render(
             let recovered = delta.action_catalogue_completed.contains(id);
             if changed { coverage.push(id.as_str()); }
             if recovered { completed.push(id.as_str()); }
-            let tail = delta.action_tail_changed.contains(id);
-            if tail { changed_actions.push(id.as_str()); }
+            let action_change = delta.action_tail_changed.get(id);
+            let tail = action_change.is_some();
+            match action_change {
+                Some(crate::diff::ActionChange::AdditionalNames) => changed_actions.push(id.as_str()),
+                Some(crate::diff::ActionChange::Disabled) => disabled_actions.push(id.as_str()),
+                None => (),
+            }
             let restored = rejoined.contains(&(id.as_str(), "Item status")) || rejoined.contains(&(id.as_str(), "Help"));
             // A completed catalogue can already be visible beside its control.
             // Retain the notice and any independent hints, details or changes.
@@ -112,7 +160,10 @@ pub(super) fn render(
                 continue;
             }
             if changed || recovered || tail || restored {
-                let covered = changed && !recovered && !tail && !restored && emitted_coverage(node, &changed_lines);
+                let covered = changed && !recovered && !tail && !restored
+                    && (emitted_coverage(node, &changed_lines, retries.get(id.as_str()).copied())
+                        || !node.partial && node.hints.is_empty() && node.related.is_empty()
+                            && delivered_cells.contains(id.as_str()));
                 if !covered && (restored || !changed_lines.contains_key(node.text.lines().next().unwrap_or(""))) {
                     let text = format!("~{}", indent(&node.text, depth));
                     if node.hints.is_empty() && !restored {
@@ -155,6 +206,11 @@ pub(super) fn render(
         let kind = if changed_actions.len() == 1 { "element" } else { "elements" };
         let refs = ordered_reference_set(&changed_actions);
         output.push(format!("Additional action names changed for {kind} {refs} (see captured details)."));
+    }
+    if !disabled_actions.is_empty() {
+        let (what, kind) = if disabled_actions.len() == 1 { ("list", "element") } else { ("lists", "elements") };
+        let refs = ordered_reference_set(&disabled_actions);
+        output.push(format!("Action {what} changed for disabled {kind} {refs} (see captured details)."));
     }
     match completed.as_slice() {
         [] => (),
@@ -264,12 +320,38 @@ fn restore_inline_status<'a>(
     }
 }
 
-// Repeated descriptions alone cannot identify an owner. Require the exact
-// pair of generated lines, adjacent in a single delivered change, ending
-// in the instruction for this element. Keep all other recovery hints.
-fn emitted_coverage(node: &RenderedNode, changed_lines: &HashMap<Cow<'_, str>, &str>) -> bool {
+// A record may carry its own calls or the recipients of a range-level
+// example. Only count the generated hint for that exact group of cells.
+fn delivered_retries<'a>(
+    section: &'a RenderedSection, changed_lines: &HashMap<Cow<'_, str>, &str>,
+) -> HashMap<&'a str, &'a str> {
+    let mut delivered = HashMap::new();
+    if changed_lines.is_empty() || section.retry_details.is_empty() {
+        return delivered;
+    }
+    let mut lines = section.text.lines().enumerate().peekable();
+    for (index, field) in &section.shared {
+        let Some(detail) = section.retry_details.get(index) else { continue };
+        while lines.peek().is_some_and(|(i, _)| i < index) { lines.next(); }
+        let Some((_, row)) = lines.peek().filter(|(i, _)| i == index) else { continue };
+        if changed_lines.contains_key(*row) && field.label == "Children"
+            && (row.trim_start_matches('\t') == field.subtree_targets()
+                || row.ends_with(&format!("Inspect subtrees: {}", field.subtree_calls())))
+        {
+            delivered.extend(field.members.iter().map(|id| (id.as_str(), detail.as_str())));
+        }
+    }
+    delivered
+}
+
+// Never discharge an additional recovery hint or another source's
+// explanation. Both spellings must cover the same report and receiver.
+fn emitted_coverage(
+    node: &RenderedNode, changed_lines: &HashMap<Cow<'_, str>, &str>, shared_detail: Option<&str>,
+) -> bool {
     let [report, retry] = node.hints.as_slice() else { return false };
-    node.partial && changed_lines.get(retry.as_str()) == Some(&report.as_str())
+    node.partial && (changed_lines.get(retry.as_str()) == Some(&report.as_str())
+        || shared_detail.is_some_and(|detail| report.trim_start_matches('\t').strip_prefix("Children: ") == Some(detail)))
         && retry.trim_start_matches('\t') == super::atoms::inspect_subtree(&node.reference)
 }
 
@@ -294,6 +376,7 @@ fn control_excerpt(line: &str, record: Option<&RecordContext>, delta: &TreeDelta
     let RecordContext::Controls(row) = record? else { return None };
     let mut changed = row.groups().filter(|(id, _)| !delta.unchanged_control_groups.contains(*id));
     let (_, first) = changed.next()?;
+    if row.cells.len() < 8 && changed.next().is_some() { return None; }
     let start = first.start;
     let end = changed.next_back().map_or(first.end, |(_, range)| range.end);
     let body = line.trim_start_matches('\t');
@@ -306,7 +389,7 @@ fn control_excerpt(line: &str, record: Option<&RecordContext>, delta: &TreeDelta
 
 fn append_rows<'a>(
     output: &mut Vec<String>, snapshot: &'a RenderedSnapshot, delta: &TreeDelta,
-    hunks: &[visible::Hunk], depth: usize,
+    hunks: &[visible::Hunk], depth: usize, delivered_cells: &mut HashSet<&'a str>,
 ) -> HashMap<Cow<'a, str>, &'a str> {
     let mut changed_lines = HashMap::new();
     if hunks.is_empty() { return changed_lines; }
@@ -356,6 +439,12 @@ fn append_rows<'a>(
     };
     let fields_end = |line: usize| match record(line) {
         Some(RecordContext::Fields(count)) => line + 1 + count,
+        // A change to a named row (e.g. an updated ordinal) already
+        // identifies the item. Keep all fields for any actual cell edit.
+        Some(RecordContext::NamedFields(count)) => {
+            let end = line + 1 + count;
+            if changed(line) && !(line + 1..end).any(changed) { line + 1 } else { end }
+        }
         // A row state can apply to all cells. Include every column when
         // the header changes, otherwise only its identifying first cell.
         Some(RecordContext::Columns { remaining, .. }) => {
@@ -474,6 +563,13 @@ fn append_rows<'a>(
             output.push(line);
             context.insert(index);
             if index_rows {
+                // Only a re-emitted whole record proves the value reached
+                // the client. An excerpt or a heading alone is insufficient.
+                if !delta.coverage_changed.is_empty() && delivered == rows[index] {
+                    if let Some(RecordContext::CellValues(refs)) = record(index) {
+                        delivered_cells.extend(refs.iter().map(String::as_str));
+                    }
+                }
                 let previous = if offset == 0 { "" } else { rows[index - 1] };
                 changed_lines.insert(delivered, previous);
             }

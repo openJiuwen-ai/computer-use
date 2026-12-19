@@ -3,13 +3,51 @@
 //! Serialize prepared logical table and outline plans without recovering new rows.
 
 use super::super::super::collections::{
-    CollectionMemberPrefix, CollectionPrefixPlan, ReportedMembers, TableCellPlan, TablePlan, TableRowPlan,
+    CollectionMemberPrefix, CollectionPrefixPlan, HeaderCoverage, ReportedMembers, TableCellPlan, TablePlan, TableRowPlan,
 };
 use super::super::atoms::{atom_prefix, caption_field, field, role_field, slot_value, Format, Placement, Slot};
 use super::super::lines::Fields;
 use super::super::CellCaption;
+use crate::geometric::footprints::CellFace;
 use super::{nested, BlockId, Context, LayoutContext, NodeId, RecordContext, Result, TextError, Writer};
 use std::collections::HashSet;
+
+/// Scope a repeated provider report to displayed record cells, never to a
+/// spanning introduction, a nested editor or the keyboard focus of the app.
+struct RecordLine<'a> {
+    index: usize,
+    row: &'a TableRowPlan,
+    number: Option<usize>,
+    focus: bool,
+}
+
+fn focus_scope(rows: &[RecordLine<'_>]) -> Option<String> {
+    if rows.len() < 3 || !rows.iter().any(|line| line.focus) {
+        return None;
+    }
+    let mut previous = 0;
+    let mut reports = Vec::new();
+    for line in rows {
+        let number = line.number?;
+        if number <= previous || line.row.viewport_group.is_some() {
+            return None;
+        }
+        previous = number;
+        if line.focus {
+            if line.row.cells.iter().any(|cell| cell.row != number - 1) {
+                return None;
+            }
+            reports.push(number.to_string());
+        }
+    }
+    if reports.len() < 3 {
+        return None;
+    }
+    let range = super::reference_set(reports.iter().map(String::as_str)).ok()?;
+    let text = format!("Cells in rows {range} report focus");
+    (text.len() < reports.len() * ", all cells report focus".len() && text.len() <= super::width::RECORD_COLUMNS)
+        .then_some(text)
+}
 
 // A table may also own unrelated header cells and partially captured rows.
 // Only the explicit Records grid can stand in for its own direct leaf cells.
@@ -63,10 +101,7 @@ fn listed_row_span(rows: &[TableRowPlan], set: &ReportedMembers, ids: &[&str]) -
     Some(format!("{} listed rows from element {} through element {}", ids.len(), ids[0], ids.last()?))
 }
 
-fn header(prefix: Option<&CollectionPrefixPlan>, generated_column: Option<usize>) -> Result<String> {
-    let Some(prefix) = prefix else {
-        return Ok(String::new());
-    };
+fn prefix_text(prefix: &CollectionPrefixPlan, generated_column: Option<usize>) -> Result<String> {
     let mut text = role_field(&prefix.role, prefix.source_description);
     if !prefix.states.is_empty() {
         text.push_str(&format!(" ({})", prefix.states.join(", ")));
@@ -74,6 +109,8 @@ fn header(prefix: Option<&CollectionPrefixPlan>, generated_column: Option<usize>
     let slots = prefix
         .slots
         .iter()
+        // A shared name is already written as the verified column title.
+        .filter(|slot| slot.key != "name")
         // A generated heading already spells out this exact 1-based
         // column. A native title, even one with numbers, does not.
         .filter(|slot| !generated_column.is_some_and(|index| {
@@ -92,6 +129,12 @@ fn header(prefix: Option<&CollectionPrefixPlan>, generated_column: Option<usize>
         text.push_str(", ");
         text.push_str(&slots.join(", "));
     }
+    Ok(text)
+}
+
+fn header(prefix: Option<&CollectionPrefixPlan>, generated_column: Option<usize>) -> Result<String> {
+    let Some(prefix) = prefix else { return Ok(String::new()); };
+    let text = prefix_text(prefix, generated_column)?;
     // Name the cells explicitly: a column heading has its own reference
     // and its own controls, which need not share these characteristics.
     let scope = if prefix.shares_cell_properties() { "cells: " } else { "" };
@@ -107,10 +150,14 @@ fn field_labels(table: &TablePlan) -> Option<Vec<String>> {
     {
         return None;
     }
+    short_titles(table.headings.iter().map(|heading| Some(heading.as_ref()?.label.as_str())))
+}
+
+fn short_titles<'b>(titles: impl Iterator<Item = Option<&'b str>>) -> Option<Vec<String>> {
     let mut labels = Vec::new();
     let mut budget = super::width::RECORD_COLUMNS / 4;
-    for heading in &table.headings {
-        let title = &heading.as_ref()?.label;
+    for title in titles {
+        let title = title?;
         if title.trim().is_empty() || title.contains(['\r', '\n']) { return None; }
         let label = if title.ends_with(':') || title.starts_with(char::is_numeric) {
             super::super::quoted(title)
@@ -131,13 +178,43 @@ struct CellText {
     packed: Option<String>,
 }
 
+struct SortColumns {
+    fields: Vec<String>,
+    headers: Vec<String>,
+}
+
 impl<'a> Writer<'a> {
+    fn sort_columns(&self, table: &TablePlan) -> Option<SortColumns> {
+        if !self.projection.options.compact || table.column_indices.len() < 3
+            || !table.rows.iter().any(|row| row.cells.first().is_some_and(|cell| !cell.children.is_empty()))
+        { return None; }
+        let plan = self.options.collections?;
+        let &group = table.remaining_refs.iter().find(|id| {
+            plan.column_header_groups.get(id) == Some(&HeaderCoverage::ColumnsAndCells)
+        })?;
+        let buttons = &self.projection.node(group)?.children;
+        let fields = short_titles(buttons.iter().map(|&id| {
+            let button = self.atoms.atoms.get(&id)?;
+            if !button.states.is_empty() || button.coverage.partial() || button.coverage.observation_only
+                || button.actions_unavailable
+            { return None; }
+            let slot = button.slots.iter().find(|s| s.key == "name")?;
+            if !slot.complete_caption || !self.full_item_text(id, slot) { return None; }
+            slot.value.as_str()
+        }))?;
+        let headers = buttons.iter().zip(&fields).enumerate().map(|(index, (button, label))| {
+            let atom = &self.atoms.atoms[button];
+            format!("Column {} {label} [{} {}]", index + 1, atom.rendered_role(), atom.reference)
+        }).collect();
+        Some(SortColumns { fields, headers })
+    }
+
     // The title is local reading context, never a new target or a change
     // to cell ownership. Only the table's own verified sort band may fill
     // a missing title, and only with the button's complete displayed name.
     fn record_columns(&self, table: &TablePlan) -> Vec<String> {
         let buttons = self.options.collections.and_then(|plan| {
-            let &group = table.remaining_refs.iter().find(|id| plan.column_header_groups.contains(id))?;
+            let &group = table.remaining_refs.iter().find(|id| plan.column_header_groups.contains_key(id))?;
             Some(&self.projection.node(group)?.children)
         });
         table.column_indices.iter().enumerate().map(|(i, column)| {
@@ -178,9 +255,40 @@ impl<'a> Writer<'a> {
         Ok((visible, prefix))
     }
 
-    // A leading spanning row has a separate hierarchy. Putting a common
-    // cell flag on the column would also rewrite every other record when
-    // just one flag changes. Keep the scope on this one complete line.
+    fn identifies_first_cell(&self, row: &TableRowPlan, slots: &[Slot]) -> bool {
+        let Some(name) = slots.iter().find(|s| s.key == "name" && s.complete_caption) else { return false; };
+        let Some(first) = row.cells.first() else { return false; };
+        name.value.as_str().is_some_and(|s| !s.trim().is_empty())
+            && self.full_item_text(row.reference, name) && first.children.is_empty()
+            // This is a comparison hint, never authority to omit an input
+            // from the full record or to skip any change to its value.
+            && self.atoms.atoms.get(&first.reference).is_some_and(|atom| atom.slots.iter().any(|s|
+                s.key == "value" && s.value == name.value && matches!(s.protection, None | Some("input"))
+                    && self.displays_full_text(first.reference, s)))
+    }
+
+    // Keep the real text with its actions. A repeated native name, even
+    // with the exact same spelling, has a different source.
+    fn borrowed_title(&self, row: &TableRowPlan, slots: &[Slot], rendered: &str) -> Option<String> {
+        let id = row.represented_cell.as_ref()?.label_value?;
+        if row.record_caption.is_some() || !row.extra_members.is_empty() || row.partial { return None; }
+        let [caption] = slots else { return None };
+        let value = self.displayed_value(id)?;
+        let row_atom = self.atoms.atoms.get(&row.reference)?;
+        if caption.placement != Placement::Caption || caption.key != "name" || caption.format != Format::Text
+            || value.format != Format::Text || value.protection.is_some() || value.value != caption.value
+            || !self.full_item_text(row.reference, caption) || !row_atom.states.is_empty()
+            || !row_atom.actions.is_empty() || !row_atom.declarations.is_empty()
+            || [caption, value].iter().any(|slot| slot.facts.is_empty() || !slot.facts.iter().all(|fact| {
+                fact.key.source == id && fact.key.attribute == "value" && fact.value == slot.value
+            }))
+            || rendered != format!("{} {}", row_atom.reference, field(caption.value.as_str()?))
+        { return None; }
+        Some(format!("{} {}", row_atom.reference, self.atom_role(row.reference).ok()?))
+    }
+
+    // Decide independently per row. A single exception should change only
+    // the range of the shared note and the cells in that record.
     fn record_focus(&self, table: &TablePlan, row: &TableRowPlan, index: usize) -> bool {
         self.projection.options.compact && !table.leading_refs.is_empty() && table.layout == "table"
             && !row.partial && row.cells.len() >= 3 && row.cells.len() == table.column_indices.len()
@@ -212,7 +320,17 @@ impl<'a> Writer<'a> {
                 && slot.format == Format::Text && self.displays_full_text(id, slot)
         });
         if title(row.reference).is_some() || title(cell.reference).is_some() { return None; }
+        // An icon may acquire a status of its own. Keep it as a separate
+        // line, but still identify the record by the adjoining text when
+        // its complete value is present. A status is not a replacement name.
+        let separate = match self.plan.footprints.cell_faces.get(&cell.reference) {
+            Some(&CellFace::LeadingImage(icon, id)) if cell.children == [icon, id]
+                && title(id).is_some_and(|slot| slot.value.as_str().is_some_and(|s| !s.trim().is_empty()))
+                => Some(icon),
+            _ => None,
+        };
         let mut labels = cell.children.iter().zip(&lines[1..]).enumerate().filter_map(|(index, (&id, line))| {
+            if Some(id) == separate { return None; }
             Some((index, self.atoms.atoms.get(&id)?, title(id)?, line.trim_start_matches('\t')))
         });
         let (child, atom, slot, line) = labels.next()?;
@@ -230,6 +348,29 @@ impl<'a> Writer<'a> {
         Some(CellCaption { child, text })
     }
 
+    // The icon remains explicitly attached to its cell. No inferred
+    // filename or action is transferred to the icon or container.
+    fn leading_image(
+        &self, cell: &TableCellPlan, owner: &str, caption: &CellCaption, lines: &[String],
+    ) -> Option<String> {
+        let &CellFace::LeadingImage(id, title) = self.plan.footprints.cell_faces.get(&cell.reference)? else {
+            return None;
+        };
+        let [_, picture, _] = lines else { return None; };
+        let parent = self.atoms.atoms.get(&cell.reference)?;
+        let image = self.atoms.atoms.get(&id)?;
+        if caption.child != 1 || cell.children != [id, title] || owner != parent.reference
+            || [cell.reference, id, title].iter().any(|id| self.reading_endpoints.contains(id))
+            || !image.actions.is_empty() || !image.slots.is_empty() || !image.states.is_empty()
+            || image.actions_unavailable || !image.declarations.is_empty() || image.coverage.partial()
+            || image.coverage.observation_only
+        { return None; }
+        let literal = format!("{} {}", image.reference, image.rendered_role());
+        if picture.trim_start_matches('\t') != literal { return None; }
+        let label = format!("{owner} {} [{literal}]", parent.rendered_role());
+        (super::width::width(&label) <= super::width::RECORD_COLUMNS / 2).then_some(label)
+    }
+
     // Keep each target's own atom and reference even when multiple short
     // targets fit in one outline record. Full branches retain their hierarchy.
     fn cell_branch(
@@ -244,6 +385,7 @@ impl<'a> Writer<'a> {
         trailing: &mut Vec<String>,
         row_width: usize,
         record_focus: bool,
+        namesake: bool,
     ) -> Result<CellText> {
         let column = table.column_indices.binary_search(&cell.column)
             .map_err(|_| TextError::Invalid("collection cell column"))?;
@@ -316,7 +458,7 @@ impl<'a> Writer<'a> {
                     &display_slots
                 } else { &slots }
             } else { &slots };
-            let lines = self.atom_lines_with_prefix(id, false, true, Some(shown), member)?;
+            let lines = self.atom_lines_with_prefix(id, false, true, Some(shown), member, namesake && in_column)?;
             let (own, notes) = self.pack_lines(id, depth, lines)?;
             let node = self.projection.node(id).ok_or(TextError::Invalid("collection projected cell"))?;
             if compact_record {
@@ -406,78 +548,10 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn displayed_value(&self, id: NodeId) -> Option<&Slot> {
+    pub(super) fn displayed_value(&self, id: NodeId) -> Option<&Slot> {
         let slot = self.atoms.atoms.get(&id)?.slots.iter().find(|slot| slot.key == "value")?;
         (slot.placement == Placement::Inline && slot.format == Format::Text && self.displays_full_text(id, slot))
             .then_some(slot)
-    }
-
-    pub(super) fn pack_flat_cell(&mut self, id: NodeId, depth: usize, short: bool) -> Result<(String, Vec<String>)> {
-        if self.projection.options.compact {
-            if let Some(node) = self.projection.node(id) {
-                let atom = self.atom(id)?;
-                // The flat-record writer already emits the exact one-based row
-                // and column. Keep merged ranges and non-native fields local.
-                for key in ["rowRange", "columnRange"] {
-                    if atom.slots.iter().any(|slot| slot.key == key && slot.format == Format::Span
-                        && node.field(key) == Some(&slot.value)
-                        && slot.value.get("length").and_then(crate::value::Value::as_i64) == Some(1)
-                        && !slot.facts.is_empty() && slot.facts.iter().all(|fact| fact.key.source == id
-                            && fact.key.attribute == key && fact.value == slot.value))
-                    {
-                        self.inline_omissions.entry(id).or_default().push(key.to_owned());
-                    }
-                }
-            }
-        }
-        self.packed_atom(id, depth, short)
-    }
-
-    // A bare quoted cell represents both its Name and Value. Retain the
-    // Value label when the matching Name is absent or unconfirmed.
-    pub(super) fn plain_cell_value(&self, id: NodeId, source: &str) -> Option<(&str, &str, String)> {
-        let atom = self.atoms.atoms.get(&id)?;
-        let [state] = atom.states.as_slice() else { return None };
-        if atom.role != "cell" || !matches!(state.as_str(), "selected" | "selectable") || atom.actions_unavailable {
-            return None;
-        }
-        let value = self.displayed_value(id)?;
-        let hidden = self.inline_omissions.get(&id)?;
-        if value.protection.is_some() || value.label != Some("Value")
-            || !["rowRange", "columnRange"].iter().all(|key| hidden.iter().any(|field| field == key))
-        {
-            return None;
-        }
-        let raw = value.value.as_str()?;
-        if source != format!("{} cell ({state}) Name and value: {}", atom.reference, field(raw)) {
-            return None;
-        }
-        let literal = super::super::quoted(raw);
-        if super::width::width(&literal) > super::width::RECORD_COLUMNS { return None; }
-        Some((&atom.reference, state, literal))
-    }
-
-    /// Use the column order already declared in the record header. Changing
-    /// its caption must not rewrite every row in the delivered diff.
-    pub(super) fn flat_values(
-        &self, children: &[BlockId], columns: &[String], ordered: &[(Option<usize>, String)],
-    ) -> Option<String> {
-        if children.len() < 2 { return None; }
-        let mut shared = None;
-        let mut cells = Vec::with_capacity(children.len());
-        for (&child, (slot, source)) in children.iter().zip(ordered) {
-            let id = self.plan.block(child)?.primary_ref?;
-            let (reference, state, literal) = self.plain_cell_value(id, source)?;
-            if shared.is_some_and(|other| state != other) { return None; }
-            shared = Some(state);
-            let text = format!("{literal} [element {reference}]");
-            cells.push(if children.len() == columns.len() {
-                text
-            } else {
-                format!("{} = {text}", columns.get((*slot)?)?)
-            });
-        }
-        Some(format!("(shown cells {}) {}", shared?, cells.join(" | ")))
     }
 
     pub(super) fn visible_members(
@@ -523,7 +597,7 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn record_labels(&self, table: &TablePlan) -> Result<Vec<String>> {
+    fn record_labels(&self, table: &TablePlan, sorted: Option<&SortColumns>) -> Result<Vec<String>> {
         if table.columns_described_locally() {
             return Ok(Vec::new());
         }
@@ -535,7 +609,9 @@ impl<'a> Writer<'a> {
             .zip(&table.column_labels)
             .enumerate()
         {
-            let (label, generated_column) = if let Some(heading) = table.headings.get(position).and_then(Option::as_ref) {
+            let (label, generated_column) = if let Some(titles) = sorted {
+                (titles.headers[position].clone(), Some(*column))
+            } else if let Some(heading) = table.headings.get(position).and_then(Option::as_ref) {
                 (heading.caption(self.projection).ok_or(TextError::Invalid("collection heading source"))?, None)
             } else if let Some(label) = label {
                 (caption_field(label), None)
@@ -549,6 +625,43 @@ impl<'a> Writer<'a> {
         Ok(headings)
     }
 
+    // A column number beside each native heading keeps the range
+    // unambiguous even when other columns are gaps or remain editable.
+    fn share_cell_input(&self, table: &TablePlan, headings: &mut Vec<String>) -> Result<()> {
+        if !self.projection.options.compact || table.layout == "outline"
+            || table.column_indices.len() < 2 || headings.len() != 1 + table.column_indices.len()
+        { return Ok(()); }
+        let at = |pos: usize| {
+            let heading = table.headings.get(pos)?.as_ref()?;
+            let column = *table.column_indices.get(pos)?;
+            let prefix = table.column_prefixes.get(pos)?.as_ref()?;
+            let range = prefix.slots.iter().find(|slot| slot.key == "columnRange")?;
+            (range.label == Some("Column") && range.format == Format::Span && range.value.num("length") == Some(1)
+                && usize::try_from(range.value.num("location")?).ok() == Some(column))
+                .then_some((column, prefix, heading))
+        };
+        let mut start = 0;
+        while start < table.column_indices.len() {
+            let Some((first, prefix, _)) = at(start) else { start += 1; continue; };
+            let mut end = start + 1;
+            while let Some((column, peer, _)) = at(end) {
+                if first.checked_add(end - start) != Some(column) || !prefix.same_input_context(peer) { break; }
+                end += 1;
+            }
+            if end - start > 1 {
+                let spec = prefix_text(prefix, Some(first))?;
+                for pos in start..end {
+                    let (column, _, heading) = at(pos).ok_or(TextError::Invalid("shared column position"))?;
+                    let name = heading.caption(self.projection).ok_or(TextError::Invalid("shared column heading"))?;
+                    headings[pos + 1] = format!("Column {} {name}", column + 1);
+                }
+                headings.push(format!("Cells in columns {}–{}: {spec}", first + 1, first + (end - start)));
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     fn write_records_body(
         &mut self,
         table: &'a TablePlan,
@@ -556,7 +669,38 @@ impl<'a> Writer<'a> {
         context: LayoutContext,
         indent: String,
     ) -> Result<()> {
-        let headings = self.record_labels(table)?;
+        let sorted = self.sort_columns(table);
+        let mut headings = self.record_labels(table, sorted.as_ref())?;
+        // If the exceptional cell loses its read-only state, its own line
+        // can stay byte-identical while the header and all *other* cells
+        // change. Bind each such line to its effective input context.
+        // Hash the header once, even for long captions and many rows.
+        let contexts: Vec<_> = table.column_prefixes.iter().zip(headings.iter().skip(1))
+            .map(|(prefix, heading)| prefix.as_ref()
+                .filter(|p| p.slots.iter().any(|slot| slot.key == "inputState"))
+                .map(|_| crate::diff::visible::key(heading))).collect();
+        let row_policy = table.row_prefix.as_ref().and_then(CollectionPrefixPlan::policy_context);
+        let combined = contexts.iter().any(Option::is_some)
+            .then(|| crate::diff::visible::key(&headings.join("\n")))
+            .or_else(|| row_policy.clone());
+        // Comparison binds each literal to the original per-column facts,
+        // independently of how many adjacent columns currently share them.
+        self.share_cell_input(table, &mut headings)?;
+        let details: HashSet<_> = table.detail_fields.iter()
+            .map(|field| (field.reference, field.key)).collect();
+        let mut rows = Vec::new();
+        if table.layout != "rows" {
+            rows.extend(table.rows.iter().enumerate().map(|(index, row)| {
+                let number = row.displayed_index().and_then(|index| index.checked_add(1)).filter(|_| {
+                    matches!(table.layout, "table" | "viewport-table")
+                        && row.cells.iter().any(|cell| details.contains(&(cell.reference, "rowRange")))
+                });
+                RecordLine { index, row, number, focus: self.record_focus(table, row, index) }
+            }));
+        }
+        let scope = focus_scope(&rows);
+        let shared_focus = scope.is_some();
+        headings.extend(scope);
         let (label, separator) = if table.layout == "outline" {
             (if table.partial { "Outline (captured rows)" } else { "Outline" }, "; ")
         } else if table.layout == "aligned-table" {
@@ -566,17 +710,17 @@ impl<'a> Writer<'a> {
         } else {
             ("Records", " | ")
         };
-        let mut details = Vec::new();
+        let mut notes = Vec::new();
         if table.layout == "aligned-table" && table.row_count.is_none() {
-            details.push("total unknown".to_owned());
+            notes.push("total unknown".to_owned());
         } else if matches!(table.layout, "table" | "aligned-table") && table.partial {
             if let Some(total) = table.row_count.filter(|&total| total > table.rows.len()) {
-                details.push(format!("{} of {total} rows", table.rows.len()));
+                notes.push(format!("{} of {total} rows", table.rows.len()));
             } else if table.layout == "table" {
-                details.push("captured rows".to_owned());
+                notes.push("captured rows".to_owned());
             }
         }
-        let note = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
+        let note = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
         let mut heading = format!("{indent}{label}{note}:");
         if !headings.is_empty() {
             heading.push(' ');
@@ -594,8 +738,6 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let details: HashSet<_> = table.detail_fields.iter()
-            .map(|field| (field.reference, field.key)).collect();
         let owner = self.atom(table.reference)?.reference.as_str();
         let row_context: LayoutContext =
             nested(&context, &format!("table:{owner}"), &heading).into();
@@ -640,16 +782,15 @@ impl<'a> Writer<'a> {
         }
         let labels = self.projection.options.compact.then(|| field_labels(table)).flatten();
         let numbered = self.projection.options.compact && table.layout == "table" && table.column_indices.len() >= 3;
-        let mut columns = None;
+        let mut columns = sorted.map(|titles| titles.fields);
         let mut level_runs = table.outline_level_runs.iter().peekable();
         let mut current_level = None;
-        let mut rows: Vec<_> = table.rows.iter().enumerate().collect();
-        if rows.iter().any(|(_, row)| row.viewport_group.is_some()) {
-            rows.sort_by_key(|(_, row)| row.viewport_group);
+        if rows.iter().any(|line| line.row.viewport_group.is_some()) {
+            rows.sort_by_key(|line| line.row.viewport_group);
         }
         let mut previous_group = None;
         let mut viewport_context = None;
-        for (index, row) in rows {
+        for RecordLine { index, row, number: row_number, focus: record_focus } in rows {
             if row.viewport_group != previous_group {
                 if let Some(group) = row.viewport_group {
                     let heading = format!("{}{}:", "\t".repeat(row_depth), group.label());
@@ -683,17 +824,16 @@ impl<'a> Writer<'a> {
             }
             // Diffs reuse this display caption; semantic signatures and action
             // bindings still belong to the individual captured objects.
+            // Selecting the row and editing its identically named field are
+            // distinct operations. Keep each role next to its own number.
+            let namesake = labels.is_some() && self.identifies_first_cell(row, &slots);
             let local_state = self.atom(row.reference)?.states.iter().any(|label| !crate::render::atoms::shared_state(label));
-            self.remember_member(row.reference, row_depth, context, Some(&slots), member.is_some() && local_state)?;
-            let row_number = row.displayed_index().and_then(|index| index.checked_add(1)).filter(|_| {
-                matches!(table.layout, "table" | "viewport-table")
-                    && row.cells.iter().any(|cell| details.contains(&(cell.reference, "rowRange")))
-            });
+            self.remember_member(row.reference, row_depth, context, Some(&slots), member.is_some() && local_state && !namesake)?;
             if row_number.is_some() {
                 slots.retain(|slot| slot.key != "index");
             }
             let lines =
-                self.atom_lines_with_prefix(row.reference, false, true, Some(&slots), member)?;
+                self.atom_lines_with_prefix(row.reference, false, true, Some(&slots), member, namesake)?;
             let (mut row_text, mut trailing) = self.pack_lines(row.reference, row_depth, lines)?;
             if table.layout == "outline" && row_text == self.atom(row.reference)?.reference {
                 row_text.push(' ');
@@ -704,8 +844,7 @@ impl<'a> Writer<'a> {
                 Some(number) => format!("{row_text}, Row: {number}"),
                 None => row_text,
             }];
-            let record_focus = self.record_focus(table, row, index);
-            if record_focus { cells[0].push_str(", all cells report focus"); }
+            if record_focus && !shared_focus { cells[0].push_str(", all cells report focus"); }
             let mut row_width = super::width::width(&cells[0]);
             let complete = (numbered || labels.is_some()) && !row.partial
                 && row.cells.len() == table.column_indices.len()
@@ -719,12 +858,19 @@ impl<'a> Writer<'a> {
                 let start = trailing.len();
                 let CellText { mut inline, packed } = self.cell_branch(
                     table, &details, cell, row_depth, context, row, index, &mut trailing, row_width, record_focus,
+                    namesake && position == 0,
                 )?;
                 let leading = position == 0 && start == 0 && inline.is_some();
                 if leading && (packed.is_none() || numbered && complete) {
                     label = self.first_cell_context(row, cell, &trailing);
                 }
-                if let Some(text) = packed {
+                if let Some(mut text) = packed {
+                    if table.layout == "outline" && start == 0 && position == 0 && table.column_indices.len() == 1 {
+                        if let Some(owner) = self.borrowed_title(row, &slots, &cells[0]) {
+                            cells[0] = owner;
+                            text = format!("[{text}]");
+                        }
+                    }
                     let original = inline.replace(text);
                     if leading && label.is_some() {
                         unpacked = original.map(|cell| (cell, std::mem::take(&mut trailing)));
@@ -758,32 +904,55 @@ impl<'a> Writer<'a> {
             let branch = numbered && label.is_some() && trailing.len() == row.cells[0].children.len() + 1;
             let fields = labels.as_ref().filter(|_| trailing.is_empty());
             if complete && (branch || fields.is_some()) {
+                if let Some(caption) = label.as_mut().filter(|_| branch) {
+                    if let Some(line) = self.leading_image(&row.cells[0], &cells[1], caption, &trailing) {
+                        cells[1] = line;
+                        trailing.remove(1);
+                        caption.child = 0;
+                    }
+                }
                 let mut cells = cells.into_iter();
                 let anchor = cells.next().expect("row before its fields");
-                self.lines.push(format!("{indent}{anchor}"));
+                self.push_record_line(format!("{indent}{anchor}"), row_policy.as_deref());
                 if let Some(labels) = fields {
-                    self.record_fields.push((anchor, RecordContext::Fields(labels.len())));
-                    self.lines.extend(labels.iter().zip(cells).map(|(label, cell)| format!("{indent}\t{label}: {cell}")));
+                    let context = if namesake {
+                        RecordContext::NamedFields(labels.len())
+                    } else {
+                        RecordContext::Fields(labels.len())
+                    };
+                    self.record_fields.push((anchor, context));
+                    for (i, (label, cell)) in labels.iter().zip(cells).enumerate() {
+                        self.push_record_line(format!("{indent}\t{label}: {cell}"), contexts.get(i).and_then(Option::as_deref));
+                    }
                 } else if let Some(caption) = label {
                     let remaining = trailing.len() + 1..trailing.len() + cells.len();
                     self.record_fields.push((anchor, RecordContext::Columns { caption, remaining }));
                     let columns = columns.get_or_insert_with(|| self.record_columns(table));
                     for (index, (column, cell)) in columns.iter().zip(cells).enumerate() {
-                        self.lines.push(format!("{indent}\t{column}: {cell}"));
+                        self.push_record_line(
+                            format!("{indent}\t{column}: {cell}"), contexts.get(index).and_then(Option::as_deref),
+                        );
                         if index == 0 { self.lines.extend(trailing.drain(..).skip(1)); }
                     }
                 }
             } else {
                 let join = if table.layout == "outline" { "  " } else { separator };
                 let anchor = cells.join(join);
-                self.lines.push(format!("{indent}{anchor}"));
+                self.push_record_line(format!("{indent}{anchor}"), combined.as_deref());
                 if let Some(caption) = label {
                     self.record_fields.push((anchor, RecordContext::FirstCell(caption)));
                 }
             }
             self.lines.extend(trailing);
-            for &(member, depth) in &row.extra_members {
-                self.write_atom(member, row_depth + depth, context, false)?;
+            if let Some(summary) = self.offscreen_extras(row.reference, &row.extra_members) {
+                for &(member, depth) in &row.extra_members {
+                    self.remember(member, row_depth + depth, context, None)?;
+                }
+                self.lines.push(format!("{indent}\t{summary}"));
+            } else {
+                for &(member, depth) in &row.extra_members {
+                    self.write_atom(member, row_depth + depth, context, false)?;
+                }
             }
             let mut pending = vec![self.table_location(row.reference)?];
             while let Some(block) = pending.pop() {
@@ -793,5 +962,13 @@ impl<'a> Writer<'a> {
             self.flow.record(first_node..self.order.len(), first_line..self.lines.len());
         }
         Ok(())
+    }
+
+    fn push_record_line(&mut self, line: String, context: Option<&str>) {
+        if let Some(context) = context {
+            use crate::diff::visible::key;
+            self.comparison_keys.insert(key(&line), key(&format!("{context}\n{line}")));
+        }
+        self.lines.push(line);
     }
 }

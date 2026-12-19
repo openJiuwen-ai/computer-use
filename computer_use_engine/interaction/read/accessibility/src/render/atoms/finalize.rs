@@ -73,7 +73,7 @@ fn field_size(value: &str) -> usize {
         || value.starts_with(['<', '+', '~', '|'])
         || value.contains("(partial:")
         || value.contains("(showing ")
-        || value.starts_with("same text as element ");
+        || value.starts_with("same text as element ") || value.starts_with("same title as window ");
     if quote {
         quoted_size(value)
     } else {

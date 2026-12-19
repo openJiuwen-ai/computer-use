@@ -160,7 +160,7 @@ def test_compact_tree_exposes_menu_open_action_for_its_control(native_read):
     after_native = _capture(native_read, "Repeat", actions=(primary, show_menu, scroll_into_view), **options)
     before, after = _document(before_native), _document(after_native)
 
-    expected = '0 menu button Repeat, Actions: AXShowMenu, Enabled: ?'
+    expected = '0 menu button Repeat, Actions: AXPress, AXShowMenu, Enabled: ?'
     assert expected in after.text.splitlines()
     assert "Triggers the action" not in after.text
     assert "Scroll to visible" not in after.text
@@ -179,8 +179,8 @@ def test_named_menu_command_is_visible_without_a_popup_flag(native_read):
     plain = _capture(native_read, "Button", **options)
     with_popup = _capture(native_read, "Button", has_popup=True, **options)
 
-    assert "Actions: AXShowMenu" in _document(with_popup).text
-    assert "Actions: AXShowMenu" in _document(plain).text
+    for snapshot in (plain, with_popup):
+        assert "Actions: AXPress, AXShowMenu" in _document(snapshot).text
     assert "AXShowMenu" in plain.numbered.element_details("0", ("session", None, None, "surface", None))
 
 

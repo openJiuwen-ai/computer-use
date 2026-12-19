@@ -87,7 +87,7 @@ impl<'a> Writer<'a> {
             && !atom.coverage.unexpanded_menu
             && coverage_lines(atom).is_empty()
             && self.options.declarations.get(&block).is_none_or(Vec::is_empty)
-            && self.style(atom.id).glyph.is_none()
+            && self.style(atom.id).toggle.is_none()
             && !self.style(atom.id).outside_window
     }
 
@@ -133,7 +133,7 @@ impl<'a> Writer<'a> {
             || atom.coverage.next.is_some()
             || (!self.options.omit_coverage.contains(&source) && !coverage_lines(atom).is_empty())
             || self.options.declarations.get(&key).is_some_and(|lines| !lines.is_empty())
-            || style.glyph.is_some()
+            || style.toggle.is_some()
             || style.outside_window
         {
             return None;
@@ -180,7 +180,7 @@ impl<'a> Writer<'a> {
                 if let Some((members, prefix)) = &mut members {
                     writer.remember(source, depth + 1, members, None)?;
                     prefix.reference = source;
-                    let lines = writer.atom_lines_with_prefix(source, false, true, None, Some(prefix))?;
+                    let lines = writer.atom_lines_with_prefix(source, false, true, None, Some(prefix), false)?;
                     super::append_padded(&mut writer.lines, depth + 1, lines);
                 } else {
                     writer.remember(source, depth, &context, None)?;
@@ -285,6 +285,7 @@ impl<'a> Writer<'a> {
         context: &LayoutContext,
     ) {
         let outlines = self.outline_runs(children);
+        let records = self.cell_runs(children);
         let mut end = children.len();
         while end > 0 {
             if let Some(&(start, base)) = outlines.get(&end) {
@@ -292,7 +293,18 @@ impl<'a> Writer<'a> {
                 end = start;
                 continue;
             }
+            if let Some(&start) = records.get(&end) {
+                let run = &children[start..end];
+                self.children(run, depth, context, false);
+                self.defer(move |writer| writer.write_cell_reports(run, depth));
+                end = start;
+                continue;
+            }
             let last = children[end - 1];
+            if let Some(start) = self.retained_containers(&children[..end], depth, context) {
+                end = start;
+                continue;
+            }
             if let Some(last) = self.indexed_leaf(last) {
                 let mut first = last;
                 let mut start = end - 1;
@@ -344,7 +356,7 @@ impl<'a> Writer<'a> {
                 self.children(&children[start..end], depth, context, false);
             } else {
                 let first = self.block(children[start]).expect("known leaf");
-                let prefix = self.atom_role(first.primary_ref.expect("known leaf")).expect("known atom");
+                let prefix = self.shared_role(first.primary_ref.expect("known leaf")).expect("known atom");
                 let heading = format!("{}Elements [{prefix}]:", "\t".repeat(depth));
                 if reference_only {
                     let run = &children[start..end];

@@ -83,7 +83,16 @@ pub(crate) struct SourceReport {
     pub(crate) path_commands: u32,
     pub(crate) positioning: u32,
     pub(crate) interaction: bool,
+    pub(crate) non_focus_interaction: bool,
+    /// A complete, non-selectable, read-only text range. Its content
+    /// classification is separate: a true caption may repeat its owner.
+    pub(crate) passive_range: bool,
+    /// The literal range also agrees with the reported name.
+    pub(crate) plain_text: bool,
     pub(crate) read_only_caption: bool,
+    pub(crate) described_commands: bool,
+    pub(crate) complete_help: bool,
+    pub(crate) single_value_range: bool,
 }
 
 impl SourceReport {
@@ -121,19 +130,57 @@ fn items<'a>(node: &'a Value, key: &str) -> &'a [Value] {
     node.get(key).and_then(Value::as_seq).unwrap_or_default()
 }
 
+pub(crate) fn complete_help(native: &Value, fact: &Value) -> bool {
+    let Some(help) = native.get("help").and_then(Value::as_str) else { return false };
+    fact.get("observed").and_then(Value::as_bool) != Some(false)
+        && fact.get("values").and_then(|values| values.get("help")).and_then(Value::as_str) == Some(help)
+        && fact.get("fieldPaths").and_then(|fields| fields.get("help")).and_then(Value::as_seq)
+            .is_some_and(|path| matches!(path, [name] if name.as_str() == Some("help")))
+        && !fact.get("fieldStatus").and_then(Value::as_map).is_some_and(|status| {
+            status.iter().any(|(field, _)| field == "help" || field.starts_with("help."))
+        })
+}
+
+// Compare the provider's numeric reports before the primary value gets
+// formatted as text. Do not parse a possibly unrelated display string.
+fn single_value_range(node: &Value, fact: &Value) -> bool {
+    let Some(range) = node.get("numeric_value") else { return false };
+    let Some(current) = range.get("value") else { return false };
+    if !matches!(current, Value::Int(_)) && !matches!(current, Value::Float(n) if n.is_finite()) {
+        return false;
+    }
+    if range.get("minimum") != Some(current) || range.get("maximum") != Some(current)
+        || range.get("read_only") != Some(&Value::Bool(true))
+    { return false; }
+    let Some(values) = fact.get("values") else { return false };
+    let statuses = fact.get("fieldStatus");
+    ["value", "minimum", "maximum", "read_only", "small_step", "large_step"].iter().all(|name| {
+        let Some(raw) = range.get(name) else { return true; };
+        let field = format!("numeric_value.{name}");
+        values.get(&field) == Some(raw) && statuses.and_then(|s| s.get(&field)).is_none()
+    })
+}
+
 pub(crate) fn collect(snapshot: &FactSnapshot, ids: &HashMap<String, NodeId>) -> Arc<[SourceReport]> {
     let nodes = snapshot.observation.get("nodes").and_then(Value::as_map).unwrap_or_default();
     let mut reports = vec![SourceReport::default(); nodes.len()];
     for row in items(&snapshot.facts, "nodes") {
         if let Some(id) = row.get("node").and_then(Value::as_str).and_then(|token| ids.get(token)) {
             reports[id.0].observed = row.get("observed").and_then(Value::as_bool) == Some(true);
+            reports[id.0].complete_help = complete_help(&nodes[id.0].1, row);
+            reports[id.0].single_value_range = single_value_range(&nodes[id.0].1, row);
         }
     }
-    let windows = snapshot.observation.get("backend").and_then(Value::as_str) == Some("windows");
+    let backend = snapshot.observation.get("backend").and_then(Value::as_str);
+    let windows = backend == Some("windows");
     for row in items(&snapshot.query, "nodes") {
         let Some(id) = row.get("node").and_then(Value::as_str).and_then(|token| ids.get(token)) else { continue };
         let report = &mut reports[id.0];
         report.catalogue = Catalogue::from_state(row.get("actions").and_then(|a| a.get("state")).and_then(Value::as_str));
+        if backend == Some("macos") && report.catalogue == Catalogue::Complete {
+            report.described_commands = row.get("actions")
+                .is_some_and(|actions| super::macos::described_commands(items(actions, "items")));
+        }
         if windows {
             let flag = |key| {
                 if row.get("fieldStatus").and_then(|s| s.get(key)).is_some() { return Flag::Unknown; }
@@ -149,21 +196,25 @@ pub(crate) fn collect(snapshot: &FactSnapshot, ids: &HashMap<String, NodeId>) ->
             let plain = |key| values.and_then(|v| v.get(key));
             let status = row.get("fieldStatus");
             let name = plain("Name").and_then(Value::as_str);
-            report.read_only_caption = report.non_content()
-                && name.is_some_and(|name| !name.is_empty())
-                && plain("Text.DocumentRange").and_then(Value::as_str) == name
+            let range = plain("Text.DocumentRange").and_then(Value::as_str);
+            report.passive_range = range.is_some()
                 && flag("Text.IsReadOnly") == Flag::Yes
                 && flag("IsKeyboardFocusable") == Flag::No
                 && flag("HasKeyboardFocus") == Flag::No
                 && plain("Text.SupportedTextSelection").is_some_and(|selection| {
                     selection.as_i64() == Some(0) || selection.as_str() == Some("None")
                 })
-                && ["Name", "Text.DocumentRange", "Text.SupportedTextSelection"].iter()
-                    .all(|key| status.and_then(|s| s.get(key)).is_none());
+                && ["Text.DocumentRange", "Text.SupportedTextSelection"].iter()
+                    .all(|key| status.and_then(|s| s.get(key)).is_none())
+                && status.and_then(|s| s.get("Name")).is_none_or(|s| {
+                    range == Some("") && matches!(s.get("state").and_then(Value::as_str), Some("unsupported" | "absent"))
+                });
+            report.read_only_caption = report.non_content() && name.is_some_and(|name| !name.is_empty());
+            report.plain_text = range == Some(name.unwrap_or_default());
         }
         let node = &nodes[id.0].1;
-        if report.read_only_caption {
-            report.read_only_caption = node.get("states").and_then(|s| s.get("virtualized")) != Some(&Value::Bool(true))
+        if report.passive_range {
+            report.passive_range = node.get("states").and_then(|s| s.get("virtualized")) != Some(&Value::Bool(true))
                 && items(node, "supplements").iter().all(|item| {
                 match item.get("key").and_then(Value::as_str) {
                     Some("windows.is_control_element" | "windows.is_content_element" | "collection.detail"
@@ -174,6 +225,8 @@ pub(crate) fn collect(snapshot: &FactSnapshot, ids: &HashMap<String, NodeId>) ->
                 }
             }) && node.get("text").is_some_and(|t| items(t, "selections").is_empty() && items(t, "embedded").is_empty());
         }
+        report.plain_text &= report.passive_range;
+        report.read_only_caption &= report.plain_text;
         for action in items(node, "actions") {
             let declared = action.get("key").is_some() || action.get("reported_key").is_some();
             let path = !items(action, "target").is_empty();
@@ -186,6 +239,7 @@ pub(crate) fn collect(snapshot: &FactSnapshot, ids: &HashMap<String, NodeId>) ->
                 // Even disabled declared commands distinguish receivers. A generated
                 // negative capability (for example focus=false) adds no command.
                 report.interaction = true;
+                report.non_focus_interaction |= declared || path || action.get("kind").and_then(Value::as_str) != Some("focus");
                 if !declared && path { report.path_commands += 1; }
             }
         }
@@ -194,6 +248,9 @@ pub(crate) fn collect(snapshot: &FactSnapshot, ids: &HashMap<String, NodeId>) ->
         let Some(id) = ids.get(token) else { continue };
         for name in disputes.as_seq().unwrap_or_default().iter().filter_map(Value::as_str) {
             reports[id.0].read_only_caption = false;
+            reports[id.0].plain_text = false;
+            reports[id.0].described_commands = false;
+            reports[id.0].single_value_range = false;
             match name {
                 "windows.is_control_element" => reports[id.0].control = Flag::Conflict,
                 "windows.is_content_element" => reports[id.0].content = Flag::Conflict,

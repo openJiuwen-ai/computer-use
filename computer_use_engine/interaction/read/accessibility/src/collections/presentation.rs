@@ -97,10 +97,85 @@ fn slot<'a>(atom: &'a Atom, key: &str) -> Option<&'a Slot> {
 }
 
 const CELL_PROPERTIES: &[&str] = &["read-only", "focusable"];
+const ROW_POLICIES: &[&str] = &["canSelectMultiple", "selectionRequired"];
+
+impl CollectionDocument {
+    /// An explicit selection policy belongs to the reporting rows. A grid
+    /// can have a different policy. A selected row is a separate fact.
+    pub(crate) fn share_row_policies(
+        &mut self,
+        atoms: &AtomPlan,
+        evidence: &crate::sharing::SharingEvidence,
+        sharing: &crate::sharing::SharingPlan,
+    ) {
+        for table in self.tables.values_mut() {
+            if table.layout != "table" || table.partial || table.rows.len() < 3
+                || table.rows.iter().any(|row| row.partial || row.viewport_group.is_some())
+            {
+                continue;
+            }
+            let Some(prefix) = &mut table.row_prefix else { continue };
+            for &key in ROW_POLICIES {
+                let Some(reports) = prefix.member_refs.iter().map(|id| {
+                    // Respect any existing scoped declaration. An empty,
+                    // contested or incomplete report cannot inherit a value.
+                    if sharing.omitted_slots.get(id).is_some_and(|slots| slots.contains(key))
+                        || evidence.contested_sources.contains(id)
+                    {
+                        return None;
+                    }
+                    let report = slot(atoms.atoms.get(id)?, key)?;
+                    let [fact] = report.facts.as_slice() else { return None };
+                    (report.protection == Some("state") && report.format == Format::Literal
+                        && !report.has_preview() && report.value.as_bool().is_some()
+                        && fact.key.source == *id && fact.key.attribute == key && fact.value == report.value
+                        && evidence.complete_fields.contains(&fact.key)).then_some(report)
+                }).collect::<Option<Vec<_>>>() else { continue };
+                let Some(first) = reports.first() else { continue };
+                if reports.iter().any(|s| s.label != first.label || s.placement != first.placement
+                    || s.value != first.value || !facts_match(s.facts.iter(), first.facts.iter()))
+                {
+                    continue;
+                }
+                let mut common = (*first).clone();
+                common.facts = reports.into_iter().flat_map(|s| s.facts.iter().cloned()).collect();
+                prefix.slots.push(common);
+                for member in &mut prefix.members {
+                    member.slot_keys.push(key.to_owned());
+                }
+            }
+        }
+    }
+}
 
 impl CollectionPrefixPlan {
+    /// A missing exception can have the exact spelling of a row governed
+    /// by the header. Compare which fields depend on it. Changes of a
+    /// uniform value alone are described completely by the header itself.
+    pub(crate) fn policy_context(&self) -> Option<String> {
+        let keys: Vec<_> = self.slots.iter().map(|s| s.key.as_str()).filter(|k| ROW_POLICIES.contains(k)).collect();
+        (!keys.is_empty()).then(|| keys.join(","))
+    }
+
     pub(crate) fn shares_cell_properties(&self) -> bool {
         self.states.iter().any(|state| CELL_PROPERTIES.contains(&state.as_str()))
+    }
+
+    /// Only coalesce the part established independently for every cell.
+    /// Heading identity, row membership and column position stay separate.
+    pub(crate) fn same_input_context(&self, other: &Self) -> bool {
+        if self.role != other.role || self.source_description != other.source_description
+            || self.states != other.states || !self.states.iter().any(|s| s == "read-only")
+            || !facts_match(self.role_facts.iter(), other.role_facts.iter())
+            || !facts_match(self.state_facts.iter().flatten(), other.state_facts.iter().flatten())
+        { return false; }
+        let input = |slot: &&Slot| slot.key != "name" && slot.key != "columnRange";
+        let mut left = self.slots.iter().filter(input);
+        let mut right = other.slots.iter().filter(input);
+        let (Some(a), Some(b)) = (left.next(), right.next()) else { return false };
+        left.next().is_none() && right.next().is_none()
+            && a.key == "inputState" && b.key == a.key && a.format == b.format && a.label == b.label
+            && typed_equal(&a.value, &b.value) && facts_match(a.facts.iter(), b.facts.iter())
     }
 }
 
@@ -109,6 +184,7 @@ fn shared_prefix(
     refs: Vec<NodeId>,
     structural: &[&str],
     share_state: impl Fn(&str) -> bool,
+    column_title: Option<&str>,
 ) -> Option<CollectionPrefixPlan> {
     if refs.len() < 2 || refs.iter().collect::<HashSet<_>>().len() != refs.len() {
         return None;
@@ -168,7 +244,16 @@ fn shared_prefix(
                 slot(atom, key).filter(|slot| {
                     !slot.has_preview()
                         && slot.protection.is_none()
-                        && matches!(slot.format, Format::Span | Format::Number)
+                        && match *key {
+                            // Native heading identity and cell membership
+                            // were checked independently in columns().
+                            "name" => column_title.is_some_and(|title| !title.trim().is_empty()
+                                && slot.value.as_str() == Some(title)) && slot.complete_caption
+                                && slot.format == Format::Text && slot.label.is_none(),
+                            "inputState" => states.iter().any(|state| state == "read-only")
+                                && slot.label == Some("Input") && slot.value.as_str() == Some("unavailable"),
+                            _ => matches!(slot.format, Format::Span | Format::Number),
+                        }
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -457,7 +542,7 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, atoms: &AtomPlan) {
     let share_row_state = |state: &str| share_states && crate::render::atoms::shared_state(state);
     let share_column_properties = share_states && plan.layout == "table" && indices.len() > 1;
     let mut prefixes = Vec::new();
-    for &index in indices {
+    for (position, &index) in indices.iter().enumerate() {
         let cells: Vec<_> = plan
             .rows
             .iter()
@@ -471,8 +556,10 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, atoms: &AtomPlan) {
             shared_prefix(
                 atoms,
                 cells.iter().map(|cell| cell.reference).collect(),
-                &["columnRange"],
+                &["columnRange", "name", "inputState"],
                 |state| share_row_state(state) || share_column_properties && CELL_PROPERTIES.contains(&state),
+                plan.headings.get(position).and_then(|h| h.as_ref()).filter(|_| share_column_properties)
+                    .map(|h| h.label.as_str()),
             )
         } else {
             None
@@ -485,6 +572,7 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, atoms: &AtomPlan) {
         plan.rows.iter().map(|row| row.reference).collect(),
         &["disclosureLevel"],
         share_row_state,
+        None,
     );
     if plan.layout != "outline" { return; }
     let deferred: HashSet<_> = plan.detail_fields

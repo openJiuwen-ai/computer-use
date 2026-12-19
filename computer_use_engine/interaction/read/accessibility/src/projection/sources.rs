@@ -158,7 +158,7 @@ pub(crate) struct Anchor {
     pub(crate) in_collection: bool,
     pub(crate) in_structure: bool,
     pub(crate) document_flow: bool,
-    pub(super) fills_parent: bool,
+    pub(crate) fills_parent: bool,
     // One-based slots reuse the anchor's existing two words of storage.
     pub(super) fold_index: Option<NonZeroUsize>,
     pub(super) elision_index: Option<NonZeroUsize>,
@@ -168,10 +168,52 @@ pub(crate) struct Anchor {
     blocked: Option<usize>,
 }
 
+/// The native group may be anonymous, or its region may get spliced.
+/// Preserve two witnesses on the original edges. The final block still
+/// has to own both in the same scope before it can print a position.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommandBand {
+    pub(crate) side: &'static str,
+    pub(crate) ends: [NodeId; 2],
+}
+
+fn command_band(projection: &Projection, geometry: &Geometry, owner: NodeId, region: NodeId) -> Option<CommandBand> {
+    let node = projection.node(owner)?;
+    if owner == region || node.native_children.len() < 2 || rules::role(node) != "group" { return None; }
+    let area = projection.node(region)?;
+    if node.scope != area.scope || !rules::same_blocking(node, area) { return None; }
+    let area = geometry.get(&region)?;
+    let band = geometry.get(&owner)?;
+    if !area.contains(band) || band.width < 0.8 * area.width || band.width < 4.0 * band.height
+        || !(0.015..=0.18).contains(&(band.height / area.height))
+    { return None; }
+    let side = if band.y - area.y <= 0.15 * band.height { "top" }
+        else if area.bottom() - band.bottom() <= 0.15 * band.height { "bottom" }
+        else { return None; };
+    let mut left = (band.right(), owner);
+    let mut right = (band.x, owner);
+    for &id in &node.native_children {
+        let Some(child) = projection.node(id) else { continue };
+        if !matches!(rules::role(child), "button" | "link" | "menuButton" | "popUpButton" | "radioButton" | "checkBox")
+            || child.parent != Some(owner) || !projection.anchor(id).is_some_and(|a| a.visible_path)
+        { continue; }
+        let Some(rect) = geometry.get(&id) else { continue };
+        let (x, y) = rect.center();
+        if !band.contains(rect) || rect.height < 0.35 * band.height || (y - band.center().1).abs() > 0.2 * band.height {
+            continue;
+        }
+        if x < left.0 { left = (x, id); }
+        if x > right.0 { right = (x, id); }
+    }
+    (right.0 - left.0 >= 0.6 * band.width).then_some(CommandBand { side, ends: [left.1, right.1] })
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SourceLayout {
     pub(crate) labels: LabelRelations,
     pub(crate) anchors: Vec<Anchor>,
+    pub(crate) bands: HashMap<NodeId, CommandBand>,
+    pub(crate) segments: std::sync::Arc<crate::geometry::HorizontalSegments>,
     pub(crate) native: Option<std::sync::Arc<crate::geometric::SourceRelations>>,
 }
 
@@ -223,13 +265,14 @@ impl SourceLayout {
             }
         }
         flow::index(projection, &mut anchors);
-        Ok(Self { labels, anchors, native: None })
+        Ok(Self { labels, anchors, ..Self::default() })
     }
 }
 
 impl Projection {
     pub(super) fn place_sources(&mut self, evidence: &CompressionEvidence, geometry: &Geometry) {
         self.sources.native = evidence.native.clone();
+        self.sources.segments = std::sync::Arc::clone(&evidence.segments);
         let mut edges = self.sources.labels.edges.len();
         for (index, node) in self.nodes.iter().enumerate() {
             let anchor = &mut self.sources.anchors[index];
@@ -243,6 +286,24 @@ impl Projection {
                 anchor.region = node.id;
             } else if let Some(parent) = node.parent {
                 self.sources.anchors[index].region = self.sources.anchors[self.indexes[&parent]].region;
+            }
+            let anchor = self.sources.anchors[index];
+            if self.options.compact && self.options.defer_visual_composition && anchor.visible_path && anchor.positional {
+                if node.native_children.len() >= 2 {
+                    if let Some(band) = command_band(self, geometry, node.id, anchor.region) {
+                        self.sources.bands.insert(node.id, band);
+                    }
+                } else if anchor.caption {
+                    // An implicit repeated title can have a second visual
+                    // location, even without a provider label relation.
+                    // Missing geometry alone does not contradict ownership.
+                    if let Some(parent) = node.parent.and_then(|id| self.node(id)) {
+                        if matches!(rules::role(parent), "button" | "menuButton" | "link" | "popUpButton")
+                            && geometry.get(&parent.id).zip(geometry.get(&node.id))
+                                .is_some_and(|(control, label)| control.intersection_area(label) == 0.0)
+                        { self.sources.labels.separate.insert(node.id); }
+                    }
+                }
             }
             edges += node.native_children.len();
         }

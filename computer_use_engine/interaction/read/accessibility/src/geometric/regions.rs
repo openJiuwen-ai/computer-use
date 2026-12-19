@@ -21,6 +21,13 @@ pub(super) struct RegionMembership {
 }
 
 impl RegionMembership {
+    pub(super) fn same_outside(&self, owner: BlockId, left: NodeId, right: NodeId) -> bool {
+        // Every partition is recorded once for all of its sources. The
+        // vectors therefore have the same order for common ancestors.
+        let paths = |id| self.by_source.get(&id).into_iter().flatten().filter(|(key, _)| *key != owner);
+        paths(left).eq(paths(right))
+    }
+
     pub(super) fn rooted_at(&self, owner: BlockId) -> bool {
         self.owners.contains(&owner)
     }

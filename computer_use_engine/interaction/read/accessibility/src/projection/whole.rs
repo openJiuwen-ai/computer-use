@@ -313,6 +313,7 @@ impl Projection {
 
 fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
     let Some(actions) = node.field("actions").and_then(Value::as_seq) else { return Ok(Vec::new()) };
+    let commands = crate::facts::provider::CommandContext::new(actions);
     let caps = rules::capabilities(node);
     let role = rules::role(node);
     let selectable = rules::truth(node, "selectable");
@@ -324,19 +325,15 @@ fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
             || action.get("target").and_then(Value::as_seq).is_some_and(|path| !path.is_empty()) {
             continue;
         }
-        let invoke = kind == "invoke" && !selectable && !crate::facts::provider::separate_invoke(action, actions)
+        let invoke = kind == "invoke" && !selectable && !commands.separate_invoke(action)
             && if caps.is_some() {
             rules::click_available(node)
         } else {
             rules::ordinary_control(node) || menu_item
         };
         let select = kind == "select" && !selectable && caps.is_none() && menu_item;
-        let show_menu = kind == "show_menu" && !selectable && rules::truth(node, "pressable")
-            && matches!(role, "popUpButton" | "menuButton" | "comboBox")
-            && (caps.is_none() || rules::click_available(node))
-            && !actions.iter().map(rules::action_kind).collect::<Result<Vec<_>>>()?.contains(&"invoke");
         let disclose = matches!(kind, "expand" | "collapse") && rules::truth(node, "expandable") && caps.is_none();
-        if invoke || select || show_menu || disclose {
+        if invoke || select || disclose {
             result.push(action.get("name").expect("validated action name").clone());
         }
     }

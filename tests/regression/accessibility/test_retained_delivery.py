@@ -61,8 +61,8 @@ def test_inline_caption_zero_width_and_unread_object_survive_the_same_delivery_a
         assert frame["targets"]["unobserved"] == [external["ref"]]
         assert external["properties"] is None
     assert first["client"] == first["full"] == first["blocks"][0] == first["retained"][0]
-    assert "Angle (DEG)" in first["client"] and "button Caret" in first["client"]
-    assert "Angle (RAD)" in update["blocks"][0] and "Caret" not in update["blocks"][0]
+    assert 'Angle [text 2: "DEG"]' in first["client"] and "button Caret" in first["client"]
+    assert 'Angle [text 2: "RAD"]' in update["blocks"][0] and "Caret" not in update["blocks"][0]
     assert "Tree: unchanged" in same["blocks"][0]
     for index, frame in enumerate((update, same)):
         assert frame["context"][0]["requires"] == [[index, 0]]

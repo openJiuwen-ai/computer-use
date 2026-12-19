@@ -509,6 +509,8 @@ fn compare_rows(
         nodes.push(ComparisonNode {
             reference: row.reference.clone(), parent: row.parent.clone(), depth: row.depth, signature, content, coverage,
             action_catalogue_complete,
+            receiver_enablement: None,
+            implicit_invocation: None,
         });
     }
     let comparison = ComparisonTree {

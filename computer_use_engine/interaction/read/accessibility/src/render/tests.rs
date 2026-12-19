@@ -739,6 +739,7 @@ fn common_role_alias_requires_exact_same_capture_evidence() {
             &projection,
             &CompressionEvidence::default(),
             &HashSet::new(),
+            &HashSet::new(),
         )
         .unwrap();
         let options = AtomOptions {
@@ -754,6 +755,25 @@ fn common_role_alias_requires_exact_same_capture_evidence() {
             if restricted { "标准窗口" } else { "standard window" }
         );
         assert_eq!(detail.destinations.len(), usize::from(!restricted));
+    }
+}
+
+#[test]
+fn a_pressable_control_keeps_its_only_named_menu_command() {
+    use crate::{numbering::NodeId, projection::Projection, wire::decode_json};
+    use super::atoms::{plan_atoms, AtomOptions};
+    let root = decode_json(br#"{"ref":"0","role":"window","children":[
+        {"ref":"1","role":"popUpButton","pressable":true,"actions":[{"name":"AXShowMenu","kind":"show_menu"}],"children":[]},
+        {"ref":"2","role":"menuButton","pressable":true,"capabilities":{"click":"available"},
+            "actions":[{"name":"show-menu","kind":"show_menu"}],"children":[]}
+    ]}"#).unwrap();
+    let ids = (0..=2).map(|id| (id.to_string(), NodeId(id))).collect();
+    let p = Projection::prepare(root, &ids, Default::default()).unwrap();
+    let a = plan_atoms(&p, &AtomOptions { compact: true, ..Default::default() }).unwrap();
+    for (id, name) in [(1, "AXShowMenu"), (2, "show-menu")] {
+        let commands = &a.atoms[&NodeId(id)].actions;
+        assert_eq!(commands.len(), 1);
+        assert_eq!((&commands[0].name[..], commands[0].source), (name, NodeId(id)));
     }
 }
 
@@ -928,6 +948,36 @@ fn visible_change(before: &str, section: RenderedSection) -> String {
     };
     let snapshot = RenderedSnapshot { parts: vec![RenderedPart::Section(section)], ..Default::default() };
     visible_delta::render(&snapshot, &delta, &plan, 0, &mut NoteBudget(0))
+}
+
+#[test]
+fn record_retries_do_not_replace_an_independent_recovery_hint() {
+    let field = SharedField { label: "Children".into(), members: vec!["3".into(), "6".into()] };
+    let line = format!("Children [elements 3, 6]: partial. Inspect subtrees: {}", field.subtree_calls());
+    let mut delta = TreeDelta::default();
+    delta.coverage_changed.insert("3".into());
+    delta.hunks = Some(crate::diff::visible::between(&[], std::slice::from_ref(&line)));
+    let plan = DeltaPlan {
+        mode: Mode::Diff, trees: Vec::new(), not_observed: HashSet::new(),
+        retained: HashSet::new(), reason: Reason::ComparedNativeScopes,
+    };
+    for extra in [None, Some("\tText: partial. Read more text."), Some("\tInspect sibling: app.element(4).read()")] {
+        let mut hints = vec!["\tChildren: partial".to_owned(), format!("\t{}", atoms::inspect_subtree("3"))];
+        hints.extend(extra.map(str::to_owned));
+        let section = RenderedSection {
+            text: line.clone(), shared: vec![(0, field.clone())],
+            retry_details: [(0, "partial".to_owned())].into_iter().collect(),
+            nodes: vec![RenderedNode {
+                reference: "3".into(), partial: true, text: format!("3 cell\n{}", hints.join("\n")), hints,
+                ..Default::default()
+            }], ..Default::default()
+        };
+        let snapshot = RenderedSnapshot { parts: vec![RenderedPart::Section(section)], ..Default::default() };
+        let actual = visible_delta::render(&snapshot, &delta, &plan, 0, &mut NoteBudget(0));
+        assert!(actual.contains(&line), "{actual}");
+        assert_eq!(actual.contains("3 cell"), extra.is_some(), "{actual}");
+        if let Some(hint) = extra { assert!(actual.contains(hint), "{actual}"); }
+    }
 }
 
 #[test]

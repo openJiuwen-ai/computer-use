@@ -127,13 +127,23 @@ pub(crate) fn same_row(items: &[LayoutItem], require_order: bool) -> bool {
 }
 
 // Finite floating coordinates ordered numerically, including negative screens.
-fn x_key(x: f64) -> u64 {
+pub(super) fn x_key(x: f64) -> u64 {
     let bits = if x == 0.0 { 0 } else { x.to_bits() };
     if x < 0.0 {
         !bits
     } else {
         bits ^ (1 << 63)
     }
+}
+
+/// In a previously certified x-order, inserting one member changes only
+/// its two incident pairs. An equal x fails the same test as a full sort.
+pub(super) fn fits_gap<T>(
+    occupied: &BTreeMap<u64, T>, bounds: &Box, rect: impl Fn(&T) -> &Box,
+) -> bool {
+    let key = x_key(bounds.x);
+    occupied.range(..key).next_back().is_none_or(|(_, left)| horizontal_pair(rect(left), bounds))
+        && occupied.range(key..).next().is_none_or(|(_, right)| horizontal_pair(bounds, rect(right)))
 }
 
 struct OpenRow<'a> {
@@ -153,11 +163,7 @@ impl<'a> OpenRow<'a> {
 
     fn distance(&self, item: &LayoutItem) -> Option<usize> {
         if !self.extent.including(&item.bounds).fits() { return None; }
-        let key = x_key(item.bounds.x);
-        let before = self.horizontal.range(..key).next_back();
-        let after = self.horizontal.range(key..).next();
-        if before.is_some_and(|(_, left)| !horizontal_pair(&left.bounds, &item.bounds))
-            || after.is_some_and(|(_, right)| !horizontal_pair(&item.bounds,&right.bounds)) { return None; }
+        if !fits_gap(&self.horizontal, &item.bounds, |item| &item.bounds) { return None; }
         let mid = self.centers.len()/2;
         let center = (self.centers[mid] + self.centers[(self.centers.len()-1)/2]) / 2.0;
         Some(super::decision::residual((item.bounds.center().1 - center).abs() / item.bounds.height))

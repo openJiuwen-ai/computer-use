@@ -11,7 +11,7 @@ pub(crate) mod reports;
 mod text;
 
 pub(crate) use index::field_status_details;
-pub(crate) use macos::hover_action_in_details;
+pub(crate) use macos::{empty_action_envelope, hover_action_in_details};
 
 use std::collections::{HashMap, HashSet};
 

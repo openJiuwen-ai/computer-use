@@ -87,9 +87,9 @@ fn capture<'a>(
         // Match the final delivered spelling. A row edited after layout
         // falls back to its own exact fingerprint.
         control_signatures(section, offset, controls);
-        if !section.alignment_keys.is_empty() {
+        if !section.comparison_keys.is_empty() {
             for line in &mut fingerprints[offset..] {
-                if let Some(plain) = section.alignment_keys.get(line) {
+                if let Some(plain) = section.comparison_keys.get(line) {
                     line.clone_from(plain);
                 }
             }
@@ -268,7 +268,13 @@ pub(crate) fn between(before: &[String], after: &[String]) -> Vec<Hunk> {
 use crate::{
     capture::PreparedCapture,
     delivery_budget::DeliveryBudget,
-    diff::{ComparisonNode, ComparisonTree, CurrentTree, DisplayOptions, InvalidPreparedComparison, Scope, Signatures},
+    diff::{
+        ComparisonNode, ComparisonTree, CurrentTree, DisplayOptions, InvalidPreparedComparison, ReceiverEnablement,
+        Scope, Signatures,
+    },
+    facts::reports::SourceReport,
+    projection::ProjectionNode,
+    render::lines::Enablement,
     value::Value,
 };
 
@@ -406,6 +412,75 @@ pub(super) fn declaration_changes(
     }).collect()
 }
 
+// A clickable label or an interactive cell need not be a conventional
+// control. Reuse the source's interaction evidence, which excludes plain
+// positioning actions. Explicit, conflicting and partial states have text.
+fn receiver_enablement(
+    node: &ProjectionNode,
+    displayed: Enablement,
+    report: &SourceReport,
+) -> Option<ReceiverEnablement> {
+    if displayed != Enablement::Other || !report.observed || !report.interaction {
+        return None;
+    }
+    if node.field("enabledReport").is_some() {
+        return Some(ReceiverEnablement::Explicit);
+    }
+    match node.field("enabled") {
+        Some(Value::Bool(false)) => Some(ReceiverEnablement::Explicit),
+        Some(Value::Bool(true)) => Some(ReceiverEnablement::Enabled),
+        None => Some(ReceiverEnablement::Unreported),
+        _ => None,
+    }
+}
+
+const DISABLED_CATALOGUE: &str = "disabled:";
+
+/// Compare facts still available through details. Repeating the same
+/// report or changing its order does not change the set of commands.
+/// Even the empty set needs a fingerprint to detect the first addition.
+fn action_signature(
+    node: &ProjectionNode, report: &SourceReport, compact: bool, omitted: Option<&[u8; 32]>,
+) -> String {
+    use crate::render::lines::{disabled_catalogue, suppressed_self_command};
+
+    if !compact || !report.observed || report.catalogue != crate::facts::reports::Catalogue::Complete
+        || !disabled_catalogue(node)
+    {
+        return omitted.map_or_else(String::new, |digest| hex(*digest));
+    }
+    let mut commands = std::collections::BTreeSet::new();
+    for action in node.field("actions").and_then(Value::as_seq).unwrap_or_default() {
+        if suppressed_self_command(action) {
+            commands.insert(["name", "kind", "description"].map(|key| {
+                action.get(key).and_then(Value::as_str).unwrap_or_default()
+            }));
+        }
+    }
+    let mut digest = Sha256::new();
+    digest.update([u8::from(omitted.is_some())]);
+    if let Some(tail) = omitted {
+        digest.update(tail);
+    }
+    for entry in commands.into_iter().flatten() {
+        digest.update((entry.len() as u64).to_be_bytes());
+        digest.update(entry.as_bytes());
+    }
+    format!("{DISABLED_CATALOGUE}{}", hex(digest.finalize().into()))
+}
+
+pub(super) fn action_change(prior: &str, current: &str) -> Option<super::ActionChange> {
+    if prior == current || prior.is_empty() || current.is_empty() {
+        return None;
+    }
+    match (prior.starts_with(DISABLED_CATALOGUE), current.starts_with(DISABLED_CATALOGUE)) {
+        (true, true) => Some(super::ActionChange::Disabled),
+        (false, false) => Some(super::ActionChange::AdditionalNames),
+        // A change in display policy does not demonstrate a change in commands.
+        _ => None,
+    }
+}
+
 pub(crate) fn prepare(
     captured: &PreparedCapture,
     scope: Scope,
@@ -471,15 +546,25 @@ pub(crate) fn prepare(
             let (_, _, coverage) = Signatures::default().capture(&fields);
             tree.nodes.push(ComparisonNode {
                 reference: reference.clone(),
+                receiver_enablement: receiver_enablement(
+                    node, printed.enablement, &captured.capture.reports[node.id.0],
+                ),
+                implicit_invocation: if printed.implicit_invocation && captured.options.compact {
+                    super::Invocation::capture(node, &captured.capture.reports[node.id.0])
+                } else { None },
                 depth: indent,
                 parent: None,
                 // Keep the addressable command tail separate from the
                 // optional proof that a visible row member has not changed.
-                signature: printed.omitted_action_keys.as_deref().map_or_else(String::new, |digest| hex(*digest)),
-                // A private icon has no line of its own. Keep a typed digest
-                // separate from row-control fingerprints and command tails.
+                signature: action_signature(node, &captured.capture.reports[node.id.0],
+                    captured.options.compact, printed.omitted_action_keys.as_deref()),
+                // Keep a tag for facts without a line of their own. It is
+                // part of the detached proof, never the old value itself.
                 content: match section.decorations.get(reference) {
                     Some((owner, glyph)) => format!("icon:{}", key(&format!("{owner}/{glyph}"))),
+                    None if section.empty_values.contains(reference) => {
+                        format!("empty:{}", controls.remove(reference.as_str()).unwrap_or_default())
+                    }
                     None => controls.remove(reference.as_str()).unwrap_or_default(),
                 },
                 action_catalogue_complete: node

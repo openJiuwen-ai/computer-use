@@ -327,6 +327,7 @@ impl ReadCapture {
         let mut evidence = CompressionEvidence::capture(&self.snapshot, semantic, ids)?;
         evidence.reports = Arc::clone(&self.reports);
         evidence.spatial = Arc::clone(&self.bounds().status);
+        evidence.segments = Arc::clone(&self.bounds().segments);
         self.work.capture("native_relation_builds");
         evidence.native = Some(Arc::new(crate::geometric::SourceRelations::capture(&self.snapshot)));
         let evidence = Arc::new(evidence);

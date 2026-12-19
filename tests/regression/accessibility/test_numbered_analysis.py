@@ -84,7 +84,7 @@ def test_relabel_does_not_mutate_live_captures_or_bind_visible_numbers_inside_ti
     snapshots = [numbered(cap, offset) for offset in (8, 9, 99)]
     prepared = [prepare(snap) for snap in snapshots]
     for offset, snap, (view, text) in zip((8, 9, 99), snapshots, prepared, strict=True):
-        assert f"{offset + 1} button element 9 (DEG)" in text
+        assert f'{offset + 1} button element 9 [text {offset + 2}: "DEG"]' in text
         assert DisplayDocument.tree(view).text == text
         assert "DEG" in snap.numbered.element_details(str(offset + 2), [])
         assert snap.numbered.refs == snap.refs
@@ -287,7 +287,7 @@ def test_a_new_capture_with_the_same_session_and_observation_id_cannot_reuse_a_v
     new = traced_capture(native_read, button_frame("RAD"))
     first, text = prepare(numbered(old))
     assert old.id == new.id and old.session == new.session
-    assert "(DEG)" in text and "(RAD)" in prepare(numbered(new))[1]
+    assert '[text 2: "DEG"]' in text and '[text 2: "RAD"]' in prepare(numbered(new))[1]
     assert DisplayDocument.tree(first).text == text
     for cap in (old, new):
         counts = cap.read_work()

@@ -30,7 +30,7 @@ impl<'a> Writer<'a> {
             || self.group_parents.contains(&key)
             || self.options.notes_only.contains(&id) || self.options.declarations.contains_key(&key)
             || !atom.declarations.is_empty() || atom.coverage.unexpanded_menu || !coverage_lines(atom).is_empty()
-            || style.glyph.is_some() || style.outside_window || !style.visual_row.is_empty()
+            || style.toggle.is_some() || style.outside_window || !style.visual_row.is_empty()
             || self.reading_endpoints.contains(&id)
         {
             return None;
@@ -40,7 +40,7 @@ impl<'a> Writer<'a> {
 
     // Use a confirmed local menu only to keep the native parent and its text
     // together. Each target keeps its own states and action catalogue.
-    fn has_local_menu(&self, atom: &Atom) -> bool {
+    fn has_menu(&self, atom: &Atom) -> bool {
         let [command] = atom.actions.as_slice() else { return false };
         let style = self.style(atom.id);
         self.atoms.captured_details && command.source == atom.id && command.reference == atom.reference
@@ -48,7 +48,10 @@ impl<'a> Writer<'a> {
             && command.name == "AXShowMenu" && command.record.text("kind") == Some("show_menu")
             && !command.record.false_flag("available") && command.record.seq("target").is_empty()
             && !style.note_actions.contains(&command.catalogue_index)
-            && !style.omit_actions.contains(&command.catalogue_index)
+    }
+
+    fn has_local_menu(&self, atom: &Atom) -> bool {
+        self.has_menu(atom) && self.style(atom.id).omit_actions.is_empty()
     }
 
     fn text_path(&self, owner: NodeId, key: BlockId, retained: &HashSet<BlockId>) -> Option<TextPath> {
@@ -99,10 +102,10 @@ impl<'a> Writer<'a> {
         // its owner even when the controls' own fields fill the line.
         let line = self.inline_path(&groups, text, marker, disabled_parent)
             .filter(|s| marker || width::width(s) <= width::RECORD_COLUMNS);
-        // A long menu label or a command exception still belongs under its
-        // own menu parent. Leave unrelated ordered runs intact.
-        if line.is_none() && !disabled_parent && (groups.len() != 1 || !detached || marker
-            || [groups[0], text].iter().all(|a| !self.has_local_menu(a)))
+        // A long label or a command exception still belongs under its
+        // own parent. A shared command changes its spelling, not this edge.
+        if line.is_none() && !disabled_parent && (groups.len() != 1 || !detached
+            || [groups[0], text].iter().all(|a| !self.has_menu(a)))
         {
             return None;
         }
@@ -123,7 +126,9 @@ impl<'a> Writer<'a> {
             let disabled = disabled_parent && self.disabled_text_source(text);
             let menus = group.slots.is_empty() && text.slots.len() == 1
                 && group.states == text.states && (text.states.is_empty() || text.states == ["collapsed"])
-                && self.has_local_menu(group) && self.has_local_menu(text);
+                // A declaration changes where the command is printed, not
+                // the proven parent-to-child association or its reading order.
+                && self.has_menu(group) && self.has_menu(text);
             let (mut line, lines) = if disabled {
                 let mut style = self.style(text.id);
                 style.omit_states = true;
@@ -195,6 +200,53 @@ impl<'a> Writer<'a> {
         paths
     }
 
+    /// Keep two measured literals on the same line. A verified unplaced
+    /// prefix follows them, still under its owner. No caller-supplied text
+    /// is cut or parsed and every source keeps its own comparison record.
+    fn caption_lines(
+        &self, block: &Block, paths: &HashMap<BlockId, Option<TextPath>>,
+    ) -> Option<Vec<String>> {
+        let owner = block.primary_ref?;
+        let &[left, right] = self.plan.footprints.text_columns.get(&owner)?;
+        let key = self.plan.source_block(owner)?;
+        let shared = self.options.sharing?.by_block.get(&key)?;
+        let [group] = shared.actions.as_slice() else { return None };
+        let n = if shared.unplaced_prefix.is_some() { 3 } else { 2 };
+        if !(n..=n * 2).contains(&block.children.len()) || block.children.len() != paths.len()
+            || group.refs.len() != 1 + n * 2 || group.refs.first() != Some(&owner)
+            || self.projection.node(owner)?.native_children.len() != n
+        { return None; }
+        let mut items = block.children.iter().filter_map(|key| paths.get(key)?.as_ref());
+        let prefix = if let Some(pair) = shared.unplaced_prefix {
+            let item = items.next()?;
+            if item.ids != pair || group.refs[1..3] != pair { return None; }
+            Some(item.line.as_ref()?)
+        } else { None };
+        let mut columns = Vec::with_capacity(2);
+        let paired = &group.refs[group.refs.len() - 4..];
+        for (id, members) in [left, right].into_iter().zip(paired.chunks_exact(2)) {
+            let item = items.next()?;
+            let &[holder, text] = members else { return None };
+            let caption = self.atoms.atoms.get(&text)?;
+            let [slot] = caption.slots.as_slice() else { return None };
+            if item.ids != members || id != text || !caption.states.is_empty()
+                || !self.atoms.atoms.get(&holder)?.states.is_empty()
+                || slot.key != "value" || slot.has_preview() || slot.value.as_str()?.contains(['|', '\t', '\r', '\n', '\u{200b}'])
+            { return None; }
+            columns.push(item.line.as_deref()?);
+        }
+        if items.next().is_some() { return None; }
+        let mut lines = if columns.iter().map(|line| width::width(line)).sum::<usize>() + 3 <= width::RECORD_COLUMNS {
+            vec![columns.join(" | ")]
+        } else if prefix.is_some() {
+            columns.into_iter().map(str::to_owned).collect()
+        } else {
+            return None;
+        };
+        lines.extend(prefix.cloned());
+        Some(lines)
+    }
+
     // Only a verified, single display child can reuse the literal on its
     // parent. A nearby control with an equal name is not a labelling relation.
     fn same_text_child(&self, block: &Block, depth: usize, line: usize) -> Option<(NodeId, String)> {
@@ -249,6 +301,7 @@ impl<'a> Writer<'a> {
     pub(super) fn schedule_text_paths(
         &mut self, block: &'a Block, depth: usize, context: &LayoutContext, owner_line: Option<usize>,
     ) -> Result<()> {
+        if self.write_fixed_pair(block, depth, context)? { return Ok(()); }
         if let Some(line) = owner_line {
             if let Some((child, joined)) = self.same_text_child(block, depth, line) {
                 self.remember(child, depth, context, None)?;
@@ -258,6 +311,20 @@ impl<'a> Writer<'a> {
             }
         }
         let mut paths = self.text_paths(block);
+        if !paths.is_empty() {
+            if let Some(lines) = self.caption_lines(block, &paths) {
+                for key in &block.children {
+                    if let Some(Some(item)) = paths.get(key) {
+                        for (level, &id) in item.ids.iter().enumerate() {
+                            self.remember(id, depth + level, context, None)?;
+                        }
+                    }
+                }
+                let indent = "\t".repeat(depth);
+                self.lines.extend(lines.into_iter().map(|line| format!("{indent}{line}")));
+                return Ok(());
+            }
+        }
         let mut children = block.children.as_slice();
         if let Some(line) = owner_line {
             while let Some((&first, rest)) = children.split_first() {

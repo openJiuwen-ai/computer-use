@@ -126,7 +126,7 @@ def test_coordinate_names_stay_with_their_editable_values(native_read):
     ref = snap.aliases["r1c1"]
     cells = text.splitlines()
     item = next(i for i, line in enumerate(cells) if "Cedar" in line)
-    assert f"Amount: {ref} (replace-only) Amount Record 1, Value: 23" in cells[item + 1]
+    assert f"Amount: {ref} (supports text replacement) Amount Record 1, Value: 23" in cells[item + 1]
     assert "Amount Record 1" in snap.numbered.element_details(ref, [])
     field(raw, "r1c1", "Name", "Amount Record 1 held")
     after = editable(native_read, raw)
@@ -149,10 +149,9 @@ def test_row_exceptions_leave_and_rejoin_only_their_own_catalogue(native_read, k
         assert f"Secondary Actions [elements {refs[0]}, {refs[-1]}]" in text
         row = next(line for line in text.splitlines() if "Record 1" in line)
         assert middle in row
-        if complete:
-            assert all(key in row for key in keys)
-        else:
-            assert f"more action details (details: element {middle})" in row
+        # An incomplete catalogue can still report specific native keys.
+        assert all(key in row for key in keys)
+        if not complete:
             assert "Action list: incomplete" in row
             assert all(key in changed[0].numbered.element_details(middle, []) for key in keys)
         assert ("SelectionItem.RemoveFromSelection" in row) == ("SelectionItem.RemoveFromSelection" in keys)

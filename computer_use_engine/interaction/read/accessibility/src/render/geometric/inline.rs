@@ -19,7 +19,7 @@ struct Grid<'a> {
     numbered_rows: Option<usize>,
     short: HashSet<BlockId>,
     matrix: Vec<Vec<String>>,
-    formatted: HashMap<BlockId, String>,
+    formatted: HashMap<BlockId, Vec<String>>,
     annotations: HashMap<BlockId, Vec<String>>,
 }
 
@@ -55,6 +55,30 @@ fn numbered_row(
 }
 
 impl<'a> Grid<'a> {
+    /// Each line of a long grid row must make sense in a later one-cell
+    /// update. Use the planned slots, never split a quoted caption on '|'.
+    fn long_row(row: &GridRow, number: usize, numbered: Option<&str>) -> Option<Vec<String>> {
+        if row.placed.len() < 2 || row.placed.iter().any(|(_, text)| text.is_empty()) {
+            return None;
+        }
+        // Do not turn a keypad or a short values row into a column
+        // listing because one member has an extra state or a longer hint.
+        let limit = super::width::RECORD_COLUMNS;
+        let mut width = (row.placed.len() - 1) * " | ".len();
+        let mut long = 0;
+        for (_, text) in &row.placed {
+            let columns = super::width::width(text);
+            width += columns;
+            if columns > limit { long = 2; }
+            else if columns > limit / 3 { long += 1; }
+        }
+        if long < 2 || numbered.map_or(width, super::width::width) <= limit { return None; }
+        Some(row.placed.iter().map(|(slot, text)| match slot {
+            Some(column) => format!("Row {number}, Column {}: {text}", column + 1),
+            None => format!("Row {number} (column unknown): {text}"),
+        }).collect())
+    }
+
     // The role is already shared above this grid. Keep the field on each
     // physical row so a diff can stand on its own. An exceptional cell only
     // affects its row. Reading-order fragments keep the original local form.
@@ -91,14 +115,32 @@ impl<'a> Grid<'a> {
         Some(line)
     }
 
-    fn save_row(&mut self, row: GridRow<'a>, writer: &Writer) {
+    fn save_row(&mut self, row: GridRow<'a>, writer: &mut Writer) {
         if writer.flow.enabled { self.row_ends.push(writer.order.len()); }
-        if let Some(number) = &mut self.numbered_rows {
-            let line = numbered_row(&row.placed, !row.block.column_spans.is_empty(), number);
-            self.formatted.insert(row.id, line);
+        let numbered = self.numbered_rows.as_mut().map(|number| {
+            numbered_row(&row.placed, !row.block.column_spans.is_empty(), number)
+        });
+        let number = self.numbered_rows.unwrap_or(self.next_row);
+        let lines = writer.projection.options.compact.then(|| Self::long_row(&row, number, numbered.as_deref())).flatten();
+        if let Some(lines) = lines {
+            self.formatted.insert(row.id, lines);
+        } else if let Some(line) = numbered {
+            self.formatted.insert(row.id, vec![line]);
         } else if let Some(line) = self.value_row(&row, writer) {
-            self.formatted.insert(row.id, line);
+            self.formatted.insert(row.id, vec![line]);
+        } else if let Some((line, controls)) = writer.key_row(&row) {
+            self.formatted.insert(row.id, vec![line.clone()]);
+            writer.record_fields.push((line, controls));
         } else {
+            // Never assign a column to a spanning or displaced source.
+            // A later edit or padding also cancels the exact row match.
+            if row.trailing.is_empty() && row.block.column_spans.is_empty()
+                && row.placed.iter().enumerate().all(|(i, (slot, _))| *slot == Some(i))
+            {
+                if let Some(controls) = writer.independent_controls(row.block, &row.cells) {
+                    writer.record_fields.push((row.cells.join(" | "), controls));
+                }
+            }
             self.matrix.push(row.cells);
         }
         self.annotations.insert(row.id, row.trailing);
@@ -125,16 +167,16 @@ impl<'a> Grid<'a> {
         }
         let indent = "\t".repeat(self.depth);
         let mut ordinary = compact_grid(
-            &self.matrix, &self.block.column_alignments, &indent, &mut writer.alignment_keys,
+            &self.matrix, &self.block.column_alignments, &indent, &mut writer.comparison_keys,
         )?.into_iter();
         for (i, id) in self.block.children.iter().enumerate() {
             let start = writer.lines.len();
-            let row = self
-                .formatted
-                .remove(id)
-                .or_else(|| ordinary.next())
-                .ok_or(TextError::Invalid("geometric grid row"))?;
-            writer.lines.push(format!("{indent}{row}"));
+            if let Some(lines) = self.formatted.remove(id) {
+                writer.lines.extend(lines.into_iter().map(|line| format!("{indent}{line}")));
+            } else {
+                let row = ordinary.next().ok_or(TextError::Invalid("geometric grid row"))?;
+                writer.lines.push(format!("{indent}{row}"));
+            }
             writer
                 .lines
                 .extend(self.annotations.remove(id).unwrap_or_default());
@@ -201,9 +243,72 @@ impl<'a> Grid<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn independent_controls(&self, block: &Block, cells: &[String]) -> Option<super::RecordContext> {
-        if !self.projection.options.compact || block.layout != "visual-row" || cells.len() < 8
+    fn key_row(&self, row: &GridRow) -> Option<(String, super::RecordContext)> {
+        if !row.trailing.is_empty() || !row.block.column_spans.is_empty() || !self.has_key_face(row.block) {
+            return None;
+        }
+        // A shorter last row can start under the second column. Printing
+        // a leading separator looks like an empty command. State only the
+        // confirmed positions and keep them attached to the correct key.
+        let sparse;
+        let cells = if row.placed.len() == row.cells.len() {
+            &row.cells
+        } else {
+            sparse = row.placed.iter().map(|(column, text)| Some(format!("Column {}: {text}", column.as_ref()? + 1)))
+                .collect::<Option<Vec<_>>>()?;
+            &sparse
+        };
+        let controls = self.independent_controls(row.block, cells)?;
+        Some((cells.join(" | "), controls))
+    }
+
+    fn has_key_face(&self, block: &Block) -> bool {
+        block.children.iter().any(|&key| self.plan.block(key).is_some_and(|c| c.layout == "control-unit"))
+    }
+
+    fn single_control(&self, key: BlockId) -> Option<&'a super::Atom> {
+        if let Some(atom) = self.ordered_leaf(key) { return Some(atom); }
+        let block = self.plan.block(key)?;
+        if block.layout != "control-unit" { return None; }
+        let field = self.options.fields?.get(key)?;
+        if field.members.iter().any(|member| !matches!(member.mode,
+            super::MemberMode::DisplayText | super::MemberMode::RepeatedCaption | super::MemberMode::Decoration
+        )) { return None; }
+        self.atoms.atoms.get(&field.target)
+    }
+
+    // A row tells us which independent commands are adjacent. It does not
+    // require the reader to match several long action lists to labels on
+    // the same line. Keep the original order and the same indent. Grids,
+    // mixed label/field rows and cells with their own notes stay together.
+    fn separate_choices(&self, block: &Block, cells: &[String]) -> bool {
+        if !self.projection.options.compact || block.layout != "visual-row" || cells.len() < 2
             || block.children.len() != cells.len()
+        { return false; }
+        if self.has_key_face(block) {
+            return cells.iter().map(|cell| super::width::width(cell)).sum::<usize>() + (cells.len() - 1) * 3
+                > super::width::RECORD_COLUMNS || block.children.iter().any(|&key| self.single_control(key).is_none());
+        }
+        let mut choices = true;
+        let mut menus = true;
+        for &key in &block.children {
+            let Some(child) = self.plan.block(key) else { return false };
+            let Some(id) = child.primary_ref else { return false };
+            if child.layout != "tree" || child.source_refs != [id] || !child.children.is_empty() { return false; }
+            choices &= self.atoms.demand.radio_choices.contains(&id);
+            menus &= self.projection.node(id).is_some_and(|node|
+                matches!(super::super::lines::role(node), "popUpButton" | "menuButton"));
+            if !choices && !menus { return false; }
+        }
+        cells.iter().map(|cell| super::width::width(cell)).sum::<usize>()
+            + (cells.len() - 1) * " | ".len() > super::width::RECORD_COLUMNS
+    }
+
+    fn independent_controls(&self, block: &Block, cells: &[String]) -> Option<super::RecordContext> {
+        if !self.projection.options.compact || block.layout != "visual-row" || cells.len() < 2
+            || block.children.len() != cells.len()
+            || cells.len() < 8 && !self.has_key_face(block) && !block.children.iter().any(|&key| self.plan.block(key)
+                .and_then(|b| b.primary_ref).is_some_and(|id| self.atoms.demand.incidental_empty_values.contains(&id)))
         {
             return None;
         }
@@ -212,7 +317,7 @@ impl<'a> Writer<'a> {
         let mut spans = Vec::with_capacity(cells.len());
         let mut start = 0;
         for (&key, cell) in block.children.iter().zip(cells) {
-            let item = self.ordered_leaf(key)?;
+            let item = self.single_control(key)?;
             if !self.local_control_role(item.id) { return None; }
             let end = start + cell.len();
             spans.push((item.reference.clone(), start..end));
@@ -231,6 +336,11 @@ impl<'a> Writer<'a> {
     ) -> Result<()> {
         let Some(&child) = block.children.get(cells.len()) else {
             cells.retain(|cell| !cell.is_empty());
+            if trailing.is_empty() && self.separate_choices(block, &cells) {
+                let indent = "\t".repeat(depth);
+                self.lines.extend(cells.into_iter().map(|cell| format!("{indent}{cell}")));
+                return Ok(());
+            }
             if !cells.is_empty() {
                 let row = cells.join(" | ");
                 if trailing.is_empty() {
@@ -283,7 +393,7 @@ impl<'a> Writer<'a> {
         if header.text.len() >= title.len() + fields.len() * "text-input".len() {
             return Ok(title);
         }
-        self.grid_input_states.extend(fields);
+        self.shared_state_indices.extend(fields);
         let line = header.text.clone();
         self.local_declarations.push(header);
         Ok(line)
@@ -339,7 +449,7 @@ impl<'a> Writer<'a> {
                 .block(group[0].0)?
                 .primary_ref
                 .expect("atomic grid member");
-            let prefix = self.atom_role(source)?;
+            let prefix = self.shared_role(source)?;
             let refs = super::reference_set(group.iter().map(|(_, r)| *r))?;
             let heading = format!("Elements {refs} [{prefix}]");
             if heading.len() < (prefix.len() + 1) * group.len() {

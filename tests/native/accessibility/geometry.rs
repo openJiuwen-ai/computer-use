@@ -1,6 +1,36 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
     #[test]
+    fn horizontal_evidence_survives_transform_without_entering_the_layout() {
+        let capture = json(r#"{
+            "coordinate_spaces":{
+                "s":{"y_direction":"up"},
+                "flipped":{"y_direction":"down","parent":"s","to_parent":[-2,0,0,3,40,2]},
+                "rotated":{"y_direction":"down","parent":"s","to_parent":[0,1,-1,0,0,0]},
+                "cycle":{"y_direction":"down","parent":"cycle","to_parent":[1,0,0,1,0,0]}
+            },
+            "issues":[{"path":["nodes","broken","geometry","bounds"],"state":"partial"}],
+            "nodes":{
+                "flat":{"geometry":{"bounds":{"space":"flipped","x":4,"y":5,"width":6,"height":0}}},
+                "missing":{"geometry":{"bounds":{"space":"s","x":4,"y":5,"width":6}}},
+                "rotated":{"geometry":{"bounds":{"space":"rotated","x":4,"y":5,"width":6,"height":0}}},
+                "broken":{"geometry":{"bounds":{"space":"s","x":4,"y":5,"width":6,"height":0}}},
+                "point":{"geometry":{"bounds":{"space":"s","x":4,"y":5,"width":0,"height":0}}},
+                "invalid":{"geometry":{"bounds":{"space":"s","x":4,"y":5,"width":6,"height":0,"valid":false}}},
+                "cycle":{"geometry":{"bounds":{"space":"cycle","x":4,"y":5,"width":6,"height":0}}},
+                "hidden":{"geometry":{"bounds":{"space":"s","x":4,"y":5,"width":6,"height":0}},"states":{"offscreen":true}}
+            }
+        }"#);
+        let index = collect_bounds(&capture);
+        assert!(index.layout.is_empty() && index.excluded.is_empty());
+        assert_eq!(index.status[0].shape, Shape::ZeroHeight);
+        assert_eq!(index.status[0].conversion, Conversion::NoArea);
+        assert_eq!(index.segments.get(NodeId(0)),
+            Some(&Box { space: "s".into(), x: 20., y: -17., width: 12., height: 0. }));
+        assert!((1..8).all(|n| index.segments.get(NodeId(n)).is_none()));
+    }
+
+    #[test]
     fn geometry_keeps_original_shape_separate_from_conversion_and_visibility() {
         let capture = json(r#"{
             "coordinate_spaces":{

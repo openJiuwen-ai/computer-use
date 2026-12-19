@@ -12,7 +12,7 @@ use super::super::content::readable::{ReadableHeading, ReadablePlan};
 use super::super::content::{FieldContentPlan, FieldPresentation, MemberMode};
 use super::super::delivery_budget::DeliveryBudget;
 use super::super::disclosure::{
-    coverage::CoveragePlan, groups::GroupDisclosurePlan, DisclosurePlan,
+    coverage::{CoveragePlan, Inspection}, groups::GroupDisclosurePlan, DisclosurePlan,
 };
 use super::super::geometric::{Block, BlockId, GeometricPlan};
 use super::super::numbering::NodeId;
@@ -25,10 +25,16 @@ use super::lines::{reference_set, text_items, Fields};
 use super::{RecordContext, RenderedNode, RenderedSection, SharedField, SharedFields, TextError};
 
 mod collections;
+mod flat_cells;
 pub(crate) mod groups;
 mod inline;
+mod layers;
 mod native_items;
+mod offscreen;
+mod path_prefixes;
 mod reading;
+mod record_menus;
+mod record_reports;
 mod text_paths;
 mod visual_records;
 mod traversal;
@@ -54,6 +60,7 @@ pub(super) fn inline_parent(line: &str) -> Option<&str> {
 struct Declaration {
     text: String,
     field: SharedField,
+    retry_detail: Option<String>,
 }
 
 impl Declaration {
@@ -67,22 +74,34 @@ impl Declaration {
         Ok(Self {
             text: render(&refs),
             field: SharedField { label: label.to_owned(), members },
+            retry_detail: None,
         })
     }
 
     fn field(atoms: &AtomPlan, ids: &[NodeId], label: &str, value: &str) -> Result<Self> {
         Self::new(atoms, ids, label, |refs| super::shared_declaration(label, refs, value))
     }
+
+    fn menu(atoms: &AtomPlan, ids: &[NodeId], action: &super::atoms::Action) -> Result<Self> {
+        let label = super::atoms::direct_action_label(atoms.captured_details, [action]);
+        Self::new(atoms, ids, label, |refs| format!("Elements {refs} each have {label}: {}", field(&action.name)))
+    }
 }
 
 // Layout can consume temporary lines or move them after initial emission.
 // Only the final, visible declarations participate in a delivered comparison.
-fn visible_fields<'a>(body: &str, declarations: impl Iterator<Item = &'a Declaration>) -> SharedFields {
-    let mut fields: HashMap<_, _> = declarations.map(|d| (d.text.as_str(), &d.field)).collect();
-    if fields.is_empty() { return Vec::new(); }
-    body.lines().enumerate().filter_map(|(index, text)| {
-        fields.remove(text.trim_start_matches('\t')).map(|field| (index, field.clone()))
-    }).collect()
+fn visible_fields<'a>(
+    body: &str, declarations: impl Iterator<Item = &'a Declaration>,
+) -> (SharedFields, HashMap<usize, String>) {
+    let mut fields: HashMap<_, _> = declarations.map(|d| (d.text.as_str(), d)).collect();
+    let mut retries = HashMap::new();
+    if fields.is_empty() { return (Vec::new(), retries); }
+    let visible = body.lines().enumerate().filter_map(|(index, text)| {
+        let declaration = fields.remove(text.trim_start_matches('\t'))?;
+        if let Some(detail) = &declaration.retry_detail { retries.insert(index, detail.clone()); }
+        Some((index, declaration.field.clone()))
+    }).collect();
+    (visible, retries)
 }
 
 // Check final visibility as well as source equality. A note, nested
@@ -136,6 +155,8 @@ pub(crate) struct WriterOptions<'a> {
     pub(crate) fields: Option<&'a FieldContentPlan>,
     pub(crate) headings: Option<&'a ReadablePlan>,
     declarations: HashMap<BlockId, Vec<Declaration>>,
+    sharing: Option<&'a SharingPlan>,
+    coverage_headings: HashMap<BlockId, String>,
     pub(crate) grid_columns: HashMap<BlockId, usize>,
     pub(crate) card_rows: HashSet<BlockId>,
 }
@@ -169,7 +190,7 @@ impl<'a> WriterOptions<'a> {
                 options.styles.insert(
                     *id,
                     AtomStyle {
-                        glyph: style.glyph,
+                        toggle: style.toggle,
                         note_slots: &style.note_slots,
                         block_slots: &style.block_slots,
                         note_actions: &style.note_actions,
@@ -201,7 +222,27 @@ impl<'a> WriterOptions<'a> {
             for (block, groups) in &coverage.by_block {
                 let statements = options.declarations.entry(*block).or_default();
                 for group in groups {
-                    statements.push(Declaration::field(atoms, &group.refs, "Children", &group.detail)?);
+                    let mut declaration = Declaration::field(atoms, &group.refs, "Children", &group.detail)?;
+                    if group.inspection != Inspection::None {
+                        declaration.retry_detail = Some(group.detail.clone());
+                        if group.inspection == Inspection::Row {
+                            let calls = declaration.field.subtree_calls();
+                            declaration.text.push_str(&format!(". Inspect subtrees: {calls}"));
+                        } else {
+                            // A single concrete example belongs to the whole range.
+                            // Moving its boundary leaves existing per-row hints stable.
+                            declaration.text = declaration.field.subtree_targets();
+                            if let Inspection::First { start, end, columns } = &group.inspection {
+                                let labels = columns.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                                let example = super::atoms::subtree_call(&declaration.field.members[0]);
+                                options.coverage_headings.insert(*block, format!(
+                                    "Children in rows {start}–{end}, columns {labels}: {}. Inspect by element number, e.g. {example}",
+                                    group.detail,
+                                ));
+                            }
+                        }
+                    }
+                    statements.push(declaration);
                 }
             }
         }
@@ -232,10 +273,11 @@ impl<'a> WriterOptions<'a> {
         mut self,
         plan: &GeometricPlan,
         atoms: &AtomPlan,
-        sharing: Option<&SharingPlan>,
+        sharing: Option<&'a SharingPlan>,
         slices: Option<&'a TextSliceDocument>,
     ) -> Result<Self> {
         self.slices = slices;
+        self.sharing = sharing;
         let Some(sharing) = sharing else {
             return Ok(self);
         };
@@ -265,6 +307,28 @@ impl<'a> WriterOptions<'a> {
             };
             let mut statements = Vec::new();
             for group in &groups.actions {
+                // A measured marker area already has the exact receivers
+                // of a common command list. Share only this positive pair
+                // when every member reports it. Exceptions, including
+                // missing capabilities, keep their own description.
+                if group.refs.len() >= 3 && group.refs.iter().all(|id| {
+                    atoms.atoms.get(id).is_some_and(|a| {
+                        a.parent.is_some_and(|p| plan.footprints.marker_areas.contains(&p))
+                            && a.states.iter().any(|s| s == "clickable")
+                            && a.states.iter().any(|s| s == "focusable")
+                    })
+                }) {
+                    statements.push(Declaration::field(atoms, &group.refs, "Capabilities", "clickable, focusable")?);
+                    for &id in &group.refs {
+                        self.styles.entry(id).or_default().shared_marker_input = true;
+                    }
+                }
+                if let [menu] = group.actions.as_slice() {
+                    if super::atoms::plain_menu(menu) {
+                        statements.push(Declaration::menu(atoms, &group.refs, menu)?);
+                        continue;
+                    }
+                }
                 if let Some(names) = crate::sharing::collection_command_keys(&group.actions) {
                     statements.push(table_field(&group.refs, "Actions", &names.join(", "))?);
                     continue;
@@ -282,6 +346,29 @@ impl<'a> WriterOptions<'a> {
                     })
                     .collect();
                 statements.push(Declaration::field(atoms, &group.refs, "Secondary Actions", &labels.join(", "))?);
+                // Reuse the certified command group, including its region and
+                // exact receiver set. Never infer editability from a peer.
+                // Selection, focus and any restriction stay on their own row.
+                if group.refs.len() >= 3
+                    && group.actions.iter().any(|a| a.record.get("kind").and_then(|v| v.as_str()) == Some("select"))
+                    && group.refs.iter().all(|id| atoms.atoms.get(id).is_some_and(|atom| {
+                        !atom.coverage.partial() && !atom.coverage.observation_only
+                            && atom.states.iter().any(|s| matches!(s.as_str(), "selectable" | "selected"))
+                            && atom.states.iter().any(|s| s == super::lines::TEXT_REPLACEMENT)
+                    }))
+                {
+                    statements.push(Declaration::field(atoms, &group.refs, "Text replacement", "available")?);
+                    for &id in &group.refs {
+                        self.styles.entry(id).or_default().shared_replacement = true;
+                    }
+                }
+            }
+            for range in &groups.ranges {
+                let min = super::atoms::slot_value(&range.minimum)?;
+                let max = super::atoms::slot_value(&range.maximum)?;
+                statements.push(Declaration::field(
+                    atoms, &range.refs, "Range", &format!("Minimum: {min}, Maximum: {max}"),
+                )?);
             }
             for (index, group) in groups.fields.iter().enumerate() {
                 if self
@@ -357,7 +444,7 @@ fn compact_grid(
     rows: &[Vec<String>],
     alignments: &[&str],
     indent: &str,
-    alignment_keys: &mut HashMap<String, String>,
+    comparison_keys: &mut HashMap<String, String>,
 ) -> Result<Vec<String>> {
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -410,7 +497,7 @@ fn compact_grid(
                 // line. A caption can itself contain spaces and literal bars.
                 use crate::diff::visible::key;
                 let plain = format!("{indent}{}", row.join(" | "));
-                alignment_keys.insert(key(&format!("{indent}{line}")), key(&plain));
+                comparison_keys.insert(key(&format!("{indent}{line}")), key(&plain));
             }
             line
         })
@@ -431,16 +518,17 @@ struct Writer<'a> {
     shared_actions_unavailable: HashSet<NodeId>,
     shared_missing_enablement: HashSet<NodeId>,
     shared_selection_evidence: HashSet<NodeId>,
-    grid_input_states: HashMap<NodeId, usize>,
+    shared_state_indices: HashMap<NodeId, usize>,
     // Only affects the full compact body. Individual records keep their own facts.
     inline_omissions: HashMap<NodeId, Vec<String>>,
     caption_links: HashMap<NodeId, String>,
     menus: Vec<NodeId>,
     declaration_counts: HashMap<BlockId, usize>,
     local_declarations: Vec<Declaration>,
+    paths: HashMap<String, path_prefixes::RecordPath>,
     local_status: Vec<String>,
     decorations: HashMap<String, (String, char)>,
-    alignment_keys: HashMap<String, String>,
+    comparison_keys: HashMap<String, String>,
     record_fields: Vec<(String, RecordContext)>,
     record_buttons: HashSet<NodeId>,
     group_sections: HashSet<String>,
@@ -481,6 +569,16 @@ impl<'a> Writer<'a> {
             label.push_str(&format!(" ({})", atom.states.join(", ")));
         }
         Ok(label)
+    }
+
+    // Exactly the portion omitted by atom_prefix in short form. Each
+    // receiver keeps its own click, focus, selection and restrictions.
+    fn shared_role(&self, id: NodeId) -> Result<String> {
+        let atom = self.atom(id)?;
+        let mut role = atom.rendered_role();
+        let states: Vec<_> = atom.states.iter().map(String::as_str).filter(|s| super::atoms::shared_state(s)).collect();
+        if !states.is_empty() { role.push_str(&format!(" ({})", states.join(", "))); }
+        Ok(role)
     }
 
     fn style(&self, id: NodeId) -> AtomStyle<'a> {
@@ -555,6 +653,15 @@ impl<'a> Writer<'a> {
                 } else {
                     values.insert(slot.key.clone(), format!("{note} {}", super::atoms::slot_value(slot)?));
                 }
+            } else if slots.len() > 1 && slot.value.as_str() == Some("\u{200b}")
+                && self.projection.options.compact && matches!(slot.key.as_str(), "name" | "value")
+                && self.projection.node(id).is_some_and(|node| node.text("role") == Some("staticText"))
+                && slots.iter().any(|s| s.placement == Placement::Block || self.style(id).block_slots.contains(&s.key))
+                && self.full_item_text(id, slot)
+            {
+                // A separate help or URL block precludes the usual bracketed
+                // marker. Keep the actual character distinct from "U+200B".
+                values.insert(slot.key.clone(), "U+200B (zero-width space)".into());
             }
         }
         Ok(values)
@@ -567,7 +674,7 @@ impl<'a> Writer<'a> {
         shared: bool,
         slots: Option<&[Slot]>,
     ) -> Result<Vec<String>> {
-        self.atom_lines_with_prefix(id, short, shared, slots, None)
+        self.atom_lines_with_prefix(id, short, shared, slots, None, false)
     }
 
     fn atom_lines_with_prefix(
@@ -577,12 +684,15 @@ impl<'a> Writer<'a> {
         shared: bool,
         slots: Option<&[Slot]>,
         member: Option<&CollectionMemberPrefix>,
+        repeat_role: bool,
     ) -> Result<Vec<String>> {
         let atom = self.atom(id)?;
         let values = self.values(id, slots.unwrap_or(&atom.slots), shared)?;
         let mut style = self.style(id);
         style.slots = slots;
-        style.short = short && !self.local_control_role(id);
+        // With all common facts in the heading, an unnamed marker
+        // still needs a role beside its reference.
+        style.short = short && !self.local_control_role(id) && !(style.shared_marker_input && atom.slots.is_empty());
         style.value_overrides = Some(&values);
         style.include_native_notes = !shared;
         style.shared_actions_unavailable = shared && self.shared_actions_unavailable.contains(&id);
@@ -590,10 +700,12 @@ impl<'a> Writer<'a> {
         style.shared_selection_evidence = shared && self.shared_selection_evidence.contains(&id);
         style.role_first = shared && self.record_buttons.contains(&id);
         style.column_header_group = shared && self.options.collections
-            .is_some_and(|plan| plan.column_header_groups.contains(&id));
+            .is_some_and(|plan| plan.column_header_groups.contains_key(&id));
         if !shared {
             style.omit_slots = &[];
             style.omit_actions = &[];
+            style.shared_replacement = false;
+            style.shared_marker_input = false;
             style.action_display = ActionDisplay::Summary;
             style.label_overrides = None;
         }
@@ -602,7 +714,7 @@ impl<'a> Writer<'a> {
             for slot in slots.unwrap_or(&atom.slots) {
                 if slices.anchors.contains(&(id, slot.key.clone())) {
                     labels.insert(slot.key.clone(), super::atoms::capitalize_key(&slot.key));
-                } else if slot.label.is_none() && slices.get(id, &slot.key).is_some() {
+                } else if slot.key != "name" && slot.label.is_none() && slices.get(id, &slot.key).is_some() {
                     labels.insert(slot.key.clone(), "Text".to_owned());
                 }
             }
@@ -648,7 +760,7 @@ impl<'a> Writer<'a> {
             style.label_overrides = Some(&labels);
         }
         if shared {
-            if let Some(state) = self.grid_input_states.get(&id) {
+            if let Some(state) = self.shared_state_indices.get(&id) {
                 style.states_to_remove = std::slice::from_ref(state);
             }
             if let Some(keys) = self.inline_omissions.get(&id) {
@@ -658,7 +770,7 @@ impl<'a> Writer<'a> {
         if let Some(member) = member {
             omissions.extend(member.slot_keys.iter().cloned());
             style.states_to_remove = &member.state_indices;
-            style.prefix_member = true;
+            style.prefix_member = !repeat_role;
         }
         style.omit_slots = &omissions;
         let mut lines = atom_lines(atom, &style, self.atoms, None)?;
@@ -714,6 +826,7 @@ impl<'a> Writer<'a> {
             }
         }
         style.prefix_member = prefix_member;
+        style.shared_marker_input = false;
         // The declaration already carries this exact, current unknown state.
         // Keep identical headings when a separate action or help is restored.
         style.shared_missing_enablement = self.shared_missing_enablement.contains(&id);
@@ -796,7 +909,7 @@ impl<'a> Writer<'a> {
 
     // A flattened group at the end of a tree has lost the indentation of
     // its children. A visual record already names their links in its heading.
-    fn detached_children(&self, key: BlockId, parent: NodeId, context: &Context) -> Option<String> {
+    fn detached_refs(&self, key: BlockId, parent: NodeId, context: &Context) -> Option<String> {
         if context.last().and_then(|(key, _)| self.plan.by_key(key)).and_then(|id| self.plan.block(id))
             .is_some_and(|block| block.layout == "visual-record" && block.children.contains(&key))
         {
@@ -809,8 +922,16 @@ impl<'a> Writer<'a> {
             .filter_map(|&child| self.displaced_link(parent, child).map(|(_, member)| member))
             .collect();
         if children.is_empty() { return None; }
-        let refs = reference_set(children.iter().copied()).unwrap_or_else(|_| children.join(", "));
-        Some(format!(", Contains [{refs}]"))
+        Some(reference_set(children.iter().copied()).unwrap_or_else(|_| children.join(", ")))
+    }
+
+    // Keep the independent recovery heading in sync when an action
+    // catalogue or the set of children changes in a later frame.
+    fn retain_links(&mut self, record: usize, refs: &str) -> String {
+        let children = format!(", Contains [{refs}]");
+        let text = &mut self.nodes[record].text;
+        text.insert_str(text.find('\n').unwrap_or(text.len()), &children);
+        children
     }
 
     fn write_atom(
@@ -1011,7 +1132,8 @@ impl<'a> Writer<'a> {
             match member.mode {
                 MemberMode::Decoration => {
                     let source = self.projection.node(*id).ok_or(TextError::Invalid("decoration source"))?;
-                    let glyph = source.field("name").and_then(|name| name.as_str()).and_then(|s| s.chars().next())
+                    let glyph = source.field("value").or_else(|| source.field("name"))
+                        .and_then(|name| name.as_str()).and_then(|s| s.chars().next())
                         .ok_or(TextError::Invalid("decoration glyph"))?;
                     let owner = self.atom(plan.target)?.reference.clone();
                     self.decorations.insert(source.reference.clone(), (owner, glyph));
@@ -1069,6 +1191,30 @@ impl<'a> Writer<'a> {
             }
         }
         Ok(())
+    }
+
+    // Only a proven single-control toolbar can use this form. If the final
+    // text needs notes, declarations or a recovery instruction, keep the
+    // ordinary two-level display. Parent and control retain separate records.
+    fn write_toolbar_item(&mut self, block: &Block, depth: usize, context: &Context) -> Result<bool> {
+        let (Some(bar), &[child]) = (block.primary_ref, block.children.as_slice()) else { return Ok(false) };
+        let Some(id) = self.block(child)?.primary_ref else { return Ok(false) };
+        if !self.atoms.demand.toolbar_strips.contains_key(&id)
+            || self.options.declarations.contains_key(&child)
+            || self.options.notes_only.contains(&id)
+            || self.options.notes_only.contains(&bar)
+        {
+            return Ok(false);
+        }
+        let parent = self.atom_lines(bar, false, true, None)?;
+        let control = self.atom_lines(id, false, true, None)?;
+        let ([heading], [button]) = (parent.as_slice(), control.as_slice()) else { return Ok(false) };
+        self.remember(id, depth, context, None)?;
+        self.remember(bar, depth + 1, context, None)?;
+        self.lines.push(format!("{}{button}{PARENT}{heading}]", "\t".repeat(depth)));
+        self.coverage(id, depth)?;
+        self.coverage(bar, depth)?;
+        Ok(true)
     }
 
     fn write_bound_sources(
@@ -1143,7 +1289,8 @@ impl<'a> Writer<'a> {
             .collect::<Result<Vec<_>>>()?;
         let flat = self.options.collections.and_then(|c| c.flat.get(&block.key));
         let mut table_context = None;
-        let mut extent = String::new();
+        let mut notes = Vec::new();
+        let mut selectable = None;
         if let Some(records) = flat {
             self.visible_members(&records.visible, &indent, &[])?;
             table_context = Some(format!("table:{}", self.atom(records.owner)?.reference));
@@ -1153,9 +1300,14 @@ impl<'a> Writer<'a> {
                 }
             }
             if let Some(total) = records.row_count.filter(|&total| total > block.children.len()) {
-                extent = format!(" ({} of {total} rows)", block.children.len());
+                notes.push(format!("{} of {total} rows", block.children.len()));
+            }
+            if let Some((note, covered)) = self.selection_scope(block) {
+                notes.push(note);
+                selectable = Some(covered);
             }
         }
+        let extent = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
         let label = if block.origin == "visual" { "Visual records" } else { "Records" };
         let heading = format!("{indent}{label}{extent}: {}", headings.join(" | "));
         self.lines.push(heading.clone());
@@ -1166,11 +1318,15 @@ impl<'a> Writer<'a> {
         let mut row_start = self.order.len();
         for (row_index, row_id) in block.children.iter().enumerate() {
             let row = self.block(*row_id)?;
+            let shared_selectable = selectable.as_ref().is_some_and(|rows| rows[row_index]);
             let heading_owner = if logical { table_context.as_ref().unwrap_or(&block.key) } else { &row.key };
             let row_context = nested(context, heading_owner, &heading);
             let mut cells = if logical { Vec::new() } else { vec![String::new(); block.columns.len()] };
             let mut ordered = Vec::new();
             let mut trailing = Vec::new();
+            let mut parts = Vec::new();
+            let mut nested = logical && flat.is_some() && row.children.len() == block.columns.len()
+                && row.children.iter().any(|key| self.plan.block(*key).is_some_and(|b| !b.children.is_empty()));
             let defaults: Vec<_> = (0..row.children.len()).map(Some).collect();
             let slots = if row.column_slots.is_empty() {
                 &defaults
@@ -1230,6 +1386,7 @@ impl<'a> Writer<'a> {
                         .clone_from(&main);
                 }
                 ordered.push((*slot, main));
+                nested &= rest.is_empty();
                 trailing.extend(rest);
                 if !member.children.is_empty() {
                     let column = slot.and_then(|slot| block.columns.get(slot))
@@ -1240,12 +1397,15 @@ impl<'a> Writer<'a> {
                         let child = self.block(key)?.primary_ref.ok_or(TextError::Invalid("logical child cell"))?;
                         self.remember(child, depth + 2, &row_context, None)?;
                         let (mut head, detail) = self.pack_flat_cell(child, depth + 2, false)?;
+                        nested &= detail.is_empty();
+                        if nested {
+                            if let Some(part) = self.cell_part(child, &head) { parts.push(part); }
+                            else { nested = false; }
+                        }
                         // Several children can share one column and the same state.
                         // Keep each value immediately beside its own number.
-                        if member.children.len() > 1 && detail.is_empty() {
-                            if let Some((reference, state, literal)) = self.plain_cell_value(child, &head) {
-                                head = format!("{reference} {literal} cell ({state})");
-                            }
+                        if (shared_selectable || member.children.len() > 1) && detail.is_empty() {
+                            if let Some(shown) = self.local_cell(child, &head, shared_selectable, true) { head = shown; }
                         }
                         children.push(head);
                         notes.extend(detail);
@@ -1264,7 +1424,16 @@ impl<'a> Writer<'a> {
                     .and_then(|index| index.as_i128().and_then(|index| index.checked_add(1)))
                     .ok_or(TextError::Invalid("logical record row index"))?;
                 if plain {
-                    if let Some(values) = self.flat_values(&row.children, &block.columns, &ordered) {
+                    if let Some((values, refs)) = self.flat_values(&row.children, &block.columns, &ordered, shared_selectable) {
+                        let line = format!("Row {logical_row}: {values}");
+                        self.record_fields.push((line.clone(), RecordContext::CellValues(refs)));
+                        irregular.insert(*row_id, line);
+                        continue;
+                    }
+                }
+                if nested {
+                    if let Some(values) = self.nested_values(&row.children, &ordered, &parts, shared_selectable) {
+                        annotations.remove(row_id);
                         irregular.insert(*row_id, format!("Row {logical_row}: {values}"));
                         continue;
                     }
@@ -1274,8 +1443,8 @@ impl<'a> Writer<'a> {
                     // Mixed rows still keep each proven name/value pair next
                     // to its own number and state. A plain Value stays labelled.
                     let text = self.plan.block(child).and_then(|member| member.primary_ref)
-                        .and_then(|id| self.plain_cell_value(id, &text))
-                        .map_or(text, |(reference, state, value)| format!("{reference} cell ({state}) {value}"));
+                        .and_then(|id| self.local_cell(id, &text, shared_selectable, false))
+                        .unwrap_or(text);
                     let label = slot.and_then(|slot| block.columns.get(slot)).ok_or(TextError::Invalid("logical record column"))?;
                     Ok(if sparse { format!("{label} = {text}") } else { text })
                 }).collect::<Result<Vec<_>>>()?;
@@ -1289,10 +1458,15 @@ impl<'a> Writer<'a> {
         let rows = if block.column_alignments.is_empty() {
             matrix.into_iter().map(|cells| cells.join(" | ")).collect()
         } else {
-            compact_grid(&matrix, &block.column_alignments, &format!("{indent}\t"), &mut self.alignment_keys)?
+            compact_grid(&matrix, &block.column_alignments, &format!("{indent}\t"), &mut self.comparison_keys)?
         };
         let mut ordinary = rows.into_iter();
         for row_id in &block.children {
+            // The range note describes several records. It must survive
+            // expansion or reordering of any one record by a reading edge.
+            if let Some(note) = self.options.coverage_headings.get(row_id) {
+                self.lines.push(format!("{indent}\t{note}"));
+            }
             let start = self.lines.len();
             let line = irregular
                 .remove(row_id)
@@ -1354,11 +1528,21 @@ impl<'a> Writer<'a> {
         inherited_prefix: bool,
     ) -> Result<()> {
         let block = self.block(id)?;
+        if let Some(frame) = block.primary_ref.filter(|id| self.atoms.demand.passive_frames.contains(id)) {
+            // Compare the original receiver. The single visible descendant
+            // keeps its own reference, coverage and retry instruction.
+            self.remember(frame, depth, &context, None)?;
+            self.children(&block.children, depth, &context, false);
+            return Ok(());
+        }
         if self.group_parents.contains(&id) {
             return self.write_grouped(block, id, depth, context);
         }
         if let Some(field) = self.options.fields.and_then(|fields| fields.get(id)) {
             return self.write_field(block, field, depth, &context);
+        }
+        if let Some(group) = self.options.fields.and_then(|fields| fields.layers.get(&id)) {
+            if self.write_layers(block, group, depth, &context, inherited_prefix)? { return Ok(()); }
         }
         if let Some(table) = self
             .options
@@ -1378,12 +1562,9 @@ impl<'a> Writer<'a> {
                 let record = self.nodes.len();
                 self.write_atom(parent, depth, &context, false)?;
                 if self.lines.len() > line {
-                    if let Some(children) = self.detached_children(id, parent, &context) {
+                    if let Some(refs) = self.detached_refs(id, parent, &context) {
+                        let children = self.retain_links(record, &refs);
                         self.lines[line].push_str(&children);
-                        // Keep the independent recovery heading in sync when an
-                        // action catalogue becomes available in a later frame.
-                        let text = &mut self.nodes[record].text;
-                        text.insert_str(text.find('\n').unwrap_or(text.len()), &children);
                     }
                 }
                 return Ok(());
@@ -1429,7 +1610,7 @@ impl<'a> Writer<'a> {
             "inline" => {
                 let prefix = block
                     .shared_prefix_ref
-                    .map(|id| self.atom_role(id))
+                    .map(|id| self.shared_role(id))
                     .transpose()?;
                 let heading = prefix.as_ref().map_or_else(
                     || format!("{indent}Visual row:"),
@@ -1467,6 +1648,11 @@ impl<'a> Writer<'a> {
             return self.write_field_block(id, block, depth, context);
         }
         if block.kind == "region" {
+            if block.region_role == Some("toolbar") && !self.atoms.demand.toolbar_strips.is_empty()
+                && self.write_toolbar_item(block, depth, &context)?
+            {
+                return Ok(());
+            }
             let role = match block.region_role {
                 Some("navigation") => "Navigation",
                 Some("toolbar") => "Toolbar",
@@ -1503,7 +1689,15 @@ impl<'a> Writer<'a> {
                 self.coverage(label, depth)?;
             }
             let context: LayoutContext = nested(&context, &block.key, &heading).into();
-            for &child in block.children.iter().rev() {
+            let mut remaining = block.children.as_slice();
+            while let Some((&child, rest)) = remaining.split_last() {
+                if block.primary_ref.is_some() {
+                    if let Some(start) = self.retained_containers(remaining, depth + 1, &context) {
+                        remaining = &remaining[..start];
+                        continue;
+                    }
+                }
+                remaining = rest;
                 let context = Rc::clone(&context);
                 self.defer(move |writer| {
                     let member = writer.block(child)?;
@@ -1536,6 +1730,17 @@ impl<'a> Writer<'a> {
             depth
         };
         let parent = block.primary_ref.filter(|_| self.lines.len() > first_line);
+        // An inferred position only qualifies this heading. In particular
+        // it is not a new region boundary for descendants or their menus.
+        let context = if let Some(position) = self.plan.footprints.bands.get(&id)
+            .filter(|_| self.projection.options.compact && parent.is_some())
+        {
+            let heading = &mut self.lines[first_line];
+            if let Some(caption) = heading.strip_prefix(&indent) {
+                *heading = format!("{indent}Region [{position}]: {caption}");
+            }
+            nested(&context, &block.key, heading).into()
+        } else { context };
         if let Some(parent) = parent {
             for child in &block.children {
                 if let Some(child) = self.block(*child)?.primary_ref {
@@ -1714,15 +1919,16 @@ fn render_in_order(
         shared_actions_unavailable: HashSet::new(),
         shared_missing_enablement: HashSet::new(),
         shared_selection_evidence: HashSet::new(),
-        grid_input_states: HashMap::new(),
+        shared_state_indices: HashMap::new(),
         inline_omissions: HashMap::new(),
         caption_links: HashMap::new(),
         menus: Vec::new(),
         declaration_counts: HashMap::new(),
         local_declarations: Vec::new(),
+        paths: HashMap::new(),
         local_status: Vec::new(),
         decorations: HashMap::new(),
-        alignment_keys: HashMap::new(),
+        comparison_keys: HashMap::new(),
         record_fields: Vec::new(),
         record_buttons: HashSet::new(),
         group_sections: HashSet::new(),
@@ -1863,6 +2069,8 @@ fn render_in_order(
             prefix.push_str(" Row/Column are 1-based.");
         }
     }
+    writer.share_path_prefixes(budget)?;
+    writer.share_record_menus(budget)?;
     let mut lines = writer.lines;
     if !prefix.is_empty() {
         lines.insert(0, prefix.clone());
@@ -1871,16 +2079,21 @@ fn render_in_order(
         lines.push(suffix.clone());
     }
     let mut text = lines.join("\n");
-    let shared = visible_fields(&text, options.declarations.values().flatten().chain(&writer.local_declarations));
+    let (shared, retry_details) = visible_fields(&text, options.declarations.values().flatten().chain(&writer.local_declarations));
     let selection_literals = selected_values(&mut text, &shared, options.slices);
     let section = RenderedSection {
         shared,
+        retry_details,
         selection_literals,
         text,
         nodes: writer.nodes,
         local_status: writer.local_status,
         decorations: writer.decorations,
-        alignment_keys: writer.alignment_keys,
+        empty_values: atoms.demand.incidental_empty_values.iter()
+            .filter_map(|id| atoms.atoms.get(id))
+            .filter(|atom| !atom.slots.iter().any(|s| s.key == "value"))
+            .map(|atom| atom.reference.clone()).collect(),
+        comparison_keys: writer.comparison_keys,
         record_fields: writer.record_fields,
         frame_hint,
         prefix,

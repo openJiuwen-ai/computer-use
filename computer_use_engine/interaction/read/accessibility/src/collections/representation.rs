@@ -144,7 +144,18 @@ fn passive_cell(
             None => fields.push(slot.clone()),
         }
     }
-    Some(OutlineCellPresentation { reference, fields, folded_wrappers: Vec::new() })
+    // A one-cell record can borrow its title from an independently
+    // actionable text. Prefer the original value next to its receiver.
+    // The final row still has to show both in full on the same line.
+    let label_value = match children.as_slice() {
+        [id] if spatially_contained && cell.children == [*id] && cell.descendant_refs == [*id]
+            && source.projected(*id).is_some_and(|n| super::role(n) == "staticText"
+                && n.parent == Some(reference) && n.children.is_empty() && n.scope == cell_node.scope)
+            && geometry.get(&reference).zip(geometry.get(id)).is_some_and(|(outer, title)| outer.contains_caption(title))
+            && source.clean(*id, &["control_value", "value"]) => Some(*id),
+        _ => None,
+    };
+    Some(OutlineCellPresentation { reference, fields, label_value, folded_wrappers: Vec::new() })
 }
 
 // A single-child presentation wrapper can repeat the row's label while its

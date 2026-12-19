@@ -215,7 +215,7 @@ impl CompactRoot {
         let selected = collections::select(&interface, projection, &mut demand, snapshot, &capture.geometry);
         let summarized = model.selection_summary_refs(projection);
         let actions = model.deferred_actions(projection).map_err(CompactError::Render)?;
-        let detail_policy = policy::plan(atom_sources, projection, &capture.evidence, &summarized)
+        let detail_policy = policy::plan(atom_sources, projection, &capture.evidence, &summarized, &demand.incidental_empty_values)
             .map_err(CompactError::Render)?;
         let options = AtomOptions {
             compact: true, captured_details: true, focused: projection.options.focused,
@@ -287,9 +287,13 @@ impl CompactRoot {
             projection, interface: &interface, atoms: &atoms, evidence: &sharing_evidence,
             compression: Some(&capture.evidence), disclosure: Some(&disclosure), excluded_sources: &excluded_sources,
         }).map_err(CompactError::Sharing)?;
+        if projection.options.compact && projection.options.share_descriptions && projection.options.subtree.is_none() {
+            collections.share_row_policies(&atoms, &sharing_evidence, &sharing);
+        }
         let coverage = coverage::plan(projection, &atoms, &interface.roots, &atoms.order, |id| {
             interface.block(id).map(|block| CoverageBlock {
                 primary: block.primary_ref, source_refs: &block.source_refs, children: &block.children,
+                logical_records: block.layout == "logical-records",
             })
         }).map_err(CompactError::Coverage)?;
         let excluded_slots = sharing.omitted_slots.iter().flat_map(|(source, slots)| {

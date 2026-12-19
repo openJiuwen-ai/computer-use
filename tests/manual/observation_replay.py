@@ -61,13 +61,14 @@ def window_scope(raw):
 class WindowReplay:
     """Run inside the actual worker. Publication uses the ordinary observation callback."""
 
-    def __init__(self, *, facts=False, capabilities=(), timings=False):
+    def __init__(self, *, facts=False, capabilities=(), timings=False, detail_digests=False):
         from computer_use.identity import Record
         from computer_use.interaction.read.accessibility._native import require_read_engine
         from computer_use.interaction.read.pages import ContentPages
 
         self.capabilities = sorted(set(capabilities))
         self.timings = timings
+        self.detail_digests = detail_digests
         self.engine = require_read_engine()
         self.digest = hashlib.sha256(Path(self.engine.__file__).read_bytes()).hexdigest()
         self.scope = None
@@ -79,20 +80,14 @@ class WindowReplay:
             path = Path(__file__).with_name("observation_facts.py")
             self.trace = runpy.run_path(str(path))["observation_facts"]
 
-    def publish(self, path, record):
+    def read_document(self, data, raw, checkpoint):
+        """Keep one reader's public number allocation across changes to this window."""
         from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
         from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
         from computer_use.interaction.read.app import NativeAppReader
-        from computer_use.interaction.read.delivery.coverage import document_coverage
         from computer_use.interaction.read.views.publication import tree_document
         from computer_use.native.contracts import Binding
-        from computer_use.session.events import explicit_observation_completed
-        from computer_use.session.observation import lazy_observation
-        from computer_use.session.observation_data import retain_observation_data
 
-        wire = Path(path).read_bytes()
-        data = gzip.decompress(wire) if wire.startswith(b"\x1f\x8b") else wire
-        raw = json.loads(data)
         scope = window_scope(raw)
         if self.scope is not None and scope != self.scope:
             raise ValueError("Each replay needs frames from one platform, session and window.")
@@ -104,18 +99,6 @@ class WindowReplay:
         # Earlier extensions support the same wire replay without ordinal evidence.
         opener = self.engine.open_read_frame
         tracing = {"trace": True} if self.trace and "trace" in inspect.signature(opener).parameters else {}
-        # Keep provider file I/O, inventory and diagnostic traces outside the worker stages.
-        stages = {}
-        start = None
-
-        def checkpoint(name=None):
-            nonlocal start
-            if self.timings:
-                now = perf_counter_ns(), process_time_ns()
-                if start is not None:
-                    stages[name] = {"wall": now[0] - start[0], "cpu": now[1] - start[1]}
-                start = now
-
         checkpoint()
         frame = opener("json", data, len(data), **tracing)
         checkpoint("open")
@@ -143,6 +126,31 @@ class WindowReplay:
         if pages:
             self.pages.remember(target, snapshot)
         document = tree_document(self, target, snapshot, prepared=prepared)
+        return snapshot, prepared, bindings, document
+
+    def publish(self, path, record):
+        from computer_use.interaction.read.delivery.coverage import document_coverage
+        from computer_use.session.events import explicit_observation_completed
+        from computer_use.session.observation import lazy_observation
+        from computer_use.session.observation_data import retain_observation_data
+
+        wire = Path(path).read_bytes()
+        data = gzip.decompress(wire) if wire.startswith(b"\x1f\x8b") else wire
+        raw = json.loads(data)
+        # Keep provider file I/O, inventory and diagnostic traces outside the worker stages.
+        stages = {}
+        start = None
+
+        def checkpoint(name=None):
+            nonlocal start
+            if self.timings:
+                now = perf_counter_ns(), process_time_ns()
+                if start is not None:
+                    stages[name] = {"wall": now[0] - start[0], "cpu": now[1] - start[1]}
+                start = now
+
+        snapshot, prepared, bindings, document = self.read_document(data, raw, checkpoint)
+        capture = snapshot.capture
         state = lazy_observation(document, None)
         refs = dict(snapshot.refs)
         gaps = list(capture.collection_issues())
@@ -150,7 +158,7 @@ class WindowReplay:
         explicit_observation_completed(
             {
                 "source": self.source,
-                "scope": scope,
+                "scope": self.scope,
                 "view": "window",
                 "state": state,
                 "document": document,
@@ -184,10 +192,15 @@ class WindowReplay:
             row["timings_ns"] = {"worker": stages}
         if self.trace:
             row["facts"] = self.trace(raw, snapshot, prepared, document=document)
+        if self.detail_digests:
+            from computer_use.interaction.read.presentation.element_details import CapturedElementDetails
+
+            details = CapturedElementDetails.from_document(document)
+            row["detail_sha256"] = {ref: hashlib.sha256(details(int(ref)).text.encode()).hexdigest() for ref in refs}
         Path(record).write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
 
 
-async def replay(frames, *, facts=False, capabilities=(), timings=False, history_budget=None):
+async def replay(frames, *, facts=False, capabilities=(), timings=False, history_budget=None, detail_digests=False):
     """Run the normal worker and apply the reference client's text history policy in order."""
     from computer_use_mcp.session import ExecutionSession
     from openjiuwen.core.foundation.llm import ToolMessage
@@ -209,7 +222,8 @@ async def replay(frames, *, facts=False, capabilities=(), timings=False, history
         with tempfile.TemporaryDirectory() as scratch:
             setup = (
                 f"import runpy\nreader = runpy.run_path({str(Path(__file__).resolve())!r})"
-                f"['WindowReplay'](facts={bool(facts)}, capabilities={features!r}, timings={bool(timings)})\n"
+                f"['WindowReplay'](facts={bool(facts)}, capabilities={features!r}, timings={bool(timings)}, "
+                f"detail_digests={bool(detail_digests)})\n"
             )
             for index, path in enumerate(frames):
                 record = Path(scratch) / f"{index}.json"
@@ -237,10 +251,13 @@ async def replay(frames, *, facts=False, capabilities=(), timings=False, history
                 # block positions so independent replay runs remain comparable.
                 row["context"] = []
                 for item in metadata.get("observationContext", ()):
-                    row["context"].append({
-                        "index": item["index"], "mode": item["mode"],
-                        "requires": [positions.get(key) for key in item["requires"]],
-                    })
+                    row["context"].append(
+                        {
+                            "index": item["index"],
+                            "mode": item["mode"],
+                            "requires": [positions.get(key) for key in item["requires"]],
+                        }
+                    )
                     positions[item["id"]] = [index, item["index"]]
                 row.update(
                     blocks=blocks,
@@ -259,17 +276,29 @@ def main():
     parser.add_argument("frames", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--facts", action="store_true", help="Include per-object provider and delivery evidence")
-    parser.add_argument("--timings", action="store_true", help="Measure nested worker stages, execution and history in ns")
+    parser.add_argument("--detail-digests", action="store_true", help="Hash every published element's captured details")
+    parser.add_argument(
+        "--timings", action="store_true", help="Measure nested worker stages, execution and history in ns"
+    )
     parser.add_argument("--history-budget", type=int, help="Test a specific reference-client character budget")
     parser.add_argument(
-        "--capability", action="append", default=[], metavar="NAME",
+        "--capability",
+        action="append",
+        default=[],
+        metavar="NAME",
         help="Repeat for the features advertised by the sampled driver. Default assumes no capabilities.",
     )
     args = parser.parse_args()
-    rows = asyncio.run(replay(
-        args.frames, facts=args.facts, capabilities=args.capability, timings=args.timings,
-        history_budget=args.history_budget,
-    ))
+    rows = asyncio.run(
+        replay(
+            args.frames,
+            facts=args.facts,
+            capabilities=args.capability,
+            timings=args.timings,
+            history_budget=args.history_budget,
+            detail_digests=args.detail_digests,
+        )
+    )
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(rows, output, ensure_ascii=False, indent=2)
         output.write("\n")

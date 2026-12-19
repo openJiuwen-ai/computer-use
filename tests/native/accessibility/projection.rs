@@ -1,6 +1,29 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #[test]
+fn source_positions_are_local_even_for_reordered_and_sparse_ids() {
+    let root = node("70", "window", vec![
+        node("3", "button", vec![], &[("name", value("First"))]),
+        node("8", "button", vec![], &[("name", value("Last"))]),
+    ], &[]);
+    for ids in [[7, 9, 8], [7, 1, 100_000], [0, 100_000, 1]] {
+        let mut aliases = HashMap::from([
+            ("70".to_owned(), NodeId(ids[0])), ("3".to_owned(), NodeId(ids[1])),
+            ("8".to_owned(), NodeId(ids[2])), ("99".to_owned(), NodeId(2)),
+        ]);
+        let mut projection = Projection::prepare(&root, &aliases, ProjectionOptions::default()).unwrap();
+        assert_eq!(projection.source_order, ids.map(NodeId));
+        assert_eq!(projection.node_mut(NodeId(ids[1])).unwrap().id, NodeId(ids[1]));
+        assert_eq!(projection.by_reference("8").unwrap().id, NodeId(ids[2]));
+        assert!(projection.node(NodeId(2)).is_none());
+        assert!(projection.node(NodeId(usize::MAX)).is_none());
+        aliases.insert("8".to_owned(), NodeId(ids[1]));
+        assert!(matches!(Projection::prepare(&root, &aliases, ProjectionOptions::default()),
+            Err(ProjectionError::DuplicateReference(_))));
+    }
+}
+
+#[test]
 fn sharing_empty_descriptions_is_independent_of_preview_aliases() {
     for refs in [["0", "1", "2"], ["9999", "10000", "220000"]] {
         let children = refs[1..].iter().map(|id| node(id, "button", vec![], &[

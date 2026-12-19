@@ -18,7 +18,7 @@ use crate::{
     delivery_budget::DeliveryBudget,
     diff::{
         self, Bindings, ComparisonNode, ComparisonTree, ContextNode, Coverage, CurrentTree, DeltaPlan, DisplayOptions,
-        visible::SharedRecord, DisplayRoot, Mode,
+        visible::SharedRecord, DisplayRoot, Invocation, Mode, ReceiverEnablement,
     },
     geometry::ViewportKind,
     legacy::LegacySnapshot,
@@ -157,7 +157,18 @@ fn viewport_note_parts(note: &ViewportNote) -> impl Iterator<Item = &str> {
 }
 
 fn tree_data(tree: &ComparisonTree) -> Value {
+    // One byte per report per node in the detached baseline, in display
+    // order. This evidence is never part of the displayed observation.
+    let mut enablement = String::with_capacity(tree.nodes.len());
+    let mut invocations = String::with_capacity(tree.nodes.len());
     let nodes = tree.nodes.iter().map(|node| {
+        invocations.push(node.implicit_invocation.map_or('.', Invocation::encode));
+        enablement.push(match node.receiver_enablement {
+            Some(ReceiverEnablement::Enabled) => '1',
+            Some(ReceiverEnablement::Unreported) => '?',
+            Some(ReceiverEnablement::Explicit) => '*',
+            None => '.',
+        });
         let mut fields = vec![
             ("ref".to_owned(), text(&node.reference)),
             ("parent".to_owned(), optional(&node.parent)),
@@ -202,6 +213,8 @@ fn tree_data(tree: &ComparisonTree) -> Value {
     map([
         ("scope", Value::Seq(tree.scope.iter().map(optional).collect())),
         ("nodes", Value::Seq(nodes)),
+        ("receiver_enablement", Value::text(enablement)),
+        ("implicit_invocation", Value::text(invocations)),
         ("details", Value::Bool(tree.options.details)),
         ("compact", Value::Bool(tree.options.compact)),
         ("public_api", Value::Bool(tree.options.public_api)),
@@ -277,6 +290,8 @@ fn tree_size(tree: &ComparisonTree) -> usize {
             5 + record.line.to_string().len() + string_size(&field.label) + string_size(&record.signature)
                 + sequence_size(field.members.len(), field.members.iter().map(|id| string_size(id)))
         }))
+        + r#","receiver_enablement":"""#.len() + tree.nodes.len()
+        + r#","implicit_invocation":"""#.len() + tree.nodes.len()
         + scope + nodes + contexts + versions + orders + reading_predecessors + columns + notes
         + sequence_size(tree.model_notes.len(), tree.model_notes.iter().map(|(key, line)| 3 + string_size(key) + string_size(line)))
         + [tree.options.details, tree.options.compact, tree.options.public_api, tree.failed].iter()
@@ -354,7 +369,16 @@ fn viewport_note(value: &Value) -> BaselineResult<ViewportNote> {
 }
 
 fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
-    let nodes = sequence(field(record, "nodes")?)?.iter().map(|row| {
+    let rows = sequence(field(record, "nodes")?)?;
+    let enablement = match record.get("receiver_enablement") {
+        None => None,
+        Some(raw) => Some(raw.as_str().filter(|s| s.len() == rows.len()).ok_or("receiver_enablement")?.as_bytes()),
+    };
+    let invocations = match record.get("implicit_invocation") {
+        None => None,
+        Some(raw) => Some(raw.as_str().filter(|s| s.len() == rows.len()).ok_or("implicit_invocation")?.as_bytes()),
+    };
+    let nodes = rows.iter().enumerate().map(|(index, row)| {
         Ok(ComparisonNode {
             reference: string(field(row, "ref")?)?,
             parent: optional_string(field(row, "parent")?)?,
@@ -362,6 +386,17 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
             signature: string(field(row, "signature")?)?,
             content: string(field(row, "content")?)?,
             coverage: row.get("coverage").map(optional_string).transpose()?.flatten(),
+            implicit_invocation: match invocations.map(|reports| reports[index]) {
+                None | Some(b'.') => None,
+                Some(code) => Some(Invocation::decode(code).ok_or("implicit_invocation")?),
+            },
+            receiver_enablement: match enablement.map(|reports| reports[index]) {
+                Some(b'1') => Some(ReceiverEnablement::Enabled),
+                Some(b'?') => Some(ReceiverEnablement::Unreported),
+                Some(b'*') => Some(ReceiverEnablement::Explicit),
+                Some(b'.') | None => None,
+                _ => return Err("receiver_enablement"),
+            },
             action_catalogue_complete: row.get("action_catalogue_complete")
                 .map(|value| value.as_bool().ok_or("action_catalogue_complete")).transpose()?,
         })
@@ -673,6 +708,12 @@ mod tests {
                     signature: "signature".to_owned(), content: "content".to_owned(),
                     coverage: Some("child coverage".to_owned()),
                     action_catalogue_complete: Some(!failed),
+                    implicit_invocation: Invocation::decode(b'1'),
+                    receiver_enablement: Some(if failed {
+                        ReceiverEnablement::Unreported
+                    } else {
+                        ReceiverEnablement::Enabled
+                    }),
                 }],
                 root_contexts: HashMap::from([("0".to_owned(), vec![("1".to_owned(), "related".to_owned())])]),
                 versions: HashMap::from([("0".to_owned(), Some("4".to_owned()))]),

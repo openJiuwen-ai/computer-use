@@ -20,6 +20,7 @@ pub(super) mod columns;
 mod composition;
 mod compound;
 mod evidence;
+pub(crate) mod footprints;
 mod partition;
 pub(crate) mod order;
 pub(crate) mod decision;
@@ -243,6 +244,7 @@ pub(crate) struct GeometricPlan {
     inline_captions: HashSet<NodeId>,
     directions: HashMap<NodeId,evidence::ReadingDirection>,
     pub(crate) geometric_patterns: Vec<patterns::PatternPlan>,
+    pub(crate) footprints: footprints::Footprints,
     pub(crate) decisions: Vec<String>,
     pub(crate) enabled: bool,
     blocks: Vec<Option<Block>>,
@@ -297,7 +299,11 @@ impl GeometricPlan {
         columns::plan_columns(&mut plan, context)?;
         units::restore_tree_branches(&mut plan, context, expanded);
         budget.batch(inputs)?;
-        validation::finish(plan, context)
+        let mut plan = validation::finish(plan, context)?;
+        // Only the final, locally recovered structure can grant a display
+        // owner. No field or binding has been removed at this point.
+        plan.footprints = footprints::analyse(&plan, context, budget)?;
+        Ok(plan)
     }
 
     pub(crate) fn seed(context: &GeometricContext<'_>, enabled: bool) -> Result<Self> {
@@ -321,6 +327,7 @@ impl GeometricPlan {
                 .filter(|&id| context.projection.node(id).is_some_and(|n| matches!(role(n), "staticText" | "heading"))
                     && crate::content::record::inline_caption(context, id)).collect(),
             geometric_patterns: Vec::new(),
+            footprints: Default::default(),
             decisions: Vec::new(),
             enabled,
             blocks: Vec::new(),
@@ -499,9 +506,19 @@ impl GeometricPlan {
     /// Keep each run inside every enclosing partition. Two neighbours can
     /// agree individually while an unassigned item bridges conflicting panes.
     pub(crate) fn region_runs<'a>(&'a self, refs: &'a [NodeId]) -> impl Iterator<Item = &'a [NodeId]> {
+        self.region_runs_by(refs, |id| id)
+    }
+
+    pub(crate) fn record_runs<'a>(&'a self, refs: &'a [NodeId]) -> impl Iterator<Item = &'a [NodeId]> {
+        self.region_runs_by(refs, |id| self.footprints.caption_positions.get(&id).copied().unwrap_or(id))
+    }
+
+    fn region_runs_by<'a>(
+        &'a self, refs: &'a [NodeId], position: impl Fn(NodeId) -> NodeId + 'a,
+    ) -> impl Iterator<Item = &'a [NodeId]> {
         let mut run = regions::RegionRun::default();
         refs.chunk_by(move |&left, &right| {
-            let together = run.extend(&self.regions, &[left, right]);
+            let together = run.extend(&self.regions, &[position(left), position(right)]);
             if !together { run.clear(); }
             together
         })

@@ -135,6 +135,45 @@ pub(crate) fn hover_action_in_details(action: &Value) -> bool {
         && action.get("shortcuts").is_none_or(|shortcuts| shortcuts.as_seq() == Some(&[]))
 }
 
+/// NativeAction.resolveExplicit accepts a unique description after exact
+/// name lookup. Only the AppKit envelope with no target and no selector
+/// can be recovered verbatim from the printed string. Use the *original*
+/// catalogue: projected actions can lack an unseen name collision.
+pub(crate) fn empty_action_envelope(name: &str, label: &str) -> bool {
+    name.strip_prefix("Name:").and_then(|s| s.strip_suffix("\nTarget:0x0\nSelector:(null)")) == Some(label)
+}
+
+// Swift compares canonically equivalent strings as equal. The SDK can
+// safely offer a short description only when the whole catalogue has
+// unambiguous spellings. Otherwise show the original name as well.
+fn unambiguous_spelling(text: &str) -> bool {
+    use crate::unicode_tables::ALIAS_STARTERS;
+    text.chars().all(|ch| {
+        if ch.is_ascii() { return !ch.is_ascii_control(); }
+        let code = ch as u32;
+        let index = ALIAS_STARTERS.partition_point(|(_, end)| *end < code);
+        ALIAS_STARTERS.get(index).is_some_and(|(start, _)| *start <= code)
+    })
+}
+
+pub(super) fn described_commands(items: &[Value]) -> bool {
+    if items.len() > 128 || !items.iter().any(|a| a.get("name").and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("Name:"))) { return false; }
+    let mut descriptions = std::collections::HashSet::new();
+    for item in items {
+        let Some(label) = item.get("description").and_then(Value::as_str) else { return false; };
+        if label.is_empty() || label.trim() != label || !unambiguous_spelling(label)
+            || !descriptions.insert(label) { return false; }
+    }
+    let mut names = HashSet::new();
+    items.iter().all(|item| item.get("name").and_then(Value::as_str).is_some_and(|name| {
+        // The resolver deduplicates native names before checking aliases.
+        // Validate every component, including multiline names.
+        !name.is_empty() && name.split('\n').all(unambiguous_spelling)
+            && names.insert(name) && !descriptions.contains(name)
+    }))
+}
+
 const ROLES: &str = "application window dialog alert sheet popover group split_group scroll_area toolbar separator button toggle_button checkbox radio_button switch menu_button popup_button combo_box text_field text_area slider spinner scrollbar progress_indicator static_text heading image link document web_area list list_item tree tree_item row column cell table grid row_header column_header tab_group tab menu_bar menu_bar_item menu menu_item unknown header_item value_indicator browser ruler handle color_well date_field time_field disclosure_triangle grow_area dock_item increment_arrow decrement_arrow increment_page decrement_page";
 
 /// Some providers encode these two binary attributes as CFNumber. The raw

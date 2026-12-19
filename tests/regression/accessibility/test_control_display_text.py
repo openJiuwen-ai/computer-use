@@ -68,7 +68,7 @@ def button_frame(label=ICON, *, name="Add", commands=("ScrollItem.ScrollIntoView
 def test_only_the_button_needs_a_full_record_with_a_proven_inner_label(native_read, name, label):
     snapshot, doc = document(native_read, button_frame(label, name=name))
     assert snapshot.refs == {"0": "root", "1": "button", "2": "label"}
-    assert f"1 button {name}" + ("" if label == ICON else f" ({label})") in doc.text
+    assert f"1 button {name}" + ("" if label == ICON else f' [text 2: "{label}"]') in doc.text
     assert "Label [" not in doc.text and "2 static text" not in doc.text
     if label == ICON:
         assert label not in doc.text
@@ -121,8 +121,8 @@ def test_missing_or_independent_evidence_restores_the_original_source(native_rea
 
 def test_status_and_icon_changes_are_attached_to_the_actual_owner(native_read):
     deg, rad = (document(native_read, button_frame(value, name="Mode")) for value in ("DEG", "RAD"))
-    assert "1 button Mode (RAD)" in delta(deg, rad)
-    assert "1 button Mode (DEG)" in delta(rad, deg)
+    assert '1 button Mode [text 2: "RAD"]' in delta(deg, rad)
+    assert '1 button Mode [text 2: "DEG"]' in delta(rad, deg)
     first, second = (document(native_read, button_frame(glyph)) for glyph in (ICON, "\ue949"))
     for old, new, glyph in ((first, second, "\ue949"), (second, first, ICON)):
         change = delta(old, new)

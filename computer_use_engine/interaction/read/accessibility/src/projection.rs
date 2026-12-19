@@ -17,6 +17,7 @@ mod derived;
 mod editor;
 mod bindings;
 mod evidence;
+mod index;
 mod owned_content;
 mod passive;
 mod rules;
@@ -174,8 +175,10 @@ pub(crate) struct CompressionEvidence {
     pub(crate) native: Option<std::sync::Arc<crate::geometric::SourceRelations>>,
     pub(crate) reports: std::sync::Arc<[crate::facts::reports::SourceReport]>,
     pub(crate) spatial: std::sync::Arc<Vec<crate::geometry::SpatialStatus>>,
+    pub(crate) segments: std::sync::Arc<crate::geometry::HorizontalSegments>,
     pub(crate) complete_text: HashSet<FactKey>,
     pub(crate) complete_descriptions: HashSet<FactKey>,
+    pub(crate) literal_descriptions: Vec<(NodeId, &'static str)>,
     pub(crate) provider_wrappers: HashSet<NodeId>,
     pub(crate) unlabelled_groups: HashSet<NodeId>,
     pub(crate) complete_children: HashMap<NodeId, Vec<NodeId>>,
@@ -353,7 +356,7 @@ pub(crate) struct Projection {
     pub(crate) options: ProjectionOptions,
     numbering_captions: HashSet<NodeId>,
     nodes: Vec<ProjectionNode>,
-    indexes: HashMap<NodeId, usize>,
+    indexes: index::SourceIndex,
     references: HashMap<String, NodeId>,
     active_stage: Option<usize>,
     lifecycle: Option<Vec<ProjectionEvent>>,
@@ -444,11 +447,12 @@ impl Projection {
         input: ProjectionInput, aliases: &HashMap<String, NodeId>, work: crate::work::Work,
     ) -> Result<Self> {
         let ProjectionInput { source: ProjectionSemantics(source), root: root_id, options } = input;
+        let size = source.nodes.len();
         let mut projection = Self {
             root: root_id,
             roots: vec![root_id],
-            source_order: Vec::new(),
-            display_order: Vec::new(),
+            source_order: Vec::with_capacity(size),
+            display_order: Vec::with_capacity(size),
             elisions: Vec::new(),
             folded_into: Vec::new(),
             sources: Default::default(),
@@ -458,9 +462,9 @@ impl Projection {
             work,
             options,
             numbering_captions: HashSet::new(),
-            nodes: Vec::new(),
-            indexes: HashMap::new(),
-            references: HashMap::new(),
+            nodes: Vec::with_capacity(size),
+            indexes: index::SourceIndex::new(root_id, size),
+            references: HashMap::with_capacity(size),
             active_stage: None,
             lifecycle: None,
         };
@@ -470,6 +474,8 @@ impl Projection {
             semantics::scope_interactions(&mut display)?;
         }
         projection.capture_source(source, aliases, root_id)?;
+        projection.work.count(root_id, "source_index_slots", size);
+        projection.work.count(root_id, "source_index_spill", projection.indexes.spilled());
         projection.capture_display(display, aliases)?;
         projection.annotate_editor_owners()?;
         projection.sources = sources::SourceLayout::capture(&projection)?;
@@ -597,13 +603,12 @@ impl Projection {
             let reference = node.reference().to_owned();
             let id = lookup(aliases, &reference)?;
             let scope = if matches!(node.role(), "window" | "sheet" | "menuBar") { id } else { inherited_scope };
-            if self.indexes.contains_key(&id) {
+            if !self.indexes.insert(id, self.nodes.len()) {
                 return Err(ProjectionError::DuplicateReference(reference));
             }
             let children = node.children.iter()
                 .map(|&child| lookup(aliases, tree.nodes[child].reference())).collect::<Result<Vec<_>>>()?;
             pending.extend(node.children.iter().rev().map(|&child| (child, Some(id), scope)));
-            self.indexes.insert(id, self.nodes.len());
             self.references.insert(reference.clone(), id);
             self.source_order.push(id);
             remove(&mut tree.nodes[index].fields, "ref");

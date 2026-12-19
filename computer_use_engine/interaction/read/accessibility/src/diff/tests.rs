@@ -11,6 +11,8 @@ fn node(reference: &str, parent: Option<&str>, depth: i64) -> ComparisonNode {
         content: "content".to_owned(),
         coverage: None,
         action_catalogue_complete: None,
+        receiver_enablement: None,
+        implicit_invocation: None,
     }
 }
 

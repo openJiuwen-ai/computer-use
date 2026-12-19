@@ -270,21 +270,34 @@ def catalogue(engine, platform, keys, *, complete=True):
 
 
 @pytest.mark.parametrize(
-    "platform, keys",
+    "platform, keys, inline_when_partial",
     [
-        ("windows", ["SelectionItem.AddToSelection", "SelectionItem.RemoveFromSelection", "SelectionItem.Select"]),
-        ("macos", ["AXPress", "AXShowMenu", "AXZoom"]),
-        ("linux", ["activate", "cut", "edit", "paste"]),
+        (
+            "windows",
+            ["SelectionItem.AddToSelection", "SelectionItem.RemoveFromSelection", "SelectionItem.Select"],
+            True,
+        ),
+        ("macos", ["AXPress", "AXShowMenu", "AXZoom"], True),
+        ("macos", ["AXCancel", "AXShowMenu", "AXZoom"], False),
+        ("linux", ["activate", "cut", "edit", "paste"], False),
     ],
 )
-def test_complete_command_names_shorter_than_the_details_hint_stay_inline(native_read, platform, keys):
+def test_complete_command_names_shorter_than_the_details_hint_stay_inline(
+    native_read, platform, keys, inline_when_partial
+):
     snap, doc = catalogue(native_read, platform, keys)
     text = render_document(doc, public_api=True)
     assert ", ".join(keys) in text
     assert "more actions" not in text
     assert all(key in snap.numbered.element_details("0", []) for key in keys)
-    _, partial = catalogue(native_read, platform, keys, complete=False)
-    assert "more action details (details: element 0)" in render_document(partial, public_api=True)
+    incomplete = catalogue(native_read, platform, keys, complete=False)
+    for message in (render_document(incomplete[1], public_api=True), delta((snap, doc), incomplete)):
+        assert "Action list: incomplete" in message
+        if inline_when_partial:
+            assert ", ".join(keys) in message
+            assert "more action" not in message
+        else:
+            assert "more action details (details: element 0)" in message
 
 
 def test_same_count_different_short_command_is_visible_in_the_delta(native_read):

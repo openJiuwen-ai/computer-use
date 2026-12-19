@@ -29,7 +29,7 @@ const STRUCTURAL_FIELDS: &[&str] = &[
     "selectionRange", "documentReports", "documentUrl", "disclosureLevel", "layoutGroups",
 ];
 
-fn exact_parent(plan: &GeometricPlan, node: NodeId, parent: NodeId) -> bool {
+pub(super) fn exact_parent(plan: &GeometricPlan, node: NodeId, parent: NodeId) -> bool {
     matches!(plan.native.parent_reports.get(&node), Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) if *id == parent)
 }
 
@@ -72,7 +72,7 @@ fn passive_caption_wrapper(plan: &GeometricPlan, context: &GeometricContext<'_>,
         && !plan.native.linked.contains(&reference)
 }
 
-fn same_extent(a: &Box, b: &Box) -> bool {
+pub(super) fn same_extent(a: &Box, b: &Box) -> bool {
     a.comparable(b)
         && (a.x - b.x).abs().max((a.right() - b.right()).abs()) <= 0.08 * a.width.min(b.width)
         && (a.y - b.y).abs().max((a.bottom() - b.bottom()).abs()) <= 0.08 * a.height.min(b.height)
@@ -270,7 +270,9 @@ fn contained_caption_path(plan: &GeometricPlan, context: &GeometricContext<'_>, 
     }
 }
 
-fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId) -> bool {
+fn conflicts(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId, measured_parts: bool,
+) -> bool {
     let Some(target_node) = context.projection.node(target) else { return true; };
     let Some(label_node) = context.projection.node(label) else { return true; };
     if ["titleRef", "visualLabelRef"].iter().any(|name| {
@@ -280,7 +282,12 @@ fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeI
     {
         return true;
     }
-    [target, label].into_iter().flat_map(|id| plan.native.captions_at(id, context))
+    // An unsupported, empty reverse-label probe has no receiver. It cannot
+    // contradict a verified child edge inside one measured control. Keep
+    // actual partial edges and all constraints on external labels.
+    [target, label].into_iter().flat_map(|id| plan.native.caption_index.get(&id).into_iter().flatten())
+        .filter(|i| if measured_parts { !plan.native.unsupported_labels.contains(i) } else { plan.native.relevant(**i, context) })
+        .map(|i| &plan.native.relations[*i])
         .filter(|relation| matches!(relation.kind.as_str(), "labels" | "labelled_by")).any(|relation| {
         if relation.targets.is_empty() {
             return (relation.source == target || relation.source == label) && (!relation.complete || !relation.confirmed);
@@ -292,7 +299,9 @@ fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeI
     })
 }
 
-fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId) -> bool {
+fn same_visual_control(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId, measured_parts: bool,
+) -> bool {
     let (Some(control), Some(caption)) = (context.projection.node(target), context.projection.node(label)) else { return false; };
     if target == label { return false; }
     let role_name = role(control);
@@ -320,7 +329,7 @@ fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, tar
     {
         return false;
     }
-    if conflicts(plan, context, target, label) { return false; }
+    if conflicts(plan, context, target, label, measured_parts) { return false; }
     let (Some(control), Some(caption)) = (context.geometry.get(&target), context.geometry.get(&label)) else { return false; };
     if control.contains(caption) { return true; }
     let gap = caption.x - control.right();
@@ -355,7 +364,54 @@ fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>,
     let caption = field_text(node, "name").filter(|caption| !caption.is_empty())?;
     let original = context.projection.node(child)?;
     if atoms.get(&child)?.single_text(original) != Some(caption) { return None; }
-    same_visual_control(plan, context, target, child).then_some(child)
+    Some(child)
+}
+
+/// Establish a local visual unit, without deciding which of its sources may
+/// be omitted. An empty offscreen text can be a member of the native branch
+/// but supplies no location evidence. Only the visible face anchors the unit.
+fn contained_parts(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId,
+) -> Option<NodeId> {
+    let owner = context.projection.node(target)?;
+    if !matches!(role(owner), "button" | "menuButton" | "popUpButton" | "link" | "radioButton" | "checkBox" | "switch")
+        || owner.children.is_empty() || owner.native_children != owner.children
+        || !plan.same_scope(&owner.children, context)
+    { return None; }
+    if let [id] = owner.children.as_slice() {
+        // A repeated caption can be the only inner source. Leave ordinary
+        // single visual labels to the relation path (including its checks).
+        if field_text(owner, "visualLabelRef").is_some()
+            || context.projection.node(*id)?.field("textReadOnly") != Some(&Value::Bool(true))
+        { return None; }
+    }
+    let bounds = context.geometry.get(&target)?;
+    let shapes = context.shapes?;
+    let explicit = field_text(owner, "visualLabelRef");
+    let title = field_text(owner, "name")?;
+    let mut label = None;
+    for &id in &owner.children {
+        let child = context.projection.node(id)?;
+        let shape = shapes.get(&id)?;
+        let evidence = plan.evidence.get(&id)?;
+        if role(child) != "staticText" || !child.native_children.is_empty() || !child.children.is_empty()
+            || child.parent != Some(target) || !exact_parent(plan, id, target)
+            || plan.projected_parents.get(&id) != Some(&target) || evidence.incomplete || evidence.boundary
+            || shape.declarations || shape.multiline || shape.partial
+        { return None; }
+        if evidence.hidden {
+            if child.field("offscreen") != Some(&Value::Bool(true)) { return None; }
+            continue;
+        }
+        if !bounds.contains(context.geometry.get(&id)?) { return None; }
+        let matches = match explicit {
+            Some(reference) => child.reference == reference,
+            None => shape.single_text(child) == Some(title),
+        };
+        // Two plausible faces can represent e.g. the before/after values.
+        if matches && label.replace(id).is_some() { return None; }
+    }
+    label
 }
 
 fn unit_order(plan: &GeometricPlan, context: &GeometricContext<'_>, children: Vec<BlockId>, target: NodeId) -> Vec<BlockId> {
@@ -378,25 +434,34 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
     let mut users = HashMap::<_, usize>::new();
     for &target in &plan.target_refs {
         let node = context.projection.node(target).ok_or(GeometryError::Invalid("control unit target"))?;
-        let label = match field_text(node, "visualLabelRef") {
-            Some(reference) => context.projection.by_reference(reference).map(|label| label.id),
-            None => duplicate_child_caption(plan, context, target),
-        };
+        let parts = contained_parts(plan, context, target);
+        let label = parts.or_else(|| {
+            match field_text(node, "visualLabelRef") {
+                Some(reference) => context.projection.by_reference(reference).map(|label| label.id),
+                None => duplicate_child_caption(plan, context, target),
+            }
+        });
         if let Some(label) = label {
-            labels.insert(target, label);
+            labels.insert(target, (label, parts.is_some()));
             *users.entry(label).or_default() += 1;
         }
     }
     let mut used = HashSet::new();
     let mut index = MemberIndex::default();
     for target in plan.target_refs.clone() {
-        let Some(&label) = labels.get(&target) else { continue; };
+        let Some(&(label, measured_parts)) = labels.get(&target) else { continue; };
         if users[&label] != 1 || used.contains(&target) || used.contains(&label)
-            || !same_visual_control(plan, context, target, label)
+            || !same_visual_control(plan, context, target, label, measured_parts)
         {
             continue;
         }
-        let Some(span) = index.span(plan, context, &[target, label]) else { continue; };
+        let mut refs = vec![target, label];
+        if measured_parts {
+            let owner = context.projection.node(target).ok_or(GeometryError::Invalid("control owner"))?;
+            refs.extend(owner.children.iter().copied().filter(|&id| id != label));
+            if refs.iter().skip(2).any(|id| used.contains(id) || users.contains_key(id)) { continue; }
+        }
+        let Some(span) = index.span(plan, context, &refs) else { continue; };
         if plan.block(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?.kind == "field" { continue; }
         let children = unit_order(plan, context, span.children, target);
         let key = block_key(plan, "control-unit", span.parent, &children)?;
@@ -411,7 +476,7 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
         block.visual_unit = true;
         let key = plan.insert(block);
         index.reserve(span.parent, span.start, span.stop, key, plan);
-        used.extend([target, label]);
+        used.extend(refs);
         let node = context.projection.node(target).ok_or(GeometryError::Invalid("control unit target"))?;
         plan.decisions.push(format!("geometric-control-unit:{}", node.reference));
     }

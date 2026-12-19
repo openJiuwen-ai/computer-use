@@ -46,7 +46,9 @@ impl Source<'_> {
 // manufacture cell ownership or replace native header declarations. A
 // complete strip of sort buttons matching the table's own indexed columns
 // only identifies the purpose of their original container.
-pub(super) fn sort_headers(source: &Source<'_>, plan: &TablePlan, geometry: &Geometry) -> Option<NodeId> {
+pub(super) fn sort_headers(
+    source: &Source<'_>, plan: &TablePlan, geometry: &Geometry,
+) -> Option<(NodeId, HeaderCoverage)> {
     let width = plan.column_indices.len();
     if width < 2 || plan.remaining_refs.len() <= width || plan.headings.iter().any(Option::is_some)
         || plan.column_count.is_some_and(|count| count != width)
@@ -103,7 +105,22 @@ pub(super) fn sort_headers(source: &Source<'_>, plan: &TablePlan, geometry: &Geo
         true
     });
     let group = groups.next()?;
-    groups.next().is_none().then_some(group)
+    if groups.next().is_some() { return None; }
+    // A verified sort band permits naming a numbered column. Removing
+    // repeated coordinates additionally requires a complete, measured
+    // intersection of the row and column for every displayed field.
+    let aligned = plan.layout == "table" && !plan.partial && plan.rows.len() >= 2
+        && plan.column_labels.iter().all(Option::is_none)
+        && plan.rows.iter().all(|row| {
+            let Some(bounds) = geometry.get(&row.reference) else { return false; };
+            !row.partial && row.cells.len() == width
+                && row.cells.iter().zip(&columns).enumerate().all(|(i, (cell, column))| {
+                    let Some(rect) = geometry.get(&cell.reference) else { return false; };
+                    cell.column == i && !cell.partial && cell.column_span == 1 && cell.row_span == 1
+                        && bounds.contains(rect) && geometry.get(column).is_some_and(|band| band.contains(rect))
+                })
+        });
+    Some((group, if aligned { HeaderCoverage::ColumnsAndCells } else { HeaderCoverage::Columns }))
 }
 
 pub(super) fn select(

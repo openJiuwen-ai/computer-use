@@ -15,6 +15,7 @@ use super::{
 };
 
 mod capture;
+mod ranges;
 mod slices;
 #[cfg(test)]
 mod tests;
@@ -50,14 +51,19 @@ pub(crate) struct SharedActionDescriptions {
 
 #[derive(Default)]
 pub(crate) struct BlockSharing {
+    /// A complete native edge from this record. It has no column position.
+    pub unplaced_prefix: Option<[NodeId; 2]>,
     pub actions: Vec<SharedActionGroup>,
     pub descriptions: Vec<SharedActionDescriptions>,
     pub fields: Vec<SharedFieldGroup>,
+    pub ranges: Vec<ranges::Limits>,
 }
 
 #[derive(Default)]
 pub(crate) struct SharingPlan {
     pub by_block: HashMap<BlockId, BlockSharing>,
+    /// Adjacency proven with both original and displayed catalogues.
+    pub matching_record_menus: HashMap<NodeId, NodeId>,
     pub omitted_slots: HashMap<NodeId, HashSet<String>>,
     pub omitted_actions: HashMap<NodeId, HashSet<usize>>,
     pub action_exceptions: HashSet<NodeId>,
@@ -346,12 +352,12 @@ fn string_cost(value: &str) -> usize {
 }
 
 fn action_saving(refs: &[NodeId], spelling: &str, actions: &[Action]) -> usize {
-    if let Some([first, second]) = collection_command_keys(actions) {
+    if let Some(names) = collection_command_keys(actions) {
         // Compact local pairs omit the Actions prefix. Charging it once per
         // member would turn two short inline pairs into a longer declaration.
-        let pair = first.len() + ", ".len() + second.len();
-        let local = refs.len() * (", ".len() + pair);
-        let declaration = "Actions [elements ]: ".len() + spelling.chars().count() + pair + 1;
+        let commands = names.iter().map(|name| name.len()).sum::<usize>() + ", ".len() * (names.len() - 1);
+        let local = refs.len() * (", ".len() + commands);
+        let declaration = "Actions [elements ]: ".len() + spelling.chars().count() + commands + 1;
         return local.saturating_sub(declaration);
     }
     let label = "Secondary Actions";
@@ -522,12 +528,23 @@ fn share_action_descriptions(
 
 /// The compact spelling for these native commands is the exact key, even
 /// when a provider also supplied a localized description.
-pub(crate) fn collection_command_keys(actions: &[Action]) -> Option<[&str; 2]> {
-    let [first, second] = actions else { return None };
-    if !actions.iter().all(crate::render::atoms::standard_ax_command) { return None; }
-    let mut names = [first.name.as_str(), second.name.as_str()];
-    names.sort_unstable();
-    matches!(names, ["AXPress" | "AXConfirm", "AXShowMenu"]).then_some(names)
+pub(crate) fn collection_command_keys(actions: &[Action]) -> Option<&'static [&'static str]> {
+    const SETS: &[&[&str]] = &[
+        &["AXPress", "AXShowMenu"],
+        &["AXConfirm", "AXShowMenu"],
+        &["AXCancel", "AXShowMenu"],
+        &["AXCancel", "AXPress", "AXShowMenu"],
+    ];
+    if !(2..=3).contains(&actions.len()) || !actions.iter().all(crate::render::atoms::standard_ax_command) {
+        return None;
+    }
+    // The local action summary also spells an identical record just once.
+    // The complete source comparison keeps every occurrence and its order.
+    SETS.iter().copied().find(|set| {
+        set.iter().all(|name| actions.iter().any(|action| action.name == *name))
+            && actions.iter().enumerate().all(|(i, action)| set.contains(&action.name.as_str())
+                && actions[..i].iter().all(|other| other.name != action.name || other.record == action.record))
+    })
 }
 
 /// The declaration names each original target. Rows and cells stay separate,
@@ -545,16 +562,16 @@ fn peer_commands<'a>(
     let owner_role = field(&owner.native_fields, "role").and_then(Value::as_str);
     // Element pages retain descriptions inline. The standard command keys
     // on sibling list entries carry no description text in the compact view.
-    let pair = collection_command_keys(&atom.actions);
+    let keys = collection_command_keys(&atom.actions);
     let list_entry = role == "textField" && owner_role == Some("list")
-        && pair == Some(["AXConfirm", "AXShowMenu"]);
+        && matches!(keys, Some(["AXConfirm", "AXShowMenu"]));
     if !request.projection.options.share_descriptions && !list_entry { return None; }
     let tree_item = role == "row" && field(&node.native_fields, "subrole").and_then(Value::as_str) == Some("tree_item");
     let tree_branch = tree_item && field(&owner.native_fields, "subrole").and_then(Value::as_str) == Some("tree_item");
-    // A list item can expose both invocation and selection. The child
+    // An item can expose both invocation and selection. The child
     // controls keep their own commands, even when one has the same name.
     let select = atom.actions.iter().any(|action| action.record.get("kind").and_then(Value::as_str) == Some("select"));
-    let list_item = role == "row" && owner_role == Some("list") && select;
+    let selectable_item = role == "row" && (owner_role == Some("list") || tree_item) && select;
     let selection_only = atom.actions.iter().all(|action| matches!(
         action.record.get("kind").and_then(Value::as_str),
         Some("select" | "add_to_selection" | "remove_from_selection")
@@ -570,9 +587,29 @@ fn peer_commands<'a>(
     }) {
         return None;
     }
-    let parent = if list_entry {
+    // A measured field of independent markers can repeat the same small
+    // catalogue many times. Move only the complete spelling, never the
+    // click, focus or enabled state. Buttons and text inputs are not markers.
+    let markers = request.interface.footprints.marker_areas.contains(&parent)
+        && !atom.coverage.partial() && !atom.coverage.observation_only
+        && (keys.is_some() || matches!(atom.actions.as_slice(), [a] if crate::render::atoms::plain_menu(a))
+            || atom.actions.iter().all(|a| {
+            !crate::render::atoms::standard_ax_command(a) && a.label == a.name
+                && matches!(a.record.get("kind").and_then(Value::as_str),
+                Some("invoke" | "toggle" | "show_menu" | "expand" | "collapse"))
+        }));
+    let column = request.interface.footprints.toggle_columns.get(&atom.id).filter(|_| {
+        !atom.coverage.partial() && !atom.coverage.observation_only
+            && (matches!(keys, Some(["AXPress", "AXShowMenu"])) || atom.actions.iter().all(|a| {
+                !crate::render::atoms::standard_ax_command(a) && a.label == a.name
+                    && matches!(a.record.get("kind").and_then(Value::as_str), Some("invoke" | "toggle" | "show_menu"))
+            }))
+    });
+    let parent = if let Some(&first) = column {
+        first
+    } else if list_entry || markers {
         parent
-    } else if pair == Some(["AXPress", "AXShowMenu"]) {
+    } else if matches!(keys, Some(["AXPress", "AXShowMenu"])) {
         match (role, owner_role) {
             ("row", Some("table")) => parent,
             ("cell", Some("row")) if !request.evidence.contested_sources.contains(&parent) => {
@@ -590,7 +627,7 @@ fn peer_commands<'a>(
                     || crate::render::lines::sort_command(node, &action.record))
                     && action.label == action.name
                     && match action.record.get("kind").and_then(Value::as_str) {
-                        Some("invoke") => role != "row" || list_item,
+                        Some("invoke") => role != "row" || selectable_item,
                         Some("expand" | "collapse") => true,
                         Some("select" | "add_to_selection" | "remove_from_selection") => role == "row" || radio_selection,
                         _ => false,
@@ -608,6 +645,124 @@ fn peer_commands<'a>(
     }).collect::<Option<Vec<_>>>()?;
     let role = if tree_item && select { "tree_item" } else { role };
     Some((parent, role, catalogue))
+}
+
+type MenuSignature<'a> = (&'a Value, &'a Value, &'a str, &'a str);
+
+fn record_menu<'a>(request: &SharingRequest<'a>, id: NodeId) -> Option<MenuSignature<'a>> {
+    let atom = request.atoms.atoms.get(&id)?;
+    let source = request.evidence.actions.get(&id)?;
+    let [action] = atom.actions.as_slice() else { return None };
+    if request.excluded_sources.contains(&id) || request.evidence.contested_sources.contains(&id)
+        || atom.actions_unavailable || atom.coverage.partial() || atom.coverage.observation_only
+        || source.names.len() != 1 || source.names[0] != action.name || source.keys.len() != 1
+        || action.source != id || !crate::render::atoms::plain_menu(action)
+        || request.compression.is_some_and(|e| {
+            let report = &e.reports[id.0];
+            report.path_commands != 0 || report.direct_commands != 1 + report.positioning
+        })
+    { return None; }
+    Some((&source.keys[0], &action.record, &action.name, &action.label))
+}
+
+/// A leading zero-width space has no positive rectangle to assign to a
+/// column. Its complete native path can still prove that it belongs to
+/// this record. Include both IDs only if both have the *same* command.
+/// Neither the marker nor its wrapper supplies geometry to any other rule.
+fn prefix_menu(
+    request: &SharingRequest<'_>, block: BlockId, members: &[NodeId], menu: MenuSignature<'_>,
+) -> Option<[NodeId; 2]> {
+    use crate::geometric::{role, ParentReport};
+    use crate::geometry::Shape;
+    let &[owner, first, ..] = members else { return None };
+    let plan = request.interface;
+    let root = plan.block(block)?;
+    let source = request.projection.node(owner)?;
+    let &[holder, next, ..] = source.native_children.as_slice() else { return None };
+    if role(source) != "group" || root.primary_ref != Some(owner) || first != next
+        || source.native_children != source.children
+    { return None; }
+    let facts = request.compression?;
+    let wrapper = request.projection.node(holder)?;
+    let &[leaf] = wrapper.native_children.as_slice() else { return None };
+    let text = request.projection.node(leaf)?;
+    let frame = request.atoms.atoms.get(&holder)?;
+    if role(wrapper) != "group" || wrapper.children != [leaf] || !text.native_children.is_empty()
+        || !frame.states.is_empty() || !frame.slots.is_empty() || !frame.declarations.is_empty()
+        || !crate::content::readable::zero_width_space(request.atoms.atoms.get(&leaf)?, text)
+        || !root.children.contains(plan.ref_locations.get(&holder)?)
+        || root.children.first() != plan.ref_locations.get(&leaf)
+    { return None; }
+    for (id, parent) in [(holder, owner), (leaf, holder)] {
+        let status = facts.spatial.get(id.0)?;
+        let node = request.projection.node(id)?;
+        if status.excluded() || status.shape != Shape::ZeroWidth || node.scope != source.scope
+            || !matches!(plan.native.parent_reports.get(&id), Some(ParentReport::Confirmed(p)) if *p == parent)
+            || plan.projected_parents.get(&id) != Some(&parent)
+            || facts.incomplete_content.contains(&id) || facts.independent_endpoints.contains(&id)
+            || request.projection.options.focused == Some(id)
+            || request.projection.anchor(id)?.region != request.projection.anchor(owner)?.region
+            || record_menu(request, id)? != menu
+        { return None; }
+    }
+    Some([holder, leaf])
+}
+
+/// The membership of this declaration is exact. Never turn one menu on a
+/// container into an implicit default for its children or neighbouring rows.
+fn share_record_menus(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
+    let request = &planner.request;
+    let previous = &request.interface.footprints.previous_rows;
+    let mut complete = HashMap::new();
+    // Keep a locally consistent run even when a card also contains a
+    // separately laid-out heading, metadata row or command area.
+    let runs = request.interface.footprints.records.iter().flat_map(|(block, members)| {
+        request.interface.record_runs(members).map(move |run| (block, run, run.len() == members.len()))
+    });
+    for (block, members, whole) in runs.filter(|(_, refs, _)| refs.len() >= 3) {
+        let mut common = None;
+        let mut refs = Vec::new();
+        for &id in members {
+            if plan.omitted_actions.contains_key(&id) { continue; }
+            let Some(signature) = record_menu(request, id) else { continue };
+            if *common.get_or_insert(signature) == signature { refs.push(id); }
+        }
+        if refs.len() < 3 { continue; }
+        let uniform = whole && members.len() == refs.len();
+        let prefix = common.filter(|_| uniform).and_then(|menu| prefix_menu(request, *block, members, menu));
+        if let Some(pair) = prefix { refs.splice(1..1, pair); }
+        let first = &request.atoms.atoms[&refs[0]].actions[0];
+        let cost = crate::render::atoms::direct_action_label(request.atoms.captured_details, [first]).len()
+            + ": ".len() + first.name.chars().count();
+        let declaration = "Elements  each have ".len() + planner.rendered_refs(&refs)?.chars().count() + cost + 1;
+        let saved = (refs.len() * cost).saturating_sub(declaration);
+        if saved == 0 { continue; }
+        if uniform && !previous.is_empty() {
+            if let Some(signature) = common {
+                complete.insert(refs[0], signature);
+            }
+        }
+        for &id in &refs {
+            let index = request.atoms.atoms[&id].actions[0].catalogue_index;
+            plan.omitted_actions.entry(id).or_default().insert(index);
+        }
+        let shared = plan.by_block.entry(*block).or_default();
+        shared.unplaced_prefix = prefix;
+        shared.actions.push(SharedActionGroup {
+            refs, actions: vec![first.clone()], estimated_saved_characters: saved,
+        });
+    }
+    // Two adjacent captions can render the same command even when the
+    // native descriptions or issue records differ. Keep the original
+    // comparison here, while both source catalogues are still available.
+    for (&id, signature) in &complete {
+        if let Some(&prior) = previous.get(&id) {
+            if complete.get(&prior) == Some(signature) {
+                plan.matching_record_menus.insert(id, prior);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn share_actions(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
@@ -702,6 +857,10 @@ fn share_actions(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
     }
     for refs in peers.iter().flat_map(|ids| request.interface.region_runs(ids)) {
         if refs.len() < 2 { continue; }
+        if refs.len() < 3 && (request.interface.footprints.toggle_columns.contains_key(&refs[0])
+            || request.projection.node(refs[0]).and_then(|n| n.parent)
+                .is_some_and(|id| request.interface.footprints.marker_areas.contains(&id)))
+        { continue; }
         let positions = 0..request.atoms.atoms[&refs[0]].actions.len();
         bundles.push(positions.map(|i| refs.iter().map(|&id| (id, i)).collect()).collect());
     }
@@ -839,12 +998,15 @@ fn share_fields(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
     let compact = request.projection.options.share_descriptions && request.projection.options.subtree.is_none();
     let mut indexes = HashMap::new();
     let mut groups = Vec::new();
+    let mut limits = ranges::Candidates::default();
     for &id in &request.atoms.order {
         if request.excluded_sources.contains(&id) {
             continue;
         }
         let atom = &request.atoms.atoms[&id];
         let node = request.projection.node(id).ok_or(SharingError("missing field sharing source"))?;
+        let strip = request.atoms.demand.toolbar_strips.get(&id);
+        let mut bounds = [None; 2];
         for slot in &atom.slots {
             let supported = match (slot.key.as_str(), slot.protection, &slot.value) {
                 ("help" | "description", None, Value::Text(value)) => !value.is_empty() && auxiliary_text(atom, &slot.key),
@@ -876,6 +1038,10 @@ fn share_fields(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
             {
                 continue;
             }
+            if strip.is_some() && matches!(slot.key.as_str(), "rangeMinimum" | "rangeMaximum") {
+                bounds[usize::from(slot.key == "rangeMaximum")] = Some(slot);
+                continue;
+            }
             let Some(scope) = member_scope(request, atom, Some(&slot.key))? else { continue };
             let value = match &slot.value {
                 Value::Text(text) => (Some(text.as_str()), None),
@@ -884,7 +1050,11 @@ fn share_fields(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
             };
             grouped(&mut indexes, &mut groups, (scope, slot.key.as_str(), slot.label, slot.format.name(), value), (id, slot));
         }
+        if let (Some(&first), [Some(low), Some(high)]) = (strip, bounds) {
+            limits.add(planner, atom, first, low, high)?;
+        }
     }
+    limits.declare(planner, plan)?;
     for members in groups {
         if members.len() < 2 { continue; }
         if members[0].1.value.as_str() == Some("") {
@@ -915,6 +1085,7 @@ pub(crate) fn plan_sharing(request: SharingRequest<'_>) -> Result<SharingPlan> {
     let planner = Planner { request, display_parents };
     let mut result = SharingPlan::default();
     share_actions(&planner, &mut result)?;
+    share_record_menus(&planner, &mut result)?;
     share_fields(&planner, &mut result)?;
     Ok(result)
 }

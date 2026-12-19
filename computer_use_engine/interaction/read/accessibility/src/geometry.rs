@@ -132,6 +132,15 @@ fn valid_rect([x, y, width, height]: Rect) -> bool {
         && (x + width).is_finite() && (y + height).is_finite() && (width * height).is_finite()
 }
 
+// A line can retain one spatial relation through an axis transform. It
+// must never become a positive rectangle for layout or hit testing.
+fn valid_extent(rect: Rect, line: bool) -> bool {
+    if !line { return valid_rect(rect); }
+    let [x, y, w, h] = rect;
+    rect.iter().all(|n| n.is_finite()) && (x + w).is_finite() && (y + h).is_finite()
+        && ((w == 0. && y + h > y) || (h == 0. && x + w > x))
+}
+
 /// These dimensions stay independent. A reported zero can describe a caret,
 /// while an absent size gives no evidence of a deliberate placeholder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +211,7 @@ pub(crate) fn axis_transform(matrix: &Value) -> Option<[f64; 6]> {
     Some([a, b, c, d, tx, ty])
 }
 
-fn transformed([x, y, width, height]: Rect, matrix: &Value) -> Option<Rect> {
+fn transformed([x, y, width, height]: Rect, matrix: &Value, line: bool) -> Option<Rect> {
     let [a, b, c, d, tx, ty] = axis_transform(matrix)?;
     let points = [(x, y), (x + width, y), (x, y + height), (x + width, y + height)]
         .map(|(px, py)| (a * px + c * py + tx, b * px + d * py + ty));
@@ -216,7 +225,7 @@ fn transformed([x, y, width, height]: Rect, matrix: &Value) -> Option<Rect> {
         bottom = bottom.max(py);
     }
     let rect = [left, top, right - left, bottom - top];
-    valid_rect(rect).then_some(rect)
+    valid_extent(rect, line).then_some(rect)
 }
 
 fn convert(
@@ -226,6 +235,7 @@ fn convert(
     // The common screen-space path does not allocate a visited set.
     let mut visited = HashSet::new();
     let mut conversion = Conversion::Direct;
+    let line = rect[3] == 0. && rect[2] > 0.;
     loop {
         let space = spaces.get(id).ok_or(if visited.is_empty() {
             Conversion::UnknownSpace
@@ -240,12 +250,12 @@ fn convert(
             (None, None) => {
                 let [x, mut y, width, height] = rect;
                 if text(space, "y_direction") == Some("up") { y = -(y + height); }
-                if !valid_rect([x, y, width, height]) { return Err(Conversion::Overflow); }
+                if !valid_extent([x, y, width, height], line) { return Err(Conversion::Overflow); }
                 return Ok((Box { space: id.to_owned(), x, y, width, height }, conversion));
             }
             (Some(parent), Some(matrix)) => {
                 if !visited.insert(id) { return Err(Conversion::Cycle); }
-                rect = transformed(rect, matrix).ok_or(Conversion::Unsupported)?;
+                rect = transformed(rect, matrix, line).ok_or(Conversion::Unsupported)?;
                 conversion = Conversion::Transformed;
                 id = parent;
             }
@@ -263,11 +273,29 @@ fn comparable_box(geometry: &Value, spaces: &Value, issues: &Restrictions<'_>) -
 
 pub(crate) type Geometry = HashMap<NodeId, Box>;
 
+/// A sparse, separate index. A segment can support comparison with a
+/// measured row at the edge of its parent, never rectangular placement.
+#[derive(Debug, Default)]
+pub(crate) struct HorizontalSegments(HashMap<NodeId, Box>);
+
+impl HorizontalSegments {
+    pub(crate) fn get(&self, id: NodeId) -> Option<&Box> { self.0.get(&id) }
+
+    fn insert(&mut self, id: NodeId, bounds: &Value, spaces: &Value, issues: &Restrictions<'_>) {
+        let [Some(x), Some(y), Some(w)] = ["x", "y", "width"].map(|key| bounds.get(key).and_then(number))
+            else { return };
+        if let Ok((segment, _)) = convert([x, y, w, 0.], bounds, spaces, issues) {
+            if segment.height == 0. { self.0.insert(id, segment); }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct BoundsIndex {
     pub(crate) layout: std::sync::Arc<Geometry>,
     pub(crate) excluded: Geometry,
     pub(crate) status: std::sync::Arc<Vec<SpatialStatus>>,
+    pub(crate) segments: std::sync::Arc<HorizontalSegments>,
 }
 
 pub(crate) fn collect_bounds(observation: &Value) -> BoundsIndex {
@@ -301,6 +329,7 @@ pub(crate) fn collect_bounds(observation: &Value) -> BoundsIndex {
     }
     let mut layout = Geometry::new();
     let mut excluded = Geometry::new();
+    let mut segments = HorizontalSegments::default();
     for (index, (token, node)) in nodes.iter().enumerate() {
         let item = &mut status[index];
         let bounds = node.get("geometry").and_then(|g| g.get("bounds"));
@@ -319,9 +348,14 @@ pub(crate) fn collect_bounds(observation: &Value) -> BoundsIndex {
                 }
                 Err(reason) => reason,
             }
-        } else { Conversion::NoArea };
+        } else {
+            if let Some(bounds) = bounds.filter(|_| kind == Shape::ZeroHeight && !item.excluded()) {
+                segments.insert(NodeId(index), bounds, spaces, &issues);
+            }
+            Conversion::NoArea
+        };
     }
-    BoundsIndex { layout: std::sync::Arc::new(layout), excluded, status: std::sync::Arc::new(status) }
+    BoundsIndex { layout: layout.into(), excluded, status: status.into(), segments: segments.into() }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

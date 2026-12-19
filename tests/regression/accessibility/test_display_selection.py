@@ -138,7 +138,7 @@ def test_blocked_window_materializes_inline_recovery_only_for_a_possible_overvie
     cap = traced_capture(native_read, raw)
     snap = numbered(cap)
     view = snap.numbered.prepare(window=(5, False, None, [3], True, True), trace=True).render(False)
-    caption = "1 button Angle (DEG), Secondary Actions: Invoke.Invoke"
+    caption = '1 button Angle [text 2: "DEG"], Secondary Actions: Invoke.Invoke'
     if members < 12:
         assert caption in view.text() and view.content_directory() is None
     else:

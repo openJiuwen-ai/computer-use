@@ -346,6 +346,16 @@ pub(super) fn click_deferred(node: &ProjectionNode) -> bool {
         && node.seq("blockedBy").is_empty()
 }
 
+/// A complete catalogue is still inspectable when activation is disabled.
+/// Snapshot comparison must use the same predicate as compact rendering.
+pub(crate) fn disabled_catalogue(node: &ProjectionNode) -> bool {
+    node.false_flag("enabled") && !observation_only(node) && !click_deferred(node)
+}
+
+pub(crate) fn suppressed_self_command(action: &Value) -> bool {
+    action.seq("target").is_empty() && !action.false_flag("available")
+}
+
 pub(super) fn deferred_operations(node: &ProjectionNode) -> impl Iterator<Item = (&'static str, &'static str)> {
     let report = node.value("enabledReport").filter(|_| node.seq("blockedBy").is_empty());
     let hinted = |op| report.is_some_and(|value| value.flag(op));
@@ -363,6 +373,8 @@ pub(super) fn standard_click(node: &ProjectionNode) -> bool {
 }
 
 pub(super) const MISSING_ENABLEMENT: &str = "Enabled: ?";
+pub(crate) const TEXT_REPLACEMENT: &str = "supports text replacement";
+pub(crate) const TYPING_UNAVAILABLE: &str = "typing unavailable";
 
 // Conventional controls normally leave positive enablement implicit.
 // A missing report is not evidence of either a restriction or a capability.
@@ -539,14 +551,21 @@ pub(super) fn state_labels(
         if enabled && caps.text("typeText") == Some("available") {
             states.push("text-input".to_owned());
         } else if enabled && caps.text("replaceText") == Some("available") {
-            states.push("replace-only".to_owned());
+            // A value setter does not settle whether keyboard input, selection
+            // or invocation would work. Report only the observed distinction.
+            states.push(TEXT_REPLACEMENT.to_owned());
+            if caps.text("typeText") == Some("unavailable") {
+                states.push(TYPING_UNAVAILABLE.to_owned());
+            }
         }
         if caps.text("replaceText") == Some("unavailable") && caps.text("typeText") != Some("unavailable") {
             states.push("replace unavailable".to_owned());
         }
         if enabled && caps.text("focus") == Some("available") && caps.text("typeText") != Some("available") && show_focusable {
             states.push("focusable".to_owned());
-        } else if lone_input && node.flag("focusable") && caps.text("focus") == Some("unknown") {
+        } else if (lone_input || enabled && (role(node) == "staticText" || node.flag("offscreen")) && show_focusable)
+            && node.flag("focusable") && caps.text("focus") == Some("unknown")
+        {
             states.push("reported focusable".to_owned());
         }
     } else {
@@ -808,15 +827,14 @@ pub(crate) fn sort_command(node: &ProjectionNode, action: &Value) -> bool {
         && action.text("kind") == Some("invoke") && action.text("name") == Some("AXPress")
 }
 
-pub(super) fn secondary_actions(node: &ProjectionNode) -> Vec<&Value> {
+pub(super) fn secondary_actions<'a>(
+    node: &'a ProjectionNode, commands: &crate::facts::provider::CommandContext<'_>,
+) -> Vec<&'a Value> {
     let actions = node.seq("actions");
     let cap = capabilities(node);
     let selected = node.flag("selectable");
     let role = role(node);
     let menu_item = matches!(role, "menuItem" | "menuBarItem");
-    let has_invoke = actions
-        .iter()
-        .any(|action| action.text("kind").or_else(|| action.text("name")) == Some("invoke"));
     actions
         .iter()
         .filter(|action| {
@@ -827,18 +845,11 @@ pub(super) fn secondary_actions(node: &ProjectionNode) -> Vec<&Value> {
                 return true;
             }
             match kind {
-                Some("invoke") if sort_command(node, action) || crate::facts::provider::separate_invoke(action, actions) => true,
+                Some("invoke") if sort_command(node, action) || commands.separate_invoke(action) => true,
                 Some("invoke") if !selected => !cap.map_or(ordinary_control(node) || menu_item, |cap| {
                     cap.text("click") == Some("available")
                 }),
                 Some("select") if !selected && cap.is_none() && menu_item => false,
-                Some("show_menu")
-                    if !selected
-                        && node.flag("pressable")
-                        && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
-                {
-                    has_invoke || cap.is_some_and(|cap| cap.text("click") != Some("available"))
-                }
                 Some("expand" | "collapse") if node.flag("expandable") && cap.is_none() => false,
                 _ => true,
             }
@@ -859,7 +870,10 @@ pub(crate) fn actions(
     let mut labels = Vec::new();
     let mut native = Vec::new();
     let mut pairs = Vec::new();
-    for action in secondary_actions(node) {
+    let actions = node.seq("actions");
+    let commands = crate::facts::provider::CommandContext::new(actions);
+    let mut seen = HashSet::new();
+    for action in secondary_actions(node, &commands) {
         native.push(action.clone());
         let name = action.text("name").ok_or(TextError::Invalid("action name"))?;
         if options.compact
@@ -874,17 +888,15 @@ pub(crate) fn actions(
             .text("description")
             .filter(|label| !label.is_empty())
             .unwrap_or(name);
-        let ambiguous = node.seq("actions").iter().any(|other| {
-            other.text("name") != Some(name)
-                && (other.text("name") == Some(label) || other.text("description") == Some(label))
-        });
+        let ambiguous = commands.ambiguous(name, label) || label != name && commands.conflicting_descriptions(action);
         let label = if ambiguous {
             format!("{} [name: {}]", field(label), quoted(name))
         } else {
             field(label)
         };
         pairs.push((name.to_owned(), label.clone()));
-        if !labels.contains(&label) {
+        let unique = if actions.len() <= 8 { !labels.contains(&label) } else { seen.insert(label.clone()) };
+        if unique {
             labels.push(label);
         }
     }
@@ -1746,6 +1758,7 @@ fn node_line(
             layout,
             omitted_action_keys: None,
             enablement: enabled,
+            implicit_invocation: false,
         },
         lines,
         summary,

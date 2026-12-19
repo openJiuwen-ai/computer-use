@@ -386,7 +386,7 @@ impl Projection {
     }
 
     pub(super) fn keep(&self, id: NodeId) -> bool {
-        if self.sources.labels.separate.contains(&id) { return true; }
+        if self.sources.labels.separate.contains(&id) || self.sources.bands.contains_key(&id) { return true; }
         let Some(subtree) = self.options.subtree else { return false };
         if subtree == id {
             return true;
@@ -616,7 +616,7 @@ impl Projection {
         Ok(None)
     }
 
-    pub(super) fn complete_caption<'a>(
+    pub(crate) fn complete_caption<'a>(
         &self, node: &'a ProjectionNode, name: &str, evidence: &CompressionEvidence,
     ) -> Option<&'a str> {
         let (_, presented) = node.provenance.iter().find(|(key, _)| key == name)?;

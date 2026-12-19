@@ -9,6 +9,8 @@ use super::{compact::ViewportNote, value::Value};
 #[path = "diff/signature.rs"]
 mod signature;
 pub(crate) mod visible;
+mod invocation;
+pub(crate) use invocation::Invocation;
 
 #[path = "diff/prepared.rs"]
 mod prepared;
@@ -21,6 +23,16 @@ pub(crate) type RootContexts = HashMap<String, Vec<(String, String)>>;
 pub(crate) type Bindings = HashMap<String, String>;
 pub(crate) type LayoutOrders = HashMap<String, Vec<String>>;
 
+/// A clickable label need not show positive enablement or the absence of
+/// a report. Only its transition needs a notice. Disabled, conflicting or
+/// partial reports are explicit in the current observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiverEnablement {
+    Enabled,
+    Unreported,
+    Explicit,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ComparisonNode {
     pub reference: String,
@@ -30,6 +42,8 @@ pub(crate) struct ComparisonNode {
     pub content: String,
     pub coverage: Option<String>,
     pub action_catalogue_complete: Option<bool>,
+    pub receiver_enablement: Option<ReceiverEnablement>,
+    pub implicit_invocation: Option<Invocation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -260,6 +274,12 @@ impl LayoutOrderChange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ActionChange {
+    AdditionalNames,
+    Disabled,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TreeDelta {
     changes: Vec<(String, Change)>,
@@ -279,8 +299,11 @@ pub(crate) struct TreeDelta {
     pub reading_changed: HashSet<String>,
     pub note_changes: NoteChanges,
     pub action_catalogue_completed: HashSet<String>,
-    pub action_tail_changed: HashSet<String>,
+    pub action_tail_changed: HashMap<String, ActionChange>,
     pub changed_icons: HashSet<String>,
+    pub empty_values: Vec<String>,
+    pub enablement_changes: Vec<(String, ReceiverEnablement)>,
+    pub invocation_changes: Vec<(String, Invocation, Invocation)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -432,8 +455,11 @@ struct WorkingDelta<'a> {
     reading_changed: HashSet<String>,
     note_changes: NoteChanges,
     action_catalogue_completed: HashSet<&'a str>,
-    action_tail_changed: HashSet<&'a str>,
+    action_tail_changed: HashMap<&'a str, ActionChange>,
     changed_icons: HashSet<&'a str>,
+    empty_values: Vec<&'a str>,
+    enablement_changes: Vec<(&'a str, ReceiverEnablement)>,
+    invocation_changes: Vec<(&'a str, Invocation, Invocation)>,
 }
 
 impl WorkingDelta<'_> {
@@ -461,8 +487,11 @@ impl WorkingDelta<'_> {
         delta.note_changes = self.note_changes;
         delta.reading_changed = self.reading_changed;
         delta.action_catalogue_completed = self.action_catalogue_completed.into_iter().map(str::to_owned).collect();
-        delta.action_tail_changed = self.action_tail_changed.into_iter().map(str::to_owned).collect();
+        delta.action_tail_changed = self.action_tail_changed.into_iter().map(|(id, kind)| (id.to_owned(), kind)).collect();
         delta.changed_icons = self.changed_icons.into_iter().map(str::to_owned).collect();
+        delta.empty_values = self.empty_values.into_iter().map(str::to_owned).collect();
+        delta.enablement_changes = self.enablement_changes.into_iter().map(|(id, state)| (id.to_owned(), state)).collect();
+        delta.invocation_changes = self.invocation_changes.into_iter().map(|(id, old, new)| (id.to_owned(), old, new)).collect();
         delta
     }
 }
@@ -653,6 +682,7 @@ fn compare<'a>(
         hunks: None, shared_context: Vec::new(), unreported_status: Vec::new(), renumbered: Vec::new(),
         viewport_columns_changed, viewport_notes, action_catalogue_completed, action_tail_changed: Default::default(),
         changed_icons: Default::default(),
+        empty_values: Vec::new(), enablement_changes: Vec::new(), invocation_changes: Vec::new(),
         reading_changed: before.reading_predecessors.keys().chain(after.reading_predecessors.keys())
             .filter(|id| before.reading_predecessors.get(*id) != after.reading_predecessors.get(*id))
             .cloned().collect(),
@@ -680,9 +710,12 @@ fn compare_visible<'a>(
     let mut changes = OrderedChanges::new();
     let mut coverage_changed = HashSet::new();
     let mut action_catalogue_completed = HashSet::new();
-    let mut action_tail_changed = HashSet::new();
+    let mut action_tail_changed = HashMap::new();
     let mut unchanged_control_groups = HashSet::new();
     let mut changed_icons = HashSet::new();
+    let mut empty_values = Vec::new();
+    let mut enablement_changes = Vec::new();
+    let mut invocation_changes = Vec::new();
     let (previous_refs, current_refs) = refs;
     // A display alias belongs to a native binding for the session. Match only
     // unique bindings in this scope, including after restoring a detached baseline.
@@ -705,15 +738,33 @@ fn compare_visible<'a>(
                 changes.insert(id, Change::Modified);
                 changed_icons.insert(id);
             }
+            if let (Some(old), Some(current)) = (prior.receiver_enablement, node.receiver_enablement) {
+                if old != current && current != ReceiverEnablement::Explicit
+                    && previous_refs.get(id).is_some_and(|target| Some(target) == current_refs.get(id))
+                {
+                    changes.insert(id, Change::Modified);
+                    enablement_changes.push((id, current));
+                }
+            }
+            if let (Some(old), Some(now)) = (prior.implicit_invocation, node.implicit_invocation) {
+                if old != now && previous_refs.get(id).is_some_and(|target| Some(target) == current_refs.get(id)) {
+                    changes.insert(id, Change::Modified);
+                    invocation_changes.push((id, old, now));
+                }
+            }
+            if node.content.starts_with("empty:") && !prior.content.starts_with("empty:") {
+                changes.insert(id, Change::Modified);
+                empty_values.push(id);
+            }
             if prior.coverage != node.coverage {
                 changes.insert(id, Change::Modified);
                 coverage_changed.insert(id);
             }
-            if !prior.signature.is_empty() && !node.signature.is_empty() && prior.signature != node.signature
-                && previous_refs.get(id).is_some_and(|binding| Some(binding) == current_refs.get(id))
+            if let Some(kind) = visible::action_change(&prior.signature, &node.signature)
+                .filter(|_| previous_refs.get(id).is_some_and(|binding| Some(binding) == current_refs.get(id)))
             {
                 changes.insert(id, Change::Modified);
-                action_tail_changed.insert(id);
+                action_tail_changed.insert(id, kind);
             }
             if prior.action_catalogue_complete == Some(false) && node.action_catalogue_complete == Some(true) {
                 changes.insert(id, Change::Modified);
@@ -757,7 +808,9 @@ fn compare_visible<'a>(
         } else {
             visible::unreported_status(before, after, current_refs)
         },
-        hunks: Some(hunks), shared_context, unchanged_control_groups, changed_icons, renumbered, reading_changed: Default::default(),
+        hunks: Some(hunks), shared_context, unchanged_control_groups, changed_icons, empty_values, renumbered,
+        enablement_changes, invocation_changes,
+        reading_changed: Default::default(),
         note_changes: compare_model_notes(&before.model_notes, display),
         layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
     }

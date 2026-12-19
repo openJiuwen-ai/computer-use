@@ -161,7 +161,7 @@ fn root_evidence(root: &CompactRoot, trace: bool) -> Value {
     // Trace the final destination when a field consumes a member. The
     // member's provisional dispositions are no longer independent claims.
     let composed: HashSet<_> = root.fields.fields.iter().flat_map(|field| &field.members)
-        .filter(|member| matches!(member.mode, MemberMode::DisplayText | MemberMode::Decoration))
+        .filter(|member| root.atoms.demand.inline.contains_key(&member.source))
         .map(|member| member.source).collect();
     let fields = root
         .atoms
@@ -252,6 +252,10 @@ fn root_evidence(root: &CompactRoot, trace: bool) -> Value {
         field.members.iter().filter_map(move |member| {
             let kind = match member.mode {
                 MemberMode::Decoration => "decoration",
+                MemberMode::RepeatedCaption => "repeated-caption",
+                MemberMode::EmptyOffscreen => "empty-offscreen",
+                MemberMode::Template => "template",
+                MemberMode::ContextTitle => "context-title",
                 MemberMode::DisplayText => "display-text",
                 MemberMode::CaptionReference => "caption-reference",
                 _ => return None,
@@ -263,8 +267,33 @@ fn root_evidence(root: &CompactRoot, trace: bool) -> Value {
             ]))
         })
     }).collect();
+    // Candidate membership and selected plans are distinct. A later excerpt
+    // may not deliver a declaration. Delivery is measured on the final text.
+    let records = root.interface.footprints.records.iter().map(|(key, ids)| {
+        let menus = root.sharing.by_block.get(key).into_iter().flat_map(|sharing| &sharing.actions)
+            .filter(|g| matches!(g.actions.as_slice(), [a] if crate::render::atoms::plain_menu(a)))
+            .map(|group| refs(&group.refs)).collect();
+        map([
+            ("owner", reference(ids[0])),
+            ("members", refs(ids)),
+            ("menus", Value::Seq(menus)),
+        ])
+    }).collect();
+    let enclosures = root.interface.footprints.enclosures.iter().map(|unit| {
+        let selected = root.fields.layers.get(&unit.block);
+        map([
+            ("owner", reference(unit.owner)),
+            ("members", refs(&unit.layers)),
+            ("adjacent_text", Value::Bool(unit.adjacent_text)),
+            ("previous_row", root.interface.footprints.previous_rows.get(&unit.owner).copied().map_or(Value::Null, reference)),
+            ("grouped", Value::Bool(selected.is_some())),
+            ("titles", selected.map_or(Value::Null, |g| refs(&g.titles))),
+        ])
+    }).collect();
     map([
         ("root", reference(projection.root)),
+        ("records", Value::Seq(records)),
+        ("enclosures", Value::Seq(enclosures)),
         ("sources", Value::Seq(sources)),
         ("label_edges", Value::Seq(edges)),
         ("url_peers", if trace {

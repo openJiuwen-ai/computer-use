@@ -5,6 +5,8 @@
 mod linux;
 pub(super) mod mobile;
 mod windows;
+mod commands;
+pub(crate) use commands::CommandContext;
 
 use super::{any, integer, is_bool, is_text, macos, map, nonnegative, number, path, set, text, Builder, Value};
 
@@ -526,20 +528,6 @@ pub(super) fn actions(node: &mut Builder<'_>) {
     }
 }
 
-// A click alone cannot identify the command when the same control can
-// invoke and also expand, toggle or select. Losing one of the named actions
-// can change the click's meaning even if a click is still possible.
-pub(crate) fn separate_invoke(action: &Value, actions: &[Value]) -> bool {
-    let mut names = actions.iter().filter_map(|item| item.get("name").and_then(Value::as_str));
-    match action.get("name").and_then(Value::as_str) {
-        Some("Invoke.Invoke") => names.any(|name| matches!(name,
-            "ExpandCollapse.Expand" | "Toggle.Toggle" | "SelectionItem.Select")),
-        Some(name @ ("click" | "press" | "activate")) => names.any(|other| {
-            other != name && ["click", "press", "activate", "toggle"].iter().any(|key| other.eq_ignore_ascii_case(key))
-        }),
-        _ => false,
-    }
-}
 
 pub(crate) fn operation_interfaces(raw: &Value) -> &[Value] {
     raw.as_seq().filter(|items| items.len() <= 64 &&
