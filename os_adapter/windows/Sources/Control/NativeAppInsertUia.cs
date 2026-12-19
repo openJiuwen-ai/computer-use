@@ -47,7 +47,7 @@ namespace ComputerUse.Windows
                         // native queue. The returned role still describes the App.
                         ValidateDispatchReceiver(request);
                         ValidateDispatchFocus(request);
-                        NativeRoute(request);
+                        NativeRecipient(request);
                         return new NativeKeyboardState { Native = target,    Label = target.Window.Native.Name,
                                                          Enabled = true,     Foreground = true,
                                                          WindowRoute = true, Focused = true };

@@ -14,38 +14,30 @@ namespace ComputerUse.Windows
             if (plan.Evidence == NativeObjectEvidenceRequirement.ValueReplacement)
             {
                 var value = provider as INativeValueReplacementObjectProvider;
-                if (plan.Unit != "native_text_edit" || plan.Contract.SelectionInsert != null || value == null)
+                if (plan.Unit != "native_value_replace" || plan.Contract.SelectionInsert != null || value == null)
                     throw new Failure("invalid_request", "the whole-value query belongs only to its selected replacement unit");
                 return value.ReadValueReplacement(plan.Target, plan.Contract.Within, r);
             }
             var exact = provider as INativeExactActionObjectProvider;
             if (plan.Evidence == NativeObjectEvidenceRequirement.ExactAction && exact != null &&
-                !plan.Contract.FixedClickChoice && !plan.Contract.RequireCollapsedExpansion)
+                !plan.Contract.FixedClickChoice)
             {
-                var exactState = exact.ReadAction(plan.Target, plan.Contract.Within, plan.Contract.Action, r);
-                if (plan.Contract.ClickTargetCondition != null)
-                    plan.Contract.ClickTargetCondition.Require(r);
-                return exactState;
+                return exact.ReadAction(plan.Target, plan.Contract.Within, plan.Contract.Action, r);
             }
-            if (!plan.Contract.RequireCollapsedExpansion)
+            if (plan.Contract.ExpansionClick || plan.Contract.ActionIntent == "openMenu" &&
+                plan.Contract.Action != NativeClickAction.ShowMenu)
             {
-                var click = plan.Contract.Click == null ? null : provider as INativeClickObjectProvider;
-                var ordinary = click == null ? provider.Read(plan.Target, plan.Contract.Within, r)
-                                             : click.ReadClick(plan.Target, plan.Contract.Within, r);
-                if (plan.Contract.ClickTargetCondition != null)
-                    plan.Contract.ClickTargetCondition.Require(r);
-                return ordinary;
+                var expansion = provider as INativeExpansionObjectProvider;
+                if (expansion != null)
+                {
+                    var observed = NativePointerProperty.Optional(
+                        () => expansion.ReadExpansion(plan.Target, plan.Contract.Within, r), r);
+                    if (observed != null) return observed;
+                }
             }
-            if (plan.Unit != "native_action" || plan.Contract.Action != "ExpandCollapse.Expand")
-                throw new Failure("invalid_request",
-                                  "the collapsed expansion condition belongs only to its selected Expand action");
-            var expansion = provider as INativeExpansionObjectProvider;
-            if (expansion == null)
-                throw new Failure("input_unavailable", "the selected Expand condition cannot currently be confirmed");
-            var state = expansion.ReadExpansion(plan.Target, plan.Contract.Within, r);
-            if (plan.Contract.ClickTargetCondition != null)
-                plan.Contract.ClickTargetCondition.Require(r);
-            return state;
+            var click = plan.Contract.Click == null ? null : provider as INativeClickObjectProvider;
+            return click == null ? provider.Read(plan.Target, plan.Contract.Within, r)
+                                 : click.ReadClick(plan.Target, plan.Contract.Within, r);
         }
         internal static void CheckState(NativeObjectState state, NativeInputContract contract,
                                         NativeObjectEvidenceRequirement evidence = NativeObjectEvidenceRequirement.SemanticSnapshot)
@@ -54,45 +46,45 @@ namespace ComputerUse.Windows
             {
                 if (state.SelectionReplacement != null)
                     throw new Failure("input_unavailable", "the target now requires a native selection replacement");
-                if (contract.Unit != "native_text_edit" || contract.SelectionInsert != null ||
-                    state.Enabled != true || state.Replaceable != true)
-                    throw new Failure("input_unavailable", "the original ValuePattern is not confirmed enabled and writable");
+                if (contract.Unit != "native_value_replace" || contract.SelectionInsert != null ||
+                    state.Replaceable != true)
+                    throw new Failure("input_unavailable", "the original ValuePattern is absent or read-only");
                 return;
             }
             if (evidence == NativeObjectEvidenceRequirement.ExactAction)
             {
-                if (contract.Unit != "native_action" || contract.FixedClickChoice || contract.RequireCollapsedExpansion ||
-                    state.ExactAction == null || !NativeObjectActionPermission.Allows(state.Enabled, contract) ||
+                if (contract.Unit != "native_action" || contract.FixedClickChoice ||
+                    state.ExactAction == null ||
                     state.ExactAction.Name != contract.Action ||
                     !state.ExactAction.Available)
                     throw new Failure("input_unavailable",
-                                      "the selected exact UIA action is not confirmed available with its required permission");
+                                      "the selected exact UIA method is unavailable on the original object");
                 return;
             }
-            if (contract.FixedClickChoice && contract.Unit == "native_action" && contract.Action == "Invoke.Invoke" &&
-                (contract.ActionIntent != null ? !NativeClickAction.UnambiguousInvoke(state) :
-                                                 state.Actions.Contains("ExpandCollapse.Expand")))
-                throw new Failure(
-                    "input_unavailable",
-                    "the selected Invoke control acquired a competing click action; no requested action was sent");
-            if (contract.FixedClickChoice && contract.Action == "Toggle.Toggle" && !NativeClickAction.DefaultToggle(state))
-                throw new Failure("input_unavailable", "the original checkbox no longer has an unambiguous Toggle action");
-            if (contract.RequireCollapsedExpansion &&
-                (contract.Unit != "native_action" || contract.Action != "ExpandCollapse.Expand" ||
-                 state.CollapsedExpansion != true))
-                throw new Failure(
-                    "input_unavailable",
-                    "the selected Expand control is no longer confirmed collapsed; no requested action was sent");
-            if (!NativeObjectActionPermission.Allows(state.Enabled, contract))
-                throw new Failure("input_unavailable", "the selected control does not allow the requested action");
-            if (contract.ActionIntent != null && NativeClickAction.Select(state, contract.ActionIntent == "openMenu") != contract.Action)
+            // The original binding is revalidated by the provider. A missing
+            // role does not contradict the earlier observation of that node.
+            if (state.Role == null) state.Role = contract.Role;
+            if (contract.ActionIntent == "openMenu")
+            {
+                if (NativeClickAction.MenuOpen(state)) return;
+                if (!NativeClickAction.MenuActions(state).Contains(contract.Action))
+                    throw new Failure("input_unavailable", "the original submenu action is no longer available");
+                return;
+            }
+            if (contract.FixedClickChoice)
+            {
+                bool secondary;
+                string current = NativeClickAction.Ordinary(state, contract.ActionIntent == "click", out secondary);
+                bool retainedCollapse = contract.Action == "ExpandCollapse.Collapse" &&
+                    state.Role == "ControlType.ComboBox" && state.Expanded == null && state.CollapsedExpansion == null;
+                if (current != contract.Action && !retainedCollapse &&
+                    NativeClickAction.ButtonPattern(state) != contract.Action)
+                    throw new Failure("input_unavailable", "the selected UIA action no longer represents the original click");
+            }
+            else if (contract.ActionIntent != null && NativeClickAction.Select(state) != contract.Action)
                 throw new Failure("input_unavailable", "the selected UIA action no longer represents the original intent");
-            // These click substitutions used the declared control type to identify its primary action.
-            if ((contract.FixedClickChoice || contract.RequireCollapsedExpansion) && state.Role != contract.Role)
-                throw new Failure("input_unavailable", "the selected control's primary click action is no longer confirmed");
-            if (contract.Unit == "native_action" &&
-                    (!state.ActionsComplete || state.Actions.Count(x => x == contract.Action) != 1) ||
-                contract.Unit == "native_text_edit" && state.Replaceable != true)
+            if (contract.Unit == "native_action" && !state.Actions.Contains(contract.Action) ||
+                contract.Unit == "native_value_replace" && state.Replaceable != true)
                 throw new Failure("input_unavailable", "the selected native capability is no longer available");
         }
     }

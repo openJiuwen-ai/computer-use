@@ -169,13 +169,15 @@ async def test_unknown_provider_keeps_its_normal_selected_text_preparation_and_d
 
 
 @pytest.mark.anyio
-async def test_plain_input_unavailable_does_not_authorize_another_route():
-    port = RecordingPort([observed(SETTER, COLD_KEYS)], [excluded(retry_reason=None)])
-    with pytest.raises(ComputerUseError) as caught:
-        await Engine(port).execute(INTENT, TARGET)
-    assert caught.value.code == "input_unavailable"
-    assert len(port.commands) == port.inspections == 1
-    assert port.commands[0].primitive == SETTER and port.commands[0].prepare
+async def test_explicit_clean_zero_allows_a_different_bound_route_without_a_hint():
+    port = RecordingPort(
+        [observed(SETTER, COLD_KEYS), observed(SETTER, READY_KEYS)],
+        [excluded(retry_reason=None), StepResult(TARGET, Dispatch.DISPATCHED, "keys delivered")],
+    )
+    assert (await Engine(port).execute(INTENT, TARGET))["status"] == "dispatched"
+    assert [(c.primitive, c.prepare) for c in port.commands] == [(SETTER, True), (READY_KEYS, False)]
+    assert all(c.target == TARGET and not c.foreground for c in port.commands)
+    assert port.inspections == 2 and port.finished == ["operation"]
 
 
 @pytest.mark.anyio

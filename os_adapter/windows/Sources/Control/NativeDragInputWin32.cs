@@ -58,6 +58,6 @@ namespace ComputerUse.Windows
             RequireDesktop();
             return pointer.ScreenFor(points, request);
         }
-        public int Send(NativePointerEvent[] events) { return pointer.Send(events); }
+        public int Send(NativePointerEvent[] events, Request request) { return pointer.Send(events); }
     }
 }

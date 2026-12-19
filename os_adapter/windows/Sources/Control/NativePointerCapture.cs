@@ -24,10 +24,13 @@ namespace ComputerUse.Windows
     {
         internal readonly Dictionary<string, object> Binding;
         internal readonly NativeCaptureGeometry Image, Canvas, WindowBounds;
+        internal readonly int Dpi;
         internal readonly string Layout;
         readonly NativeCaptureGeometry[] displays;
-        internal NativePointerCapture(Dictionary<string, object> binding, NativeCaptureGeometry image, NativeCaptureGeometry canvas, string layout, NativeCaptureGeometry[] displays, NativeCaptureGeometry windowBounds = null)
+        internal NativePointerCapture(Dictionary<string, object> binding, NativeCaptureGeometry image, NativeCaptureGeometry canvas,
+            string layout, NativeCaptureGeometry[] displays, NativeCaptureGeometry windowBounds = null, int dpi = 0)
         {
+            Dpi = dpi;
             Binding = new Dictionary<string, object>(binding);
             Image = image;
             Canvas = canvas;
@@ -40,13 +43,13 @@ namespace ComputerUse.Windows
         {
             return Wire.Obj("binding", Binding, "image", Image.Checkpoint(), "canvas", Canvas.Checkpoint(),
                             "layout", Layout, "displays", displays.Select(display => display.Checkpoint()).ToArray(),
-                            "windowBounds", WindowBounds.Checkpoint());
+                            "windowBounds", WindowBounds.Checkpoint(), "dpi", Dpi);
         }
 
         internal static NativePointerCapture Restore(object raw, string session)
         {
             var value = Wire.Object(raw);
-            Wire.Keys(value, "binding,image,canvas,layout,displays,windowBounds");
+            Wire.Keys(value, "binding,image,canvas,layout,displays,windowBounds", "dpi");
             var binding = NativeBinding.Resolve(value["binding"], session);
             var displays = Wire.Array(value["displays"]);
             if (binding["capture"] == null || displays.Length < 1 || displays.Length > 32)
@@ -54,7 +57,8 @@ namespace ComputerUse.Windows
             return new NativePointerCapture(binding, NativeCaptureGeometry.Restore(value["image"]),
                                             NativeCaptureGeometry.Restore(value["canvas"]), Wire.Str(value, "layout"),
                                             displays.Select(NativeCaptureGeometry.Restore).ToArray(),
-                                            NativeCaptureGeometry.Restore(value["windowBounds"]));
+                                            NativeCaptureGeometry.Restore(value["windowBounds"]),
+                                            value.ContainsKey("dpi") ? (int)Wire.Num(value, "dpi", 0, Int32.MaxValue, true) : 0);
         }
 
         internal static bool Contains(NativeCaptureGeometry box, NativePointerPoint p)
@@ -118,13 +122,14 @@ namespace ComputerUse.Windows
             this.capacity = capacity;
         }
 
-        internal void Add(string id, Dictionary<string, object> binding, NativeCaptureGeometry image, NativeCaptureGeometry canvas, string layout, NativeCaptureGeometry[] displays, NativeCaptureGeometry windowBounds = null)
+        internal void Add(string id, Dictionary<string, object> binding, NativeCaptureGeometry image, NativeCaptureGeometry canvas,
+            string layout, NativeCaptureGeometry[] displays, NativeCaptureGeometry windowBounds = null, int dpi = 0)
         {
             if (binding["capture"] != null || binding["node"] != null)
                 throw new Failure("invalid_request", "capture retention requires a new window or desktop read binding");
             var target = new Dictionary<string, object>(binding);
             target["capture"] = id;
-            Retain(new NativePointerCapture(target, image, canvas, layout, displays, windowBounds));
+            Retain(new NativePointerCapture(target, image, canvas, layout, displays, windowBounds, dpi));
         }
 
         internal void Retain(NativePointerCapture capture)

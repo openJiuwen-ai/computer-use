@@ -33,6 +33,12 @@ namespace ComputerUse.Windows
     {
         NativeObjectState ReadExpansion(Dictionary<string, object> target, string[] within, Request request);
     }
+    // Only execution of an unrelated click gives up a held menu.
+    // Reading a target (including a disabled item) cannot end that menu.
+    internal interface INativeMenuOwner
+    {
+        void ReturnMenu(Request request);
+    }
     // Optional v1 observation port. Semantic metadata may be unavailable while
     // the retained target still has an independently validated pointer route.
     // Implementations must revalidate identity/scope after a metadata failure.

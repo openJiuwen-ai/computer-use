@@ -42,7 +42,7 @@ POINTER_CONTEXT = Primitive(
 
 
 def observed(*routes):
-    return observed_routes(*routes, platform="windows")
+    return observed_routes(*routes, platform="linux")
 
 
 def unavailable_preparation(detail):

@@ -8,19 +8,26 @@ namespace ComputerUse.Windows
     // QUERY evidence only. These facts do not authorize a native input unit.
     internal sealed class NativeCurrentReceiverEvidence
     {
-        internal readonly string State, Node, Detail;
+        internal readonly string State, Node, Detail, Source;
         internal readonly string[] Ancestors;
-        internal NativeCurrentReceiverEvidence(string state, string node = null, string[] ancestors = null, string detail = null)
+        // Private only. A host can replace its active document while the
+        // UIA node, receiver HWND and original process all stay the same.
+        internal readonly ulong? EditorDocument;
+        internal NativeCurrentReceiverEvidence(string state, string node = null, string[] ancestors = null,
+                                                string detail = null, string source = null, ulong? editorDocument = null)
         {
             State = state;
             Node = node;
             Ancestors = ancestors ?? new string[0];
             Detail = detail;
+            Source = source;
+            EditorDocument = editorDocument;
         }
 
         internal object WireValue()
         {
             var value = Wire.Obj("state", State, "node", Node, "ancestors", Ancestors);
+            if (Source != null) value["source"] = Source;
             if (Detail != null)
                 value["detail"] = Detail;
             return value;
@@ -29,7 +36,7 @@ namespace ComputerUse.Windows
 
     internal interface INativeCurrentReceiverProvider
     {
-        NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request);
+        NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool addressed);
     }
 
     // The discovery algorithm cannot enumerate siblings or descendants. Native

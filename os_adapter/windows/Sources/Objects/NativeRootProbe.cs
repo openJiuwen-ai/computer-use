@@ -45,6 +45,7 @@ namespace ComputerUse.Windows
             internal UiaElement Element;
             internal bool? Modal;
             internal ControlType PopupRole;
+            internal IntPtr MenuParent;
             internal string Error;
         }
 
@@ -90,6 +91,12 @@ namespace ComputerUse.Windows
                                 if ((Native.GetWindowLongPtr(window.Native.Handle, GwlStyle).ToInt64() & WsPopup) != 0)
                                     result.PopupRole = result.Element.GetCurrentPropertyValue(
                                         AutomationElement.ControlTypeProperty, true) as ControlType;
+                                if (result.PopupRole == ControlType.Menu &&
+                                    result.Element.Native.CurrentNativeWindowHandle == window.Native.Handle)
+                                {
+                                    var parent = UiaClient.Parent(result.Element);
+                                    if (parent != null) result.MenuParent = parent.Native.CurrentNativeWindowHandle;
+                                }
                             }
                         }
                         catch (Exception error)

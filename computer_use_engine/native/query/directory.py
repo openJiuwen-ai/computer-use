@@ -136,22 +136,21 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
                     "detail": "Application discovery is partial; the Windows selector requires a targeted lookup.",
                 }
             )
-        native_processes = directory.get("nativeProcessNames")
-        exact_windows_process = (
-            directory.get("platform") == "windows"
-            and directory.get("scope") == "runningWindows"
-            and len(matches) == 1
-            and matches[0]["isRunning"]
-            and [
-                row["application"] for row in native_processes or () if row["name"].casefold() == name
-            ] == [matches[0]["id"]]
-        )
-        # An exact ID observed by Win32 stands independently of desktop UIA enrichment.
-        exact_id = len(matches) == 1 and matches[0]["identifier"] == selector
-        complete_win32_lookup = allow_catalogue_lookup and exact_id and any(
-            row["application"] == matches[0]["id"] for row in native_processes or ()
-        )
-        if not (exact_windows_process or complete_win32_lookup):
+        # Only a conflicting observation can undo a live Windows match.
+        # UIA may omit another subtree or even the whole name supplement.
+        # Preserve the running instance token, never manufacture a launch
+        # entry or select an inaccessible process from its name alone.
+        running_windows = directory.get("platform") == "windows" and directory.get("scope") == "runningWindows"
+        if running_windows and len(active) == 1:
+            selected = active[0]
+            conflicts = any(
+                row["name"].casefold() == name and row["application"] != selected["id"]
+                for row in directory.get("nativeProcessNames", ())
+            )
+            if selected["identifier"] == selector or not conflicts:
+                return dict(selected)
+        # Multiple actual matches go through normal disambiguation below.
+        if not running_windows or len(active) < 2:
             _refuse(
                 "observation_incomplete",
                 "Application discovery is partial; application identity is unresolved.",

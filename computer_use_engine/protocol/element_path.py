@@ -19,14 +19,14 @@ def element_path(value):
         )
         if not invalid and "role" in item:
             try:
-                # Rendered role words and camelCase are the same selector
-                # vocabulary. Normalize once at the public argument boundary;
-                # native queries continue to compare exact canonical roles.
+                # UIA may publish a localized role such as 编辑. Keep these
+                # labels usable in paths without widening wire role enums.
                 words = item["role"].split(" ")
                 normalized = words[0] + "".join(word[:1].upper() + word[1:] for word in words[1:])
                 if any(not word for word in words):
                     raise ValueError("empty role word")
-                role.parse(normalized)
+                if normalized.isascii() or not (normalized[:1].isalpha() and normalized.isalnum()):
+                    role.parse(normalized)
                 item = {**item, "role": normalized}
             except ValueError:
                 raise ValueError(

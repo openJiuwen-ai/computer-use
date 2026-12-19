@@ -37,6 +37,15 @@ namespace ComputerUse.Windows
             Error = error;
         }
 
+        // The desktop hit can name the covering window. At a verified
+        // client point, only a competing control in this surface conflicts.
+        internal bool AllowsLocalPoint(bool? local, bool sameSurface, bool otherAction = false)
+        {
+            // UIA intersects rectangles, not the target's actual hit-test.
+            // An overlay or a layout sibling can cover every sampled point.
+            return Kind != NativeElementHitKind.OtherControl && !otherAction && (local == true || sameSurface);
+        }
+
         internal bool Confirmed
         {
             get

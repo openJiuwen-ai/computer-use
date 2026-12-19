@@ -10,7 +10,7 @@ using UIA = NativeUIA;
 
 namespace ComputerUse.Windows
 {
-    // Registration/removal runs on the driver's long-lived windowless MTA.
+    // Registration and removal share one windowless MTA in the isolated worker.
     // Callbacks never query a provider, retain senders, or publish UI facts.
     internal sealed class NativeReadEvents : IDisposable
     {
@@ -98,33 +98,35 @@ namespace ComputerUse.Windows
             }
         }
 
+        readonly NativeReadSubscription<Listener> subscriptions;
+        // Only the subscription thread uses the following COM references.
         Listener listener;
-        NativeWindowRecord window;
         UIA.IUIAutomationElement root;
         UIA.IUIAutomation client;
         bool structure, properties, text, selection;
-        string failedWindow;
-        internal bool NeedsRestart { get; private set; }
+        volatile bool removalFailed;
+        internal bool NeedsRestart { get { return removalFailed; } }
+
+        internal NativeReadEvents()
+        {
+            subscriptions = new NativeReadSubscription<Listener>(Attach, Detach);
+        }
 
         internal string Observe(NativeWindowRecord selected)
         {
             selected.Native.Validate();
-            if (window != null && window.Native.Ref == selected.Native.Ref)
-                return listener.Token;
-            Dispose();
-            if (failedWindow == selected.Native.Ref)
-                return null;
-            window = selected;
-            listener = new Listener();
-            client = UiaClient.Current;
-            if (NeedsRestart)
-            {
-                Dispose();
-                return null;
-            }
+            var active = subscriptions.Observe(selected);
+            return active == null ? null : active.Token;
+        }
 
+        Listener Attach(NativeWindowRecord selected)
+        {
+            if (NeedsRestart) return null;
             try
             {
+                selected.Native.Validate();
+                listener = new Listener();
+                client = UiaClient.Current;
                 using (UiaClient.TransactionBudget(300))
                 {
                     root = UiaElement.FromHandle(selected.Native.Handle).Native;
@@ -141,12 +143,11 @@ namespace ComputerUse.Windows
                 }
 
                 selected.Native.Validate();
-                return listener.Token;
+                return listener;
             }
             catch
             {
-                failedWindow = selected.Native.Ref;
-                Dispose();
+                Detach();
                 return null;
             }
         }
@@ -155,14 +156,15 @@ namespace ComputerUse.Windows
         {
             double start = Wire.Now, end = Math.Min(request.Deadline, start + milliseconds);
             string reason = "unavailable";
-            if (window != null && window.Native.Ref == selected.Native.Ref && listener != null && listener.Owns(after))
+            var active = subscriptions.Current(selected);
+            if (active != null && active.Owns(after))
             {
                 reason = "timeout";
                 while (true)
                 {
                     request.Check();
                     selected.Native.Validate();
-                    if (listener.ChangedSince(after))
+                    if (active.ChangedSince(after))
                     {
                         reason = "event";
                         break;
@@ -171,19 +173,21 @@ namespace ComputerUse.Windows
                     int left = (int)Math.Ceiling(end - Wire.Now);
                     if (left <= 0)
                         break;
-                    listener.Pause(Math.Min(20, left));
+                    active.Pause(Math.Min(20, left));
                 }
             }
 
             request.Check();
             selected.Native.Validate();
-            var kinds = reason == "unavailable" ? new string[0] : listener.KindsSince(after);
+            var kinds = reason == "unavailable" ? new string[0] : active.KindsSince(after);
             if (reason != "unavailable")
                 reason = kinds.Length == 0 ? "timeout" : "event";
             return Wire.Obj("kind", "readChange", "session", session, "surface", selected.Native.Scope, "after", after, "reason", reason, "events", kinds, "elapsedMs", Math.Max(0, (int)(Wire.Now - start)));
         }
 
-        public void Dispose()
+        public void Dispose() { subscriptions.Dispose(); }
+
+        void Detach()
         {
             if (listener == null)
                 return;
@@ -202,7 +206,7 @@ namespace ComputerUse.Windows
                         }
                         catch
                         {
-                            NeedsRestart = true;
+                            removalFailed = true;
                         }
 
                     if (selection)
@@ -212,7 +216,7 @@ namespace ComputerUse.Windows
                         }
                         catch
                         {
-                            NeedsRestart = true;
+                            removalFailed = true;
                         }
 
                     if (properties)
@@ -222,7 +226,7 @@ namespace ComputerUse.Windows
                         }
                         catch
                         {
-                            NeedsRestart = true;
+                            removalFailed = true;
                         }
 
                     if (structure)
@@ -232,19 +236,18 @@ namespace ComputerUse.Windows
                         }
                         catch
                         {
-                            NeedsRestart = true;
+                            removalFailed = true;
                         }
                 }
             }
             catch
             {
-                NeedsRestart = true;
+                removalFailed = true;
             }
             finally
             {
                 listener = null;
                 root = null;
-                window = null;
                 client = null;
                 structure = properties = text = selection = false;
             }
