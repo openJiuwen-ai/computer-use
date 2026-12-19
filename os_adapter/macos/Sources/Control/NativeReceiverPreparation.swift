@@ -49,7 +49,11 @@ import ApplicationServices
     ) throws {
         try check()
         onPreparation(detail)
-        _ = set(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let status = set(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if status != .success {
+            onPreparation("\(detail) returned AXError \(status.rawValue)")
+            if status == .invalidUIElement { throw DriverError("receiver disappeared during focus", code: .staleTarget) }
+        }
     }
 
     /// The caller supplies its route-specific readiness and boundary guard.
@@ -82,6 +86,16 @@ import ApplicationServices
         {
             try Self.setFocus(
                 keyboardWindow, detail: "native window focus", check: validate, onPreparation: onPreparation)
+        }
+        // AppKit standard documents can expose AXMain as their only writable
+        // window selection. An editor focus write alone cannot move between them.
+        if AXAccess.read(keyboardWindow, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole {
+            let document = NativeDocumentContext(application: application, window: keyboardWindow)
+            if try document.focus() == .other {
+                try document.select(check: validate, onPreparation: onPreparation) { effect in
+                    NativeForegroundRestorationScope.current?.record(effect)
+                }
+            }
         }
         if let element,
             try NativeReceiverSnapshot.read(

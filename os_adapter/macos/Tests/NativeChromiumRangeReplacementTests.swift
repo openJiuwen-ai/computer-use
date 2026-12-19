@@ -18,7 +18,7 @@ final class NativeChromiumRangeReplacementTests: XCTestCase {
     }
 
     @MainActor func testOnlyAConfirmedCompetingSelectionDeniesLayoutTyping() {
-        let matches = NativeChromiumRangeReplacement.selectionOwnership(start:end:)
+        let matches = NativeTextMarkerSelection.selectionOwnership(start:end:)
         XCTAssertNil(matches(nil, nil))
         XCTAssertNil(matches(nil, true))
         XCTAssertEqual(matches(true, true), true) // The current caret can belong to a nested editing host.
@@ -29,7 +29,7 @@ final class NativeChromiumRangeReplacementTests: XCTestCase {
     @MainActor func testDocumentSelectionMustBelongToTheOriginalEditor() {
         let hosts = ["bold": "editor", "italic": "editor", "otherText": "otherEditor"]
         func owns(_ node: String) -> Bool {
-            NativeChromiumRangeReplacement.ownsPosition(node, editor: "editor") { hosts[$0] } == true
+            NativeTextMarkerSelection.ownsPosition(node, editor: "editor") { hosts[$0] } == true
         }
         XCTAssertTrue(owns("editor"))
         XCTAssertTrue(owns("bold") && owns("italic"))

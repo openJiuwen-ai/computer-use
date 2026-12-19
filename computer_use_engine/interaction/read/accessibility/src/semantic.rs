@@ -1084,21 +1084,34 @@ fn place_window_content(
     snapshot: &FactSnapshot, root: &str, nodes: &mut [Node], indices: &HashMap<&str, usize>,
     ordinals: &HashMap<String, NodeId>,
 ) {
-    let native = snapshot.observation.get("nodes").and_then(|items| items.get(root));
-    let Some(branches) = native.and_then(|node| node.get("relations"))
-        .and_then(|relations| relations.get("window_content_branches"))
-        .filter(|edge| edge.get("evidence").and_then(Value::as_str) == Some("reported"))
-        .and_then(|edge| edge.get("targets")).and_then(Value::as_seq)
-    else { return };
-    let Some(&window) = indices.get(root) else { return };
-    if !nodes[window].children.is_empty() { return; }
-    let mut pending = Vec::new();
-    for top in branches.iter().filter_map(|item| indices.get(item.as_str()?).copied()) {
-        if top != window && nodes[top].record.is_some() && !pending.contains(&top) {
-            pending.push(top);
+    let Some(native) = snapshot.observation.get("nodes").and_then(Value::as_map) else { return };
+    let mut witnessed = HashMap::new();
+    for (source, node) in native {
+        let Some(branches) = node.get("relations").and_then(|relations| relations.get("window_content_branches"))
+            .filter(|edge| edge.get("evidence").and_then(Value::as_str) == Some("reported"))
+            .and_then(|edge| edge.get("targets")).and_then(Value::as_seq) else { continue };
+        if let Some(owner) = indices.get(source.as_str()) {
+            witnessed.insert(*owner, branches);
         }
     }
-    nodes[window].children.extend_from_slice(&pending);
+    let Some(&window) = indices.get(root) else { return };
+    if witnessed.is_empty() { return; }
+    let mut visit = vec![window];
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    while let Some(owner) = visit.pop() {
+        if !visited.insert(owner) { continue; }
+        if let Some(branches) = witnessed.remove(&owner) {
+            for child in branches.iter().filter_map(|item| indices.get(item.as_str()?).copied()) {
+                if child != owner && nodes[child].record.is_some() && !nodes[owner].children.contains(&child) {
+                    nodes[owner].children.push(child);
+                    pending.push(child);
+                }
+            }
+        }
+        if witnessed.is_empty() { break; }
+        visit.extend_from_slice(&nodes[owner].children);
+    }
     if pending.is_empty() { return; }
 
     // Unlabelled icons can have identical roles and entirely different screen

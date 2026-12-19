@@ -34,7 +34,7 @@ namespace ComputerUse.Windows
                                                       "nativeWindowContent",
                                                       "nativeRawNodeMetadata",
                                                       "nativeObservationScopes",
-                                                      "nativeReadDiscovery" };
+                                                      "nativeReadDiscovery", "nativeApplicationWindowSummary" };
 
         public string[] Capabilities
         {

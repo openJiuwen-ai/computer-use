@@ -28,10 +28,11 @@ from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
-from computer_use.session.operations import current_operation_budget
+from computer_use.session.operations import current_operation_budget, env_milliseconds
 from computer_use.session.surface_content import content_host
 
-POSTWRITE_OBSERVATION_MS = 5000
+# Bound the read suffix; a slow host may need longer than the 5s default.
+POSTWRITE_OBSERVATION_MS = env_milliseconds("COMPUTER_USE_POSTWRITE_OBSERVATION_MS", 5000)
 WRITE_WITH_OBSERVATION_MS = 30000
 TARGET_OBSERVATION_ERRORS = frozenset({"stale_target", "observation_incomplete", "blocked_by_modal"})
 

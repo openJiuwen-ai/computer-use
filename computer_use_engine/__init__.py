@@ -5,6 +5,7 @@
 
 from .client.computer import App, Computer, DragGesture, Element
 from .client.targets import Target
+from .client.touch import TouchGesture
 from .client.visual import VisualElement
 from .errors import ComputerUseError
 from .visual.model import VisualElementInfo, VisualIndex, VisualRef
@@ -51,6 +52,7 @@ __all__ = [
     "ComputerUseError",
     "Direction",
     "DragGesture",
+    "TouchGesture",
     "DragFeedback",
     "DragState",
     "Element",

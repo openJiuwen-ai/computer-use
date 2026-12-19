@@ -3,22 +3,21 @@
 import AppKit
 import ApplicationServices
 
-/// An accessibility provider can report only a one-point strip of the control
-/// it clips. An addressed reveal is preparation; the ancestor is never a click
-/// receiver and fresh hit testing still owns the requested click.
+/// The original element can reveal itself when it is outside its viewport or
+/// reported as a clipped strip. Fresh hit testing owns the subsequent click.
 struct NativeClickClippedLeaf: Equatable {
     private static let action = "AXScrollToVisible"
     private static let family = "macos.windowDirected.v1"
     let region: AXUIElement
-    let passiveAncestor: AXUIElement
+    let passiveAncestor: AXUIElement?
     let viewport: CGRect
-    let edge: NativeElementViewport.VerticalClip.Edge
+    let edge: NativeElementViewport.VerticalClip.Edge?
     let window: CGWindowID
     let pid: pid_t
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.window == rhs.window && lhs.pid == rhs.pid && lhs.edge == rhs.edge && lhs.viewport == rhs.viewport
-            && CFEqual(lhs.region, rhs.region) && CFEqual(lhs.passiveAncestor, rhs.passiveAncestor)
+            && CFEqual(lhs.region, rhs.region) && lhs.passiveAncestor == rhs.passiveAncestor
     }
 
     var offer: NativeClickContract {
@@ -87,6 +86,27 @@ struct NativeClickClippedLeaf: Equatable {
             window: mapping.id, pid: mapping.pid)
     }
 
+    @MainActor static func outsideViewport(
+        _ unit: NativeElementPointerUnit, exposure: NativeElementViewport.Exposure
+    ) throws -> Self? {
+        guard !exposure.probe, unit.member == nil, unit.qtComboChoice == nil,
+            unit.logicalWindow.map({ CFEqual($0, unit.window) }) != false,
+            unit.ownsPresentedElement(unit.element, in: exposure.mapping),
+            unit.ownsPresentedElement(exposure.region, in: exposure.mapping),
+            AXAccess.read(unit.element, "AXHidden").value as? Bool != true,
+            actionNames(unit.element)?.contains(action) == true,
+            try unit.hasCurrentParentPath(from: unit.element, to: exposure.region,
+                                         until: ProcessInfo.processInfo.systemUptime + 0.15)
+        else { return nil }
+        return Self(region: exposure.region, passiveAncestor: nil, viewport: exposure.viewport, edge: nil,
+                    window: exposure.mapping.id, pid: exposure.mapping.pid)
+    }
+
+    static func exposed(frame: CGRect, clipped: CGRect, viewport: CGRect, previouslyOutside: Bool) -> Bool {
+        if previouslyOutside { return !clipped.isEmpty && !clipped.intersection(viewport).isEmpty }
+        return NativeElementViewport.VerticalClip.isExposed(frame: frame, clipped: clipped, viewport: viewport)
+    }
+
     /// The fresh point sample can return another node under the already proved
     /// passive ancestor. This proves context for the addressed reveal only.
     static func confirmsHitContext<Node>(
@@ -96,27 +116,35 @@ struct NativeClickClippedLeaf: Equatable {
     @MainActor func reveal(
         _ unit: NativeElementPointerUnit, operation: NativeOperation, boundary: NativeUnitBoundary,
         receipt: NativeExecutionReceipt, evidence: NativeClickEvidence
-    ) async throws {
+    ) async throws -> Bool {
         try boundary.checkConditions()
-        let hit = try unit.observedGeometry()
-        // The target may already be visible by the time the offer executes.
-        if hit.dispatchGeometryReady { return }
-        guard !operation.didRevealClippedClickLeaf, let current = try Self.sample(unit, hit: hit, retaining: self),
-            current == self
-        else {
-            throw DriverError("the selected element's clipping evidence changed before reveal", code: .inputUnavailable)
+        let original = try unit.viewport()
+        guard original.mapping.id == window, original.mapping.pid == pid else {
+            throw DriverError("the original reveal window changed", code: .staleTarget)
+        }
+        if let passiveAncestor {
+            let hit = try unit.observedGeometry(in: original)
+            if hit.dispatchGeometryReady { return true }
+            guard try Self.sample(unit, hit: hit, retaining: self) == self else {
+                throw DriverError("the selected element's clipping evidence changed before reveal", code: .inputUnavailable)
+            }
+            if WindowGeometry.inputDiagnosticsEnabled {
+                diagnose(["kind": "clipped_click_revalidation", "window": window,
+                          "samePassiveHit": hit.hit.map { CFEqual($0, passiveAncestor) } == true,
+                          "point": [hit.geometry.point.x, hit.geometry.point.y]])
+            }
+        } else {
+            guard let exposure = original.exposure else { return !original.clipped.isEmpty }
+            guard try Self.outsideViewport(unit, exposure: exposure) == self else { return false }
         }
         try boundary.checkConditions()
         try BackgroundTarget(unit.application).validate(input: true)
-        if WindowGeometry.inputDiagnosticsEnabled {
-            diagnose([
-                "kind": "clipped_click_revalidation", "window": window,
-                "samePassiveHit": hit.hit.map { CFEqual($0, passiveAncestor) } == true,
-                "point": [hit.geometry.point.x, hit.geometry.point.y]
-            ])
-        }
-        try performOnce(operation: operation, receipt: receipt, evidence: evidence) { onCall in
-            AXMessaging.performAction(unit.element, Self.action as CFString, onCall: onCall)
+        do {
+            try performOnce(operation: operation, receipt: receipt, evidence: evidence) { onCall in
+                AXMessaging.performAction(unit.element, Self.action as CFString, onCall: onCall)
+            }
+        } catch let error as DriverError where passiveAncestor == nil && error.code == .inputUnavailable {
+            return false
         }
         let waitUntil = min(operation.deadline, ProcessInfo.processInfo.systemUptime + 0.4)
         repeat {
@@ -126,18 +154,19 @@ struct NativeClickClippedLeaf: Equatable {
                 throw DriverError("the original element's reveal window changed", code: .staleTarget)
             }
             if let live = WindowGeometry.hint(region)?.frame,
-                NativeElementViewport.VerticalClip.isExposed(
-                    frame: sample.frame, clipped: sample.clipped, viewport: live)
+                Self.exposed(frame: sample.frame, clipped: sample.clipped, viewport: live,
+                             previouslyOutside: passiveAncestor == nil)
             {
                 let deadline = min(operation.deadline, ProcessInfo.processInfo.systemUptime + 0.15)
-                guard unit.inOriginalWindow(region, pid: pid),
+                guard unit.ownsPresentedElement(region, in: sample.mapping),
                     try unit.hasCurrentParentPath(from: unit.element, to: region, until: deadline)
                 else { throw DriverError("the original element's reveal viewport changed", code: .staleTarget) }
                 evidence.confirmViewportProgress(window: window)
-                return
+                return true
             }
             try await Task.sleep(for: .milliseconds(20))
         } while ProcessInfo.processInfo.systemUptime < waitUntil
+        if passiveAncestor == nil { return false }
         throw DriverError("the original element was not exposed by its AX action", code: .inputUnavailable)
     }
 

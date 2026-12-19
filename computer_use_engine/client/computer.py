@@ -40,6 +40,7 @@ from computer_use.protocol.validation import normalize_key, validate_paste_text,
 from computer_use.session.capture_options import visual_text_scope
 from computer_use.session.events import drag_result_completed
 from computer_use.session.operations import operation
+from computer_use.session.results import displayed_read
 from computer_use.skills import compile_skill_directory
 from computer_use.types import DragFeedback
 
@@ -50,7 +51,8 @@ from . import parameters
 from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
-from .targets import Target, as_target, image_target, retained_window_ref, target_request
+from .targets import Target, as_target, check_previewed_click, image_target, retained_window_ref, target_request
+from .touch import touch_gesture
 from .visual import VisualElement
 
 _DRAG_STATE_TIMEOUT_SECONDS = 2
@@ -141,8 +143,9 @@ class Computer:
         self._apps = weakref.WeakValueDictionary()
 
     @staticmethod
+    @displayed_read
     def document(topic: Literal["compile"]) -> str:
-        """Read the packaged Markdown guide for the given topic."""
+        """Print and return the packaged Markdown guide for the given topic."""
         if topic != "compile":
             raise ValueError(f"Unknown SDK document {topic!r}. Available topic: compile")
         return compile_skill_directory().joinpath("SKILL.md").read_text(encoding="utf-8")
@@ -207,23 +210,35 @@ class Computer:
             self._apps[key] = app
         return app
 
+    @displayed_read
     @synchronous
     def list_apps(self):
-        """Return application choices with id, display_name, and is_running fields."""
+        """Print and return application choices with id, display_name, and is_running fields."""
         return operation(lambda: self._controller.run(DiscoverApps()))
 
+    @displayed_read
     @synchronous
     def list_windows(self, *, app_name):
-        """Return visible macOS window metadata for an exact application display name."""
+        """Print and return visible macOS windows for a display name or unique exact running-app alias."""
         try:
             nonempty(app_name, "app_name")
         except ValueError as error:
             raise local_failure(str(error)) from error
         return operation(lambda: self._controller.run(DiscoverWindows(app_name)))
 
+    @displayed_read
     @synchronous
-    def read(self, *, view="both", full=False):
+    def read(self, *, view="both", full=False, visual="never"):
+        """Display and return the desktop observation.
+
+        With ``view="tree"``, the observation text shows the same application
+        IDs, names and running states as ``list_apps()``. The image and both
+        views include a desktop screenshot. Desktop reads accept the same
+        ``visual`` modes as ``App.read`` and skip OCR in all three.
+        """
         parameters.view(view, full)
+        if visual not in ("auto", "always", "never"):
+            raise local_failure("visual must be auto, always, or never")
         return operation(lambda: self._controller.run(ObserveDesktop(view, full)))
 
     @synchronous
@@ -232,6 +247,8 @@ class Computer:
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
+        if isinstance(point, Target):
+            check_previewed_click(point)
         return self._global_input("click", parameters.click(options), (point,))
 
     @synchronous
@@ -248,6 +265,11 @@ class Computer:
         if points[0] == points[1]:
             raise local_failure("drag start and end must differ")
         return self._global_input("drag", {}, points)
+
+    @on_session
+    def gesture(self, start=None):
+        """Plan a touchscreen gesture on this device. Input starts only at perform()."""
+        return touch_gesture(self._controller, None, start)
 
     @synchronous
     async def begin_drag(self, start, *, timeout=30):
@@ -323,9 +345,10 @@ class DragGesture:
             point = self._input_point(target)
             return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
 
+    @displayed_read
     @synchronous
     async def status(self):
-        """Read original native lifecycle and remaining time; never renew the hold."""
+        """Print and return the sampled native state and remaining time of this hold."""
         state = await self._status()
         drag_result_completed(state, scope="app" if self._app is not None else "global", window=self._window)
         return state
@@ -337,9 +360,10 @@ class DragGesture:
             with self._retain_session():
                 return await operation(lambda: self._controller.run(ObserveDrag(self._gesture_id)))
 
+    @displayed_read
     @synchronous
     async def move_and_observe(self, target, *, app=None, window=None):
-        """Move once, read the same session's app image, then sample native state.
+        """Move once, read the app image, then sample native state. Display and return the feedback.
 
         This does not release or renew the gesture. A failed suffix preserves
         the executed move in ``error.drag_feedback`` and does not replay input.
@@ -471,9 +495,8 @@ class DragGesture:
             exc_value.add_note(f"Drag release also failed: {type(cleanup_error).__name__}: {cleanup_error}")
 
 
-def _app_operation(method):
-    """Keep native operations, their results and retained targets on the original handle."""
-    dispatch = synchronous(method)
+def _on_bound_app(method):
+    """Forward a public App operation to the original handle before executing or displaying it."""
 
     @wraps(method)
     def invoke(self, *args, **kwargs):
@@ -482,7 +505,7 @@ def _app_operation(method):
         bound = self._bound_app
         if bound is not None:
             return getattr(bound, method.__name__)(*args, **kwargs)
-        return dispatch(self, *args, **kwargs)
+        return method(self, *args, **kwargs)
 
     return invoke
 
@@ -560,20 +583,23 @@ class App:
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def reopen(self):
         """Request a window from this running app or restore its retained Windows window in the background."""
         if self._window_title is not None:
             raise local_failure("reopen requires an application scope")
         return operation(lambda: self._controller.run(ReopenApplication(self)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def close_window(self, window):
         """Request the selected window's normal close; return any confirmation UI."""
         parameters.reference(window, "window reference")
         return operation(lambda: self._controller.run(CloseWindow(self, window)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def element(self, target, *, timeout_ms=3000, window=None, fresh=False):
         """Locate a name/path in the latest observation, or explicitly query fresh facts.
 
@@ -655,10 +681,12 @@ class App:
             )
         return VisualElement(self._controller, self, matches[0], window=window, _internal=True)
 
-    @_app_operation
+    @_on_bound_app
+    @displayed_read
+    @synchronous
     async def read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
                    visual="never"):
-        """Observe the app or window, with optional visual references.
+        """Display and return the app or window observation, with optional visual references.
 
         Foreground preparation is available on Windows.
         ``view="tree"`` returns accessibility text only and ignores ``visual``:
@@ -738,8 +766,8 @@ class App:
             self._visual_frame = ""
             self._visual_window = window
             return result.with_visual(index, None)
-        # MCP may bind a resized presentation image; only the retained source
-        # PNG carries capture metadata for OCR evidence and coordinate mapping.
+        # OCR rectangles use native capture pixels. Apply the presentation map
+        # when drawing them on a resized or framed screenshot.
         screenshot = getattr(result, "source_screenshot", None) or result.screenshot
         if screenshot is None:
             return result
@@ -771,13 +799,10 @@ class App:
         self._visual = index
         self._visual_frame = index.frame_id
         self._visual_window = window
-        coordinates = None
-        state = getattr(self._controller, "state", None)
-        if state is not None:
-            try:
-                coordinates = state(self).delivered_coordinates
-            except Exception:  # noqa: BLE001 - a display mapping is optional presentation evidence
-                coordinates = None
+        from computer_use.session.observation import observation_presentation
+
+        presentation = observation_presentation(result)
+        coordinates = presentation.coordinates if presentation is not None else None
         marked = render_marks(screenshot, index, coordinates=coordinates) if index.elements else None
         return result.with_visual(index, marked)
 
@@ -880,7 +905,8 @@ class App:
                 count += 1
         return count
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def click(self, options=None, *, at, window=None, force_pointer=False):
         """Click an image location or retained element; force_pointer requires an image location."""
         _window(window)
@@ -890,11 +916,13 @@ class App:
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
+            check_previewed_click(at)
             return self._point_action(at, "click", click, window=window)
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def scroll(self, direction, *, at, pages=1, window=None):
         _window(window)
         parameters.scroll(direction, pages)
@@ -904,7 +932,8 @@ class App:
         request = UIPointer(self, "scroll", (at,), {"direction": direction, "pages": pages}, window)
         return operation(lambda: self._controller.run(request))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def drag(self, start, end, *, window=None):
         _window(window)
         if isinstance(start, Element):
@@ -918,25 +947,35 @@ class App:
             raise local_failure("drag start and end must differ")
         return operation(lambda: self._controller.run(UIPointer(self, "drag", (start, end), {}, window)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def type_text(self, text, *, window=None):
         _window(window)
         text = _text(text, controller=self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "type_text", dict(text=text), window)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def paste(self, text, *, window=None):
         _window(window)
         _text(text, paste=True)
         return operation(lambda: self._controller.run(UIKeyboard(self, "paste", dict(text=text), window)))
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def press_key(self, key, *, window=None):
         _window(window)
         key = _key(key, self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
 
-    @_app_operation
+    @_on_bound_app
+    @on_session
+    def gesture(self, start=None):
+        """Plan touches using retained elements or pixels of the delivered app image."""
+        return touch_gesture(self._controller, self, start)
+
+    @_on_bound_app
+    @synchronous
     async def begin_drag(self, start, *, window=None, timeout=30):
         """Begin a directed pair in one window. No fallback to global mouse input.
 
@@ -966,7 +1005,8 @@ class App:
             return DragGesture(self._controller, gesture_id, scope.input_point, scope.send_input,
                                app=self, window=scope.window, _internal=True)
 
-    @_app_operation
+    @_on_bound_app
+    @synchronous
     def point(self, at, *, window=None):
         """Retain a point in this App's or the selected window's delivered image."""
         from computer_use.interaction.agent.scope import request_scope
@@ -1029,13 +1069,17 @@ class Element:
             _internal=True,
         )
 
+    @displayed_read
     @synchronous
     def read(self, *, cursor=None):
+        """Display and return this control's subtree or its next page."""
         parameters.cursor(cursor)
         return operation(lambda: self._controller.run(ObserveElement(self._owner, self._snapshot, cursor)))
 
+    @displayed_read
     @synchronous
     def read_text(self, *, cursor=None, length=4096):
+        """Print and return a page of captured text and its continuation cursor."""
         parameters.cursor(cursor)
         # pylint: disable-next=unidiomatic-typecheck
         if type(length) is not int or not 1 <= length <= 16384:

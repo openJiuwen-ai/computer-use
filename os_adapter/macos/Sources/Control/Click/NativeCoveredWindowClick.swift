@@ -6,6 +6,21 @@ import ApplicationServices
 /// An application-scoped AX hit can stop in a sibling window above the addressed element.
 /// Selecting the original window lets the provider hit-test its contents before mouseDown.
 @MainActor enum NativeCoveredWindowClick {
+    enum Ordering { case selectMain, raise }
+
+    static func ordering(mainWritable: Bool, canRaise: @autoclosure () -> Bool) -> Ordering? {
+        if mainWritable { return .selectMain }
+        return canRaise() ? .raise : nil
+    }
+
+    private static func ordering(_ window: AXUIElement) -> Ordering? {
+        func canRaise() -> Bool {
+            var actions: CFArray?
+            return AXUIElementCopyActionNames(window, &actions) == .success && (actions as? [String])?.contains(kAXRaiseAction) == true
+        }
+        return ordering(mainWritable: AXAccess.writable(window, kAXMainAttribute).value == true, canRaise: canRaise())
+    }
+
     static func offer(_ sibling: CGWindowID, captured: Bool = false) -> NativeClickContract {
         .init(routeFamily: "macos.windowDirected.v1", delivery: .windowDirected, admission: .preparationRequired,
               reason: "Another window of the application covers the requested point.",
@@ -31,7 +46,7 @@ import ApplicationServices
     ) -> CGWindowID? {
         guard !CFEqual(owner, window), let covering = NativeInputWindowQuery.sibling(owner, mapping: mapping),
             covering.frame.contains(point), AXAccess.read(owner, kAXModalAttribute).value as? Bool != true,
-            AXAccess.writable(window, kAXMainAttribute).value == true, BackgroundEvents.capabilities.windowDirectedTransport
+            BackgroundEvents.capabilities.windowDirectedTransport, ordering(window) != nil
         else { return nil }
         return covering.id
     }
@@ -90,20 +105,36 @@ import ApplicationServices
         _ window: AXUIElement, mapping: WindowGeometry.WindowMapping, application: NSRunningApplication,
         boundary: NativeUnitBoundary, receipt: NativeExecutionReceipt, evidence: NativeClickEvidence
     ) throws {
-        let id = mapping.id, detail = "select original window for hit testing"
+        guard let mechanism = ordering(window) else {
+            throw NativePreparationUnavailable(description: "The original window no longer offers a way to expose its point.")
+        }
+        let id = mapping.id, detail = mechanism == .raise ? "raise original window for hit testing" : "select original window for hit testing"
         func record(_ phase: NativePreparationEffect.Phase) {
             let event = NativePreparationEffect(kind: .windowSelection, phase: phase, detail: detail, window: id)
             NativeForegroundRestorationScope.current?.record(event)
             evidence.record(event)
         }
         var sent = false
-        let status = try AXMessaging.setAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue, window: id) {
-            try boundary.checkConditions()
-            try BackgroundTarget(application).validate(input: true)
-            try BackgroundEvents.requireWindowOwner(mapping)
+        func willSend() {
             receipt.recordNonRepeatablePreparation(detail)
             record(.willSend)
             sent = true
+        }
+        func checkTarget() throws {
+            try boundary.checkConditions()
+            try BackgroundTarget(application).validate(input: true)
+            try BackgroundEvents.requireWindowOwner(mapping)
+        }
+        let status: AXError
+        switch mechanism {
+        case .selectMain:
+            status = try AXMessaging.setAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue, window: id) {
+                try checkTarget()
+                willSend()
+            }
+        case .raise:
+            try checkTarget()
+            status = AXMessaging.performAction(window, kAXRaiseAction as CFString, window: id, onCall: willSend)
         }
         if sent {
             try NativeDocumentContext.checkSelectionResult(status)

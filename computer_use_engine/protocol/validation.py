@@ -59,9 +59,28 @@ _NAMED_KEYS = (
     *[f"F{i}" for i in range(1, 13)],
 )
 _CANONICAL_KEY_NAMES = {name.lower(): name for name in _NAMED_KEYS}
-# W3C UI Events spellings for the paging keys. Agents and people write these
-# without the underscore; they name the same physical key.
-_CANONICAL_KEY_NAMES.update({"pageup": "Page_Up", "pagedown": "Page_Down"})
+# Resolve public spellings before applying the same platform and modifier rules.
+_CANONICAL_KEY_NAMES.update(
+    {
+        "enter": "Return",
+        "esc": "Escape",
+        "del": "Delete",
+        "spacebar": "space",
+        "arrowleft": "Left",
+        "arrowright": "Right",
+        "arrowup": "Up",
+        "arrowdown": "Down",
+        "pageup": "Page_Up",
+        "pgup": "Page_Up",
+        "pagedown": "Page_Down",
+        "pgdn": "Page_Down",
+        "pgdown": "Page_Down",
+        "minus": "-",
+        "equal": "=",
+        "equals": "=",
+        "plus": "+",
+    }
+)
 _PUNCTUATION = "-=[]\\;',./`"
 
 

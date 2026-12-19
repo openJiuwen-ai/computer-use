@@ -87,6 +87,7 @@ import ApplicationServices
         let name: String
         let identity: NativeInstallation?
         let failure: String?
+        var launchedProcess: NSRunningApplication?
     }
     private var installations = [String: InstallationEntry]()
     private var installationIDs = [NativeInstallation: String]()
@@ -387,6 +388,10 @@ import ApplicationServices
         return (p, identity, entry.name)
     }
 
+    func recordLaunch(_ process: NSRunningApplication?, for installation: NativeInstallation) {
+        if let id = installationIDs[installation] { installations[id]?.launchedProcess = process }
+    }
+
     private func retainInstallation(_ item: [String: Any]) -> [String: Any] {
         var value = item
         let identity: NativeInstallation?, issue: String?
@@ -402,7 +407,8 @@ import ApplicationServices
         }
         let id = identity.flatMap { installationIDs[$0] } ?? "installation-\(UUID().uuidString)"
         installations[id] = InstallationEntry(
-            name: item["displayName"] as? String ?? "application", identity: identity, failure: issue)
+            name: item["displayName"] as? String ?? "application", identity: identity, failure: issue,
+            launchedProcess: installations[id]?.launchedProcess)
         if let identity { installationIDs[identity] = id }
         installationOrder.removeAll { $0 == id }
         installationOrder.append(id)
@@ -809,7 +815,9 @@ import ApplicationServices
             (path, installation, echo) = (original.url, original, ["installation": id])
         }
         var limited = false
-        let entries = state.discovery.nativeApplications(path: path) {
+        let includeSummary: Bool
+        if case .all(_, windowSummary: true) = scope { includeSummary = true } else { includeSummary = false }
+        let entries = state.discovery.nativeApplications(path: path, windowSummary: includeSummary) {
             let allowed = !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline
             if !allowed { limited = true }
             return allowed
@@ -820,12 +828,13 @@ import ApplicationServices
         if limited { reasons.append("application catalogue time budget; installed entries may be missing") }
         if entries.count > 4096 { reasons.append("application catalogue entry limit") }
         var value = result("applications", began: began, reasons: reasons).merging(echo) { current, _ in current }
-        if case .all(includeEnded: true) = scope {
+        if case .all(includeEnded: true, _) = scope {
             value["endedApplications"] = state.discovery.endedApplicationIDs
         }
-        // A retained installation scope is observation-only after a launch
-        // may have been sent. Only its current running instances can resolve it.
-        let eligible = installation == nil ? entries : entries.filter { $0["isRunning"] as? Bool == true }
+        // After an uncertain open, an empty catalogue alone cannot authorize
+        // another launch. Only the returned process can prove its own exit.
+        let ended = echo["installation"].flatMap { installations[$0]?.launchedProcess }?.isTerminated == true
+        let eligible = installation == nil || ended ? entries : entries.filter { $0["isRunning"] as? Bool == true }
         value["applications"] = try eligible.prefix(4096).map { item in
             try RequestDiagnostics.checkCancellation()
             return item["isRunning"] as? Bool == false ? retainInstallation(item) : item

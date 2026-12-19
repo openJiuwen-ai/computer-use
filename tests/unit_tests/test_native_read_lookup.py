@@ -7,16 +7,58 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.controller import SessionController
 from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 from computer_use.interaction.read.pages import ContentPages
 from computer_use.native.contracts import Binding
 from computer_use.native.query.observed import LookupFactsUnavailable
-from computer_use.session.observed_lookup import captured_lookup_scopes, scope_key
+from computer_use.session.observed_lookup import (
+    ObservedLookupScope,
+    captured_control,
+    captured_lookup_scopes,
+    scope_key,
+)
 
 TARGET = Binding("session", "app", "window", "surface", "root")
+
+
+def test_receipt_reads_only_the_original_numbered_snapshot():
+    snapshot = {"binding": TARGET}
+    read = Mock(return_value={"role": "button", "identifier": "apply"})
+    facts = SimpleNamespace(capture=SimpleNamespace(node_view=read))
+    scope = ObservedLookupScope(TARGET, facts, {"root": snapshot}, 1, ())
+    instance = SimpleNamespace(lookup_captures={scope})
+    assert captured_control(instance, dict(snapshot)) is None
+    assert captured_control(instance, snapshot) == {"role": "button", "identifier": "apply"}
+    read.side_effect = RuntimeError("capture unavailable")
+    assert captured_control(instance, snapshot) is None
+    scope.release()
+    assert captured_control(instance, snapshot) is None
+    assert read.call_count == 2
+
+
+@pytest.mark.parametrize("evidence", ["reported", "candidate"])
+def test_editor_receipt_identifies_only_a_confirmed_parent_in_the_same_capture(evidence):
+    snapshot = {"binding": TARGET}
+    nodes = {
+        "root": {"role": "text_area", "name": "A1",
+                 "relations": {"parent": {"targets": ["picker"], "evidence": evidence}}},
+        "picker": {"role": "combo_box", "identifier": "position", "value": "A1"},
+    }
+
+    def read(node, fields):
+        return {key: nodes[node][key] for key in fields if key in nodes[node]}
+
+    facts = SimpleNamespace(capture=SimpleNamespace(node_view=read))
+    scope = ObservedLookupScope(TARGET, facts, {"root": snapshot}, 1, ())
+    instance = SimpleNamespace(lookup_captures={scope})
+    expected = {"role": "text_area", "name": "A1"}
+    assert captured_control(instance, snapshot) == expected
+    scope.snapshots["picker"] = {}
+    if evidence == "reported":
+        expected["parent"] = {"role": "combo_box", "identifier": "position"}
+    assert captured_control(instance, snapshot) == expected
 
 
 def test_rust_snapshot_preserves_host_bindings_page_scope_and_captured_lookup():
@@ -68,6 +110,7 @@ def test_rust_snapshot_preserves_host_bindings_page_scope_and_captured_lookup():
 
     (lookup,) = captured_lookup_scopes(state, ((TARGET, snapshot),), (capture,), 3, ("nativeNodePages",))
     path = ({"role": "button", "name": "Save"},)
+
     def remaining():
         return 500
 

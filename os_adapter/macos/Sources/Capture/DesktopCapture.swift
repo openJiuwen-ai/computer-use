@@ -177,6 +177,106 @@ import CoreGraphics
         return (captured, failures)
     }
 
+    struct DesktopPixels {
+        let png: String?
+        let captured: Set<CGDirectDisplayID>
+        let failures: [CGDirectDisplayID: String]
+
+        var fields: [String: Any] {
+            var value: [String: Any] = [
+                "captured": Array(captured), "failures": failures.map { ["id": $0.key, "error": $0.value] as [String: Any] }
+            ]
+            value["png"] = png
+            return value
+        }
+    }
+
+    static func capturePixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
+        guard CaptureServiceChannel.isAvailable else { return try await localPixels(geometry) }
+        let value = try await requestDesktopPixels(["maxDimension": geometry.maxDimension, "displays": geometry.captureLayout])
+        guard let ids = value["captured"] as? [CGDirectDisplayID], let errors = value["failures"] as? [[String: Any]],
+              ids.isEmpty || value["png"] is String else { throw DriverError("invalid desktop capture response") }
+        var failures = [CGDirectDisplayID: String]()
+        for error in errors {
+            guard let id = error["id"] as? CGDirectDisplayID, let message = error["error"] as? String else {
+                throw DriverError("invalid display capture result")
+            }
+            failures[id] = message
+        }
+        return DesktopPixels(png: value["png"] as? String, captured: Set(ids), failures: failures)
+    }
+
+    /// A desktop read has no input or sharing transaction to replay. Once its connection is lost,
+    /// the new service checks the same display layout and permission again under the original cutoff.
+    static func requestDesktopPixels(
+        _ params: [String: Any],
+        send: @MainActor ([String: Any]) async throws -> [String: Any] = {
+            try await CaptureServiceChannel.shared.call("desktop.pixels", $0)
+        }
+    ) async throws -> [String: Any] {
+        do { return try await send(params) }
+        catch is CaptureConnectionLost {
+            try RequestDiagnostics.checkObservationBudget()
+            return try await send(params)
+        }
+    }
+
+    static func localPixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
+        var captured: Set<CGDirectDisplayID>, failures: [CGDirectDisplayID: String]
+        try RequestDiagnostics.checkObservationBudget()
+        let content = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true)
+        try RequestDiagnostics.checkObservationBudget()
+        guard
+            let canvas = CGContext(
+                data: nil, width: geometry.width, height: geometry.height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw DriverError("cannot allocate desktop canvas") }
+        canvas.setFillColor(Self.background)
+        canvas.fill(CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height))
+        (captured, failures) = try await Self.captureDisplays(geometry.displays) { display in
+            guard let native = content.displays.first(where: { $0.displayID == display.id }),
+                native.frame == display.frame
+            else { throw DriverError("display is absent or changed in capture service") }
+            let rect = geometry.rect(display.frame)
+            let configuration = SCStreamConfiguration()
+            configuration.width = max(1, Int(ceil(rect.width)))
+            configuration.height = max(1, Int(ceil(rect.height)))
+            configuration.showsCursor = false
+            configuration.scalesToFit = true
+            // Only our click-through decoration is absent from both
+            // pixels and hit-test catalogues. Real occlusion, popups
+            // and interactive preview retain their existing policy.
+            let decorations = content.windows.filter { window in
+                AgentPointer.isDecoration(
+                    id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
+            }
+            let filter = SCContentFilter(display: native, excludingWindows: decorations)
+            if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+            try RequestDiagnostics.checkObservationBudget()
+            let image = try await ScreenCaptureReply.image(
+                contentFilter: filter, configuration: configuration)
+            try RequestDiagnostics.checkObservationBudget()
+            guard image.width == configuration.width, image.height == configuration.height else {
+                throw DriverError("unexpected display image dimensions")
+            }
+            canvas.draw(
+                image,
+                in: CGRect(
+                    x: rect.minX, y: Double(geometry.height) - rect.maxY, width: rect.width,
+                    height: rect.height))
+        }
+        if !captured.isEmpty {
+            try RequestDiagnostics.checkObservationBudget()
+            guard let image = canvas.makeImage() else { throw DriverError("cannot render desktop canvas") }
+            let png = try CapturedImage.encodePNG(
+                image, creationFailure: "cannot encode desktop PNG",
+                finalizationFailure: "cannot encode desktop PNG",
+                checkBeforeFinalize: RequestDiagnostics.checkObservationBudget)
+            return DesktopPixels(png: png, captured: captured, failures: failures)
+        }
+        return DesktopPixels(png: nil, captured: captured, failures: failures)
+    }
+
     func read(maxDimension: Int = 4096, retainedCaptures: Set<String> = [], retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]) async throws -> [String: Any] {
         AgentPointer.beginDesktopCapture()
         defer { AgentPointer.endDesktopCapture() }
@@ -193,56 +293,11 @@ import CoreGraphics
         let interval = CaptureInterval()
         if permission {
             do {
-                try RequestDiagnostics.checkObservationBudget()
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                try RequestDiagnostics.checkObservationBudget()
-                guard
-                    let canvas = CGContext(
-                        data: nil, width: geometry.width, height: geometry.height, bitsPerComponent: 8, bytesPerRow: 0,
-                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-                else { throw DriverError("cannot allocate desktop canvas") }
-                canvas.setFillColor(Self.background)
-                canvas.fill(CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height))
-                (captured, failures) = try await Self.captureDisplays(geometry.displays) { display in
-                    guard let native = content.displays.first(where: { $0.displayID == display.id }),
-                        native.frame == display.frame
-                    else { throw DriverError("display is absent or changed in capture service") }
-                    let rect = geometry.rect(display.frame)
-                    let configuration = SCStreamConfiguration()
-                    configuration.width = max(1, Int(ceil(rect.width)))
-                    configuration.height = max(1, Int(ceil(rect.height)))
-                    configuration.showsCursor = false
-                    configuration.scalesToFit = true
-                    // Only our click-through decoration is absent from both
-                    // pixels and hit-test catalogues. Real occlusion, popups
-                    // and interactive preview retain their existing policy.
-                    let decorations = content.windows.filter { window in
-                        AgentPointer.isDecoration(
-                            id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
-                    }
-                    let filter = SCContentFilter(display: native, excludingWindows: decorations)
-                    if #available(macOS 14.2, *) { filter.includeMenuBar = true }
-                    try RequestDiagnostics.checkObservationBudget()
-                    let image = try await SCScreenshotManager.captureImage(
-                        contentFilter: filter, configuration: configuration)
-                    try RequestDiagnostics.checkObservationBudget()
-                    guard image.width == configuration.width, image.height == configuration.height else {
-                        throw DriverError("unexpected display image dimensions")
-                    }
-                    canvas.draw(
-                        image,
-                        in: CGRect(
-                            x: rect.minX, y: Double(geometry.height) - rect.maxY, width: rect.width,
-                            height: rect.height))
-                }
-                if !captured.isEmpty {
-                    try RequestDiagnostics.checkObservationBudget()
-                    guard let image = canvas.makeImage() else { throw DriverError("cannot render desktop canvas") }
-                    let png = try CapturedImage.encodePNG(
-                        image, creationFailure: "cannot encode desktop PNG",
-                        finalizationFailure: "cannot encode desktop PNG",
-                        checkBeforeFinalize: RequestDiagnostics.checkObservationBudget)
-                    screenshot = CapturedImage(png: png, width: image.width, height: image.height, interval: interval)
+                let pixels = try await Self.capturePixels(geometry)
+                captured = pixels.captured
+                failures = pixels.failures
+                screenshot = pixels.png.map {
+                    CapturedImage(png: $0, width: geometry.width, height: geometry.height, interval: interval)
                 }
             } catch {
                 try RequestDiagnostics.rethrowCancellation(error)
@@ -322,5 +377,14 @@ import CoreGraphics
             "desktopRef": ref, "scope": scope, "observation": observation,
             "screenshot": screenshot?.protocolValue(kind: .desktop, scope: scope) as Any? ?? NSNull()
         ]
+    }
+}
+
+extension DesktopGeometry {
+    var captureLayout: [[String: Any]] {
+        displays.map {
+            ["id": $0.id, "x": $0.frame.minX, "y": $0.frame.minY, "width": $0.frame.width,
+             "height": $0.frame.height, "pixelsWide": $0.pixelsWide, "pixelsHigh": $0.pixelsHigh, "rotation": $0.rotation]
+        }
     }
 }

@@ -8,8 +8,47 @@ from textwrap import dedent
 import pytest
 from computer_use import ComputerUseError
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
+from computer_use.json import dumps, utf8
+from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.receipts import failure_text
 from computer_use_mcp.session import ExecutionSession
+
+
+@pytest.mark.parametrize("payload", ["YWJjZA==", 'quoted"by\\name', "line\nbreak", "图"])
+def test_image_budget_matches_encoded_json_with_metadata(payload):
+    block = {"type": "image", "mimeType": "image/png", "data": payload, "_meta": {"caption": "图片"}}
+    output = OutputBuffer()
+    output.append(block)
+    assert output.remaining_bytes == output.BYTE_LIMIT - len(utf8(dumps(block)))
+
+
+def test_image_caption_overflow_preserves_session_and_dispatched_receipt(monkeypatch, tmp_path):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+
+    async def run():
+        session = ExecutionSession(allow_global_input=False)
+        try:
+            result = await session.execute(dedent("""
+                from io import BytesIO
+                from PIL import Image
+                from computer_use.session.events import action_completed
+                buf = BytesIO()
+                Image.new("RGB", (40, 30)).save(buf, "PNG")
+                print_image(buf.getvalue())
+                print("z" * (256 * 1024 - 55))
+                action_completed(dict(status="dispatched", target="Window 1", intent="click", detail="Sent."))
+            """))
+            progress = result["_meta"]["computer-use"]["progress"]
+            assert progress["receipts"][0]["status"] == "dispatched"
+            assert progress["completion"] == "finished"
+            assert "Action [dispatched]" in result["content"][0]["text"]
+            assert not any(block["type"] == "image" for block in result["content"])
+            followup = await session.execute("print(buf.tell() > 0)")
+            assert followup["content"][0]["text"] == "True"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
 
 
 def test_receipt_observation_and_explicit_print_share_the_action_number(monkeypatch, tmp_path):

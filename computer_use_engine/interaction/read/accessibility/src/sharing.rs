@@ -302,7 +302,7 @@ fn string_cost(value: &str) -> usize {
 
 fn action_saving(refs: &[NodeId], spelling: &str, actions: &[Action]) -> usize {
     let content = actions.iter().map(|action| {
-        string_cost(&action.label) + if action.ambiguous { string_cost(&action.name) + 9 } else { 0 }
+        string_cost(&action.label) + 2
     }).sum::<usize>() + actions.len().saturating_sub(1) * 2;
     let individual = refs.len() * ("Secondary Actions: ".len() + content + 2);
     let declaration = "Secondary Actions [elements ]: ".len() + spelling.chars().count() + content + 1;
@@ -371,7 +371,7 @@ fn share_actions(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
             }
             let (Some(raw), Some(record)) = (canonical(raw), canonical(&action.record)) else { continue };
             let toolbar = action.toolbar_invoke.then_some(atom.parent).flatten();
-            let key = (scope, toolbar, raw, &action.name, &action.label, action.ambiguous, record);
+            let key = (scope, toolbar, raw, &action.name, &action.label, record);
             grouped(&mut indexes, &mut occurrences, key, (id, position));
         }
     }

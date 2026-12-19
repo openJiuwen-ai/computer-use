@@ -22,7 +22,15 @@ struct NativeUnitBoundary {
         _ command: NativeUnitCommand, op: NativeOperation, resolved: ResolvedNativeTarget,
         receipt: NativeExecutionReceipt, access: NativeControlAccess
     ) throws -> NativeUnitBoundary {
-        let bound = command.target, contract = resolved.contract, binding = resolved.binding
+        let contract = resolved.contract, binding = resolved.binding
+        // Only a menu click can acquire a new native path during its own preparation.
+        // Keep the original operation, application, surface and window for every check.
+        var bound: [String: Any] {
+            guard let menu = resolved.menuClick, menu.node != binding.node else { return command.target }
+            var target = command.target
+            target["node"] = menu.node
+            return target
+        }
         @MainActor func checkBoundaryScope(_ sample: () throws -> [String]) throws {
             try op.check(write: true)
             let blocked = try sample()
@@ -30,7 +38,7 @@ struct NativeUnitBoundary {
                 throw DriverError(
                     "target became blocked by modal \(blocked.joined(separator: ", "))", code: .blockedByModal)
             }
-            try access.scopes.checkContainment(bound, within: contract.within, op: op)
+            try access.scopes.checkContainment(bound, within: resolved.menuClick?.within ?? contract.within, op: op)
             try access.scopes.checkActuator(bound, actuator: contract.actuator, op: op)
             if op.request.windowCloseControl, !op.inputStarted {
                 try access.scopes.checkWindowCloseControl(

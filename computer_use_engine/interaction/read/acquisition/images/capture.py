@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from computer_use.native.contracts import Binding
@@ -22,6 +25,41 @@ if TYPE_CHECKING:
 
 
 ImageMemberScope = tuple[str, tuple[WindowIdentity, ...]]
+WINDOW_CAPTURE_MS = 30000
+
+
+@dataclass
+class _PixelTime:
+    remaining_seconds: float
+
+
+_pixel_time: ContextVar[_PixelTime | None] = ContextVar("window_family_pixel_time", default=None)
+
+
+@contextmanager
+def window_family_pixel_time():
+    """Share native capture time across the sequential windows of this observation."""
+    token = _pixel_time.set(_PixelTime(WINDOW_CAPTURE_MS / 1000))
+    try:
+        yield
+    finally:
+        _pixel_time.reset(token)
+
+
+@contextmanager
+def _capture_timeout(claim_ms):
+    allowance = _pixel_time.get()
+    if allowance is None:
+        yield claim_ms
+        return
+    available = min(claim_ms, int(allowance.remaining_seconds * 1000))
+    if available < 1:
+        raise TimeoutError("Window family image collection budget exhausted")
+    started = monotonic()
+    try:
+        yield available
+    finally:
+        allowance.remaining_seconds -= monotonic() - started
 
 
 @dataclass(frozen=True)
@@ -95,7 +133,9 @@ class NativeImages:
     def __init__(self, port: NativePort) -> None:
         self.port = port
 
-    async def window(self, target: Binding, *, max_dimension: int = 2048, timeout_ms: int = 30000) -> WindowImage:
+    async def window(
+        self, target: Binding, *, max_dimension: int = 2048, timeout_ms: int = WINDOW_CAPTURE_MS,
+    ) -> WindowImage:
         """Capture the selected window and retain its native geometry and capture metadata.
 
         Args:
@@ -140,7 +180,8 @@ class NativeImages:
         if type(max_dimension) is not int or not 1 <= max_dimension <= 4096:
             raise ValueError("Image dimension budget must be an integer in 1..4096")
         options = {"confirm_retained_window": True} if confirm_retained_window else {}
-        result = await self.port.capture(read.token, target, max_dimension, read.remaining(), **options)
+        with _capture_timeout(read.remaining()) as timeout_ms:
+            result = await self.port.capture(read.token, target, max_dimension, timeout_ms, **options)
         image = result["image"]
         value = WindowImage(
             replace(target, capture=capture_metadata(image)["id"]),

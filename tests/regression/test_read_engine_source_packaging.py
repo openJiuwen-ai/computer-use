@@ -79,23 +79,18 @@ def test_source_distribution_uses_the_read_engine_abi(capture_setup, monkeypatch
         ("darwin", "arm64", {"Py_GIL_DISABLED": 1}),
     ],
 )
-def test_source_build_records_unsupported_hosts(capture_setup, monkeypatch, tmp_path, system, machine, config):
+def test_source_build_rejects_unsupported_hosts(capture_setup, monkeypatch, caplog, system, machine, config):
     monkeypatch.setattr(sys, "platform", system)
     monkeypatch.setattr(platform, "machine", lambda: machine)
     monkeypatch.setattr(sysconfig, "get_config_var", config.get)
     monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
-    distribution, wheel = capture_setup()
-    command = distribution.get_command_obj("build_ext")
-    command.ensure_finalized()
-    command.build_lib = str(tmp_path)
-    extension = distribution.ext_modules[0]
-    command.build_extension(extension)
-    wheel.ensure_finalized()
+    _, wheel = capture_setup()
 
-    output = Path(command.get_ext_fullpath(extension.name))
-    assert not output.exists()
-    assert json.loads(output.with_name("_ax_read_status.json").read_bytes()) == {"reason": "unsupported_platform"}
-    assert wheel.get_tag()[:2] == ("py3", "none")
+    with pytest.raises(RuntimeError, match="Rust SDK requires standard CPython") as error:
+        wheel.ensure_finalized()
+
+    assert str(error.value) in caplog.text
+    assert "Build environment:" in caplog.text
 
 
 def test_accelerated_wheel_uses_the_extension_stable_abi_tag(mac_cpython_311, monkeypatch):

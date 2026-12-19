@@ -34,6 +34,7 @@ def run(output):
                 "foreign-child",
                 "anonymous",
                 "ordinary",
+                "partial-web",
             ):
                 mode.write_text(state)
                 read_state(output, lambda observed, state=state: observed["mode"] == state)
@@ -57,6 +58,9 @@ def run(output):
                     assert tree.count("Window bounds") == 2, tree
                     continue
                 assert title + " icon" in tree and title + " poster" in tree, tree
+                if state == "partial-web":
+                    assert title + " sibling poster" not in tree, tree
+                    app.element(title + " poster", window=window.window_ref, fresh=True)
                 if state == "foreign-child":
                     assert title + " sibling icon" not in tree, tree
                 if state == "ordinary":

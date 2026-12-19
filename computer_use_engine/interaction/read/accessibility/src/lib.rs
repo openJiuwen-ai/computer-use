@@ -3,6 +3,7 @@
 //! Shared accessibility read engine. Each stage uses Rust-owned data.
 
 mod accounting;
+mod action_keys;
 mod capabilities;
 mod capture;
 mod collections;

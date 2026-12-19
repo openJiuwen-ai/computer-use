@@ -20,18 +20,35 @@ import ApplicationServices
         self.point = point
     }
 
-    private func receivesClick(at point: CGPoint) -> Bool {
-        if let window { return BackgroundEvents.inputWindow(at: point) == window }
+    enum Exposure: Equatable {
+        case target, otherWindow(CGWindowID), otherControl, unresolved
+
+        init(window: CGWindowID, hit: CGWindowID?) {
+            guard let hit else { self = .unresolved; return }
+            self = hit == window ? .target : .otherWindow(hit)
+        }
+
+        var failure: String {
+            switch self {
+            case .target: "the target point is exposed while another application holds the foreground"
+            case .otherWindow(let id): "window \(id) receives the screen point of the requested window"
+            case .otherControl: "another control receives the requested screen point"
+            case .unresolved: "the input receiver at the requested screen point could not be identified"
+            }
+        }
+    }
+
+    private func exposure(at point: CGPoint) -> Exposure {
+        if let window { return Exposure(window: window, hit: BackgroundEvents.inputWindow(at: point)) }
         // Some system controls (e.g. a menu bar item) have no AX window.
-        guard let element, let hit = NativeInputWindowQuery.pointHit(at: point).element else { return false }
-        return CFEqual(hit, element)
+        guard let element, let hit = NativeInputWindowQuery.pointHit(at: point).element else { return .unresolved }
+        return CFEqual(hit, element) ? .target : .otherControl
     }
 
     func exposedPoint() throws -> CGPoint {
         let at = try point()
-        guard receivesClick(at: at) else {
-            throw DriverError("the target is no longer exposed at its screen point", code: .inputUnavailable)
-        }
+        let hit = exposure(at: at)
+        guard hit == .target else { throw DriverError(hit.failure, code: .inputUnavailable) }
         return at
     }
 
@@ -49,23 +66,23 @@ import ApplicationServices
         try target.validate(input: true)
         let regularWindow = window != nil && application.activationPolicy == .regular
         var at = initial
-        var exposed = receivesClick(at: at)
-        if !regularWindow, exposed { return at }
+        var hit = exposure(at: at)
+        if !regularWindow, hit == .target { return at }
         if !target.isForeground {
             _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: receipt.recordCleanupUnknown,
                                                        stage: .preparation)
             receipt.recordPreparation("request target application foreground")
             at = try point()
-            exposed = receivesClick(at: at)
+            hit = exposure(at: at)
         }
         if let window {
             // An exposed document can still spend the first mouse-down selecting itself.
             // Only a positively identified sibling warrants preparing the document's key state.
             let focused = regularWindow ? NativeForegroundWindow.focused(application.processIdentifier)?.id : nil
-            if !exposed || (focused != nil && focused != window), let original = originalWindow(window) {
+            if hit != .target || (focused != nil && focused != window), let original = originalWindow(window) {
                 let siblingIsKey = focused != nil && focused != window
                 let select = siblingIsKey && AXAccess.read(original, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
-                if !exposed || select {
+                if hit != .target || select {
                     try check()
                     NativeInputActivity.$stage.withValue(.preparation) {
                         _ = AXMessaging.performAction(original, kAXRaiseAction as CFString, window: window, timeout: 0.15) {
@@ -83,7 +100,7 @@ import ApplicationServices
                         }
                     }
                     at = try point()
-                    exposed = receivesClick(at: at)
+                    hit = exposure(at: at)
                 }
             }
         }
@@ -91,14 +108,14 @@ import ApplicationServices
         while true {
             try check()
             let foreground = target.isForeground
-            if exposed, foreground || !regularWindow { return at }
-            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            if hit == .target, foreground || !regularWindow { return at }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw DriverError(hit.failure, code: .inputUnavailable)
+            }
             try await Task.sleep(for: .milliseconds(12))
             at = try point()
-            exposed = receivesClick(at: at)
+            hit = exposure(at: at)
         }
-        throw DriverError("the requested window could not receive the foreground click at its target point",
-                          code: .inputUnavailable)
     }
 
 }

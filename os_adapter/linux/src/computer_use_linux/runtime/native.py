@@ -40,6 +40,7 @@ CAPABILITIES = [
     "requestDedup",
     "nativeOperations",
     "nativeDirectory",
+    "nativeApplicationWindowSummary",
     "nativeObservationV1",
     "nativeRelations",
     "nativeNodePages",
@@ -107,7 +108,10 @@ def names(value, minimum=1, maximum=128):
 def query(value):
     require(isinstance(value, dict), "Invalid inspect query.")
     kind = value.get("kind")
-    if kind in ("applications", "launch"):
+    if kind == "applications":
+        fields(value, ("kind",), ("windowSummary",))
+        require(value.get("windowSummary", True) is True, "windowSummary must be true when requested.")
+    elif kind == "launch":
         fields(value, ("kind",))
     elif kind == "surfaces":
         fields(value, ("kind", "application"))

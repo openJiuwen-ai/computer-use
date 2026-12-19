@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Agent-facing failure summaries and structured evidence for the MCP host."""
@@ -10,12 +9,16 @@ from computer_use.errors import confirmed_no_requested_input, failure_effect_lin
 
 def receipt_summary(receipt):
     """Trimmed identity fields of one action receipt, safe for text and metadata."""
-    return {
+    summary = {
         "status": receipt["status"],
         "target": receipt["target"][:256],
         "intent": receipt.get("intent"),
         "detail": receipt["detail"][:400],
     }
+    control = receipt.get("observed_control")
+    if control:
+        summary["observed_control"] = plain(control)
+    return summary
 
 
 def plain(value):

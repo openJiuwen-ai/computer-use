@@ -47,7 +47,7 @@ uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 
 Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-linux_x86_64.whl` or `cp311-abi3-linux_aarch64.whl`. Source wheels tagged `linux_*` target the local build environment. For official distribution, follow [release packaging](../../PACKAGING.md).
 
-A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Both the platform driver and the Rust extension must build successfully. On failure, the build log reports the error and the build environment. See [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -71,11 +71,11 @@ Open a terminal in the logged-in, unlocked graphical desktop and enter the runti
 .venv/bin/computer-use-permissions
 ```
 
-Open an app with a window. The first command lists running apps. Replace `APP_ID` in the second with an ID from the list. Expect controls or text from the actual window.
+Open an app with a window. The first command prints the application list. Replace `APP_ID` in the second with the ID of a running app from the list. Expect controls or text from the actual window.
 
 ```sh
-.venv/bin/python -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.venv/bin/python -c "from computer_use import Computer; print(Computer().app('APP_ID').read(view='tree').text)"
+.venv/bin/python -c "from computer_use import Computer; Computer().list_apps()"
+.venv/bin/python -c "from computer_use import Computer; Computer().app('APP_ID').read(view='tree')"
 ```
 
 X11 sessions support screenshots and simulated mouse and keyboard input. To check capture, change `view='tree'` to `view='both'` and inspect `screenshot` on the result. On Wayland, the SDK can use the accessibility trees and actions exposed by apps. A `"ready":true` status confirms the desktop resources required for observation.
@@ -103,11 +103,11 @@ If the wheel installs but a native component is unavailable, check the installed
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-The check prints `None` when the native components and desktop resources are available. For `native_build_failed`, read the error above the driver or Rust extension warning in the build log. Fix it, rebuild, and add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
+The check prints `None` when the native components and desktop resources are available. If the build fails, check the error and the build environment in the log from step 2. To reinstall a wheel with the same version, add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
 
 ## Local development
 
-Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` prepares the source driver's Python environment.
+Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` builds the Rust extension and prepares the platform driver.
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -116,5 +116,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, rerun `computer-use-build` and restart the host.
 - After editing the driver, rerun `computer-use-build` and restart the host.

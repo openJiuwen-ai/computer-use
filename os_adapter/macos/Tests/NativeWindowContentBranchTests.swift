@@ -26,6 +26,16 @@ import XCTest
         XCTAssertFalse(NativeWindowContentBranch.isSurface(role: kAXGroupRole, subrole: nil, modal: false))
     }
 
+    func testAttachUnlistedFormUnderItsDeepestReachableOwner() {
+        let window = AXUIElementCreateApplication(1), container = AXUIElementCreateApplication(2)
+        let form = AXUIElementCreateApplication(3), submit = AXUIElementCreateApplication(4)
+        let path = [submit, form, container]
+        let edge = NativeWindowContentBranch.missingEdge(path: path, root: window) { $0 == window || $0 == container }
+        XCTAssertEqual(edge?.parent, container)
+        XCTAssertEqual(edge?.child, form)
+        XCTAssertNil(NativeWindowContentBranch.missingEdge(path: path, root: window, reachable: { _ in true }))
+    }
+
     func testHostedProviderCanReachItsHostButCannotCrossAnIntermediateSheet() throws {
         let window = AXUIElementCreateApplication(getpid())
         let hosted = AXUIElementCreateApplication(getppid())

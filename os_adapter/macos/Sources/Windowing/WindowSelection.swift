@@ -5,6 +5,16 @@ import CoreGraphics
 
 /// Geometry disambiguates unnamed dialogs and stale windows retained by capture APIs.
 enum WindowSelection {
+    static func inputReceiver<Window>(
+        focusedOwner: () -> Window?, fallback: () -> (source: String, window: Window)?,
+        attachedSheet: (Window) -> Window, same: (Window, Window) -> Bool
+    ) -> (window: Window?, source: String) {
+        let focused = focusedOwner().map { (source: "AXFocusedUIElement/owning-window", window: $0) }
+        guard let base = focused ?? fallback() else { return (nil, "none") }
+        let selected = attachedSheet(base.window)
+        return (selected, same(base.window, selected) ? base.source : base.source + "/attached-sheet")
+    }
+
     /// A sheet's key responder and its document's main responder are different
     /// windows in one native menu scope. Only declared sheet edges join them;
     /// ordinary child windows, focus, titles and geometry never establish this.

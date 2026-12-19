@@ -37,6 +37,11 @@ import ApplicationServices
         var matchesRelation: @MainActor (NativeReceiverRelation, AXUIElement, AXUIElement, pid_t) throws -> Bool = {
             try $0.matches(focused: $1, window: $2, pid: $3)
         }
+        var matchesAutocompleteCaret: @MainActor (AXUIElement, AXUIElement, AXUIElement, pid_t) throws -> Bool =
+            NativeReceiverRelation.matchesAutocompleteCaret
+        var ownsVirtualFocus: @MainActor (AXUIElement, AXUIElement, AXUIElement, Bool) throws -> Bool = {
+            try NativeReceiverRelation.ownsVirtualFocus(editor: $0, focused: $1, window: $2, literalInsertion: $3)
+        }
         var actualPID: @MainActor (AXUIElement) -> pid_t? = BackgroundEvents.accessibilityProcessID
         var belongs: @MainActor (AXUIElement, WindowGeometry.WindowMapping) -> Bool = { element, window in
             WindowGeometry.owningWindow(element, pid: window.pid, within: window).map {
@@ -82,12 +87,19 @@ import ApplicationServices
         let element: AXUIElement
         let window: AXUIElement
         var relation: NativeReceiverRelation? = nil
+        var addressedEditor = false
+        var literalInsertion = false
+        var autocompleteCaret = false
     }
     /// A compound input may legally change responders. Bind the final endpoint check
     /// to the receiver proved by the semantic check for this down, including an
     /// independently focused element when the application's focus attribute is absent.
     @MainActor final class DispatchFocus {
         private(set) var expected: LocalFocus?
+
+        func updateAutocomplete(editor: AXUIElement, window: AXUIElement) {
+            expected = .init(element: editor, window: window, autocompleteCaret: true)
+        }
 
         func update(_ state: NativeReceiverSnapshot, addressed: AXUIElement?, relation: NativeReceiverRelation? = nil,
                     continuity: NativeReceiverContinuity? = nil) {
@@ -103,7 +115,8 @@ import ApplicationServices
             let reported = state.focus ?? (state.relatedEditor == nil ? nil : state.reportedFocus)
             guard let receiver = reported ?? (state.focusReportAbsent ? addressed : nil),
                 !CFEqual(receiver, window), !CFEqual(receiver, state.surface ?? window) else { return }
-            expected = .init(element: receiver, window: window)
+            expected = .init(element: receiver, window: window,
+                             addressedEditor: addressed.map { CFEqual($0, receiver) } == true)
         }
     }
     /// Retained only by a qualified local editor route with an exact receiver.
@@ -284,7 +297,10 @@ import ApplicationServices
         if let editingHostReady, try !editingHostReady() {
             throw NativeRouteUnavailable(description: "the original field does not own the document's text input client")
         }
-        if let expected = expectedLocalFocus ?? dispatchFocus?.expected {
+        let dispatchExpected = dispatchFocus?.expected
+        let expectedFocus = dispatchExpected?.autocompleteCaret == true
+            ? dispatchExpected : expectedLocalFocus ?? dispatchExpected
+        if let expected = expectedFocus {
             let editor = try validateExpectedFocus(expected, using: query)
             guard !requiresForegroundTextClient || query.foregroundPID() == presenter else {
                 throw DriverError("the foreground text client changed before the addressed key", code: .inputUnavailable)
@@ -304,22 +320,41 @@ import ApplicationServices
         let lost = DriverError("the original local keyboard receiver lost focus; remaining input was not sent",
                                code: .staleTarget)
         guard pid == presenter, let original = localKeyboardWindow, original.id == window, original.pid == presenter,
-            query.actualPID(editor) == pid else { throw lost }
+            let editorPID = query.actualPID(editor) else { throw lost }
+        if editorPID != pid {
+            // A hosted WebView receives keys in the host window, while its addressed
+            // accessibility editor can live in the renderer. Prove this exact route
+            // before rechecking the current field focus below.
+            guard expected.addressedEditor, query.belongs(editor, original),
+                let area = query.webArea(editor, original, editorPID),
+                KeyboardEventRoute.resolve(hostWindow: original.id, focusWindow: query.windowID(editor),
+                                           webAreaWindow: query.windowID(area), hasHostedWebArea: true) == .host
+            else { throw lost }
+        }
         // AX window/containment lookups can re-enter the provider and change focus.
         // Check those first so the last report before an ordinary down is the responder.
         try validateLocalWindow(editor, using: query, failure: .staleTarget)
         let report = query.focusReport(presenter)
         if let current = report.value, CFEqual(current, editor) { return editor }
 
-        if case .element = report, expected.relation == nil { throw lost }
+        if case .element = report, expected.relation == nil, !expected.autocompleteCaret,
+            expectedLocalFocus == nil { throw lost }
         guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
             query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
         let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
         switch report {
         case .element(let focused):
-            guard let relation = expected.relation, case .virtualFocus = relation.selection,
-                CFEqual(relation.editor, editor), sameFocusedWindow != false, query.actualPID(focused) == pid,
-                try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
+            guard sameFocusedWindow != false, query.actualPID(focused) == pid else { throw lost }
+            if expected.autocompleteCaret {
+                guard sameFocusedWindow == true,
+                    try query.matchesAutocompleteCaret(editor, focused, owningWindow, pid) else { throw lost }
+            } else if let relation = expected.relation {
+                guard case .virtualFocus = relation.selection, CFEqual(relation.editor, editor),
+                    try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
+            } else {
+                // The first character can open the retained text editor's own suggestion list.
+                guard try query.ownsVirtualFocus(editor, focused, owningWindow, expected.literalInsertion) else { throw lost }
+            }
             try validateLocalWindow(focused, using: query, failure: .staleTarget)
             guard let final = query.focus(presenter), CFEqual(final, focused) || CFEqual(final, editor) else { throw lost }
         case .absent:

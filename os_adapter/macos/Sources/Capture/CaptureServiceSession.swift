@@ -1,0 +1,104 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import AppKit
+@preconcurrency import ScreenCaptureKit
+
+/// ScreenCaptureKit runs in one process. Each execution driver retains its own stream lifetimes,
+/// preview subscriptions, outstanding image transaction and immutable catalogue.
+@MainActor final class CaptureServiceSession {
+    private let sharing: WindowSharing
+    private let preview: PreviewCaptureService
+    private let paste: PasteCaptureService
+    private var catalogue: (key: String, owner: NativeProcessIdentity, windows: [SCWindow])?
+    private var shutdown: Task<Bool, Never>?
+
+    init(sendEvent: @escaping ([String: Any]) -> Void) {
+        let sharing = WindowSharing()
+        self.sharing = sharing
+        preview = PreviewCaptureService(sharing: sharing)
+        paste = PasteCaptureService(sharing: sharing, sendEvent: sendEvent)
+        sharing.onWindowStream = { id, started in sendEvent(["kind": "sharing.window", "id": id, "started": started]) }
+        sharing.onUserStop = { [weak preview] in
+            preview?.stop(clearing: true)
+            sendEvent(["kind": "sharing.userStopped"])
+        }
+    }
+
+    func call(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
+        if method == "session.close" {
+            // Focus teardown needs only the retirement of this peer's exact window streams.
+            // All other media is drained on EOF, including when this acknowledgement is lost.
+            await sharing.stop()
+            guard sharing.startedWindowIDs.isEmpty else {
+                throw DriverError("capture stream cleanup remains unconfirmed", code: .desktopUnavailable)
+            }
+            return [:]
+        }
+        guard shutdown == nil else { throw CancellationError() }
+        if method == "window.commit" || method == "window.abort" {
+            try await sharing.finishRemoteCapture(try string(params["claim"], label: "claim"), commit: method == "window.commit")
+            return [:]
+        }
+        if method.hasPrefix("preview.") { return try await preview.call(method, params) }
+        if method.hasPrefix("paste.") { return try await paste.call(method, params) }
+        try sharing.checkAvailable()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw DriverError("screen recording permission denied", code: .desktopUnavailable, captureAccessUnavailable: true)
+        }
+        switch method {
+        case "window.catalogue":
+            guard let pid = params["pid"] as? pid_t, let owner = NativeProcessIdentity.read(pid) else {
+                throw ObservationChanged("capture window owner exited")
+            }
+            let windows = try await MediaWindow.localWindows(pid: pid)
+            try RequestDiagnostics.checkCancellation()
+            guard shutdown == nil, NativeProcessIdentity.read(pid) == owner else { throw ObservationChanged("capture owner changed") }
+            let key = UUID().uuidString
+            catalogue = (key, owner, windows)
+            return ["catalogue": key, "windows": windows.map { MediaWindow($0, catalogue: key).fields }]
+        case "window.pixels":
+            let mapping = try MediaWindowMapping.decode(params)
+            guard let catalogue, catalogue.key == params["catalogue"] as? String, catalogue.owner.pid == mapping.pid,
+                  catalogue.owner == NativeProcessIdentity.read(mapping.pid),
+                  let window = catalogue.windows.first(where: { $0.windowID == mapping.id }),
+                  window.frame == mapping.frame, mapping.width <= Int(ceil(mapping.frame.width)),
+                  mapping.height <= Int(ceil(mapping.frame.height))
+            else { throw WindowCapturePending(description: "original window capture catalogue expired") }
+            self.catalogue = nil
+            return try await sharing.stageRemoteCapture(params["claim"] as? String) {
+                let pixels = try await WindowCapture.readPixels(window, mapping: mapping, sharing: self.sharing)
+                guard pixels.width == mapping.width, pixels.height == mapping.height else {
+                    throw DriverError("unexpected window screenshot dimensions")
+                }
+                try WindowCapture.requireVisiblePixels(pixels)
+                let metric = RequestDiagnostics.metrics?.start(.capturePNGEncoding)
+                defer { metric?.end() }
+                return ["png": try CapturedImage.encodePNG(pixels)]
+            }
+        case "desktop.pixels":
+            guard let maximum = params["maxDimension"] as? Int, let displays = params["displays"] as? [[String: Any]] else {
+                throw DriverError("invalid desktop capture parameters", code: .invalidRequest)
+            }
+            let geometry = try DesktopCapture.geometry(maxDimension: maximum)
+            guard NSArray(array: geometry.captureLayout).isEqual(to: displays) else {
+                throw ObservationChanged("desktop layout changed before capture")
+            }
+            return try await DesktopCapture.localPixels(geometry).fields
+        default:
+            throw DriverError("unknown media request", code: .invalidRequest)
+        }
+    }
+
+    @discardableResult func close() async -> Bool {
+        if let shutdown { return await shutdown.value }
+        catalogue = nil
+        let task = Task { @MainActor in
+            await sharing.stop()
+            let previewEnded = await preview.close()
+            let pasteEnded = await paste.close()
+            return previewEnded && pasteEnded && sharing.startedWindowIDs.isEmpty
+        }
+        shutdown = task
+        return await task.value
+    }
+}

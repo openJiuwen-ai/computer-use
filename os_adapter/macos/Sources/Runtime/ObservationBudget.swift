@@ -19,6 +19,13 @@ struct ObservationBudget: Sendable {
         self.boundsAXReads = boundsAXReads
     }
 
+    /// Both processes use system uptime. Transport consumes the caller's collection budget.
+    init(collectionDeadline: TimeInterval) {
+        self.collectionDeadline = collectionDeadline
+        clock = { ProcessInfo.processInfo.systemUptime }
+        boundsAXReads = false
+    }
+
     func canCollect() -> Bool { clock() < collectionDeadline }
 }
 

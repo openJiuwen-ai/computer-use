@@ -12,6 +12,7 @@ from computer_use.protocol.png import PNG, png_size
 from PIL import Image, ImageDraw, ImageFont
 
 from .model import VisualIndex
+from .rulers import frame_screenshot
 
 if TYPE_CHECKING:
     from computer_use.session.image_coordinates import ImageCoordinates
@@ -73,8 +74,8 @@ def _render_marked(png, index: VisualIndex, coordinates: ImageCoordinates | None
         coordinates = None
     with Image.open(BytesIO(bytes(png))) as opened:
         image = opened.convert("RGBA")
-    if coordinates is not None and coordinates.delivered_size != coordinates.source_size:
-        image = image.resize(coordinates.delivered_size, Image.Resampling.LANCZOS)
+    if coordinates is not None and coordinates.content_size != coordinates.source_size:
+        image = image.resize(coordinates.content_size, Image.Resampling.LANCZOS)
     draw = ImageDraw.Draw(image)
     font = _font()
     for element in index.elements:
@@ -91,6 +92,8 @@ def _render_marked(png, index: VisualIndex, coordinates: ImageCoordinates | None
         if badge_right > x:
             draw.rectangle((x, top, badge_right, top + badge_height), fill=MARK_COLOR)
             draw.text((x + 3.0, top + 1.0), f"v{element.ref}", fill="white", font=font)
+    if coordinates is not None and coordinates.margins != (0, 0):
+        image = frame_screenshot(image, coordinates.margins)
     output = BytesIO()
     image.save(output, format="PNG")
     return PNG(output.getvalue())

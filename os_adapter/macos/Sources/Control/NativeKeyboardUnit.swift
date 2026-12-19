@@ -148,9 +148,14 @@ import ApplicationServices
         if geckoInsertion != nil && !matchesRetainedGeckoEditor(kind, window: selectedWindow, interpreter: interpreter) {
             return .init(interpreter: .init(kind: .observedWebOwnershipUnknown, area: interpreter.area))
         }
+        func isFocusedEditingDocument(_ editor: AXUIElement) -> Bool {
+            kind == .insert && state.scopeRoute == "yes" && interpreter.area.map { CFEqual($0, editor) } == true
+                && state.focus.map { CFEqual($0, editor) } == true && state.rawFocus.map { CFEqual($0, editor) } == true
+                && NativeKeyboardTextEntry.editingDocument(editor)
+        }
         if interpreter.kind == .localWeb, interpreter.complete, let editor,
             let keyboardWindow = state.window, CFEqual(keyboardWindow, window), let text,
-            provedTextEditor || textEditor(editor)
+            provedTextEditor || textEditor(editor) || isFocusedEditingDocument(editor)
         {
             // A targeted layout key is interpreted by the addressed window.
             if let layout = layoutPlan(text) {
@@ -311,7 +316,9 @@ import ApplicationServices
             guard recipient.pid == application.processIdentifier, recipient.presenter == application.processIdentifier,
                 recipient.window == mapping.id, recipient.remoteRoute == nil, recipient.remoteElement == nil
             else { throw NativeRouteUnavailable(description: "qualified local text receiver has a different event endpoint") }
-            recipient.expectedLocalFocus = .init(element: editor, window: state.window ?? window, relation: receiverRelation)
+            recipient.expectedLocalFocus = .init(
+                element: editor, window: state.window ?? window, relation: receiverRelation,
+                literalInsertion: request.kind == .insert && proposal?.layoutText != nil)
             if proposal?.requiresForegroundTextClient == true {
                 guard state.foreground else {
                     throw NativeRouteUnavailable(description: "the addressed Unicode text client needs foreground preparation")
@@ -338,7 +345,7 @@ import ApplicationServices
                 } else {
                     // Physical layout keys follow the current caret. An editable
                     // descendant of another host can still legitimately own it.
-                    ready = { NativeChromiumRangeReplacement.documentSelectionOwnership(editor) != false }
+                    ready = { NativeTextMarkerSelection.ownership(of: editor) != false }
                 }
             } else { ready = nil }
             if let ready {
@@ -386,7 +393,9 @@ import ApplicationServices
         chromiumEditorPID: (AXUIElement) throws -> pid_t? = { field in
             guard NativeKeyboardTextEntry.read(field)?.isPlainTextControl == true else { return nil }
             return try NativeSelectedTextProviderQualification.sampleChromiumWeb(element: field)?.actualPID
-        }, ownership: @escaping @MainActor (AXUIElement) -> Bool? = NativeChromiumRangeReplacement.documentSelectionOwnership
+        }, ownership: @escaping @MainActor (AXUIElement) -> Bool? = {
+            NativeTextMarkerSelection.ownership(of: $0)
+        }
     ) throws {
         guard kind == .paste, originalAddressedElement, let field = element, !CFEqual(field, window),
             recipient.remoteRoute == nil, recipient.remoteElement == nil,
@@ -513,8 +522,14 @@ import ApplicationServices
         coldListKeyPending: (() throws -> Bool)? = nil
     ) throws -> NativeReadiness {
         let state = try state ?? sample()
-        let exact = keyboardInsertion != nil || replacement?.keyboardEntry != nil
+        var exact = keyboardInsertion != nil || replacement?.keyboardEntry != nil
             ? exactTextEntryReceiver(state) : state.receiver(element)
+        if use == .receiver, kind == .insert, exact != "yes", state.windowRoute == "yes", state.scopeRoute == "yes",
+            let element, let focused = state.focus, let keyboardWindow = state.window,
+            try NativeReceiverRelation.ownsVirtualFocus(
+                editor: element, focused: focused, window: keyboardWindow, literalInsertion: true) {
+            exact = "yes"
+        }
         let rangeReady: Bool
         if let selectionKeyReady { rangeReady = selectionKeyReady }
         else if use == .admission && exact != "yes" {
@@ -582,6 +597,12 @@ import ApplicationServices
                 if receiverReadiness == "yes" { receiverReadiness = "unknown" }
                 preparationAllowed = false
             }
+        }
+        if use == .admission, receiverReadiness != "yes", preparationAllowed, !needsForeground,
+            try NativeKeyboardWindowHandoff.nativeEditor(self, kind: kind, state: state) != nil {
+            // The selected native key route can prepare and return this sibling
+            // document within dispatch. Every actual key still checks its receiver.
+            receiverReadiness = "yes"
         }
         if needsForeground { conditions.append(("foreground", "unknown")) }
         return NativeReadiness(
@@ -862,7 +883,9 @@ import ApplicationServices
         try check()
         try checkEnabled()
         let dispatchFocus = NativeKeyboardRecipient.DispatchFocus()
-        let delivery = selected.followingLocalReceiver(dispatchFocus)
+        let canCheckAutocomplete = request.kind == .insert && !originalAddressedElement && receiverRelation == nil
+            && selected.processRecipient?.layoutText != nil
+        let delivery = selected.followingLocalReceiver(dispatchFocus, allowsAutocomplete: canCheckAutocomplete)
         try delivery.requireAdmission()
         let initial = try sample()
         let rowSelection = try initial.receiver(element) == "yes"
@@ -894,7 +917,9 @@ import ApplicationServices
         let process = target.capturedProcessIdentity
         let serviceCommand = windowCommandScope && request.kind == .key && request.usesWindowCommand()
             && NativeKeyboardCommandContext.isViewService(recipient)
-        @MainActor func validateState(_ current: inout State, afterPasteVisibility: Bool = false) throws {
+        @MainActor func validateState(
+            _ current: inout State, afterPasteVisibility: Bool = false, continuingLayoutInsertion: Bool = false
+        ) throws {
             try coldCommand?.validate(keyboardWindow, pid: application.processIdentifier)
             if let preparedPasteEditor, !current.receivesPreparedPasteEditor(preparedPasteEditor) {
                 throw DriverError("the original prepared paste editor changed", code: .staleTarget)
@@ -912,26 +937,36 @@ import ApplicationServices
             // This copy belongs only to this final validation. The explicit
             // proof, not an observation hint, authorizes the retained owner.
             if let ownedEditor { current.relatedEditor = ownedEditor.owner }
+            var autocompleteEditor: AXUIElement?
             do {
-                try continuity?.validate(current, ownedEditor: ownedEditor)
+                try continuity?.validate(current, ownedEditor: ownedEditor,
+                                         literalInsertion: request.kind == .insert && recipient?.layoutText != nil)
             } catch let error as NativeReceiverContinuity.Lost {
-                if afterPasteVisibility && WindowGeometry.inputDiagnosticsEnabled {
-                    continuity?.diagnosePasteVisibilityLoss(
-                        current, pid: application.processIdentifier, windowCommandScope: windowCommandScope,
-                        hasElement: element != nil, originalAddressedElement: originalAddressedElement,
-                        code: error.code)
-                }
-                guard afterPasteVisibility, error.code == .staleTarget, windowCommandScope,
-                    element == nil, !originalAddressedElement, receiverRelation == nil, self.cellEditor == nil,
-                    ownedEditor == nil, preparedPasteEditor == nil, !initial.foreground,
-                    CFEqual(window, keyboardWindow), let recipient, let mapping = recipient.localKeyboardWindow,
-                    recipient.pid == application.processIdentifier, recipient.presenter == recipient.pid,
-                    recipient.window == mapping.id, mapping.pid == recipient.pid, recipient.remoteElement == nil,
-                    recipient.remoteRoute == nil, recipient.endpoint == nil, recipient.expectedLocalFocus == nil,
-                    continuity?.resolveSharedPasteFocus(current, mapping: mapping) == true
-                else { throw error }
-                if WindowGeometry.inputDiagnosticsEnabled {
-                    diagnose(["kind": "paste_visibility_receiver_resolved", "pid": mapping.pid, "window": mapping.id])
+                if continuingLayoutInsertion, error.code == .staleTarget, let editor = initial.focus,
+                    let suggestion = current.focus,
+                    try NativeReceiverRelation.matchesAutocompleteCaret(
+                        editor: editor, focused: suggestion, window: keyboardWindow, pid: application.processIdentifier)
+                {
+                    autocompleteEditor = editor
+                } else {
+                    if afterPasteVisibility && WindowGeometry.inputDiagnosticsEnabled {
+                        continuity?.diagnosePasteVisibilityLoss(
+                            current, pid: application.processIdentifier, windowCommandScope: windowCommandScope,
+                            hasElement: element != nil, originalAddressedElement: originalAddressedElement,
+                            code: error.code)
+                    }
+                    guard afterPasteVisibility, error.code == .staleTarget, windowCommandScope,
+                        element == nil, !originalAddressedElement, receiverRelation == nil, self.cellEditor == nil,
+                        ownedEditor == nil, preparedPasteEditor == nil, !initial.foreground,
+                        CFEqual(window, keyboardWindow), let recipient, let mapping = recipient.localKeyboardWindow,
+                        recipient.pid == application.processIdentifier, recipient.presenter == recipient.pid,
+                        recipient.window == mapping.id, mapping.pid == recipient.pid, recipient.remoteElement == nil,
+                        recipient.remoteRoute == nil, recipient.endpoint == nil, recipient.expectedLocalFocus == nil,
+                        continuity?.resolveSharedPasteFocus(current, mapping: mapping) == true
+                    else { throw error }
+                    if WindowGeometry.inputDiagnosticsEnabled {
+                        diagnose(["kind": "paste_visibility_receiver_resolved", "pid": mapping.pid, "window": mapping.id])
+                    }
                 }
             }
             if let rowSelection,
@@ -951,7 +986,12 @@ import ApplicationServices
                 throw DriverError(
                     "keyboard unit readiness changed; remaining key events were not sent", code: .inputUnavailable)
             }
-            dispatchFocus.update(current, addressed: element, relation: receiverRelation, continuity: continuity)
+            if let autocompleteEditor {
+                dispatchFocus.updateAutocomplete(editor: autocompleteEditor, window: keyboardWindow)
+                diagnose(["kind": "keyboard_autocomplete_continuation", "window": recipient?.window as Any? ?? NSNull()])
+            } else {
+                dispatchFocus.update(current, addressed: element, relation: receiverRelation, continuity: continuity)
+            }
         }
         @discardableResult
         @MainActor func validateReceiverState(afterPasteVisibility: Bool = false) throws -> State {
@@ -1044,6 +1084,10 @@ import ApplicationServices
                 beforeFirstKeyDown: handoffBeforeFirstKeyDown)
         case .insert:
             var started = false
+            let mayContinueLayoutInsertion =
+                canCheckAutocomplete && continuity?.hasConcreteReceiver == true
+                && cellEditor == nil && recipient?.remoteRoute == nil
+                && recipient?.remoteElement == nil && recipient?.pid == application.processIdentifier
             var continuationState: State?
             func validateInsertionSelection() throws {
                 guard let keyboardInsertion, let element,
@@ -1069,7 +1113,7 @@ import ApplicationServices
                     return try existing ?? self.sample()
                 }
                 var state = try checkedSample(continuationState)
-                do { try validateState(&state) }
+                do { try validateState(&state, continuingLayoutInsertion: started && mayContinueLayoutInsertion) }
                 catch let failure as NativeReceiverContinuity.Lost {
                     guard started, let cellEditor else { throw failure }
                     try await cellEditor.settleMovingEditor(state, failure: failure, resample: { try checkedSample() },

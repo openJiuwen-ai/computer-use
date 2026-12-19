@@ -53,7 +53,10 @@ def test_verify_uses_one_selected_base_handle_in_each_new_session(tmp_path, monk
     with Computer() as computer:
         monkeypatch.setattr(type(computer._controller), "run", read_cell)
     verify(library, key, "read_cell", {}, check)
-    assert len(observed) == 2 and observed[0] is observed[1]
+    verify(library, key, "read_cell", {}, check)
+    first, first_check, second, second_check = observed
+    assert first is first_check and second is second_check
+    assert first._controller is not second._controller
 
 
 def test_candidate_failure_preserves_input_receipt_and_requires_reconciliation(tmp_path, monkeypatch):
@@ -181,6 +184,71 @@ def test_discovery_reads_legacy_cards_without_loading_application_source(publish
     assert library.mentioned("Editor") == [
         {"app": key, "methods": [{"signature": "read_value(document)", "summary": ""}]}
     ]
+
+
+def test_editing_a_helper_requires_rechecking_direct_and_transitive_callers(published):
+    library, card, path, document, check = published
+    key, args = card["app"], {"document": str(document)}
+    source = path.read_text() + (
+        "\n    def _label(self, document):\n        return self.read_value(document).strip()\n"
+        "    def label(self, document):\n        return self._label(document)\n"
+        "    def summary(self, document):\n        return self.label(document)\n"
+    )
+    path.write_text(source)
+    for method in ("label", "summary"):
+        verify(library, key, method, args, check, output=document)
+    original = publish(library, key, digest(source))
+
+    with Computer(app_provider=library) as computer:
+        old_handle = computer.app(key)
+        updated = source.replace(".strip()", ".upper()")
+        path.write_text(updated)
+        with pytest.raises(ValueError, match="label, summary"):
+            publish(library, key, digest(updated))
+        check.write_text("def check(app, result, args, *, output):\n    assert result == output.decode().upper()\n")
+        proof = verify(library, key, "label", args, check, output=document)
+        with pytest.raises(ValueError, match="summary"):
+            publish(library, key, proof["revision"])
+        assert library.active(key)["revision"] == original["revision"]
+        proof = verify(library, key, "summary", args, check, output=document)
+        publish(library, key, proof["revision"])
+        assert old_handle.summary(**args) == "value"
+
+    with Computer(app_provider=ExperienceLibrary(library.root)) as new_session:
+        assert new_session.app(key).summary(**args) == "VALUE"
+
+
+def test_false_result_requires_independent_evidence_before_publication(published):
+    library, card, path, document, check = published
+    key, args = card["app"], {"document": str(document)}
+    document.write_bytes(b"")
+    source = path.read_text() + "\n    def has_text(self, document):\n        return bool(self.read_value(document))\n"
+    path.write_text(source)
+    check.write_text("def check(app, result, args):\n    assert result is False\n")
+    with pytest.raises(ValueError, match="Missing independent observation"):
+        verify(library, key, "has_text", args, check)
+    with pytest.raises(ValueError, match="failed or unfinished"):
+        publish(library, key, digest(source))
+    check.write_text("def check(app, result, args, *, output):\n    assert result is bool(output)\n")
+    proof = verify(library, key, "has_text", args, check, output=document)
+    assert proof["returned"] is False
+    publish(library, key, proof["revision"])
+    with Computer(app_provider=library) as computer:
+        assert computer.app(key).has_text(**args) is False
+
+
+def test_rollback_rejects_corrupted_snapshot_and_preserves_active_method(published):
+    library, card, path, document, _ = published
+    key = card["app"]
+    updated = path.read_text() + "\n"
+    path.write_text(updated)
+    current = publish(library, key, digest(updated))
+    (library.snapshot(key, card["revision"]) / path.name).write_bytes(b"# damaged snapshot\n")
+    with pytest.raises(ValueError, match="differs from the verified revision"):
+        rollback(library, key, card["revision"])
+    assert library.active(key)["revision"] == current["revision"]
+    with Computer(app_provider=ExperienceLibrary(library.root)) as computer:
+        assert computer.app(key).read_value(str(document)) == "value"
 
 
 @pytest.mark.parametrize("monitor", [False, True])

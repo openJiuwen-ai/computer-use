@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.query.instances.membership import interaction_contains
 from computer_use.interaction.query.instances.scope import member_target
-from computer_use.interaction.read.acquisition.components.support import ObservationGap, collect_component
+from computer_use.interaction.read.acquisition.components.support import (
+    ObservationGap,
+    collect_component,
+    retain_expired_image_trees,
+)
 from computer_use.interaction.read.acquisition.images.fixed import FixedWindowImagePipeline
 from computer_use.interaction.read.acquisition.images.refresh import IMAGE_REFRESH_MINIMUM_MS
 from computer_use.interaction.read.acquisition.loading import window_content_unexposed
@@ -151,6 +155,8 @@ class WindowReader:
 
         def failed(component, error):
             if controller.port.calls.retired or controller.port.connection.session_identity != generation:
+                if component == "image":
+                    retain_expired_image_trees(error, (tree,) if tree is not None else ())
                 raise error
             gaps.append(_collection_gap(component, error))
 

@@ -7,6 +7,76 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class WindowPreviewDeliveryTests: XCTestCase {
+    @MainActor func testServiceLossBeforeFirstFrameResubscribesOnlyTheActiveViewer() {
+        var messages: [(String, [String: Any])] = []
+        let subscription = RemotePreviewSubscription { messages.append(($0, $1)) }
+        subscription.start(["key": "viewer", "pid": 13])
+        subscription.disconnected()
+        subscription.disconnected()
+        XCTAssertEqual(messages.map(\.0), ["preview.start", "preview.start"])
+        XCTAssertEqual(messages[1].1["key"] as? String, "viewer")
+        XCTAssertEqual(messages[1].1["generation"] as? Int, 2)
+        subscription.stop(clearing: true)
+        subscription.disconnected()
+        XCTAssertEqual(messages.map(\.0), ["preview.start", "preview.start", "preview.stop"])
+    }
+
+    @MainActor func testCloseWaitsForPendingStartAndReportsUnconfirmedStop() async throws {
+        final class SuspendedStream: WindowSharingStream {
+            var starting: CheckedContinuation<Void, Never>?
+            var failStop = false
+            var stops = 0
+            func startCapture() async throws {
+                await withCheckedContinuation { starting = $0 }
+            }
+            func stopCapture() async throws {
+                stops += 1
+                if failStop { throw DriverError("stop failed") }
+            }
+        }
+
+        let first = PreviewStreamLifetimes(), other = PreviewStreamLifetimes()
+        let a = SuspendedStream(), b = SuspendedStream()
+        let startA = Task { try await first.start(a) }
+        let startB = Task { try await other.start(b) }
+        while a.starting == nil || b.starting == nil { await Task.yield() }
+        first.stop(a)
+        let closing = Task { await first.finish() }
+        await Task.yield()
+        XCTAssertEqual(a.stops, 0)
+        a.starting?.resume()
+        try await startA.value
+        let finished = await closing.value
+        XCTAssertTrue(finished)
+        XCTAssertEqual(a.stops, 1)
+        XCTAssertEqual(b.stops, 0)
+
+        b.starting?.resume()
+        try await startB.value
+        b.failStop = true
+        let failed = await other.finish()
+        XCTAssertFalse(failed)
+        b.failStop = false
+        let retried = await other.finish()
+        XCTAssertTrue(retried)
+    }
+
+    @MainActor func testRetiredPreviewCannotReopenOrStopAnotherConnection() async throws {
+        let first = PreviewCaptureService(sharing: WindowSharing())
+        let second = PreviewCaptureService(sharing: WindowSharing())
+        _ = try await first.call("preview.stop", ["generation": 2])
+        // A delayed start for the retired selection is discarded before inspecting its target.
+        _ = try await first.call("preview.start", ["generation": 1])
+        do {
+            _ = try await second.call("preview.start", ["generation": 1])
+            XCTFail("Each connection must validate the first request against its own generation")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("invalid preview subscription"))
+        }
+        await first.close()
+        await second.close()
+    }
+
     @MainActor func testDebugPreviewUsesDisplayPixelsWithinTheRequestedFrameBudget() {
         let window = CGSize(width: 1200, height: 900)
         let debug = WindowPreviewStream(maxDimension: "1600")

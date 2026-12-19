@@ -18,6 +18,7 @@ _application = obj(
         identifier=string().nullable(),
         aliases=array(identity, max=16).optional(),
         matchKeys=array(identity, max=64).optional(),
+        windowSummary=obj({"count": count, "titles": array(identity, max=2)}).optional(),
         windows=array(obj(dict(selector=identity, window=identity)), max=512).optional(),
     )
 )
@@ -205,7 +206,10 @@ def decode_directory(value):
                 raise ValueError(scope_error)
             if len(paths) > 1 or any(not path or not path.startswith("/") for path in paths):
                 raise ValueError(scope_error)
-            if "installation" in result and any(not item["isRunning"] for item in result["applications"]):
+            # A confirmed process exit may expose only the exact retained installation.
+            entries = result["applications"]
+            original = len(entries) == 1 and entries[0]["id"] == result.get("installation")
+            if "installation" in result and not original and any(not item["isRunning"] for item in entries):
                 raise ValueError(scope_error)
         identifiers = [item["id"] for item in result["applications"]]
         if len(set(identifiers)) != len(identifiers):
@@ -237,6 +241,9 @@ def decode_directory(value):
             if not running_windows or len(bound) != len(named) or not named.issubset(native_candidates):
                 raise ValueError("protocol: invalid Win32 process name catalogue")
         for item in result["applications"]:
+            summary = item.get("windowSummary")
+            if summary is not None and (not item["isRunning"] or len(summary["titles"]) > summary["count"]):
+                raise ValueError("protocol: invalid visible window summary")
             keys = item.get("matchKeys", [])
             if len(set(keys)) != len(keys):
                 raise ValueError("protocol: duplicate application match key")

@@ -17,9 +17,16 @@ from uuid import uuid4
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Cleanup, OperationTarget
 from computer_use.pipeline import Control, Effect
-from computer_use.session.operations import current_operation_budget
+from computer_use.session.operations import current_operation_budget, env_milliseconds
 
 LeaseTarget = TypeVar("LeaseTarget", bound=OperationTarget)
+
+
+# Floor below which a native call is refused instead of being started.  A request
+# a driver cannot answer in the time left closes the connection and retires the
+# whole session, so a nearly exhausted budget is worse than a declared skip.
+# Zero keeps the historical behaviour for hosts that want it.
+MIN_CALL_MS = env_milliseconds("COMPUTER_USE_MIN_CALL_MS", 0, floor=0)
 
 
 class NativeClaimDeadline(TimeoutError):
@@ -177,6 +184,13 @@ class CallLifecycle:
             value = int((deadline - time.monotonic()) * 1000)
             if value < 1:
                 raise NativeClaimDeadline("Native call budget exhausted")
+            if value < MIN_CALL_MS:
+                # Nothing has been written yet, so refusing is a declared skip
+                # rather than an unknown native state.
+                raise NativeClaimDeadline(
+                    f"only {value} ms of native time remained, below the {MIN_CALL_MS} ms floor; "
+                    "the native call was not started"
+                )
             return value
 
         self._remaining = remaining
@@ -283,11 +297,15 @@ class CallLifecycle:
                 target = target.canonical(opened.target)
             except BaseException as error:
                 # Retire the connection when native admission may have occurred.
-                if (
+                # A budget refusal raised before admission sent nothing, so the
+                # generation is still usable and must not be retired.
+                refused_before_admission = operation is None and isinstance(error, NativeClaimDeadline)
+                uncertain_admission = (
                     not isinstance(error, ComputerUseError)
                     or error.effect != "none"
                     or error.scope_cleanup == "unknown"
-                ):
+                )
+                if not refused_before_admission and uncertain_admission:
                     self.retired = True
                 raise
             finally:

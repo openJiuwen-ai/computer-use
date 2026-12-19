@@ -4,15 +4,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.factory import session_controller
+from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
 from computer_use.protocol.directory import decode_directory
+
 from regression.test_compat_d34_read_contracts import directory, window
 from regression.test_compat_observation_budget_delivery import Port
-
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -25,7 +25,8 @@ def surface(window_id, title):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_read(reverse):
+@pytest.mark.parametrize("prime_directory", [False, True])
+def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_read(reverse, prime_directory):
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
     native.capabilities.add("nativeWindowCatalogue")
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
@@ -48,7 +49,8 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
                 "kind": "applications", "platform": "macos", "session": "session",
                 "observed": owned["observed"], "stopReasons": [],
                 "applications": [
-                    dict(id=item["selector"], displayName="Fixture", isRunning=True, path=None, identifier=None)
+                    {"id": item["selector"], "displayName": "Fixture", "isRunning": True,
+                     "path": None, "identifier": None}
                     for item in rows
                 ],
             })
@@ -67,21 +69,24 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
     native.directory = discover
     controller.desktop_reader.read = AsyncMock(side_effect=AssertionError("must not capture desktop pixels"))
     with computer_for_controller(controller) as computer:
-        apps = computer.list_apps()
+        apps = computer.list_apps() if prime_directory else None
         catalogue = computer.list_windows(app_name="Fixture")
         assert len(catalogue.windows) == 2 and catalogue.stop_reasons == ()
-        assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
+        if apps is not None:
+            assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
         new = next(row for row in catalogue.windows if row.app_is_foreground)
         old = next(row for row in catalogue.windows if not row.app_is_foreground)
         assert old.app_id != new.app_id and old.window_ref != new.window_ref
         assert old.title is None and old.app_is_foreground is False
         assert new.title == "project.mlt" and new.app_is_foreground is True
-        assert calls == [{"kind": "applications"}, {"kind": "windowCatalogue", "appName": "Fixture"}]
+        prefix = [{"kind": "applications"}] if prime_directory else []
+        assert calls == [*prefix, {"kind": "windowCatalogue", "appName": "Fixture"}]
         assert not native.queries
-        assert len(native.finished) == 2
+        assert len(native.finished) == len(calls)
         app = computer.app(new.app_id)
         assert "Search" in app.read(window=new.window_ref).text
         assert native.queries and all(query[0].root_window == "owned" for query in native.queries)
+        assert sum(query["kind"] == "applications" for query in calls) == int(prime_directory)
         current_directory = app._instance.directory
         current_members = dict(app._instance.members)
         assert set(current_members) == {"owned", "sibling"}
@@ -186,3 +191,121 @@ def test_windows_metadata_catalogue_reuses_the_application_and_distinguishes_its
         assert not native.queries
     with pytest.raises(ValueError):
         decode_directory({**answer, "windows": [entries[0], entries[0]]})
+
+
+def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.capabilities.add("nativeApplicationWindowSummary")
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    rows = [
+        ("a", "Fixture", {"count": 0, "titles": []}),
+        ("b", "Fixture", {"count": 3, "titles": ["Document", "Long\n" + "x" * 70]}),
+        ("c", "Unknown", None),
+    ]
+
+    async def discover(_token, _binding, query, _timeout):
+        assert query == {"kind": "applications", "windowSummary": True}
+        return decode_directory({
+            "kind": "applications", "platform": "macos", "session": "session",
+            "observed": {"id": "catalogue", "startedAt": 0, "completedAt": 1}, "stopReasons": [],
+            "applications": [
+                dict(id=key, displayName=name, isRunning=True, path=None, identifier=None,
+                     **({"windowSummary": summary} if summary is not None else {}))
+                for key, name, summary in rows
+            ],
+        })
+
+    native.directory = AsyncMock(side_effect=discover)
+    with computer_for_controller(session_controller(native)) as computer:
+        empty, owner, unknown = computer.list_apps()
+        assert empty.id != owner.id
+        assert (empty.visible_window_count, owner.visible_window_count, unknown.visible_window_count) == (0, 3, None)
+        assert owner.window_titles == ("Document", "Long " + "x" * 58 + "…")
+        assert "0 windows" in repr(empty) and "Document" in repr(owner)
+        assert "0 windows" not in repr(unknown)
+        native.directory.assert_awaited_once()
+        assert not native.queries
+
+
+@pytest.mark.parametrize("scenario", [
+    "unique", "ambiguous", "hidden exact name", "incomplete directory", "application query fails",
+    "localized query fails", "cleanup unconfirmed", "installed scan incomplete", "entry limit",
+])
+def test_public_window_catalogue_resolves_only_a_unique_running_bundle_alias(scenario):
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.capabilities.add("nativeWindowCatalogue")
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    controller = session_controller(native)
+    owned = directory(window("config"), window("sibling"), focused="sibling")
+    matching = {
+        "selector": "instance:owned", "window": surface("config", "app.ini"),
+        "appIsForeground": False,
+    }
+    unrelated = {"selector": "instance:peer", "window": surface("peer", "Other.ini"), "appIsForeground": True}
+    calls = []
+
+    async def discover(_token, _binding, query, _timeout):
+        calls.append(query)
+        if query["kind"] == "windowCatalogue":
+            name = query["appName"]
+            if name == "文本编辑" and scenario == "localized query fails":
+                raise local_failure("window discovery is incomplete", "observation_incomplete")
+            return decode_directory({
+                "kind": "windowCatalogue", "platform": "macos", "session": "session",
+                "observed": owned["observed"], "appName": name, "stopReasons": [],
+                "windows": [unrelated, matching] if name == "文本编辑" else [],
+            })
+        if query == {"kind": "applications"}:
+            if scenario in {"application query fails", "cleanup unconfirmed"}:
+                failure = local_failure("application discovery is incomplete", "observation_incomplete")
+                if scenario == "cleanup unconfirmed":
+                    failure.scope_cleanup = "unknown"
+                raise failure
+            return decode_directory({
+                "kind": "applications", "platform": "macos", "session": "session",
+                "observed": owned["observed"],
+                "stopReasons": {
+                    "incomplete directory": ["directory unavailable"],
+                    "installed scan incomplete": ["application catalogue time budget; installed entries may be missing"],
+                    "entry limit": ["application catalogue entry limit"],
+                }.get(scenario, []),
+                "applications": [
+                    {
+                        "id": "instance:owned", "displayName": "文本编辑", "isRunning": True,
+                        "path": None, "identifier": None, "aliases": ["TextEdit"],
+                    },
+                    {
+                        "id": "instance:peer", "displayName": "TextEdit" if scenario == "hidden exact name" else "文本编辑",
+                        "isRunning": True, "path": None, "identifier": None,
+                        "aliases": ["TextEdit"] if scenario == "ambiguous" else [],
+                    },
+                ],
+            })
+        assert query["kind"] == "surfaces" and query["application"] == "instance:owned"
+        return {**owned, "application": query["application"]}
+
+    native.directory = discover
+    controller.desktop_reader.read = AsyncMock(side_effect=AssertionError("must not capture desktop pixels"))
+    with computer_for_controller(controller) as computer:
+        if scenario == "cleanup unconfirmed":
+            with pytest.raises(ComputerUseError) as failure:
+                computer.list_windows(app_name="TextEdit")
+            assert failure.value.scope_cleanup == "unknown"
+            return
+        observed = computer.list_windows(app_name="TextEdit")
+        assert calls[:2] == [{"kind": "windowCatalogue", "appName": "TextEdit"}, {"kind": "applications"}]
+        assert not native.queries
+        controller.desktop_reader.read.assert_not_awaited()
+        if scenario not in ("unique", "installed scan incomplete"):
+            assert observed.windows == () and len(calls) == (3 if scenario == "localized query fails" else 2)
+            if scenario == "incomplete directory":
+                assert observed.stop_reasons == ("directory unavailable",)
+            if scenario == "entry limit":
+                assert observed.stop_reasons == ("application catalogue entry limit",)
+            return
+        (result,) = observed.windows
+        assert result.title == "app.ini" and result.app_is_foreground is False
+        assert controller.interfaces.references.resolve(result.app_id, "session").display_name == "文本编辑"
+        assert calls[2:] == [{"kind": "windowCatalogue", "appName": "文本编辑"}]
+        assert "Search" in computer.app(result.app_id).read(window=result.window_ref).text
+        assert native.queries and all(query[0].root_window == "config" for query in native.queries)

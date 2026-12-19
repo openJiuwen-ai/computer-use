@@ -7,6 +7,14 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class BackgroundKeyboardTests: XCTestCase {
+    func testWebDocumentNeedsItsOwnWritableEditingRange() {
+        let accepts = NativeKeyboardTextEntry.editingDocument(ownsEditableRange:valueWritable:selectedTextWritable:)
+        XCTAssertTrue(accepts(true, true, true))
+        XCTAssertFalse(accepts(false, true, true))
+        XCTAssertFalse(accepts(true, false, true))
+        XCTAssertFalse(accepts(true, true, false))
+    }
+
     func testActiveInputModeCannotBorrowItsUnderlyingLayoutForWebText() throws {
         let active = try XCTUnwrap(TISCopyCurrentKeyboardInputSource()?.takeRetainedValue())
         let type = try XCTUnwrap(TISGetInputSourceProperty(active, kTISPropertyInputSourceType))
@@ -93,7 +101,7 @@ import XCTest
         }
     }
 
-    private func asciiLayout(_ text: String) -> Input.LayoutText? {
+    private let asciiLayout: @MainActor (String) -> Input.LayoutText? = { text in
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
         return Input.LayoutText.plan(text, source: Input.LayoutText.Source.read(source))
     }
@@ -536,6 +544,48 @@ import XCTest
         XCTAssertNoThrow(try continuity.validate(current))
     }
 
+    func testFocusWritePreservesFailureBeforeInput() {
+        var detail = [String]()
+        XCTAssertThrowsError(try NativeReceiverPreparation.setFocus(
+            AXUIElementCreateApplication(getpid()), detail: "editor focus", check: {}, onPreparation: { detail.append($0) },
+            set: { _, _, _ in .invalidUIElement }))
+        XCTAssertEqual(detail, ["editor focus", "editor focus returned AXError -25202"])
+    }
+
+    func testHostKeyboardCanRecheckAnAddressedEditorInItsOwnWebRenderer() throws {
+        let pid: pid_t = 901
+        let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        let root = AXUIElementCreateApplication(pid), field = AXUIElementCreateApplication(902)
+        let area = AXUIElementCreateApplication(903), sibling = AXUIElementCreateApplication(904)
+        var queries = NativeKeyboardRecipient.Queries()
+        queries.focusReport = { _ in .absent }
+        queries.actualPID = { CFEqual($0, root) ? pid : 905 }
+        queries.windowID = { _ in window.id }
+        queries.belongs = { node, _ in CFEqual(node, field) }
+        queries.webArea = { node, _, owner in CFEqual(node, field) && owner == 905 ? area : nil }
+        queries.focusedWindow = { _ in root }
+        queries.fieldWindow = { _ in root }
+        queries.fieldFocused = { CFEqual($0, field) }
+        let validated = NativeKeyboardRecipient.DispatchFocus()
+        validated.update(.init(windowRoute: "yes", focus: field, ancestors: [], foreground: true,
+                               window: root), addressed: field)
+        let delivery = NativeKeyboardDelivery.process(try .resolve(window, using: queries)).followingLocalReceiver(validated)
+        let recipient = try XCTUnwrap(delivery.processRecipient)
+        try recipient.validateFocus(using: queries)
+
+        queries.focusReport = { _ in .element(sibling) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusReport = { _ in .absent }
+        queries.fieldFocused = { _ in false }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.fieldFocused = { CFEqual($0, field) }
+        queries.windowID = { CFEqual($0, area) ? 18 : window.id }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.windowID = { _ in window.id }
+        queries.webArea = { _, _, _ in nil }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+    }
+
     func testQualifiedKeyboardRecipientKeepsExactLocalFocusWhenRootReportBecomesAbsent() throws {
         let pid: pid_t = 901
         let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
@@ -622,6 +672,79 @@ import XCTest
         queries.focusReport = { _ in .element(selectedItem) }
         recipient.expectedLocalFocus?.relation = nil
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.ownsVirtualFocus = { field, selected, owner, _ in
+            CFEqual(field, editor) && CFEqual(selected, selectedItem) && CFEqual(owner, root)
+        }
+        XCTAssertEqual(try recipient.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(unrelated) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(selectedItem) }
+        queries.focusedWindow = { _ in unrelated }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusedWindow = { _ in root }
+        queries.ownsVirtualFocus = { _, selected, _, literalInsertion in
+            literalInsertion && CFEqual(selected, selectedItem)
+        }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        recipient.expectedLocalFocus?.literalInsertion = true
+        XCTAssertEqual(try recipient.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(unrelated) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+    }
+
+    func testAutocompleteRequiresVirtualSuggestionAndOriginalDocumentSelection() {
+        func accepts(_ completion: String?, _ role: String?, _ focusWritable: Bool?, _ ownsCaret: Bool?) -> Bool {
+            NativeReceiverRelation.autocompleteSelection(
+                completion: completion, focusedRole: role, focusWritable: focusWritable, selection: { ownsCaret })
+        }
+        XCTAssertTrue(accepts("list", kAXMenuItemRole, false, true))
+        XCTAssertTrue(accepts("both", kAXMenuItemRole, false, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, true, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, nil, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, false, false))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, false, nil))
+        XCTAssertFalse(accepts("list", kAXTextFieldRole, false, true))
+        XCTAssertFalse(accepts("none", kAXMenuItemRole, false, true))
+    }
+
+    func testLiteralContinuationRevalidatesTheOriginalAutocompleteCaret() throws {
+        let pid: pid_t = 901
+        let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        let root = AXUIElementCreateApplication(901), editor = AXUIElementCreateApplication(902)
+        let suggestion = AXUIElementCreateApplication(903), other = AXUIElementCreateApplication(904)
+        let refreshed = AXUIElementCreateApplication(905)
+        var queries = NativeKeyboardRecipient.Queries()
+        queries.focusReport = { _ in .element(suggestion) }
+        queries.actualPID = { _ in pid }
+        queries.windowID = { _ in window.id }
+        queries.focusedWindow = { _ in root }
+        queries.fieldWindow = { _ in root }
+        var recipient = try NativeKeyboardRecipient.resolve(window, using: queries)
+        recipient.expectedLocalFocus = .init(element: editor, window: root)
+        let dispatch = NativeKeyboardRecipient.DispatchFocus()
+        let delivery = NativeKeyboardDelivery.process(recipient)
+        let continuation = try XCTUnwrap(
+            delivery.followingLocalReceiver(dispatch, allowsAutocomplete: true).processRecipient)
+        let ordinary = try XCTUnwrap(delivery.followingLocalReceiver(dispatch).processRecipient)
+        queries.matchesAutocompleteCaret = { original, current, scope, actualPID in
+            CFEqual(original, editor) && (CFEqual(current, suggestion) || CFEqual(current, refreshed))
+                && CFEqual(scope, root) && actualPID == pid
+        }
+
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        dispatch.updateAutocomplete(editor: editor, window: root)
+        XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(refreshed) }
+        XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        XCTAssertThrowsError(try ordinary.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(other) }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(suggestion) }
+        queries.focusedWindow = { _ in other }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        queries.focusedWindow = { _ in root }
+        queries.matchesAutocompleteCaret = { _, _, _, _ in false }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
     }
 
     func testExplicitlyInactiveTextPreparesLocallyButUnknownActivityDoesNotDisqualifyIt() throws {

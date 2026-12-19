@@ -45,12 +45,14 @@ struct ApplicationPreviewLayout: Equatable {
 /// including occluded windows. The streams survive changes of keyboard focus or SDK window target.
 @MainActor final class ApplicationPreviewCapture {
     private let output: PreviewFrames
+    private let lifetimes: PreviewStreamLifetimes
     private let maxDimension: Int
     private var streams = [(stream: SCStream, sink: ApplicationPreviewScreen)]()
     private var canvas: ApplicationPreviewCanvas?
     private var interrupted = false
 
-    init(output: PreviewFrames, maxDimension: Int) {
+    init(output: PreviewFrames, maxDimension: Int, lifetimes: PreviewStreamLifetimes) {
+        self.lifetimes = lifetimes
         self.output = output
         self.maxDimension = maxDimension
     }
@@ -62,7 +64,7 @@ struct ApplicationPreviewLayout: Equatable {
         }
         for (stream, sink) in streams {
             try? stream.removeStreamOutput(sink, type: .screen)
-            Task { try? await stream.stopCapture() }
+            lifetimes.stop(stream)
         }
         streams.removeAll()
     }
@@ -113,7 +115,7 @@ struct ApplicationPreviewLayout: Equatable {
 
     private func start(_ layout: ApplicationPreviewLayout, members: [CGWindowID: NativeProcessIdentity],
                        app: NSRunningApplication) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await ScreenCaptureReply.catalogue(true, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         guard !app.isTerminated else { throw CancellationError() }
         // The application filter can combine separately launched instances of the same bundle.
@@ -142,7 +144,9 @@ struct ApplicationPreviewLayout: Equatable {
             if #available(macOS 14.2, *) { config.includeChildWindows = false }
             let sink = ApplicationPreviewScreen(canvas: canvas, index: index) { [weak self] stream, error in
                 Task { @MainActor in
-                    guard let self, self.streams.contains(where: { $0.stream === stream }) else { return }
+                    guard let self else { return }
+                    self.lifetimes.ended(stream)
+                    guard self.streams.contains(where: { $0.stream === stream }) else { return }
                     if WindowSharing.isUserStop(error as NSError) { self.output.captureStopped(error) }
                     else { self.interrupted = true }
                 }
@@ -150,9 +154,9 @@ struct ApplicationPreviewLayout: Equatable {
             let stream = SCStream(filter: filter, configuration: config, delegate: sink)
             try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: output.queue)
             streams.append((stream, sink))
-            try await stream.startCapture()
+            try await lifetimes.start(stream)
             if Task.isCancelled {
-                try? await stream.stopCapture()
+                lifetimes.stop(stream)
                 throw CancellationError()
             }
         }

@@ -323,7 +323,7 @@ where
 
     fn contents(&mut self, token: &'a str) -> std::result::Result<Vec<&'a str>, Error<E>> {
         let mut children = self.relation(token, "children", "AXChildren", false)?;
-        if token == self.root && self.edges.get(&(token, "window_content_branches")).is_some_and(|edge|
+        if self.edges.get(&(token, "window_content_branches")).is_some_and(|edge|
             edge.get("state").and_then(Value::as_str) == Some("complete")
                 && edge.get("certainty").and_then(Value::as_str) == Some("confirmed"))
         {
@@ -601,6 +601,27 @@ mod tests {
         let snapshot = capture(nodes, &unconfirmed);
         assert!(matches!(resolve(&snapshot, TARGET, &path, &[], || Ok::<_, ()>(())),
                          Err(Error::Failed { code: "element_not_found", .. })));
+    }
+
+    #[test]
+    fn witnessed_children_extend_their_reachable_owner_only() {
+        let nodes = r#"
+            {"node":"root","values":{"AXRole":"AXWindow"},"fieldStatus":{}},
+            {"node":"group","values":{"AXRole":"AXGroup","AXTitle":"Panel"},"fieldStatus":{}},
+            {"node":"existing","values":{"AXRole":"AXButton","AXTitle":"Other"},"fieldStatus":{}},
+            {"node":"submit","values":{"AXRole":"AXButton","AXTitle":"Submit"},"fieldStatus":{}},
+            {"node":"elsewhere","values":{"AXRole":"AXButton","AXTitle":"Submit"},"fieldStatus":{}}
+        "#;
+        let edges = r#"
+            {"source":"root","property":"AXChildren","state":"complete","certainty":"confirmed","targets":["group"]},
+            {"source":"group","property":"AXChildren","state":"complete","certainty":"confirmed","targets":["existing"]},
+            {"source":"group","property":"window_content_branches","state":"complete","certainty":"confirmed","targets":["submit"]},
+            {"source":"other-window","property":"window_content_branches","state":"complete","certainty":"confirmed","targets":["elsewhere"]}
+        "#;
+        let path = [Condition { role: Some("window"), ..Condition::default() },
+                    Condition { role: Some("group"), name: Some("Panel"), ..Condition::default() },
+                    Condition { role: Some("button"), name: Some("Submit"), ..Condition::default() }];
+        assert_eq!(resolve(&capture(nodes, edges), TARGET, &path, &[], || Ok::<_, ()>(())).unwrap(), "submit");
     }
 
     #[test]

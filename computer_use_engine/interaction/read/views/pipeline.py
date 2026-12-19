@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import time
 import warnings
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import resolve
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
+from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
 from computer_use.native.scopes import FixedWindowUnconfirmed
@@ -152,14 +154,15 @@ class InterfaceReadPipeline:
         )
         if published is not None:
             return published
-        batch = await collect_window_batch(
-            self.windows, ui, request, directory, first, source, started=collected_started
-        )
-        notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
-        if terminal is not None:
-            return terminal
-        displayed = displayed_members(batch)
-        pixels = await window_images(controller, ui, request, batch, source, displayed)
+        with window_family_pixel_time() if directory["platform"] == "macos" and view != "tree" else nullcontext():
+            batch = await collect_window_batch(
+                self.windows, ui, request, directory, first, source, started=collected_started
+            )
+            notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
+            if terminal is not None:
+                return terminal
+            displayed = displayed_members(batch)
+            pixels = await window_images(controller, ui, request, batch, source, displayed)
         document = render_members(
             controller, ui, request, batch, displayed, pixels, source.launch_receipt(first),
             self.preparation, presentation_control,

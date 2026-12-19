@@ -74,8 +74,12 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                 query = request.query
                 if request.application_selector is not None:
                     query = applications_query(request.application_selector, capabilities=port.connection.capabilities)
-                elif query.get("includeEnded") and "nativeApplicationLifetime" not in port.connection.capabilities:
-                    query = {"kind": "applications"}
+                elif query["kind"] == "applications":
+                    query = dict(query)
+                    if "nativeApplicationLifetime" not in port.connection.capabilities:
+                        query.pop("includeEnded", None)
+                    if "nativeApplicationWindowSummary" not in port.connection.capabilities:
+                        query.pop("windowSummary", None)
                 yield DirectoryPlan(read, query)
 
         return Scope(

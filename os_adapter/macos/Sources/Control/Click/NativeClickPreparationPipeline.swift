@@ -71,13 +71,13 @@ import ApplicationServices
             try await PrepareNativeActionContextPass.run(
                 context, plan: plan, boundary: boundary, receipt: receipt, evidence: evidence, objects: objects)
         }
-        if case .menu(let unit, _, _, _) = plan.target {
+        if case .menu(let unit, _, _) = plan.target {
             // The existing menu preparation owns a composed native focus/menu
             // sequence. Keep that composition visible at the parent pipeline.
             try await unit.prepare(
                 check: boundary.checkConditions, onPreparation: receipt.recordPreparation,
                 onCleanupUnknown: receipt.recordCleanupUnknown, onNativePreparation: evidence.record,
-                onFocusOutcome: evidence.observe, observeOutcome: true)
+                onFocusOutcome: evidence.observe, observeOutcome: true, recoverCommand: true)
         }
         switch plan.target {
         case .captured, .element: break
@@ -137,6 +137,12 @@ import ApplicationServices
             case .objectAction, .objectSelection: break
             }
         }
+        func exposeWithWheel() async throws -> Bool {
+            if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {
+                try await prepareReceiver(preparation)
+            }
+            return try await NativeClickExposurePipeline.run(plan, boundary: boundary, receipt: receipt, evidence: evidence)
+        }
         var wheelExposed = false
         if let cover = plan.offer.coveringSibling, case .element(let unit) = plan.target {
             try NativeCoveredWindowClick.prepare(cover, unit, boundary: boundary, receipt: receipt, evidence: evidence)
@@ -144,13 +150,11 @@ import ApplicationServices
             try NativeCoveredWindowClick.prepareCaptured(cover, pointer, pixels: pixels, boundary: boundary,
                                                         receipt: receipt, evidence: evidence)
         } else if let clippedLeaf = plan.offer.clippedLeaf, case .element(let unit) = plan.target {
-            try await clippedLeaf.reveal(unit, operation: plan.operation, boundary: boundary, receipt: receipt, evidence: evidence)
+            let exposed = try await clippedLeaf.reveal(
+                unit, operation: plan.operation, boundary: boundary, receipt: receipt, evidence: evidence)
+            if !exposed { wheelExposed = try await exposeWithWheel() }
         } else if !plan.operation.requiresRevealedLeafHit(plan.command.target, within: plan.within) {
-            if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {
-                try await prepareReceiver(preparation)
-            }
-            wheelExposed = try await NativeClickExposurePipeline.run(
-                plan, boundary: boundary, receipt: receipt, evidence: evidence)
+            wheelExposed = try await exposeWithWheel()
         }
         try ConfirmNativeClickPreparationPass.run(boundary)
         var current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, afterPreparation: true)

@@ -125,7 +125,8 @@ import Darwin
     }
 
     func validate(
-        _ state: NativeReceiverSnapshot, ownedEditor: NativeCellEditorEvidence.OwnedEditor<AXUIElement>? = nil
+        _ state: NativeReceiverSnapshot, ownedEditor: NativeCellEditorEvidence.OwnedEditor<AXUIElement>? = nil,
+        literalInsertion: Bool = false
     ) throws {
         // An initially unavailable AX receiver preserves the existing visual
         // window route. Never adopt a new object midway through this primitive.
@@ -141,10 +142,8 @@ import Darwin
         {
             return
         }
-        guard try NativeReceiverRelation.ownsVirtualFocus(editor: focus, focused: current, window: window) else {
-            // Keep the original editor even if its explicitly related popup
-            // reports an active item. Unrelated siblings and new field editors
-            // still cannot take over this input unit.
+        guard try NativeReceiverRelation.ownsVirtualFocus(
+            editor: focus, focused: current, window: window, literalInsertion: literalInsertion) else {
             throw Lost(
                 description: "the keyboard receiver changed during this input; remaining input was not sent",
                 code: .staleTarget)

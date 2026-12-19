@@ -161,18 +161,75 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
     }
 }
 
+/// Keep the viewer's current selection across a media-service restart, including a loss before its first frame.
+@MainActor final class RemotePreviewSubscription {
+    private let send: (String, [String: Any]) -> Void
+    private var generation = 0
+    private var active: [String: Any]?
+    private var recoveryAvailable = false
+
+    init(send: @escaping (String, [String: Any]) -> Void) {
+        self.send = send
+    }
+
+    private func emit(_ method: String, _ params: [String: Any]) {
+        generation += 1
+        var message = params
+        message["generation"] = generation
+        send(method, message)
+    }
+
+    func start(_ params: [String: Any]) {
+        active = params
+        recoveryAvailable = true
+        emit("preview.start", params)
+    }
+
+    func stop(clearing: Bool) {
+        guard active != nil else { return }
+        active = nil
+        emit("preview.stop", ["clearing": clearing])
+    }
+
+    func disconnected() {
+        guard let active, recoveryAvailable else { return }
+        recoveryAvailable = false
+        emit("preview.start", active)
+    }
+}
+
 @MainActor final class WindowPreviewStream {
     private let maxDimension: Int
     private var task: Task<Void, Never>?
     private var stream: SCStream?
     private(set) var frames: PreviewFrames?
     private var application: ApplicationPreviewCapture?
-    private var ownsRunningStream = false
+    private var remote: RemotePreviewSubscription?
+    private let lifetimes: PreviewStreamLifetimes
     private var borrowedFrames: WindowStreamFrames?
 
-    init(maxDimension: String? = ProcessInfo.processInfo.environment["COMPUTER_USE_MACOS_PREVIEW_MAX_DIMENSION"]) {
+    /// A viewer owns its stream and rebuilds it after layout changes, even after the selecting request has finished.
+    private static func viewerTask(_ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        RequestDiagnostics.$deadline.withValue(nil) {
+            RequestDiagnostics.$observationBudget.withValue(nil) {
+                Task { @MainActor in await body() }
+            }
+        }
+    }
+
+    init(maxDimension: String? = ProcessInfo.processInfo.environment["COMPUTER_USE_MACOS_PREVIEW_MAX_DIMENSION"],
+         lifetimes: PreviewStreamLifetimes = PreviewStreamLifetimes()) {
+        self.lifetimes = lifetimes
         let requested = maxDimension.flatMap(Int.init) ?? 800
         self.maxDimension = requested > 0 ? min(requested, 1600) : 800
+        if CaptureServiceChannel.isAvailable {
+            let channel = CaptureServiceChannel.shared
+            let subscription = RemotePreviewSubscription { method, params in
+                _ = Self.viewerTask { _ = try? await channel.call(method, params) }
+            }
+            channel.observe("disconnected", owner: subscription) { [weak subscription] _ in subscription?.disconnected() }
+            remote = subscription
+        }
     }
 
     func captureSize(_ points: CGSize, pointPixelScale: CGFloat) -> (width: Int, height: Int) {
@@ -186,6 +243,7 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
     }
 
     func stop(clearing: Bool = false) {
+        remote?.stop(clearing: clearing)
         task?.cancel()
         task = nil
         application?.stop()
@@ -194,12 +252,11 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
         if let borrowedFrames, let frames { borrowedFrames.detachPreview(frames.delivery) }
         else if let stream, let frames {
             try? stream.removeStreamOutput(frames, type: .screen)
-            if ownsRunningStream { Task { try? await stream.stopCapture() } }
+            lifetimes.stop(stream)
         }
         borrowedFrames = nil
         frames = nil
         stream = nil
-        ownsRunningStream = false
     }
 
     func openOutput(port: NWEndpoint.Port, key: String, name: String, sharing: WindowSharing) -> PreviewFrames {
@@ -215,7 +272,7 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
         // Capture errors come from an already-stopped stream or an unsuccessful start.
         // A network disconnect still has to stop an owned capture.
         if let error {
-            ownsRunningStream = false
+            if error.domain == SCStreamErrorDomain, let stream, borrowedFrames == nil { lifetimes.ended(stream) }
             // Register a system user stop before EOF can cause the viewer to reconnect.
             await sharing.previewInterrupted(error)
         }
@@ -235,28 +292,60 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
               let number = value["port"] as? UInt16, let port = NWEndpoint.Port(rawValue: number),
               let key = value["key"] as? String, key.count == 48, key.allSatisfy(\.isHexDigit)
         else { return }
+        let owner: NSRunningApplication
+        let target: NativeProcessIdentity
+        let window: CGWindowID?
         if let id = value["application"] as? String {
-            guard !sharing.pickerOnly, let owner = try? directory.runningOwner(id) else { return }
-            let output = openOutput(port: port, key: key, name: owner.localizedName ?? "", sharing: sharing)
+            guard !sharing.pickerOnly, let app = try? directory.runningOwner(id),
+                  let process = NativeProcessIdentity.read(app.processIdentifier) else { return }
+            owner = app
+            target = process
+            window = nil
+        } else {
+            guard let scope = value["surface"] as? String,
+                  let surface = directory.surface(scope), let native = surface.native, !surface.owner.isTerminated
+            else { return }
+            owner = surface.owner
+            target = native.process
+            window = native.mapping.id
+        }
+        let name = owner.localizedName ?? ""
+        if let remote {
+            guard (try? sharing.checkAvailable()) != nil, !owner.isTerminated,
+                  let application = NativeProcessIdentity.read(owner.processIdentifier) else { return }
+            var request: [String: Any] = ["pid": target.pid,
+                                          "incarnation": target.incarnation, "executable": target.executable,
+                                          "applicationPID": application.pid, "applicationStart": application.incarnation,
+                                          "port": number, "key": key, "name": name, "maxDimension": maxDimension]
+            request["window"] = window
+            remote.start(request)
+        } else {
+            start(owner, process: target, window: window, port: port, key: key, name: name, sharing: sharing)
+        }
+    }
+
+    /// Runs in the process that owns ScreenCaptureKit and the matching picker grant.
+    func start(_ owner: NSRunningApplication, process: NativeProcessIdentity, window: CGWindowID?,
+               port: NWEndpoint.Port, key: String, name: String, sharing: WindowSharing) {
+        guard let windowID = window else {
+            guard !sharing.pickerOnly else { return }
+            let output = openOutput(port: port, key: key, name: name, sharing: sharing)
             output.connect()
             guard CGPreflightScreenCaptureAccess(), (try? sharing.checkAvailable()) != nil else {
                 stop(clearing: true)
                 return
             }
-            let capture = ApplicationPreviewCapture(output: output, maxDimension: maxDimension)
+            let capture = ApplicationPreviewCapture(output: output, maxDimension: maxDimension, lifetimes: lifetimes)
             application = capture
-            task = Task { await capture.follow(owner) }
+            task = Self.viewerTask { await capture.follow(owner) }
             return
         }
-        guard let scope = value["surface"] as? String,
-              let surface = directory.surface(scope), let native = surface.native, !surface.owner.isTerminated
-        else { return }
-        task = Task {
+        task = Self.viewerTask { [self] in
             do {
                 try Task.checkCancellation()
                 try sharing.checkAvailable()
-                let borrowedStream = try sharing.previewPickerStream(window: native.mapping.id, owner: native.process)
-                let output = openOutput(port: port, key: key, name: surface.owner.localizedName ?? "", sharing: sharing)
+                let borrowedStream = try sharing.previewPickerStream(window: windowID, owner: process)
+                let output = openOutput(port: port, key: key, name: name, sharing: sharing)
                 defer { if stream == nil, frames === output { stop() } }
                 if let borrowedStream {
                     output.connect()
@@ -264,11 +353,11 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
                     return
                 }
                 guard CGPreflightScreenCaptureAccess() else { return }
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+                let content = try await ScreenCaptureReply.catalogue(true, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
-                guard !surface.owner.isTerminated, NativeProcessIdentity.read(native.process.pid) == native.process,
+                guard !owner.isTerminated, NativeProcessIdentity.read(process.pid) == process,
                       let window = content.windows.first(where: {
-                          $0.windowID == native.mapping.id && $0.owningApplication?.processID == native.process.pid
+                          $0.windowID == windowID && $0.owningApplication?.processID == process.pid
                       }) else { return }
                 let config = SCStreamConfiguration()
                 let filter = SCContentFilter(desktopIndependentWindow: window)
@@ -287,10 +376,9 @@ final class PreviewDelivery<Pixels>: @unchecked Sendable {
                 output.connect()
                 try producer.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
                 stream = producer
-                do { try await producer.startCapture() }
+                do { try await lifetimes.start(producer) }
                 catch { await sourceInterrupted(output, error: error as NSError, sharing: sharing); return }
-                if frames === output { ownsRunningStream = true }
-                else { try? await producer.stopCapture() }
+                if frames !== output { lifetimes.stop(producer) }
             } catch { /* Optional preview cannot affect the interaction. */ }
         }
     }

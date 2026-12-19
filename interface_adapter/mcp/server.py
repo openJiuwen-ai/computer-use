@@ -188,7 +188,7 @@ class ComputerUseServer:
                 await context.session.send_notification(notice)
 
             self.session = ExecutionSession(
-                45000,
+                None,
                 latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
@@ -259,8 +259,7 @@ def cli(argv=None):
     )
     isolated.add_argument(
         "--isolated-size",
-        default="1872x1248",
-        help="Isolated desktop size (default: %(default)s).",
+        help="Isolated desktop size, such as 1872x1248. Omit to fit the primary screen.",
     )
     isolated.add_argument(
         "--isolated-topmost",
@@ -277,18 +276,21 @@ def cli(argv=None):
     if args.desktop == "isolated":
         from .isolated import run_isolated
 
-        try:
-            width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
-        except ValueError:
-            parser.error("--isolated-size must look like 1872x1248")
-        if width < 320 or height < 240:
-            parser.error("--isolated-size must be at least 320x240")
+        size = None
+        if args.isolated_size:
+            try:
+                width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
+            except ValueError:
+                parser.error("--isolated-size must look like 1872x1248")
+            if width < 320 or height < 240:
+                parser.error("--isolated-size must be at least 320x240")
+            size = (width, height)
         if args.isolated_timeout < 10:
             parser.error("--isolated-timeout must be at least 10 seconds")
         try:
             run_isolated(
                 preview=args.isolated_preview == "visible",
-                size=(width, height),
+                size=size,
                 topmost=args.isolated_topmost,
                 worker_args=("--allow-global-input" if args.allow_global_input else "--no-allow-global-input",),
                 timeout=args.isolated_timeout,

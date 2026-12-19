@@ -111,6 +111,45 @@ class PathPort:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("second", ["unique", "duplicate", "expired"])
+async def test_expired_descendant_recollects_once_before_deciding_uniqueness(second):
+    class ReplacingControls(PathPort):
+        async def query_nodes(self, *args, **kwargs):
+            self.duplicate = bool(self.queries) and second == "duplicate"
+            batch = await super().query_nodes(*args, **kwargs)
+            if len(self.queries) == 1 or second == "expired":
+                edge = next(e for e in batch["relations"] if e["source"] == "button" and e["property"] == "AXChildren")
+                edge.update(state="error", certainty="unknown", detail="AXError -25202")
+            return batch
+
+    port = ReplacingControls()
+    query = resolve_path(port, "lease", port.target, lambda: 1000, ["Open schedule"])
+    if second == "unique":
+        binding, _ = await query
+        assert binding.node == "button"
+    else:
+        with pytest.raises(ComputerUseError) as failure:
+            await query
+        assert failure.value.code == ("ambiguous_target" if second == "duplicate" else "observation_incomplete")
+    assert len(port.queries) == 2
+
+
+@pytest.mark.anyio
+async def test_populated_group_also_exposes_its_witnessed_child():
+    class WebPanel(PathPort):
+        async def query_nodes(self, *args, **kwargs):
+            batch = await super().query_nodes(*args, **kwargs)
+            children = next(e for e in batch["relations"] if e["source"] == "wrapper" and e["property"] == "AXChildren")
+            batch["relations"].append({**children, "property": "window_content_branches"})
+            children.update(targets=["label"], total=1)
+            return batch
+
+    port = WebPanel(wrapper=True, label=True)
+    binding, _ = await resolve_path(port, "lease", port.target, lambda: 1000, ["Group", {"identifier": "schedule"}])
+    assert binding.node == "button"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("label", [False, True])
 async def test_single_name_keeps_label_fallback_and_omits_only_unused_fields_and_actions(label):
     port = PathPort(label=label)

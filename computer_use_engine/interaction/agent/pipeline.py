@@ -27,10 +27,11 @@ from computer_use.interaction.query.instances.scope import (
     retain_fixed_failure,
     validate_session,
 )
+from computer_use.interaction.read.acquisition.components.support import expired_image_tree_scope, expired_image_trees
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
-from computer_use.interaction.read.views.publication import publish, strict_public_directory
+from computer_use.interaction.read.views.publication import publish, publish_expired_trees, strict_public_directory
 from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction, FindElement
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
@@ -139,14 +140,15 @@ class AgentInterfacePipeline:
         return await self.discovery.run()
 
     async def list_windows(self, app_name: str) -> WindowCatalogue:
-        catalogue = await self.controller.reader.directory.window_catalogue(app_name)
+        catalogue = await self._window_catalogue(app_name)
         items = catalogue["windows"]
-        refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=app_name)
+        display_name = catalogue["appName"]
+        refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=display_name)
         windows = []
         for index, item in enumerate(items):
             ref = refs.get(str(index))
             if ref is not None:
-                app_entry = ApplicationEntry(catalogue["session"], item["selector"], app_name, True)
+                app_entry = ApplicationEntry(catalogue["session"], item["selector"], display_name, True)
                 app_id = self.references.publish(app_entry)
                 title = item["window"]["title"] or None
                 foreground = item["appIsForeground"]
@@ -160,6 +162,41 @@ class AgentInterfacePipeline:
             reasons += ("Some matching windows no longer have a usable reference.",)
         rows = [str(window) for window in windows] or [f"No visible windows observed for {app_name!r}."]
         return FrozenRecord({"windows": tuple(windows), "stop_reasons": reasons}, display="\n".join((*rows, *reasons)))
+
+    async def _window_catalogue(self, app_name: str):
+        directory = self.controller.reader.directory
+        exact = await directory.window_catalogue(app_name)
+        if exact["windows"] or exact["stopReasons"]:
+            return exact
+
+        try:
+            applications = await directory.applications()
+            if applications["session"] != exact["session"]:
+                return exact
+            # macOS collects running instances before applying the budget to the installed scan.
+            reasons = [
+                reason for reason in applications["stopReasons"]
+                if reason != "application catalogue time budget; installed entries may be missing"
+            ]
+            if reasons:
+                return {**exact, "stopReasons": reasons}
+            running = [item for item in applications["applications"] if item["isRunning"]]
+            if any(item["displayName"] == app_name for item in running):
+                return exact
+            matches = [item for item in running if app_name in item.get("aliases", ())]
+            if len(matches) != 1:
+                return exact
+            match = matches[0]
+            catalogue = await directory.window_catalogue(match["displayName"])
+        except ComputerUseError as error:
+            # An inconclusive optional alias lookup cannot invalidate the exact result.
+            if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
+                return exact
+            raise
+        if catalogue["session"] != applications["session"]:
+            return exact
+        rows = [item for item in catalogue["windows"] if item["selector"] == match["id"]]
+        return {**catalogue, "windows": rows}
 
     def _publish_window_catalogue(self, items, observed, *, app_name=None):
         # Both desktop pixels and metadata-only discovery publish the same
@@ -213,21 +250,27 @@ class AgentInterfacePipeline:
         explicit_read: bool = False,
         explicit_window: bool = False,
     ) -> Observation:
-        try:
-            return await self.read_pipeline.run(
-                ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
-                on_observation=explicit_observation_completed if explicit_read else None,
-                explicit_read=explicit_read, explicit_window=explicit_window,
-            )
-        except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
-            # A principal read performs its own later directory collection;
-            # consume its exact root evidence just like the initial refresh.
-            # pylint: disable-next=protected-access
-            selection = self.controller.state(ui).selection or ui._instance.anchor
-            if selection is not None:
+        with expired_image_tree_scope(enabled=explicit_read and view == "both"):
+            try:
+                return await self.read_pipeline.run(
+                    ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
+                    on_observation=explicit_observation_completed if explicit_read else None,
+                    explicit_read=explicit_read, explicit_window=explicit_window,
+                )
+            except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
+                # A principal read performs its own later directory collection;
+                # consume its exact root evidence just like the initial refresh.
                 # pylint: disable-next=protected-access
-                retain_fixed_failure(ui._instance, selection, error)
-            raise
+                selection = self.controller.state(ui).selection or ui._instance.anchor
+                if selection is not None:
+                    # pylint: disable-next=protected-access
+                    retain_fixed_failure(ui._instance, selection, error)
+                raise
+            except (ComputerUseError, TimeoutError) as error:
+                trees = expired_image_trees(error)
+                if trees:
+                    return publish_expired_trees(self.controller, error, trees, explicit_observation_completed)
+                raise
 
     async def read_desktop(self, view: str, full: bool) -> Observation:
         """Publish a desktop image or a selectable application directory.

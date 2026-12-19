@@ -10,11 +10,12 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Computer.list_windows(app_name) | application selector | HWND catalogue, retained identities | discover | windows_application_directory |
 | Computer.app(selector,app_class) | index or application | live instance, launch and bind | discover bind | windows_query_root |
 | Computer.app(window_title,app_class) | title | matching live windows and their application | discover bind | compat_windows_title_scope |
-| Computer.read(view,full) | desktop | roots, captured desktop | read | windows_query_root |
+| Computer.read(view,full,visual) | desktop | roots, captured desktop and optional visual index | read | windows_query_root |
 | Computer.point(at) | desktop image | delivered pixel transform | bind | global_input_foundation |
 | Computer.click(options,at,target) | screen, image, explicit object | system point, prepared retained window and point | bind prepare send cleanup | global_input_foundation |
 | Computer.scroll(direction,at,target,pages) | screen, image, explicit object | resolved point and global wheel | bind send cleanup | global_input_foundation |
 | Computer.drag(start,end) | two screen or retained endpoints | system button, moves and release | bind send cleanup | global_input_foundation |
+| Computer.gesture(start) | touch device | touchGesture capability required, no desktop input | prepare | ../unit_tests/mobile_motion |
 | Computer.begin_drag(start,timeout) | screen or retained endpoint | held global button | bind send cleanup | held_drag |
 | Computer.type_text(text) | global focus | system character events | send cleanup | global_input_foundation |
 | Computer.press_key(key) | global focus | system key events, borrowed modifiers | send cleanup | global_input_foundation |
@@ -28,10 +29,19 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | App.click(options,at,window,force_pointer) | retained window tile | equivalent action, client or frame button sequence | bind prepare send cleanup | windows_bound_dispatch |
 | App.scroll(direction,at,pages,window) | original viewport point | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |
 | App.drag(start,end,window) | two points on original window | directed drag sequence | bind prepare send cleanup | windows_bound_dispatch |
+| App.gesture(start) | app on touch device | touchGesture capability required, no desktop input | prepare | ../unit_tests/mobile_motion |
 | App.begin_drag(start,window,timeout) | point on original window | held directed button | bind prepare send cleanup | app_held_drag |
 | App.type_text(text,window) | window recipient | edit, directed characters | bind prepare send cleanup | windows_bound_dispatch |
 | App.paste(text,window) | window recipient | WM_PASTE, directed chord, restore | bind prepare send cleanup | windows_dispatch_guarantee |
 | App.press_key(key,window) | window recipient | directed key pair and modifiers | bind prepare send cleanup | windows_bound_dispatch |
+| Target.at(point) | delivered image | retain capture and change the image point | bind | compatibility/mcp_image_delivery_coordinates |
+| Target.preview() | retained image point | local preview of the captured pixels | read | compatibility/mcp_image_delivery_coordinates |
+| TouchGesture.finger(index) | touch-only plan | select a contact timeline | prepare | ../unit_tests/mobile_motion |
+| TouchGesture.down(target) | touch-only plan | append initial contact at the target | bind prepare | ../unit_tests/mobile_motion |
+| TouchGesture.move_to(target,duration) | touch-only plan | append contact movement | bind prepare | ../unit_tests/mobile_motion |
+| TouchGesture.hold(duration) | touch-only plan | extend contact duration | prepare | ../unit_tests/mobile_motion |
+| TouchGesture.up() | touch-only plan | append contact release | prepare | ../unit_tests/mobile_motion |
+| TouchGesture.perform() | touch-only plan | submit to the touch backend, no Windows mouse fallback | send cleanup | ../unit_tests/mobile_motion |
 | DragGesture.move_to(target) | retained gesture | scope-specific move | bind send | app_held_drag |
 | DragGesture.move_and_observe(target,app,window) | retained gesture and observation | move, independent read | bind send observe | held_drag |
 | DragGesture.status() | retained gesture | original owner state | read | app_held_drag |

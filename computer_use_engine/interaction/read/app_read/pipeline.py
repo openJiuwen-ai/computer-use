@@ -91,14 +91,9 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             async with services.port.calls.operation(None, call.remaining) as read:
                 yield DirectoryLease(call, read)
 
-        async def recover_launch(pending: PendingApplicationLaunch, read, control: Control):
-            if read.target.session != pending.session:
-                raise failure("stale_target", "The pending startup belongs to an expired session.")
-            query = applications_query(
-                installation=pending.installation, capabilities=services.port.connection.capabilities
-            )
+        async def collect_pending(pending: PendingApplicationLaunch, read, query, control: Control):
             try:
-                catalogue = await services.directory.collect(read, query, _control=control)
+                return await services.directory.collect(read, query, _control=control)
             except ComputerUseError as error:
                 if (
                     "installation" not in query
@@ -116,7 +111,22 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
                 # A startup may already have reached the Shell. Renew only
                 # the observation query. Never dispatch from this branch.
                 query["installation"] = ticket
-                catalogue = await services.directory.collect(read, query, _control=control)
+                return await services.directory.collect(read, query, _control=control)
+
+        async def recover_launch(pending: PendingApplicationLaunch, read, control: Control):
+            query = applications_query(
+                installation=pending.installation, capabilities=services.port.connection.capabilities
+            )
+            try:
+                if read.target.session != pending.session:
+                    raise failure("stale_target", "The pending startup belongs to an expired session.")
+                catalogue = await collect_pending(pending, read, query, control)
+            except ComputerUseError as error:
+                # An expired installation must fail this binding, but it can no
+                # longer resolve future name/path lookups after an app update.
+                if error.code == "stale_target":
+                    services.pending_launches.pop(pending.installation, None)
+                raise
             if catalogue["stopReasons"]:
                 raise failure(
                     "observation_incomplete", "Application discovery is partial. Startup remains unconfirmed."
@@ -128,7 +138,12 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
                 application = candidates[0] if candidates else None
             else:
                 application = select_application(catalogue, pending.installation)
-            if application is None or not application["isRunning"]:
+            # A scoped response may return the same nonrunning installation
+            # after a confirmed process exit. The new read's ordinary launch
+            # permission and window constraints still apply.
+            if application is None or (
+                not application["isRunning"] and catalogue.get("installation") != query.get("installation", pending.installation)
+            ):
                 raise failure("observation_incomplete", "The previous application startup remains unconfirmed.")
             services.pending_launches.pop(pending.installation)
             return catalogue, application

@@ -192,9 +192,16 @@ import ApplicationServices
                     app, sharing: sharing, retainedWindow: retainedWindow, nativeTarget: attemptTarget,
                     maxDimension: maxDimension, queryTiming: queryTiming)
             } else {
-                result = try await self.captureWindowOnce(
-                    app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
-                    maxDimension: maxDimension, queryTiming: queryTiming, selected: { retainedWindow = $0 })
+                try await self.checkDrawableGeometry(app, window: retainedWindow)
+                let deadline = retainedWindow == nil ? nil : WindowCaptureRetry.catalogueDeadline
+                result = try await WindowCaptureRetry.selecting(until: deadline) { selected in
+                    try await self.captureWindowOnce(
+                        app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
+                        maxDimension: maxDimension, queryTiming: queryTiming, selected: { id in
+                            retainedWindow = id
+                            selected()
+                        })
+                }
             }
             try validateDelivery(result.window, { try validateOriginalScope(checkDeclaration: true) })
             return result
@@ -205,6 +212,23 @@ import ApplicationServices
                       "window": result.window.id, "pid": result.window.pid, "captureID": result.image.id])
         }
         return result
+    }
+
+    private func checkDrawableGeometry(_ app: NSRunningApplication, window id: CGWindowID?) async throws {
+        // ScreenCaptureKit excludes these dimensions below. Wait only for the
+        // original window to acquire drawable geometry; a catalogue request
+        // for an impossible mapping may itself stall inside the system service.
+        if let id, let info = WindowServerInfo.window(id),
+            (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier,
+            let bounds = info[kCGWindowBounds as String] as? [String: Any],
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+            frame.width <= 1 || frame.height <= 1
+        {
+            let remaining = (WindowCaptureRetry.catalogueDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
+            try await Task.sleep(for: .seconds(max(0, min(0.04, remaining))))
+            throw WindowCapturePending(description: "no capturable application window",
+                                       catalogue: .noDrawableGeometry)
+        }
     }
 
     private func capturePickerWindow(
@@ -244,16 +268,13 @@ import ApplicationServices
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkObservationBudget()
         let interval = CaptureInterval()
-        let content: SCShareableContent
+        var windows: [MediaWindow]
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureEnumeration)
             defer { metric?.end() }
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            windows = try await MediaWindow.windows(of: app)
         }
         try RequestDiagnostics.checkObservationBudget()
-        var windows = content.windows.filter {
-            $0.owningApplication?.processID == app.processIdentifier && $0.frame.width > 1 && $0.frame.height > 1
-        }
         if let retainedWindow { windows = windows.filter { $0.windowID == retainedWindow } }
         if let nativeTarget {
             guard nativeTarget.pid == app.processIdentifier else {
@@ -304,7 +325,7 @@ import ApplicationServices
                     \(source)=\(expected), ScreenCaptureKit=\(conflict.frame); window identity is known, but \
                     a safe screenshot coordinate mapping is unavailable; read the window again after its \
                     layout settles
-                    """)
+                    """, catalogue: .geometryMismatch(expected: expected, candidate: conflict.frame))
             }
             let details = candidates.sorted { $0.visible && !$1.visible }.prefix(6).map {
                 "\($0.id):\(String(reflecting: $0.title)) \($0.frame) visible=\($0.visible)"
@@ -316,7 +337,7 @@ import ApplicationServices
                     : "window screenshot target is ambiguous or not ready")\
                 ;\(focused) candidates=\(candidates.count) [\(details)]
                 """
-            if retainedWindow != nil { throw WindowCapturePending(description: description) }
+            if retainedWindow != nil { throw WindowCapturePending(description: description, catalogue: .missingCandidate) }
             throw DriverError(description)
         }
         // SCWindow comes from the enumeration above; foreground is a separate
@@ -332,22 +353,10 @@ import ApplicationServices
         }
         let windowState = CapturedImage.WindowState(
             sampledAt: CaptureClock.now(), onScreen: onScreen, ownerForeground: ownerForeground)
-        let configuration = SCStreamConfiguration()
         let dimensions = Self.pixelDimensions(window.frame.size, maxDimension: maxDimension)
-        configuration.width = dimensions.width
-        configuration.height = dimensions.height
-        configuration.showsCursor = false
-        configuration.scalesToFit = true
-        configuration.ignoreShadowsSingleWindow = true
-        configuration.ignoreGlobalClipSingleWindow = true
-        if #available(macOS 14.2, *) {
-            // Otherwise a sheet may be rendered together with its parent, scaled
-            // into the sheet-sized PNG. That would silently corrupt click coordinates.
-            configuration.includeChildWindows = false
-        }
         let mapping = WindowMapping(
             id: window.windowID, pid: app.processIdentifier, frame: window.frame, title: window.title,
-            width: configuration.width, height: configuration.height)
+            width: dimensions.width, height: dimensions.height)
         selected(mapping.id)
         try RequestDiagnostics.checkObservationBudget()
         do {
@@ -358,6 +367,31 @@ import ApplicationServices
             try observation.prepareForPixels(nativeTarget: nativeTarget, queryTiming: queryTiming)
         }
         try RequestDiagnostics.checkObservationBudget()
+        if let native = window.native {
+            let image = try await Self.readPixels(native, mapping: mapping, sharing: sharing)
+            return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+        }
+        var fields = MediaWindowMapping.encode(mapping)
+        fields["catalogue"] = window.catalogue
+        fields["claim"] = sharing?.claimForRemotePixels()
+        let result = try await CaptureServiceChannel.shared.call("window.pixels", fields)
+        guard let png = result["png"] as? String else { throw DriverError("capture service returned no window image") }
+        return try finishWindowImage(png: png, mapping: mapping, interval: interval, windowState: windowState)
+    }
+
+    static func readPixels(_ window: SCWindow, mapping: WindowMapping, sharing: WindowSharing?) async throws -> CGImage {
+        let configuration = SCStreamConfiguration()
+        configuration.width = mapping.width
+        configuration.height = mapping.height
+        configuration.showsCursor = false
+        configuration.scalesToFit = true
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        if #available(macOS 14.2, *) {
+            // Otherwise a sheet may be rendered together with its parent, scaled
+            // into the sheet-sized PNG. That would silently corrupt click coordinates.
+            configuration.includeChildWindows = false
+        }
         let image: CGImage
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureJoin)
@@ -372,7 +406,7 @@ import ApplicationServices
             // They share no pixels/filter result, and their intervals overlap:
             // captureJoin is elapsed time; sharing + pixels must not be summed.
             image = try await WindowCaptureJoin.run(check: {
-                try self.sharing?.checkAvailable()
+                try sharing?.checkAvailable()
             }, include: {
                 let metric = RequestDiagnostics.metrics?.start(.captureSharing)
                 let began = ProcessInfo.processInfo.systemUptime
@@ -384,7 +418,7 @@ import ApplicationServices
                     diagnose(["kind": "window_capture_join", "phase": "sharingEnded", "window": mapping.id,
                               "uptime": ProcessInfo.processInfo.systemUptime, "outcome": outcome])
                 }
-                try await self.sharing?.include(window)
+                try await sharing?.include(window)
                 outcome = "ok"
             }, pixels: {
                 try RequestDiagnostics.checkObservationBudget()
@@ -398,14 +432,25 @@ import ApplicationServices
                     diagnose(["kind": "window_capture_join", "phase": "pixelsEnded", "window": mapping.id,
                               "uptime": ProcessInfo.processInfo.systemUptime, "outcome": outcome])
                 }
-                let pixels = try await SCScreenshotManager.captureImage(
+                let pixels = try await ScreenCaptureReply.image(
                     contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
                 outcome = "ok"
                 return pixels
             })
             outcome = "ok"
         }
-        return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+        return image
+    }
+
+    private func finishWindowImage(
+        png: String, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState
+    ) throws -> (image: CapturedImage, window: WindowMapping) {
+        try RequestDiagnostics.checkCancellation()
+        try observation.validate(mapping)
+        return (
+            CapturedImage(png: png, width: mapping.width, height: mapping.height, interval: interval, windowState: windowState),
+            mapping
+        )
     }
 
     private func finishWindowImage(
