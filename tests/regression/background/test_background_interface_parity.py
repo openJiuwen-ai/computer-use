@@ -301,7 +301,8 @@ def test_mcp_advertised_tool_contracts_and_reset_result():
     ):
         assert example in description, example
     assert 'app.read(view="both", allow_foreground=True)' not in description
-    assert "Execution stopped by the user (Esc)." in description
+    assert "Execution stopped by the user (Esc)." not in description
+    assert "If the user explicitly asks you to stop" in description
     reset_description = reset.pop("description")
     assert "Python execution session" in reset_description and "completed actions persist" in reset_description
     assert use == {

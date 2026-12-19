@@ -55,9 +55,9 @@ On Windows, use `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp
 `PYTHONSAFEPATH=1` prevents same-named directories in the host's working directory
 from shadowing the SDK package.
 
-On Windows, the banner at the top of the screen shows `Jiuwen` once a script starts using the desktop.
-To use your own display name, set `args` to `["--agent-display-name", "My Assistant"]` in the MCP launch configuration.
-Press Esc to stop the current tool call. The call returns a user stop notice and the output collected so far, with `stopReason` set to `user_stopped` in its progress metadata.
+On Windows, the MCP server leaves the top of the screen clear and does not intercept Esc globally.
+To stop the current call, cancel it in the client or use `computer_use_reset` to reset the session.
+A reset clears Python variables and object handles. Completed actions persist.
 
 For a connector form, such as WorkSwarm's, select **stdio**, name it `computer-use`,
 set the command to the executable path above, add optional arguments as needed,
@@ -134,7 +134,7 @@ On Windows, inspect `result.impact["attempts"][i]["actual"]` for each attempt.
 `foreground_changed` includes switches even when the original window was restored.
 When present, `desktop_changes` reports observed changes to `keyboard_focus`, `cursor`, `target_order` and
 `clipboard`. Windows compares the nearest visible window above the target. It skips hidden windows,
-windows entirely outside all displays and recognized SDK pointer and banner windows. A partial intersection
+windows entirely outside all displays and recognized SDK pointer and drag handoff windows. A partial intersection
 with any display counts even without overlap with the target. A broken observation chain yields unknown order. A neighbor can
 also change this order. Brief changes between samples can go undetected.
 `input_activity` includes user activity. `global_input` tracks global input sent by the driver.

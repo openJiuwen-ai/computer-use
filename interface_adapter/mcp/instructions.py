@@ -447,9 +447,8 @@ Use `release()` when finished. The driver also releases on the absolute timeout,
 session disconnect; a handle that expired cannot be resumed. Unsupported drivers reject held drags
 before pressing the button. Ordinary `drag(start, end)` remains a complete press/move/release.
 
-The tool result "Execution stopped by the user (Esc)." means that the user
-explicitly asked you to stop operating the computer. End the current desktop
-task. Do not retry or make another desktop call, including to verify progress.
+If the user explicitly asks you to stop operating the computer, end the current
+desktop task. Do not retry or make another desktop call, including to verify progress.
 Do not continue the task through another tool or agent. Report the stop and any
 confirmed progress to the caller. Resume only if the user explicitly asks.
 

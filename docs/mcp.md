@@ -52,9 +52,9 @@ Agent 需支持 MCP 工具调用；要使用截图，还需客户端和模型支
 Windows 对应路径为 `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe`。
 `PYTHONSAFEPATH=1` 用于避免宿主工作目录中的同名文件夹遮蔽 SDK 包。
 
-Windows 上，脚本开始操作桌面后，屏幕顶部会显示「Jiuwen 正在使用你的电脑…」。
-集成方可在 MCP 启动配置的 `args` 中选填 `["--agent-display-name", "我的助手"]`，替换提示条上的名称。
-按 `Esc` 停止当前工具调用。调用会直接返回用户终止信息和已经产生的输出，进度中的 `stopReason` 为 `user_stopped`。
+Windows 上，MCP 服务不显示屏幕顶部的使用提示，也不拦截全局 `Esc`。
+要停止当前调用，请在客户端取消，或调用 `computer_use_reset` 重置执行会话。
+重置会清空 Python 变量和对象引用，已完成的操作仍然生效。
 
 如果客户端提供连接器表单（例如 WorkSwarm），选择 **stdio** 类型，名称填写 `computer-use`，
 命令填写上述可执行文件路径，按需填写参数，并添加环境变量 `PYTHONSAFEPATH=1`。
@@ -122,7 +122,7 @@ macOS 和 Windows 的 App 和 Element 优先在后台执行。对象点击、滚
 `foreground_changed` 记录前台是否切换，即使之后归还也保留切换事实。若有 `desktop_changes`，
 其中 `keyboard_focus`、`cursor`、`target_order`、`clipboard` 分别表示观察到的键盘焦点、鼠标位置、
 目标窗口层序和剪贴板变化。Windows 比较目标上方相邻的可见窗口，略过隐藏窗口、未与任何显示器相交的窗口和
-已识别的 SDK 指针、横幅。与任一显示器部分相交的窗口仍参与比较，即使它没有遮住目标。
+已识别的 SDK 指针和拖动接管提示窗口。与任一显示器部分相交的窗口仍参与比较，即使它没有遮住目标。
 观测链断开时报告未知。层序变化也可能来自邻窗，采样之间的短暂变化可能漏记。
 `input_activity` 包含用户操作，`global_input` 只记录驱动的全局输入。
 这些字段使用 `yes`、`no`、`unknown`，缺失或未知的证据不能当作没有变化。

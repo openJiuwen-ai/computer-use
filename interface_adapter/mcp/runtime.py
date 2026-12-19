@@ -1140,7 +1140,7 @@ async def main(argv=None):
         loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(stop()))
     except RuntimeError:
         pass
-    current = execution_id = cancellation = None
+    current = None
     try:
         while True:
             message = await read_message(reader, protocol=protocol)
@@ -1156,21 +1156,15 @@ async def main(argv=None):
                     except Exception:  # noqa: BLE001 - the preview producer cannot cancel the active script
                         _LOG.debug("Window preview producer configuration failed.", exc_info=True)
                 continue
-            if "cancelExecutionId" in message:
-                if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
-                    cancellation.cancel()
-                continue
             if current is not None and not current.done():
                 raise RuntimeError("Worker received concurrent executions")
-            execution_id = message["executionId"]
-            cancellation = ExecutionCancellation()
             if guard_client is None:
-                current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
+                current = asyncio.create_task(runtime.execute(message))
             else:
                 from computer_use.windows_guard import _supervised_drivers
 
                 with _supervised_drivers(guard_client.reserve):
-                    current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
+                    current = asyncio.create_task(runtime.execute(message))
         if current is not None and not current.done():
             current.cancel()
     finally:

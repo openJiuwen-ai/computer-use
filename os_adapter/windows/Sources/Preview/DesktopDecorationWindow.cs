@@ -12,28 +12,23 @@ using System.Windows.Forms;
 
 namespace ComputerUse.Windows
 {
-    // Nonactivating SDK windows. Pointer and banner are click-through.
+    // Nonactivating SDK windows. The pointer is click-through.
     // The visible, temporary drag handoff accepts only takeover requests.
     // Only these HWNDs are excluded from application discovery.
     internal sealed class DesktopDecorationWindow : NativeWindow, IDisposable
     {
         internal const string PointerTitle = "ComputerUse.AgentPointer.v1";
-        internal const string BannerTitle = "ComputerUse.ActivityBanner.v1";
         internal const string HandoffTitle = "ComputerUse.DragHandoff.v1";
         const string Property = "ComputerUse.AgentPointer.decoration.v1";
         static readonly IntPtr magic = new IntPtr(0x435541);
         static readonly uint captureMessage = RegisterWindowMessage("ComputerUse.AgentPointer.capture.v1");
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
-        readonly Action captureReleased;
         readonly Action<bool> handoff;
-        readonly bool captureExcluded;
         int captures;
         bool visible;
         volatile bool stopped;
-        internal DesktopDecorationWindow(string title, Action captureReleased = null, bool excludeFromCapture = false,
-                                         Action<bool> handoff = null)
+        internal DesktopDecorationWindow(string title, Action<bool> handoff = null)
         {
-            this.captureReleased = captureReleased;
             this.handoff = handoff;
             CreateHandle(new CreateParams {
                 Caption = title, Width = 1, Height = 1,
@@ -41,7 +36,6 @@ namespace ComputerUse.Windows
                 ExStyle = handoff == null ? 0x080800a0 : 0x08080080 // NOACTIVATE, LAYERED, TOOLWINDOW
             });
             SetProp(Handle, Property, magic);
-            captureExcluded = excludeFromCapture && SetWindowDisplayAffinity(Handle, 0x11); // WDA_EXCLUDEFROMCAPTURE.
         }
 
         internal static bool IsDecoration(IntPtr handle)
@@ -51,7 +45,7 @@ namespace ComputerUse.Windows
                 if (GetProp(handle, Property) != magic)
                     return false;
                 var title = Native.Title(handle);
-                if (title != PointerTitle && title != BannerTitle && title != HandoffTitle)
+                if (title != PointerTitle && title != HandoffTitle)
                     return false;
                 using (var process = Process.GetProcessById((int)Native.PID(handle)))
                     return String.Equals(Path.GetFullPath(process.MainModule.FileName), executable, StringComparison.OrdinalIgnoreCase);
@@ -66,19 +60,15 @@ namespace ComputerUse.Windows
         {
             if ((uint)message.Msg == captureMessage)
             {
-                if (captureExcluded || handoff != null)
+                if (handoff != null)
                 {
-                    // The banner is excluded by Windows. A visible takeover
-                    // affordance must remain available throughout a read.
+                    // A visible takeover affordance must remain available throughout a read.
                     message.Result = new IntPtr(1);
                     return;
                 }
-                int previous = captures;
                 captures = Math.Max(0, captures + (message.WParam == IntPtr.Zero ? -1 : 1));
                 if (captures > 0)
                     Hide();
-                else if (previous > 0 && captureReleased != null)
-                    captureReleased();
                 message.Result = new IntPtr(1);
                 return;
             }
@@ -327,8 +317,6 @@ namespace ComputerUse.Windows
         static extern uint RegisterWindowMessage(string name);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern bool SetProp(IntPtr handle, string name, IntPtr value);
-        [DllImport("user32.dll")]
-        static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr GetProp(IntPtr handle, string name);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
