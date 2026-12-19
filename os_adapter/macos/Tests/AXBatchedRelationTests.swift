@@ -6,6 +6,67 @@ import XCTest
 
 @MainActor
 final class AXBatchedRelationTests: XCTestCase {
+    func testPeerBatchIsOnlyForItsExactLiveQueryAndNeverSuppliesADeferredSelectionRange() throws {
+        let node = AXUIElementCreateApplication(901)
+        let range = kAXSelectedTextRangeAttribute
+        let keys = [kAXRoleAttribute, kAXFocusedAttribute, kAXChildrenAttribute]
+        var calls = 0, singles = 0
+        let api = AXAttributeReader.API(
+            batch: { _, fields in
+                calls += 1
+                XCTAssertEqual(fields, keys)
+                return (.success, [kAXTextFieldRole as CFString, true as CFBoolean, [] as CFArray] as CFArray)
+            },
+            single: { _, key in
+                XCTAssertEqual(key, range)
+                singles += 1
+                return (.noValue, nil)
+            })
+        func read(_ fields: [String], _ raw: CFArray, allowed: Bool = true) throws -> AXAttributeReader.Result {
+            try AXAttributeReader.read(
+                node, fields: [kAXRoleAttribute, kAXFocusedAttribute, range], batchOnlyFields: [kAXChildrenAttribute],
+                api: api, deferStaticTextRange: true, packet: .init(fields: fields, raw: raw), withinBudget: { allowed }
+            )
+        }
+        let current = [kAXStaticTextRole as CFString, false as CFBoolean, [] as CFArray] as CFArray
+        XCTAssertEqual(try read(keys, current).fields.first?.value as? String, kAXStaticTextRole)
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(singles, 0)
+        XCTAssertEqual(try read(Array(keys.reversed()), current).fields.first?.value as? String, kAXTextFieldRole)
+        XCTAssertEqual(try read(keys, [] as CFArray).fields.first?.value as? String, kAXTextFieldRole)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(singles, 2)
+        XCTAssertFalse(try read(keys, current, allowed: false).queried)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(singles, 2)
+    }
+
+    func testOptionalChildProbeCannotBreakAnOtherwiseSupportedBatch() throws {
+        let element = AXUIElementCreateApplication(1001)
+        let ordinary = [kAXRoleAttribute, kAXWindowAttribute]
+        let extra = ordinary + [kAXChildrenAttribute]
+        for status: AXError in [.illegalArgument, .attributeUnsupported, .failure, .success] {
+            var requests = [[String]]()
+            let api = AXAttributeReader.API(
+                batch: { _, fields in
+                    requests.append(fields)
+                    if fields == extra { return (status, [] as CFArray) }
+                    return (.success, [kAXButtonRole as CFString, element] as CFArray)
+                },
+                single: { _, _ in
+                    XCTFail("a provider may only supply these fields together")
+                    return (.failure, nil)
+                })
+            let result = try AXAttributeReader.read(
+                element, fields: [kAXRoleAttribute], batchOnlyFields: [kAXWindowAttribute, kAXChildrenAttribute],
+                api: api, withinBudget: { true })
+            XCTAssertEqual(result.batchFields, ordinary)
+            XCTAssertEqual(requests, [extra, ordinary])
+            XCTAssertEqual(result.fields.first?.value as? String, kAXButtonRole)
+            XCTAssertEqual(result.fields.last?.batchedRelation?.value, element)
+        }
+    }
+
     func testMalformedBatchUsesTheFallbackWithoutReadingUnmatchedSlots() throws {
         final class ExtraValues: NSArray {
             var accesses = 0

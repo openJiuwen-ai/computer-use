@@ -163,18 +163,43 @@ import ApplicationServices
             pulse: !["key", "scroll", "drag"].contains(intent.kind), count: intent.parameters["count"] as? Int ?? 1)
     }
 
-    /// A key addressed to an already-bound root needs no canonicalization or
-    /// node retention. Its live membership and blockers are checked after the
-    /// desktop lease, before admission. Never use this as input authority.
-    func retainedKeyWindow(_ raw: Any?) throws -> [String: Any]? {
+    /// A fully bound root already has its canonical wire identity. Retain its
+    /// node separately before the lease. Recheck lifetime after the lease,
+    /// and window membership and blockers at the actual input boundaries.
+    func retainedRootTarget(_ raw: Any?) throws -> [String: Any]? {
         let value = try NativeTarget(raw)
         try value.requireSession(session)
-        guard value.node == nil, value.capture == nil, let instance = value.instance,
+        guard value.capture == nil, let instance = value.instance,
             let root = value.rootWindow, let surface = value.surface,
             let registered = directory.surface(surface), registered.window == root else { return nil }
         let entry = try appSelections.entry(instance)
         guard entry.root == root, entry.owner.isEqual(registered.owner) else { return nil }
         return value.wire
+    }
+
+    /// After lease acquisition the resource owner only needs the original
+    /// wire identity. The input query and dispatch each check their own live
+    /// scope, including deep sheets, without consuming this identity proof.
+    func confirmsResourceRoot(_ binding: [String: Any]) throws -> Bool {
+        let target = try NativeTarget(binding)
+        try target.requireSession(session)
+        guard target.capture == nil, let instance = target.instance, let root = target.rootWindow,
+            let id = target.surface, let selected = directory.surface(id), selected.window == root,
+            selected.parent == nil, selected.contentHost == nil, let native = selected.native,
+            selected.declaredCaptureWindowID == native.mapping.id, let window = selected.element,
+            directory.nativeWindowPresence(selected) == .live
+        else { return false }
+        let entry = try appSelections.entry(instance)
+        guard entry.root == root, entry.owner.isEqual(selected.owner),
+            try applications.confirmsDeclaredRoot(window, native: native, ref: root)
+        else { return false }
+        if let node = target.node {
+            let read = try applications.readRoot(node)
+            guard read.scope == id, read.application.isEqual(entry.owner), read.observedChildWindow == nil,
+                read.observedInteractionSurface.map({ CFEqual($0, window) }) != false
+            else { return false }
+        }
+        return true
     }
 
     func inputScope(_ raw: Any?, canonicalize: Bool = false) throws -> NativeInputScope {
@@ -242,8 +267,8 @@ import ApplicationServices
         return .init(process: native.process, window: native.mapping.id)
     }
 
-    func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow? {
-        let requested = try NativeTarget(binding)
+    func fixedInputWindow(_ source: NativeUnitTarget) throws -> NativeFixedInputWindow? {
+        let requested = try NativeTarget(source.wire)
         try requested.requireSession(session)
         let entry = try appSelections.entry(try string(requested.instance, label: "instance"))
         let id = try string(requested.surface, label: "surface")
@@ -270,6 +295,17 @@ import ApplicationServices
             case .unknown, nil: return nil
             }
         }
+        // A route being built from this binding already has the catalogue.
+        // Only the unique exact selected object can supply document facts.
+        // A menu, logical child, replaced proxy or later check uses a live read.
+        if case .sampled(let scope) = source, scope.application.isEqual(entry.owner), let window = scope.window,
+            let original = selected.element, CFEqual(window, original),
+            let matches = scope.windowEvidence?.windows.filter({ $0.ref == selected.window }), matches.count == 1,
+            let row = matches.first, CFEqual(row.element, window),
+            selected.native == nil || row.nativeID == selected.native?.mapping.id
+        {
+            return NativeFixedInputWindow(application: entry.owner, window: window)
+        }
         let windows = try applications.windows(
             entry.owner, nativeWindows: selected.native.map { [$0] } ?? [],
             contentRoot: selected.element, purpose: .inputValidation)
@@ -295,7 +331,7 @@ import ApplicationServices
         }
         let control = try applications.readRoot(node)
         bound.node = nil
-        guard let owner = try NativeFixedInputWindow.available({ try fixedInputWindow(bound.wire) }) else {
+        guard let owner = try NativeFixedInputWindow.available({ try fixedInputWindow(.live(bound.wire)) }) else {
             throw DriverError("the original window close relation cannot be rechecked", code: .observationIncomplete)
         }
         guard control.scope == bound.surface, control.application.isEqual(owner.application) else {

@@ -297,14 +297,13 @@ import ApplicationServices
             try handoff.validateLocalWindowSelection(requireSelected: true)
             return
         }
-        // A plain key to the original local window has no intervening effect
-        // while sampling its receiver. The complete live check still precedes
-        // any foreground handback and each key down, including the first.
-        guard let key = request.key, !key.contains("+"), unit.windowCommandScope,
+        // Discovering the original local window's receiver is read-only
+        // even for a chord or a focused descendant. Full checks precede
+        // foreground handback and every down, including the first modifier.
+        guard request.kind == .key, unit.windowCommandScope,
             unit.element == nil, unit.receiverRelation == nil,
             let original, original.windowRoute == "yes", original.scopeRoute == "yes",
             original.window.map({ CFEqual($0, unit.window) }) == true,
-            original.focus.map({ CFEqual($0, unit.window) }) == true,
             let recipient = delivery.processRecipient, let window = recipient.localKeyboardWindow,
             window.pid == unit.application.processIdentifier, window.id == recipient.window,
             recipient.pid == window.pid, recipient.presenter == window.pid,

@@ -509,6 +509,7 @@ _inspect_queries = {
             preserveWindowReadRefresh=boolean().optional(),
             settleResultRowsMs=number(integer=True, min=1, max=1850).optional(),
             shareAttributeCatalogues=enum(True).optional(),
+            observationBase=number(integer=True, min=0, max=(1 << 53) - 1).optional(),
             actionDetail=enum("none", "names", "full").optional(),
             followRelations=array(identity, min=1, max=16).optional(),
             focusedFields=array(enum("Text.CaretRange"), min=1, max=1).optional(),

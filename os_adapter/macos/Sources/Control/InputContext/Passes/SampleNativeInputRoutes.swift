@@ -13,12 +13,12 @@ import ApplicationServices
         guard plan.operation.intent == "replace", plan.actuator == nil, let ref = binding.node else {
             return (nil, binding.unit)
         }
-        func currentFacts() throws -> NativeElementControl.TextValueFacts {
+        func currentFacts(_ source: NativeUnitTarget) throws -> NativeElementControl.TextValueFacts {
             try access.objects.nativeTextValueFacts(
                 ref, replacementText: originalAddressedElement ? requestedText : "",
-                originalWindow: { try access.scopes.fixedInputWindow(binding.wire)?.window })
+                originalWindow: { try access.scopes.fixedInputWindow(source)?.window })
         }
-        let initial = try currentFacts()
+        let initial = try currentFacts(binding.unit)
         let recovery = plan.operation.chromiumTextRecoveryProof(for: binding.wire)
         guard originalAddressedElement, initial.contract?.independent != true, !initial.foreground,
             let pending = initial.pendingProvider, recovery == nil || recovery == pending
@@ -33,7 +33,7 @@ import ApplicationServices
         let refreshed = try refreshTextValueFacts(matching: pending, check: {
             try RequestDiagnostics.checkCancellation()
             try plan.operation.check()
-        }, observe: currentFacts)
+            }, observe: { try currentFacts(next) })
         return (refreshed, next)
     }
 
@@ -664,7 +664,7 @@ import ApplicationServices
             } else {
                 facts = try access.objects.nativeActionFacts(node)
             }
-            facts = try facts.resolvingDocument { try access.scopes.fixedInputWindow(binding.wire) }
+            facts = try facts.resolvingDocument { try access.scopes.fixedInputWindow(binding.unit) }
             enabled = facts.enabled
             foreground = facts.foreground
             applicationMenu = facts.applicationMenuContext

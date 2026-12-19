@@ -70,7 +70,7 @@ import ApplicationServices
             try access.sharing.checkAvailable()
             if mode == "read" {
                 initial = try access.scopes.readScope(p["target"]).wire
-            } else if intent == "key", let retained = try access.scopes.retainedKeyWindow(p["target"]) {
+            } else if let retained = try access.scopes.retainedRootTarget(p["target"]) {
                 initial = retained
             } else {
                 initial = try access.scopes.inputScope(p["target"], canonicalize: true).wire
@@ -91,6 +91,10 @@ import ApplicationServices
             let resolved: (wire: [String: Any], node: String)
             if mode == "read" {
                 resolved = try access.scopes.observationTarget(p["target"])
+            } else if let retained = try access.scopes.retainedRootTarget(p["target"]),
+                let node = retained["node"] as? String
+            {
+                resolved = (retained, node)
             } else {
                 let input = try access.scopes.target(p["target"], canonicalize: true)
                 resolved = (input.scope.wire, input.node)

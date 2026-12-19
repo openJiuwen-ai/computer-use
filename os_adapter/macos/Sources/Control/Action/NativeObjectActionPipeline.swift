@@ -84,7 +84,9 @@ import ApplicationServices
             } else {
                 current = try context.access.objects.nativeActionFacts(node)
             }
-            return try current.resolvingDocument { try context.access.scopes.fixedInputWindow(context.command.target) }
+            return try current.resolvingDocument {
+                try context.access.scopes.fixedInputWindow(.live(context.command.target))
+            }
         }
         let documentScope = NativeActionDocumentContexts.Scope(
             node: node, surface: try string(binding.wire["surface"], label: "surface"), within: contract.within,

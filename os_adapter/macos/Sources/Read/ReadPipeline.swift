@@ -71,7 +71,7 @@ import ApplicationServices
         case .nodes(
             let fields, let nodes, let depth, let childrenPage, let relationPage, let advertisedFields,
             let followRelations, let textContent, let actionDetail, let focusedElement, let shareAttributeCatalogues,
-            let preserveWindowReadRefresh, let settleResultRowsMs):
+            let preserveWindowReadRefresh, let settleResultRowsMs, let observationBase):
             try ValidateNativeNodeProfilePass.run(
                 access: access, fields: fields, followRelations: followRelations, relationPage: relationPage)
             let resultRows: NativeResultRowSettling?
@@ -87,7 +87,7 @@ import ApplicationServices
             } else {
                 resultRows = nil
             }
-            let publication = try await NativeNodeQueryPipeline.collectNodes(
+            var publication = try await NativeNodeQueryPipeline.collectNodes(
                 p["target"], op: op, access: access, shareAttributeCatalogues: shareAttributeCatalogues
             ) { node, observedInputWindows in
                 let startedAt = ProcessInfo.processInfo.systemUptime
@@ -120,6 +120,9 @@ import ApplicationServices
                     }
                     return try await sample(access.directory.observedInputWindows(of: first.surface), refreshing: true)
                 }
+            }
+            if !op.writable, focusedElement, childrenPage == nil, relationPage == nil {
+                publication.observationBase = observationBase
             }
             return .observation(publication)
         case .inputContext(let within, let actuator, let receiver, let basis, let currentReceiver):

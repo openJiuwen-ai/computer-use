@@ -928,17 +928,24 @@ import XCTest
                 check: { try op.check(write: true); directories += 1 })
         }
         try discover(state)
+        try discover(state, key: "super+Tab")
+        // An embedded editor may have no local AX focus until delivery
+        // samples its endpoint. The discovery itself still posts nothing.
+        try discover(.init(windowRoute: "yes", focus: nil, ancestors: [], foreground: false, window: root))
+        try discover(.init(windowRoute: "yes", focus: child, ancestors: [root], foreground: false, window: root))
         XCTAssertEqual(directories, 0)
         try discover(nil)
-        try discover(state, key: "super+Tab")
         try discover(state, element: child)
         try discover(state, delivery: .desktop)
-        try discover(.init(windowRoute: "yes", focus: child, ancestors: [], foreground: false, window: root))
+        try discover(
+            .init(
+                windowRoute: "yes", focus: child, ancestors: [], foreground: false, window: root, scopeRoute: "unknown")
+        )
         try discover(.init(windowRoute: "yes", focus: root, ancestors: [], foreground: false, window: child))
-        XCTAssertEqual(directories, 6)
+        XCTAssertEqual(directories, 5)
         op.stop("cancelled")
         XCTAssertThrowsError(try discover(state))
-        XCTAssertEqual(directories, 6)
+        XCTAssertEqual(directories, 5)
         XCTAssertFalse(op.inputStarted)
     }
 

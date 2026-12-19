@@ -170,7 +170,7 @@ import ApplicationServices
             try pointerOffers(pointer, at: point, addressedReceiver: receiver, captured: true, qtComboChoice: choice)
         } else if let node = binding.node {
             let facts = try access.objects.nativeActionFacts(node).resolvingDocument {
-                try access.scopes.fixedInputWindow(binding.wire)
+                try access.scopes.fixedInputWindow(binding.unit)
             }
             ordinaryButton = facts.isOrdinaryButton(for: op.request)
             enabled = facts.enabled
@@ -269,7 +269,7 @@ import ApplicationServices
                     role == kAXRowRole || permitsPopupSelection || permitsTabSelection
                         || role == kAXTextFieldRole && plan.receiver == nil && NativeTabSelection.permits(op.request),
                     let selection = try access.objects.nativeSelectionContract(node, originalWindow: {
-                        try access.scopes.fixedInputWindow(binding.wire)
+                            try access.scopes.fixedInputWindow(binding.unit)
                     })
                 {
                     declarations.declareClick(

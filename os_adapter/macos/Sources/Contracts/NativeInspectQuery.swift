@@ -143,7 +143,7 @@ enum NativeInspectQuery {
         fields: [String], maxNodes: Int, maxDepth: Int, childrenPage: ChildrenPage?, relationPage: RelationPage?,
         advertisedFields: [String], followRelations: [String], textContent: Bool, actionDetail: NativeActionDetail,
         focusedElement: Bool, shareAttributeCatalogues: Bool, preserveWindowReadRefresh: Bool,
-        settleResultRowsMs: Int?)
+        settleResultRowsMs: Int?, observationBase: Int?)
     case relation(property: String, cursor: String?, limit: Int)
     case capturedText(ref: String, offset: Int, length: Int)
 
@@ -280,6 +280,7 @@ enum NativeInspectQuery {
             if hasActions { keys.insert("actionDetail") }
             if hasFocus { keys.insert("focusedElement") }
             if sharesCatalogues { keys.insert("shareAttributeCatalogues") }
+            if (raw as? [String: Any])?["observationBase"] != nil { keys.insert("observationBase") }
             if hasPreserveRefresh { keys.insert("preserveWindowReadRefresh") }
             if hasResultRowBudget { keys.insert("settleResultRowsMs") }
             let p = try object(raw, keys: keys)
@@ -322,6 +323,9 @@ enum NativeInspectQuery {
                     ? try boolean(p["preserveWindowReadRefresh"], label: "preserveWindowReadRefresh") : false,
                 settleResultRowsMs: try p["settleResultRowsMs"].map {
                     try Self.integer($0, label: "settleResultRowsMs", range: 1...1850)
+                },
+                observationBase: try p["observationBase"].map {
+                    try Self.integer($0, label: "observationBase", range: 0...9_007_199_254_740_991)
                 })
         case "relation":
             let p = try object(raw, keys: ["kind", "property", "cursor", "limit"])

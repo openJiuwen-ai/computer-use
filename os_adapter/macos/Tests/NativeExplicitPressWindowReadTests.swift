@@ -234,14 +234,18 @@ import XCTest
                 }
                 return tree
             }
+            var samples = [String]()
             let objects = Objects(action: kAXPressAction, standard: scenario.standard, fails: scenario.fails) {
                 renderer = "dialog"
                 XCTAssertEqual(fullRead("document", window: 6819), "base")
             }
             do {
                 try await DispatchNativeClickPass.run(
-                    plan, boundary: .init(checkConditions: {}, checkSelection: {}, markDispatchCheckingReceiver: { try $0() },
-                                          beforeDispatch: {}, checkHeldCapturedDrag: {}),
+                    plan,
+                    boundary: .init(
+                        checkConditions: { samples.append("query") }, checkSelection: {},
+                        markDispatchCheckingReceiver: { try $0() }, beforeDispatch: { samples.append("dispatch") },
+                        checkHeldCapturedDrag: {}),
                     receipt: NativeExecutionReceipt(target: target, onEffect: {}), evidence: .init(target: target),
                     objects: objects, clickRead: .init(scope: "document", updates: updates),
                     retainedWindowReadInput: { surface in
@@ -252,6 +256,7 @@ import XCTest
             } catch Failure.perform {
                 XCTAssertTrue(scenario.fails)
             }
+            XCTAssertEqual(samples, ["dispatch"])
             XCTAssertEqual(objects.calls, 1)
             XCTAssertEqual(fullRead("sibling", window: 6819), "base")
             XCTAssertEqual(fullRead("document", window: 6820), "base")

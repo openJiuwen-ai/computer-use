@@ -10,11 +10,12 @@ import ApplicationServices
     private let registry: ApplicationElements
     private let inspection: NativeElementInspection
     private let query: NativeWindowQueryAPI
+    private(set) var leafHints = NativeWindowLeafHints()
     init(registry: ApplicationElements, inspection: NativeElementInspection, query: NativeWindowQueryAPI? = nil) {
         self.registry = registry
         self.inspection = inspection
         self.query = query ?? NativeWindowQueryAPI(
-            attribute: inspection.attribute, batch: AXAttributeReader.API().batch)
+                attribute: inspection.attribute, batch: AXAttributeReader.API().batch, peerQuery: AXPeerRead.read)
     }
 
     struct ReadRoot {
@@ -123,6 +124,26 @@ import ApplicationServices
         enum Scope { case roots, descendants }
         let scope: Scope
         let detail: String
+    }
+
+    /// Only establishes the lifetime of a known primary root, never input
+    /// readiness. An omitted or changed proxy must take the normal collector.
+    func confirmsDeclaredRoot(_ window: AXUIElement, native: NativeWindows.Window, ref: String) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        let pid = native.process.pid
+        guard query.trusted(), query.nativeID(window) == native.mapping.id,
+            registry.knownReference(
+                for: .init(
+                    pid: pid, launched: native.application.launchDate, element: window,
+                    incarnation: native.process.incarnation)) == ref
+        else { return false }
+        let (status, provider) = query.pid(window)
+        guard status == .success, provider == pid,
+            query.attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
+            let roots = AXAccess.completeElements(query.read(query.application(pid), kAXWindowsAttribute).value)
+        else { return false }
+        try RequestDiagnostics.checkCancellation()
+        return roots.contains { CFEqual($0, window) }
     }
 
     func focusedWindow(_ app: NSRunningApplication, windows: [Window]) -> String? {
@@ -392,6 +413,14 @@ import ApplicationServices
         var scanned = Set<AXUIElement>()
         var contentEdges = [AXUIElement: [AXUIElement]]()
         var contentRoles = [AXUIElement: String]()
+        // Hints only select a request shape. A leaf must supply *both*
+        // fields in this collection before it can save a child-count query.
+        let probeLeaves = projection == .catalogue && batch != nil && process != nil
+        let leafRequests = probeLeaves && leafHints.process == process ? leafHints.roles : [:]
+        var next = NativeWindowLeafHints(process: process)
+        var empty = Set<AXUIElement>()
+        var probeEnabled = !leafRequests.isEmpty
+        defer { if probeLeaves, outcome == "returned", !scanned.isEmpty { leafHints = next } }
         let relationAPI = timing?.relationAPI(query.relations) ?? query.relations
         // Catalogue relations have no tree collector's per-getter budget.
         // Bound only these calls; retain existing tree/branch message ceilings.
@@ -439,6 +468,12 @@ import ApplicationServices
                 index += 1
                 try RequestDiagnostics.checkCancellation()
                 guard scanned.insert(node).inserted else { continue }
+                if empty.remove(node) != nil {
+                    contentEdges[node] = []
+                    next.roles[node] = contentRoles[node]
+                    timing?.count("surfaceEmptyChildren")
+                    continue
+                }
                 let available = max(0, 512 - scanned.count - (pending.count - index))
                 let relation = try surfaceRelations.read(
                     node, source: "surface-discovery", property: kAXChildrenAttribute, limit: available,
@@ -466,14 +501,49 @@ import ApplicationServices
                     surfaceIssue("attached surface discovery incomplete: child/node budget or changing relation")
                 } else {
                     contentEdges[node] = Array(page.targets)
+                    if probeLeaves, page.total == 0, let role = contentRoles[node],
+                        NativeWindowLeafHints.controls.contains(role)
+                    {
+                        next.roles[node] = role
+                    }
                 }
-                for child in page.targets {
+                var peers = AXPeerRead.Page()
+                let targets = page.targets
+                for position in targets.indices {
+                    let child = targets[position]
                     if ProcessInfo.processInfo.systemUptime >= surfaceDeadline {
                         stop("time_budget")
                         surfaceIssue("attached surface discovery incomplete: time budget")
                         break
                     }
-                    let role = readRole(child, stage: "getter.surface.role", root: parent) ?? ""
+                    var supplied: String?
+                    if recursive, !roles.hasRole(child), let expected = leafRequests[child] {
+                        let keys = [kAXRoleAttribute, kAXChildrenAttribute]
+                        var packet: CFArray?
+                        if let read = self.query.peerQuery {
+                            packet = try peers.take(
+                                position, from: targets, until: surfaceDeadline, demand: .surface,
+                                eligible: { probeEnabled && leafRequests[$0] != nil && !roles.hasRole($0) }, query: read
+                            )?.surface
+                        }
+                        let sample: [String: AXRead<CFTypeRef>]
+                        if let packet {
+                            timing?.count("surfacePeerPacket")
+                            sample = NativeWindowQueryAPI.windowValues(keys, status: .success, raw: packet)
+                        } else if probeEnabled {
+                            sample = try windowValues(child, keys)
+                            if sample.isEmpty { probeEnabled = false }
+                        } else {
+                            sample = [:]
+                        }
+                        supplied = sample[kAXRoleAttribute]?.value as? String
+                        if supplied == expected, let children = sample[kAXChildrenAttribute]?.value as? [AnyObject],
+                            children.isEmpty
+                        {
+                            empty.insert(child)
+                        }
+                    }
+                    let role = readRole(child, stage: "getter.surface.role", root: parent, supplied: supplied) ?? ""
                     if keyboardBoundary && role.isEmpty { surfaceIssue("keyboard surface role unavailable") }
                     contentRoles[child] = role
                     if returnedRoles != nil { returnedRoles![role, default: 0] += 1 }

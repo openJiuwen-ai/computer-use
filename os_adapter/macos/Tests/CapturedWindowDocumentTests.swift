@@ -78,6 +78,36 @@ final class CapturedWindowDocumentTests: XCTestCase {
         }
     }
 
+    func testElementPointChecksCancellationAfterSelectionWithOrWithoutAPositionRefresh() async throws {
+        enum Stop: Error { case cancelled }
+        let fixture = Fixture()
+        let unit = NativePointerUnit(application: .current, window: fixture.mapping)
+        let click = try NativePointerIntent(
+            unit: "pointer_sequence", kind: "click", parameters: [:], foreground: false, element: true)
+        let refresh: () throws -> NativeElementPointerUnit.Geometry = {
+            XCTFail()
+            throw Stop.cancelled
+        }
+        for point in [NativePointerUnit.ElementPoint(refresh: refresh), .init(refresh: nil)] {
+            var stages = [String]()
+            do {
+                try await unit.deliver(
+                    click, from: .zero, to: nil, viewport: fixture.mapping.frame.size,
+                    check: {
+                        stages.append("scope")
+                        throw Stop.cancelled
+                    },
+                    guardOperation: {
+                        stages.append("guard")
+                        throw Stop.cancelled
+                    }, onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() },
+                    elementPoint: point)
+                XCTFail("a cancelled query must not post")
+            } catch Stop.cancelled {}
+            XCTAssertEqual(stages, ["guard"])
+        }
+    }
+
     func testSuppliedGeometryAloneDoesNotProveTheOriginalScopeWasChecked() async throws {
         enum Stop: Error { case cancelled }
         let fixture = Fixture()

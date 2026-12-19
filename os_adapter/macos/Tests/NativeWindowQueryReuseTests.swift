@@ -426,7 +426,20 @@ import XCTest
             title: "Document", width: 80, height: 90)
         let native = NativeWindows.Window(application: owner, process: process, mapping: mapping, onScreen: true)
         fixture.ids[fixture.document] = mapping.id
-        let objects = NativeApplicationAccess(windowQuery: fixture.query())
+        var query = fixture.query()
+        let readChildren = query.relations.count
+        var enumerations = 0
+        query.relations.count = { element, key in
+            if CFEqual(element, fixture.document) { enumerations += 1 }
+            return readChildren(element, key)
+        }
+        var declared = true
+        let read = query.read
+        query.read = { element, key in
+            if !declared && key == kAXWindowsAttribute { return .unsupported }
+            return read(element, key)
+        }
+        let objects = NativeApplicationAccess(windowQuery: query)
         let state = NativeDesktopState(applications: objects, appSelections: AppSelections(validateOwner: { _ in }))
         let runtime = NativeExecution(state: state, session: "session", cancelActive: {}, cancelForSharingStop: {})
         runtime.directory = NativeDirectory(state: state, session: "session", windowServices: .init(
@@ -434,12 +447,14 @@ import XCTest
                 fixture.attached = true
                 fixture.focused = fixture.sheet
                 return .init(kind: .requestReturned, attribute: .manual, writeStatus: .success)
-            }, list: { _ in [native] }, owner: { _ in }, process: { _ in process }))
+                }, list: { _ in [native] }, owner: { _ in }, process: { _ in process },
+                presence: { id in .present([kCGWindowNumber as String: id, kCGWindowOwnerPID as String: process.pid]) })
+        )
         let root = try XCTUnwrap(objects.windows(owner, nativeWindows: [native], contentRoot: fixture.document,
                                                  purpose: .inputValidation).first?.ref)
         let entry = state.appSelections.get(owner: owner, root: root)
         runtime.directory.remember(.init(owner: owner, window: root, scope: "surface", parent: nil,
-                                         element: fixture.document, native: native))
+                element: fixture.document, native: native, declaredCaptureWindowID: mapping.id))
         let target = try NativeTarget(["session": "session", "instance": entry.id, "rootWindow": root,
                                        "surface": "surface", "node": NSNull(), "capture": NSNull()]).wire
         let begin = try NativeBeginRequest([
@@ -449,10 +464,18 @@ import XCTest
         let retained = try ResolveNativeResourceTargetPass.run(begin, access: access)
         XCTAssertFalse(fixture.attached)
         fixture.focused = fixture.documents[1]
+        enumerations = 0
         let binding = try NativeResourceScope.prepareAndCheck(begin, resolved: retained, access: access)
         XCTAssertTrue(NSDictionary(dictionary: binding).isEqual(to: target))
         XCTAssertTrue(fixture.attached)
+        XCTAssertEqual(enumerations, 0, "Checking an exact declared root should not fetch the entire content graph")
         XCTAssertFalse(try access.scopes.inputScope(binding).blocked.isEmpty)
+        XCTAssertGreaterThan(enumerations, 0, "The input boundary must still look for a newly attached sheet")
+        enumerations = 0
+        declared = false
+        fixture.focused = fixture.document
+        _ = try CheckNativeResourceBoundaryPass.run(retained, mode: "write", access: access)
+        XCTAssertGreaterThan(enumerations, 0, "Missing declaration needs the full live fallback")
         XCTAssertFalse(state.effectPossible)
     }
 
@@ -507,6 +530,101 @@ import XCTest
             XCTAssertEqual(fixture.roles.count, count + 1)
             XCTAssertNil(fixture.roles[fixture.app])
         }
+    }
+
+    func testLiveLeafPacketNeverReusesAbsenceOrHidesANewAttachedSurface() throws {
+        final class Owner: NSRunningApplication, @unchecked Sendable {
+            override var processIdentifier: pid_t { getpid() }
+        }
+        let owner = Owner()
+        for reply in ["newChild", "roleChange", "error", "badSlot", "short", "mixed", "unknownRole"] {
+            let fixture = Catalogue()
+            fixture.focused = fixture.document
+            let leaf = fixture.field, sheet = fixture.sheet
+            var query = fixture.query()
+            query.pid = { _ in (.success, getpid()) }
+            var attached = false
+            var probes = 0, counts = 0
+            query.relations.count = { node, _ in
+                if node == leaf { counts += 1 }
+                return (.success, node == fixture.document || node == leaf && attached ? 1 : 0)
+            }
+            query.relations.range = { node, _, _ in (.success, [node == leaf ? sheet : leaf] as CFArray) }
+            query.batch = { element, keys in
+                guard element == leaf else { return (.failure, nil) }
+                XCTAssertEqual(keys, [kAXRoleAttribute, kAXChildrenAttribute])
+                probes += 1
+                let role = kAXTextFieldRole as CFString
+                guard attached else { return (.success, [role, [] as CFArray] as CFArray) }
+                switch reply {
+                case "unknownRole": return (.success, [kAXUnknownRole as CFString, [] as CFArray] as CFArray)
+                case "roleChange": return (.success, [kAXGroupRole as CFString, [] as CFArray] as CFArray)
+                case "error": return (.cannotComplete, nil)
+                case "badSlot": return (.success, [role, "invalid" as CFString] as CFArray)
+                case "short": return (.success, [role] as CFArray)
+                case "mixed": return (.success, [role, [sheet, NSNull()] as CFArray] as CFArray)
+                default: return (.success, [role, [sheet] as CFArray] as CFArray)
+                }
+            }
+            let access = NativeApplicationAccess(windowQuery: query)
+            func windows() throws -> [AXUIElement] {
+                try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation).map(\.element)
+            }
+            XCTAssertEqual(try windows(), [fixture.document])
+            XCTAssertEqual(counts, 1)
+            XCTAssertEqual(try windows(), [fixture.document])
+            XCTAssertEqual(probes, 1)
+            XCTAssertEqual(counts, 1)
+            attached = true
+            let roleReads = fixture.roles[leaf, default: 0]
+            XCTAssertTrue(try windows().contains(sheet), reply)
+            if reply == "unknownRole" { XCTAssertGreaterThan(fixture.roles[leaf, default: 0], roleReads) }
+            XCTAssertEqual(probes, 2)
+            XCTAssertGreaterThan(counts, 1)
+        }
+    }
+
+    func testWindowPeerPacketFallbackFindsNewDeepSheetAndPreservesNativeOrder() throws {
+        final class Owner: NSRunningApplication, @unchecked Sendable {
+            override var processIdentifier: pid_t { getpid() }
+        }
+        let owner = Owner(), fixture = Catalogue()
+        fixture.focused = fixture.document
+        let controls = (2000..<2012).map { AXUIElementCreateApplication(pid_t($0)) }
+        var query = fixture.query()
+        query.pid = { _ in (.success, getpid()) }
+        let attribute = query.attribute
+        query.attribute = { node, key in
+            if controls.contains(node), key == kAXRoleAttribute { return kAXButtonRole as CFString }
+            return attribute(node, key)
+        }
+        var attached = false
+        var independent = [AXUIElement]()
+        query.relations.count = { node, _ in
+            if node == fixture.document { return (.success, controls.count) }
+            if controls.contains(node) { independent.append(node) }
+            return (.success, attached && node == controls[3] ? 1 : 0)
+        }
+        query.relations.range = { node, _, _ in
+            (.success, (node == fixture.document ? controls : [fixture.sheet]) as CFArray)
+        }
+        query.batch = { _, _ in (.failure, nil) }
+        query.peerQuery = { element, demand, _ in
+            guard case .surface = demand else { return nil }
+            var pid: pid_t = 0
+            _ = AXUIElementGetPid(element, &pid)
+            if pid == 2003 { return nil }
+            let raw: CFArray = [kAXButtonRole as CFString, [] as CFArray] as CFArray
+            return .init(surface: raw)
+        }
+        let access = NativeApplicationAccess(windowQuery: query)
+        _ = try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation)
+        XCTAssertEqual(independent, controls)
+        independent.removeAll()
+        attached = true
+        let result = try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation)
+        XCTAssertEqual(independent, [controls[3], controls[3]])
+        XCTAssertTrue(result.contains { $0.element == fixture.sheet && $0.modal == true })
     }
 
     func testWheelMembersShareOnlyOneCompleteWindowReadOfTheCurrentCheck() throws {

@@ -12,6 +12,7 @@ import CoreGraphics
         state: state, session: session, cancelActive: { [weak self] in self?.requests.cancelActive() },
         cancelForSharingStop: { [weak self] in self?.requests.cancelActive(.sharingStopped) })
     private let ledger = RequestLedger()
+    private let observationDelta = NativeObservationDelta()
     private var activeID: Int64?
     private let requests = RequestLifetime()
     private let state: NativeDesktopState
@@ -81,7 +82,8 @@ import CoreGraphics
     private func reply(_ id: Int64, observation: NativeObservationEncoding.Publication) {
         do {
             let line = NativeMetrics.measureDiagnostic(.observationLineEncoding) {
-                NativeObservationLine.encode(observation, id: id, session: session, version: wireVersion)
+                NativeObservationLine.encode(
+                    observation, id: id, session: session, version: wireVersion, delta: observationDelta)
             }
             if let line {
                 try send(id, line, remember: true)
@@ -187,7 +189,7 @@ import CoreGraphics
                                 "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
-                                "nativeResultRowSettling",
+                                "nativeResultRowSettling", "nativeObservationDeltaV1",
                                 "nativeRelations", "nativeNodePages", "nativeNodeDepthBudget", "nativeRelationPages",
                                 "nativeOptionalObservationBudgetV1",
                                 "nativeCapturedText", "nativeParameterizedText", "nativeRawNodeMetadata",

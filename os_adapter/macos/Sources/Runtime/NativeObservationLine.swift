@@ -8,7 +8,7 @@ import Foundation
 enum NativeObservationLine {
     static func encode(
         _ observation: NativeObservationEncoding.Publication, id: Int64, session: String, version: Int,
-        maximumBytes: Int = 64 << 20
+        maximumBytes: Int = 64 << 20, delta: NativeObservationDelta? = nil
     ) -> Data? {
         let limit = min(maximumBytes, 64 << 20)
         var proof = NativeObservationLineProof(remainingBytes: limit)
@@ -27,7 +27,10 @@ enum NativeObservationLine {
             line.append(44)
             line.append(contentsOf: suffix.dropFirst())
             line.append(10)
-            return Data(line)
+            let data = Data(line)
+            return delta?.encode(
+                data, observation: observation, ranges: writer.nodeRanges, id: id, session: session, version: version)
+                ?? data
         } catch {
             // The whole-document encoder owns any failure and its original order.
             return nil

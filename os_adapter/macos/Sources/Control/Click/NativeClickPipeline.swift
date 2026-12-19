@@ -130,7 +130,7 @@ import ApplicationServices
                     try await NativeClickEvidence.$pointerTransport.withValue(evidence) {
                         try await DispatchNativeClickPass.run(
                             plan, boundary: boundary, receipt: receipt, evidence: evidence, objects: access.objects,
-                            resolveWindow: { try access.scopes.fixedInputWindow(command.target) },
+                            resolveWindow: { try access.scopes.fixedInputWindow(.live(command.target)) },
                             preparation: preparation,
                             clickRead: (command.target["surface"] as? String).flatMap { scope in
                                 access.windowReads.map { .init(scope: scope, updates: $0, operation: operation) }

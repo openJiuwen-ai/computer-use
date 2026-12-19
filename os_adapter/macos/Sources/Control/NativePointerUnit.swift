@@ -143,6 +143,10 @@ enum NativePointerDeliveryPolicy {
 /// One selected native window route. No target search, foreground fallback,
 /// screenshot refresh, AXPress substitution or post-dispatch retry lives here.
 @MainActor struct NativePointerUnit {
+    /// Supplied only by the Element route after checking its binding and
+    /// selecting a point. Refreshability is a separate property of the hit.
+    struct ElementPoint { let refresh: (() throws -> NativeElementPointerUnit.Geometry)? }
+
     let application: NSRunningApplication
     let window: WindowGeometry.WindowMapping
     let nativeWindow: AXUIElement?
@@ -748,16 +752,17 @@ enum NativePointerDeliveryPolicy {
         clickPreparation: NativeClickWindowPreparation? = nil,
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         liveWheelGeometry: (() throws -> NativePointerEvents.WheelGeometry)? = nil,
-        checkPositionedElement: (() throws -> NativeElementPointerUnit.Geometry)? = nil,
+        elementPoint: ElementPoint? = nil,
         checkPositionedDrag: ((_ canRefresh: Bool) throws -> NativeAddressedDrag.Position?)? = nil,
         clickRead: NativeChromiumWindowRead.ClickScope? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil
     ) async throws {
-        // The wheel has just selected its point. Captured clicks checked
-        // scope immediately before translating their image in deliver above.
-        // Nothing prepared or posted here. Check the operation now and the
-        // complete target before any preparation or event.
-        if request.kind == .scroll || request.kind == .click && afterCaptureReadiness != nil {
+        // Wheel and single Element clicks checked scope when selecting
+        // their point, captured clicks when translating their image. Validate
+        // the selected target after readiness and before any preparation or post.
+        let checkPositionedElement = elementPoint?.refresh
+        let selectedElement = request.count == 1 && elementPoint != nil
+        if request.kind == .scroll || request.kind == .click && (afterCaptureReadiness != nil || selectedElement) {
             try guardOperation()
         } else { try check() }
         try target.validate(input: true)

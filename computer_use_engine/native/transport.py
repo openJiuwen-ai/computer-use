@@ -44,6 +44,7 @@ from computer_use.native.contracts import (
 from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
 from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
+from computer_use.native.macos_observation import MacOSObservationFrames
 from computer_use.native.preview import follow_input_preview
 from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
@@ -244,6 +245,7 @@ class ConnectionPort:
         self.connection, self.policy = connection, policy
         self._operations = {}
         self._continuations = {}
+        self._macos_frames = MacOSObservationFrames()
         self._activity_scopes = {}
         self._handed_off = {}
         self._handoff_failures = {}
@@ -908,6 +910,12 @@ class ConnectionPort:
                         detail="The continuation is no longer retained for this element and relationship.",
                     )
                 )
+        if (
+            decode_response is not None and self.platform == "macos" and focused_element
+            and page is None and request.max_nodes >= 128 and request.max_depth >= 4
+            and "nativeObservationDeltaV1" in self.connection.capabilities
+        ):
+            decode_response = self._macos_frames.decoder(target, query, decode_response)
         result = await self.connection.request(
             "inspect",
             {"operation": operation, "target": encode_fields(target, _BINDING), "query": query,

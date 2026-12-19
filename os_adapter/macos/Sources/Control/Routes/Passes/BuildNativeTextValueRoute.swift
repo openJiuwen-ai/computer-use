@@ -56,7 +56,8 @@ import ApplicationServices
                             return focus
                         }
                     }
-                }, originalWindow: { try context.access.scopes.fixedInputWindow(context.command.target)?.window })
+                }, originalWindow: { try context.access.scopes.fixedInputWindow(.live(context.command.target))?.window }
+            )
             // The covered renderer may publish its changed text after dispatch.
             // Keep this optional tree observation separate from the write receipt.
             if let original, let scope { reads?.record(original, scope: scope) }

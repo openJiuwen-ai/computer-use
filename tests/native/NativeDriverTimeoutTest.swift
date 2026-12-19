@@ -31,9 +31,11 @@ struct PickerCaptureStartup { let enabled: Bool; let windows: [CGWindowID] }
 enum NativeObservationEncoding {
     struct Publication { func record() -> [String: Any] { [:] } }
 }
+final class NativeObservationDelta {}
 enum NativeObservationLine {
     static func encode(_ observation: NativeObservationEncoding.Publication, id: Int64, session: String,
-                       version: Int) -> Data? { nil }
+        version: Int, delta: NativeObservationDelta
+    ) -> Data? { nil }
 }
 enum NativeCommandResult {
     case fields([String: Any]), observation(NativeObservationEncoding.Publication)

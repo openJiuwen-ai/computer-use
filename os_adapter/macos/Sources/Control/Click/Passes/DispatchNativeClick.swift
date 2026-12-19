@@ -34,8 +34,11 @@ import ApplicationServices
             try RequestDiagnostics.checkCancellation()
         }
         @MainActor func actionBoundary() throws {
-            try boundary.checkConditions()
+            // The document query is read-only. beforeDispatch samples live
+            // scope after it, immediately before the action. Only the close
+            // control consumes the checked relation during the query itself.
             if plan.offer.actionRequirement == .windowCloseButton {
+                try boundary.checkConditions()
                 guard case .action(let node, kAXPressAction, _) = plan.target else {
                     throw DriverError("the selected window close route has no AXPress", code: .invalidRequest)
                 }
@@ -47,6 +50,8 @@ import ApplicationServices
                 } else {
                     try facts.resolvingDocument(resolveWindow).requireWindowClosePress()
                 }
+            } else {
+                try guardOperation()
             }
             var retained = plan.actionDocument
             if retained == nil, let scope = plan.documentScope, case .action(let node, let name, _) = plan.target,

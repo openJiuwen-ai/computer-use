@@ -13,13 +13,12 @@ import ApplicationServices
     private let reader: NativeApplicationReader
     private let control: NativeElementControl
     private let facts: NativeFactCollector
-    init(windowQuery: NativeWindowQueryAPI? = nil) {
-        let registry = ApplicationElements()
+    init(windowQuery: NativeWindowQueryAPI? = nil, registry: ApplicationElements = ApplicationElements()) {
         let inspection = NativeElementInspection(registry: registry)
         self.registry = registry
         self.reader = NativeApplicationReader(registry: registry, inspection: inspection, query: windowQuery)
         self.control = NativeElementControl(registry: registry, inspection: inspection)
-        self.facts = NativeFactCollector(registry: registry, inspection: inspection)
+        self.facts = NativeFactCollector(registry: registry, inspection: inspection, peerQuery: AXPeerRead.read)
     }
 
     func retainNode(_ ref: String) -> (() -> Void)? { registry.retain(ref) }
@@ -97,7 +96,7 @@ import ApplicationServices
             relationPage: relationPage, advertisedFields: advertisedFields, followRelations: followRelations,
             textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement,
             windowRead: fullWindowRead ? chromiumWindowReads : nil, prepared: prepared,
-            resultRows: resultRows, observedInputWindows: observedInputWindows)
+            resultRows: resultRows, observedInputWindows: observedInputWindows, leafHints: reader.leafHints)
         if let resultRows { return try await resultRows.settle(original: collection) }
         return collection
     }
@@ -141,6 +140,10 @@ import ApplicationServices
     ) throws -> NativeApplicationReader.InputBoundary {
         try reader.inputBoundary(app, nativeWindows: nativeWindows, contentRoot: contentRoot, required: required,
                                  modalHints: modalHints, expandMissingRequired: expandMissingRequired)
+    }
+
+    func confirmsDeclaredRoot(_ window: AXUIElement, native: NativeWindows.Window, ref: String) throws -> Bool {
+        try reader.confirmsDeclaredRoot(window, native: native, ref: ref)
     }
 
     func knownWindowReference(_ element: AXUIElement, app: NSRunningApplication, process: NativeProcessIdentity)

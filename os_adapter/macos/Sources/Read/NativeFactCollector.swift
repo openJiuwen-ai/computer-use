@@ -28,15 +28,18 @@ import ApplicationServices
     private let inspection: NativeElementInspection
     private let relationReader: AXRelationReader
     private let attributes: AXAttributeReader.API
+    private let peerQuery: AXPeerRead.Query?
     private let readIdentity: (AXUIElement) -> AXRead<ElementIdentity.Facts>
     private let captureSubtree: AXSubtreePrefetch.Capture?
     private let clock: @Sendable () -> TimeInterval
     private let nativeResources = AXNativeValueResources()
+    private var fieldBaseline: NativeFieldRefresh.Baseline?
     private struct Acquisition {
         let catalogue: AXFactEncoding.AttributeCatalogue?
         let unavailable: [String: [String: Any]]
         let sampleFields: Set<String>
         let batch: AXAttributeReader.Result
+        let metadata: AXPeerRead.Packet?
         let prefetched: [AXAttributeReader.Field]
         let identity: AXRead<ElementIdentity.Facts>?
         let identityConflict: Bool
@@ -47,11 +50,12 @@ import ApplicationServices
         relations: AXRelationReader.API = AXRelationReader.API(),
         readIdentity: @escaping (AXUIElement) -> AXRead<ElementIdentity.Facts> = { AXIdentity.read($0) },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        captureSubtree: AXSubtreePrefetch.Capture? = AXSubtreePrefetch.live
+        captureSubtree: AXSubtreePrefetch.Capture? = AXSubtreePrefetch.live, peerQuery: AXPeerRead.Query? = nil
     ) {
         self.registry = registry
         self.inspection = inspection
         self.attributes = attributes
+        self.peerQuery = peerQuery
         self.relationReader = AXRelationReader(api: relations)
         self.readIdentity = readIdentity
         self.captureSubtree = captureSubtree
@@ -345,7 +349,9 @@ import ApplicationServices
         actionDetail: NativeActionDetail = .full, focusedElement: Bool = false,
         windowRead: NativeChromiumWindowRead? = nil, prepared: ReadStart? = nil,
         retryBudget: ObservationBudget? = nil, anchoredRoot: Target? = nil,
-        resultRows: NativeResultRowSettling? = nil, observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
+        resultRows: NativeResultRowSettling? = nil,
+        observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:],
+        leafHints: NativeWindowLeafHints = .init()
     ) throws -> NativeCollectedObservation {
         let readStart = try prepared ?? start(ref, anchoredRoot: anchoredRoot, retryBudget: retryBudget)
         var root = readStart.target
@@ -436,6 +442,19 @@ import ApplicationServices
         } else {
             subtree = nil
         }
+        // The directory supplies request hints only. Both the scalar projection
+        // and child evidence must come from the currently reached native object.
+        let wholeWindow =
+            windowRead != nil && rootPage == nil && root.role == kAXWindowRole && retryBudget == nil
+            && anchoredRoot == nil && maxNodes >= 128 && maxDepth >= 4
+        let leafRequests =
+            wholeWindow && leafHints.process?.pid == root.application.processIdentifier ? leafHints.roles : [:]
+        var liveChildren = [String: AXAttributeReader.Field]()
+        var refresh =
+            wholeWindow
+            ? NativeFieldRefresh(
+                scope: .init(session: session, surface: root.scope, root: ref, fields: requested),
+                previous: fieldBaseline) : nil
         let batchedRelations = ["AXParent", "AXTitleUIElement", "AXWindow"].filter { !followed.contains($0) }
         var liveRelations = [String: [String: AXRead<AXUIElement>]]()
         func key(_ element: AXUIElement) -> Identity {
@@ -485,47 +504,47 @@ import ApplicationServices
         }
         let needsCatalogue = !advertisedFields.isEmpty || !followRelations.isEmpty || textContent
         let readableFields = requested.filter { AXAttributeProfile.writableAttribute($0) == nil }
-        let readableSet = Set(readableFields)
         let writableFields = requested.compactMap { field in
             AXAttributeProfile.writableAttribute(field).map { (field, $0) }
         }
         let advertised = advertisedFields.map { ($0, AXAttributeProfile.writableAttribute($0) ?? $0) }
         let advertisedNames = Array(Set(advertised.map { $0.1 }))
+        let profile = AXAttributeReader.Profile(
+            readable: readableFields, advertised: advertisedNames, textContent: textContent)
+        let leafRelations =
+            readableFields.contains(kAXChildrenAttribute) ? batchedRelations : batchedRelations + [kAXChildrenAttribute]
+        let peerDemand = AXPeerRead.Demand.control(
+            writable: writableFields.compactMap { advertisedFields.contains($0.0) ? nil : $0.1 }, actions: actionDetail,
+            profile: profile, extras: leafRelations)
         func acquire(
-            _ element: AXUIElement, includeIdentity: Bool, withinBudget: (() throws -> Bool)? = nil
+            _ element: AXUIElement, includeIdentity: Bool, withinBudget: (() throws -> Bool)? = nil,
+            peer: AXPeerRead.Packet? = nil
         ) throws -> Acquisition {
             if withinBudget == nil { AXMessaging.configure(element) }
             let canRead = withinBudget ?? { try reading(element) }
             let catalogue: AXFactEncoding.AttributeCatalogue?
-            if (includeIdentity || needsCatalogue), try canRead() {
+            let selected: AXAttributeReader.Selection?
+            if let packet = peer?.catalogue, try canRead() {
+                catalogue = packet
+                selected = peer?.selection
+            } else if (includeIdentity || needsCatalogue), try canRead() {
+                selected = nil
                 let metric = RequestDiagnostics.metrics?.start(.readCatalogue)
                 var names: CFArray?
                 let status = AXUIElementCopyAttributeNames(element, &names)
                 metric?.end()
                 catalogue = .init(status: status, raw: names)
-            } else { catalogue = nil }
-            let unavailable = catalogue?.failures(advertisedNames) ?? [:]
-            let sampleFields = unavailable.isEmpty ? readableFields : readableFields.filter {
-                unavailable[$0]?["state"] as? String != "unsupported"
+            } else {
+                catalogue = nil
+                selected = nil
             }
-            let sampleSet = unavailable.isEmpty ? readableSet : Set(sampleFields)
-            var fields = sampleFields
-            // The default tree visits passive descendants. An exact property
-            // query or the independently resolved focused object keeps its range.
-            let deferStaticTextRange = textContent && includeIdentity
-            if deferStaticTextRange, catalogue?.declared?.contains(kAXSelectedTextRangeAttribute) == false {
-                fields.removeAll { $0 == kAXSelectedTextRangeAttribute }
-            }
-            let identityFields = includeIdentity ? catalogue.map {
-                AXIdentity.positionRequest(ElementIdentity.keys, declared: $0.declared)
-            } : nil
-            if let identity = identityFields {
-                fields += identity.keys.filter { !fields.contains($0) }
-            }
-            // These single-object links are read from the same live object as
-            // its geometry. Child order, arrays and continuations stay on the
-            // public relation reader. Prefetch never supplies an owner link.
-            let relationSlots = withinBudget == nil ? batchedRelations : []
+            let selection = selected ?? profile.select(catalogue, identity: includeIdentity)
+            let fields = selection.fields, sampleSet = selection.sampled
+            let identityFields = selection.identity, deferStaticTextRange = selection.deferRange
+            // Every slot comes from this live object. Nonempty child pages
+            // and continuations still belong to the public relation reader.
+            let leaf = includeIdentity && leafRequests[element] != nil
+            let relationSlots = withinBudget == nil ? (leaf ? leafRelations : batchedRelations) : []
             var prefetched = [AXAttributeReader.Field]()
             if withinBudget == nil, let subtree {
                 var pid: pid_t = 0
@@ -551,7 +570,8 @@ import ApplicationServices
             if !prefetched.isEmpty, !liveFields.contains("AXRole") { liveFields.append("AXRole") }
             var batch = try AXAttributeReader.read(
                 element, fields: liveFields, batchOnlyFields: relationSlots, api: attributes,
-                deferStaticTextRange: deferStaticTextRange, withinBudget: canRead)
+                deferStaticTextRange: deferStaticTextRange, packet: selected == nil ? nil : peer?.attributes,
+                withinBudget: canRead)
             if !prefetched.isEmpty, let subtree {
                 let identity = Self.sampledIdentity(batch).value
                 let role = identity?.values["AXRole"]
@@ -593,8 +613,14 @@ import ApplicationServices
                     }
                 }
             }
+            // All getters in a packet addressed this very proxy, with its
+            // live declarations. A geometry/value change since the previous
+            // observation does not invalidate this collection's own result.
+            let consumed = peer?.attributes.map { $0.raw === batch.raw } == true
+            if consumed { RequestDiagnostics.metrics?.count(.readPeerBatch) }
             return Acquisition(
-                catalogue: catalogue, unavailable: unavailable, sampleFields: sampleSet, batch: batch,
+                catalogue: catalogue, unavailable: selection.unavailable, sampleFields: sampleSet, batch: batch,
+                metadata: consumed ? peer : nil,
                 prefetched: prefetched, identity: identity, identityConflict: identityConflict)
         }
         func sample(
@@ -676,7 +702,32 @@ import ApplicationServices
                     RequestDiagnostics.metrics?.count(.readBatchedSingleRelations)
                 }
             }
+            if let hint = leafRequests[target.element], target.role == hint, let slot = batch.fields.last,
+                slot.name == kAXChildrenAttribute
+            {
+                liveChildren[nodeID] = slot
+            }
+            var verified: NativeFieldRefresh.Row?
+            if withinBudget == nil, nodeID != ref, refresh != nil, acquisition.prefetched.isEmpty, status == .success,
+                let raw, CFArrayGetCount(raw) == keys.count
+            {
+                verified = refresh?.sample(
+                    nodeID, index: nodes.count, fields: batch.fields, selected: acquisition.sampleFields,
+                    remaining: 8 * 1024 * 1024 - previewBytes)
+                if let verified {
+                    values = verified.values
+                    missing.merge(verified.statuses) { _, current in current }
+                    nativeReads = verified.reads
+                    RequestDiagnostics.metrics?.count(verified.partial ? .readPartialFieldRow : .readVerifiedFieldRow)
+                } else {
+                    RequestDiagnostics.metrics?.count(.readMaterializedFieldRow)
+                }
+            }
+            let metadata = acquisition.metadata
             for field in batch.fields + acquisition.prefetched {
+                if let verified, field.batchIndex != nil, !verified.partial || verified.reads[field.name] != nil {
+                    continue
+                }
                 let name = field.name
                 guard acquisition.sampleFields.contains(name) else { continue }
                 if let position = field.batchIndex {
@@ -722,7 +773,13 @@ import ApplicationServices
                     continue
                 }
                 var writable = DarwinBoolean(false)
-                let status = AXUIElementIsAttributeSettable(target.element, attribute as CFString, &writable)
+                let status: AXError
+                if let current = metadata?.writable[attribute] {
+                    writable = DarwinBoolean(current)
+                    status = .success
+                } else {
+                    status = AXUIElementIsAttributeSettable(target.element, attribute as CFString, &writable)
+                }
                 nativeReads[name] = .record([
                     "api": "AXUIElementIsAttributeSettable",
                     "details": NativeObservationEncoding.details([
@@ -768,11 +825,13 @@ import ApplicationServices
                 try AXActionCatalogue.collect(
                     detail: actionDetail, withinBudget: canRead,
                     names: {
+                        if let names = metadata?.names { return (.success, names) }
                         var names: CFArray?
                         let status = AXUIElementCopyActionNames(target.element, &names)
                         return (status, names)
                     },
                     description: { name in
+                        if let value = metadata?.descriptions[name] { return (.success, value) }
                         var value: CFString?
                         let status = AXUIElementCopyActionDescription(target.element, name as CFString, &value)
                         return (status, value)
@@ -795,7 +854,7 @@ import ApplicationServices
                 values: values, statuses: missing, actions: actionRead.facts,
                 extra: nativeProperties,
                 read: .batch(fields: keys, status: status.rawValue, queried: canReadFields),
-                nativeReads: nativeReads))
+                    nativeReads: nativeReads, nativeValues: verified?.nativeValues ?? [:]))
 
             return relationFailures
         }
@@ -982,6 +1041,8 @@ import ApplicationServices
                         try relationReader.read(
                             target.element, source: nodeID, property: property, limit: limit, cursor: page?.cursor,
                             liveBatchValue: liveRelations[nodeID]?[property],
+                            liveChildren: property == kAXChildrenAttribute
+                                ? liveChildren.removeValue(forKey: nodeID) : nil,
                             withinBudget: { try reading(target.element) })
                     }
                 } catch let error as DriverError where error.code == .snapshotExpired {
@@ -1006,7 +1067,17 @@ import ApplicationServices
                     }
                     var unresolved: String?
                     var hasDeferredCells = false
+                    // Only independently reached controls of an ordinary
+                    // child page can share a read group. Keep table visibility,
+                    // relation pages and result-row settling on their own path.
+                    let peersAllowed =
+                        wholeWindow && branchDeadline == nil && subtree == nil && property == kAXChildrenAttribute
+                        && ![kAXRowRole, kAXColumnRole, kAXTableRole, kAXOutlineRole].contains(target.role)
+                        && page.issue == nil && page.targets.count >= 3 && !leafRequests.isEmpty
+                    var peers = AXPeerRead.Page()
+                    var position = page.targets.startIndex
                     let registration = try relationReader.register(page) { element in
+                        defer { position += 1 }
                         guard try reading() else { return .stop }
                         if let branchDeadline {
                             guard let path = try NativeWindowContentBranch.path(
@@ -1029,7 +1100,17 @@ import ApplicationServices
                             hasDeferredCells = true
                             return .unavailable
                         }
-                        let acquisition = try acquire(element, includeIdentity: true)
+                        var peer: AXPeerRead.Packet?
+                        if peersAllowed, let peerQuery {
+                            peer = try NativeMetrics.measureDiagnostic(.readPeerQueries) {
+                                try peers.take(
+                                    position, from: page.targets, until: deadline, demand: peerDemand,
+                                    eligible: { candidate in
+                                        leafRequests[candidate] != nil && known[key(candidate)] == nil
+                                    }, query: peerQuery)
+                            }
+                        }
+                        let acquisition = try acquire(element, includeIdentity: true, peer: peer)
                         if acquisition.identityConflict {
                             unresolved = "native identity samples disagreed before registration"
                             return .stop
@@ -1440,7 +1521,9 @@ import ApplicationServices
                 return try finish(change, until: min(until, deadline), fromDeferredRead: true)
             })
         }
-        return try finish(actionChange, until: deadline)
+        let result = try finish(actionChange, until: deadline)
+        if wholeWindow { fieldBaseline = refresh?.finish(window: result) }
+        return result
     }
 
     func relation(

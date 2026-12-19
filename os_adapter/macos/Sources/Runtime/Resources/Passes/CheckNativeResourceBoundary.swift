@@ -14,6 +14,11 @@ import ApplicationServices
             try popup.requireCurrent(initial)
             return initial
         }
+        if mode == "write", !resolved.visual, !resolved.installation, !resolved.discovery,
+            try access.scopes.confirmsResourceRoot(initial)
+        {
+            return initial
+        }
         return resolved.installation
             ? try access.directory.installation(initial).wire
             : resolved.discovery

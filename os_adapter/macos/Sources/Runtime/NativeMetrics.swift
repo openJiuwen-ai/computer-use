@@ -23,6 +23,7 @@ import Foundation
         case capturePermissionPreflight, captureStartupScope, captureTargetResolution, captureDocumentIdentity
         case captureWindowHint, captureRetryScope
         case readCatalogue, readAttributes, readIdentityFallback, readSubtreePrefetch, readRelations, readActions
+        case readPeerQueries
         case inputQueryResolution, inputRouteSampling, inputContractRegistration, inputContextEncoding
     }
     enum Counter: String {
@@ -32,7 +33,8 @@ import Foundation
         case ocrRecognition, ocrTimeout, ocrJoined, ocrReuse, ocrBudgetExhausted
         case ocrInitialRecognition, ocrVisionStarted, ocrQueueTimeout
         case editorForwardOnlyLink, editorHandoff, collectionEditorHandoff, capabilityQuery
-        case readPrefetchedRow, readBatchedSingleRelations
+        case readPrefetchedRow, readBatchedSingleRelations, readBatchedEmptyChildren
+        case readVerifiedFieldRow, readPartialFieldRow, readMaterializedFieldRow, readPeerBatch
         case hostedPointerSearch, hostedPointerRead
     }
     struct Interval {

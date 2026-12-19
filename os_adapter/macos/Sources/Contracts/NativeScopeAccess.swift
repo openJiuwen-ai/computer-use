@@ -26,7 +26,7 @@ import ApplicationServices
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)?
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input?
     func heldDragBoundary(_ scope: NativeDragSession.Scope) -> (@MainActor () throws -> Void)?
-    func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow?
+    func fixedInputWindow(_ source: NativeUnitTarget) throws -> NativeFixedInputWindow?
     func checkWindowCloseControl(original: [String: Any], target: [String: Any], recoverable: Bool) throws
     func inputBinding(_ raw: Any?, input: Bool, addressedAction: Bool) throws -> NativeInputBinding
     func presentedPopupPress(_ raw: Any?) throws -> NativePresentedPopupPress?
@@ -49,7 +49,7 @@ extension NativeScopeAccess {
     func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)? { nil }
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)? { nil }
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input? { nil }
-    func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow? { nil }
+    func fixedInputWindow(_ source: NativeUnitTarget) throws -> NativeFixedInputWindow? { nil }
     func checkWindowCloseControl(original: [String: Any], target: [String: Any], recoverable: Bool) throws {
         throw DriverError("the original window close relation cannot be rechecked", code: .observationIncomplete)
     }

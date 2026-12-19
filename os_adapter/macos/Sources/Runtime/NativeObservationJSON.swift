@@ -9,6 +9,7 @@ import Foundation
 struct NativeObservationJSON {
     typealias Record = [String: Any]
     private var bytes: [UInt8]
+    private(set) var nodeRanges = [Range<Int>]()
     private var doubleTokens = [UInt64: Data]()
     private var readFragments = [ObjectIdentifier: Data]()
     private var batchIssueFragments = [ObjectIdentifier: Data]()
@@ -45,7 +46,9 @@ struct NativeObservationJSON {
         literal(",\"nodes\":[")
         for (index, node) in observation.nodes.enumerated() {
             if index != 0 { bytes.append(44) }
+            let start = bytes.count
             try appendNode(node)
+            if observation.observationBase != nil { nodeRanges.append(start..<bytes.count) }
         }
         literal("],\"platform\":\"macos\",\"read\":")
         try append(observation.read)

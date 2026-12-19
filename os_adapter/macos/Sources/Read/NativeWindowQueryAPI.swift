@@ -20,6 +20,18 @@ import ApplicationServices
     }
 }
 
+/// At most one discovery budget of previous leaf controls. Avoid asking
+/// for an unbounded AXChildren value on lists, groups and other containers.
+/// No earlier relation, role or identity is evidence for the next boundary.
+struct NativeWindowLeafHints {
+    static let controls: Set<String> = [
+        kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXStaticTextRole, kAXTextFieldRole, kAXImageRole,
+        kAXSliderRole
+    ]
+    var process: NativeProcessIdentity?
+    var roles = [AXUIElement: String]()
+}
+
 /// The existing collector's native query adapters. Tests replace these leaf
 /// calls, not the collector, input-scope policy, or delivery loop.
 @MainActor struct NativeWindowQueryAPI {
@@ -80,6 +92,7 @@ import ApplicationServices
     }
     var attribute: (AXUIElement, String) -> CFTypeRef?
     var batch: ((AXUIElement, [String]) -> (AXError, CFArray?))? = nil
+    var peerQuery: AXPeerRead.Query? = nil
     var configureMessaging: (AXUIElement, Float) -> AXError = AXMessaging.configure
     var read: (AXUIElement, String) -> AXRead<CFTypeRef> = { AXAccess.read($0, $1) }
     var element: (AXUIElement, String) -> AXUIElement? = { AXAccess.element($0, $1) }

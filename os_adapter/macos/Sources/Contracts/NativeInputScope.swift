@@ -67,6 +67,14 @@ enum NativeUnitTarget {
     case image(NativeCapture.InputScope)
     case live([String: Any])
 
+    var wire: [String: Any] {
+        switch self {
+        case .sampled(let scope): return scope.wire
+        case .image(let scope): return scope.entry.binding
+        case .live(let wire): return wire
+        }
+    }
+
     @MainActor func resolve(_ query: ([String: Any]) throws -> NativeInputScope) throws -> NativeInputScope {
         switch self {
         case .sampled(let scope): return scope

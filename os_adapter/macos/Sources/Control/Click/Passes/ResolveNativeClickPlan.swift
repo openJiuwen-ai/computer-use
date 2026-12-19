@@ -142,7 +142,7 @@ import ApplicationServices
         if offer.actionRequirement == .windowCloseButton || offer == .presentedPopupPress { return plan }
         if case .action(let node, let name, _) = target, name == kAXPressAction || name == kAXShowMenuAction {
             let facts = try access.objects.nativeActionFacts(node).resolvingDocument {
-                try access.scopes.fixedInputWindow(command.target)
+                try access.scopes.fixedInputWindow(resolved.binding.unit)
             }
             plan.qtPopupOpener = facts.qtPopupOpener.flatMap { $0.applies(action: name) ? $0 : nil }
             if name == kAXPressAction {

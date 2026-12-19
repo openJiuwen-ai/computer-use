@@ -103,7 +103,8 @@ import ApplicationServices
 
     func read(
         _ element: AXUIElement, source: String, property: String, limit: Int, cursor: String? = nil,
-        liveBatchValue: AXRead<AXUIElement>? = nil, preferPeerLength: Bool = false,
+        liveBatchValue: AXRead<AXUIElement>? = nil, liveChildren: AXAttributeReader.Field? = nil,
+        preferPeerLength: Bool = false,
         withinBudget: () throws -> Bool = { true }
     ) throws -> Result {
         let selected = try pages.select(cursor, source: source, property: property)
@@ -147,6 +148,16 @@ import ApplicationServices
                 nativeAPI: "AXUIElementCopyAttributeValue", note: note)
         }
         guard try withinBudget() else { return timedOut() }
+        // A current, typed empty child list is complete on its own.
+        // Even noValue can coexist with a usable count. Populated lists
+        // retain the normal range and consistency checks, including cursors.
+        if let slot = liveChildren, cursor == nil, property == kAXChildrenAttribute, slot.name == property,
+            slot.batchIndex != nil, slot.status == .success, !slot.timedOut, let raw = slot.value,
+            CFGetTypeID(raw) == CFArrayGetTypeID(), CFArrayGetCount(unsafeDowncast(raw, to: CFArray.self)) == 0
+        {
+            RequestDiagnostics.metrics?.count(.readBatchedEmptyChildren)
+            return try page([], total: 0, array: true, nativeAPI: "AXUIElementCopyMultipleAttributeValues")
+        }
         if let liveBatchValue, cursor == nil, Self.singleProperties.contains(property) {
             let api = "AXUIElementCopyMultipleAttributeValues"
             switch liveBatchValue {

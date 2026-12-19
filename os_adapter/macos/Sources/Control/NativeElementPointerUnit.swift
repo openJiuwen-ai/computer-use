@@ -1962,7 +1962,7 @@ enum NativeAnchoredWheelHit {
             confirmedService: selected.serviceRecipient, continueSecondClick: continueSecondClick,
             refreshReleasedHit: refreshReleasedHit, bufferedSecondPress: bufferedSecondPress,
             clickPreparation: clickPreparation, willPostPointerPreparation: willPostPointerPreparation,
-            liveWheelGeometry: refreshWheel, checkPositionedElement: checkPositionedPoint,
+            liveWheelGeometry: refreshWheel, elementPoint: .init(refresh: checkPositionedPoint),
             clickRead: clickRead, onPairedGestureDelivered: onPairedGestureDelivered)
     }
 }

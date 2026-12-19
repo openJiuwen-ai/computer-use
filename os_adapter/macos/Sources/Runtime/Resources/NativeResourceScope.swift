@@ -14,7 +14,7 @@ import ApplicationServices
         // resolving the live receiver and modal graph.
         if begin.mode == "write", resolved.windowScope, !begin.intent.globalInput, begin.intent.kind == "key",
             let key = begin.intent.parameters["key"] as? String, !key.contains("+"),
-            let retained = try access.scopes.retainedKeyWindow(begin.value["target"]),
+            let retained = try access.scopes.retainedRootTarget(begin.value["target"]),
             let scope = retained["surface"] as? String
         {
             try access.directory.prepareWindowKeyProvider(scope)
