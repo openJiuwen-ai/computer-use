@@ -26,6 +26,8 @@ import ApplicationServices
     private let window: @MainActor (pid_t) -> NativeForegroundWindow?
     private let watchActivation: Bool
     private var activationObserver: NSObjectProtocol?
+    /// Armed only while the writer still owns its post-click observation.
+    var onTargetActivation: (@MainActor () -> Void)?
     private var targets = Set<NativeProcessIdentity>()
     private var target: NativeProcessIdentity?
     private var touched = false
@@ -34,7 +36,8 @@ import ApplicationServices
     // An activation and a subsequent takeover can both happen during one
     // helper call. Only observations newer than that attempt count.
     private var originalForegroundObservations: UInt = 0
-    private(set) var localFocusPost: (process: NativeProcessIdentity, uptime: TimeInterval)?
+    private(set) var localFocusPost: (process: NativeProcessIdentity, settleUntil: TimeInterval)?
+    private(set) var unconfirmedActivityReturn: NativeProcessIdentity?
     private var inputStarted = false
     var commandOrder: NativeCommandWindowOrder?
     private var ownershipLost = false
@@ -127,16 +130,35 @@ import ApplicationServices
         guard touched, let original else { return }
         if identity == original {
             originalForegroundObservations &+= 1
+            unconfirmedActivityReturn = nil
             return
         }
         if targets.contains(identity) {
             observeForeground(identity.pid)
+            if identity == target, !ownershipLost { onTargetActivation?() }
         } else { ownershipLost = true }
     }
 
     func recordLocalFocusPost(to process: NativeProcessIdentity?) {
         guard let process, let original, original != process else { return }
-        localFocusPost = (process, ProcessInfo.processInfo.systemUptime)
+        // A subsequent title press must not shorten an observed cold
+        // transition or add a second full delay to that preparation.
+        let previous = localFocusPost?.process == process ? localFocusPost?.settleUntil : nil
+        localFocusPost = (process, max(previous ?? 0, ProcessInfo.processInfo.systemUptime + 0.06))
+    }
+
+    /// Anchor one shared interval to the actual cold transition. A recipient
+    /// can defer ordering a window until its next presentation completes.
+    func observedLocalActivation(of process: NativeProcessIdentity) {
+        guard localFocusPost?.process == process else { return }
+        localFocusPost?.settleUntil = ProcessInfo.processInfo.systemUptime + 0.25
+    }
+
+    /// A pending handback is a fact about the user's app, not the
+    /// addressed receiver. Keep the next phase from issuing it again.
+    func recordUnconfirmedActivityReturn(from process: NativeProcessIdentity) {
+        unconfirmedActivityReturn = process
+        if localFocusPost?.process == process { localFocusPost = nil }
     }
 
     /// Borrow an already acquired native-call observation. This only records
@@ -180,7 +202,10 @@ import ApplicationServices
         if foregroundObligation, let pid = current.foregroundPID, pid != original?.pid,
             !targets.contains(where: { $0.pid == pid }) { ownershipLost = true }
         let originalCurrent = original.map { process($0.pid) == $0 } ?? false
-        if originalCurrent, current.foregroundPID == original?.pid { originalForegroundObservations &+= 1 }
+        if originalCurrent, current.foregroundPID == original?.pid {
+            originalForegroundObservations &+= 1
+            unconfirmedActivityReturn = nil
+        }
         return .init(
             foregroundPID: current.foregroundPID,
             originalCurrent: originalCurrent,
@@ -221,6 +246,7 @@ import ApplicationServices
         if outcome == .restored {
             restored = true
             foregroundObligation = true
+            localFocusPost = nil
             retainedPresentation = nil
         }
         if outcome == .ownershipLost, foregroundObligation { ownershipLost = true }
@@ -229,6 +255,18 @@ import ApplicationServices
     /// Restoration concerns process ownership and the original operation
     /// deadline. An ended target Element/Window is not its receiving object.
     func checkRestoration() throws { try check() }
+
+    /// Preserve activity through our own return. This never causes an
+    /// activation request and grants no authority over a later user switch.
+    func activityForReturn(
+        for process: NativeProcessIdentity, input: NativeForegroundRestorationScope.InputState
+    ) -> NativeActivityHandback? {
+        guard !restored, !ownershipLost, sawTargetFront, hasForegroundObligation,
+              let original, original != process, target == process, retainedPresentation == nil,
+              input == .completed || input == .notDispatched && !inputStarted && localFocusPost?.process == process
+        else { return nil }
+        return NativeActivityHandback(borrower: process, activity: expectedActivity)
+    }
 
     func retainPresentation(_ probe: @escaping @MainActor () throws -> NativeForegroundResult.Presentation) {
         retainedPresentation = probe
@@ -278,6 +316,7 @@ import ApplicationServices
     }
 
     func stop() {
+        onTargetActivation = nil
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         activationObserver = nil
     }

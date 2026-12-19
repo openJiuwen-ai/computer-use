@@ -53,18 +53,26 @@ let scenario = args.dropFirst(3).first
 let lateForm = scenario == "late-form"
 let titleMode = lateForm ? nil : scenario
 let anchor = args[2] == "anchor"
+let warmTitle = !anchor && titleMode?.hasPrefix("sibling-") == true
 let sibling = root.deletingLastPathComponent().appendingPathComponent(anchor ? "target" : "anchor")
     .appendingPathComponent("WorkspaceHandoffProbe.app").standardizedFileURL
 let visit = root.deletingLastPathComponent().appendingPathComponent("title-visit")
 var original: NSRunningApplication?
-var visited = false, resumed = false
+var visited = false, returnedToAnchor = false
+func deliveryState() -> [String: Any] {
+    ["active": app.isActive, "frontPID": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1]
+}
 final class ProbeWindow: NSWindow {
     var contentDowns = 0, titleDowns = 0, replacementActions = 0
+    var contentDelivery = [[String: Any]]()
     @objc func pressedReplacement(_ sender: NSButton) { replacementActions += 1 }
     override func sendEvent(_ event: NSEvent) {
+        if titleMode == "sibling-key", event.type == .keyDown { contentDelivery.append(deliveryState()) }
         if titleMode != nil, event.type == .leftMouseDown, let content = contentView {
-            if event.locationInWindow.y < content.bounds.maxY { contentDowns += 1 }
-            else {
+            if event.locationInWindow.y < content.bounds.maxY {
+                contentDelivery.append(deliveryState())
+                contentDowns += 1
+            } else {
                 titleDowns += 1
                 if !anchor, titleDowns == 1, let front = NSWorkspace.shared.frontmostApplication,
                    front.bundleURL?.standardizedFileURL == sibling {
@@ -118,33 +126,33 @@ table.dataSource = table
 table.delegate = table
 table.reloadData()
 window.contentView?.addSubview(table)
+let entry = NSTextField(frame: NSRect(x: 10, y: 2, width: 240, height: 26))
 if titleMode != nil, !anchor {
-    window.initialFirstResponder = table
+    if titleMode == "sibling-key" {
+        window.contentView?.addSubview(entry)
+        window.initialFirstResponder = entry
+    } else {
+        window.initialFirstResponder = table
+    }
     _ = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                          object: nil, queue: .main) { notification in
         guard let original, let next = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         else { return }
-        if next.processIdentifier == getpid() { visited = true; app.yieldActivation(to: original) }
-    }
-    _ = center.addObserver(forName: NSApplication.didResignActiveNotification, object: app, queue: .main) { _ in
-        DispatchQueue.main.async {
-            guard visited, !resumed, let original,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == original.processIdentifier else { return }
-            // Both arms retain local activity; only the content under the bound point differs.
-            if titleMode == "replace" {
-                replacement.title = "Replacement receiver"
-                replacement.target = window
-                replacement.action = #selector(ProbeWindow.pressedReplacement(_:))
-                window.contentView?.replaceSubview(table, with: replacement)
-                window.makeFirstResponder(replacement)
-            }
-            if let event = NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-                subtype: NSEvent.EventSubtype.applicationActivated.rawValue, data1: 0, data2: 0) {
-                app.sendEvent(event)
-                window.makeKey()
-                resumed = true
-            }
+        if next.processIdentifier == getpid() {
+            visited = true
+            app.yieldActivation(to: original)
+            return
+        }
+        // Use the real workspace return so the fixture also exercises
+        // replacement when local activity was continuous. Never repair it here.
+        guard visited, !returnedToAnchor, next.processIdentifier == original.processIdentifier else { return }
+        returnedToAnchor = true
+        if titleMode == "replace" || titleMode == "sibling-replace" {
+            replacement.title = "Replacement receiver"
+            replacement.target = window
+            replacement.action = #selector(ProbeWindow.pressedReplacement(_:))
+            window.contentView?.replaceSubview(table, with: replacement)
+            window.makeFirstResponder(replacement)
         }
     }
 }
@@ -174,7 +182,11 @@ final class LateFormOpener: NSView {
         }
     }
     private func record(_ kind: String, _ event: NSEvent) {
-        inputs.append(["event": kind, "window": event.windowNumber, "time": Date().timeIntervalSince1970])
+        var input = deliveryState()
+        input["event"] = kind
+        input["window"] = event.windowNumber
+        input["time"] = Date().timeIntervalSince1970
+        inputs.append(input)
     }
 }
 let opener = lateForm ? LateFormOpener(frame: window.contentView!.bounds) : nil
@@ -186,6 +198,16 @@ if let opener {
     window.contentView = opener
 }
 window.orderBack(nil)
+// The first real SDK key prepares this sibling. Switching back to the
+// original document must work without another application notification.
+let siblingField = NSTextField(frame: NSRect(x: 10, y: 55, width: 180, height: 26))
+let siblingWindow: NSWindow? = warmTitle ? NSWindow(
+    contentRect: NSRect(x: 70, y: 530, width: 306, height: 128),
+    styleMask: [.titled, .closable], backing: .buffered, defer: false) : nil
+siblingWindow?.title = "CUA Second document"
+siblingWindow?.contentView?.addSubview(siblingField)
+siblingWindow?.initialFirstResponder = siblingField
+siblingWindow?.orderFront(nil)
 let expiry = Date().addingTimeInterval(100)
 let timer = Timer(timeInterval: titleMode != nil && anchor ? 0.004 : 0.025, repeats: true) { _ in
     if titleMode != nil, anchor, let text = try? String(contentsOf: visit, encoding: .utf8) {
@@ -202,7 +224,13 @@ let timer = Timer(timeInterval: titleMode != nil && anchor ? 0.004 : 0.025, repe
         "front": NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(), "active": app.isActive,
         "key": window.isKeyWindow, "selected": table.selectedRow, "downs": table.downs, "selections": table.selections,
         "notifications": notifications, "contentDowns": window.contentDowns, "titleDowns": window.titleDowns,
-        "resumed": resumed, "replacement": replacement.window === window, "replacementActions": window.replacementActions]
+        "returnedToAnchor": returnedToAnchor, "contentDelivery": window.contentDelivery,
+        "replacement": replacement.window === window, "replacementActions": window.replacementActions]
+    if let siblingWindow {
+        state["siblingKey"] = siblingWindow.isKeyWindow
+        state["siblingText"] = siblingField.stringValue
+        state["originalText"] = entry.stringValue
+    }
     if let opener {
         state["businessEvents"] = opener.inputs
         state["resultWindow"] = opener.resultWindow?.windowNumber

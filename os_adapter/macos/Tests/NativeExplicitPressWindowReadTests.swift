@@ -885,10 +885,11 @@ extension NativeExplicitPressWindowReadTests {
     /// The sender, local foreground and provider failures are substitutes. The
     /// decision about sending and the write pipeline are the production code.
     private final class WriteActivity: NativeApplicationContextInput {
-        enum State: CaseIterable { case background, unavailable, providerGone, foreground, shortBudget }
+        enum State: CaseIterable { case background, noReply, unavailable, providerGone, foreground, shortBudget }
         let state: State
         private(set) var requests: [NativeApplicationContextUnit.Requirement] = []
         private(set) var posts = 0
+        private(set) var waits = 0
 
         init(_ state: State) { self.state = state }
 
@@ -901,10 +902,14 @@ extension NativeExplicitPressWindowReadTests {
             if state == .providerGone { throw DriverError("local activity host unavailable", code: .inputUnavailable) }
             return try await NativeApplicationContextUnit.prepare(
                 pid: 71, requirement: requirement,
-                sample: { .init(foregroundPID: self.state == .foreground ? 71 : 73, reportedActive: false) },
-                alreadyPosted: { _ in self.posts > 0 }, make: { _ in self.state == .unavailable ? nil : CGEvent(source: nil) },
+                sample: {
+                    let active: Bool? = self.state == .noReply && self.posts > 0 ? nil : self.waits > 0
+                    return .init(foregroundPID: self.state == .foreground ? 71 : 73, reportedActive: active)
+                }, alreadyPosted: {
+                    NativeApplicationContextUnit.reusePost(self.posts > 0 ? .process : nil, active: $0)
+                }, make: { _ in self.state == .unavailable ? nil : CGEvent(source: nil) },
                 post: { _, _ in self.posts += 1 }, check: check, onPreparation: onPreparation,
-                onNativePreparation: onNativePreparation, wait: { XCTFail("optional activity delayed the first AX write") })
+                onNativePreparation: onNativePreparation, wait: { _ in self.waits += 1 })
         }
     }
 
@@ -1027,7 +1032,8 @@ extension NativeExplicitPressWindowReadTests {
                 }
                 XCTAssertEqual(received, order, "The two windows of one host must keep their own selected element")
                 XCTAssertEqual(activity.requests, state == .shortBudget ? [] : [.objectWrite, .objectWrite])
-                XCTAssertEqual(activity.posts, state == .background ? 1 : 0)
+                XCTAssertEqual(activity.posts, state == .background || state == .noReply ? 1 : 0)
+                XCTAssertEqual(activity.waits, state == .background ? 1 : 0)
             }
         }
     }

@@ -228,7 +228,8 @@ enum NativePointerDeliveryPolicy {
     }
 
     var clickApplicationContext: NativeApplicationContextUnit {
-        var context = NativeApplicationContextUnit(application: application, commandWindow: window.id)
+        var context = NativeApplicationContextUnit(
+            application: application, commandWindow: window.id, use: pointerRequirement == .addressedWindow ? .addressedPointer : .ordinary)
         if let capturedImage {
             context.allowsObjectPost = {
                 try NativePointerRecipient.withdrawnClickSurface(

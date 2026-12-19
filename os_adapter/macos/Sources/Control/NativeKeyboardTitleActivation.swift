@@ -8,11 +8,13 @@ import Foundation
     enum PreviousKey {
         case local(CGWindowID)
         case pointerWindow(CGWindowID)
+        case noKeyWindow
         case hosted(NativeHostedKeyboardFocus)
 
-        var id: CGWindowID {
+        var id: CGWindowID? {
             switch self {
             case .local(let id), .pointerWindow(let id): return id
+            case .noKeyWindow: return nil
             case .hosted(let focus): return focus.window.id
             }
         }
@@ -223,6 +225,57 @@ import Foundation
         else { return nil }
         try RequestDiagnostics.checkCancellation()
         return editor
+    }
+
+    /// A dismissed dialog can leave a locally active application without
+    /// any key window. An AX timeout or a different document is insufficient
+    /// evidence for an additional title press.
+    static func keylessPoint(
+        element: AXUIElement, window: WindowGeometry.WindowMapping, contentPoint: CGPoint
+    ) throws -> CGPoint? {
+        let root = AXUIElementCreateApplication(window.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.035) == .success,
+            AXAccess.read(root, kAXFrontmostAttribute).value as? Bool == true,
+            case .unavailable(.noValue) = AXAccess.read(root, kAXFocusedWindowAttribute),
+            let main = AXAccess.element(root, kAXMainWindowAttribute), CFEqual(main, element),
+            let receiver = AXAccess.element(root, kAXFocusedUIElementAttribute),
+            BackgroundEvents.nativeWindowID(receiver) == window.id else { return nil }
+        let query = Query()
+        if query.element(element, kAXTitleUIElementAttribute) != nil {
+            return try point(element: element, window: window, contentPoint: contentPoint, query: query)
+        }
+        return try windowFramePoint(element: element, window: window, contentPoint: contentPoint, query: query)
+    }
+
+    /// With a custom title bar, only the bare window frame above the
+    /// standard buttons can qualify. Never click the web or group content
+    /// behind it, a caption control or a sibling sharing the same location.
+    static func windowFramePoint(
+        element: AXUIElement, window: WindowGeometry.WindowMapping, contentPoint: CGPoint, query: Query
+    ) throws -> CGPoint? {
+        let frame = window.frame
+        guard window.id != 0, query.pid(element) == window.pid, query.nativeWindowID(element) == window.id,
+            query.string(element, kAXRoleAttribute) == kAXWindowRole,
+            query.string(element, kAXSubroleAttribute) == kAXStandardWindowSubrole,
+            frame.contains(contentPoint), let content = query.hit(contentPoint, window.pid),
+            !CFEqual(content, element), query.nativeWindowID(content) == window.id else { return nil }
+        func button(_ key: String, _ role: String) -> CGRect? {
+            guard let control = query.element(element, key), query.pid(control) == window.pid,
+                query.string(control, kAXRoleAttribute) == kAXButtonRole, query.string(control, kAXSubroleAttribute) == role,
+                let bounds = query.frame(control), !bounds.isEmpty, frame.contains(bounds) else { return nil }
+            return bounds
+        }
+        guard let close = button(kAXCloseButtonAttribute, kAXCloseButtonSubrole),
+            let minimize = button(kAXMinimizeButtonAttribute, kAXMinimizeButtonSubrole),
+            close.minY == minimize.minY, close.maxY == minimize.maxY, !close.intersects(minimize),
+            close.maxY < frame.midY, contentPoint.y > close.maxY, close.minY > frame.minY
+        else { return nil }
+        let point = CGPoint(x: frame.midX, y: (frame.minY + close.minY) / 2)
+        for x in [point.x - close.width / 2, point.x + close.width / 2, point.x] {
+            try RequestDiagnostics.checkCancellation()
+            guard let hit = query.hit(CGPoint(x: x, y: point.y), window.pid), CFEqual(hit, element) else { return nil }
+        }
+        return point
     }
 
     static func point(

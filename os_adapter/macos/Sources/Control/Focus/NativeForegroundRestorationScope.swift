@@ -71,7 +71,12 @@ import ApplicationServices
         if effect.phase == .willSend {
             touched = true
             responsibility.recordPotentialForegroundEffect(target: target)
-            if effect.kind == .focusNotification { responsibility.recordLocalFocusPost(to: target) }
+            switch effect.kind {
+            case .focusNotification, .passiveTitle, .receiverFocus, .windowSelection:
+                responsibility.recordLocalFocusPost(to: target)
+            case .foregroundActivation, .menuContext, .viewport:
+                break
+            }
         }
     }
 
@@ -135,13 +140,49 @@ import ApplicationServices
         else { throw NativePreparationUnavailable(description: "local window selection lost the keyboard context") }
     }
 
-    private var directedBackgroundClick = false
-    var canFinishAfterObservation: Bool { directedBackgroundClick && inputState() == .completed }
+    enum DirectedInput {
+        case write
+        case click(window: CGWindowID? = nil)
+        case dialogPress(CGWindowID)
+    }
+
+    private var directedInput: DirectedInput?
+    private var directedWindow: CGWindowID? {
+        switch directedInput {
+        case .click(let window): return window
+        case .dialogPress(let window): return window
+        case .write, nil: return nil
+        }
+    }
+    private var releasedAt: TimeInterval?
+    private var originalAtRelease = false
+    var canFinishAfterObservation: Bool {
+        switch directedInput {
+        case .click, .dialogPress: return inputState() == .completed
+        case .write, nil: return false
+        }
+    }
+
+    /// WindowServer may publish the click's result after execute returns.
+    /// A notification alone never proves a switch or grants restitution.
+    var needsReturnDuringObservation: Bool {
+        guard originalAtRelease, let target, responsibility.retainedPresentation == nil else { return false }
+        return responsibility.foregroundAfterLocalPost() == target.pid
+    }
 
     /// Re-sample the same click's original desktop at the end of its caller's
     /// observation. Keep the original opener and pre-input window catalogue.
     func finishAfterObservation(receipt: NativeExecutionReceipt) async throws {
         try await NativeForegroundResponsibility.$current.withValue(responsibility) {
+            if let original, let target, let directedWindow, let releasedAt,
+                beforeInputWindows?.contains(directedWindow) == true,
+                !responsibility.hasForegroundObligation, responsibility.retainedPresentation == nil {
+                try await NativeMenuPresentationSettlement.afterWithdrawal(
+                    window: directedWindow, released: releasedAt, deadline: RequestDiagnostics.deadline ?? .infinity,
+                    visible: { visibleWindows(target.pid, servicePID) },
+                    stillOriginal: { responsibility.foregroundAfterLocalPost() == original.pid },
+                    check: responsibility.checkRestoration)
+            }
             let tail = NativeForegroundRestorationScope(
                 target: target, onPreparation: receipt.recordPreparation, onCleanupUnknown: receipt.recordCleanupUnknown,
                 afterInput: true, inputState: { .completed }, presentation: presentation, visibleWindows: visibleWindows)
@@ -153,14 +194,16 @@ import ApplicationServices
         }
     }
 
-    func willDispatchInput(preparedServicePID: pid_t? = nil, observeDirectedClick: Bool = false) {
+    func willDispatchInput(preparedServicePID: pid_t? = nil, directed: DirectedInput? = nil) {
         guard afterInput, !finished, let target else { return }
-        if observeDirectedClick {
-            // A plain down/up can cause the application itself to activate
-            // asynchronously without any SDK focus preparation.
+        if let directed {
+            // An already active recipient can request the actual foreground
+            // while handling a press or key, with no SDK preparation at all.
             responsibility.recordPotentialForegroundEffect(target: target)
-            directedBackgroundClick = original != nil && original != target
-            touched = touched || directedBackgroundClick
+            if let original, original != target {
+                directedInput = directed
+                touched = true
+            }
         }
         if let preparedServicePID {
             // A prepared service click can activate its presenter on down.
@@ -178,29 +221,33 @@ import ApplicationServices
         beforeInputWindows = visibleWindows(target.pid, servicePID)
     }
 
-    var shouldInspectBackgroundResult: Bool { directedBackgroundClick || hasLocalFocusPost || responsibility.hasForegroundObligation }
+    var shouldInspectBackgroundResult: Bool { directedInput != nil || hasLocalFocusPost || responsibility.hasForegroundObligation }
 
     private var hasLocalFocusPost: Bool {
         guard let target else { return false }
         return responsibility.localFocusPost?.process == target
     }
 
-    /// A notification can change the system foreground after its local PREPARE
-    /// returned. Examine only the cold post's short settling interval, then let
+    /// Changing local focus can change the system foreground
+    /// after preparation returned. Examine its settling interval, then let
     /// the selected mechanism revalidate its receiver before business input.
     func localPostNeedsReturnBeforeInput() async throws -> Bool {
         guard hasLocalFocusPost, let post = responsibility.localFocusPost,
               let original, let target,
               responsibility.retainedPresentation == nil else { return false }
-        let until = min(post.uptime + 0.06, (RequestDiagnostics.deadline ?? .infinity) - 0.1)
+        return try await observeForegroundChange(from: original.pid, until: post.settleUntil) == target.pid
+    }
+
+    private func observeForegroundChange(from pid: pid_t, until limit: TimeInterval) async throws -> pid_t? {
+        let until = min(limit, (RequestDiagnostics.deadline ?? .infinity) - NativeApplicationContextUnit.minimumWriteBudget)
         var front = responsibility.foregroundAfterLocalPost()
-        while front == original.pid,
+        while front == pid,
               ProcessInfo.processInfo.systemUptime + 0.006 < until {
             try responsibility.checkRestoration()
             try await Task.sleep(for: .milliseconds(5))
             front = responsibility.foregroundAfterLocalPost()
         }
-        return front == target.pid
+        return front
     }
 
     @discardableResult func returnBeforeBackgroundInput() async throws -> Bool {
@@ -346,6 +393,7 @@ import ApplicationServices
             return restored
         }
         finished = true
+        if canFinishAfterObservation { releasedAt = ProcessInfo.processInfo.systemUptime }
         defer { stopObserving() }
         guard touched || servicePID != nil || responsibility.hasForegroundObligation || hasLocalFocusPost else {
             recordOutcome(.notNeeded)
@@ -361,6 +409,12 @@ import ApplicationServices
             return false
         }
         if afterInput {
+            // A returning dialog press can hand focus back to the parent
+            // on the next event-loop turn. Catch that switch before the
+            // caller's (potentially much longer) postwrite read.
+            if case .dialogPress = directedInput, let releasedAt, responsibility.retainedPresentation == nil {
+                _ = try await observeForegroundChange(from: original.pid, until: releasedAt + 0.04)
+            }
             let current = state()
             if !current.originalCurrent || !current.targetCurrent {
                 recordOutcome(.unavailable)
@@ -372,6 +426,7 @@ import ApplicationServices
                 return false
             }
             if current.foregroundPID == original.pid && current.originalWindowCurrent {
+                originalAtRelease = canFinishAfterObservation
                 recordOutcome(.notNeeded)
                 return false
             }
@@ -469,11 +524,12 @@ import ApplicationServices
                 return false
             }
         }
-        let outcome = await Self.restore(
-            originalPID: original.pid, targetPID: target.pid, touched: touched || responsibility.hasForegroundObligation,
-            initialActivity: initialActivity, sample: state, check: responsibility.checkRestoration,
+        return try await settleReturn(original, target,
             activate: { [self] in
                 guard let application = NSRunningApplication(processIdentifier: original.pid) else { return false }
+                // A transient foreground can become a background-only process
+                // as soon as its window resigns. It cannot be activated again.
+                guard original == target || application.activationPolicy != .prohibited else { return false }
                 let background = BackgroundTarget(application)
                 guard background.capturedProcessIdentity == original else { return false }
                 let detail = restorationDetail
@@ -495,12 +551,19 @@ import ApplicationServices
                     }
                 }
                 defer { recovery?.stop() }
+                let handback = NativeInputAuthorization.globalInputRequested || !SyntheticFocusEvents.compatibilityEnabled ? nil :
+                    responsibility.activityForReturn(for: target, input: inputState())
                 let receipt = self.state().foregroundPID != original.pid ? try await ForegroundActivation.request(
-                    background, check: check, onCleanupUnknown: onCleanupUnknown) : nil
+                    background, check: check, onCleanupUnknown: onCleanupUnknown, handback: handback) : nil
                 // The activation adapter owns actual invoked/unknown evidence.
                 // A scope-level willSend before its ownership checks would
                 // leave a false pending click effect when the user takes over.
-                if receipt?.invoked == true { onPreparation(detail) }
+                if receipt?.invoked == true {
+                    onPreparation(detail)
+                    // The original may have withdrawn during the helper call.
+                    if original != target, application.activationPolicy == .prohibited,
+                       self.state().foregroundPID != original.pid { return false }
+                }
                 if receipt?.invoked == true, let originalWindow = responsibility.originalWindow {
                     let started = ProcessInfo.processInfo.systemUptime
                     let deadline = min(RequestDiagnostics.deadline ?? .infinity, started + 0.6)
@@ -540,8 +603,37 @@ import ApplicationServices
                 let windowInvoked = try responsibility.originalWindow?.restore(
                     application, check: check, onPreparation: onPreparation) ?? false
                 return receipt?.invoked == true || windowInvoked
-            }, wait: { try await Task.sleep(for: .milliseconds(25)) },
-            onUnsettled: { self.activationUnsettled = true })
+            }, wait: { try await Task.sleep(for: .milliseconds(25)) })
+    }
+
+    func settleReturn(
+        _ original: NativeProcessIdentity, _ target: NativeProcessIdentity,
+        activate: () async throws -> Bool, wait: () async throws -> Void
+    ) async throws -> Bool {
+        if responsibility.unconfirmedActivityReturn == target {
+            recordOutcome(.unknown)
+            return false
+        }
+        let progress = inputState()
+        let directedReturn = original != target && !NativeInputAuthorization.globalInputRequested
+            && !recoverOriginalActivation && (progress == .notDispatched && hasLocalFocusPost
+                || progress == .completed && afterInput)
+        var deadline = RequestDiagnostics.deadline
+        if directedReturn, progress == .notDispatched, let end = deadline {
+            let until = end - NativeApplicationContextUnit.minimumWriteBudget
+            guard until > ProcessInfo.processInfo.systemUptime else { return false }
+            deadline = until
+        }
+        let outcome = await RequestDiagnostics.$deadline.withValue(deadline) {
+            await Self.restore(
+                originalPID: original.pid, targetPID: target.pid, touched: touched || responsibility.hasForegroundObligation,
+                initialActivity: initialActivity, sample: state, check: responsibility.checkRestoration,
+                activate: activate, wait: wait,
+                onUnsettled: {
+                    if directedReturn { self.responsibility.recordUnconfirmedActivityReturn(from: target) }
+                    else { self.activationUnsettled = true }
+                })
+        }
         recordOutcome(outcome)
         restored = outcome == .restored
         try requireSettledActivation()
@@ -662,10 +754,10 @@ import ApplicationServices
         presentation: @escaping @MainActor () throws -> NativeForegroundResult.Presentation = { .absent },
         body: @MainActor () async throws -> T
     ) async throws -> T {
-        // A completed restitution cannot own a later local-activity request.
-        // Give that request its own scope so any actual activation is still
-        // returned and any unsettled return continues to block requested input.
-        if let current, !current.finished, current.target == target.capturedProcessIdentity, current.afterInput == afterInput {
+        // Even deferred pointer preparation must finish its own handback
+        // before input. The enclosing scope still owns effects of the pair.
+        if let current, !current.finished, current.target == target.capturedProcessIdentity,
+            current.afterInput == afterInput {
             return try await body()
         }
         let scope = NativeForegroundRestorationScope(

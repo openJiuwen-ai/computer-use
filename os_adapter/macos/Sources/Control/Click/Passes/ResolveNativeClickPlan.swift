@@ -163,6 +163,8 @@ import ApplicationServices
                 || plan.qtPopupOpener != nil
             {
                 plan.actionContext = try access.units.actionContextUnit(command.target, action: name)
+            } else if name == kAXPressAction, let dialog = facts.dialogContext {
+                plan.actionContext = dialog
             }
         }
         return plan

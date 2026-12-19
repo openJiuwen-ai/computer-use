@@ -68,6 +68,9 @@ import ApplicationServices
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
+        // A click may be unwinding its own helper independently of the
+        // in-flight read. Do not exit until that cancellation has settled.
+        for task in retained.values.compactMap(\.observedReturnTask) { await task.value }
         await drags.finish(reason: .connectionClosed)
         discardForegroundContinuation()
         state.pointer.stop()

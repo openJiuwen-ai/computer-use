@@ -101,10 +101,11 @@ import ApplicationServices
                             // The window can accept the pair even when its content consumes a cold first press.
                             // Activity can change the receiving window's initial pointer position.
                             preparePointerContext = {
-                                if try await NativeApplicationContextUnit.prepareObjectWrite(
-                                    context, op: plan.operation, receipt: receipt) == .posted {
-                                    _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
-                                }
+                                // This runs after the click pipeline's normal preparation
+                                // boundary. Settle its own foreground effects here, before
+                                // revalidating the recipient and positioning the pointer.
+                                try await NativeApplicationContextUnit.prepareObjectWrite(
+                                    context, op: plan.operation, receipt: receipt)
                             }
                         } else {
                             try await NativeApplicationContextUnit.prepareObjectWrite(context, op: plan.operation, receipt: receipt)
@@ -308,6 +309,24 @@ import ApplicationServices
         } else {
             preparedKey = false
             handoff = nil
+            if active == true, !preparation.needed, pointer.pointerRequirement == .addressedWindow,
+                !tracking, SyntheticFocusEvents.compatibilityEnabled,
+                NativeApplicationContextUnit.canPrepareObjectWrite(plan.operation) {
+                // Preserve application activity when the last modal took its
+                // key window away. This optional preparation never decides
+                // admission of the already addressed business click.
+                do {
+                    let outcome = try await NativeFocusPipeline.prepareKeyboardTitle(
+                        target, window: pointer.window, element: window, previousKeyWindow: .noKeyWindow,
+                        contentPoint: preparation.point, check: boundary.checkConditions,
+                        onPreparation: receipt.recordPreparation, onNonRepeatablePreparation: receipt.recordNonRepeatablePreparation,
+                        onCleanupUnknown: receipt.recordCleanupUnknown, onNativePreparation: evidence.record)
+                    if case .prepared = outcome { return true }
+                } catch let failure as ClassifiedFailure
+                    where NativeApplicationContextUnit.optionalPreparationUnavailable(failure) {
+                    try boundary.checkConditions()
+                }
+            }
         }
         guard cold || tracking || handoff != nil,
             let hit = NativeInputWindowQuery.pointHit(at: preparation.point, application: pointer.window.pid).element

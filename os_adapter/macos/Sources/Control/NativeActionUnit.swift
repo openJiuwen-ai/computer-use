@@ -44,6 +44,7 @@ extension NativeElementControl {
         var focusWritable: Bool = false
         var windowCloseCandidate: AXUIElement?
         var documentEvidence = DocumentEvidence.unknown
+        var dialogContext: NativeApplicationContextUnit?
         var hasObservedDocumentSurface = false
         var windowCloseOwner: AXUIElement? {
             if case .windowClose(let value) = documentEvidence { return value }
@@ -83,6 +84,11 @@ extension NativeElementControl {
         @MainActor mutating func observeDocument(
             _ window: AXUIElement?, application: NSRunningApplication, comboDisclosure: () -> Bool
         ) {
+            if dialogContext != nil {
+                hasObservedDocumentSurface = true
+                documentEvidence = .other
+                return
+            }
             hasObservedDocumentSurface = window != nil
             // Ordinary document targets have no retained interaction surface.
             // Resolve the control's own disclosure before the live window
@@ -214,6 +220,19 @@ extension NativeElementControl {
             {
                 facts.windowCloseCandidate = target.element
             }
+        }
+        // A dialog can be published under both its parent document and its
+        // own AXWindow. Its button still dispatches to the dialog. Selecting
+        // the parent as a document prerequisite steals that receiver.
+        if role == kAXButtonRole, facts.windowCloseCandidate == nil,
+            !facts.applicationMenuContext, facts.ordinaryClickAction == kAXPressAction,
+            let dialog = AXAccess.element(target.element, kAXWindowAttribute),
+            NativeApplicationContextUnit.isDialog(dialog),
+            let id = BackgroundEvents.nativeWindowID(dialog),
+            id != 0, BackgroundEvents.nativeWindowID(target.element) == id,
+            BackgroundEvents.accessibilityProcessID(dialog) == target.application.processIdentifier {
+            facts.dialogContext = NativeApplicationContextUnit(
+                application: target.application, commandWindow: id, use: .dialog(dialog))
         }
         facts.observeDocument(target.observedInteractionSurface, application: target.application) {
             guard let parent = target.ancestors.last else { return false }

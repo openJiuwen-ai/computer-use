@@ -973,7 +973,8 @@ import ApplicationServices
                     kind: request.kind, key: request.key, text: request.value, replacement: replacement, prepared: true,
                     textPolicy: textPolicy
                 ).ready
-            }, onPreparation: onPreparation, onElementFocused: preparingRange ? onReplacementFocus : nil)
+            }, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,
+            onElementFocused: preparingRange ? onReplacementFocus : nil)
         if activateCell, let element, let cellEditorState {
             try await NativeCellEditorPreparationPipeline.run(
                 element: element, application: application, window: window, state: cellEditorState,

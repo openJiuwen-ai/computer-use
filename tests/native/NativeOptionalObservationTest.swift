@@ -55,7 +55,11 @@ enum AXMessaging {
     final class KeyboardPause { func stop() {} }
     final class Documents { func clear() {} }
     final class Order { var hasOutstandingCrossing = false; let window = 0 }
-    final class Foreground { var commandOrder: Order?; func stop() {} }
+    final class Foreground {
+        var commandOrder: Order?
+        var onTargetActivation: (@MainActor () -> Void)?
+        func stop() {}
+    }
     let now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     let deadline: TimeInterval
     let writable = false
@@ -67,6 +71,8 @@ enum AXMessaging {
     var inputWorkspace: Workspace?
     var activityUse: String?
     var clickForegroundScope: Any?
+    var earlyForegroundReturn: [String: Any]?
+    var observedReturnTask: Task<Void, Never>?
     var keyboardPause: KeyboardPause?
     var windowCatalogue: Catalogue?
     var observationVisibility: Visibility?

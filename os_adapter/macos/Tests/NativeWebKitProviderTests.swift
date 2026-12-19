@@ -245,7 +245,7 @@ final class NativeWebKitProviderTests: XCTestCase {
                 alreadyPosted: { _ in posts > 0 }, make: { _ in available ? CGEvent(source: nil) : nil },
                 post: { _, _ in posts += 1; active = true },
                 check: {}, onPreparation: { _ in }, onNativePreparation: { XCTAssertNil($0.window) },
-                wait: { XCTFail("No waits for a ready field") })
+                wait: { _ in XCTFail("No waits for a ready field") })
         }
         let unavailable = try await prepare(available: false)
         XCTAssertEqual(unavailable, .unavailable)

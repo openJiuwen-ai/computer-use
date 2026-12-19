@@ -68,9 +68,16 @@ import ApplicationServices
                 }
                 @MainActor func observeBeforeInput() {
                     if let scope = NativeForegroundRestorationScope.current {
+                        let input: NativeForegroundRestorationScope.DirectedInput
+                        if let context = plan.actionContext as? NativeApplicationContextUnit,
+                           case .dialog = context.use, let window = context.commandWindow {
+                            input = .dialogPress(window)
+                        } else {
+                            input = .click(window: preparation?.pointer.window.id)
+                        }
                         scope.willDispatchInput(preparedServicePID: presentationService?.pid,
-                                                observeDirectedClick: plan.offer.delivery == .windowDirected)
-                        if plan.offer.delivery == .windowDirected { operation.clickForegroundScope = scope }
+                                                directed: plan.command.foreground ? nil : input)
+                        if !plan.command.foreground { operation.clickForegroundScope = scope }
                     }
                     if presentationService == nil, NativeForegroundRestorationScope.current?.shouldInspectBackgroundResult == true {
                         switch plan.target {

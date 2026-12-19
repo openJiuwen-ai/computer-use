@@ -6,6 +6,19 @@ import XCTest
 
 @MainActor
 final class SyntheticTitleActivationTests: XCTestCase {
+    func testPostedProcessNotificationDoesNotMaskSubsequentInactivity() async throws {
+        for active: Bool? in [nil, true, false] {
+            var posts = 0
+            let outcome = try await NativeApplicationContextUnit.prepare(
+                pid: 42, requirement: .objectWrite, sample: { .init(foregroundPID: 7, reportedActive: active) },
+                alreadyPosted: { NativeApplicationContextUnit.reusePost(.process, active: $0) },
+                make: { _ in CGEvent(source: nil) }, post: { _, _ in posts += 1 },
+                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
+            XCTAssertEqual(posts, active == false ? 1 : 0)
+            XCTAssertEqual(outcome, active == nil ? .skipped : active == true ? .activityObserved : .posted)
+        }
+    }
+
     func testActivityAddressesOnlyTheCurrentOriginalWindowAndKeepsProcessFallback() {
         for requirement: NativeApplicationContextUnit.Requirement in [.optional, .objectWrite, .activeWhenKnownInactive] {
             for focus: CGWindowID? in [91, 92, nil] {
@@ -37,7 +50,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                     posts += 1
                 }, captureOrder: { XCTFail("no process-wide order change"); return nil },
                 check: {}, onPreparation: { _ in }, onNativePreparation: { effects.append($0.window) },
-                uptime: { now }, wait: { now += 0.005 })
+                uptime: { now }, wait: { now += $0 })
             XCTAssertEqual(effects, [91, 91])
             XCTAssertEqual(posts, 1)
             XCTAssertEqual(outcome, .activityObserved)
@@ -73,7 +86,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                     alreadyPosted: { NativeApplicationContextUnit.reusePost(.focusedWindow, active: $0) },
                     addressedWindow: { 91 }, make: { _ in CGEvent(source: nil) },
                     post: { _, window in XCTAssertEqual(window, 91); posts += 1 }, check: {},
-                    onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                    onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
                 XCTAssertEqual(posts, active == false ? 1 : 0)
                 if active == nil { XCTAssertEqual(result, .skipped) }
             }
@@ -88,7 +101,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 sample: { .init(foregroundPID: 7, reportedActive: true, needsProcessPost: windowOnly) },
                 alreadyPosted: { _ in false }, addressedWindow: { 91 }, make: { _ in CGEvent(source: nil) },
                 post: { _, window in XCTAssertNil(window); posts += 1 },
-                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(posts, windowOnly ? 1 : 0)
             XCTAssertEqual(outcome, windowOnly ? .posted : .activityObserved)
         }
@@ -100,7 +113,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
             alreadyPosted: { _ in false }, allowObjectPost: { false }, make: { _ in CGEvent(source: nil) },
             post: { _, _ in XCTFail("typing changed after the first desktop sample") }, check: {},
             onPreparation: { _ in XCTFail("no preparation was sent") },
-            onNativePreparation: { _ in XCTFail("no effect was sent") }, wait: {})
+            onNativePreparation: { _ in XCTFail("no effect was sent") }, wait: { _ in })
         XCTAssertEqual(outcome, .skipped)
     }
 
@@ -115,7 +128,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 pid: 42, requirement: .objectWrite, sample: { .init(foregroundPID: 7, reportedActive: false) },
                 alreadyPosted: { _ in false }, waitForKeyboardGap: { steps.append("gap") },
                 allowObjectPost: { steps.append("check"); return quiet }, make: { _ in CGEvent(source: nil) },
-                post: { _, _ in steps.append("post") }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                post: { _, _ in steps.append("post") }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(steps, quiet ? ["gap", "check", "post"] : ["gap", "check"])
             XCTAssertEqual(outcome, quiet ? .posted : .skipped)
         }
@@ -212,7 +225,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 }, alreadyPosted: { _ in false },
                 make: { _ in trace.append("make"); return CGEvent(source: nil) },
                 post: { _, _ in trace.append("post") },
-                check: { trace.append("check") }, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                check: { trace.append("check") }, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(outcome, active ? .skipped : .activityObserved)
             XCTAssertEqual(trace, active
                 ? ["check", "sample", "check"]
@@ -231,7 +244,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                     return .init(foregroundPID: 7, reportedActive: active || trace.contains("post"))
                 }, alreadyPosted: { _ in false }, make: { _ in CGEvent(source: nil) }, post: { _, _ in trace.append("post") },
                 check: scope, checkObservation: { trace.append("process") }, onPreparation: { _ in },
-                onNativePreparation: { _ in }, wait: {})
+                onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(outcome, active ? .skipped : .activityObserved)
             XCTAssertEqual(trace, active
                 ? ["scope", "process", "sample", "scope"]
@@ -242,7 +255,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 pid: 42, sample: { XCTFail("The process ended"); return .init() }, alreadyPosted: { _ in false },
                 make: { _ in nil }, post: { _, _ in XCTFail("No notification") }, check: {},
                 checkObservation: { throw CancellationError() }, onPreparation: { _ in }, onNativePreparation: { _ in },
-                wait: {})
+                wait: { _ in })
             XCTFail("Cancellation must survive the first sample")
         } catch is CancellationError {}
     }
@@ -262,7 +275,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                         if mode == "cancelled" { throw CancellationError() }
                         throw DriverError("New sheet.", code: .blockedByModal)
                     }, onPreparation: { _ in XCTFail("no preparation started") },
-                    onNativePreparation: { _ in XCTFail("no event sent") }, wait: {})
+                    onNativePreparation: { _ in XCTFail("no event sent") }, wait: { _ in })
                 XCTFail("expected cancellation or new sheet")
             } catch is CancellationError { XCTAssertEqual(mode, "cancelled") }
             catch let error as DriverError { XCTAssertEqual(error.code, .blockedByModal) }
@@ -276,7 +289,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 pid: 42, sample: { .init(foregroundPID: 7, reportedActive: active) },
                 alreadyPosted: { _ in false }, beforeInactivePost: { _ in XCTFail("no cold application evidence"); return false },
                 make: { _ in CGEvent(source: nil) }, post: { _, _ in posts += 1 },
-                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(posts, active == true ? 0 : 1)
         }
     }
@@ -290,7 +303,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 states.append("target ordered")
                 return true
             }, make: { _ in CGEvent(source: nil) }, post: { _, _ in states.append("activity sent") },
-            check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+            check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
         XCTAssertEqual(states, ["target ordered", "activity sent"])
     }
 
@@ -300,7 +313,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
             pid: 42, sample: { .init(foregroundPID: 7, reportedActive: active) },
             alreadyPosted: { _ in false }, beforeInactivePost: { _ in active = true; return true },
             make: { _ in CGEvent(source: nil) }, post: { _, _ in XCTFail("activity already established") },
-            check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+            check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
         XCTAssertEqual(outcome, .activityObserved)
     }
 
@@ -313,7 +326,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 pid: 42, requirement: .pointerActivity(91), sample: { .init(foregroundPID: front, reportedActive: active) },
                 alreadyPosted: { _ in false }, make: { _ in XCTFail("no cold background row"); return nil },
                 post: { _, _ in XCTFail("unsolicited activity") }, check: {}, onPreparation: { _ in },
-                onNativePreparation: { _ in }, wait: {})
+                onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(outcome, expected)
         }
     }
@@ -330,7 +343,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
             },
             alreadyPosted: { _ in false }, make: { _ in CGEvent(source: nil) }, post: { _, _ in posts += 1 },
             check: {}, onPreparation: { _ in }, onNativePreparation: { _ in },
-            uptime: { Double(elapsedMs) / 1_000 }, wait: { elapsedMs += 5 })
+            uptime: { Double(elapsedMs) / 1_000 }, wait: { elapsedMs += Int(($0 * 1000).rounded()) })
         XCTAssertEqual(outcome, .activityObserved)
         XCTAssertEqual(elapsedMs, 100)
         XCTAssertEqual(posts, 1)
@@ -348,7 +361,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                     return .init(foregroundPID: 7, reportedActive: false)
                 }, alreadyPosted: { _ in false }, make: { _ in CGEvent(source: nil) }, post: { _, _ in },
                 check: {}, onPreparation: { _ in }, onNativePreparation: { _ in },
-                uptime: { Double(elapsedMs) / 1_000 }, wait: { elapsedMs += 5 })
+                uptime: { Double(elapsedMs) / 1_000 }, wait: { elapsedMs += Int(($0 * 1000).rounded()) })
         }
         XCTAssertEqual(outcome, .posted)
         XCTAssertEqual(elapsedMs, 30)
@@ -367,7 +380,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                     captures += 1
                     XCTAssertEqual(order, [106, 6819])
                     return { XCTAssertEqual(posts, 1) }
-                }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(order, alreadyActive ? [106, 6819] : [6819, 106])
             XCTAssertEqual(posts, alreadyActive ? 0 : 1)
             XCTAssertEqual(captures, posts)
@@ -385,7 +398,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
             captureOrder: {
                 original = order
                 return { armed += 1 }
-            }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+            }, check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
         XCTAssertEqual(outcome, .activityObserved)
         XCTAssertEqual(original, [10, 20, 21])
         XCTAssertEqual(armed, 1)
@@ -403,7 +416,7 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 alreadyPosted: { _ in
                     coordinator.isAwaitingTitleActivation(process: process, foreground: false, window: window)
                 }, make: { _ in CGEvent(source: nil) }, post: { _, _ in posts += 1 },
-                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+                check: {}, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: { _ in })
             XCTAssertEqual(outcome, .activityObserved)
             XCTAssertEqual(posts, expectedPosts)
         }

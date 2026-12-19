@@ -34,15 +34,19 @@ import ApplicationServices
             try await unit.prepare(
                 check: { try unit.validate(receiverContract, check: checkBoundary) },
                 ready: { try unit.readiness().ready }, onPreparation: receipt.recordPreparation,
+                onCleanupUnknown: receipt.recordCleanupUnknown,
                 beforeFocus: { check in
-                    // Focusing an inactive remote editor directly can briefly
-                    // transfer the real foreground to its presenter. Offer local
-                    // process activity first, without granting any input route.
-                    guard intentKind != "paste", selected.cellEditor == nil, selected.receiverRelation == nil,
-                        !BackgroundTarget(selected.application).isForeground,
-                        let identity = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
-                            element: selected.element, presenterPID: selected.application.processIdentifier)
-                    else { return false }
+                    // Both native and remote editors can activate the presenter
+                    // on focus. Only a qualified remote editor grants a web
+                    // preparation receipt for the subsequent keyboard route.
+                    guard selected.cellEditor == nil, selected.receiverRelation == nil else { return false }
+                    guard let identity = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
+                        element: selected.element, presenterPID: selected.application.processIdentifier)
+                    else {
+                        return try await NativeApplicationContextUnit.beforeEditorFocus(
+                            selected, op: op, receipt: receipt, check: check)
+                    }
+                    guard intentKind != "paste", !BackgroundTarget(selected.application).isForeground else { return false }
                     let context = NativeApplicationContextUnit(
                         application: selected.application, commandWindow: BackgroundEvents.nativeWindowID(selected.window))
                     let outcome = try await context.prepare(

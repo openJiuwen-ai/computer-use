@@ -93,7 +93,8 @@ import ApplicationServices
                                                 }
                                             }
                                             _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
-                                            NativeForegroundRestorationScope.current?.willDispatchInput()
+                                            NativeForegroundRestorationScope.current?.willDispatchInput(
+                                                directed: foreground ? nil : .write)
                                             try await NativeDispatchPipeline.run(body, receipt: receipt)
                                         }
                                 } else { try await NativeDispatchPipeline.run(body, receipt: receipt) }

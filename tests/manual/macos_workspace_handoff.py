@@ -101,16 +101,32 @@ def settled(state):
     return state["selected"] == 1 and state["downs"] == [1] and state["selections"] == [1]
 
 
-def click_during_title_return(directory, target, mode, report, helper, anchor_front):
+def input_during_title_return(directory, target, mode, report, helper, anchor_front):
     with Computer(allow_global_input=False) as client:
         app = client.app(target["bundleID"])
-        image = app.read(view="image", allow_foreground=False).screenshot
-        point = json.loads(subprocess.check_output([directory / "ImagePoint", "Select this test row"], input=image))
-        report["point"] = point
+        original = None
+        if mode.startswith("sibling-"):
+            windows = {w.title: w.window_ref for w in client.list_windows(app_name="WorkspaceHandoffProbe").windows}
+            original, sibling = windows["CUA Workspace Handoff — target"], windows["CUA Second document"]
+            app.read(view="tree", window=sibling, full=True)
+            assert app.press_key("x", window=sibling).status == "dispatched"
+            warm = report["warm"] = read_state(
+                directory / "target", lambda s: s["active"] and s["siblingKey"] and s["siblingText"] == "x"
+            )
+            assert not warm["key"] and not warm["front"] and resigned(warm) == 0, warm
+        if mode == "sibling-key":
+            app.read(view="tree", window=original, full=True)
+        else:
+            image = app.read(view="image", window=original, allow_foreground=False).screenshot
+            point = json.loads(subprocess.check_output([directory / "ImagePoint", "Select this test row"], input=image))
+            report["point"] = point
         guard(directory, [anchor_front["pid"]])
         assert current(helper) == anchor_front
         try:
-            result = app.click(at=app.point(tuple(point)), force_pointer=True)
+            if mode == "sibling-key":
+                result = app.press_key("y", window=original)
+            else:
+                result = app.click(at=app.point(tuple(point), window=original), force_pointer=True)
             status, impact = result.status, result.impact
         except ComputerUseError as error:
             status, impact = error.code, error.impact
@@ -120,15 +136,27 @@ def click_during_title_return(directory, target, mode, report, helper, anchor_fr
         state = report["afterClick"] = read_state(directory / "target", lambda s: s["time"] > returned + 0.15)
         anchor = read_state(directory / "anchor", lambda s: s["time"] > returned)
         assert anchor["front"] and anchor["contentDowns"] == anchor["titleDowns"] == 0, anchor
-        assert state["resumed"] and state["active"] and state["titleDowns"] == 1 and not state["front"], state
-        assert state["replacement"] == (mode == "replace")
-        (attempt,) = report["clickReceipt"]["impact"]["attempts"]
+        assert state["returnedToAnchor"] and state["active"] and resigned(state) == 0, state
+        assert state["titleDowns"] == 1 and not state["front"], state
+        assert state["replacement"] == mode.endswith("replace")
+        attempts = report["clickReceipt"]["impact"]["attempts"]
+        if mode.startswith("sibling-"):
+            assert state["siblingText"] == "x"
+            assert all("process-local application activation notification" not in a["preparation"] for a in attempts)
+        if mode == "sibling-key":
+            assert any(a["actual"]["foreground_restoration"] == "restored" for a in attempts), attempts
+            assert status == "dispatched" and state["originalText"] == "y", report
+            assert state["contentDelivery"] == [{"active": True, "frontPID": anchor["pid"]}], state
+            return
+        (attempt,) = attempts
         assert attempt["actual"]["foreground_restoration"] == "restored", attempt
-        if mode == "keep":
+        if mode.endswith("keep"):
             assert status == "dispatched" and state["contentDowns"] == 1 and settled(state), report
+            assert state["contentDelivery"] == [{"active": True, "frontPID": anchor["pid"]}], state
         else:
             assert attempt["dispatch"] == "notDispatched" and status in ("stale_target", "input_unavailable"), report
             assert state["contentDowns"] == state["replacementActions"] == 0, state
+            assert not state["contentDelivery"], state
             assert state["downs"] == state["selections"] == [], state
 
 
@@ -166,7 +194,9 @@ def click_before_late_form(directory, target, helper, anchor_front, report):
     report["afterClick"] = end
     anchor = read_state(directory / "anchor", lambda s: s["time"] > returned)
     assert end["resultWindow"] != end["window"] and not end["front"]
+    assert end["active"] and resigned(end) == 0
     assert [(e["event"], e["window"]) for e in end["businessEvents"]] == [("down", end["window"]), ("up", end["window"])]
+    assert all(e["active"] and e["frontPID"] == anchor["pid"] for e in end["businessEvents"])
     assert anchor["front"] and not anchor["businessEvents"]
     attempt, = report["clickReceipt"]["impact"]["attempts"]
     assert result.status == "dispatched" and attempt["dispatch"] == "dispatched"
@@ -180,7 +210,10 @@ def click_before_late_form(directory, target, helper, anchor_front, report):
     cleanup = next(row["at"] for row in wire if row["method"] == "finishForegroundReturn"
                    and row["event"] == "command_start")
     assert end["businessEvents"][-1]["time"] < sent < observation <= end["openedAt"] <= activated
-    assert activated < cleanup <= restored <= returned
+    # The writer can restore during observation and publish the receipt at
+    # cleanup. Both must complete before the same public call returns.
+    assert activated < cleanup <= returned
+    assert activated < restored <= returned
 
 
 async def run(directory, expected_driver, during_title=None, after_release=False):
@@ -242,7 +275,7 @@ async def run(directory, expected_driver, during_title=None, after_release=False
             return
         if during_title:
             report["duringTitle"] = during_title
-            click_during_title_return(directory, target, during_title, report, helper, anchor_front)
+            input_during_title_return(directory, target, during_title, report, helper, anchor_front)
             guard(directory, [anchor["pid"], target["pid"], anchor["pid"]])
             assert current(helper) == anchor_front
             report["handoffVerified"] = True
@@ -267,7 +300,7 @@ assert str(driver)=={str(driver)!r} and hashlib.sha256(driver.read_bytes()).hexd
 client=Computer(allow_global_input=False)
 app=client.app({target["bundleID"]!r})
 tree=app.read(view="tree", full=True, allow_foreground=False).text
-index=int(re.search(r"(\d+) text Select this test row",tree)[1])
+index=int(re.search(r"(\d+) text (?:Value: )?Select this test row",tree)[1])
 result=app.element(index).click()
 print("HANDOFF_RECEIPT "+json.dumps({{"status":result.status,"attempts":[dict(a) for a in result.impact.attempts]}},default=dict))
 """
@@ -363,8 +396,8 @@ if __name__ == "__main__":
     parser.add_argument("new_directory", type=Path)
     parser.add_argument("--driver-sha256", required=True)
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--during-title", choices=["keep", "replace"],
-                        help="Check one captured row click across a real foreground return during title preparation")
+    scenario.add_argument("--during-title", choices=["keep", "replace", "sibling-keep", "sibling-replace", "sibling-key"],
+                          help="Check a click or a key across an actual foreground return during title preparation")
     scenario.add_argument("--after-release", action="store_true",
                           help="Open a background form after mouseUp and check foreground return during the write suffix")
     args = parser.parse_args()

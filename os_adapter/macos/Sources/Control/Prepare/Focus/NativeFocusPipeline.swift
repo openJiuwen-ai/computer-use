@@ -57,13 +57,19 @@ import ApplicationServices
             let point = contentPoint.map {
                 CGPoint(x: $0.x + mapping.frame.minX - window.frame.minX, y: $0.y + mapping.frame.minY - window.frame.minY)
             }
+            if case .noKeyWindow = previousKeyWindow {
+                guard let point, !target.isForeground else { return nil }
+                return try NativeKeyboardTitleActivation.keylessPoint(element: element, window: mapping, contentPoint: point)
+            }
             return try NativeKeyboardTitleActivation.point(
                 element: element, window: mapping, coveringWindow: previousKeyWindow?.id, contentPoint: point)
         }
         func reportedKeyWindow() throws -> CGWindowID? {
-            if case .pointerWindow = previousKeyWindow {
+            switch previousKeyWindow {
+            case .pointerWindow, .noKeyWindow:
                 return NativeKeyboardTitleActivation.reportedPointerWindow(
                     AXUIElementCreateApplication(window.pid), original: element, mapping: window)
+            default: break
             }
             let state = try NativeReceiverSnapshot.read(application: target.application, window: element)
             let local = state.localKeyWindowID(pid: window.pid)
@@ -128,11 +134,19 @@ import ApplicationServices
                     canRelease: { NativeProcessIdentity.read(current.pid) == process }, skipped: onCleanupUnknown,
                     onDispatch: {
                         onNonRepeatablePreparation(detail)
-                        onNativePreparation(.init(kind: .passiveTitle, phase: .willSend, detail: detail, window: current.id))
+                        // A warm sibling switch posts no activation. The title
+                        // itself can trigger one, before the content down.
+                        let effect = NativePreparationEffect(
+                            kind: .passiveTitle, phase: .willSend, detail: detail, window: current.id)
+                        NativeForegroundRestorationScope.current?.record(effect)
+                        onNativePreparation(effect)
                     }, onPosted: {})
             }
             if try await NativeForegroundRestorationScope.current?.finish() == true {
-                return .foregroundRestored
+                // A pointer must re-hit the original row. A keyboard route
+                // can continue if the same window is still the local key
+                // window, subject to its normal receiver checks below.
+                guard contentPoint == nil, try reportedKeyWindow() == current.id else { return .foregroundRestored }
             }
             try check()
             if let previousKeyWindow {
@@ -144,6 +158,7 @@ import ApplicationServices
                     if let observed, observed != previousKeyWindow.id { break }
                     if attempt < 3 { try await Task.sleep(for: .milliseconds(15)) }
                 }
+                if !confirmed, case .noKeyWindow = previousKeyWindow { return .unavailable }
                 guard confirmed else {
                     throw NativePreparationUnavailable(description: "the selected title press did not confirm the new key window")
                 }

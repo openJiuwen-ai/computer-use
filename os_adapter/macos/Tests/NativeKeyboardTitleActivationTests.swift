@@ -578,6 +578,44 @@ final class NativeKeyboardTitleActivationTests: XCTestCase {
         return query
     }
 
+    func testKeylessContentPressCanUseOnlyTheBareFrameAboveAlignedWindowButtons() throws {
+        let base = sample()
+        var query = base
+        query.nativeWindowID = { _ in self.mapping.id }
+        query.string = { object, key in
+            if CFEqual(object, self.other) {
+                return key == kAXRoleAttribute ? kAXButtonRole : kAXMinimizeButtonSubrole
+            }
+            return base.string(object, key)
+        }
+        query.element = { object, key in
+            if key == kAXMinimizeButtonAttribute { return self.other }
+            if key == kAXTitleUIElementAttribute { return nil }
+            return base.element(object, key)
+        }
+        query.frame = { object in
+            CGRect(x: CFEqual(object, self.close) ? 53 : 73, y: 893, width: 16, height: 16)
+        }
+        query.hit = { point, _ in point.y > 910 ? self.content : self.window }
+        func resolve(_ query: NativeKeyboardTitleActivation.Query, y: CGFloat = 935) throws -> CGPoint? {
+            try NativeKeyboardTitleActivation.windowFramePoint(
+                element: window, window: mapping, contentPoint: CGPoint(x: 112, y: y), query: query)
+        }
+        XCTAssertEqual(try resolve(query), CGPoint(x: 220, y: 889))
+        XCTAssertNil(try resolve(query, y: 891))
+        var undifferentiated = query
+        undifferentiated.hit = { _, _ in self.window }
+        XCTAssertNil(try resolve(undifferentiated))
+        var overlap = query
+        overlap.frame = { _ in CGRect(x: 53, y: 893, width: 16, height: 16) }
+        XCTAssertNil(try resolve(overlap))
+        for obstruction in [content, other, close, nil] {
+            var covered = query
+            covered.hit = { point, _ in point.y > 910 ? self.content : point.x < 220 ? obstruction : self.window }
+            XCTAssertNil(try resolve(covered))
+        }
+    }
+
     func testContentClickCanIdentifyASeparatePassiveTitleWithoutStandardButtons() throws {
         let base = sample(), business = CGPoint(x: 200, y: 950)
         var query = base

@@ -58,6 +58,8 @@ enum DriverPipeline { static func validate(_ method: String) throws {} }
     let inputStarted = true
     let receiver = ForegroundReceiver()
     lazy var clickForegroundScope: ForegroundReceiver? = receiver
+    var earlyForegroundReturn: [String: Any]?
+    var observedReturnTask: Task<Void, Never>?
     var stopReason: String?
     var cleanup = "complete"
     var timer: Task<Void, Never>?

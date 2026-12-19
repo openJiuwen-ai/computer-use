@@ -72,6 +72,8 @@ import Foundation
     private(set) var didRevealClippedClickLeaf = false
     private(set) var didRevealTextPress = false
     var clickForegroundScope: NativeForegroundRestorationScope?
+    private var earlyForegroundReturn: [String: Any]?
+    private(set) var observedReturnTask: Task<Void, Never>?
     private var foregroundResponsibility: NativeForegroundResponsibility?
     var onForegroundClose: ((NativeForegroundResponsibility, Bool) -> Bool)?
     private let cancelActive: () -> Void
@@ -129,7 +131,7 @@ import Foundation
 
     func check(write: Bool = false) throws {
         if now() >= deadline { stop(Self.deadlineStop) }
-        guard state == .active || state == .returningForeground && busy else {
+        guard state == .active || busy && (state == .returningForeground || state == .observingClick) else {
             // A directory recheck can finish after its read lease expires.
             // Preserve the recognized deadline so the SDK keeps collected
             // pixels and facts without treating a failed recheck as current.
@@ -434,7 +436,12 @@ import Foundation
         state = .stopping
         timer?.cancel()
         timer = nil
-        if busy { cancelActive() } else { close() }
+        if let observedReturnTask {
+            // Only the writer's return is ours. A concurrent read owns its
+            // own cancellation channel and may already be collecting pixels.
+            observedReturnTask.cancel()
+            if !busy { close() }
+        } else if busy { cancelActive() } else { close() }
     }
 
     func stopForSharingRevocation() {
@@ -465,20 +472,51 @@ import Foundation
         return true
     }
 
-    func finishForegroundReturn(onEffect: @escaping () -> Void) async throws -> [String: Any] {
+    /// An application may activate while the client is reading the result.
+    /// Act only on this writer's switch and lease. Do not give a read an
+    /// effect, run work between public calls or require another client RPC.
+    func observeForegroundDuringRead() {
+        let lifetime = RequestDiagnostics.lifetime, id = RequestDiagnostics.id
+        let allowed = NativeInputAuthorization.globalInputAllowed
+        foregroundResponsibility?.onTargetActivation = { [weak self] in
+            guard let self, self.state == .observingClick, !self.busy, self.observedReturnTask == nil,
+                  self.earlyForegroundReturn == nil else { return }
+            self.observedReturnTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.observedReturnTask = nil }
+                guard !Task.isCancelled, self.state == .observingClick, lifetime?.disconnected != true,
+                      self.clickForegroundScope?.needsReturnDuringObservation == true else { return }
+                await RequestDiagnostics.$id.withValue(id) {
+                    await RequestDiagnostics.$deadline.withValue(self.deadline) {
+                        await NativeInputAuthorization.$globalInputAllowed.withValue(allowed) {
+                            _ = try? await self.finishForegroundReturn(onEffect: {}, duringObservation: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func finishForegroundReturn(onEffect: @escaping () -> Void, duringObservation: Bool = false) async throws -> [String: Any] {
+        if !duringObservation, let pending = observedReturnTask {
+            await withTaskCancellationHandler(operation: { await pending.value }, onCancel: { pending.cancel() })
+        }
         guard state == .observingClick, !busy, let scope = clickForegroundScope else {
             throw DriverError("no pending foreground return for this click", code: .staleTarget)
         }
-        state = .returningForeground
+        if !duringObservation { state = .returningForeground }
         busy = true
         defer {
             busy = false
-            stop("finished")
+            if !duringObservation || state == .stopping { stop("finished") }
         }
+        // Publish the same receipt once, keeping the write lease through
+        // the caller's observation without a second activation attempt.
+        if let earlyForegroundReturn { return earlyForegroundReturn }
         let receipt = NativeExecutionReceipt(target: target, onEffect: onEffect)
         let activity = NativeInputActivity(operation: token, step: 0, command: "finishForegroundReturn", intent: intent,
                                           target: target, globalInputAllowed: NativeInputAuthorization.globalInputAllowed)
-        return await NativeInputActivity.$current.withValue(activity) {
+        let result = await NativeInputActivity.$current.withValue(activity) {
             await NativeInputActivity.$stage.withValue(.cleanup) {
                 do {
                     try await scope.finishAfterObservation(receipt: receipt)
@@ -487,9 +525,11 @@ import Foundation
                 }
                 if receipt.cleanup != "complete" { recordUnconfirmedCleanup() }
                 return ["impact": activity.finish(dispatch: "notDispatched", cleanup: receipt.cleanup),
-                        "preparation": receipt.preparation, "cleanup": receipt.cleanup]
+                        "preparation": receipt.preparation, "cleanup": receipt.cleanup] as [String: Any]
             }
         }
+        if duringObservation { earlyForegroundReturn = result }
+        return result
     }
 
     var windowCatalogue: WindowCataloguePreparation?
@@ -517,6 +557,9 @@ import Foundation
         keyboardPause?.stop()
         keyboardPause = nil
         clickForegroundScope = nil
+        earlyForegroundReturn = nil
+        observedReturnTask = nil
+        foregroundResponsibility?.onTargetActivation = nil
         windowCatalogue?.cancel()
         windowCatalogue = nil
         observationVisibility?.release()

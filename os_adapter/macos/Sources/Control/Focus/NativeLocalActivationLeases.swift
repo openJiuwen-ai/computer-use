@@ -5,6 +5,24 @@ import Darwin
 // A focused-window application post has no pending title or pointer step.
 enum NativeActivationPost { case process, focusedWindow, window }
 
+/// Some providers always return false from AXFrontmost, even while sending
+/// AXApplicationActivated. Only a contradiction observed during our own post
+/// can disambiguate that report. A normal true -> false edge must still win.
+enum NativeLocalActivationObservation {
+    case idle, awaitingNotification, notified, inconsistent
+
+    mutating func didActivate() {
+        if self == .awaitingNotification { self = .notified }
+    }
+
+    mutating func activity(_ reported: Bool?, afterPost: Bool, hasPost: Bool) -> Bool? {
+        if reported == true || !hasPost { self = .idle }
+        guard reported == false else { return reported }
+        if afterPost && self == .notified { self = .inconsistent }
+        return self == .inconsistent
+    }
+}
+
 /// Submission ownership only. A retained lease never proves that the process
 /// consumed its local activation notification or became an input receiver.
 /// Retiring a record does not authorize an opposite activation notification.

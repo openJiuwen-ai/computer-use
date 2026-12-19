@@ -161,7 +161,8 @@ import ApplicationServices
 
     func prepare(
         _ expected: Contract, text: String, check: @escaping @MainActor () throws -> Void,
-        onPreparation: @escaping @MainActor (String) -> Void
+        onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
+        beforeFocus: NativeReceiverPreparation.BeforeFocus?
     ) async throws {
         guard expected.webKitRange == nil, expected.chromiumRange == nil else {
             throw DriverError("the selected AX range edit has no receiver preparation", code: .invalidRequest)
@@ -171,7 +172,8 @@ import ApplicationServices
             cellEditor: cellEditor)
         try await receiver.prepare(
             check: { try validate(expected, text: text, check: check) },
-            ready: { try readiness(expected).ready }, onPreparation: onPreparation)
+            ready: { try readiness(expected).ready }, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,
+            beforeFocus: beforeFocus)
     }
 
     func deliverWebKitRange(

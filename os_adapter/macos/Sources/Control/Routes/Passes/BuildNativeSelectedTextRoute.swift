@@ -88,7 +88,11 @@ import ApplicationServices
             return .prepare {
                 try await unit.prepare(
                     editContract, text: text, check: checkBoundary,
-                    onPreparation: receipt.recordPreparation)
+                    onPreparation: receipt.recordPreparation, onCleanupUnknown: receipt.recordCleanupUnknown,
+                    beforeFocus: { check in
+                        try await NativeApplicationContextUnit.beforeEditorFocus(
+                            unit, op: op, receipt: receipt, check: check)
+                    })
                 receipt.detail = "Native editor context confirmed; no text was sent."
                 receipt.confirmation = "confirmed"
             }

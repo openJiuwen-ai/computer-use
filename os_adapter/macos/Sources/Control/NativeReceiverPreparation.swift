@@ -54,6 +54,8 @@ import ApplicationServices
     ) throws {
         try check()
         onPreparation(detail)
+        NativeForegroundRestorationScope.current?.record(
+            .init(kind: .receiverFocus, phase: .willSend, detail: detail, window: nil))
         let status = set(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if status == .success {
             onAccepted?(element)
@@ -80,7 +82,8 @@ import ApplicationServices
     /// Selection editing and keyboard delivery must not share a readiness flag.
     func prepare(
         check: @escaping @MainActor () throws -> Void, ready: @escaping @MainActor () throws -> Bool,
-        onPreparation: @escaping @MainActor (String) -> Void, beforeFocus: BeforeFocus? = nil,
+        onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void = {},
+        beforeFocus: BeforeFocus? = nil,
         onElementFocused: (@MainActor (AXUIElement) -> Void)? = nil, queries: WindowQueries = WindowQueries()
     ) async throws {
         func checkedWindow() throws -> AXUIElement {
@@ -105,6 +108,28 @@ import ApplicationServices
             try cellEditor?.requireAssociation(element: element, window: window)
         }
         if try await Self.readyBeforeFocus(check: validateEffect, ready: ready, beforeFocus: beforeFocus) { return }
+        // An AX focus setter can order the presenter front even when it was
+        // already locally active. Capture ownership before that call and
+        // settle its effect before confirming the new receiver to the client.
+        try await NativeForegroundRestorationScope.perform(
+            target: BackgroundTarget(application), onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown
+        ) {
+            try focus(keyboardWindow, validate: validate, validateEffect: validateEffect,
+                      onPreparation: onPreparation, onElementFocused: onElementFocused)
+        }
+        for attempt in 0..<12 {
+            try validate()
+            if try ready() { return }
+            if attempt < 11 { try await Task.sleep(for: .milliseconds(25)) }
+        }
+        throw NativePreparationUnavailable(
+            description: "native receiver context is not ready; no requested input was sent")
+    }
+
+    private func focus(
+        _ keyboardWindow: AXUIElement, validate: () throws -> Void, validateEffect: () throws -> Void,
+        onPreparation: (String) -> Void, onElementFocused: (@MainActor (AXUIElement) -> Void)?
+    ) throws {
         let root = AXUIElementCreateApplication(application.processIdentifier)
         if AXAccess.element(root, kAXFocusedWindowAttribute).map({ CFEqual($0, keyboardWindow) }) != true,
             AXAccess.writable(keyboardWindow, kAXFocusedAttribute).value == true
@@ -135,12 +160,5 @@ import ApplicationServices
                 element, detail: "native element focus", check: validateEffect, onPreparation: onPreparation,
                 onAccepted: onElementFocused)
         }
-        for attempt in 0..<12 {
-            try validate()
-            if try ready() { return }
-            if attempt < 11 { try await Task.sleep(for: .milliseconds(25)) }
-        }
-        throw NativePreparationUnavailable(
-            description: "native receiver context is not ready; no requested input was sent")
     }
 }

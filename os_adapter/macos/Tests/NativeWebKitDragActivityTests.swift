@@ -58,7 +58,7 @@ import XCTest
                 alreadyPosted: { _ in self.posts > 0 }, make: { _ in self.available ? CGEvent(source: nil) : nil },
                 post: { _, _ in self.posts += 1; self.active = true },
                 check: check, onPreparation: onPreparation, onNativePreparation: onNativePreparation,
-                wait: { XCTFail("the observer already reported activity") })
+                wait: { _ in XCTFail("the observer already reported activity") })
         }
     }
 

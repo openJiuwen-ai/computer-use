@@ -143,14 +143,26 @@ import ApplicationServices
         if let observing, !observing || !op.writable || op.request.globalInput || op.intent != "click" {
             throw DriverError("afterObservation requires an object click", code: .invalidRequest)
         }
+        func clickHandoff() -> [String: Any] {
+            // A pending return is valid only for a fully released click.
+            // An early cleanup failure must stand on its own on the wire.
+            guard op.state == .observingClick, op.cleanup == "complete" else { return ["cleanup": op.finish()] }
+            return ["cleanup": op.cleanup, "foregroundPending": true]
+        }
         if op.state == .observingClick {
             guard observing == true else { throw DriverError("click awaits its foreground return", code: .invalidRequest) }
-            return ["cleanup": op.cleanup, "foregroundPending": true]
+            return clickHandoff()
         }
         let visibilityStopped = await op.finishObservationVisibility()
         await op.finishPreparedCommandWindow(onEffect: onEffect)
         if observing == true, visibilityStopped, op.observeCompletedClick() {
-            return ["cleanup": op.cleanup, "foregroundPending": true]
+            if op.clickForegroundScope?.needsReturnDuringObservation == true {
+                let deadline = ResolveNativeRequestDeadlinePass.run(op, enclosing: RequestDiagnostics.deadline)
+                _ = try await RequestDiagnostics.$deadline.withValue(deadline) {
+                    try await op.finishForegroundReturn(onEffect: onEffect, duringObservation: true)
+                }
+            } else { op.observeForegroundDuringRead() }
+            return clickHandoff()
         }
         let cleanup = op.finish()
         // WindowSharing still owns an unconfirmed stream stop. The read itself is closed.

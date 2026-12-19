@@ -76,7 +76,7 @@ import XCTest
             let scope = NativeForegroundRestorationScope(target: process, onPreparation: { _ in XCTFail() },
                 onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .completed },
                 presentation: { .absent }, visibleWindows: { _, _ in [] })
-            scope.willDispatchInput(observeDirectedClick: true)
+            scope.willDispatchInput(directed: .click())
             op.clickForegroundScope = scope
             op.recordInputDispatch()
             delivered()

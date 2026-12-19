@@ -87,14 +87,16 @@ enum ForegroundActivation {
         let microseconds: UInt64
         let executable: String
         let deadline: TimeInterval
+        let handback: NativeActivityHandback?
 
-        init(identity: NativeProcessIdentity, deadline: TimeInterval) {
+        init(identity: NativeProcessIdentity, deadline: TimeInterval, handback: NativeActivityHandback? = nil) {
             version = 1
             pid = identity.pid
             seconds = identity.seconds
             microseconds = identity.microseconds
             executable = identity.executable
             self.deadline = deadline
+            self.handback = handback
         }
 
         var identity: NativeProcessIdentity {
@@ -119,6 +121,7 @@ enum ForegroundActivation {
         let applicationBefore: Bool
         let applicationAfter: Bool
         let targetUnchanged: Bool
+        var handback: NativeActivityHandback.Outcome?
     }
 
     private struct InvalidRequest: Error {}
@@ -147,6 +150,7 @@ enum ForegroundActivation {
         _ request: Request, now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         identity: (pid_t) -> NativeProcessIdentity? = NativeProcessIdentity.read,
         applicationInitialized: () -> Bool = { NSApp != nil },
+        desktop: @MainActor () -> NativeForegroundResponsibility.Snapshot = NativeForegroundResponsibility.desktopSnapshot,
         resolve: (pid_t) -> (() -> Bool)? = { pid in
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
             return { app.activate(options: []) }
@@ -162,16 +166,27 @@ enum ForegroundActivation {
         guard now() < request.deadline else { return rejected("deadline exceeded") }
         guard identity(request.pid) == request.identity else { return rejected("process identity changed") }
         guard let activate = resolve(request.pid) else { return rejected("running application unavailable") }
-        // Proxy creation can cross process boundaries. Recheck the original
-        // kernel lifetime and deadline immediately before the one native call.
+        let handback = request.handback.map { NativeActivityHandback.Return($0, original: request.identity) }
+        defer { handback?.stop() }
+        if let handback {
+            let before = desktop()
+            guard !handback.superseded(before, identity: identity) else { return rejected("foreground changed during return") }
+            handback.install(on: before)
+            guard !handback.superseded(desktop(), identity: identity) else { return rejected("foreground changed during return") }
+        }
+        // Proxy and tap creation can cross process boundaries. Recheck
+        // lifetime and deadline immediately before the one native call.
         guard !applicationInitialized(), now() < request.deadline else {
             return rejected("activation precondition changed")
         }
         guard identity(request.pid) == request.identity else { return rejected("process identity changed") }
+        handback?.start = DispatchTime.now().uptimeNanoseconds
         let accepted = activate()
+        let outcome = handback?.finish(accepted: accepted, deadline: request.deadline)
         return .init(
             version: 1, invoked: true, accepted: accepted, reason: nil, applicationBefore: initialized,
-            applicationAfter: applicationInitialized(), targetUnchanged: identity(request.pid) == request.identity)
+            applicationAfter: applicationInitialized(), targetUnchanged: identity(request.pid) == request.identity,
+            handback: outcome)
     }
 
     /// Await only this child within the original native execution boundary.
@@ -180,14 +195,14 @@ enum ForegroundActivation {
     @MainActor static func request(
         _ target: BackgroundTarget, check: @escaping @MainActor () throws -> Void,
         onCleanupUnknown: @escaping @MainActor () -> Void = {}, executable: URL? = Bundle.main.executableURL,
-        stage: NativeInputActivity.Stage = .cleanup
+        stage: NativeInputActivity.Stage = .cleanup, handback: NativeActivityHandback? = nil
     ) async throws -> Receipt {
         try check()
         guard let identity = target.capturedProcessIdentity, let executable else {
             throw DriverError("foreground activation identity or executable is unavailable", code: .staleTarget)
         }
         let deadline = RequestDiagnostics.deadline ?? (ProcessInfo.processInfo.systemUptime + 1)
-        let request = Request(identity: identity, deadline: deadline)
+        let request = Request(identity: identity, deadline: deadline, handback: handback)
         let text = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         return try await run(
             request: request, executable: executable, arguments: [argument, text], check: check,
@@ -237,6 +252,10 @@ enum ForegroundActivation {
             guard count > 0, count <= 4096 else { throw InvalidRequest() }
             let receipt = try JSONDecoder().decode(Receipt.self, from: Data(bytes.prefix(count)))
             guard receipt.version == 1 else { throw InvalidRequest() }
+            if let handback = request.handback {
+                diagnose(["kind": "background_activity", "phase": "handback", "targetPID": handback.borrower.pid,
+                          "originalPID": request.pid, "outcome": receipt.handback?.rawValue ?? "unavailable"])
+            }
             diagnose([
                 "kind": "foreground_activation_helper", "phase": "receipt", "parentPID": getpid(),
                 "childPID": child.processIdentifier, "targetPID": request.pid, "deadline": request.deadline,
