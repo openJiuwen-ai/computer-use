@@ -52,6 +52,13 @@ namespace ComputerUse.Windows
         CancellationTokenSource active;
         INativeDragInput input;
         Held held, ended;
+        internal NativeMailbox<NativeActivity> Activity;
+
+        void PointerEvent(NativePointerPoint point, string phase)
+        {
+            if (Activity != null)
+                Activity.Post(new NativeActivity { Kind = phase, X = point.X, Y = point.Y });
+        }
         bool stopping;
         internal static double Uptime { get { return Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency; } }
 
@@ -223,6 +230,7 @@ namespace ComputerUse.Windows
                 }
             }
             var closed = held;
+            bool wasPressed = closed.Pressed;
             if (closed.ReleaseDispatch == null) closed.ReleaseDispatch = needsUp ? "dispatched" : "notDispatched";
             closed.Pressed = false;
             closed.Uncertain = false;
@@ -231,6 +239,8 @@ namespace ComputerUse.Windows
             closed.Lease = null;
             held = null;
             ended = closed;
+            if (wasPressed)
+                PointerEvent(closed.Point, closed.ReleaseDispatch == "dispatched" ? "release" : "recipientGone");
             return true;
         }
 
@@ -314,6 +324,7 @@ namespace ComputerUse.Windows
                     if (!directed) { send(new[] { Move(point, held.Canvas) }); r.Wait(15); }
                     held.Deadline = Uptime + value.Timeout;
                     send(new[] { new NativePointerEvent(2, point.X, point.Y) });
+                    PointerEvent(held.Point, "press");
                 }
                 else if (kind == "drag_move")
                 {
@@ -339,6 +350,7 @@ namespace ComputerUse.Windows
                                                            (int)Math.Round(from.Y + ((double)to.Y - from.Y) * step / count));
                         send(new[] { Move(point, canvas) });
                         held.Point = point;
+                        PointerEvent(held.Point, "drag");
                     }
                 }
                 else if (held != null)

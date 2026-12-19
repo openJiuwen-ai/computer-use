@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +28,8 @@ def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(
     package = tmp_path / "os_adapter/macos/Package.swift"
     package.parent.mkdir(parents=True)
     package.touch()
+    pointer = Path("os_adapter/assets/agent-pointer")
+    shutil.copytree(ROOT / pointer, tmp_path / pointer)
     (tmp_path / "pyproject.toml").touch()
     binary = package.parent / ".build/arm64-apple-macosx/debug/computer-use-driver"
     binary.parent.mkdir(parents=True)
@@ -45,6 +48,8 @@ def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(
     output = native.build_native(tmp_path)
     assert output == tmp_path / MAC_PARENT_DRIVER
     assert output.read_bytes() == binary.read_bytes() and os.access(output, os.X_OK)
+    for name in ("roles.json", "glyphs/text.png", "glyphs/drop.png"):
+        assert (output.parent / "agent-pointer" / name).read_bytes() == (ROOT / pointer / name).read_bytes()
     assert paths.native_driver(root=tmp_path) == {"command": str(output), "args": []}
     assert commands == [
         ("swift", ["build", "-c", "debug"], package.parent),

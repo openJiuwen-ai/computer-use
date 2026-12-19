@@ -22,7 +22,7 @@ import AppKit
         instances.retire { $0.isTerminated || NativeProcessIdentity.isGone($0.processIdentifier) }
         let live = Set(NSWorkspace.shared.runningApplications).union(confirmedLaunches.keys).filter {
             !$0.isTerminated && $0.processIdentifier > 0 && !NativeProcessIdentity.isGone($0.processIdentifier)
-                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !NativeDesktopDecoration.isRenderer($0)
         }
         confirmedLaunches = confirmedLaunches.filter { live.contains($0.key) }
         return Array(live)
@@ -51,7 +51,8 @@ import AppKit
     }
 
     func selector(for app: NSRunningApplication) -> String? {
-        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier) else {
+        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier),
+              !NativeDesktopDecoration.isRenderer(app) else {
             return nil
         }
         return instances.id(for: app)
@@ -62,7 +63,7 @@ import AppKit
         var summaries: [NSRunningApplication: [NativeWindows.Window]]?
         if windowSummary, let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                                 kCGNullWindowID) as? [[String: Any]] {
-            let windows = NativeWindows.catalogue(raw.filter { !AgentPointer.isDecoration($0) })
+            let windows = NativeWindows.catalogue(raw.filter { !NativeDesktopDecoration.isDecoration($0) })
             summaries = Dictionary(grouping: windows, by: \.application)
         }
         var byID = [String: [String: Any]]()
@@ -119,7 +120,7 @@ import AppKit
             return url
         }
         var candidates = Set<URL>()
-        for app in NSWorkspace.shared.runningApplications where matches(app, selector) {
+        for app in NSWorkspace.shared.runningApplications where !NativeDesktopDecoration.isRenderer(app) && matches(app, selector) {
             if let url = bundleURL(for: app) { candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath()) }
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: selector) {

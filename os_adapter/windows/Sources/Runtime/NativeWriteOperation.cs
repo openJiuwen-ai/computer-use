@@ -74,17 +74,12 @@ namespace ComputerUse.Windows
                 WorkerRetirementReason = reason;
             Cleanup = "failed";
         }
-        internal Action<NativePointerPoint, bool, int, bool> DisplayPointer;
-        internal void Indicate(NativePointerPoint point, bool pulse = false, int count = 1, bool dragging = false)
+        internal NativeMailbox<NativeActivity> Activity;
+        internal string Operation;
+        internal void PointerEvent(NativePointerPoint point, string kind, int count = 1)
         {
-            try
-            {
-                if (DisplayPointer != null)
-                    DisplayPointer(point, pulse, count, dragging);
-            }
-            catch
-            {
-            }
+            if (Activity != null)
+                Activity.Post(new NativeActivity { Kind = kind, Operation = Operation, X = point.X, Y = point.Y, Count = count });
         }
 
         internal readonly Dictionary<string, NativeInputContract> Contracts =

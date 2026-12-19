@@ -13,8 +13,10 @@
 ```sh
 sudo apt update
 sudo apt install build-essential python3-gi python3-venv at-spi2-core \
-  gir1.2-atspi-2.0 libx11-6 libxkbcommon0
+  gir1.2-atspi-2.0 libx11-6 libxkbcommon0 gir1.2-gdkpixbuf-2.0 librsvg2-common
 ```
+
+X11 的 Agent 光标通过 GdkPixbuf 和 librsvg 加载图形，依赖 X Shape 1.1 的点击穿透能力。开启桌面合成时显示半透明光晕，未开启时只显示轮廓内的图形。缺少这些显示依赖时，驱动会跳过光标绘制，鼠标操作仍可执行。
 
 SDK 和桌面驱动各自使用一个 Python 环境。
 

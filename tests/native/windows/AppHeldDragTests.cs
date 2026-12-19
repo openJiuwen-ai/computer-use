@@ -103,11 +103,15 @@ namespace ComputerUse.Windows
             using (var owner = Owner(input))
             {
                 string id = Guid.NewGuid().ToString();
+                var events = owner.Activity = new NativeMailbox<NativeActivity>();
                 Send(owner, "drag_begin", P(id)); input.Gone = true;
                 var end = Send(owner, "drag_end", Wire.Obj("gestureId", id));
                 Check((string)end["dispatch"] == "notDispatched" && (string)end["confirmation"] == "confirmed", "lost receiver fabricated UP");
                 Check((string)State(owner, id)["releaseDispatch"] == "notDispatched" && input.Events.Count == 1 && input.Releases == 1,
                     "lost receiver retargeted or kept lease");
+                events.Dispose();
+                Check(events.Read().Select(item => item.Kind).SequenceEqual(new[] { "press", "recipientGone" }),
+                      "a vanished drag receiver generated a successful release cue");
             }
             input = new Input();
             using (var owner = Owner(input))

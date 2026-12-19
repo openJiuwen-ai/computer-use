@@ -104,6 +104,8 @@ uv run --python 3.12 --no-sync computer-use-permissions
 
 ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
 
+macOS、Windows 和 Linux X11 默认用带光晕的纸飞机标记 Agent 的操作位置。点击、按住、拖拽和滚动有独立反馈，文本输入可显示 I 形光标。系统光标保持原样。Windows 在无法确认截图排除时隐藏标记。X11 异步隐藏标记，桌面截图可能包含光标。显示进程独立运行，驱动不等待绘制。启动驱动前设置 `COMPUTER_USE_POINTER=0` 可关闭显示。详见[光标状态与平台限制](docs/agent-pointer.md)和 [Linux 显示依赖](docs/build-from-source/linux.md)。
+
 </details>
 
 <details>
@@ -267,9 +269,9 @@ CUA
     </tr>
     <tr>
       <td>SHOW-02 虚拟光标</td>
-      <td>✓ 显示指针、点击和拖动状态</td>
-      <td>✓ 显示指针和操作位置</td>
-      <td>— 暂不支持</td>
+      <td>✓ 点击、拖动、滚动与文本输入提示</td>
+      <td>✓ 点击、拖动、滚动与文本输入提示</td>
+      <td>✓ X11 下显示点击、拖动、滚动与文本输入提示</td>
     </tr>
     <tr>
       <td rowspan="4" align="center" valign="middle">运行与接入</td>

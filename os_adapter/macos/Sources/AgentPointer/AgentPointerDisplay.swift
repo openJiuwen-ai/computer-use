@@ -1,91 +1,32 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import AppKit
-@preconcurrency import ApplicationServices
 import QuartzCore
 
-/// Pure decoration. No event posting, activation, AX setters, input validation,
-/// sleeps in the caller, or callbacks into control. Slow/broken AX providers
-/// are read on a separate queue; neither input nor observations await it.
-@MainActor final class AgentPointer {
-    @TaskLocal static var current: Activity?
-    static let windowTitle = "Computer Use Agent Pointer · v1"
+/// Private, non-activating helper. No access to the driver's session or input providers.
+@MainActor final class AgentPointerDisplay {
     private static var windowIDs = Set<CGWindowID>()
-    private static var captureDepth = 0
 
-    // Hiding only decoration also closes the race where its first window is
-    // created after SCShareableContent was fetched. No capture wait/lease is
-    // added; animation resumes on its next tick if the activity is still live.
-    static func beginDesktopCapture() {
-        captureDepth += 1
-        for window in NSApplication.shared.windows where windowIDs.contains(CGWindowID(window.windowNumber)) {
-            window.orderOut(nil)
+    static func run() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        app.finishLaunching()
+        app.setActivationPolicy(.accessory)
+        let display = AgentPointerDisplay()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let decoder = JSONDecoder()
+            while let line = readLine() {
+                guard let frame = try? decoder.decode(AgentPointerFrame.self, from: Data(line.utf8)) else { continue }
+                DispatchQueue.main.sync { display.accept(frame) }
+            }
+            exit(0)
         }
-    }
-    static func endDesktopCapture() { captureDepth -= 1 }
-
-    /// Only our noninteractive marker windows are omitted, never the whole
-    /// backend PID (its optional preview has real controls). Other instances
-    /// must have both this reserved title and our exact executable identity.
-    static func isDecoration(id: CGWindowID, pid: pid_t, title: String?) -> Bool {
-        if pid == getpid() { return windowIDs.contains(id) }
-        return title == windowTitle
-            && NSRunningApplication(processIdentifier: pid)?.executableURL == Bundle.main.executableURL
-    }
-    static func isDecoration(_ info: [String: Any]) -> Bool {
-        guard let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-            let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-        else { return false }
-        return isDecoration(id: id, pid: pid, title: info[kCGWindowName as String] as? String)
+        app.run()
     }
 
-    @MainActor final class Activity {
-        private weak var owner: AgentPointer?
-        private let generation: UInt64
-        private var semantic = false
-        private var pulsed = false
-        private var succeeded = true
-        init(_ owner: AgentPointer, generation: UInt64) {
-            self.owner = owner
-            self.generation = generation
-        }
-
-        func aim(element: AXUIElement?, window: WindowGeometry.WindowMapping?, pulse: Bool, count: Int = 1) {
-            // The first explicit semantic target owns this operation. Later
-            // editor/focus preparation is not a second user-facing interaction.
-            guard !semantic, let element else { return }
-            semantic = true
-            owner?.set(
-                .init(window: window, point: nil, element: element), generation: generation,
-                pulses: pulse && !pulsed ? count : 0)
-            pulsed = pulsed || pulse
-        }
-
-        func move(
-            to point: CGPoint, window: WindowGeometry.WindowMapping?, pulse: Bool = false, count: Int = 1,
-            dragging: Bool? = nil
-        ) {
-            // Internal editor preparation must not replace the user's semantic
-            // target with a hidden implementation control.
-            guard !semantic else { return }
-            owner?.set(
-                .init(window: window, point: point, element: nil), generation: generation,
-                pulses: pulse && !pulsed ? count : 0, dragging: dragging)
-            pulsed = pulsed || pulse
-        }
-
-        func recordOutcome(success: Bool) { succeeded = success }
-        func finish(success: Bool) { owner?.finish(generation: generation, success: success && succeeded) }
-    }
-
-    // AX references are retained immutable CF handles. Only the visual queue
-    // reads geometry; it does not alter the handle's messaging timeout/state.
-    private struct Target: @unchecked Sendable {
-        let window: WindowGeometry.WindowMapping?
+    private struct Target: Sendable {
+        let window: AgentPointerSurface?
         let point: CGPoint?
-        let element: AXUIElement?
-        // A resting cursor belongs to the window, not a stale AX node or
-        // screenshot. This offset is display-only and never authorizes input.
         var restingOffset: CGPoint? = nil
     }
     private struct Picture: Sendable {
@@ -96,20 +37,30 @@ import QuartzCore
         let pid: pid_t
     }
     private enum Resolution: Sendable { case resolved(Picture), unavailable, offscreen }
-    private let enabled = ProcessInfo.processInfo.environment["COMPUTER_USE_POINTER"] != "0"
-    private var closed = false
+    private var role: String?
+    private var physical = false
+    private var activeSince = 0.0
+    private var lastNotice = 0.0
+    private var gestureUntil = 0.0
+    private var dropUntil = 0.0
+    private var dropPending = false
+    private var lastPoint: CGPoint?
     private let queue = DispatchQueue(label: "computer-use.pointer-geometry", qos: .utility)
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
     private var target: Target?
-    private var observedWindow: WindowGeometry.WindowMapping?
-    // Window-local display positions only, never AX identities or input routes.
+    private var observedWindow: AgentPointerSurface?
+    // Window-local display positions only, never provider identities or input routes.
     private var anchors = [Target]()
     private var visualState = AgentPointerVisualState()
     private var active: Bool { visualState.active }
     private var busy = false
     private var pulsePending = 0
     private var dragging = false
+    private var hold = AgentPointerHold()
+    private var releasePending = false
+    private var button = "left"
+    private var direction: String?
     private var lastQuery: TimeInterval = 0
     private var lastPaint: TimeInterval = 0
     private var timer: Timer?
@@ -118,31 +69,85 @@ import QuartzCore
     private var shownWindow: CGWindowID?
     private var shownPID: pid_t?
 
-    func begin() -> Activity {
-        generation &+= 1
-        // A command boundary is not movement. Keep even a not-yet-painted
-        // target; only set() or stop() invalidates its geometry resolution.
-        visualState.begin()
+    private func clearFeedback() {
+        direction = nil
+        releasePending = false
+        dropPending = false
+        dropUntil = 0
+        gestureUntil = 0
         pulsePending = 0
-        dragging = false
         appearance?.cancelFeedback()
-        updateAppearance()
-        return Activity(self, generation: generation)
+    }
+
+    private func accept(_ frame: AgentPointerFrame) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if frame.kind != .observe { lastNotice = now }
+        switch frame.kind {
+        case .stop:
+            stop()
+        case .observe:
+            if let window = frame.window { observe(window) }
+        case .begin:
+            generation = frame.generation
+            visualState.begin()
+            activeSince = now
+            // A skipped terminal frame must not strand later independent gestures.
+            if hold.owner != nil && frame.continuesHold == true { return }
+            hold = AgentPointerHold()
+            role = frame.role
+            physical = frame.global == true
+            button = frame.button ?? "left"
+            dragging = false
+            clearFeedback()
+            if physical, role != nil {
+                set(Target(window: nil, point: AgentPointerCursor.mouseLocation), generation: generation, pulses: 0)
+            }
+        case .aim, .move:
+            guard generation == frame.generation, hold.owner == nil else { return }
+            if let value = frame.role { role = value }
+            if let point = frame.point {
+                set(Target(window: frame.window, point: point), generation: generation, pulses: frame.pulses ?? 0,
+                    dragging: frame.dragging, direction: frame.direction)
+            } else if let window = frame.window,
+                let anchor = anchors.last(where: { $0.window?.id == window.id && $0.window?.pid == window.pid })
+            {
+                set(anchor, generation: generation, pulses: 0)
+            }
+        case .down, .held:
+            guard let point = frame.point else { return }
+            if frame.kind == .down && frame.generation == generation {
+                hold.begin(frame.generation, at: point, now: now)
+            }
+            guard hold.owner == frame.generation else { return }
+            physical = frame.window == nil
+            hold.move(frame.generation, to: point)
+            set(Target(window: frame.window, point: point), generation: frame.generation, pulses: 0, held: true)
+        case .ended:
+            guard let point = frame.point, hold.owner == frame.generation else { return }
+            guard frame.success != false else { stop(); return }
+            dropPending = hold.state(at: now) == .dragging
+            _ = hold.end(frame.generation)
+            if !active { visualState.finish(at: now) }
+            releasePending = true
+            set(Target(window: frame.window, point: point), generation: frame.generation, pulses: 0,
+                dragging: false, held: true)
+        case .finish:
+            finish(generation: frame.generation, success: frame.success == true)
+        }
     }
 
     /// Reads do not move an onscreen target. Keep the new observed surface so
     /// a dismissed/hidden transient cannot strand the marker forever.
-    func observe(_ window: WindowGeometry.WindowMapping) {
-        guard enabled, !closed, !visualState.expired else { return }
+    func observe(_ window: AgentPointerSurface) {
+        guard !visualState.expired else { return }
         observedWindow = window
         guard !active, target == nil else { return }
         revision &+= 1
-        pulsePending = 0
         panel?.orderOut(nil)
-        appearance?.cancelFeedback()
+        clearFeedback()
         visualState.observeNewWindow(at: ProcessInfo.processInfo.systemUptime)
         target = Target(
-            window: window, point: nil, element: nil,
+            window: window, point: nil,
             restingOffset: CGPoint(x: window.frame.width / 2, y: window.frame.height / 2))
         startTimer()
         tick()
@@ -163,15 +168,17 @@ import QuartzCore
         let offset =
             anchors.last { $0.window?.id == window.id && $0.window?.pid == window.pid }?.restingOffset
             ?? CGPoint(x: window.frame.width / 2, y: window.frame.height / 2)
-        target = Target(window: window, point: nil, element: nil, restingOffset: offset)
+        target = Target(window: window, point: nil, restingOffset: offset)
         observedWindow = nil
         revision &+= 1
-        pulsePending = 0
-        appearance?.cancelFeedback()// Recovery is observation, not another operation or a click.
+        clearFeedback()
     }
 
-    private func set(_ target: Target, generation: UInt64, pulses: Int, dragging: Bool? = nil) {
-        guard enabled, !closed, self.generation == generation, active else { return }
+    private func set(
+        _ target: Target, generation: UInt64, pulses: Int, dragging: Bool? = nil, direction: String? = nil,
+        held: Bool = false
+    ) {
+        guard held || (self.generation == generation && active) else { return }
         if self.target?.window?.id != target.window?.id || self.target?.window?.pid != target.window?.pid {
             panel?.orderOut(nil)
             appearance?.cancelFeedback()
@@ -179,15 +186,20 @@ import QuartzCore
         var anchored = target
         if let point = target.point, let window = target.window {
             // Coordinates are already known at dispatch. Capture their local
-            // offset now, without waiting for a display/AX callback.
+            // offset now, without waiting for a display callback.
             anchored.restingOffset = CGPoint(x: point.x - window.frame.minX, y: point.y - window.frame.minY)
         }
         self.target = anchored
         observedWindow = nil
         revision &+= 1
         pulsePending = max(pulsePending, pulses)
+        if let direction { self.direction = direction }
         rememberAnchor(anchored)
         if let dragging {
+            if self.dragging && !dragging {
+                releasePending = true
+                dropPending = true
+            }
             self.dragging = dragging
             updateAppearance()
         }
@@ -212,17 +224,8 @@ import QuartzCore
         updateAppearance()
         // Failure cancels feedback, not the attempted position. Do not move
         // back to an older control or discard unresolved geometry.
-        if !success {
-            pulsePending = 0
-            appearance?.cancelFeedback()
-        }
+        if !success { role = nil; clearFeedback() }
         if target == nil { hide() }
-    }
-
-    /// A disconnected driver cannot display late observation/operation results.
-    func shutdown() {
-        closed = true
-        stop()
     }
 
     func stop() {
@@ -234,9 +237,12 @@ import QuartzCore
         generation &+= 1
         revision &+= 1
         target = nil
+        lastPoint = nil
+        role = nil
         observedWindow = nil
         anchors.removeAll()
-        pulsePending = 0
+        clearFeedback()
+        hold = AgentPointerHold()
         dragging = false
         // Retiring the panel must not leave an AppKit order-out animation
         // running after the driver exits.
@@ -262,16 +268,28 @@ import QuartzCore
 
     private func updateAppearance() {
         appearance?.setReducedMotion(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        let idle = visualState.opacity(at: ProcessInfo.processInfo.systemUptime) < 1
-        appearance?.setState(dragging ? .dragging : idle ? .idle : .active)
+        let now = ProcessInfo.processInfo.systemUptime
+        let idle = visualState.opacity(at: now) < 1
+        let state = hold.state(at: now) ?? (dragging ? .dragging : idle ? .idle : .active)
+        appearance?.setState(state)
+        let system = physical ? lastPoint.flatMap { AgentPointerCursor.role(at: $0) } : nil
+        let glyph = AgentPointerCursor.resolve(
+            state: state, role: role, system: system, activeFor: active ? now - activeSince : 0,
+            gesture: now < gestureUntil || pulsePending > 0 || direction != nil, drop: now < dropUntil)
+        appearance?.show(glyph)
     }
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if visualState.expireIfIdle(at: now) {
+        // A dropped end can never pin a decoration forever, even after a lost last gesture.
+        if (active || hold.owner != nil) && now - lastNotice >= 65 {
+            stop()
+            return
+        }
+        if hold.owner == nil && visualState.expireIfIdle(at: now) {
             // Close the panel, stop animation/timers and release target handles.
             // Keep the expired state until a new operation begins; reads alone
-            // must not resurrect the decoration. Revision rejects late AX results.
+            // must not resurrect the decoration. Revision rejects late results.
             clearDecoration()
             return
         }
@@ -279,7 +297,7 @@ import QuartzCore
             hide()
             return
         }
-        // Idle opacity is independent of AX latency, capture/occlusion and
+        // Idle opacity is independent of geometry latency, capture/occlusion and
         // window motion. None of those count as a new agent operation.
         updateAppearance()
         // A hung geometry provider must not freeze a stale overlay over the
@@ -298,13 +316,11 @@ import QuartzCore
                 self.busy = false
                 guard self.revision == revision, self.target != nil else { return }
                 if case .resolved(let picture) = picture {
-                    let window = WindowGeometry.WindowMapping(
-                        id: picture.windowID, pid: picture.pid, frame: picture.frame, title: nil,
-                        width: Int(picture.frame.width), height: Int(picture.frame.height))
+                    let window = AgentPointerSurface(id: picture.windowID, pid: picture.pid, frame: picture.frame)
                     // Commit geometry even when occluded. Visibility is not
                     // evidence that a target resolved, failed or changed.
                     self.target = Target(
-                        window: window, point: nil, element: nil,
+                        window: window, point: nil,
                         restingOffset: CGPoint(
                             x: picture.point.x - picture.frame.minX, y: picture.point.y - picture.frame.minY))
                     if let target = self.target { self.rememberAnchor(target) }
@@ -314,13 +330,13 @@ import QuartzCore
                         self.draw(picture)
                     } else {
                         self.panel?.orderOut(nil)
-                        self.pulsePending = 0
+                        self.clearFeedback()
                     }
                 } else {
                     self.panel?.orderOut(nil)
                     // Keep the latest intent, never fall back to an older
-                    // control just because the window/AX geometry is unavailable.
-                    self.pulsePending = 0
+                    // control just because the window geometry is unavailable.
+                    self.clearFeedback()
                     if case .offscreen = picture { self.recoverObservedWindow() }
                 }
             }
@@ -342,60 +358,14 @@ import QuartzCore
             else { return nil }
             return rect
         }
-        func geometry(_ element: AXUIElement) -> CGRect? {
-            var raw: CFArray?
-            guard
-                AXUIElementCopyMultipleAttributeValues(
-                    element, [kAXPositionAttribute, kAXSizeAttribute] as CFArray, [], &raw) == .success,
-                let values = raw as? [Any], values.count == 2,
-                CFGetTypeID(values[0] as CFTypeRef) == AXValueGetTypeID(),
-                CFGetTypeID(values[1] as CFTypeRef) == AXValueGetTypeID()
-            else { return nil }
-            var origin = CGPoint.zero, size = CGSize.zero
-            guard AXValueGetValue(unsafeDowncast(values[0] as AnyObject, to: AXValue.self), .cgPoint, &origin),
-                AXValueGetValue(unsafeDowncast(values[1] as AnyObject, to: AXValue.self), .cgSize, &size)
-            else { return nil }
-            let rect = CGRect(origin: origin, size: size)
-            return AgentPointerGeometry.valid(rect) ? rect : nil
-        }
         let mappedIndex = target.window.flatMap { window in
             windows.firstIndex {
                 ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window.id
                     && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.pid
             }
         }
-        var elementRect: CGRect?
-        var elementWindow: Int?
-        if let element = target.element {
-            guard let rect = geometry(element) else {
-                // The element may disappear before its first geometry result.
-                return target.window != nil && mappedIndex == nil ? .offscreen : .unavailable
-            }
-            elementRect = rect
-            // Resolve the actual surface before consulting the work window:
-            // apps can hide that window while a separate popup remains onscreen.
-            var rawWindow: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &rawWindow) == .success,
-                let rawWindow, CFGetTypeID(rawWindow) == AXUIElementGetTypeID()
-            {
-                let axWindow = unsafeDowncast(rawWindow as AnyObject, to: AXUIElement.self)
-                var pid: pid_t = 0
-                if AXUIElementGetPid(axWindow, &pid) == .success, let actual = geometry(axWindow) {
-                    let matches = windows.indices.filter { i in
-                        guard (windows[i][kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                            let f = frame(windows[i])
-                        else { return false }
-                        return abs(f.minX - actual.minX) < 1 && abs(f.minY - actual.minY) < 1
-                            && abs(f.width - actual.width) < 1 && abs(f.height - actual.height) < 1
-                    }
-                    if matches.count == 1 { elementWindow = matches.first }
-                }
-            }
-        }
         let index: Int
-        if let elementWindow {
-            index = elementWindow
-        } else if target.window != nil {
+        if target.window != nil {
             guard let mappedIndex else {
                 // Apps often cache dismissed panels instead of destroying
                 // their WindowServer identity. Recover only from a subsequent
@@ -413,10 +383,6 @@ import QuartzCore
         let point: CGPoint
         if let offset = target.restingOffset {
             point = AgentPointerGeometry.restingPoint(offset: offset, in: bounds)
-        } else if let rect = elementRect {
-            let visible = rect.intersection(bounds)
-            guard AgentPointerGeometry.valid(visible) else { return .unavailable }
-            point = CGPoint(x: visible.midX, y: visible.midY)
         } else if let location = target.point {
             // A desktop coordinate initially has no window. Resolve its visual
             // surface once; subsequent ticks retain a window-local anchor.
@@ -435,9 +401,10 @@ import QuartzCore
     }
 
     private func draw(_ picture: Picture) {
-        guard Self.captureDepth == 0 else { return }
         if panel == nil { createPanel() }
         guard let panel, let appearance else { return }
+        // A new panel missed by an in-flight capture can appear on the next timer tick.
+        if !panel.isVisible && NativeDecorationCapture.inProgress { return }
         let frame = AgentPointerGeometry.appKit(picture.frame, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)
         let newWindow = shownWindow != picture.windowID || shownPID != picture.pid
         let movedWindow = panel.frame != frame
@@ -446,14 +413,28 @@ import QuartzCore
         CATransaction.setDisableActions(true)
         panel.setFrame(frame, display: false)
         CATransaction.commit()
-        updateAppearance()
+        lastPoint = picture.point
         appearance.moveTo(
             position, animated: !newWindow && !movedWindow, appear: newWindow,
             scale: panel.screen?.backingScaleFactor ?? 2)
-        if pulsePending > 0 {
-            appearance.click(count: pulsePending)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let direction {
+            gestureUntil = now + AgentPointerAssets.feedbackScroll
+            appearance.indicate(direction)
+            self.direction = nil
+        } else if pulsePending > 0 || releasePending {
+            if dropPending {
+                dropUntil = now + 0.38
+                dropPending = false
+            } else {
+                gestureUntil = now + AgentPointerAssets.rippleDuration
+                    + (pulsePending > 1 ? AgentPointerAssets.pressDoubleDuration / 2 : 0)
+            }
+            appearance.click(count: pulsePending, button: button)
             pulsePending = 0
+            releasePending = false
         }
+        updateAppearance()
         // Keep decoration immediately above its actual surface, at the same
         // level. WindowServer then composites transparent recording overlays,
         // occluders and window switches correctly. A front window's rectangle
@@ -467,8 +448,8 @@ import QuartzCore
 
     private func createPanel() {
         let panel = PointerPanel(
-            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = Self.windowTitle
+            contentRect: CGRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = NativeDesktopDecoration.windowTitle
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear

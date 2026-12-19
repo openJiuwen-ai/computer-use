@@ -13,14 +13,15 @@ import ApplicationServices
     let applications: NativeApplicationAccess
     let sharing: WindowSharing
     let appObserver = NativeAppObserver()
-    let pointer = AgentPointer()
+    let pointer: NativePointerActivity
     private(set) lazy var desktop = DesktopCapture(applications: discovery)
     let accessibilityActivation = AccessibilityActivation()
 
     init(
         applications: NativeApplicationAccess = NativeApplicationAccess(), appSelections: AppSelections = AppSelections(),
-        sharing: WindowSharing = WindowSharing()
+        sharing: WindowSharing = WindowSharing(), pointer: NativePointerActivity = NativePointerActivity()
     ) {
+        self.pointer = pointer
         self.applications = applications
         self.appSelections = appSelections
         self.sharing = sharing
@@ -32,5 +33,21 @@ import ApplicationServices
     /// Called once by the connection handshake before requests are admitted.
     func configureInputAuthorization(globalInputAllowed: Bool) {
         self.globalInputAllowed = globalInputAllowed
+    }
+}
+
+extension NativePointerActivity.Window {
+    init(_ window: WindowGeometry.WindowMapping) {
+        self.init(id: window.id, pid: window.pid, frame: window.frame)
+    }
+}
+
+extension NativePointerActivity.Operation {
+    func posted(
+        _ type: CGEventType, at point: CGPoint, window: WindowGeometry.WindowMapping?,
+        kind: NativePointerIntent.Kind, count: Int
+    ) {
+        guard NativeInputActivity.stage != .preparation else { return }
+        posted(type, at: point, window: window.map(NativePointerActivity.Window.init), kind: kind.rawValue, count: count)
     }
 }

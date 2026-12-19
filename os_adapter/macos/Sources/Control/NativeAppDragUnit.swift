@@ -121,6 +121,7 @@ import ApplicationServices
         }
         let postRelease = try BackgroundEvents.dragReleasePoster(window: eventWindow)
         var currentEventWindow = eventWindow
+        let activity = NativePointerActivity.current
         let validate: @MainActor () throws -> Void = {
             guard NativeProcessIdentity.read(window.pid) == hostProcess,
                   NativeProcessIdentity.read(eventWindow.pid) == receiverProcess,
@@ -131,6 +132,7 @@ import ApplicationServices
             currentEventWindow = .init(id: live.id, pid: live.pid, frame: live.frame,
                                        title: eventWindow.title, width: eventWindow.width, height: eventWindow.height)
             try BackgroundEvents.requirePointerRoute(window: currentEventWindow)
+            activity?.heldWindow = .init(currentEventWindow)
         }
         try validate()
         try await access.drags.begin(
@@ -138,7 +140,6 @@ import ApplicationServices
             takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
             check: check, onDispatch: dispatch,
             post: { event in
-                AgentPointer.current?.move(to: event.location, window: window, dragging: event.type != .leftMouseUp)
                 if event.type == .leftMouseUp {
                     // Cleanup has its own process/window check and no dependency
                     // on a capture or on the ended public operation.
@@ -148,7 +149,6 @@ import ApplicationServices
                                           presenterPID: window.pid, presenterWindow: window.id)
                 }
             }, postRelease: { event in _ = postRelease(event, {}) },
-            onEnded: { [pointer = AgentPointer.current] point in pointer?.move(to: point, window: window, dragging: false) },
             onPosted: receipt.recordAccepted, scope: scope, validateOwner: validate,
             makeEvent: { type, point, source in
                 try NativeAppDragEvents.event(type, at: point, source: source, window: eventWindow.id)

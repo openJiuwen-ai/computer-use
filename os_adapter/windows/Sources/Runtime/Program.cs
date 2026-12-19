@@ -13,6 +13,7 @@ namespace ComputerUse.Windows
         static NativeReadBackend workerReader;
         static NativePointerCaptures workerCaptures;
         static INativeHeldDrag heldDrag;
+        static NativeMailbox<NativeActivity> workerActivity;
         static object[] checkpoint = new object[0];
         static object[] capturesCheckpoint = new object[0];
         static NativeRuntime CreateRuntime(string session, bool globalInputAllowed)
@@ -35,7 +36,7 @@ namespace ComputerUse.Windows
                                                 new NativeUiaCurrentReceiver(reader.Store), heldDrag,
                                                 new NativeAppDragEndpoints(reader.Store, pointerProvider));
             return new NativeRuntime(session, reader, execution, new NativeCapture(reader.Store, session, captures),
-                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store), heldDrag);
+                                     workerActivity, new NativeApplicationLaunch(session, reader.Store), heldDrag);
         }
 
         [MTAThread]
@@ -43,6 +44,8 @@ namespace ComputerUse.Windows
         {
             Console.InputEncoding = new UTF8Encoding(false);
             Console.OutputEncoding = new UTF8Encoding(false);
+            if (args.Length == 2 && args[0] == "--agent-pointer")
+                return AgentPointerDisplay.Run(args[1]);
             if (args.Length == 1 && args[0] == "--window-directory-worker")
                 return NativeWindowDiscovery.RunWorker();
             if (args.Length == 1 && args[0] == "--application-name-worker")
@@ -69,26 +72,22 @@ namespace ComputerUse.Windows
                     capturesCheckpoint = Wire.Array(bootstrap["captures"]);
                     Console.WriteLine(Wire.Json(Wire.Obj("ready", true)));
                     Console.Out.Flush();
-                    var driver = new Driver(CreateRuntime, Wire.Str(bootstrap, "session"), () => workerStore == null ? new object[0] : workerStore.WindowCheckpoint(), () => workerReader != null && workerReader.NeedsRestart, () => AgentPointerFeedback.Latest,
-                                            captureCheckpoint: id => workerCaptures.Checkpoint(id));
-                    AgentPointerFeedback.Output = driver.Display;
-                    try
-                    {
-                        driver.Run();
-                    }
-                    finally
-                    {
-                        AgentPointerFeedback.Output = null;
-                    }
+                    string session = Wire.Str(bootstrap, "session");
+                    using (workerActivity = AgentPointerFeedback.Connect(session))
+                        new Driver(CreateRuntime, session, () => workerStore == null ? new object[0] : workerStore.WindowCheckpoint(),
+                            () => workerReader != null && workerReader.NeedsRestart,
+                            captureCheckpoint: id => workerCaptures.Checkpoint(id)).Run();
                 }
                 else
                 {
+                    string session = Guid.NewGuid().ToString();
                     NativeIsolatedRuntime runtime = null;
-                    new Driver((session, globalInputAllowed) => runtime = new NativeIsolatedRuntime(session, globalInputAllowed), stopDisplay: () =>
-                    {
-                        if (runtime != null)
-                            runtime.StopDisplay();
-                    }).Run();
+                    using (var activity = AgentPointer.Connect(session))
+                        new Driver((id, allowed) => runtime = new NativeIsolatedRuntime(id, allowed, activity: activity),
+                            session, onDisconnect: () =>
+                            {
+                                if (runtime != null) runtime.OnDisconnect();
+                            }).Run();
                 }
 
                 return 0;

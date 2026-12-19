@@ -85,9 +85,9 @@ CUA 共 **6 大类、16 项能力**。先查[能力总表](#能力总表)了解�
     </tr>
     <tr>
       <td>SHOW-02 虚拟光标</td>
-      <td>✓ 展示 Agent 的指针、点击及拖动状态。</td>
-      <td>✓ 展示 Agent 的指针与操作位置。</td>
-      <td>— 没有同类原生虚拟光标。</td>
+      <td>✓ 显示点击、拖动、滚动和文本输入提示。</td>
+      <td>✓ 显示点击、拖动、滚动和文本输入提示。</td>
+      <td>✓ X11 下可显示这些提示。Wayland 暂无叠层。</td>
     </tr>
     <tr>
       <td rowspan="4" align="center" valign="middle">运行与接入</td>
@@ -169,7 +169,7 @@ CUA
 │  ├─ SHOW-01 画中画（Preview）
 │  │  ├─ 在宿主中嵌入窗口预览 → window_preview(computer) / ComputerUsePreview.mount(...)
 │  │  └─ 查看实时画面或单帧 → PreviewStream.frames() / snapshot() / local_url()
-│  └─ SHOW-02 虚拟光标 → 随指针操作展示；无独立公开光标控制 API
+│  └─ SHOW-02 虚拟光标 → 随操作自动展示，可用 COMPUTER_USE_POINTER=0 关闭
 ├─ 运行与接入（Runtime / Integration）
 │  ├─ RUN-01 SDK
 │  │  ├─ 操作指定应用、控件或整个桌面 → App / Element / Computer
@@ -220,7 +220,7 @@ CUA
 ### 执行可视化
 
 - **SHOW-01 画中画**　用户可以在小窗里看图表是否对齐。模型需要新画面时，仍要通过工具获取。
-- **SHOW-02 虚拟光标**　虚拟光标标出 Agent 正在操作的位置。设置 `COMPUTER_USE_POINTER=0` 可以关闭显示。
+- **SHOW-02 虚拟光标**　虚拟光标标记 Agent 的操作位置，并提供文本输入等提示。独立显示进程不接收输入焦点，驱动不等待绘制。设置 `COMPUTER_USE_POINTER=0` 可以关闭显示。详见[光标状态与平台限制](agent-pointer.md)。
 
 ### 运行与接入
 

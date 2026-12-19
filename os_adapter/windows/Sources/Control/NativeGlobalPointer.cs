@@ -71,28 +71,31 @@ namespace ComputerUse.Windows
                         throw new Failure(submitted == 0 ? "input_unavailable" : "execution_unknown",
                                           "SendInput accepted only " + count + " of " + events.Length + " events");
                 };
-                op.Indicate(start, kind != "scroll", plan.Count, kind == "drag");
                 if (kind == "scroll")
                 {
                     PrepareWheelPoint(plan, preparation, r, effects: effects);
                     send(new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) });
+                    op.PointerEvent(start, "scroll");
                 }
                 else if (kind == "click")
                     for (int i = 0; i < plan.Count; i++)
                     {
                         if (i > 0) r.Wait(60);
                         send(new[] { plan.Move(0), new NativePointerEvent(plan.Down), new NativePointerEvent(plan.Up) });
+                        if (i == 0) op.PointerEvent(start, "click", plan.Count);
                     }
                 else
                 {
                     send(new[] { plan.Move(0), new NativePointerEvent(plan.Down) });
+                    op.PointerEvent(start, "drag");
                     for (int i = 1; i < plan.PointCount; i++)
                     {
                         r.Wait(12);
-                        op.Indicate(plan.Point(i), dragging: true);
                         send(new[] { plan.Move(i) });
+                        op.PointerEvent(plan.Point(i), "drag");
                     }
                     send(new[] { new NativePointerEvent(plan.Up) });
+                    op.PointerEvent(plan.Point(plan.PointCount - 1), "release");
                 }
                 receipt["dispatch"] = "dispatched";
                 receipt["detail"] = "SendInput accepted " + submitted + " global pointer events.";

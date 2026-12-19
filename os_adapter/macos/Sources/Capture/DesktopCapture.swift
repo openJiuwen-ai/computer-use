@@ -57,7 +57,7 @@ import CoreGraphics
 
     static func surfaces(_ raw: [[String: Any]]) -> [Surface] {
         raw.compactMap { item in
-            guard !AgentPointer.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
+            guard !NativeDesktopDecoration.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
                 let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                 let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                 let rect = item[kCGWindowBounds as String] as? [String: Any],
@@ -73,7 +73,7 @@ import CoreGraphics
 
     private static func visibleWindows(_ raw: [[String: Any]], geometry: DesktopGeometry? = nil) -> [[String: Any]] {
         raw.filter { item in
-            guard !AgentPointer.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
+            guard !NativeDesktopDecoration.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
                 let rawRect = item[kCGWindowBounds as String] as? [String: Any],
                 let rect = CGRect(dictionaryRepresentation: rawRect as CFDictionary), rect.width > 0, rect.height > 0
             else { return false }
@@ -221,10 +221,16 @@ import CoreGraphics
         }
     }
 
-    static func localPixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
+    static func localPixels(
+        _ geometry: DesktopGeometry,
+        catalogue: @MainActor (Bool, Bool) async throws -> SCShareableContent = ScreenCaptureReply.catalogue
+    ) async throws -> DesktopPixels {
         var captured: Set<CGDirectDisplayID>, failures: [CGDirectDisplayID: String]
         try RequestDiagnostics.checkObservationBudget()
-        let content = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true)
+        let visibility = NativeDecorationCapture()
+        defer { visibility.finish() }
+        // An existing panel can be ordered back in between enumeration and capture.
+        let content = try await catalogue(false, false)
         try RequestDiagnostics.checkObservationBudget()
         guard
             let canvas = CGContext(
@@ -247,7 +253,7 @@ import CoreGraphics
             // pixels and hit-test catalogues. Real occlusion, popups
             // and interactive preview retain their existing policy.
             let decorations = content.windows.filter { window in
-                AgentPointer.isDecoration(
+                NativeDesktopDecoration.isDecoration(
                     id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
             }
             let filter = SCContentFilter(display: native, excludingWindows: decorations)
@@ -278,8 +284,6 @@ import CoreGraphics
     }
 
     func read(maxDimension: Int = 4096, retainedCaptures: Set<String> = [], retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]) async throws -> [String: Any] {
-        AgentPointer.beginDesktopCapture()
-        defer { AgentPointer.endDesktopCapture() }
         try RequestDiagnostics.checkObservationBudget()
         try BackgroundTarget.validateDesktop()
         let geometry = try Self.geometry(maxDimension: maxDimension)

@@ -117,22 +117,24 @@ def motion_schema(m):
                 "invalid animation keyframe times",
             )
 
-    keys(m, "version hotspot move appearMs idle press ripple drag reducedMotion")
+    keys(m, "version hotspot display move appearMs idle press ripple drag feedback reducedMotion")
     require(type(m["version"]) in (int, float) and m["version"] == 1, "unsupported motion version")
     array(m["hotspot"], length=2)
     numeric(m["appearMs"], positive=True)
     groups = {
+        "display": "scale",
         "move": "minMs maxMs pointsPerSecond easing",
         "idle": "delayMs opacity fadeMs wakeMs",
         "press": "durationMs scales times doubleDurationMs doubleScales doubleTimes",
         "ripple": "durationMs fromRadius toRadius fromOpacity color width",
         "drag": "minMs maxMs pointsPerSecond scale transitionMs",
+        "feedback": "secondaryColor holdMs ringRadius scrollMs",
         "reducedMotion": "pressedColor flashMs holdUntil",
     }
     for group, fields in groups.items():
         keys(m[group], fields)
         for key, value in m[group].items():
-            if key in ("color", "pressedColor"):
+            if key in ("color", "pressedColor", "secondaryColor"):
                 color(value)
             elif key == "easing":
                 array(value, length=4, unit=True)
@@ -717,10 +719,10 @@ def generate_pointer_assets(check=False, root=None):
     )
     digest = hashlib.sha256((svg + "\x00" + motion).encode()).hexdigest()
     asset = compile_assets(svg, motion)
-    output = root / "os_adapter/macos/Sources/Preview/AgentPointerAssets.swift"
+    output = root / "os_adapter/macos/Sources/AgentPointer/AgentPointerAssets.swift"
     for path, source in (
         (output, swift_source(asset, digest)),
-        (root / "os_adapter/windows/Sources/Preview/AgentPointerAssets.cs", csharp_source(asset, digest)),
+        (root / "os_adapter/windows/Sources/AgentPointer/AgentPointerAssets.cs", csharp_source(asset, digest)),
     ):
         old = path.read_text(encoding="utf-8") if path.exists() else None
         if check:

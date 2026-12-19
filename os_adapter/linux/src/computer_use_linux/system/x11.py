@@ -23,6 +23,8 @@ _LOG = logging.getLogger(__name__)
 
 class X11:
     session_type = "x11"
+    activity = None
+    decoration_class = None
     can_capture = True
     can_app_drag = True
     notes = []
@@ -168,6 +170,12 @@ class X11:
                 ctx.check()
             try:
                 item = self.info(int(xid))
+                if (
+                    self.decoration_class
+                    and getattr(item, "wm_class", ()) == self.decoration_class
+                    and item.override_redirect
+                ):
+                    continue
                 if item.rect[2] > 1 and item.rect[3] > 1:
                     result.append(item)
             except Exception as error:
@@ -776,11 +784,15 @@ class X11:
                 # release, but never another requested press or gesture replay.
                 self.buttons.add(number)
                 send(self.xlib.ButtonPress, number)
+                if self.activity is not None:
+                    self.activity.post("press", *plan["points"][0])
                 for x, y in plan["motion"]:
                     ctx.pause(0.012)
                     dragging()
                     ctx.check()
                     send(self.xlib.MotionNotify, x=x, y=y)
+                    if self.activity is not None:
+                        self.activity.post("drag", x, y)
             else:
                 for index in range(plan["count"]):
                     validate()
@@ -791,13 +803,19 @@ class X11:
                     self.buttons.discard(number)
                     if kind == "scroll":
                         scroll_step_complete()
+                    if self.activity is not None and (index == 0 or kind == "scroll"):
+                        self.activity.post(kind, *plan["points"][0], button, count, direction)
                     if index + 1 < plan["count"]:
                         ctx.pause(0.035)
         finally:
-            if event_progress is None:
-                self.release()
-            else:
-                self.release(event_progress=event_progress)
+            try:
+                if event_progress is None:
+                    self.release()
+                else:
+                    self.release(event_progress=event_progress)
+            finally:
+                if kind == "drag" and self.activity is not None:
+                    self.activity.post("release", number not in self.buttons)
 
     # Forward the same atomic gesture and validation contract.
     # pylint: disable-next=too-many-arguments
@@ -858,3 +876,5 @@ class X11:
                         self.text_keyboard.close()
                 finally:
                     self.d.close()
+                    if self.activity is not None:
+                        self.activity.post("close")

@@ -89,6 +89,7 @@ namespace ComputerUse.Windows
             var input = new Input();
             using (var owner = new NativeDragSession(() => input))
             {
+                var stream = owner.Activity = new NativeMailbox<NativeActivity>();
                 string id = Guid.NewGuid().ToString();
                 Require(owner.Admit("drag_begin", Begin(id), true, Request()), "begin must use owner lease");
                 Require(Execute(owner, "drag_begin", Begin(id))["errorCode"] == null, "begin failed");
@@ -108,6 +109,10 @@ namespace ComputerUse.Windows
                 Require((string)duplicate["dispatch"] == "notDispatched" && (string)duplicate["confirmation"] == "confirmed",
                         "idempotent release claimed a new input dispatch");
                 Require(input.Releases == 1 && input.Disposed == 1 && (string)State(owner, id)["state"] == "released", "release was not paired/idempotent");
+                stream.Dispose();
+                var display = stream.Read().Select(e => e.Kind + ":" + e.X).ToArray();
+                Require(display.First() == "press:40" && display.Contains("drag:85") && display.Last() == "release:85"
+                    && display.Count(v => v.StartsWith("release:")) == 1, "held feedback lost the physical pair");
                 Failure(() => owner.Admit("drag_move", Point(id), true, Request()), "stale_target");
                 Require((string)State(owner, Guid.NewGuid().ToString())["state"] == "unknown", "unknown ID borrowed another gesture");
                 Require(!owner.Admit("click", Wire.Obj(), false, Request()), "completed gesture still blocked ordinary writes");
@@ -118,6 +123,7 @@ namespace ComputerUse.Windows
             var input = new Input();
             using (var owner = new NativeDragSession(() => input))
             {
+                var stream = owner.Activity = new NativeMailbox<NativeActivity>();
                 string id = Guid.NewGuid().ToString();
                 Execute(owner, "drag_begin", Begin(id, 1000));
                 // No tool/read calls drive expiry during this interval.
@@ -125,9 +131,12 @@ namespace ComputerUse.Windows
                 var state = State(owner, id);
                 Require((string)state["state"] == "expired" && input.Releases == 1 && input.Disposed == 1,
                         "independent deadline did not release the pair and its thread-owned lease");
+                stream.Dispose();
+                Require(stream.Read().Select(e => e.Kind).SequenceEqual(new[] { "press", "release" }), "expiry left a pressed marker");
                 var result = Execute(owner, "drag_move", Point(id, 200));
                 Require((string)result["errorCode"] == "stale_target" && input.Releases == 1, "expired move injected input");
                 string newer = Guid.NewGuid().ToString();
+                // The retired stream cannot delay, throw into or release a new pair.
                 Execute(owner, "drag_begin", Begin(newer));
                 Thread.Sleep(150);
                 Require((string)State(owner, newer)["state"] == "holding", "old timer released new pair");
@@ -140,11 +149,15 @@ namespace ComputerUse.Windows
             var input = new Input { FailDown = true };
             using (var owner = new NativeDragSession(() => input))
             {
+                var stream = owner.Activity = new NativeMailbox<NativeActivity>();
                 string id = Guid.NewGuid().ToString();
                 var result = Execute(owner, "drag_begin", Begin(id));
                 Require((string)result["dispatch"] == "partial" && input.Releases == 0 && input.Disposed == 1,
                         "rejected DOWN fabricated a paired UP or erased the initial movement");
                 Require((string)State(owner, id)["state"] == "unknown", "unstarted pair invented holding state");
+                stream.Dispose();
+                Require(!stream.Read().Any(), "rejected DOWN showed a press");
+                stream = owner.Activity = new NativeMailbox<NativeActivity>();
                 input.FailDown = false;
                 id = Guid.NewGuid().ToString();
                 Execute(owner, "drag_begin", Begin(id));
@@ -152,6 +165,8 @@ namespace ComputerUse.Windows
                 result = Execute(owner, "drag_end", Wire.Obj("gestureId", id));
                 Require((string)result["cleanup"] == "failed" && (string)State(owner, id)["state"] == "holding",
                         "unaccepted UP was reported released");
+                stream.Dispose();
+                Require(stream.Read().Select(e => e.Kind).SequenceEqual(new[] { "press" }), "rejected UP cleared the held marker");
                 Failure(() => owner.Admit("drag_move", Point(id), true, Request()), "busy");
                 input.FailUp = false;
                 Execute(owner, "drag_end", Wire.Obj("gestureId", id));

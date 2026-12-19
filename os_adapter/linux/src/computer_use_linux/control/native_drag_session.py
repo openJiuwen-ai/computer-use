@@ -70,9 +70,12 @@ def unknown_state(identifier):
 class _Owner:
     """One process generation. Its lease outlives its process until confirmed UP."""
 
-    def __init__(self, identifier, fd, launch, recover, stopped=None, scope=None, route=None, dispose=lambda: None):
+    def __init__(
+        self, identifier, fd, launch, recover, stopped=None, scope=None, route=None, dispose=lambda: None, activity=None
+    ):
         self.identifier, self.fd, self.scope, self.route = identifier, fd, scope, route
         self.recover = recover
+        self.activity = activity
         self.dispose = dispose
         self.stopped = stopped
         self.state = unknown_state(identifier)
@@ -178,6 +181,8 @@ class _Owner:
             self.condition.notify_all()
         if frame["event"] == "releasing":
             self.send({"action": "release_ack"})
+        elif self.activity is not None and frame["event"] in ("progress", "terminal"):
+            self.activity.held(self.state)
 
     def _supervise(self):
         frames = Frames(self.channel)
@@ -241,6 +246,8 @@ class _Owner:
             with self.condition:
                 self.completed.set()
                 self.condition.notify_all()
+            if self.activity is not None and self.terminal_at is None:
+                self.activity.held(self.state)
 
 
 class NativeHeldDrag:
@@ -416,7 +423,7 @@ class NativeHeldDrag:
 
                 self.current = _Owner(
                     params["gestureId"], fd, launch, recover, getattr(self.backend, "stopped", None),
-                    scope, app_route, dispose
+                    scope, app_route, dispose, activity=getattr(self.backend.desktop, "activity", None)
                 )
                 owner = self.current
         else:

@@ -226,3 +226,10 @@ class Server:
             self.write(stored)
         else:
             self.reply(identifier, **reply)
+        if accepted and isinstance(result, dict):
+            try:
+                activity = getattr(getattr(self.backend, "desktop", None), "activity", None)
+                if activity is not None:
+                    activity.completed(raw["method"], raw["params"], result, stored if encoded_observation else None)
+            except Exception:  # noqa: BLE001, S110 - a malformed optional fact must not terminate the session
+                pass

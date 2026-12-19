@@ -124,7 +124,7 @@ FILES = (
     "os_adapter/linux/requirements.lock",
 )
 
-RESOURCE_SUFFIXES = {".swift", ".m", ".h", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
+RESOURCE_SUFFIXES = {".swift", ".m", ".h", ".cs", ".py", ".svg", ".png", ".json", ".md", ".html", ".css", ".js", ".mjs"}
 
 
 def native_platform():
