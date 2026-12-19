@@ -147,8 +147,10 @@ def test_image_key_never_retries_after_a_live_modal_rejects_the_retained_root():
 
 @pytest.mark.parametrize("gesture", ["click", "drag", "scroll"])
 @pytest.mark.parametrize("dialog", [False, True])
-def test_fixed_capture_gesture_has_no_window_to_reselect(gesture, dialog):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_fixed_capture_gesture_has_no_window_to_reselect(gesture, dialog, platform):
     controller, app, window, target = positioned()
+    controller.transport.platform = platform
     controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
     if dialog:
         # The dialog itself is the requested window, not a member selected
@@ -181,7 +183,7 @@ def test_fixed_capture_gesture_propagates_live_native_verdict_once(code):
     assert controller.interfaces.write.arun.await_args.args[0].target == target
 
 
-@pytest.mark.parametrize("missing", ["membership", "native", "platform", "unbound"])
+@pytest.mark.parametrize("missing", ["membership", "native", "platform", "legacy_windows", "unbound"])
 def test_fixed_capture_gesture_keeps_membership_recovery(missing):
     controller, app, window, target = positioned()
     controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
@@ -193,7 +195,10 @@ def test_fixed_capture_gesture_keeps_membership_recovery(missing):
     elif missing == "native":
         member["nativeWindow"] = False
     elif missing == "platform":
+        controller.transport.platform = "linux"
+    elif missing == "legacy_windows":
         controller.transport.platform = "windows"
+        controller.transport.capabilities = ()
     else:
         app._instance.delivered_image = app._instance.window_images[identity]
         window = None

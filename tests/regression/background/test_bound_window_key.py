@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Keep an explicit, delivered macOS root bound through the native key write."""
+"""Keep an explicit, delivered native root bound through the key write."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -134,3 +134,22 @@ def test_keyboard_does_not_reselect_a_delivered_native_root(method, scenario):
     assert controller.reader.directory._query.await_count == (0 if scenario == "direct" else 1)
     writes.assert_awaited_once()
     assert writes.await_args.args[0].target.root_window == ("editor" if scenario == "child" else "a")
+
+
+@pytest.mark.parametrize("scenario", ["direct", "visual", "legacy", "child", "unobserved"])
+def test_windows_key_and_text_keep_the_retained_root_and_native_receiver_checks(scenario):
+    delivered = {"child": "editor", "unobserved": None}.get(scenario, "a")
+    controller, app, window = fixed_window(delivered=delivered, visual=scenario == "visual")
+    controller.transport.platform = app._instance.directory["platform"] = "windows"
+    app._instance.directory.pop("provider", None)
+    app._instance.members["a"].pop("content", None)
+    if scenario != "legacy":
+        controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
+    writes = AsyncMock(return_value="dispatched")
+    controller.interfaces.write = SimpleNamespace(arun=writes)
+    for operation in (lambda: app.press_key("ctrl+a", window=window), lambda: app.type_text("abc", window=window)):
+        assert operation() == "dispatched"
+        action = writes.await_args.args[0]
+        assert action.target.root_window == ("editor" if scenario == "child" else "a")
+        assert not action.intent.global_input
+    assert controller.reader.directory._query.await_count == (0 if scenario in ("direct", "visual") else 2)

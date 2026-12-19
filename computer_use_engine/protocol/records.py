@@ -174,6 +174,7 @@ class SurfaceInfo(TypedDict):
         parentState: Whether parent evidence is known, absent, or unknown.
         modal: Reported modality; None means unknown.
         nativeWindow: Whether a native window identity was observed.
+        detachedDocument: The background document has no attached rendering window.
         accessibility: Whether an accessibility root was observed.
         windowLayoutToken: Exact window layout marker within the sampled app observer incarnation.
     """
@@ -189,6 +190,7 @@ class SurfaceInfo(TypedDict):
     modal: bool | None
     content: NotRequired[SurfaceContent]
     nativeWindow: bool
+    detachedDocument: NotRequired[bool]
     accessibility: bool
     windowLayoutToken: NotRequired[str]
 

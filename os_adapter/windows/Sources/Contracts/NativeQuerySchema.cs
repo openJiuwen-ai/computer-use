@@ -56,8 +56,10 @@ namespace ComputerUse.Windows
                     Wire.Str(query, "installation");
                 break;
             case "surfaces":
-                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow");
+                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow,settleVisualInput");
                 Wire.Str(query, "application");
+                if (query.ContainsKey("settleVisualInput"))
+                    Wire.Bool(query, "settleVisualInput");
                 if (query.ContainsKey("includeAccessibility"))
                     Wire.Bool(query, "includeAccessibility");
                 if (query.ContainsKey("rootWindow"))
@@ -65,7 +67,9 @@ namespace ComputerUse.Windows
                 break;
             case "nodes":
                 Wire.Keys(query, "kind,fields,maxNodes,maxDepth",
-                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,poolReadMetadata,poolProperties");
+                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,poolReadMetadata,poolProperties,observationBase");
+                if (query.ContainsKey("observationBase"))
+                    Wire.Num(query, "observationBase", 0, 9007199254740991L, true);
                 if (query.ContainsKey("strictWindow"))
                     Wire.Bool(query, "strictWindow");
                 if (query.ContainsKey("poolReadMetadata"))

@@ -42,6 +42,14 @@ class WindowSource:
         return False
 
     @staticmethod
+    def supplement_visual_result(image, member):
+        return False
+
+    @staticmethod
+    def owned_window_notice(anchor, surfaces):
+        return None
+
+    @staticmethod
     def launch_receipt(first):
         return first.launch if isinstance(first, AppObservation) else None
 

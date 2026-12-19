@@ -25,6 +25,18 @@ namespace ComputerUse.Windows
         bool active, established;
         UIA.IAccessible providerClient, liveRegion;
 
+        internal static void AllowInitialRender(Window frame, Request request)
+        {
+            // Before final resolution, never between input edges. No frame
+            // arrival is required to proceed and no input is replayed.
+            if (frame == null || frame.Started <= 0) return;
+            double started = new DateTimeOffset(frame.Started, TimeSpan.Zero).ToUnixTimeMilliseconds();
+            int delay;
+            while ((delay = NativeDocumentStart.Next(started, frame.FirstSeen, Wire.Now, request.Deadline,
+                                                      () => Native.DetachedDocumentFrame(frame.Handle))) > 0)
+                request.Wait(delay);
+        }
+
         NativeWindowDocument(NativeReadStore store, Window frame, UiaElement document, IntPtr handle)
         {
             this.store = store;

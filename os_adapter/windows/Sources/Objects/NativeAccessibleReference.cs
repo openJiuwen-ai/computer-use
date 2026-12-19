@@ -59,7 +59,8 @@ namespace ComputerUse.Windows
         // accessibility client has requested the web content. A fresh UIA
         // document query followed by an MSAA hit on the frame requests
         // that content. The hit itself is never a target or an action.
-        internal static void RequestDocument(Window frame, UiaElement root, Request r, double until)
+        internal static void RequestDocument(Window frame, UiaElement root, Request r, double until,
+                                             bool refreshDetached = false)
         {
             if (root == null || Wire.Now >= until || !Native.BackgroundDocumentSource(frame.Handle) ||
                 Native.IsIconic(frame.Handle)) return;
@@ -72,9 +73,13 @@ namespace ComputerUse.Windows
                     var doc = UiaClient.Wrap(root.Native.FindFirst((UIA.TreeScope)4, condition));
                     return doc != null && doc.Native.CurrentIsOffscreen == 0 && UiaClient.FirstChild(doc) != null;
                 };
-                // Do not refresh an existing document's hit cache: a
-                // different point could evict the editor's current hit.
-                if (present()) return;
+                // A detached provider can keep its old, nonempty document
+                // indefinitely even after the DOM has changed. Ask it for a
+                // new accessibility frame only on a read. Input preparation
+                // must not evict an editor's current hit.
+                bool populated = present();
+                if (populated && (!refreshDetached || Wire.Now + 80 >= until ||
+                                  !Native.DetachedDocumentFrame(frame.Handle))) return;
                 Native.RECT box;
                 if (!Native.GetClientRect(frame.Handle, out box) || box.Right <= box.Left || box.Bottom <= box.Top)
                     return;
@@ -88,6 +93,15 @@ namespace ComputerUse.Windows
                 try { client.accHitTest(center.X, center.Y); }
                 catch (COMException) { }
                 catch (InvalidCastException) { }
+                if (populated)
+                {
+                    // The synchronous hit can be cached. Give the provider a
+                    // bounded opportunity to publish its asynchronous update.
+                    if (Wire.Now + 40 < until) r.Wait(40);
+                    r.Check();
+                    frame.Validate();
+                    return;
+                }
                 double end = Math.Min(until, Wire.Now + 200);
                 for (int delay = 8; Wire.Now + delay < end; delay = Math.Min(delay * 2, 40))
                 {

@@ -46,7 +46,7 @@ from computer_use.native.contracts import (
 from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
 from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
-from computer_use.native.macos_observation import MacOSObservationFrames
+from computer_use.native.observation_frames import ObservationFrames
 from computer_use.native.preview import follow_input_preview
 from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
@@ -300,7 +300,7 @@ class ConnectionPort:
         self.connection, self.policy = connection, policy
         self._operations = {}
         self._continuations = {}
-        self._macos_frames = MacOSObservationFrames()
+        self._observation_frames = ObservationFrames()
         self._activity_scopes = {}
         self._handed_off = {}
         self._handoff_failures = {}
@@ -371,6 +371,13 @@ class ConnectionPort:
                 "strict window collection requires a supporting Windows driver", "unsupported_operation"
             )
         self._check(operation)
+        if (
+            query["kind"] == "surfaces" and self.platform == "windows" and reading_write_result.get()
+            and "nativeVisualResponseV1" in self.capabilities
+        ):
+            # Discover newly owned windows after the existing pixel grace.
+            # Ordinary discovery and input preparation do not request it.
+            query = dict(query, settleVisualInput=True)
         result = await self.connection.request(
             "inspect",
             {"operation": operation, "target": encode_fields(target, _BINDING), "query": query,
@@ -887,6 +894,7 @@ class ConnectionPort:
         )
         payload, _ = await self._nodes_payload(
             operation, target, request, timeout_ms, decode_response=require_read_engine().open_read_envelope,
+            whole_window=scope_kind == "window",
         )
         return NativeReadCapture(payload.capture(scope_kind, tuple(sorted(self.capabilities))))
 
@@ -897,7 +905,8 @@ class ConnectionPort:
         return facts
 
     async def _nodes_payload(
-        self, operation: str, target: Binding, request: NativeNodeQuery, timeout_ms: int, *, decode_response=None
+        self, operation: str, target: Binding, request: NativeNodeQuery, timeout_ms: int, *,
+        decode_response=None, whole_window=False,
     ) -> tuple[Record | NativeReadFrame, Record | None]:
         self._check(operation)
         query = dict(kind="nodes", fields=list(request.fields), maxNodes=request.max_nodes, maxDepth=request.max_depth)
@@ -992,11 +1001,12 @@ class ConnectionPort:
                     )
                 )
         if (
-            decode_response is not None and self.platform == "macos" and focused_element
+            decode_response is not None
+            and ((self.platform == "macos" and focused_element) or (self.platform == "windows" and whole_window))
             and page is None and request.max_nodes >= 128 and request.max_depth >= 4
             and "nativeObservationDeltaV1" in self.connection.capabilities
         ):
-            decode_response = self._macos_frames.decoder(target, query, decode_response)
+            decode_response = self._observation_frames.decoder(self.platform, target, query, decode_response)
         result = await self.connection.request(
             "inspect",
             {"operation": operation, "target": encode_fields(target, _BINDING), "query": query,

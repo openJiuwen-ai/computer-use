@@ -28,7 +28,7 @@ from computer_use.native.queries import write_result_observation
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
-from computer_use.session.events import action_completed
+from computer_use.session.events import action_completed, input_dispatched
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget, env_milliseconds
@@ -293,6 +293,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             and isinstance(target, Binding) and target.root_window is not None
         ):
             if owner is not None and owner.operation is not None:
+                if owner.separate_cleanup and (owner.receipt is not receipt or not input_dispatched(receipt)):
+                    return await self.observe(request, outcome, progress, session_identity, related)
                 watched = await watch_foreground_return(self.controller, request.owner, related)
                 if watched is None:
                     return await self.observe(request, outcome, progress, session_identity, related)
@@ -303,7 +305,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 owner is not None and owner.operation is not None and related.changes is not None
                 and related.changes.response is not None and owner.receipt is receipt
             ):
-                # Only a fully released click reaches this handoff. Transfer
+                # Only a fully released input reaches this handoff. Transfer
                 # restitution once, retaining the original record for impact.
                 owner.deadline = self.controller.port.calls.retained_deadline()
                 observations.protect(pending, partial(complete_return, replace(owner), published=True))

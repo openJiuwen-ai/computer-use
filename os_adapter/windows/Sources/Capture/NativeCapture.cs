@@ -110,8 +110,13 @@ namespace ComputerUse.Windows
                 var windowImage = Image(kind, (string)target["surface"], start, geometry, png);
                 if (windowPixels.VisualText != null)
                     windowImage["visualText"] = windowPixels.VisualText;
-                if (windowPixels.Notes.Length > 0)
-                    windowImage["stopReasons"] = windowPixels.Notes;
+                var imageNotes = windowPixels.Notes;
+                if (Native.DetachedDocumentFrame(window.Handle))
+                    imageNotes = imageNotes.Concat(new[] {
+                        "The background document has no attached rendering window. Pixels may predate the latest input."
+                    }).ToArray();
+                if (imageNotes.Length > 0)
+                    windowImage["stopReasons"] = imageNotes;
                 if (captures != null)
                 {
                     if (new NativePointerLayout().Signature != layout.Signature)

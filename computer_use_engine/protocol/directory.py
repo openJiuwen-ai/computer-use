@@ -33,6 +33,7 @@ _surface_fields = {
     "parentState": enum("known", "none", "unknown"),
     "modal": boolean().nullable(),
     "nativeWindow": boolean(),
+    "detachedDocument": boolean().optional(),
     "accessibility": boolean(),
     "content": obj({
         "kind": enum("window", "menu", "popup", "application", "unknown"),

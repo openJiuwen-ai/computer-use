@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A negotiated macOS frame must reach the same Rust reader and diagnostics."""
+"""Negotiated window frames must reach the same Rust reader and diagnostics."""
 
 import asyncio
 import base64
@@ -18,8 +18,9 @@ def _line(value):
 
 
 class DeltaConnection(ReplyConnection):
-    def __init__(self, *, support=True):
-        super().__init__({})
+    def __init__(self, *, platform="macos", support=True):
+        super().__init__({}, platform=platform)
+        self.os_name = platform
         self._hello["capabilities"] += ("nativeFocusedReadV1",)
         if support:
             self._hello["capabilities"] += ("nativeObservationDeltaV1",)
@@ -28,7 +29,7 @@ class DeltaConnection(ReplyConnection):
 
     def _write(self, value):
         self.sent.append(value)
-        result = _observation()
+        result = _observation(self.os_name)
         title = f"界面 {len(self.sent)}"
         result["nodes"][0]["properties"][1]["value"]["data"] = title
         identity = {"version": value["version"], "session": value["session"], "id": value["id"]}
@@ -42,7 +43,7 @@ class DeltaConnection(ReplyConnection):
             assert old[opening:end] == full[opening:end]
             patch = {
                 "base": base,
-                "kind": "macosObservationDelta",
+                "kind": self.os_name + "ObservationDelta",
                 "copies": [[opening, opening, end - opening]],
                 "size": len(full),
                 "literal": base64.b64encode(full[:opening] + full[end:]).decode(),
@@ -56,9 +57,10 @@ class DeltaConnection(ReplyConnection):
 
 
 @pytest.mark.parametrize("support", [True, False])
-def test_only_negotiated_windows_use_the_last_accepted_base_and_deliver_all_current_fields(native_read, support):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_only_negotiated_windows_use_the_last_accepted_base_and_deliver_all_current_fields(native_read, support, platform):
     async def run():
-        connection = DeltaConnection(support=support)
+        connection = DeltaConnection(support=support, platform=platform)
         port = ConnectionPort(connection, HostPolicy())
         port._operations["op"] = (connection.session_identity, None)
         target = Binding("session", None, None, "surface", node="root")
@@ -66,8 +68,10 @@ def test_only_negotiated_windows_use_the_last_accepted_base_and_deliver_all_curr
         diagnostics.set_diagnostic_handler(records.append)
         try:
             for step, whole in enumerate((True, False, True, True), 1):
+                fields = ["AXRole", "AXTitle"] if platform == "macos" else ["ControlType", "Name"]
                 observation = await port.nodes(
-                    "op", target, ["AXRole", "AXTitle"], 2000, 100, 5000, focused_element=whole, scope_kind="window"
+                    "op", target, fields, 2000, 100, 5000, focused_element=whole if platform == "macos" else None,
+                    scope_kind="window" if whole else "node",
                 )
                 assert observation.capture.node_view("root", ["name"]) == {"name": f"界面 {step}"}
                 if step == 3:
@@ -86,15 +90,17 @@ def test_only_negotiated_windows_use_the_last_accepted_base_and_deliver_all_curr
     asyncio.run(run())
 
 
-def test_focused_probe_cannot_displace_the_window_baseline(native_read):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_focused_probe_cannot_displace_the_window_baseline(native_read, platform):
     async def run():
-        connection = DeltaConnection()
+        connection = DeltaConnection(platform=platform)
         port = ConnectionPort(connection, HostPolicy())
         port._operations["op"] = (connection.session_identity, None)
         target = Binding("session", None, None, "surface", node="root")
         for limit in (2000, 8, 2000):
             await port.nodes(
-                "op", target, ["AXRole", "AXTitle"], limit, 100, 5000, focused_element=True, scope_kind="window"
+                "op", target, ["AXRole"] if platform == "macos" else ["Name"], limit, 100, 5000,
+                focused_element=True if platform == "macos" else None, scope_kind="window",
             )
         queries = [message["params"]["query"] for message in connection.sent]
         assert "observationBase" not in queries[1]
@@ -107,6 +113,7 @@ def test_focused_probe_cannot_displace_the_window_baseline(native_read):
     "change",
     [
         {"base": 99},
+        {"kind": "windowsObservationDelta"},
         {"size": 17 << 20},
         {"size": False},
         {"literal": "!!"},
@@ -120,24 +127,24 @@ def test_focused_probe_cannot_displace_the_window_baseline(native_read):
     ],
 )
 def test_invalid_delta_cannot_rebind_a_base_or_expand_past_a_frame(change):
-    from computer_use.native.macos_observation import _apply_delta
+    from computer_use.native.observation_frames import _apply_delta
 
     patch = {"kind": "macosObservationDelta", "base": 1, "size": 1, "literal": "", "copies": [[0, 0, 1]]}
     with pytest.raises(ValueError):
-        _apply_delta({**patch, **change}, (1, b"A"), 1024)
+        _apply_delta({**patch, **change}, (1, b"A"), 1024, "macos")
 
 
 def test_delta_cannot_change_reply_identity_or_follow_a_new_session():
-    from computer_use.native.macos_observation import MacOSObservationFrames
+    from computer_use.native.observation_frames import ObservationFrames
 
-    frames = MacOSObservationFrames()
+    frames = ObservationFrames()
     target = Binding("session", None, None, "surface", node="root")
     body = _line({"version": 6, "session": "session", "id": 1, "result": _observation()})
 
     def decode(raw, _):
         return json.loads(raw)
 
-    frames.decoder(target, {}, decode)(body, 10000)
+    frames.decoder("macos", target, {}, decode)(body, 10000)
     patch = {
         "kind": "macosObservationDelta",
         "base": 1,
@@ -147,9 +154,9 @@ def test_delta_cannot_change_reply_identity_or_follow_a_new_session():
     }
     delta = _line({"version": 6, "session": "session", "id": 2, "result": patch})
     with pytest.raises(ValueError, match="mismatched"):
-        frames.decoder(target, {}, decode)(delta, 10000)
+        frames.decoder("macos", target, {}, decode)(delta, 10000)
     new_query = {}
     other = Binding("different", None, None, "surface", node="root")
     with pytest.raises(ValueError, match="unexpected"):
-        frames.decoder(other, new_query, decode)(delta, 10000)
+        frames.decoder("macos", other, new_query, decode)(delta, 10000)
     assert new_query == {"observationBase": 0}

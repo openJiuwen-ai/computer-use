@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 def native_retained_input(port: NativePort) -> bool:
     """The input operation checks the original binding and live window boundary together."""
-    return "nativeRetainedInputScopeV1" in getattr(port, "capabilities", ()) and port.platform == "macos"
+    return "nativeRetainedInputScopeV1" in getattr(port, "capabilities", ()) and port.platform in ("macos", "windows")
 
 
 def ancestry(directory: DirectoryFacts, window: str, root: str) -> Knowledge:

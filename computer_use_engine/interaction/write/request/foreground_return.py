@@ -10,7 +10,7 @@ from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
 from computer_use.interaction.query.instances.scope import sample_directory
-from computer_use.interaction.read.views.changes import ClickResponse
+from computer_use.interaction.read.views.changes import InputResponse, PostwriteChanges
 from computer_use.interaction.write.impact import actual_impact
 from computer_use.native.queries import write_result_observation
 from computer_use.session.events import action_completed
@@ -47,8 +47,13 @@ async def _toggle_progress(controller, related):
 
 
 async def watch_foreground_return(controller, app, related):
-    """Settle the original click before returning, without acquiring an intermediate tree."""
+    """Keep the original desktop evidence without acquiring an intermediate observation."""
     changes = related.changes
+    if controller.port.platform == "windows" and "nativeVisualResponseV1" in controller.port.capabilities:
+        # Each native write has already completed its input cleanup. Its
+        # desktop sample remains live until the read or next input boundary.
+        changes = changes or PostwriteChanges(None)
+        return replace(related, changes=replace(changes, response=InputResponse.native_visual()))
     if changes is None or changes.baseline is None or "nativeAppChangeEvents" not in controller.port.capabilities:
         return None
     settling_started = monotonic()
@@ -59,7 +64,7 @@ async def watch_foreground_return(controller, app, related):
             events = await changes.watch_click(controller, settling_started=settling_started)
             if events is None:
                 return None
-            if isinstance(events, ClickResponse):
+            if isinstance(events, InputResponse):
                 return replace(related, changes=replace(changes, response_watched=True, response=events))
         if checked is not None or events:
             # Even AXValueChanged can be the first symptom of a new window.

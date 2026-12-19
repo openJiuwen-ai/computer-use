@@ -12,6 +12,7 @@ namespace ComputerUse.Windows
         internal IntPtr Handle;
         internal uint Pid;
         internal long Started, Generation;
+        internal readonly double FirstSeen = Wire.Now;
         internal string Ref, Scope, Selector, Name;
         // Hosted editors may run in a different process from the top-level
         // shell. Bind the actual child's process and generation; never lend

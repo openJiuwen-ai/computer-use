@@ -9,6 +9,7 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -26,7 +27,9 @@ from uuid import uuid4
 from background_form_parity import FORM, exercise, exercise_search, form_state
 from background_form_parity import marker as form_marker
 from computer_use import ClickOption, Computer, ComputerUseError
+from computer_use.client.execution import execution_scope
 from computer_use.paths import native_driver
+from PIL import Image
 from windows_app_held_drag import marker, probe_driver, wait_until
 from windows_background_click import GuiThread, Input, InputUnion, KeyboardInput, foreground_identity
 from windows_clipboard_fixture import ClipboardFixture
@@ -581,6 +584,74 @@ def expect_handoff(matrix, receiver, text, index=0):
         raise AssertionError("typing continued after the local editor changed")
     finally:
         item["elapsedMs"] = round(1000 * (time.perf_counter() - started), 1)
+
+
+def wpf_late_response(matrix):
+    """Freeze what the caller received, then compare it to the app's independent event log."""
+    kind = matrix.report["scenario"].removeprefix("wpf-late-")
+    exact = kind == "title"
+    if exact:
+        kind = "owned"
+    matrix.start(build_wpf(matrix, "WindowsDelayedResponse"), matrix.folder, matrix.title, kind)
+    path = matrix.folder / "state"
+    initial = read_json(path, lambda s: s["hwnd"])
+    with matrix.cover(initial["hwnd"]):
+        if exact:
+            app, window = matrix.computer.app(window_title=matrix.title), None
+        else:
+            rows = matrix.computer.list_windows(app_name="WindowsDelayedResponse").windows
+            row = next(item for item in rows if item.title == matrix.title)
+            app, window = matrix.computer.app(row.app_id), row.window_ref
+        first = app.read(view="both", window=window)
+        assert "Initial page" in first.text
+        reset = app.element([{"identifier": "FormReset"}], window=window)
+        if kind == "owned":
+            point = marker(first.screenshot, (226, 113, 27))
+
+            def show():
+                return app.click(at=point, window=window, force_pointer=True)
+        elif kind == "inline":
+
+            def show():
+                return app.press_key("F5", window=window)
+        else:
+            show = app.element([{"identifier": "PopupStart"}], window=window).click
+
+        def evidence(obs):
+            image = Image.open(io.BytesIO(obs.screenshot)).convert("RGB")
+            pixel_count = sum(
+                count for count, (r, g, b) in image.getcolors(image.width * image.height)
+                if r > 163 and g < 68 and b > 163
+            )
+            return "LATE RESPONSE" in obs.text, pixel_count > 800
+
+        delivered = {}
+
+        def perform(action, explicit):
+            with execution_scope(app._executor):
+                result = action()
+                if explicit:
+                    observed = app.read(view="both", full=True, window=window)
+            if explicit:
+                delivered["explicit"] = evidence(observed)
+            return result
+
+        response = matrix.call("delayed", lambda: perform(show, exact or kind == "inline"))
+        delivered["automatic"] = evidence(response.observation)
+        matrix.report["delivered"] = delivered
+        event = read_json(path, lambda s: s["shows"])
+        matrix.report["delayMs"] = event["elapsed"]
+        assert event["opens"] == event["shows"] == 1 and event["owned"] == (kind == "owned"), event
+        if exact:
+            assert "owned window is open" in response.observation.text
+        expected = kind != "silent" and not exact
+        assert all(pair == (expected, expected) for pair in delivered.values()), delivered
+        closed = matrix.call("clear", lambda: perform(reset.click, False))
+        delivered["clear"] = evidence(closed.observation)
+        event = read_json(path, lambda s: s["resets"])
+        assert event["opens"] == event["shows"] == event["resets"] == 1 and not event["owned"], event
+        assert delivered["clear"] == (False, False), delivered
+        assert "owned window is open" not in closed.observation.text
 
 
 def wpf_navigation(matrix):
@@ -1400,6 +1471,31 @@ def browser_values(hwnd, token):
     return json.loads(caption(hwnd).split(token + "|", 1)[1].split("|")[0])
 
 
+def browser_late_response(matrix, app, hwnd, token):
+    """A covered document can have a live but stale accessibility tree and frozen pixels."""
+    matrix.call("read", lambda: app.read(view="tree", full=True), read=True)
+    show, reset = app.element("Open notice"), app.element("Reset notice")
+    observations = {}
+
+    def press(name, button):
+        with execution_scope(app._executor):
+            result = button.click()
+            view = app.read(view="both", full=True)
+        observations[name] = ("LATE RESPONSE" in view.text, "may predate" in view.text)
+        assert view.screenshot
+        return result
+
+    matrix.call("delayed", lambda: press("open", show))
+    wait_until(lambda: browser_values(hwnd, token)[0] == "late")
+    state = browser_values(hwnd, token)
+    matrix.report.update(delivered=observations, delayMs=state[3], documentHidden=state[4])
+    assert state[1:3] == [1, 0] and observations["open"][0], (state, observations)
+    matrix.call("reset", lambda: press("close", reset))
+    wait_until(lambda: browser_values(hwnd, token)[0] == "base")
+    state = browser_values(hwnd, token)
+    assert state[1:3] == [1, 1] and not observations["close"][0], (state, observations)
+
+
 def browser_hit(matrix, app, hwnd, token, variant):
     def observe():
         values = browser_values(hwnd, token)
@@ -1810,6 +1906,38 @@ def browser(matrix):
             encoding="utf-8",
         )
         page = fixture.resolve().as_uri()
+    if variant == "late":
+        fixture = matrix.folder / "response.html"
+        fixture.write_text(
+            """<!doctype html><button id="start">Open notice</button><button id="reset">Reset notice</button>
+            <p id="status">Initial page</p><script>
+            const label = document.getElementById("status");
+            let opens = 0, resets = 0, elapsed = 0;
+            function publish(status) {
+                const data = [status, opens, resets, elapsed, document.hidden];
+                document.title = location.hash.slice(1) + '|' + JSON.stringify(data) + '|';
+            }
+            document.getElementById("start").onclick = () => {
+                opens++;
+                const start = performance.now();
+                label.textContent = "Preparing";
+                publish("pending");
+                setTimeout(() => {
+                    label.textContent = "LATE RESPONSE";
+                    elapsed = Math.round(performance.now() - start);
+                    publish("late");
+                }, 320);
+            };
+            document.getElementById("reset").onclick = () => {
+                resets++;
+                label.textContent = "Initial page";
+                publish("base");
+            };
+            publish("base");
+            </script>""",
+            encoding="utf-8",
+        )
+        page = fixture.resolve().as_uri()
     if variant == "chord":
         # An application can consume Ctrl+V outside an editor. Never
         # inspect the clipboard or let the browser perform a paste.
@@ -1945,6 +2073,8 @@ def browser(matrix):
     app = matrix.computer.app(window_title=initial)
     app.read(view="image")
     with matrix.cover(hwnd):
+        if variant == "late":
+            return browser_late_response(matrix, app, hwnd, token)
         if variant == "continuity":
             wait_until(lambda: browser_values(hwnd, token)[2] == 0)
             before = matrix.report["before"] = browser_values(hwnd, token)
@@ -2155,6 +2285,10 @@ SCENARIOS = {
     "wpf-move-app": wpf_navigation,
     "wpf-move-element": wpf_navigation,
     "wpf-move-tab": wpf_navigation,
+    "wpf-late-owned": wpf_late_response,
+    "wpf-late-title": wpf_late_response,
+    "wpf-late-inline": wpf_late_response,
+    "wpf-late-silent": wpf_late_response,
     "wpf-peer-app": wpf_peer,
     "wpf-peer-element": wpf_peer,
     "wpf-app": wpf_form,
@@ -2187,6 +2321,8 @@ SCENARIOS = {
     "edge-stale": browser,
     "chrome-paste-cancel": browser,
     "edge-paste-cancel": browser,
+    "chrome-late": browser,
+    "edge-late": browser,
     "chrome-paste": browser,
     "edge-paste": browser,
     "chrome-rich-click": browser,

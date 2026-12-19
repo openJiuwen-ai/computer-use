@@ -37,7 +37,8 @@ namespace ComputerUse.Windows
                                                 new NativeAppDragEndpoints(reader.Store, pointerProvider));
             return new NativeRuntime(session, reader, execution, new NativeCapture(reader.Store, session, captures),
                                      AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store), heldDrag,
-                                     target => NativeDesktopEvents.ObserveOwner(reader.Store.RetainedHandle(target)));
+                                     target => NativeDesktopEvents.ObserveOwner(reader.Store.RetainedHandle(target)),
+                                     reader.NoteVisualInput);
         }
 
         [MTAThread]

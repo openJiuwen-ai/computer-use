@@ -106,10 +106,15 @@ class InterfaceReadPipeline:
             sampled = None
             if response is not None and response.collecting_early():
                 sampled = await self._early_directory(ui, view, related)
-            directory, first = await resolve(
-                controller, ui, view, lookup_installed=explicit_read and menu_path is None,
-                **({"sampled": sampled} if sampled is not None else {}),
-            )
+            # An explicit read joined to the Windows result needs the same
+            # late window inventory as the automatic image. Keep its own
+            # body profile and delivery options outside this narrow scope.
+            joined = explicit_read and related is not None and controller.transport.platform == "windows"
+            with write_result_observation() if joined else nullcontext():
+                directory, first = await resolve(
+                    controller, ui, view, lookup_installed=explicit_read and menu_path is None,
+                    **({"sampled": sampled} if sampled is not None else {}),
+                )
             if response is not None and await response.check_presentation(controller, related, directory):
                 # A presentation wait can change the recipient or replace
                 # the newly discovered window. Collect current facts again.

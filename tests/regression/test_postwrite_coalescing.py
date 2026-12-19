@@ -81,20 +81,108 @@ def test_no_public_batch_interface(editor):
     assert not hasattr(editor.app, "batch")
 
 
-@pytest.mark.parametrize("mode", ["bound", "legacy", "other-platform"])
+@pytest.mark.parametrize("mode", ["bound", "windows", "legacy", "other-platform"])
 def test_native_retained_element_uses_admission_not_a_preliminary_catalogue(editor, mode):
     controller = editor.controller
     if mode != "legacy":
         controller.transport.capabilities = ("nativeRetainedInputScopeV1",)
     if mode == "other-platform":
         controller.transport.platform = "linux"
+    if mode == "windows":
+        controller.transport.platform = "windows"
+        editor.app._instance.directory["platform"] = "windows"
     with execution_scope(editor.app._executor):
         first = editor.first.click()
         last = editor.second.type_text("123")
     assert first.status == last.status == "dispatched"
     assert editor.events == ["input", "input", "read"]
     assert [call.args[1].node for call in controller.engine.execute.await_args_list] == ["field-1", "field-2"]
-    assert controller.reader.directory.scoped_surfaces.await_count == (0 if mode == "bound" else 2)
+    assert controller.reader.directory.scoped_surfaces.await_count == (0 if mode in ("bound", "windows") else 2)
+
+
+@pytest.mark.parametrize("mode", ["automatic", "explicit", "inspect", "legacy", "cross-window", "failed"])
+def test_windows_script_settles_each_desktop_owner_but_shares_the_last_capture(editor, mode):
+    from computer_use.native.contracts import Cleanup
+    from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
+
+    controller = editor.controller
+    controller.transport.platform = editor.app._instance.directory["platform"] = "windows"
+    controller.transport.capabilities = ("nativePostwriteForegroundReturn",)
+    if mode != "legacy":
+        controller.transport.capabilities += ("nativeVisualResponseV1",)
+    active = set()
+
+    def execute(intent, target, **kwargs):
+        assert not active
+        editor.events.append("input")
+        if mode == "failed" and target.node == "field-2":
+            raise ComputerUseError({"code": "stale_target", "detail": "gone", "target": "control", "effect": "none"})
+        owner = current_return.get()
+        owner.operation, owner.session = target.node, controller.transport.session_identity
+        owner.separate_cleanup = True
+        active.add(target.node)
+        return {"status": "dispatched", "target": "field", "detail": "sent"}
+
+    def finish(operation, timeout_ms):
+        assert timeout_ms > 0
+        active.remove(operation)
+        editor.events.append("return " + operation)
+        return ForegroundReturnReceipt(None, (), Cleanup.COMPLETE)
+
+    controller.port.finish_foreground_return = AsyncMock(side_effect=finish)
+    controller.engine.execute.side_effect = execute
+    with execution_scope(editor.app._executor):
+        one = editor.first.click()
+        assert one.status == "dispatched"
+        if mode == "inspect":
+            assert one.observation is not None
+        if mode == "failed":
+            with pytest.raises(ComputerUseError, match="gone"):
+                editor.second.type_text("abc")
+        else:
+            two = (editor.other if mode == "cross-window" else editor.second).type_text("abc")
+            if mode == "explicit":
+                view = editor.app.read(view="both", full=True)
+    assert not active
+    if mode == "failed":
+        assert one.observation is not None and len(editor.receipts) == 1
+        assert editor.events == ["input", "return field-1", "input", "read"]
+        return
+    assert two.status == "dispatched" and two.observation is not None and len(editor.receipts) == 2
+    if mode == "explicit":
+        assert two.observation is view
+    if mode in ("inspect", "legacy", "cross-window"):
+        assert editor.events == ["input", "read", "return field-1", "input", "read", "return field-" + (
+            "3" if mode == "cross-window" else "2"
+        )]
+        assert one.observation is not None
+    else:
+        assert one.observation is None
+        assert editor.events == ["input", "return field-1", "input", "read", "return field-2"]
+
+
+@pytest.mark.parametrize("mode", ["shared", "ordinary", "legacy", "mac"])
+def test_only_postwrite_windows_directory_requests_the_native_rendering_barrier(editor, mode):
+    from computer_use.native.queries import write_result_observation
+    from computer_use.protocol.execution import decode_inspect_query
+
+    conn, port = editor.controller.transport, editor.controller.port
+    conn.platform = "macos" if mode == "mac" else "windows"
+    conn.capabilities = ("nativeDirectory",) + (() if mode == "legacy" else ("nativeVisualResponseV1",))
+    conn.request = AsyncMock(return_value=dict(editor.app._instance.directory, platform=conn.platform))
+    target = Binding("session", None, None, None)
+    port._operations["read"] = (conn.session_identity, target)
+    query = {"kind": "surfaces", "application": "editor"}
+
+    async def collect():
+        with write_result_observation() if mode != "ordinary" else nullcontext():
+            return await port.directory("read", target, query, 1500)
+
+    editor.app._executor.run(collect)
+    sent = conn.request.await_args.args[1]["query"]
+    assert sent == (dict(query, settleVisualInput=True) if mode == "shared" else query)
+    assert "settleVisualInput" not in query
+    assert decode_inspect_query(sent) == sent
 
 
 @pytest.mark.parametrize("failure", ["blocked_by_modal", "stale_target"])
@@ -743,7 +831,7 @@ def test_capture_reserve_is_not_the_end_of_click_protection(monkeypatch, suffix)
         controller = SimpleNamespace(port=SimpleNamespace(capabilities=(
             "nativePostwriteForegroundReturn", "nativeResponseCatalogueV1",
         )))
-        response = changes.ClickResponse.protected(controller, clock[0])
+        response = changes.InputResponse.protected(controller, clock[0])
         executor = SimpleNamespace(register_foreground_return=lambda _: None, forget_foreground_return=lambda _: None)
         queue = observations.ScriptObservations(controller, executor)
         queue.pending = SimpleNamespace(
@@ -1790,14 +1878,19 @@ def test_in_flight_write_keeps_its_app_when_the_script_exits(editor, step):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("platform", ["macos", "windows"])
 @pytest.mark.parametrize("probe", ["unknown", "same", "modal"])
-def test_bound_key_rechecks_receiver_without_requiring_a_new_catalogue(editor, probe):
+def test_bound_key_rechecks_receiver_without_requiring_a_new_catalogue(editor, probe, platform):
     from compat_application_fixtures import directory, surface
     from computer_use.interaction.query.instances.scope import adopt
+    from computer_use.native.queries import reading_write_result
     from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
 
     controller, app = editor.controller, editor.app
     controller.transport.capabilities = ("nativeWindowScope", "nativeKeyboardIntents")
+    if platform == "windows":
+        controller.transport.platform = app._instance.directory["platform"] = platform
+        controller.transport.capabilities += ("nativeRetainedInputScopeV1", "nativeVisualResponseV1")
     root = WindowIdentity.of(app._instance.members["a"])
     app._instance.window_contexts[root] = DeliveredWindowContext(root, LookupContext(root), 1)
     facts = directory(surface("a"), surface("b"))
@@ -1814,12 +1907,19 @@ def test_bound_key_rechecks_receiver_without_requiring_a_new_catalogue(editor, p
 
         controller.interfaces.read.side_effect = read
 
+    probes = []
+
+    def receiver_directory(*args, **kwargs):
+        probes.append(reading_write_result.get())
+        if probe == "unknown":
+            raise TimeoutError("optional catalogue unavailable")
+        return facts
+
     with execution_scope(app._executor):
         first = editor.first.click()
-        controller.reader.directory.scoped_surfaces.return_value = facts
-        if probe == "unknown":
-            controller.reader.directory.scoped_surfaces.side_effect = TimeoutError("optional catalogue unavailable")
+        controller.reader.directory.scoped_surfaces.side_effect = receiver_directory
         last = app.press_key("Return", window=0)
+    assert probes == [platform == "windows"]
     target = controller.engine.execute.call_args.args[1]
     assert target.root_window == ("child" if probe == "modal" else "a")
     assert editor.events == (["input", "read", "input", "read"] if probe == "modal" else ["input", "input", "read"])

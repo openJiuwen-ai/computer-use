@@ -56,6 +56,7 @@ namespace ComputerUse.Windows
         readonly NativeCapturePipeline captures;
         readonly NativeExecution writer;
         readonly Func<Dictionary<string, object>, Func<bool>> observeOwner;
+        readonly Action<Dictionary<string, object>, string> noteVisualInput;
         readonly INativeHeldDrag heldDrag;
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
@@ -104,7 +105,8 @@ namespace ComputerUse.Windows
             INativeCaptureBackend capture = null,
             Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer = null,
             NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null,
-            Func<Dictionary<string, object>, Func<bool>> observeOwner = null)
+            Func<Dictionary<string, object>, Func<bool>> observeOwner = null,
+            Action<Dictionary<string, object>, string> noteVisualInput = null)
         {
             this.session = session;
             this.heldDrag = heldDrag;
@@ -112,6 +114,7 @@ namespace ComputerUse.Windows
             this.reader = reader;
             this.writer = writer;
             this.observeOwner = observeOwner;
+            this.noteVisualInput = noteVisualInput;
             this.launch = launch;
             this.capture = capture;
             this.displayPointer = displayPointer;
@@ -425,6 +428,13 @@ namespace ComputerUse.Windows
                 r.Check();
                 object result = installation ? launch.Execute(write, target, command, r)
                                              : writer.Execute(write, command, r, operation, step);
+                // The addressed mouse/key owner may be in another process.
+                // Its local paint clock cannot protect this worker's next
+                // directory or capture. Record delivery (including uncertainty)
+                // once, after the actual step and outside journal replay.
+                if (noteVisualInput != null && !installation && !NativeBinding.IsGlobal(original) &&
+                    !Equals(Wire.Object(result)["dispatch"], "notDispatched"))
+                    noteVisualInput(target, (string)write.Intent["kind"]);
                 if (write.InputRevoked)
                 {
                     var record = Wire.Object(result);

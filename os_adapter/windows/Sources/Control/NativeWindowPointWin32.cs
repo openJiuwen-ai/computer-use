@@ -62,6 +62,8 @@ namespace ComputerUse.Windows
 
             public void Refresh(Request r, bool resolveChild = false)
             {
+                if (root != null && !frameHit.HasValue && receiver.Handle == root.Handle && pair == null)
+                    NativeWindowDocument.AllowInitialRender(root, r);
                 Resolve(r, true, resolveChild);
             }
             void Resolve(Request r, bool resample, bool resolveChild)

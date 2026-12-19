@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from time import monotonic
@@ -17,6 +17,7 @@ from computer_use.interaction.agent.requests import ActOnElement, ObserveUI, Res
 from computer_use.interaction.query.instances.membership import ancestor, retained_window_node
 from computer_use.interaction.query.instances.scope import refresh, sample_directory
 from computer_use.native.contracts import Binding
+from computer_use.native.queries import write_result_observation
 from computer_use.native.query.directory import select_surface
 from computer_use.native.scopes import window_binding
 from computer_use.session.capture_options import visual_text_scope
@@ -155,7 +156,7 @@ class _Capture:
 
 
 @dataclass
-class _ProtectedClick:
+class _ProtectedInput:
     capture: _Capture
     finish: Callable
     timer: asyncio.Task
@@ -172,10 +173,10 @@ class ScriptObservations:
         self._detached = False
         self._lock = asyncio.Lock()
         self._running = None
-        self._response: _ProtectedClick | None = None
+        self._response: _ProtectedInput | None = None
 
     def protect(self, result, complete):
-        """Keep the click's own native monitor only for its original settling interval."""
+        """Keep this write's native monitor through its read or until its idle deadline."""
         pending = self.pending
         response = pending.related.changes.response
 
@@ -197,11 +198,11 @@ class ScriptObservations:
                 await finish()
 
         self.executor.register_foreground_return(self)
-        self._response = _ProtectedClick(pending, finish, asyncio.create_task(on_idle()))
+        self._response = _ProtectedInput(pending, finish, asyncio.create_task(on_idle()))
         result.on_impact(pending.receipt, self._inspect_impact)
 
     async def release(self):
-        """Cancellation and shutdown may release the click, never start a read."""
+        """Cancellation and shutdown may release the input, never start a read."""
         async with self._lock:
             await self._finish_response(cancelled=True)
 
@@ -256,6 +257,18 @@ class ScriptObservations:
         if self._response is not None and not self.executor.is_owner:
             self.executor.run(resolve)
 
+    def _visual_receiver(self):
+        """An implicit key may belong to a dialog opened by the previous command."""
+        return (
+            self.pending is not None and self.pending.receipt.get("intent") in ("click", "openMenu", "action", "key")
+            and self.controller.port.platform == "windows"
+            and "nativeVisualResponseV1" in self.controller.port.capabilities
+        )
+
+    def receiver_scope(self):
+        """Use the native rendering interval for the one live receiver sample."""
+        return write_result_observation() if self._visual_receiver() else nullcontext()
+
     @asynccontextmanager
     async def _serialized(self):
         owner = current_operation_budget()
@@ -279,12 +292,12 @@ class ScriptObservations:
                 pending.session != self.controller.transport.session_identity or not pending.covers(request)
             ):
                 await self.publish()
-            # A fixed implicit key resolves its live receiver before the
-            # first input claim. All other writes must join the prior click now.
+            # An implicit key resolves its live receiver before the
+            # first input claim. All other writes must join the prior owner now.
             shared_key = (
                 pending is not None and self._response is not None and self._response.capture is pending
-                and isinstance(request, UIKeyboard) and request.window is not None
-                and request.target is None and not request.global_input and pending.related.changes.response.presentation
+                and isinstance(request, UIKeyboard) and request.target is None and not request.global_input
+                and (self._visual_receiver() or request.window is not None and pending.related.changes.response.presentation)
             )
             # A screenshot also needs protection. The read pipeline defers
             # its pixels to the usual boundary under this same writer.
@@ -513,7 +526,7 @@ class _Script:
         except Exception as failure:
             if primary is None:
                 raise
-            primary.add_note(f"Could not return the foreground after the last dispatched click: {failure}")
+            primary.add_note(f"Could not return the foreground after the last dispatched input: {failure}")
         finally:
             _script.reset(self._token)
 

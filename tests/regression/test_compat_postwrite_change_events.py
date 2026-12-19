@@ -15,7 +15,7 @@ from compat_refresh_fixtures import recorded_snapshot
 from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.content import has_content_progress
-from computer_use.interaction.read.views.changes import ClickResponse, PostwriteChanges
+from computer_use.interaction.read.views.changes import InputResponse, PostwriteChanges
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.window_parts import WindowPart
@@ -107,7 +107,7 @@ def test_early_catalogue_cannot_preempt_the_original_read(monkeypatch, probe):
     monkeypatch.setattr(type(controller.reader.directory), "scoped_surfaces", sample)
     initial = parent_result(state, a, before, before)
     prior = SimpleNamespace(node_count=480) if probe == "large" else initial.tree
-    watched = PostwriteChanges(STAMP, prior, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, prior, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     pipeline = InterfaceReadPipeline(controller)
     pipeline.collect_resolved = AsyncMock()
@@ -167,7 +167,7 @@ def test_content_before_a_late_popup_reuses_only_stable_content(monkeypatch, cos
     budget = SimpleNamespace(target_available_ms=lambda: 440, available_ms=lambda: None)
     monkeypatch.setattr(changes, "current_operation_budget", lambda: budget)
     monkeypatch.setattr(changes, "_can_overlap", lambda _: True)
-    response = ClickResponse.protected(controller, clock[0])
+    response = InputResponse.protected(controller, clock[0])
     watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=response)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
@@ -213,7 +213,7 @@ def test_silent_same_window_click_response(monkeypatch, revision, progress, refr
 
     monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     monkeypatch.setattr(changes, "has_content_progress", lambda *_: progress)
-    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert ("Late embedded dialog" in result.text) == refresh_body
@@ -259,7 +259,7 @@ def test_speculative_read_failure_preserves_the_late_capture_only_in_the_same_se
     pipeline = InterfaceReadPipeline(controller)
     controller.reader.read = AsyncMock(side_effect=capture)
     pipeline.windows.member = AsyncMock(side_effect=capture)
-    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     run = pipeline.collect_resolved(app, "tree", False, None, before, None, None, related)
     if retired:
@@ -311,7 +311,7 @@ def test_uncertain_click_recheck_keeps_the_best_same_window_content(monkeypatch,
     ))
     if gap == "body":
         pipeline.windows.member.side_effect = TimeoutError("late node read failed")
-    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert ("Parent content" if gap == "body" else "Late embedded dialog") in result.text
@@ -365,7 +365,7 @@ def test_app_read_joins_late_dialog_without_abandoning_started_screenshots(monke
     controller.reader.read = AsyncMock(side_effect=root)
     pipeline = InterfaceReadPipeline(controller)
     pipeline.windows.member = AsyncMock(side_effect=capture)
-    watched = PostwriteChanges(STAMP, initial.tree if prior_tree else None, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, initial.tree if prior_tree else None, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, before, None, None, related))
     assert "Independent content" in result.text
@@ -416,7 +416,7 @@ def test_mouse_response_delivers_one_late_screenshot_with_current_content(monkey
     controller.reader.read = AsyncMock(side_effect=early)
     pipeline = InterfaceReadPipeline(controller)
     pipeline.windows.member = AsyncMock(side_effect=late)
-    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=ClickResponse(10.4))
+    watched = PostwriteChanges(STAMP, initial.tree, response_watched=True, response=InputResponse(10.4))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=watched)
     result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, before, None, None, related))
     assert captures == [("tree", 10.0), ("image" if stable else "both", 10.4)]

@@ -37,8 +37,8 @@ def _node_count(metadata):
 
 
 @dataclass
-class ClickResponse:
-    """The remainder of a click watch, on the initiating call's clock."""
+class InputResponse:
+    """The remaining foreground monitor and any outstanding read delay."""
 
     until: float
     wait: bool = True
@@ -48,6 +48,13 @@ class ClickResponse:
     @property
     def release_at(self):
         return self.until if self.monitor_until is None else self.monitor_until
+
+    @classmethod
+    def native_visual(cls):
+        """Windows owns rendering time. This limit only bounds an idle desktop monitor."""
+        # A subsequent addressed write joins the previous monitor immediately.
+        # A read samples the native worker's live input clock even after release.
+        return cls(monotonic() + 0.5, wait=False)
 
     @classmethod
     def protected(cls, controller, started, *, presentation=False):
@@ -112,7 +119,7 @@ class PostwriteChanges:
     before_image: PNG | None = None
     recover_window_layout: bool = False
     response_watched: bool = False
-    response: ClickResponse | None = None
+    response: InputResponse | None = None
 
     @property
     def can_compare_tree(self):
@@ -212,7 +219,7 @@ class PostwriteChanges:
             # A slow input spent its optional wait. Keep restoration through
             # the next capture without forcing an extra immediate observation.
             # The idle alarm is only a maximum lease, never a new wait.
-            return ClickResponse(end, wait=False)
+            return InputResponse(end, wait=False)
         for attempt in range(2):
             change, events = await self._wait_after(
                 controller, after, collection_ms=0, settling_deadline=end,
@@ -228,7 +235,7 @@ class PostwriteChanges:
                 and "AXFocusedUIElementChanged" in events
                 and set(events).issubset({"AXFocusedUIElementChanged", "AXSelectedTextChanged"})
             ):
-                response = ClickResponse.protected(
+                response = InputResponse.protected(
                     controller, settling_started, presentation="AXSelectedTextChanged" in events,
                 )
                 if response is not None:

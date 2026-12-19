@@ -856,12 +856,11 @@ class AgentInterfacePipeline:
         transport = self.controller.transport
         plain_key = isinstance(key, str) and "+" not in key
         if (
-            not plain_key and not native_retained_input(transport)
+            (not native_retained_input(transport) and (not plain_key or getattr(transport, "platform", None) != "macos"))
             or target != getattr(ui, "_window_identity", None)
             # pylint: disable-next=protected-access
             or ui._input_context != identity
             or not {"nativeWindowScope", "nativeKeyboardIntents"}.issubset(transport.capabilities)
-            or transport.platform != "macos"
         ):
             return False
         # pylint: disable-next=protected-access
@@ -870,6 +869,13 @@ class AgentInterfacePipeline:
         evidence = instance.evidence.get(identity)
         if root is None or evidence is None or evidence.membership is not Knowledge.YES:
             return False
+        if transport.platform == "windows":
+            # A delivered HWND has its own live validation, including a
+            # visual-only root. A child receiver still needs live selection.
+            return (
+                root["nativeWindow"] and root["kind"] == "window" and root["parentState"] == "none"
+                and evidence.lifetime is WindowLifetime.RETAINED and WindowIdentity.of(root) == identity
+            )
         # A visual-only first read may still need the directory's provider opt-in.
         status = ((instance.directory or {}).get("provider") or {}).get("status")
         prepared = status in {"alreadyEnabled", "alreadyAttempted", "requestReturned", "unsupported"}
@@ -932,10 +938,12 @@ class AgentInterfacePipeline:
         target = target or self.keyboard_context(ui, require_observed=ui._anchor is None)
         identity = WindowIdentity(target.root_window, target.surface, target.instance)
         bound = implicit and self._bound_window_input(ui, target, identity, parameters.get("key"))
-        directory = None if bound else await refresh(self.controller, ui)
         observations = current_observations(self.controller) if implicit else None
+        with observations.receiver_scope() if observations is not None else nullcontext():
+            directory = None if bound else await refresh(self.controller, ui)
+            if observations is not None:
+                refreshed, live = await observations.refresh_receiver(ui, directory)
         if observations is not None:
-            refreshed, live = await observations.refresh_receiver(ui, directory)
             if refreshed:
                 # Re-evaluate the convenience receiver only. An Element never
                 # inherits a new window from the preceding action.

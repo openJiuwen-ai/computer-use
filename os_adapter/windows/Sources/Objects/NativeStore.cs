@@ -39,6 +39,7 @@ namespace ComputerUse.Windows
     internal sealed class NativeNodeRecord
     {
         internal string Id, Surface, Runtime;
+        internal bool HadChildren;
         internal UiaElement Element;
         internal NativeWindowRecord Window;
         internal NativeObservationScope Ownership;
@@ -619,12 +620,12 @@ namespace ComputerUse.Windows
         {
             return NativeObservationOwnership.Read(element, new ObservationAncestry(window), r);
         }
-        internal bool Within(UiaElement element, NativeWindowRecord window, Request r)
+        internal bool Within(UiaElement element, NativeWindowRecord window, Request r, Action<IntPtr> nearest = null)
         {
             // UIA fragments may cross process/HWND boundaries (WebView hosts,
             // XAML islands). A foreign nearest HWND is not proof of a foreign
             // UI. Follow the live provider parent chain to our native root.
-            var observed = ObserveScope(element, window, r);
+            var observed = NativeObservationOwnership.Read(element, new ObservationAncestry(window), r, nearest);
             if (!observed.ConfirmsOwner(() => NativeObservationOwnership.Read(
                     element, new ObservationAncestry(window, controlView: true), r)) &&
                 !PublishesMenuItem(window.Native, element, r))
@@ -775,20 +776,21 @@ namespace ComputerUse.Windows
             return id;
         }
 
-        internal NativeNodeRecord KeepObservedParent(NativeNodeRecord source, Request r)
+        internal NativeNodeRecord KeepObservedParent(NativeNodeRecord source, UiaElement parent, IntPtr? handle,
+                                                     Request r)
         {
             r.Check();
-            var parent = UiaClient.Parent(source.Element);
             // KeepRelated has just observed identity and window provenance.
             // Consume that query result directly, without another identity
             // roundtrip for every sibling sharing this parent.
-            return parent == null ? null : nodes[KeepRelated(parent, source, r)];
+            return parent == null ? null : nodes[KeepRelated(parent, source, r, handle)];
         }
 
         // A provider can expose text children or virtualized placeholders with
         // no usable HWND/parent. Preserve that observation, without granting
         // the input authority provided by Node()'s independent live checks.
-        internal string KeepRelated(UiaElement element, NativeNodeRecord source, Request r)
+        internal string KeepRelated(UiaElement element, NativeNodeRecord source, Request r,
+                                    IntPtr? observedHandle = null)
         {
             r.Check();
             source.Window.Native.Validate();
@@ -799,13 +801,18 @@ namespace ComputerUse.Windows
             NativeObservationScope ownership;
             try
             {
-                var handle = new IntPtr(element.Current.NativeWindowHandle);
+                var handle = observedHandle ?? new IntPtr(element.Current.NativeWindowHandle);
                 r.Check();
-                ownership = handle == IntPtr.Zero ? NativeObservationScope.DeferredRelation
-                            : Native.Inside(source.Window.Native.Handle, handle)
-                                ? new NativeObservationScope(NativeOwnershipState.Confirmed,
-                                                             "Native HWND belongs to the selected window.")
-                                : ObserveScope(element, source.Window, r);
+                if (handle == IntPtr.Zero)
+                    ownership = NativeObservationScope.DeferredRelation;
+                else if (Native.Inside(source.Window.Native.Handle, handle))
+                    ownership = new NativeObservationScope(NativeOwnershipState.Confirmed,
+                                                           "Native HWND belongs to the selected window.");
+                else
+                {
+                    ownership = ObserveScope(element, source.Window, r);
+                    ownership.ForeignHandle = handle;
+                }
             }
             catch (Exception error)
             {
@@ -818,6 +825,32 @@ namespace ComputerUse.Windows
             r.Check();
             return Retain(element, source.Window, runtime, ownership, source.ObservationOnly, r);
         }
+
+        // UIA can put an owned Window below the owner in Raw View. Exact
+        // window reads already omit its pixels. Keep its declaration only
+        // when the separate, live top-level surface is also known to Win32.
+        internal bool SeparatelyOwnedWindow(NativeNodeRecord node, Request request)
+        {
+            IntPtr handle = node.Ownership.ForeignHandle;
+            NativeWindowRecord other;
+            if (handle == IntPtr.Zero || !windows.TryGetValue(handle, out other) ||
+                other == node.Window || other.ObservedPopupRole == ControlType.Menu)
+                return false;
+            try
+            {
+                if (node.Element.Native.CurrentControlType != ControlType.Window.Id)
+                    return false;
+                other.Native.Validate();
+                return Native.IsWindowVisible(handle) && Native.GetAncestor(handle, 2) == handle &&
+                       Native.GetWindow(handle, 4) == node.Window.Native.Handle;
+            }
+            catch (Exception error)
+            {
+                NativeObservationOwnership.PropagateBoundary(error, request);
+                return false;
+            }
+        }
+
         // Point/focus discovery is not an already observed child relation.
         // Its ownership must be queried explicitly before it can become an
         // ordinary reference; incomplete proof is retained for reading only.
@@ -909,7 +942,7 @@ namespace ComputerUse.Windows
             Pins.Add(id);
             return item;
         }
-        internal NativeNodeRecord Node(string id, string surface, Request r)
+        internal NativeNodeRecord Node(string id, string surface, Request r, Action<IntPtr> nearest = null)
         {
             r.Check();
             NativeNodeRecord item;
@@ -926,7 +959,7 @@ namespace ComputerUse.Windows
                 // Check the retained peer and its live owner even when a
                 // provider temporarily stops publishing RuntimeId.
                 NativeObservationIdentity.RequireOriginal(item.Runtime, () => identityQuery(item.Element), r);
-                if (!Within(item.Element, item.Window, r))
+                if (!Within(item.Element, item.Window, r, nearest))
                     throw new Failure(
                         "stale_target",
                         "the observed UIA element's current working-window ownership cannot be confirmed",
@@ -1031,12 +1064,18 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal IntPtr RetainedHandle(Dictionary<string, object> target)
+        internal NativeWindowRecord RetainedWindow(Dictionary<string, object> target)
         {
             object id;
             NativeWindowRecord record;
             return target.TryGetValue("surface", out id) && id is string &&
-                surfaces.TryGetValue((string)id, out record) ? record.Native.Handle : IntPtr.Zero;
+                surfaces.TryGetValue((string)id, out record) ? record : null;
+        }
+
+        internal IntPtr RetainedHandle(Dictionary<string, object> target)
+        {
+            var retained = RetainedWindow(target);
+            return retained == null ? IntPtr.Zero : retained.Native.Handle;
         }
 
         internal NativeWindowRecord Validate(Dictionary<string, object> target, Request r, bool observation = false)
@@ -1044,14 +1083,15 @@ namespace ComputerUse.Windows
             NativeNodeRecord ignored;
             return ValidateResolved(target, r, observation, out ignored);
         }
-        internal NativeInputTargetIdentity ValidateInputTarget(Dictionary<string, object> target, Request r)
+        internal NativeInputTargetIdentity ValidateInputTarget(Dictionary<string, object> target, Request r,
+                                                               Action<IntPtr> nearest = null)
         {
             NativeNodeRecord node;
-            var window = ValidateResolved(target, r, false, out node);
+            var window = ValidateResolved(target, r, false, out node, nearest);
             return new NativeInputTargetIdentity(window, node);
         }
         NativeWindowRecord ValidateResolved(Dictionary<string, object> target, Request r, bool observation,
-                                            out NativeNodeRecord node)
+                                            out NativeNodeRecord node, Action<IntPtr> nearest = null)
         {
             node = null;
             r.Check();
@@ -1065,7 +1105,8 @@ namespace ComputerUse.Windows
             if (root == null)
                 throw new Failure("stale_target", "original working window is no longer retained");
             root.Native.Validate();
-            selected.Native.Validate();
+            if (!ReferenceEquals(selected, root))
+                selected.Native.Validate();
             var seen = new HashSet<IntPtr>();
             IntPtr current = selected.Native.Handle;
             for (int n = 0; current != root.Native.Handle; n++)
@@ -1081,7 +1122,7 @@ namespace ComputerUse.Windows
                 if (observation)
                     node = ReadNode((string)target["node"], (string)target["surface"], r, requested: true);
                 else
-                    node = Node((string)target["node"], (string)target["surface"], r);
+                    node = Node((string)target["node"], (string)target["surface"], r, nearest);
             }
 
             return selected;

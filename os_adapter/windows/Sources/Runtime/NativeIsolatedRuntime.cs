@@ -45,6 +45,7 @@ namespace ComputerUse.Windows
         readonly NativeDragBridge heldBridge;
         readonly DirectedInputChannel pairs = new DirectedInputChannel();
         readonly AgentPointer pointer = new AgentPointer();
+        NativeObservationFrames frames;
         INativeWorkerProcess child;
         readonly Func<INativeWorkerProcess> createChild;
         public string WorkerRetirementReason { get; private set; }
@@ -70,7 +71,9 @@ namespace ComputerUse.Windows
         {
             get {
                 return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1",
-                                                   "nativePostwriteForegroundReturn", "nativeDeferredInputGuardV1" }).ToArray();
+                                                   "nativePostwriteForegroundReturn", "nativeDeferredInputGuardV1",
+                                                   "nativeRetainedInputScopeV1", "nativeVisualResponseV1",
+                                                   "nativeObservationDeltaV1" }).ToArray();
             }
         }
         internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
@@ -203,6 +206,7 @@ namespace ComputerUse.Windows
                 }
             child = createChild();
             sequence = 0;
+            frames = new NativeObservationFrames();
             try
             {
                 child.Send(Wire.Obj("session", session, "heldPipe", heldBridge.Name, "windows", windows.Values.ToArray(),
@@ -557,9 +561,11 @@ namespace ComputerUse.Windows
             if (method == "prepareObservation" || method == "reopenApplication")
                 request.Effect = true; // Lost reply may hide a foreground change, never a content dispatch.
             long id = ++sequence;
+            var forwarded = parameters;
+            long? workerBase = frames.Prepare(method, ref forwarded);
             var before = Native.GenerationSnapshot();
             heldBridge.Grant(id, request);
-            child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
+            child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", forwarded,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
             int cleanupGraceMs = 750;
@@ -698,6 +704,9 @@ namespace ComputerUse.Windows
             }
 
             var result = response["result"];
+            var observation = workerBase.HasValue
+                ? frames.Accept(Wire.Object(result), id, request.NativeRequestId, workerBase.Value)
+                : null;
             if (method == "reopenApplication")
                 request.Effect = Equals(Wire.Object(result)["dispatch"], "dispatched");
             if (!retired && method == "capture" && response.TryGetValue("captureCheckpoint", out raw) && raw != null)
@@ -747,7 +756,7 @@ namespace ComputerUse.Windows
 
             if (method == "execute" && Wire.Object(result)["errorCode"] != null)
                 pointer.Outcome(false);
-            return result;
+            return observation ?? result;
         }
 
         public void Expire()

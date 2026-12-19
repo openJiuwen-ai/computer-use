@@ -193,6 +193,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     ui._lookup_scopes, ui._menu_only = (), False
     initial = True
     recheck_pending = False
+    visual_supplements = set()
     checked_roots = False
     reconciled_captures = None
     change_waited = False
@@ -337,13 +338,19 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                 reconciled_captures = capture_changes
             try:
                 directory = await refresh(
-                    controller, ui, accessibility=related is not None or view != "image",
+                    controller, ui, accessibility=related is not None or view != "image" or bool(visual_supplements),
                     **({"response_window": plan.early_tree.window} if finish_response and plan.early_tree else {}),
                 )
                 permitted = scoped_members(ui, related, directory)
                 if finish_response and not parts and not request.explicit_window:
                     plan.anchor = anchor = related.preferred(directory, anchor)
                 plan.update(directory, permitted)
+                # An incomplete image stays published. Only add a missing
+                # local tree for the same live member on this directory pass.
+                for supplement in visual_supplements:
+                    if supplement in plan.order and plan.tree_roots.get(supplement) is not None:
+                        plan.requested[supplement] |= {"tree"}
+                visual_supplements.clear()
                 if finish_response and not parts:
                     principal, principal_error = plan.principal, plan.selection_error
                 for part in parts:
@@ -489,6 +496,13 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         )
         plan.captured(item, part)
         retain(part)
+        if (
+            member_view == "image" and "tree" not in plan.requested[identity]
+            and not part.capture_status and identity not in plan.deferred_images
+            and source.supplement_visual_result(part.image, item)
+        ):
+            visual_supplements.add(identity)
+            recheck_pending = True
         if related is not None and (
             attached_tree is None or attached_tree.directory["observed"]["id"] == directory["observed"]["id"]
         ):
