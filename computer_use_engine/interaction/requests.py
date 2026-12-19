@@ -85,11 +85,20 @@ class AppDragInput:
     target: Binding
 
 
-REQUEST_TYPES = INTERFACE_REQUESTS + (FindElement, ExecuteAction, ComputerInput, AppDragInput)
+@dataclass(frozen=True)
+class BrowserAction:
+    """One browser intent, routed by the session that owns its live document."""
+
+    session: object
+    action: dict
+    receipt: dict
+
+
+REQUEST_TYPES = INTERFACE_REQUESTS + (FindElement, ExecuteAction, ComputerInput, AppDragInput, BrowserAction)
 
 if TYPE_CHECKING:
     from typing import TypeAlias
 
     from .agent.requests import InterfaceRequest
 
-    InteractionRequest: TypeAlias = InterfaceRequest | FindElement | ExecuteAction | ComputerInput | AppDragInput
+    InteractionRequest: TypeAlias = InterfaceRequest | FindElement | ExecuteAction | ComputerInput | AppDragInput | BrowserAction

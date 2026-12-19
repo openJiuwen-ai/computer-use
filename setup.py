@@ -81,6 +81,7 @@ with report_build_failure("wheel configuration"):
 PACKAGE_ROOTS = {
     "computer_use": "computer_use_engine",
     "computer_use_agent": "computer_use_agent",
+    "computer_use_browser": "browser_adapter",
     "computer_use_mcp": "interface_adapter/mcp",
     "computer_use_native_tools": "scripts",
 }

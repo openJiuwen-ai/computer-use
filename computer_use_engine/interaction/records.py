@@ -109,4 +109,4 @@ if TYPE_CHECKING:
         Observation | ActionResult | TextPage | ElementSnapshot | list[AppInfo] | WindowCatalogue | DragState
     )
     QueryResult: TypeAlias = ElementSnapshot
-    InteractionResult: TypeAlias = AgentResult | ActionResult | QueryResult
+    InteractionResult: TypeAlias = AgentResult | ActionResult | QueryResult | dict

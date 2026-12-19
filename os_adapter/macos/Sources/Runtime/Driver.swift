@@ -166,6 +166,7 @@ import CoreGraphics
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
+                                "nativeFocusedProcessCatalogue",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText",
