@@ -166,15 +166,15 @@ class WriteAttemptPipeline(Sequence):
             prior_preparation = state.planning == "selection" and state.preparation and error.effect == "possible"
             if error.effect != "none" and not prior_preparation:
                 raise
-            if error.code in ("blocked_by_modal", "permission_required"):
-                if "nativeDispatchEvidenceV1" not in features:
-                    raise
-            elif error.code not in (
+            has_evidence = "nativeDispatchEvidenceV1" in features
+            local_gap = error.code in (
                 "input_unavailable", "observation_incomplete", "observation_unavailable", "unsupported_operation",
-            ):
+            )
+            checkable_obstacle = has_evidence and error.code in ("blocked_by_modal", "permission_required")
+            if not local_gap and not checkable_obstacle:
                 raise
             delivery = review(spec.intent, spec.target, features, state.attempts.unavailable)
-            if "nativeDispatchEvidenceV1" in features:
+            if has_evidence:
                 delivery = delivery.address_checked(state.address_issue, state.selection_issue)
             retry = (
                 bool(delivery.unresolved) and not state.minimum
