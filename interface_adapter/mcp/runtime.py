@@ -23,6 +23,7 @@ from dataclasses import replace
 from itertools import pairwise
 
 from computer_use import Computer
+from computer_use.client.computer import computer_for_controller
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
 from computer_use.client.host import (
     disable_global_input_for_process,
@@ -36,6 +37,7 @@ from computer_use.client.host import (
     set_text_page_handler,
 )
 from computer_use.client.images import (
+    ImagePointHints,
     image_caption,
     image_delivered,
     image_label,
@@ -128,6 +130,8 @@ class Runtime:
         self.closed = False
         self._next_captured_observation = 0
         self._captured_observations = deque()
+        self._image_clients = {}
+        self._next_image_client = 0
         self._next_captured_image = 0
         self._captured_images = deque()
         self._captured_image_bytes = 0
@@ -848,6 +852,36 @@ class Runtime:
         image["metadata"] = metadata
         return True
 
+    def _trim_image_clients(self, limit):
+        while len(self._image_clients) > limit:
+            name, client = self._image_clients.pop(next(iter(self._image_clients)))
+            if self.task_namespace.get(name) is client:
+                self.task_namespace.pop(name)
+
+    def bind_image_client(self, caption, label):
+        """Keep the window's owning session addressable even if the script reassigns its client."""
+        if not caption.hints.windows or caption.controller_ref is None:
+            return caption, label
+        controller = caption.controller_ref()
+        if getattr(controller, "_executor", None) is not self.executor or getattr(controller, "_sdk_closed", False):
+            return replace(caption, hints=ImagePointHints()), replace(label, hints=ImagePointHints())
+        namespace = self.task_namespace
+        default = namespace.get("computer")
+        if isinstance(default, Computer) and getattr(default, "_controller", None) is controller:
+            return caption, label
+        entry = self._image_clients.pop(controller, None)
+        if entry is None or namespace.get(entry[0]) is not entry[1]:
+            while True:
+                self._next_image_client += 1
+                name = f"captured_computer_{self._next_image_client}"
+                if name not in namespace:
+                    break
+            client = computer_for_controller(controller)
+            namespace[name] = client
+            entry = name, client
+        self._image_clients[controller] = entry
+        return replace(caption, computer_name=entry[0]), replace(label, computer_name=entry[0])
+
     def emit_image(self, delivery, *, captured_after_action=None, reserved=None):
         if delivery.members:
             for member in delivery.members:
@@ -865,6 +899,7 @@ class Runtime:
         caption_source = png if source_matches else delivery.png
         caption = image_caption(caption_source, context_shown, delivery.coordinates)
         label = caption if context_shown else image_caption(caption_source, True, delivery.coordinates)
+        caption, label = self.bind_image_client(caption, label)
         if run is not None and run["active"] and output_key in run["imageOutputs"]:
             # Prefer a later identical bitmap that carries richer OCR evidence so
             # auto's escalate capture is not lost to pixel-only deduplication.
@@ -946,6 +981,7 @@ class Runtime:
         current_windows = {}
         pending_source, pending_window = pending_point or (None, None)
         pending_image = None
+        client_hint = ""
         for image in run["imageOutputs"].values():
             eligible = set()
             caption = image["caption"]
@@ -960,6 +996,8 @@ class Runtime:
                         current_windows[id(current.owner), window_ref] = (current.generation, identifier)
                         if delivery.source is pending_source and window_ref == pending_window:
                             pending_image = identifier
+                            if caption.computer_name != "computer":
+                                client_hint = f" Reuse {caption.computer_name}. A new Computer() has no map."
             images.append((image, eligible))
 
         for image, eligible in images:
@@ -990,6 +1028,7 @@ class Runtime:
             return ""
         return (
             f"\nUse the attached image (Image {pending_image}, Window {pending_window}) in the next computer_use call."
+            + client_hint
         )
 
     async def finish(self, error: BaseException | None = None):
@@ -1227,6 +1266,7 @@ class Runtime:
         self.executions.add(execution)
         # Bound automatic capture retention across calls. Ordinary user
         # bindings are untouched.
+        self._trim_image_clients(128)
         while len(self._captured_observations) > 128:
             name, state = self._captured_observations.popleft()
             if self.task_namespace.get(name) is state:
@@ -1300,6 +1340,7 @@ class Runtime:
             await self.executor.aclose()
         finally:
             self.presenter.close()
+            self._trim_image_clients(0)
             for _, name, value, _ in self._captured_images:
                 if self.task_namespace.get(name) is value:
                     self.task_namespace.pop(name)
