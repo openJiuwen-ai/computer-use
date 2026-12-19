@@ -99,13 +99,12 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
                     previous = failure(
                         last.error_code, target.facts.target_label, last.detail, view.dispatched, view.preparation
                     )
-                    if self.state.windows:
-                        # An earlier preparation may have an uncertain outcome
-                        # even when the requested input definitely never ran.
-                        # Let the Gate see this pass's actual selection gap.
-                        self.state.exhaustion_error = previous
-                        raise
-                    raise previous from unavailable
+                    if not self.state.windows:
+                        raise previous from unavailable
+                    # An earlier preparation may have an uncertain outcome
+                    # even when the requested input definitely never ran.
+                    # Let the Gate see this pass's actual selection gap.
+                    self.state.exhaustion_error = previous
             raise
         self.state.planning = ""
         if decision is not None:

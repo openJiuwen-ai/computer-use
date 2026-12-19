@@ -140,10 +140,9 @@ class NativeGraph:
                 # An isolated UIA worker can lose its node store while the
                 # original window checkpoint survives. Only a fresh path query
                 # can reacquire that root. Never infer this from error prose.
-                if (
-                    self.platform == "windows" and token == self.root.node and not self.nodes
-                    and error.code == "stale_target" and error.target == "observationNode" and error.effect == "none"
-                ):
+                opening_root = self.platform == "windows" and token == self.root.node and not self.nodes
+                expired = error.code == "stale_target" and error.target == "observationNode" and error.effect == "none"
+                if opening_root and expired:
                     raise QueryRootUnavailable(self.root, native_domain="UIA", native_code=None) from error
                 raise
             self._remember_nodes(batch)
@@ -319,13 +318,12 @@ class NativeGraph:
             self.operation, replace(self.root, node=token), key, None, min(2000, self.max_nodes), self.remaining()
         )
         relation = page["relation"]
-        if (
-            page["session"] != self.root.session
-            or page["surface"] != self.root.surface
-            or page["platform"] != self.platform
-            or relation["source"] != token
-            or relation["property"] != key
-        ):
+        current_scope = (
+            page["session"] == self.root.session
+            and page["surface"] == self.root.surface
+            and page["platform"] == self.platform
+        )
+        if not current_scope or relation["source"] != token or relation["property"] != key:
             raise ValueError("Supplementary native relation changed its source or scope")
         self.edges[cache_key] = relation
         self.edge_sources[cache_key] = [page["observed"]["id"]]

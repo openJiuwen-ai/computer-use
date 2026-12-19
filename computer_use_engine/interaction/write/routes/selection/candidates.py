@@ -136,10 +136,14 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             and isinstance(binding, Binding) and binding.surface is not None and binding.capture is not None
             and binding.node is None
         )
-        candidates = [
-            p for p in candidates if p.channel == Channel.POINTER
-            or (window_scroll and p.unit == "native_scroll" and p.global_input == Knowledge.NO)
-        ]
+        point_routes = []
+        for primitive in candidates:
+            local_scroll = (
+                window_scroll and primitive.unit == "native_scroll" and primitive.global_input == Knowledge.NO
+            )
+            if primitive.channel == Channel.POINTER or local_scroll:
+                point_routes.append(primitive)
+        candidates = point_routes
         candidates.extend(p for p in facts.primitives if _certified_click(request, p, "capturedPointClick"))
     elif intent.kind in ("click", "openMenu"):
         actions = [p for p in facts.primitives if p.unit == "native_action" and p.action is not None]
@@ -188,9 +192,9 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
             candidates = [p for p in candidates if p.channel == Channel.POINTER]
         elif intent.kind in ("insert", "replace", "paste", "key"):
             candidates = [p for p in candidates if p.unit in ("key_sequence", "clipboard_paste", "prepare_receiver")]
+    legacy_clicks = request.facts.platform != "windows" and not request.facts.action_intent_offers
     if (
-        request.facts.platform != "windows" and not request.facts.action_intent_offers
-        and _element_intent(request, "click")
+        legacy_clicks and _element_intent(request, "click")
         and any(_legacy_physical_click_required(p) for p in candidates)
     ):
         candidates = [p for p in candidates if p.channel == Channel.POINTER]

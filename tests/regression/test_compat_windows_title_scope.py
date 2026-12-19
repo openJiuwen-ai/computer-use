@@ -150,7 +150,7 @@ def test_title_discovery_is_lazy_and_retains_exact_scope_after_caption_change():
 
     child = WindowIdentity.of(facts["surfaces"][2])
     owner._instance.window_contexts[owner.identity] = DeliveredWindowContext(child, LookupContext(child), 1)
-    assert owner._input_context == owner.identity and owner._lookup_context.window == owner.identity
+    assert owner._input_context == owner.identity and owner.lookup_context.window == owner.identity
     owner._instance.refs["88"] = {
         "binding": Binding("session", child.instance, child.window, child.surface, "popup-control"),
         "window_identity": child,
@@ -302,7 +302,7 @@ def test_title_details_keep_only_the_selected_window_metadata():
     prefix = "Captured interface metadata: "
     header = json.loads(
         next(
-            line[len(prefix) :]
+            line.removeprefix(prefix)
             for line in result.read_details(length=16384).text.splitlines()
             if line.startswith(prefix)
         )

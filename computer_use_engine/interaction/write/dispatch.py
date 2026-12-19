@@ -157,27 +157,20 @@ class WriteAttemptPipeline(Sequence):
             # Selection clears planning before execution. A transport error, an
             # unrecorded command or a confirmed obstacle cannot reach this branch.
             features = getattr(self.native, "capabilities", ())
-            if (
-                not state.windows
-                or not state.planning
-                or state.in_flight
-                or len(state.steps) != start
-                or state.requested_input_possible
-                # A purely local selection error can carry preparation from
-                # an earlier receipt. It has no new native effects of its own.
-                or error.effect != "none"
-                and not (state.planning == "selection" and state.preparation and error.effect == "possible")
-                or error.code in ("blocked_by_modal", "permission_required")
-                and "nativeDispatchEvidenceV1" not in features
-                or error.code
-                not in (
-                    "input_unavailable",
-                    "observation_incomplete",
-                    "observation_unavailable",
-                    "unsupported_operation",
-                    "blocked_by_modal",
-                    "permission_required",
-                )
+            if not state.windows or not state.planning:
+                raise
+            if state.in_flight or len(state.steps) != start or state.requested_input_possible:
+                raise
+            # A purely local selection error can carry preparation from
+            # an earlier receipt. It has no new native effects of its own.
+            prior_preparation = state.planning == "selection" and state.preparation and error.effect == "possible"
+            if error.effect != "none" and not prior_preparation:
+                raise
+            if error.code in ("blocked_by_modal", "permission_required"):
+                if "nativeDispatchEvidenceV1" not in features:
+                    raise
+            elif error.code not in (
+                "input_unavailable", "observation_incomplete", "observation_unavailable", "unsupported_operation",
             ):
                 raise
             delivery = review(spec.intent, spec.target, features, state.attempts.unavailable)

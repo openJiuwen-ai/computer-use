@@ -52,8 +52,9 @@ async def inspect_target(native: NativePort, frame: ResolutionFrame, **scope) ->
 
     facts = await sample()
     boundary = (facts.identity, facts.within_scope)
+    uncertain = Knowledge.UNKNOWN in boundary and Knowledge.NO not in boundary
     if (
-        Knowledge.UNKNOWN in boundary and Knowledge.NO not in boundary and not facts.blocked_by
+        uncertain and not facts.blocked_by
         and not any(directed_contract(facts, unit) for unit in facts.primitives)
     ):
         # A new inspection invalidates earlier contracts. Only request it

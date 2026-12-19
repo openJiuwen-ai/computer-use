@@ -505,12 +505,12 @@ class AgentInterfacePipeline:
             continuation = current_lookup_continuation(instance)
             if continuation is None and instance.lookup_context is None:
                 first_scope = frozenset(WindowIdentity.of(item) for item in allowed(ui).values())
-        lookup_context = (
-            continuation.context if continuation is not None
-            # pylint: disable-next=protected-access
-            else LookupContext(None) if first_scope is not None
-            else instance.lookup_context if anchor is None else ui._lookup_context
-        )
+        if continuation is not None:
+            lookup_context = continuation.context
+        elif first_scope is not None:
+            lookup_context = LookupContext(None)
+        else:
+            lookup_context = instance.lookup_context if anchor is None else ui.lookup_context
         lookup_windows = instance.delivered_lookup_windows | (
             continuation.windows if continuation is not None else frozenset()
         ) | (first_scope or frozenset())
@@ -621,7 +621,8 @@ class AgentInterfacePipeline:
 
         lookup_remaining()
         reconciled = False
-        if windows and anchor is None and not menu_only and content_owner is None:
+        window_lookup = not menu_only and content_owner is None
+        if windows and anchor is None and window_lookup:
             # An App read may have delivered just the Win32 window and pixels
             # while UIA was busy. Acquire the missing query root on demand,
             # without advancing input context or following the current focus.
@@ -641,7 +642,8 @@ class AgentInterfacePipeline:
                     native.query_target = member_target(instance, item)
                     native.query_scope_kind = "window"
         owners, incomplete = lookup_sources()
-        if not fresh and first_scope is None and owners and not incomplete:
+        reuse_observation = not fresh and first_scope is None
+        if reuse_observation and owners and not incomplete:
             from computer_use.session.observed_lookup import resolve_observed
 
             cached = await resolve_observed(
@@ -675,9 +677,9 @@ class AgentInterfacePipeline:
                     # A Windows observation store may expire while the same
                     # verified HWND survives. A fixed query may renew only
                     # that exact root, never follow another window.
-                    if reconciled or menu_only or (
-                        anchor is not None and (error.native_domain != "UIA" or failed_binding.root_window != anchor)
-                    ):
+                    if reconciled or menu_only:
+                        raise
+                    if anchor is not None and (error.native_domain != "UIA" or failed_binding.root_window != anchor):
                         raise
                     if failed != failed_binding or instance.owners.get(failed_binding.root_window) is not owner:
                         raise
@@ -710,7 +712,9 @@ class AgentInterfacePipeline:
                     if same_surface and (anchor is not None or WindowIdentity.of(current) in lookup_windows):
                         self.controller.state(owner).query_target = member_target(instance, current)
                 owners, incomplete = lookup_sources()
-                if not owners or incomplete or (anchor is not None and owner not in owners):
+                if not owners or incomplete:
+                    raise error
+                if anchor is not None and owner not in owners:
                     raise error
                 continue
             stop_search = bool(matched or incomplete) or not owners
@@ -722,7 +726,8 @@ class AgentInterfacePipeline:
                 delay = min(delay, remaining / 1000)
             await asyncio.sleep(delay)
         if len(matched) > 1:
-            coalesce_menu_matches(instance, matched, (self.controller.state(o).query_target for o in owners))
+            targets = (self.controller.state(owner).query_target for owner in owners)
+            coalesce_menu_matches(instance, matched, targets)
         if len(matched) > 1:
             raise local_failure(
                 "the name/path matches controls in several member windows",
@@ -941,7 +946,10 @@ class AgentInterfacePipeline:
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None,
     ) -> ActionResult:
-        if intent == "click" and "pointerOnly" in options and self.controller.transport.platform not in ("macos", "windows"):
+        if (
+            intent == "click" and "pointerOnly" in options
+            and self.controller.transport.platform not in ("macos", "windows")
+        ):
             # Older coordinate-only adapters do not accept this wire option.
             options = {key: value for key, value in options.items() if key != "pointerOnly"}
         return await InterfacePointerPipeline(self.controller, self.write).run(
@@ -1034,9 +1042,9 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
                 and getattr(owner, "_strict_window", False) and error.directory is not None
             ):
                 error.directory = strict_public_directory(error.directory, owner.identity)
+            missing_evidence = error.impact is None and error.action_receipt is None
             if (
-                error.impact is None
-                and error.action_receipt is None
+                missing_evidence
                 and isinstance(
                     request, (ResolveElement, ActOnElement, UIKeyboard, UIPointer, CloseWindow, ReopenApplication)
                 )

@@ -49,6 +49,13 @@ class _Driver:
         for pipe in self._pipes:
             pipe.close()
 
+    def close_startup_pipes(self):
+        self.close_pipes()
+        # A partially connected driver still owns any unwrapped Popen handles.
+        pipes = (self.process.stdin, self.process.stdout, self.process.stderr)
+        for pipe in pipes[len(self._pipes):]:
+            pipe.close()
+
     async def connect(self):
         loop = asyncio.get_running_loop()
         self.stdin, _ = await loop.connect_write_pipe(asyncio.Protocol, self.process.stdin)
@@ -95,10 +102,7 @@ async def start_windows_driver(*command, **options):
         return driver
     except BaseException:
         # Startup failed before hello. No input can have been requested.
-        driver.close_pipes()
-        pipes = (process.stdin, process.stdout, process.stderr)
-        for pipe in pipes[len(driver._pipes):]:
-            pipe.close()
+        driver.close_startup_pipes()
         if process.poll() is None:
             process.kill()
         process.wait(timeout=1)

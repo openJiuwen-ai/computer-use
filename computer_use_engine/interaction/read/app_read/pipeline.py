@@ -95,13 +95,7 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             try:
                 return await services.directory.collect(read, query, _control=control)
             except ComputerUseError as error:
-                if (
-                    "installation" not in query
-                    or error.code != "stale_target"
-                    or error.effect != "none"
-                    or error.scope_cleanup is not None
-                    or WINDOWS_APPLICATION_LOOKUP not in services.port.connection.capabilities
-                ):
+                if "installation" not in query or not _renewable_lookup(error, services):
                     raise
                 ticket = await _renew_windows_entry(
                     services, read, pending.session, pending.path, pending.identifier, control,
@@ -142,7 +136,8 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             # after a confirmed process exit. The new read's ordinary launch
             # permission and window constraints still apply.
             if application is None or (
-                not application["isRunning"] and catalogue.get("installation") != query.get("installation", pending.installation)
+                not application["isRunning"]
+                and catalogue.get("installation") != query.get("installation", pending.installation)
             ):
                 raise failure("observation_incomplete", "The previous application startup remains unconfirmed.")
             services.pending_launches.pop(pending.installation)
@@ -231,6 +226,12 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
         )
 
 
+def _renewable_lookup(error, services):
+    if error.code != "stale_target" or error.effect != "none" or error.scope_cleanup is not None:
+        return False
+    return WINDOWS_APPLICATION_LOOKUP in services.port.connection.capabilities
+
+
 async def _renew_windows_entry(services, read, session, path, identifier, control):
     """Refresh an evicted ticket using the original Shell identity, never a display name."""
     selector = identifier or path
@@ -240,9 +241,11 @@ async def _renew_windows_entry(services, read, session, path, identifier, contro
         read, {"kind": "applications", "launchSelector": selector}, _control=control,
     )
     entry = select_application(catalogue, selector, allow_catalogue_lookup=True)
+    same_catalogue = catalogue["session"] == session and catalogue.get("platform") == "windows"
+    if not same_catalogue or entry["isRunning"]:
+        raise failure("stale_target", "The original Windows installation changed during renewal.")
     if (
-        catalogue["session"] != session or catalogue.get("platform") != "windows" or entry["isRunning"]
-        or (entry.get("path") or "").casefold() != (path or "").casefold()
+        (entry.get("path") or "").casefold() != (path or "").casefold()
         or (entry.get("identifier") or "").casefold() != (identifier or "").casefold()
     ):
         raise failure("stale_target", "The original Windows installation changed during renewal.")
@@ -282,12 +285,10 @@ class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
                         _control=control,
                     )
                 except ComputerUseError as error:
-                    if (
-                        value.applications.get("platform") != "windows" or error.code != "stale_target"
-                        or error.effect != "none" or error.scope_cleanup is not None or pipeline.state.steps
-                        or pipeline.state.in_flight or pipeline.state.dispatched != Dispatch.NOT_DISPATCHED
-                        or WINDOWS_APPLICATION_LOOKUP not in self.services.port.connection.capabilities
-                    ):
+                    if value.applications.get("platform") != "windows" or not _renewable_lookup(error, self.services):
+                        raise
+                    state = pipeline.state
+                    if state.steps or state.in_flight or state.dispatched != Dispatch.NOT_DISPATCHED:
                         raise
                     async with self.services.port.calls.operation(None, value.call.remaining) as read:
                         ticket = await _renew_windows_entry(

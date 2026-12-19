@@ -115,7 +115,8 @@ def decode_context(value):
     current = value.get("currentReceiver")
     if current is not None:
         values["current_receiver"] = CurrentReceiverEvidence(
-            current["state"], current["node"], tuple(current["ancestors"]), current.get("detail", ""), current.get("source")
+            current["state"], current["node"], tuple(current["ancestors"]),
+            current.get("detail", ""), current.get("source"),
         )
     for name in ("selection_known", "geometry_current", "window_route", "pointer_route"):
         values[name] = Knowledge(values[name])
@@ -201,11 +202,10 @@ def decode_native_impact(value):
         counts = {}
         for batch in value.get("systemInput", ()):
             stage, entered, returned = batch["stage"], batch["entered"], batch["returned"]
-            if (
-                stage in counts or returned > entered or entered > batch["offered"]
-                or batch["accepted"] > batch["offered"] - (entered - returned)
-                or returned < entered and not batch["uncertain"]
-            ):
+            if stage in counts or not returned <= entered <= batch["offered"]:
+                raise ValueError("protocol: inconsistent SendInput event counts")
+            outstanding = entered - returned
+            if batch["accepted"] > batch["offered"] - outstanding or (outstanding and not batch["uncertain"]):
                 raise ValueError("protocol: inconsistent SendInput event counts")
             counts[stage] = {
                 "stage": stage,
@@ -612,10 +612,9 @@ class ConnectionPort:
             raise ValueError("Application launch cannot select an element or editor")
         query = dict(kind="launch") if launch else dict(kind="inputContext", within=list(within))
         if minimum:
-            if (
-                self.platform != "windows" or "nativeDirectedFallbackV1" not in self.capabilities
-                or launch or target.surface is None or actuator or receiver or basis or current_receiver
-            ):
+            supported = self.platform == "windows" and "nativeDirectedFallbackV1" in self.capabilities
+            original_window = not launch and target.surface is not None
+            if not supported or not original_window or any((actuator, receiver, basis, current_receiver)):
                 raise ValueError("Address-only inspection requires an original Windows input binding")
             query["minimum"] = True
         if current_receiver:
@@ -1090,7 +1089,8 @@ class ConnectionPort:
         query = dict(kind="appChanges", application=application)
         if after is not None:
             valid_token = isinstance(after, str) and bool(after)
-            if not valid_token or type(delay_ms) is not int or not 1 <= delay_ms <= 400:
+            integer_delay = isinstance(delay_ms, int) and not isinstance(delay_ms, bool)
+            if not valid_token or not integer_delay or not 1 <= delay_ms <= 400:
                 raise ValueError("Invalid application change token or event-wait limit")
             query = dict(kind="waitAppChange", application=application, after=after, timeoutMs=delay_ms)
         result = await self.connection.request(
@@ -1324,28 +1324,25 @@ class ConnectionPort:
         # A Windows execute carries the original bound primitive ID. Only
         # the driver that declared it can execute it. The older catalogue
         # flags describe discovery, not an extra wire requirement here.
-        if (
-            self.platform != "windows"
-            and command.intent.kind == "replace"
-            and command.primitive.unit == "key_sequence"
-            and "nativeTextReplacement" not in self.capabilities
-        ):
-            raise local_failure(
-                "backend does not provide nativeTextReplacement",
-                "unsupported_operation",
-                "execute",
-            )
-        if (
-            self.platform != "windows"
-            and command.primitive.unit == "pointer_sequence"
-            and command.target.node is not None
-            and "nativeElementPointer" not in self.capabilities
-        ):
-            raise local_failure(
-                "backend does not provide nativeElementPointer",
-                "unsupported_operation",
-                "execute",
-            )
+        if self.platform != "windows":
+            if (
+                command.intent.kind == "replace" and command.primitive.unit == "key_sequence"
+                and "nativeTextReplacement" not in self.capabilities
+            ):
+                raise local_failure(
+                    "backend does not provide nativeTextReplacement",
+                    "unsupported_operation",
+                    "execute",
+                )
+            if (
+                command.primitive.unit == "pointer_sequence" and command.target.node is not None
+                and "nativeElementPointer" not in self.capabilities
+            ):
+                raise local_failure(
+                    "backend does not provide nativeElementPointer",
+                    "unsupported_operation",
+                    "execute",
+                )
         if (
             command.actuator is not None
             and command.actuator.relation == "controlPart"

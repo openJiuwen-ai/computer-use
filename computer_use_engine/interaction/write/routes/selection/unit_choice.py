@@ -46,10 +46,11 @@ def eligible_unit_routes(value: CandidateSet) -> EligibleRoutes:
         if not preparation_pair_available(command, attempts, facts):
             continue
         background = "background" in admission.preparation and key not in attempts.background_unavailable
-        if background and (key, False) not in attempts.prepared:
-            commands.append(replace(command, prepare=True))
+        if background:
+            if (key, False) not in attempts.prepared:
+                commands.append(replace(command, prepare=True))
         elif (
-            not background and "foreground" in admission.preparation and (key, True) not in attempts.prepared
+            "foreground" in admission.preparation and (key, True) not in attempts.prepared
             and not background_routes_only(request)
         ):
             commands.append(replace(command, prepare=True, foreground=True))

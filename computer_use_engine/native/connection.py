@@ -470,10 +470,12 @@ class Connection:
                 confirmed = receipt.get("windows")
                 exact = [{"windowID": window, "pid": pid} for window, pid in windows]
                 count = receipt.get("count")
-                ready = receipt.get("status") == "ready" and type(count) is int and count == len(windows)
-                confirmed_windows = ready and self._child is not None and confirmed == exact
+                ready = receipt.get("status") == "ready" and self._child is not None
+                exact_count = isinstance(count, int) and not isinstance(count, bool) and count == len(windows)
+                confirmed_windows = ready and exact_count and confirmed == exact
                 if not confirmed_windows or any(
-                    (type(item[key]) is not int for item in confirmed for key in ("windowID", "pid"))
+                    not isinstance(value, int) or isinstance(value, bool)
+                    for item in confirmed for value in item.values()
                 ):
                     reason = receipt.get("reason") or "The driver did not confirm every requested window."
                     raise local_failure(str(reason), "execution_failed", "connection")
@@ -783,7 +785,8 @@ class Connection:
                 method,
             )
         text_intent = method == "begin" and params.get("intent", {}).get("kind") in ("insert", "paste")
-        if text_intent and "nativeTextInput" not in self.capabilities and not raw_global and not inspect_bound_window:
+        needs_text_input = text_intent and not raw_global and not inspect_bound_window
+        if needs_text_input and "nativeTextInput" not in self.capabilities:
             raise local_failure(
                 "backend does not provide nativeTextInput",
                 "unsupported_operation",
@@ -842,10 +845,9 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
+        scroll = method == "execute" and params.get("command", {}).get("kind") == "native_scroll"
         if (
-            method == "execute"
-            and params.get("command", {}).get("kind") == "native_scroll"
-            and self.platform != "windows"
+            scroll and self.platform != "windows"
             and not {"nativeScroll", "nativeScrollPattern"} & set(self._hello["capabilities"])
         ):
             raise local_failure(
@@ -901,10 +903,11 @@ class Connection:
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
         diagnostic_params = params
-        if method == "begin" and (
-            params.get("virtualInput") == "v1" or self.platform == "windows"
+        windows_input = (
+            method == "begin" and self.platform == "windows"
             and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste")
-        ):
+        )
+        if windows_input or (method == "begin" and params.get("virtualInput") == "v1"):
             # Diagnostic sinks need the intent kind, never the input text
             # or chord, including legacy and explicitly global operations.
             # Keep the original validated command on the wire.
@@ -1012,14 +1015,17 @@ class Connection:
     async def _collect_cancelled_reply(self, pending, timeout_ms, interrupted, receive):
         """Signal cancellation immediately, then drain only this command's terminal receipt."""
         future = pending["future"]
-        interrupted._terminal_reply = None
+        # The original cancellation crosses the host boundary unchanged.
+        # send_native_unit consumes this evidence once, even if there was no reply.
+        evidence = vars(interrupted)
+        evidence["_terminal_reply"] = None
         try:
             if self._pending is pending:
                 self._cancel_pending(pending)
                 await asyncio.wait((future,), timeout=self._cleanup_seconds(pending, timeout_ms))
             await self._settle_disconnected_input(pending, timeout_ms)
             if future.done() and not future.cancelled():
-                interrupted._terminal_reply = receive(future.result())
+                evidence["_terminal_reply"] = receive(future.result())
                 return True
         except (Exception, asyncio.CancelledError):  # noqa: BLE001 - only the original cancellation may escape
             # Preserve the original cancellation even on disconnect, invalid

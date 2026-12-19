@@ -56,7 +56,8 @@ def failure_effect_lines(failure: Mapping[str, Any]) -> list[str]:
             lines.append("The element shares its ancestor's window and has no separate Edit address.")
         if final.get("remaining"):
             lines.append("Unresolved mechanisms: " + ", ".join(final["remaining"]) + ".")
-        if not attempts and effect == "none" and receipt is None and final.get("dispatch") == "notDispatched":
+        no_input_evidence = not attempts and effect == "none" and receipt is None
+        if no_input_evidence and final.get("dispatch") == "notDispatched":
             lines.append("Requested input was not dispatched.")
     for attempt in attempts:
         for counts in (attempt.get("actual") or {}).get("system_input", ()):

@@ -68,9 +68,9 @@ def create(*, port: NativePort) -> Callable[[DirectoryPlan, Control], Awaitable[
         """Read the requested catalogue within the operation's remaining query budget."""
         if plan.query["kind"] == "windowCatalogue":
             platform, features = port.connection.platform, port.connection.capabilities
-            if platform == "windows" and "nativeWindowCatalogue" not in features and "nativeDirectory" in features and (
-                "nativeReadIsolation" in features or "nativeVisualSurfaceQuery" in features
-            ):
+            needs_directory = platform == "windows" and "nativeWindowCatalogue" not in features
+            isolated = "nativeReadIsolation" in features or "nativeVisualSurfaceQuery" in features
+            if needs_directory and "nativeDirectory" in features and isolated:
                 return await _windows_catalogue(port, plan)
             if platform not in ("macos", "windows") or "nativeWindowCatalogue" not in features:
                 raise local_failure(

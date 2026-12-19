@@ -52,10 +52,8 @@ def stage_admission(primitive: Primitive, facts: Facts | None = None) -> StageAd
     directed = facts is not None and directed_contract(facts, primitive)
     if primitive.supported != Knowledge.YES and not directed:
         return StageAdmission(False, blockers=("support",))
-    if primitive.unit != "prepare_receiver" and (
-        primitive.readiness == Knowledge.YES
-        or directed and primitive.readiness == Knowledge.UNKNOWN and not primitive.pending
-    ):
+    can_attempt = directed and primitive.readiness == Knowledge.UNKNOWN and not primitive.pending
+    if primitive.unit != "prepare_receiver" and (primitive.readiness == Knowledge.YES or can_attempt):
         return StageAdmission(True)
     if primitive.preparation_options is not None:
         # Readiness and preparation answer different questions. In particular

@@ -71,11 +71,8 @@ def click_options(value: CandidateSet) -> ClickOptions:
                 and primitive.unit == "pointer_sequence"
                 and ("enabled" not in primitive.pending)
             )
-            if (
-                incomplete_pointer
-                and (key not in history.unavailable or key == refresh)
-                and not global_input_denied(command, request)
-            ):
+            can_refresh = key not in history.unavailable or key == refresh
+            if incomplete_pointer and can_refresh and not global_input_denied(command, request):
                 refinable_pointer = True
             reason = offer.admission + (": " + offer.reason if offer.reason else "")
         if reason is None and not admission.ready and not preparation_pair_available(command, history, facts):

@@ -346,13 +346,11 @@ def _route_refusal_permits_recovery(step: StepResult, progress: ProgressView, fa
         # Legacy drivers also report an explicit dispatch/cleanup pair. A
         # retry hint and the optional prefix extension are not prerequisites
         # for trying a different route after an unequivocal zero.
-        if evidence is not None and (
-            evidence.stop_reason not in ("unavailable", "transport", "recipientChanged", "observation")
-            or evidence.held
-            or evidence.accepted_at_least or evidence.more_may_have_run
-        ):
-            return False
         if evidence is not None:
+            if evidence.stop_reason not in ("unavailable", "transport", "recipientChanged", "observation"):
+                return False
+            if evidence.held or evidence.accepted_at_least or evidence.more_may_have_run:
+                return False
             # A typed empty prefix describes the requested input even when
             # an observation or preparation reports execution_unknown.
             # recipientChanged can refer to a child. Inspect again against
@@ -455,10 +453,8 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     # The public request itself is focus(). A directed notification can
     # have entered the original recipient without proof of the resulting
     # queue focus. This cannot be repeated as mere preparation for a key.
-    if (
-        command.prepare and intent.kind == "focus" and facts.platform == "windows"
-        and step.dispatch != Dispatch.NOT_DISPATCHED
-    ):
+    preparing_focus = command.prepare and intent.kind == "focus" and facts.platform == "windows"
+    if preparing_focus and step.dispatch != Dispatch.NOT_DISPATCHED:
         if step.dispatch == Dispatch.DISPATCHED and step.error_code is None and step.cleanup == Cleanup.COMPLETE:
             return WriteDecision("complete", receipt={
                 "target": facts.target_label, "detail": step.detail,

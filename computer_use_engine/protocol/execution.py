@@ -386,11 +386,10 @@ def decode_begin(value):
             raise ValueError("protocol: an App held drag requires an exact window binding")
     if "dispatchEvidence" in result and mode != "write":
         raise ValueError("protocol: dispatch evidence requires a write operation")
-    if "virtualInput" in result and (
-        mode != "write" or result["target"].get("surface") is None
-        or intent["kind"] not in (*virtual_keyboard_intents, *directed_input_intents)
-    ):
-        raise ValueError("protocol: virtual input requires an addressed window operation")
+    if "virtualInput" in result:
+        addressed = mode == "write" and result["target"].get("surface") is not None
+        if not addressed or intent["kind"] not in (*virtual_keyboard_intents, *directed_input_intents):
+            raise ValueError("protocol: virtual input requires an addressed window operation")
     if "intentEvidence" in result:
         if (
             mode != "write"
@@ -654,7 +653,8 @@ def validate_primitive_contract(unit, channel, supported, readiness, pending, ac
         raise ValueError("protocol: invalid or duplicate native readiness condition")
     # An unknown readiness verdict need not identify a concrete missing
     # precondition. Admission is local to the addressed mechanism.
-    if readiness == "yes" and pending or supported == "yes" and readiness == "no" and not pending:
+    missing_reason = supported == "yes" and readiness == "no" and not pending
+    if (readiness == "yes" and pending) or missing_reason:
         raise ValueError("protocol: native readiness and pending conditions disagree")
     if (unit == "native_action") != (action is not None):
         raise ValueError("protocol: inconsistent native action declaration")
@@ -1048,8 +1048,10 @@ def decode_execution_result(method, value, *, retain_observation=False):
             node, ancestors = current["node"], current["ancestors"]
             if len(set(ancestors)) != len(ancestors) or node in ancestors:
                 raise ValueError("protocol: current receiver ancestry must be a distinct path")
-            if "source" in current and (current["state"] != "confirmed" or ancestors or node != result["binding"]["node"]):
-                raise ValueError("protocol: an exact native address must be the original receiver scope")
+            if "source" in current:
+                exact = current["state"] == "confirmed" and not ancestors and node == result["binding"]["node"]
+                if not exact:
+                    raise ValueError("protocol: an exact native address must be the original receiver scope")
             if current["state"] == "confirmed":
                 scope = result["binding"]["node"]
                 if (
@@ -1120,9 +1122,9 @@ def decode_execution_result(method, value, *, retain_observation=False):
         impact = result.get("impact")
         if impact is not None and impact["coverage"] == "complete" and impact.get("omittedEffects", 0):
             raise ValueError("protocol: complete input impact cannot omit effects")
-    if method == "finish" and "foregroundPending" in result:
-        if result["foregroundPending"] is not True or result["cleanup"] != "complete":
-            raise ValueError("protocol: a foreground handoff requires successful operation closure")
+    handoff = method == "finish" and "foregroundPending" in result
+    if handoff and (result["foregroundPending"] is not True or result["cleanup"] != "complete"):
+        raise ValueError("protocol: a foreground handoff requires successful operation closure")
     if method == "execute":
         if "inputProgress" in result:
             if "click" in result or "global" in result["target"] or "application" in result["target"]:

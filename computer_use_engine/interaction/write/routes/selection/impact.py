@@ -37,16 +37,15 @@ def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool
     policy = request.policy
     # Older Windows drivers may dispatch these units via SendInput even when
     # the primitive predates delivery evidence. Keep independent UIA routes.
-    if (
-        request.facts.platform == "windows" and background_routes_only(request)
-        and request.intent.kind in ("insert", "replace", "key", "paste", "scroll", "drag")
-        and command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")
-        and command.primitive.global_input == Knowledge.UNKNOWN
-    ):
-        return True
-    return requires_global_input(command) and (
-        background_routes_only(request) or policy is None or not policy.allow_global_input
-    )
+    directed = background_routes_only(request)
+    if directed and request.facts.platform == "windows":
+        legacy_input = (
+            request.intent.kind in ("insert", "replace", "key", "paste", "scroll", "drag")
+            and command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")
+        )
+        if legacy_input and command.primitive.global_input == Knowledge.UNKNOWN:
+            return True
+    return requires_global_input(command) and (directed or policy is None or not policy.allow_global_input)
 
 
 def global_input_failure(request: SelectionRequest):

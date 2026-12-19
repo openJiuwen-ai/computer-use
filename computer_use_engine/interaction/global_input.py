@@ -55,7 +55,8 @@ def uses_global_primitive(port, request):
         binding, _ = point_locator(request.points[0])
         if binding.surface is not None:
             raise local_failure(
-                "Update the Windows driver to click a window target in the foreground.", "unsupported_operation", "Computer"
+                "Update the Windows driver to click a window target in the foreground.",
+                "unsupported_operation", "Computer",
             )
     # These are the raw operations supported by drivers predating per-intent negotiation.
     return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
@@ -139,8 +140,10 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
         cleanup = step.cleanup.value if step is not None else "unknown"
         reason = code or ("alreadySatisfied" if dispatch == "notDispatched" else "complete")
         stage = "execution" if entered else "binding"
-        if step is not None and (cleanup != "complete" or error is not None and not step.error_code):
-            stage = "cleanup"
+        if step is not None:
+            failed_after_step = error is not None and not step.error_code
+            if cleanup != "complete" or failed_after_step:
+                stage = "cleanup"
         result["decisions"] = ({
             "stage": stage, "intent": intent.kind, "address": address, "reason": reason, "route": route,
             "error": code, "attempt": 1 if entered else None, "dispatch": dispatch, "cleanup": cleanup,

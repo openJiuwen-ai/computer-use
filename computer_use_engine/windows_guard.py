@@ -15,7 +15,7 @@ from contextvars import ContextVar
 
 from .paths import native_driver
 
-_ENDPOINT = "COMPUTER_USE_WINDOWS_INPUT_GUARD"
+GUARD_ENDPOINT = "COMPUTER_USE_WINDOWS_INPUT_GUARD"
 _provider = ContextVar("windows_input_guard_provider", default=None)
 
 
@@ -79,14 +79,14 @@ class _GuardReservation:
 
 async def _prepare_driver(environment, wait=0.05):
     reserve = _provider.get()
-    if reserve is None or _ENDPOINT in environment:
+    if reserve is None or GUARD_ENDPOINT in environment:
         return None
     reservation = _GuardReservation(reserve)
     try:
         # Keep the original environment handshake for prompt replies. A slow
         # supervisor cannot use the caller's entire budget before even hello.
         await asyncio.wait((reservation.task,), timeout=wait)
-        environment[_ENDPOINT] = reservation.endpoint or "pending"
+        environment[GUARD_ENDPOINT] = reservation.endpoint or "pending"
         reservation.bound = bool(reservation.endpoint)
         return reservation
     except BaseException:
@@ -100,7 +100,7 @@ def _start():
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         creationflags=subprocess.CREATE_NO_WINDOW,
-        env={k: v for k, v in os.environ.items() if k != _ENDPOINT},
+        env={k: v for k, v in os.environ.items() if k != GUARD_ENDPOINT},
     )
 
 
@@ -116,7 +116,7 @@ def _ready(owner):
     threading.Thread(target=receive, daemon=True, name="Windows input guard startup").start()
     try:
         name = ready.result(timeout=5)
-    except (OSError, TimeoutError) as error:
+    except OSError as error:
         raise RuntimeError("Windows input guard handshake failed") from error
     if not re.fullmatch(rb"[0-9a-f]{32}", name) or owner.pid <= 0:
         raise RuntimeError("Invalid Windows input guard handshake")
@@ -154,7 +154,7 @@ def windows_input_guard() -> Iterator[dict[str, str]]:
         raise RuntimeError("Input supervision requires Windows")
     owner = _start()
     try:
-        yield {**os.environ, _ENDPOINT: _ready(owner)}
+        yield {**os.environ, GUARD_ENDPOINT: _ready(owner)}
     except BaseException as error:
         try:
             _stop(owner)

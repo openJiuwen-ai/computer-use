@@ -53,7 +53,7 @@ class RequestScope:
         return context.input if context is not None else None
 
     @property
-    def _lookup_context(self):
+    def lookup_context(self):
         if self._strict_window:
             return LookupContext(self.identity)
         context = self._instance.window_contexts.get(self.identity)
@@ -97,9 +97,14 @@ async def bind_window_title(controller, app):
     directory = await controller.reader.directory.scoped_surfaces(
         application["id"], profile=SurfaceReadProfile.VISUAL, capabilities=controller.transport.capabilities
     )
-    item = next((item for item in directory["surfaces"] if (
-        item["window"] == window["window"] and item["instance"] == window["selector"] and item["title"] == title
-    )), None)
+    item = None
+    for surface in directory["surfaces"]:
+        if (
+            surface["window"] == window["window"] and surface["instance"] == window["selector"]
+            and surface["title"] == title
+        ):
+            item = surface
+            break
     if item is None or directory["session"] != applications["session"]:
         raise local_failure("the matched window changed during title discovery", "stale_target")
     # Gaps reading other captions do not erase an exact match. Recheck

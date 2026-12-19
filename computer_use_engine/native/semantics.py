@@ -895,18 +895,15 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
         if "nativeKeyboardIntents" in driver_features and values["focusWritable"] is True:
             caps["focus"] = "available"
         editable_group = _windows_editable_group(raw_role, values)
-        if (
-            "nativeTextInput" in driver_features
-            and values["focusWritable"] is True
-            and (editable_group or editing_evidence(role, values, platform=platform) is True)
-        ):
+        writable_focus = "nativeTextInput" in driver_features and values["focusWritable"] is True
+        if writable_focus and (editable_group or editing_evidence(role, values, platform=platform) is True):
             caps["typeText"] = "available"
-            if (
+            selectable_text = (
                 isinstance(patterns, tuple)
                 and "TextPatternIdentifiers.Pattern" in patterns
                 and field_value(platform, node, "textSelection") in ("Single", "Multiple")
-                and (not editable_group or "nativeVirtualInputV1" in driver_features)
-            ):
+            )
+            if selectable_text and (not editable_group or "nativeVirtualInputV1" in driver_features):
                 caps["replaceText"] = "available"
         # A provider's edit restrictions apply to its patterns. It cannot
         # report the outcome of delivering input to the addressed receiver.

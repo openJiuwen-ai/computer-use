@@ -330,10 +330,12 @@ class CurrentReceiverEvidence:
     source: Literal["nativeEditor", "nativeWindow"] | None = None
 
     def __post_init__(self):
-        if self.source is not None and (
-            self.source not in ("nativeEditor", "nativeWindow") or self.state != "confirmed" or self.ancestors
-        ):
-            raise ValueError("An exact native address must be its own receiver scope")
+        if self.source is not None:
+            exact = (
+                self.source in ("nativeEditor", "nativeWindow") and self.state == "confirmed" and not self.ancestors
+            )
+            if not exact:
+                raise ValueError("An exact native address must be its own receiver scope")
         if self.state not in ("confirmed", "absent", "unavailable", "conflict"):
             raise ValueError("Invalid current receiver evidence state")
         if not isinstance(self.ancestors, tuple) or len(set(self.ancestors)) != len(self.ancestors):

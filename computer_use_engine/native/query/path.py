@@ -144,18 +144,15 @@ class TargetQuery(NativeGraph):
             if key not in condition:
                 continue
             value = await self._name(token) if key == "name" else await self._field(token, key)
-            if (
-                key == "role"
-                and self.platform == "windows"
-                and (value is UNKNOWN or role_name(self.platform, value) != condition[key])
-                and _rendered_role(await self._field(token, "roleDescription"), condition[key])
-            ):
-                continue
+            if key == "role":
+                if value is not UNKNOWN:
+                    value = role_name(self.platform, value)
+                needs_label = self.platform == "windows" and (value is UNKNOWN or value != condition[key])
+                if needs_label and _rendered_role(await self._field(token, "roleDescription"), condition[key]):
+                    continue
             if value is UNKNOWN:
                 unknown = True
                 continue
-            if key == "role":
-                value = role_name(self.platform, value)
             if value != condition[key]:
                 return False
         return None if unknown else True
@@ -211,24 +208,23 @@ class TargetQuery(NativeGraph):
             and edge.get("total") is None
         )
 
+    def _unread_descendant(self, batch, node):
+        if node["node"] in batch["roots"] or node["values"] or not node["requestedFields"]:
+            return False
+        if not all(node["fieldStatus"].get(k, {}).get("state") == "timeout" for k in node["requestedFields"]):
+            return False
+        if node["actions"]["items"] or node["actions"]["state"] != "unavailable":
+            return False
+        return all(self._unread_members(r) for r in batch["relations"] if r["source"] == node["node"])
+
     def _remember_nodes(self, batch):
         # The UIA batch can expire just after dequeuing the last descendant.
         # Keep its reference in the parent. If traversal reaches it, _node
         # will read that same object under the remaining budget. Never defer
         # the requested root or discard a partially observed body.
         nodes = batch["nodes"]
-        if self.platform == "windows" and len(nodes) > 1:
-            last = nodes[-1]
-            if (
-                last["node"] not in batch["roots"]
-                and not last["values"]
-                and last["requestedFields"]
-                and all(last["fieldStatus"].get(k, {}).get("state") == "timeout" for k in last["requestedFields"])
-                and not last["actions"]["items"]
-                and last["actions"]["state"] == "unavailable"
-                and all(self._unread_members(r) for r in batch["relations"] if r["source"] == last["node"])
-            ):
-                batch = {**batch, "nodes": nodes[:-1]}
+        if self.platform == "windows" and len(nodes) > 1 and self._unread_descendant(batch, nodes[-1]):
+            batch = {**batch, "nodes": nodes[:-1]}
         super()._remember_nodes(batch)
 
     async def _contents(self, token):
@@ -343,10 +339,8 @@ class TargetQuery(NativeGraph):
             and any("role" in step for step in path)
         ):
             self.fields = (*self.fields, "roleDescription")
-        if (
-            self.platform == "windows" and "nativeUiaReadV2" in getattr(self.port, "capabilities", ())
-            and any("\t" in step.get("name", "") for step in path) and "acceleratorKey" not in self.fields
-        ):
+        uia_v2 = self.platform == "windows" and "nativeUiaReadV2" in getattr(self.port, "capabilities", ())
+        if uia_v2 and "acceleratorKey" not in self.fields and any("\t" in step.get("name", "") for step in path):
             self.fields = (*self.fields, "acceleratorKey")
         selected = self.root.node
         anchors = [selected]
@@ -392,10 +386,8 @@ class TargetQuery(NativeGraph):
                 if role == "menu" and self.platform == "windows":
                     menus.add(token)
                 matched = await self._matches(token, condition)
-                if (
-                    matched is False and self.platform == "windows" and role == "menuItem"
-                    and "name" in condition and await self._menu_alias(token, condition)
-                ):
+                try_alias = matched is False and self.platform == "windows" and role == "menuItem"
+                if try_alias and "name" in condition and await self._menu_alias(token, condition):
                     aliases[token] = menus.intersection(active)
                 incomplete |= matched is None
                 if matched is True:
@@ -434,8 +426,9 @@ class TargetQuery(NativeGraph):
             if not found and aliases:
                 if len(aliases) > 1:
                     self.fail("ambiguous_target", f"Path step {step + 1} matches several menu items.")
-                found.append(next(iter(aliases)))
-                self.menus.update(aliases[found[0]])
+                alias, ancestors = next(iter(aliases.items()))
+                found.append(alias)
+                self.menus.update(ancestors)
             if not found:
                 self.fail("element_not_found", f"No native element matches path step {step + 1}.")
             selected = found[0]

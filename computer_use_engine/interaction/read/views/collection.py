@@ -161,6 +161,7 @@ class CollectionPlan:
             source_window is not None and source_window.window in permitted
             and WindowIdentity.of(permitted[source_window.window]) == source_window
         )
+        check_attached = preserve_images and source_live and not self.strict_window
         for identity in self.order:
             item = permitted[identity.window]
             root = item.get("node")
@@ -203,9 +204,9 @@ class CollectionPlan:
             # A newly attached dialog needs its own delivered query root.
             # A visual-only directory may acquire that root during the existing
             # recheck. Keep the pixels and request only the missing component.
+            new_root = check_attached and root is not None and identity.window in newly_seen
             if (
-                preserve_images and source_live and root is not None and identity.window in newly_seen
-                and not self.strict_window and not transient_content(item)
+                new_root and not transient_content(item)
                 and interaction_contains(directory, identity.window, source_window.window)
             ):
                 requested = components("both")

@@ -220,7 +220,8 @@ class InputProgress(Protocol):
     confirmed_at_least: int
     more_may_have_run: bool
     stop_reason: Literal[
-        "userTakeover", "recipientChanged", "cancelled", "deadline", "transport", "observation", "unavailable", "cleanup"
+        "userTakeover", "recipientChanged", "cancelled", "deadline",
+        "transport", "observation", "unavailable", "cleanup",
     ] | None
     held: tuple[Literal["key"], ...]
 

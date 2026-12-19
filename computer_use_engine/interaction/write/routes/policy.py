@@ -217,7 +217,9 @@ def has_ready_route(
 def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory) -> bool:
     """An exact input contract is ready or offers an unused background preparation."""
     edit = facts.platform == "windows" and intent.kind in ("insert", "replace", "paste")
-    if (not edit and intent.kind not in ("key", "focus")) or facts.actuator is not None or facts.receiver is not None:
+    if not edit and intent.kind not in ("key", "focus"):
+        return False
+    if facts.actuator is not None or facts.receiver is not None:
         return False
     from computer_use.interaction.write.routes.selection.admission import directed_contract
     from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest

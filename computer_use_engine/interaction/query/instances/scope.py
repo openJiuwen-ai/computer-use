@@ -53,12 +53,13 @@ def coalesce_menu_matches(instance: InstanceState, matched, targets) -> None:
         return
     if not instance.directory or instance.directory.get("platform") != "windows":
         return
-    live = {
-        target.root_window
-        for target in targets
-        if target is not None and target.node is not None and target.root_window in instance.members
-        and target == member_target(instance, instance.members[target.root_window])
-    }
+    live = set()
+    for target in targets:
+        if target is None or target.node is None:
+            continue
+        member = instance.members.get(target.root_window)
+        if member is not None and target == member_target(instance, member):
+            live.add(target.root_window)
     by_window = {s["binding"].root_window: s for s in matched.values()}
     for key, snapshot in tuple(matched.items()):
         window = snapshot["binding"].root_window
@@ -71,9 +72,10 @@ def coalesce_menu_matches(instance: InstanceState, matched, targets) -> None:
             continue
         # Require two successful paths through the two identities of
         # this menu. Equal labels, bounds and owner HWNDs are insufficient.
+        if content.get("kind") != "menu" or content.get("evidence") != "UIA.ControlType.Menu":
+            continue
         if (
-            content.get("kind") == "menu" and content.get("evidence") == "UIA.ControlType.Menu"
-            and item["node"] in snapshot.get("lookup_menu_nodes", ())
+            item["node"] in snapshot.get("lookup_menu_nodes", ())
             and content.get("hostNode") in by_window[host].get("lookup_menu_nodes", ())
         ):
             del matched[key]

@@ -71,7 +71,8 @@ class WorkerGuards:
     def handle(self, message, reply):
         opening = "reserveInputGuard" in message
         key = message["reserveInputGuard" if opening else "releaseInputGuard"]
-        if type(key) is not int or key < 1 or len(message) != 1:
+        valid_key = isinstance(key, int) and not isinstance(key, bool) and key >= 1
+        if not valid_key or len(message) != 1:
             raise ValueError("Invalid input guard request")
         if self._closed:
             return
@@ -105,7 +106,7 @@ class WorkerGuards:
                         pass
                     raise
                 opened = True
-                endpoint = environment[windows_guard._ENDPOINT]
+                endpoint = environment[windows_guard.GUARD_ENDPOINT]
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 endpoint = None
             if not stop.is_set():
