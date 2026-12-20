@@ -4,22 +4,113 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class NativeReceiverWaitTests: XCTestCase {
+    private let editor = NativeReceiverFocusProbe.EditorState(
+        value: "", selection: .init(count: 0, location: 0, length: 0))
+
+    func testSlowReceiverReadCanPreserveTheFocusWriteButNotTheShorterWait() async throws {
+        for missed in [1, 3, 8] {
+            var elapsed = 0.0
+            var samples = 0
+            var checkedAfterMiss = false
+            let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
+            let result = try await wait.poll(
+                unchanged: {
+                    samples += 1
+                    if samples == missed { return nil }
+                    if samples == missed + 1 { XCTAssertTrue(checkedAfterMiss) }
+                    return true
+                }, editorState: { editor },
+                verify: {
+                    if samples == missed { checkedAfterMiss = true }
+                    return false
+                })
+            XCTAssertTrue(checkedAfterMiss)
+            XCTAssertGreaterThan(samples, missed)
+            XCTAssertEqual(result.outcome, .unchanged)
+            XCTAssertEqual(result.observeUntil, NativeReceiverWait.focusWindow)
+        }
+    }
+
+    func testHandoffRecoversOneMissingSampleOnlyAfterCheckingTheActualRoute() async throws {
+        for missing in [0, 1, 3] {
+            var elapsed = 0.0
+            var samples = 0
+            var verified = false
+            let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
+            let outcome = try await wait.resume(
+                until: 0.05,
+                unchanged: {
+                    defer { samples += 1 }
+                    if samples == missing { return nil }
+                    if samples == missing + 1 { XCTAssertTrue(verified) }
+                    return true
+                },
+                verify: {
+                    if samples == missing + 1 { verified = true }
+                    return false
+                })
+            XCTAssertTrue(verified)
+            XCTAssertEqual(outcome, .unchanged)
+            XCTAssertEqual(elapsed, 0.05, accuracy: 0.001)
+        }
+    }
+
+    func testDefiniteChangeOrRepeatedUnknownCannotPassByMatchingLater() async throws {
+        for readings: [Bool?] in [[false, true], [nil, false, true], [nil, nil, true]] {
+            var samples = 0
+            let wait = NativeReceiverWait(now: { 1.5 }, pause: { _ in XCTFail("no time left") })
+            let result = try await wait.resume(
+                until: 1.0,
+                unchanged: {
+                    defer { samples += 1 }
+                    return readings[samples]
+                }, verify: { false })
+            XCTAssertEqual(result, .unavailable)
+            XCTAssertEqual(samples, readings.count - 1)
+        }
+    }
+
+    func testUncertainReceiverStillReportsReadinessAndModalChanges() async throws {
+        let wait = NativeReceiverWait(now: { 1.5 }, pause: { _ in XCTFail("no time left") })
+        var calls = 0
+        let outcome = try await wait.resume(
+            until: 1.0,
+            unchanged: {
+                calls += 1
+                return nil
+            }, verify: { true })
+        XCTAssertEqual(outcome, .ready)
+        XCTAssertEqual(calls, 1)
+        do {
+            _ = try await wait.resume(
+                until: 1.0,
+                unchanged: {
+                    calls += 1
+                    return nil
+                }, verify: { throw DriverError("sheet", code: .blockedByModal) })
+            XCTFail("the sheet takes priority over a repeated sample")
+        } catch let error as DriverError { XCTAssertEqual(error.code, .blockedByModal) }
+        XCTAssertEqual(calls, 2)
+    }
+
     func testResponsiveFocusCountsTheInitialChecksAndDoesNotRepeatTheWaitOnHandoff() async throws {
         for cost in [0.004, 0.040, 0.084] {
             var elapsed = 0.0
             var checks = 0
+            var samples = [Int]()
             let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
             let result = try await wait.poll(
                 unchanged: { true },
-                responsiveFocus: {
-                    XCTAssertGreaterThanOrEqual(checks, 2)
-                    return true
+                editorState: {
+                    samples.append(checks)
+                    return editor
                 }
             ) {
                 checks += 1
                 elapsed += cost
                 return false
             }
+            XCTAssertEqual(samples, [1, 3])
             XCTAssertEqual(result.outcome, .unchanged)
             XCTAssertEqual(result.observeUntil, 0.18, accuracy: 0.001)
             XCTAssertGreaterThanOrEqual(elapsed, result.observeUntil)
@@ -58,7 +149,7 @@ import XCTest
             var elapsed = 0.0
             let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
             do {
-                let result = try await wait.poll(unchanged: { sheet || elapsed < 0.09 }, responsiveFocus: { true }) {
+                let result = try await wait.poll(unchanged: { sheet || elapsed < 0.09 }, editorState: { editor }) {
                     if sheet && elapsed >= 0.15 { throw DriverError("sheet", code: .blockedByModal) }
                     return !sheet && elapsed >= 0.09
                 }
@@ -76,7 +167,7 @@ import XCTest
         var elapsed = 0.0
         let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
         let result = try await wait.poll(
-            unchanged: { elapsed < 0.26 }, responsiveFocus: { elapsed < 0.15 }, verify: { elapsed >= 0.26 })
+            unchanged: { elapsed < 0.26 }, editorState: { elapsed < 0.15 ? editor : nil }, verify: { elapsed >= 0.26 })
         XCTAssertEqual(result.outcome, .ready)
         XCTAssertGreaterThanOrEqual(elapsed, 0.26)
     }
@@ -88,9 +179,9 @@ import XCTest
             let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
             let result = try await wait.poll(
                 unchanged: { slow || elapsed < 0.08 },
-                responsiveFocus: {
+                editorState: {
                     XCTAssertFalse(slow)
-                    return true
+                    return editor
                 }
             ) {
                 checks += 1
@@ -102,6 +193,19 @@ import XCTest
         }
     }
 
+    func testSlowFinalCheckDoesNotAdvanceToAnotherEffect() async throws {
+        var elapsed = 0.0
+        var checks = 0
+        let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
+        let result = try await wait.poll(unchanged: { elapsed < 0.42 }, editorState: { editor }) {
+            checks += 1
+            if checks == 3 { elapsed += 0.13 }
+            return elapsed >= 0.42
+        }
+        XCTAssertEqual(result.outcome, .ready)
+        XCTAssertGreaterThan(checks, 3)
+    }
+
     func testCancellationInsideShortObservationDoesNotAuthorizeFallback() async throws {
         var elapsed = 0.0
         let wait = NativeReceiverWait(
@@ -111,7 +215,7 @@ import XCTest
                 if elapsed >= 0.06 { throw CancellationError() }
             })
         do {
-            _ = try await wait.poll(unchanged: { true }, responsiveFocus: { true }, verify: { false })
+            _ = try await wait.poll(unchanged: { true }, editorState: { editor }, verify: { false })
             XCTFail("a cancelled operation cannot advance to another route")
         } catch is CancellationError {}
     }
@@ -119,7 +223,7 @@ import XCTest
     func testPressStillReportsALateSheetAfterAnExpeditedSetter() async throws {
         var elapsed = 0.0
         let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
-        let setter = try await wait.poll(unchanged: { true }, responsiveFocus: { true }, verify: { false })
+        let setter = try await wait.poll(unchanged: { true }, editorState: { editor }, verify: { false })
         XCTAssertEqual(setter.outcome, .unchanged)
         let sent = elapsed
         let press = try await wait.poll(unchanged: { true }, verify: { false })

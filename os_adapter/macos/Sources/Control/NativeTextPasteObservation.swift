@@ -7,6 +7,7 @@ import Foundation
 /// choosing or changing a keyboard receiver. Only the regular command edits.
 @MainActor struct NativeTextPasteObservation {
     enum Evidence { case wholeValue, editedRange }
+    enum EditorScope { case document, field }
 
     struct Change {
         let value: String
@@ -66,46 +67,47 @@ import Foundation
     let window: AXUIElement
     let editor: AXUIElement
     let change: Change
+    let scope: EditorScope
+
+    /// A form field can be a direct window child. Only an actual text area
+    /// can use the standalone document's response and focus semantics.
+    static func editorScope(
+        _ receiver: AXUIElement, role: String, in window: AXUIElement, pid: pid_t,
+        directlyFocused: @autoclosure () -> Bool, query: NativeKeyboardTitleActivation.Query = .init()
+    ) throws -> EditorScope? {
+        if role == kAXTextAreaRole,
+            try NativeKeyboardTitleActivation.documentEditor(window, pid: pid, matching: receiver, query: query) != nil
+        {
+            return .document
+        }
+        guard directlyFocused(), query.actualPID(receiver) == pid,
+            query.element(receiver, kAXWindowAttribute).map({ CFEqual($0, window) }) == true
+        else { return nil }
+        return .field
+    }
 
     static func capture(_ unit: NativeKeyboardUnit, receiver: AXUIElement, text: String) throws -> Self? {
         // Reading a local editor is optional. This evidence is only
         // for handback, never authority for an edit or a change of receiver.
         let pid = unit.application.processIdentifier
+        var scope: EditorScope?
         guard unit.receiverRelation == nil, unit.cellEditor == nil,
             unit.element.map({ CFEqual($0, receiver) }) ?? unit.windowCommandScope,
             let change = try baseline(
                 text,
-                isEditor: {
-                    try NativeKeyboardTitleActivation.documentEditor(unit.window, pid: pid, matching: receiver) != nil
-                }, field: { AXAccess.read(receiver, $0) },
-                writable: { key in
-                    AXMessaging.optionalObservation(receiver, unavailable: .unavailable(.cannotComplete)) {
-                        AXAccess.writable(receiver, key)
-                    }
-                }, readRange: { string(receiver, range: $0) })
+                isEditor: { role in
+                    scope = try editorScope(
+                        receiver, role: role, in: unit.window, pid: pid,
+                        directlyFocused: (unit.element == nil || unit.originalAddressedElement)
+                            && AXAccess.read(receiver, kAXFocusedAttribute).value as? Bool == true)
+                    return scope != nil
+                }, field: { AXAccess.read(receiver, $0) }, readRange: { string(receiver, range: $0) }), let scope
         else { return nil }
-        return Self(pid: pid, window: unit.window, editor: receiver, change: change)
-    }
-
-    /// The editor may change its protection while the paste is pending.
-    /// Recheck at both optional reads, independently of keyboard admission.
-    private static func readable(_ field: (String) -> AXRead<CFTypeRef>) -> Bool {
-        switch field(kAXSubroleAttribute) {
-        case .value(let raw):
-            guard let subrole = raw as? String, subrole != kAXSecureTextFieldSubrole else { return false }
-        case .unsupported, .unavailable(.noValue): break
-        default: return false
-        }
-        switch field("AXProtectedContent") {
-        case .value(let raw) where AXAccess.enabledValue(raw) == false: break
-        case .unsupported, .unavailable(.noValue): break
-        default: return false
-        }
-        return true
+        return Self(pid: pid, window: unit.window, editor: receiver, change: change, scope: scope)
     }
 
     static func literal(_ field: (String) -> AXRead<CFTypeRef>) -> String? {
-        readable(field) ? field(kAXValueAttribute).value as? String : nil
+        NativeKeyboardTextEntry.permitsContentRead(field) ? field(kAXValueAttribute).value as? String : nil
     }
 
     /// The fixed context can split a pair at an artificial edge. Narrow
@@ -152,35 +154,35 @@ import Foundation
     }
 
     static func baseline(
-        _ text: String, isEditor: () throws -> Bool, field: (String) -> AXRead<CFTypeRef>,
-        writable: (String) -> AXRead<Bool>, readRange: (CFRange) -> CFTypeRef? = { _ in nil }
+        _ text: String, isEditor: (String) throws -> Bool, field: (String) -> AXRead<CFTypeRef>,
+        readRange: (CFRange) -> CFTypeRef? = { _ in nil }
     ) rethrows -> Change? {
-        let limit = 64 * 1024
+        let limit = NativeKeyboardTextEntry.observationLimit
         guard !text.isEmpty, text.utf16.count <= limit else { return nil }
-        return try PasteboardTransaction.sample {
+        return try AXMessaging.sample(for: PasteboardTransaction.pollInterval) {
             // Qualify a local editor with an unmarked, contiguous selection
             // before reading any value. A value getter can move the caret,
             // so use the range sampled after the read for the predicted edit.
-            // An ordinary single-line field can show the same edit and
-            // caret, without qualifying for direct document mutation.
-            guard let role = field(kAXRoleAttribute).value as? String,
-                role == kAXTextAreaRole || role == kAXTextFieldRole, try isEditor(),
-                NativeKeyboardTextEntry.read(
-                    role: field(kAXRoleAttribute).value as? String, enabled: field(kAXEnabledAttribute), field: field)?
-                    .role == role, writable(kAXSelectedTextAttribute).value == true,
+            // The keyboard performs the edit. Observing the resulting text
+            // and caret needs no AXSelectedText setter.
+            guard
+                let entry = NativeKeyboardTextEntry.read(
+                    role: field(kAXRoleAttribute).value as? String, enabled: field(kAXEnabledAttribute), field: field),
+                try isEditor(entry.role), field(kAXRoleAttribute).value as? String == entry.role,
                 let initial = NativeDocumentTextEdit.selection(field)
             else { return nil }
             if initial.count > limit {
                 // A large document must never be copied just to shorten a
                 // clipboard lease. Preserve ordinary handoff on missing data.
-                guard role == kAXTextAreaRole, wholeExtent(initial.count, field), readable(field),
+                guard entry.role == kAXTextAreaRole, wholeExtent(initial.count, field),
+                    NativeKeyboardTextEntry.permitsContentRead(field),
                     let edit = Change(paste: text, selection: initial, readRange: readRange),
                     NativeDocumentTextEdit.selection(field) == initial
                 else { return nil }
                 return edit
             }
-            guard let before = literal(field),
-                let selection = NativeTextSelection.readRanges(textUTF16Count: initial.count, field)
+            guard let before = literal(field), let selection = NativeDocumentTextEdit.selection(field),
+                selection.count == initial.count
             else { return nil }
             return Change(before: before, selection: selection, text: text)
         }
@@ -228,13 +230,16 @@ import Foundation
             count.intValue == change.count, sameWindow() else { return false }
         let content: String?
         if let range = change.range {
-            guard wholeExtent(change.count, field), readable(field) else { return false }
+            guard wholeExtent(change.count, field), NativeKeyboardTextEntry.permitsContentRead(field) else {
+                return false
+            }
             content = decode(readRange(range), range: range)?.value
         } else {
             content = literal(field)
         }
         guard let content, let selection = NativeDocumentTextEdit.selection(field),
-            change.matches(content, selection: selection) else { return false }
-        return change.range == nil || sameWindow()
+            change.matches(content, selection: selection)
+        else { return false }
+        return sameWindow()
     }
 }

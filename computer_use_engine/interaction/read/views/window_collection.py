@@ -244,7 +244,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             finish_response = check_response
             if finish_response:
                 check_response = False
-                await response.settle()
+                await related.changes.settle_response(controller)
                 if not parts and plan.early_tree is not None:
                     # A failed speculative capture used none of the ordinary
                     # principal's attempts. Start from the late catalogue.

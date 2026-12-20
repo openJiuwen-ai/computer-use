@@ -23,6 +23,10 @@ if TYPE_CHECKING:
 
 
 _SETTLING_SECONDS = 0.4
+# Share the former scoped clipboard handoff with the last read. The
+# native command can already have spent some or all of this interval.
+_PASTE_HANDOFF_SECONDS = 1.5
+_LAYOUT_EVENTS = frozenset({"AXWindowCreated", "AXSheetCreated", "AXLayoutChanged", "AXMenuOpened"})
 # NativeResponseCatalogueV1 compares this many nodes in the original
 # window. Previous size only schedules a probe; never limit the actual read.
 _RESPONSE_TREE_LIMIT = 256
@@ -44,6 +48,7 @@ class InputResponse:
     wait: bool = True
     presentation: bool = False
     monitor_until: float | None = None
+    layout_until: float | None = None
 
     @property
     def release_at(self):
@@ -55,6 +60,20 @@ class InputResponse:
         # A subsequent addressed write joins the previous monitor immediately.
         # A read samples the native worker's live input clock even after release.
         return cls(monotonic() + 0.5, wait=False)
+
+    @classmethod
+    def after_edit(cls, started, *, ownership_lost=False):
+        """Return clipboard ownership immediately. Observe any following UI on the final read."""
+        now = monotonic()
+        budget = current_operation_budget()
+        hard = budget.available_ms() if budget is not None else None
+        end = (now if started is None else started) + _PASTE_HANDOFF_SECONDS
+        # Leave at least half an explicit deadline for the actual collection.
+        if hard is not None:
+            end = min(end, now + hard / 2000)
+        # A user copy ends the original lease. Keep only the ordinary UI
+        # response, without waiting for a clipboard we no longer control.
+        return cls(min(end, now + _SETTLING_SECONDS), layout_until=None if ownership_lost else end)
 
     @classmethod
     def protected(cls, controller, started, *, presentation=False):
@@ -92,7 +111,7 @@ class InputResponse:
         return True
 
     def collecting_early(self):
-        return self.wait and monotonic() < self.until
+        return self.wait and monotonic() < (self.until if self.layout_until is None else self.layout_until)
 
     async def settle(self, *, without_capture=False):
         """Keep the writer through the response when a read will not be doing so."""
@@ -191,6 +210,35 @@ class PostwriteChanges:
         if self.before_image is not None and part.image is not None:
             return self.before_image == part.image.image
         return True
+
+    async def settle_response(self, controller):
+        """Recheck the catalogue after the edit and its containing UI have had time to respond."""
+        response = self.response
+        await response.settle()
+        end, response.layout_until = response.layout_until, None
+        if end is None or monotonic() >= end:
+            return
+        # The edit and a later progress label can both post value changes.
+        # Check queued events and allow one later notification to show
+        # that the containing UI has responded.
+        after = self.baseline
+        if after is not None and "nativeAppChangeEvents" in controller.port.capabilities:
+            try:
+                deadline = min(end, response.until + _SETTLING_SECONDS)
+                for _ in range(2):
+                    after, events = await self._wait_after(
+                        controller, after, collection_ms=0, settling_deadline=deadline,
+                    )
+                    if not events:
+                        break
+                    if _LAYOUT_EVENTS.intersection(events):
+                        return
+            except Exception as error:  # noqa: BLE001 - a missing hint cannot replace a live read
+                diagnostic({"kind": "postwrite_change_skipped", "reason": type(error).__name__})
+        # With no other feedback retain the original handoff boundary, even
+        # if the UI never posted a notification for a delayed sheet.
+        response.until = end
+        await response.settle()
 
     async def wait(self, controller, directory, *, collection_ms, settling_started):
         """Wake only for a real later event; unsupported/no-change never polls UI."""

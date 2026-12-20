@@ -456,6 +456,71 @@ def test_layout_watcher_stays_with_final_read_without_forcing_an_intermediate_ca
     assert last.observation.text == "Observed after 2 inputs"
 
 
+@pytest.mark.parametrize("status", ["verified", "dispatched"])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("elapsed", [0.1, 2.0])
+def test_paste_shares_one_final_window_check_for_a_later_sheet(editor, monkeypatch, status, explicit, elapsed):
+    monkeypatch.setattr("computer_use.interaction.read.views.changes.monotonic", lambda: 10.0)
+    baseline = {"application": "app", "session": "session", "token": "1"}
+    editor.controller.transport.capabilities = ("nativeResponseCatalogueV1",)
+    send = editor.controller.engine.execute.side_effect
+
+    def paste(*args, **kwargs):
+        receipt = send(*args, **kwargs)
+        receipt.update(
+            status=status, observeWindowLayout=True, appChangeBaseline=baseline, pasteStarted=10.0 - elapsed,
+            impact={"attempts": ({"dispatch": "dispatched", "preparation_only": False},)},
+        )
+        return receipt
+
+    editor.controller.engine.execute.side_effect = paste
+    with execution_scope(editor.app._executor):
+        first = editor.first.paste("A")
+        second = editor.second.paste("B")
+        assert editor.events == ["input", "input"]
+        if explicit:
+            editor.app.read(window=0, full=True)
+    assert editor.events == ["input", "input", "read"]
+    assert first.status == second.status == status
+    for result in (first, second):
+        assert not {"pasteStarted", "observeWindowLayout", "appChangeBaseline"}.intersection(result_receipt(result))
+    changes = editor.controller.interfaces.read.call_args.kwargs["related"].changes
+    assert changes.baseline is baseline
+    assert changes.response_watched
+    assert changes.response.collecting_early() == (elapsed < 1.5)
+
+
+def test_paste_without_early_handoff_does_not_add_another_response_interval(editor):
+    editor.controller.transport.capabilities = ("nativeResponseCatalogueV1",)
+    with execution_scope(editor.app._executor):
+        editor.first.paste("A")
+    assert editor.events == ["input", "read"]
+    changes = editor.controller.interfaces.read.call_args.kwargs["related"].changes
+    assert changes is None or changes.response is None
+
+
+def test_a_later_copy_ends_the_paste_lease_but_keeps_the_initial_ui_response(editor, monkeypatch):
+    monkeypatch.setattr("computer_use.interaction.read.views.changes.monotonic", lambda: 10.0)
+    editor.controller.transport.capabilities = ("nativeResponseCatalogueV1",)
+    send = editor.controller.engine.execute.side_effect
+
+    def paste(*args, **kwargs):
+        receipt = send(*args, **kwargs)
+        receipt.update(
+            observeWindowLayout=True,
+            impact={"attempts": ({"dispatch": "dispatched", "actual": {"clipboard_restoration": "ownershipLost"}},)},
+        )
+        return receipt
+
+    editor.controller.engine.execute.side_effect = paste
+    with execution_scope(editor.app._executor):
+        editor.first.paste("A")
+    assert editor.events == ["input", "read"]
+    response = editor.controller.interfaces.read.call_args.kwargs["related"].changes.response
+    assert response.collecting_early()
+    assert response.layout_until is None
+
+
 def test_late_receipt_display_error_cannot_relabel_a_previous_read(editor):
     def fail_second(receipt):
         if len(editor.receipts) == 2:

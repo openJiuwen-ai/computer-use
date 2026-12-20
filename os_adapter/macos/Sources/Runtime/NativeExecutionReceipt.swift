@@ -71,10 +71,14 @@ import Foundation
     func recordCleanupUnknown() { cleanup = "unknown" }
 
     func recordClipboardRestore(
-        _ outcome: PasteboardTransaction.RestoreResult, observed edit: NativeTextPasteObservation.Evidence? = nil, mainKeyPosted: Bool
+        _ outcome: PasteboardTransaction.RestoreResult, observed edit: NativeTextPasteObservation.Evidence? = nil,
+        mainKeyPosted: Bool, scope: NativeTextPasteObservation.EditorScope? = nil
     ) {
         NativeInputActivity.current?.recordClipboardRestoration(outcome)
         pasteEditObserved = mainKeyPosted && edit != nil
+        // A field can consume text before its containing UI presents a sheet.
+        // Keep that observation with the final read, outside the clipboard lease.
+        if pasteEditObserved && scope == .field { observeWindowLayout = true }
         let observed: String
         switch mainKeyPosted ? edit : nil {
         case .wholeValue: observed = " The original editor showed the expected edit and caret."

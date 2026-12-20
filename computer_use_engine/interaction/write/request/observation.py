@@ -15,7 +15,7 @@ from computer_use.identity import FrozenRecord
 from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.query.instances.scope import require_identity
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
-from computer_use.interaction.read.views.changes import PostwriteChanges
+from computer_use.interaction.read.views.changes import InputResponse, PostwriteChanges
 from computer_use.interaction.read.views.close_transition import captured_close_document
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
 from computer_use.interaction.requests import ExecuteAction
@@ -268,6 +268,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         baseline = receipt.pop("appChangeBaseline", None)
         input_baseline = receipt.pop("appChangeInputBaseline", None)
         observe_layout = receipt.pop("observeWindowLayout", False)
+        paste_started = receipt.pop("pasteStarted", None)
         if related is not None and baseline is not None and receipt["status"] == "dispatched":
             related = replace(related, changes=PostwriteChanges(
                 input_baseline or baseline, before_tree, recover_window_layout=(
@@ -278,6 +279,21 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ),
             ))
         if related is not None and prior["platform"] == "macos" and not request.intent.global_input:
+            if (
+                observe_layout and request.intent.kind == "paste" and input_dispatched(receipt)
+                and "nativeResponseCatalogueV1" in self.controller.port.capabilities
+            ):
+                # An editor can consume the temporary text before it opens a sheet.
+                # Keep the response with the final read, so intermediate writes
+                # neither wait here nor acquire a second observation.
+                attempts = (receipt.get("impact") or {}).get("attempts", ())
+                actual = attempts[-1].get("actual") if attempts else None
+                related = replace(related, changes=PostwriteChanges(
+                    input_baseline or baseline, before_tree, response_watched=True,
+                    response=InputResponse.after_edit(
+                        paste_started, ownership_lost=(actual or {}).get("clipboard_restoration") == "ownershipLost",
+                    ),
+                ))
             related = replace(
                 related,
                 selection_target=selection_target(request, before_tree, before_target),

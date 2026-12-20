@@ -74,7 +74,7 @@ class InterfaceReadPipeline:
                     and not related.new_surfaces(sampled)
                 ):
                     return sampled
-        await changes.response.settle()
+        await changes.settle_response(controller)
         return None
 
     async def run(

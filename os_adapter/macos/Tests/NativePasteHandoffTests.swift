@@ -284,7 +284,7 @@ import XCTest
         let change = try XCTUnwrap(
             NativeTextPasteObservation.baseline(
                 "X",
-                isEditor: {
+                isEditor: { _ in
                     let budget = RequestDiagnostics.observationBudget
                     XCTAssertTrue(budget?.boundsAXReads == true)
                     let now = ProcessInfo.processInfo.systemUptime
@@ -303,18 +303,74 @@ import XCTest
                         return .value(AXValueCreate(.cfRange, &range)!)
                     default: return .unsupported
                     }
-                }, writable: { _ in .value(true) }))
+                }))
         XCTAssertNil(RequestDiagnostics.observationBudget)
         XCTAssertEqual(change.value, "abXc")
         XCTAssertEqual(change.caret, 3)
     }
 
-    func testOriginalSingleLineFieldCanShortenPasteWithoutQualifyingAsADocumentEditor() {
-        for kind in ["plain", "secure", "protected", "unknown", "readonly", "marked", "other", "combo", "selection"] {
+    func testOnlyAnObservedFieldEditNeedsALayoutCheckAfterClipboardRelease() {
+        for edit in [nil, NativeTextPasteObservation.Evidence.wholeValue, .editedRange] {
+            for posted in [true, false] {
+                for scope in [nil, NativeTextPasteObservation.EditorScope.document, .field] {
+                    let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+                    receipt.recordClipboardRestore(.restored, observed: edit, mainKeyPosted: posted, scope: scope)
+                    XCTAssertEqual(
+                        receipt.wire["observeWindowLayout"] as? Bool == true, posted && edit != nil && scope == .field)
+                    XCTAssertEqual(receipt.confirmation == "confirmed", posted && edit == .wholeValue)
+                }
+            }
+        }
+    }
+
+    func testDirectPasteEvidenceBelongsToTheOriginalProcessAndWindow() throws {
+        let window = AXUIElementCreateApplication(3101)
+        let editor = AXUIElementCreateApplication(3102)
+        let sibling = AXUIElementCreateApplication(3103)
+        func scope(
+            _ focused: Bool, owner: AXUIElement, pid: pid_t = 3100, document: Bool = false,
+            role: String = kAXTextAreaRole
+        ) throws -> NativeTextPasteObservation.EditorScope? {
+            var query = NativeKeyboardTitleActivation.Query()
+            query.actualPID = { _ in pid }
+            query.string = { _, _ in role }
+            query.children = { _ in [] }
+            query.element = { node, attribute in
+                guard CFEqual(node, editor) else { return nil }
+                if attribute == kAXParentAttribute && document { return window }
+                return attribute == kAXWindowAttribute ? owner : nil
+            }
+            return try NativeTextPasteObservation.editorScope(
+                editor, role: role, in: window, pid: 3100, directlyFocused: focused, query: query)
+        }
+        XCTAssertEqual(try scope(true, owner: window), .field)
+        XCTAssertEqual(try scope(true, owner: window, document: true), .document)
+        XCTAssertEqual(try scope(false, owner: window, document: true), .document)
+        XCTAssertNil(try scope(false, owner: window))
+        // A form field can be a direct child of the window. Its feedback
+        // must not depend on whether there is a surrounding layout group.
+        for role in [kAXTextFieldRole, kAXComboBoxRole] {
+            for direct in [true, false] {
+                XCTAssertEqual(try scope(true, owner: window, document: direct, role: role), .field)
+                XCTAssertNil(try scope(false, owner: window, document: direct, role: role))
+            }
+        }
+        for document in [false, true] {
+            XCTAssertNil(try scope(true, owner: sibling, document: document))
+            XCTAssertNil(try scope(true, owner: window, pid: 3101, document: document))
+        }
+    }
+
+    func testReadableKeyboardEditorDoesNotNeedADocumentSetterToShowTheExactEdit() {
+        for kind in ["plain", "secure", "protected", "unknown", "readonly", "marked", "other", "combo", "area", "list"]
+        {
             var readValue = false
+            let role =
+                kind == "area"
+                ? kAXTextAreaRole : (["combo", "list"].contains(kind) ? kAXComboBoxRole : kAXTextFieldRole)
             func field(_ key: String) -> AXRead<CFTypeRef> {
                 switch key {
-                case kAXRoleAttribute: return .value((kind == "combo" ? kAXComboBoxRole : kAXTextFieldRole) as CFString)
+                case kAXRoleAttribute: return .value(role as CFString)
                 case kAXSubroleAttribute where kind == "secure": return .value(kAXSecureTextFieldSubrole as CFString)
                 case "AXProtectedContent" where kind == "protected": return .value(kCFBooleanTrue)
                 case "AXProtectedContent" where kind == "unknown": return .unavailable(.cannotComplete)
@@ -327,18 +383,47 @@ import XCTest
                     readValue = true
                     return .value("abc" as CFString)
                 case kAXSelectedTextRangeAttribute:
+                    if kind == "list" { return .unsupported }
                     var range = CFRange(location: readValue ? 1 : 0, length: 1)
                     return .value(AXValueCreate(.cfRange, &range)!)
                 default: return .unsupported
                 }
             }
-            let writable: (String) -> AXRead<Bool> = { _ in .value(kind != "selection") }
+            let writable: (String) -> AXRead<Bool> = { _ in .value(false) }
             XCTAssertNil(NativeDocumentTextEdit.editableSelection(replace: false, field: field, writable: writable))
             let change = NativeTextPasteObservation.baseline(
-                "😀", isEditor: { kind != "other" }, field: field, writable: writable)
-            XCTAssertEqual(readValue, kind == "plain", kind)
-            XCTAssertEqual(change?.value, kind == "plain" ? "a😀c" : nil, kind)
-            XCTAssertEqual(change?.caret, kind == "plain" ? 3 : nil, kind)
+                "😀", isEditor: { $0 == role && kind != "other" }, field: field)
+            let observable = ["plain", "area", "combo"].contains(kind)
+            XCTAssertEqual(readValue, observable, kind)
+            XCTAssertEqual(change?.value, observable ? "a😀c" : nil, kind)
+            XCTAssertEqual(change?.caret, observable ? 3 : nil, kind)
+        }
+    }
+
+    func testPasteEvidenceExpiresIfWindowOrCompositionChangesDuringRead() throws {
+        let change = try XCTUnwrap(
+            NativeTextPasteObservation.Change(
+                before: "AB", selection: .init(count: 2, location: 1, length: 0), text: "😀"))
+        for state in ["same", "marked", "moved"] {
+            var afterValue = false
+            let observed = NativeTextPasteObservation.observed(
+                change,
+                field: { key in
+                    switch key {
+                    case kAXNumberOfCharactersAttribute: return .value(4 as NSNumber)
+                    case kAXValueAttribute:
+                        afterValue = true
+                        return .value("A😀B" as CFString)
+                    case "AXTextInputMarkedRange" where afterValue && state == "marked":
+                        var range = CFRange(location: 1, length: 2)
+                        return .value(AXValueCreate(.cfRange, &range)!)
+                    case kAXSelectedTextRangeAttribute:
+                        var range = CFRange(location: 3, length: 0)
+                        return .value(AXValueCreate(.cfRange, &range)!)
+                    default: return .unsupported
+                    }
+                }, sameWindow: { !afterValue || state != "moved" }, readRange: { _ in nil })
+            XCTAssertEqual(observed, state == "same", state)
         }
     }
 
@@ -346,16 +431,12 @@ import XCTest
         RequestDiagnostics.$observationBudget.withValue(.init(collectionDeadline: 0)) {
             let change = NativeTextPasteObservation.baseline(
                 "X",
-                isEditor: {
+                isEditor: { _ in
                     XCTFail("no expired scope query")
                     return false
                 },
                 field: { _ in
                     XCTFail("no expired text read")
-                    return .unsupported
-                },
-                writable: { _ in
-                    XCTFail("no expired writability check")
                     return .unsupported
                 })
             XCTAssertNil(change)
@@ -366,7 +447,7 @@ import XCTest
     func testTemporaryClipboardObservationHonorsProtectedContentEvenWithoutASecureSubrole() {
         for status: AXRead<CFTypeRef> in [.value(kCFBooleanTrue), .unavailable(.cannotComplete)] {
             let change = NativeTextPasteObservation.baseline(
-                "Z", isEditor: { true },
+                "Z", isEditor: { _ in true },
                 field: { key in
                     switch key {
                     case kAXRoleAttribute: return .value(kAXTextAreaRole as CFString)
@@ -379,7 +460,7 @@ import XCTest
                     default: break
                     }
                     return .unsupported
-                }, writable: { _ in .value(true) })
+                })
             XCTAssertNil(change)
         }
     }
@@ -404,7 +485,7 @@ import XCTest
     func testPasteBaselineDoesNotReadDisabledProtectedMarkedOrOversizeValues() {
         for count in [0, 1, 2, 65537] {
             let change = NativeTextPasteObservation.baseline(
-                "Z", isEditor: { true },
+                "Z", isEditor: { _ in true },
                 field: { field in
                     switch field {
                     case kAXRoleAttribute: return .value(kAXTextAreaRole as CFString)
@@ -421,7 +502,7 @@ import XCTest
                     default: break
                     }
                     return .unsupported
-                }, writable: { _ in .value(true) })
+                })
             XCTAssertNil(change)
         }
     }

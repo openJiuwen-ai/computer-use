@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,7 @@ class RecordedStep:
     command: UnitCommand
     receipt: StepResult | None = None
     failure_effect: str | None = None
+    started: float = field(default_factory=monotonic, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

@@ -227,7 +227,8 @@ import ApplicationServices
                     prepared: preparedState != nil || op.preparationConfirmed(id), check: check,
                     onDispatch: markDispatch, onPosted: receipt.recordAccepted, onPreparation: receipt.recordPreparation,
                     onClipboardRestore: { result, observed, posted in
-                        receipt.recordClipboardRestore(result, observed: observed, mainKeyPosted: posted)
+                        receipt.recordClipboardRestore(
+                            result, observed: observed?.change.evidence, mainKeyPosted: posted, scope: observed?.scope)
                         handoffScope?.observeLocalPaste(receipt, restoration: result, mainKeyPosted: posted)
                     }, onCleanupUnknown: receipt.recordCleanupUnknown,
                     earlierMenu: op.conflictingKeyMenu, allowsAttachedEditorHandoff: allowsHandoff,

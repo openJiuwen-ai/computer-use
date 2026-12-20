@@ -142,7 +142,8 @@ import ApplicationServices
         {
             let result = try await wait.resume(
                 until: prior.observeUntil,
-                unchanged: { try prior.foreground == target.isForeground && prior.probe.unchanged() }, verify: verify)
+                unchanged: { prior.foreground == target.isForeground ? try prior.probe.unchanged() : false },
+                verify: verify)
             if result != .unavailable {
                 RequestDiagnostics.metrics?.count(.receiverFocusReused)
                 onElementFocused?(element)
@@ -162,16 +163,11 @@ import ApplicationServices
                 keyboardWindow, validate: validate, validateEffect: validateEffect, onPreparation: onPreparation,
                 onElementFocused: onElementFocused)
         }
-        var initial: NativeReceiverFocusProbe.TextContext?
         let (outcome, end) = try await wait.poll(
             unchanged: probe?.unchanged,
-            responsiveFocus: {
-                guard handoff != nil, !foreground, !target.isForeground,
-                    let context = try probe?.textGroup(for: .focusTiming)
-                else { return false }
-                if let initial { return initial == context }
-                initial = context
-                return true
+            editorState: {
+                guard handoff != nil, foreground == target.isForeground else { return nil }
+                return try probe?.editorState()
             }, verify: verify)
         if outcome == .ready { return }
         guard outcome == .unchanged, let probe else { throw unavailable }

@@ -43,8 +43,7 @@ import XCTest
         }
 
         @MainActor func sample(_ text: String = "Parcel") -> NativeTextPasteObservation.Change? {
-            NativeTextPasteObservation.baseline(
-                text, isEditor: { true }, field: field, writable: { _ in .value(true) }, readRange: read)
+            NativeTextPasteObservation.baseline(text, isEditor: { _ in true }, field: field, readRange: read)
         }
     }
 

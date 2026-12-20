@@ -59,6 +59,26 @@ struct NativeKeyboardTextEntry: Equatable {
         return .init(role: role, subrole: subrole)
     }
 
+    /// Bound optional whole-value observations in UTF-16 code units.
+    static let observationLimit = 64 * 1024
+
+    /// The editor may change its protection while input is pending.
+    /// Recheck at each optional read, independently of keyboard admission.
+    static func permitsContentRead(_ field: (String) -> AXRead<CFTypeRef>) -> Bool {
+        switch field(kAXSubroleAttribute) {
+        case .value(let raw):
+            guard let subrole = raw as? String, subrole != kAXSecureTextFieldSubrole else { return false }
+        case .unsupported, .unavailable(.noValue): break
+        default: return false
+        }
+        switch field("AXProtectedContent") {
+        case .value(let raw) where AXAccess.enabledValue(raw) == false: break
+        case .unsupported, .unavailable(.noValue): break
+        default: return false
+        }
+        return true
+    }
+
     /// Readable selection alone also exists on read-only articles. A document
     /// editing host owns its editing range and accepts changes to its text.
     static func editingDocument(ownsEditableRange: Bool, valueWritable: Bool, selectedTextWritable: Bool) -> Bool {

@@ -1003,9 +1003,9 @@ import ApplicationServices
         check: @escaping @MainActor () throws -> Void,
         onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onPreparation: @escaping @MainActor (String) -> Void,
-        onClipboardRestore: (PasteboardTransaction.RestoreResult, NativeTextPasteObservation.Evidence?, Bool) -> Void,
-        onCleanupUnknown: @escaping @MainActor () -> Void,
-        earlierMenu: NativePresentedMenu.Proof? = nil, allowsAttachedEditorHandoff: Bool = false,
+        onClipboardRestore: (PasteboardTransaction.RestoreResult, NativeTextPasteObservation?, Bool) -> Void,
+        onCleanupUnknown: @escaping @MainActor () -> Void, earlierMenu: NativePresentedMenu.Proof? = nil,
+        allowsAttachedEditorHandoff: Bool = false,
         onMenuDuringInsertion: (@MainActor (NativePresentedMenu.Proof) async -> Void)? = nil,
         checkSavePanelPath: (@MainActor (NativeSavePanelPathContinuation.Proof) throws -> Void)? = nil,
         pasteObserverBaseline: (@MainActor () -> NativeAppObserver.Stamp?)? = nil,
@@ -1418,10 +1418,8 @@ import ApplicationServices
                 let matched = NativeTextPasteObservation.observedBeforeReturn(
                     alreadyObserved: observed, mainKeyPosted: posted, restoration: result,
                     borrowed: NativeForegroundRestorationScope.current?.borrowingLocalWindow == true
-                ) {
-                    pasteObservation?.matchesEdit(in: checkedReceiver) == true
-                }
-                onClipboardRestore(result, matched ? pasteObservation?.change.evidence : nil, posted)
+                ) { pasteObservation?.matchesEdit(in: checkedReceiver) == true }
+                onClipboardRestore(result, matched ? pasteObservation : nil, posted)
             }
             func finishVisibility() async {
                 if let visibility, !(await visibility.stop()) { onCleanupUnknown() }

@@ -39,11 +39,15 @@ import UniformTypeIdentifiers
         }
     }
 
+    static func unmarked(_ field: (String) -> AXRead<CFTypeRef>) -> Bool {
+        acceptsRange(field("AXTextInputMarkedRange"), test: { $0.length == 0 })
+    }
+
     /// A numeric selection in a split text view can cover just one fragment.
     /// Do not take over marked text or treat that fragment as a whole document.
     /// No AXValue materialization is needed, even for a large document.
     static func selection(_ field: (String) -> AXRead<CFTypeRef>, wholeDocument: Bool = false) -> NativeTextSelection? {
-        guard acceptsRange(field("AXTextInputMarkedRange"), test: { $0.length == 0 }) else { return nil }
+        guard unmarked(field) else { return nil }
         let shared = wholeDocument ? field(kAXSharedCharacterRangeAttribute) : .unsupported
         guard let sample = NativeTextSelection.readBeforeRanges(field, allowValueFallback: false), sample.contiguous,
             sample.location != nil, sample.length != nil,

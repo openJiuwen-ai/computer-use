@@ -192,23 +192,7 @@ import AppKit
         }
     }
 
-    private static let pollInterval: TimeInterval = 0.1
-
-    /// The optional pre-input and post-input reads share the same time
-    /// limit per sample. The normal keyboard receiver validation is outside
-    /// this budget and remains authoritative even if the observation expires.
-    static func sample<T>(by deadline: TimeInterval = .infinity, _ inspect: () throws -> T?) rethrows -> T? {
-        let now = ProcessInfo.processInfo.systemUptime
-        let limit = min(
-            now + pollInterval, deadline, RequestDiagnostics.deadline ?? .infinity,
-            RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
-        guard !Task.isCancelled, now < limit else { return nil }
-        let budget = ObservationBudget(deadline: limit, startedAt: now, boundsAXReads: true)
-        return try RequestDiagnostics.$observationBudget.withValue(budget) {
-            let result = try inspect()
-            return budget.canCollect() ? result : nil
-        }
-    }
+    static let pollInterval: TimeInterval = 0.1
 
     // Record the actual pasteboard result separately from completion of
     // the key pair. Cancellation can still interrupt the latter.
@@ -224,10 +208,10 @@ import AppKit
 
     func finishDuringHold(by deadline: TimeInterval, _ inspect: () -> Bool) {
         let started = ProcessInfo.processInfo.systemUptime
-        guard returnedDuringHold == nil, completed == nil, changedAt != nil, !Task.isCancelled,
-            let ownedChange, let ownedContents, smallPlain(original), smallPlain(ownedContents),
-            started < deadline, pasteboard.changeCount == ownedChange,
-            Self.sample(by: deadline, inspect) == true, !Task.isCancelled,
+        guard returnedDuringHold == nil, completed == nil, changedAt != nil, !Task.isCancelled, let ownedChange,
+            let ownedContents, smallPlain(original), smallPlain(ownedContents), started < deadline,
+            pasteboard.changeCount == ownedChange,
+            AXMessaging.sample(for: Self.pollInterval, by: deadline, inspect) == true, !Task.isCancelled,
             pasteboard.changeCount == ownedChange, ProcessInfo.processInfo.systemUptime < deadline
         else { return }
         let outcome = restore()
@@ -250,7 +234,7 @@ import AppKit
     func finishAtRelease(_ observeEdit: () -> Bool) {
         guard finishIfReturned(.scopedChordCompleted) == nil, let ownedChange, !Task.isCancelled else { return }
         let started = ProcessInfo.processInfo.systemUptime
-        guard Self.sample(observeEdit) == true else { return }
+        guard AXMessaging.sample(for: Self.pollInterval, observeEdit) == true else { return }
         _ = complete(.scopedChordCompleted, ownedChange: ownedChange, started: started, observed: true)
     }
 
@@ -260,7 +244,7 @@ import AppKit
     private func observedDuringHandoff(_ inspect: () -> Bool, generation: Int, until limit: TimeInterval) async -> Bool
     {
         while !Task.isCancelled, pasteboard.changeCount == generation {
-            if Self.sample(by: limit, inspect) == true { return true }
+            if AXMessaging.sample(for: Self.pollInterval, by: limit, inspect) == true { return true }
             guard ProcessInfo.processInfo.systemUptime + Self.pollInterval < limit else { break }
             do { try await pause(for: Self.pollInterval, allowHint: true) } catch { break }
         }
@@ -307,7 +291,7 @@ import AppKit
                     guard ProcessInfo.processInfo.systemUptime < deadline else { break }
                     // Check during the existing ownership polls so a delayed
                     // edit may end the handoff without changing its deadline.
-                    if let observeEdit, Self.sample(by: deadline, observeEdit) == true {
+                    if let observeEdit, AXMessaging.sample(for: Self.pollInterval, by: deadline, observeEdit) == true {
                         observed = true
                         break
                     }
