@@ -6,6 +6,8 @@ import Foundation
 /// A lease spans the complete public operation, not just one RPC. Input units
 /// own their local cleanup; the lease cannot be released while a unit is live.
 @MainActor final class NativeOperation {
+    lazy var searchFieldPress = NativeSearchFieldPress()
+    let receiverFocus: NativeReceiverFocusHandoff?
     lazy var coldWindowCommand = NativeChromiumColdCommand()
     var keyboardPause: NativeKeyboardWindowHandoff.PauseBudget?
     var preparedPasteEditor: AXUIElement?
@@ -94,6 +96,7 @@ import Foundation
         self.deadline = openedAt + Double(timeoutMs) / 1000
         self.writable = writable
         self.request = intent
+        receiverFocus = ["insert", "replace", "paste"].contains(intent.kind) ? NativeReceiverFocusHandoff() : nil
         self.target = target
         self.clickContract = clickContract
         self.intentEvidence = intentEvidence

@@ -11,7 +11,7 @@ import Foundation
 
     enum Phase: String {
         case windowPreparation, keyboardPreparation, focusPreparation, editorResolution
-        case targetValidation, documentValidation, recipientValidation, focusValidation, pointerValidation
+        case targetValidation, documentValidation, recipientValidation, focusValidation, receiverProbe, pointerValidation
         case preparedInputValidation, pointerFocusValidation, windowMembership, windowValidation, keyboardIntentCapture
         case observationWait, accessibilityRead, windowCapture, overviewCapture, capabilityEvaluation
         case captureEnumeration, captureSharing, capturePixels, capturePNGEncoding, captureIdentityValidation
@@ -28,7 +28,7 @@ import Foundation
     }
     enum Counter: String {
         case alreadyForeground, cachedWindowPreparation, nativeWindowSelection, activationNotification
-        case observationRetry
+        case observationRetry, receiverFocusReused
         case sharingStreamReuse
         case ocrRecognition, ocrTimeout, ocrJoined, ocrReuse, ocrBudgetExhausted
         case ocrInitialRecognition, ocrVisionStarted, ocrQueueTimeout

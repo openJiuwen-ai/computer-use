@@ -28,7 +28,9 @@ import ApplicationServices
             context.resolved.binding.unit, actuator: contract.actuator, receiver: contract.receiver)
         let unit = NativeReceiverPreparation(
             application: selected.application, window: selected.window, element: selected.element,
-            receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor)
+            receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor,
+            handoff: op.receiverFocus,
+            searchPress: intentKind == "replace" && !context.command.foreground ? op.searchFieldPress : nil)
         return .prepare {
             var prepared: NativePreparedWebEditor?
             try await unit.prepare(

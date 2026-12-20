@@ -784,7 +784,8 @@ import ApplicationServices
 
     func prepare(
         _ request: NativeKeyboardIntent, replacement: NativeReplacementUnit.Selection? = nil,
-        textPolicy: NativeKeyboardInterpreterEvidence.Policy, check boundary: @escaping @MainActor () throws -> Void,
+        textPolicy: NativeKeyboardInterpreterEvidence.Policy, handoff: NativeReceiverFocusHandoff?,
+        check boundary: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
         onNonRepeatablePreparation: @escaping @MainActor (String) -> Void,
         onReplacementFocus: @escaping @MainActor (AXUIElement) -> Void
@@ -831,6 +832,7 @@ import ApplicationServices
         try check()
         try checkEnabled()
         let start = try initial ?? sample()
+        handoff?.observe(start)
         let list = try coldListKey(kind: request.kind, key: request.key, state: start, awaitingTitle: {
             SyntheticFocusCoordinator.shared.isAwaitingTitleActivation(background, window: $0)
         })
@@ -853,6 +855,7 @@ import ApplicationServices
             kind: request.kind, key: request.key, text: request.value, replacement: replacement,
             state: ordinaryWindowKey ? start : nil, textPolicy: textPolicy
         ).ready {
+            handoff?.discard()
             return
         }
         let mapping = try NativeWindowUnit(application: application, window: keyboardWindow).mapping()
@@ -968,7 +971,7 @@ import ApplicationServices
         // Receiver preparation starts with this check and the enabled check.
         let receiver = NativeReceiverPreparation(
             application: application, window: window, element: element, receiverRelation: receiverRelation,
-            cellEditor: cellEditor)
+            cellEditor: cellEditor, handoff: handoff)
         try await receiver.prepare(
             check: {
                 try check()

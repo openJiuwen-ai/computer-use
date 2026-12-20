@@ -16,6 +16,8 @@ import ApplicationServices
     let element: AXUIElement?
     var receiverRelation: NativeReceiverRelation? = nil
     var cellEditor: NativeCellEditorHandoff? = nil
+    var handoff: NativeReceiverFocusHandoff? = nil
+    var searchPress: NativeSearchFieldPress? = nil
 
     func contract() -> Contract? {
         guard let element, let role = AXAccess.read(element, kAXRoleAttribute).value as? String, !role.isEmpty,
@@ -94,8 +96,7 @@ import ApplicationServices
             try RequestDiagnostics.checkCancellation()
             return current
         }
-        // One live admission sample precedes the first readiness query. Every
-        // effect, optional activity handoff and poll still rechecks its window.
+        // Recheck the original window at each effect and full readiness sample.
         let keyboardWindow = try checkedWindow()
         func validate() throws {
             guard try CFEqual(checkedWindow(), keyboardWindow) else {
@@ -107,29 +108,75 @@ import ApplicationServices
             try validate()
             try cellEditor?.requireAssociation(element: element, window: window)
         }
-        if try await Self.readyBeforeFocus(check: validateEffect, ready: ready, beforeFocus: beforeFocus) { return }
+        if try await Self.readyBeforeFocus(check: validateEffect, ready: ready, beforeFocus: beforeFocus) {
+            handoff?.discard()
+            return
+        }
+        func verify() throws -> Bool {
+            let sample = RequestDiagnostics.metrics?.start(.focusValidation)
+            defer { sample?.end() }
+            try validate()
+            return try ready()
+        }
+        let wait = NativeReceiverWait()
+        let target = BackgroundTarget(application)
+        let unavailable = NativePreparationUnavailable(
+            description: "native receiver context is not ready; no requested input was sent")
+        // A later route may offer a distinct preparation (e.g. AXPress).
+        // Reusing a focus request never consumes that candidate.
+        func finishUnchanged(_ attempt: NativeReceiverFocusHandoff.Attempt) async throws {
+            var pending = attempt
+            if let searchPress, !searchPress.attempted {
+                let outcome = try await searchPress.prepare(
+                    attempt.probe, target: target, wait: wait, observeUntil: &pending.observeUntil, verify: verify,
+                    onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown)
+                if outcome == .ready { return }
+                guard outcome == .unchanged else { throw unavailable }
+            }
+            if pending.foreground == target.isForeground { handoff?.retain(pending) }
+            throw unavailable
+        }
+        if let handoff, let element, receiverRelation == nil, cellEditor == nil, CFEqual(window, keyboardWindow),
+            let prior = handoff.take(root: AXUIElementCreateApplication(application.processIdentifier),
+                                     window: window, field: element, foreground: target.isForeground)
+        {
+            let result = try await wait.resume(
+                until: prior.observeUntil,
+                unchanged: { try prior.foreground == target.isForeground && prior.probe.unchanged() }, verify: verify)
+            if result != .unavailable {
+                RequestDiagnostics.metrics?.count(.receiverFocusReused)
+                onElementFocused?(element)
+                if result == .ready { return }
+                return try await finishUnchanged(prior)
+            }
+        }
+        handoff?.discard()
         // An AX focus setter can order the presenter front even when it was
         // already locally active. Capture ownership before that call and
         // settle its effect before confirming the new receiver to the client.
-        try await NativeForegroundRestorationScope.perform(
-            target: BackgroundTarget(application), onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown
+        let foreground = target.isForeground
+        let probe = try await NativeForegroundRestorationScope.perform(
+            target: target, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown
         ) {
-            try focus(keyboardWindow, validate: validate, validateEffect: validateEffect,
-                      onPreparation: onPreparation, onElementFocused: onElementFocused)
+            try focus(
+                keyboardWindow, validate: validate, validateEffect: validateEffect, onPreparation: onPreparation,
+                onElementFocused: onElementFocused)
         }
-        for attempt in 0..<12 {
-            try validate()
-            if try ready() { return }
-            if attempt < 11 { try await Task.sleep(for: .milliseconds(25)) }
-        }
-        throw NativePreparationUnavailable(
-            description: "native receiver context is not ready; no requested input was sent")
+        let (outcome, end) = try await wait.poll(
+            unchanged: probe?.unchanged,
+            responsiveFocus: {
+                guard handoff != nil, !foreground, !target.isForeground, let probe else { return false }
+                return try probe.textGroup(for: .focusTiming) != nil
+            }, verify: verify)
+        if outcome == .ready { return }
+        guard outcome == .unchanged, let probe else { throw unavailable }
+        try await finishUnchanged(.init(probe: probe, foreground: foreground, observeUntil: end))
     }
 
     private func focus(
         _ keyboardWindow: AXUIElement, validate: () throws -> Void, validateEffect: () throws -> Void,
         onPreparation: (String) -> Void, onElementFocused: (@MainActor (AXUIElement) -> Void)?
-    ) throws {
+    ) throws -> NativeReceiverFocusProbe? {
         let root = AXUIElementCreateApplication(application.processIdentifier)
         if AXAccess.element(root, kAXFocusedWindowAttribute).map({ CFEqual($0, keyboardWindow) }) != true,
             AXAccess.writable(keyboardWindow, kAXFocusedAttribute).value == true
@@ -147,18 +194,25 @@ import ApplicationServices
                 }
             }
         }
-        if let element,
-            try NativeReceiverSnapshot.read(
-                application: application, window: window, receiverRelation: receiverRelation
-            ).receiver(element) != "yes"
-        {
-            guard AXAccess.writable(element, kAXFocusedAttribute).value == true else {
-                throw NativePreparationUnavailable(
-                    description: "the selected receiver does not provide direct native focus")
-            }
-            try Self.setFocus(
-                element, detail: "native element focus", check: validateEffect, onPreparation: onPreparation,
-                onAccepted: onElementFocused)
+        guard let element else { return nil }
+        let state = try NativeReceiverSnapshot.read(
+            application: application, window: window, receiverRelation: receiverRelation)
+        guard !state.receives(element) else { return nil }
+        guard AXAccess.writable(element, kAXFocusedAttribute).value == true else {
+            throw NativePreparationUnavailable(description: "the selected receiver does not provide direct native focus")
         }
+        var accepted = false
+        try Self.setFocus(
+            element, detail: "native element focus", check: validateEffect, onPreparation: onPreparation,
+            onAccepted: { focused in
+                accepted = true
+                onElementFocused?(focused)
+            })
+        guard accepted, receiverRelation == nil, cellEditor == nil, CFEqual(keyboardWindow, window),
+            let previous = state.focus, state.rawLocalFocus == true, !CFEqual(previous, element),
+            BackgroundEvents.accessibilityProcessID(element) == application.processIdentifier,
+            BackgroundEvents.accessibilityProcessID(previous) == application.processIdentifier
+        else { return nil }
+        return NativeReceiverFocusProbe(root: root, window: keyboardWindow, previous: previous, field: element)
     }
 }

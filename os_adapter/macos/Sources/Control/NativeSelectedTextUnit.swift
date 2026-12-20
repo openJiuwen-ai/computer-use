@@ -160,7 +160,8 @@ import ApplicationServices
     }
 
     func prepare(
-        _ expected: Contract, text: String, check: @escaping @MainActor () throws -> Void,
+        _ expected: Contract, text: String, handoff: NativeReceiverFocusHandoff?,
+        check: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
         beforeFocus: NativeReceiverPreparation.BeforeFocus?
     ) async throws {
@@ -169,7 +170,7 @@ import ApplicationServices
         }
         let receiver = NativeReceiverPreparation(
             application: application, window: window, element: element, receiverRelation: receiverRelation,
-            cellEditor: cellEditor)
+            cellEditor: cellEditor, handoff: handoff)
         try await receiver.prepare(
             check: { try validate(expected, text: text, check: check) },
             ready: { try readiness(expected).ready }, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,

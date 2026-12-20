@@ -26,23 +26,36 @@ import Foundation
     private var clipboard: String?
     private(set) var clipboardOwnershipLost = false
     private(set) var pasteEditObserved = false
+    private let receiverFocus: NativeReceiverFocusHandoff?
     private let onEffect: () -> Void
     var click: NativeClickEvidence?
 
     init(
         target: [String: Any], detail: String = "Native action dispatched.",
-        confirmation: String = "unavailable", onEffect: @escaping () -> Void
+        confirmation: String = "unavailable", receiverFocus: NativeReceiverFocusHandoff? = nil,
+        onEffect: @escaping () -> Void
     ) {
         self.target = target
         self.detail = detail
         self.confirmation = confirmation
+        self.receiverFocus = receiverFocus
         self.onEffect = onEffect
     }
 
     func recordPreparation(_ change: String) {
+        // The target's own activity, window or receiver may have changed.
+        receiverFocus?.discard()
         preparation.append(change)
         onEffect()
     }
+
+    /// Reordering the other process's window is still an observable effect.
+    /// Preserve only the pending request; its consumer must recheck the receiver.
+    func recordUserWindowRestoration() {
+        preparation.append("return focused user window above the background command document")
+        onEffect()
+    }
+
     func recordOptionalActivity(_ event: NativePreparationEffect) {
         click?.record(event)
         if event.kind == .focusNotification, event.phase == .returned { returnedOptionalActivityPosts += 1 }

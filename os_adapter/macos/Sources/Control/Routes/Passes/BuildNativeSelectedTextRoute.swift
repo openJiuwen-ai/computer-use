@@ -87,7 +87,7 @@ import ApplicationServices
         if kind == "prepare_receiver" {
             return .prepare {
                 try await unit.prepare(
-                    editContract, text: text, check: checkBoundary,
+                    editContract, text: text, handoff: op.receiverFocus, check: checkBoundary,
                     onPreparation: receipt.recordPreparation, onCleanupUnknown: receipt.recordCleanupUnknown,
                     beforeFocus: { check in
                         try await NativeApplicationContextUnit.beforeEditorFocus(

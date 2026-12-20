@@ -230,7 +230,7 @@ import ApplicationServices
             if !inputStarted { commandOrder.observeBeforeInput() }
             if receipt.cleanup == "complete" {
                 outcome = await commandOrder.finish(deadline: deadline, check: checkRestoration) {
-                    receipt.recordPreparation("return focused user window above the background command document")
+                    receipt.recordUserWindowRestoration()
                 }
             } else { outcome = .unknown }
         }

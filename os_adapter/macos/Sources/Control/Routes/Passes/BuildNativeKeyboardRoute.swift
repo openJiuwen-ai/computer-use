@@ -99,7 +99,7 @@ import ApplicationServices
                 let boundary = scopedBoundary(anchor, phase: "preparation")
                 defer { boundary.report() }
                 try await unit.prepare(
-                    keyboard, replacement: replacement, textPolicy: textPolicy,
+                    keyboard, replacement: replacement, textPolicy: textPolicy, handoff: op.receiverFocus,
                     check: boundary.check, onPreparation: receipt.recordPreparation,
                     onCleanupUnknown: receipt.recordCleanupUnknown,
                     onNonRepeatablePreparation: receipt.recordNonRepeatablePreparation,

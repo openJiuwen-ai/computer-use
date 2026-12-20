@@ -102,6 +102,37 @@ import XCTest
         }
     }
 
+    func testRestoringTheUsersOrderRecordsTheRaiseButPreservesTheOtherProcessesPendingFocus() async throws {
+        let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
+        let intent = try NativeIntent(["kind": "replace", "parameters": ["text": "x"]], mode: "write")
+        let op = NativeOperation(
+            timeoutMs: 3000, writable: true, intent: intent, target: [:], foregroundResponsibility: owner, release: {},
+            cancelActive: {})
+        defer { _ = op.finish() }
+        let history = try XCTUnwrap(op.receiverFocus)
+        let probe = NativeReceiverFocusProbe(
+            root: AXUIElementCreateApplication(desktop.doc.pid), window: AXUIElementCreateApplication(11),
+            previous: AXUIElementCreateApplication(12), field: AXUIElementCreateApplication(13))
+        let attempt = NativeReceiverFocusHandoff.Attempt(probe: probe, foreground: false, observeUntil: 2)
+        func take() -> TimeInterval? {
+            history.take(root: probe.root, window: probe.window, field: probe.field, foreground: false)?.observeUntil
+        }
+        var effects = 0
+        let receipt = NativeExecutionReceipt(target: [:], receiverFocus: history) { effects += 1 }
+        owner.commandOrder = desktop.capture()
+        desktop.windows = [desktop.doc, desktop.user]
+        history.retain(attempt)
+        await owner.finishCommandWindowOrder(keepForKey: false, deadline: op.deadline, receipt: receipt)
+        XCTAssertEqual(desktop.events, ["AXRaise"])
+        XCTAssertEqual(receipt.preparation.count, 1)
+        XCTAssertEqual(effects, 1)
+        XCTAssertEqual(take(), 2)
+        history.retain(attempt)
+        receipt.recordPreparation("select a different window")
+        XCTAssertNil(take())
+        XCTAssertEqual(effects, 2)
+    }
+
     func testOnePreparationCrossingIsRestoredAfterTheKeyPairWithoutAProcessActivation() async throws {
         let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
         let intent = try NativeIntent(["kind": "key", "parameters": ["key": "super+p"], "globalInput": false], mode: "write")
