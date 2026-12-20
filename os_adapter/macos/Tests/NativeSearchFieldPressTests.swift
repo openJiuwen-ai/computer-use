@@ -7,88 +7,230 @@ import XCTest
 @MainActor final class NativeSearchFieldPressTests: XCTestCase {
     private func application(_ pid: pid_t) -> AXUIElement { AXUIElementCreateApplication(pid) }
 
-    func testOnlyAnEmptySearchFieldSharingTheFocusedContentGroupQualifies() throws {
-        let root = application(1301)
-        let window = application(1302)
-        let group = application(1303)
-        let nested = application(1304)
-        let field = application(1305)
-        let other = application(1306)
-        var fieldParent: AXUIElement? = group
-        var oldRole = kAXGroupRole
+    @MainActor private final class Field {
+        let root = AXUIElementCreateApplication(1301)
+        let window = AXUIElementCreateApplication(1302)
+        let group = AXUIElementCreateApplication(1303)
+        let nested = AXUIElementCreateApplication(1304)
+        let field = AXUIElementCreateApplication(1305)
+        let other = AXUIElementCreateApplication(1306)
+        var fieldParent: AXUIElement?
+        var previousRole = kAXGroupRole
         var enabled: Bool? = true
         var active: Bool? = true
         var value: String? = ""
+        var selectedText: String? = ""
+        var selection = CFRange()
         var subrole: String? = "AXSearchField"
         var actions: [String]? = [kAXPressAction, kAXCancelAction]
         var rangeWritable: Bool? = true
 
-        func matches(_ previous: AXUIElement, _ purpose: NativeReceiverFocusProbe.Purpose = .searchPress) -> Bool {
-            let probe = NativeReceiverFocusProbe(root: root, window: window, previous: previous, field: field)
-            let result = probe.textGroup(
+        init() { fieldParent = group }
+
+        func context(_ purpose: NativeReceiverFocusProbe.Purpose, previous: AXUIElement? = nil)
+            -> NativeReceiverFocusProbe.TextContext?
+        {
+            let probe = NativeReceiverFocusProbe(root: root, window: window, previous: previous ?? group, field: field)
+            return probe.textGroup(
                 for: purpose,
                 read: { node, key in
                     switch key {
-                    case kAXRoleAttribute: return (CFEqual(node, field) ? kAXTextFieldRole : oldRole) as CFString
+                    case kAXRoleAttribute: return (node == field ? kAXTextFieldRole : previousRole) as CFString
                     case kAXSubroleAttribute:
-                        if CFEqual(node, field) { return subrole as CFString? }
-                        if CFEqual(node, group) || CFEqual(node, other) { return "iOSContentGroup" as CFString }
-                    case kAXParentAttribute: return CFEqual(node, field) ? fieldParent : group
+                        if node == field { return subrole as CFString? }
+                        if node == group || node == other { return "iOSContentGroup" as CFString }
+                    case kAXParentAttribute: return node == field ? fieldParent : group
                     case kAXValueAttribute: return value as CFString?
+                    case kAXNumberOfCharactersAttribute: return value?.utf16.count as NSNumber?
+                    case kAXSelectedTextAttribute: return selectedText as CFString?
+                    case kAXSelectedTextRangeAttribute: return AXValueCreate(.cfRange, &selection)
                     case kAXEnabledAttribute: return enabled as NSNumber?
                     case kAXFrontmostAttribute: return active as NSNumber?
                     default: break
                     }
                     return nil
                 }, actions: { _ in actions }, rangeWritable: { _ in rangeWritable })
-            return result.map { CFEqual($0, group) } == true
         }
+    }
 
-        XCTAssertTrue(matches(group))
-        XCTAssertTrue(matches(nested))
-        XCTAssertTrue(matches(nested, .focusTiming))
-        XCTAssertFalse(matches(other))
-        XCTAssertFalse(matches(other, .focusTiming))
-        for parent in [nil, field, window, other] {
-            fieldParent = parent
-            XCTAssertFalse(matches(nested))
+    func testOnlyEnabledBridgedFieldsOfTheActiveContentGroupQualify() {
+        let sample = Field()
+        for purpose in [NativeReceiverFocusProbe.Purpose.focusTiming, .searchPress] {
+            XCTAssertEqual(sample.context(purpose)?.group, sample.group)
+            XCTAssertEqual(sample.context(purpose, previous: sample.nested)?.group, sample.group)
+            XCTAssertNil(sample.context(purpose, previous: sample.other))
+            for parent in [nil, sample.field, sample.window, sample.other] {
+                sample.fieldParent = parent
+                XCTAssertNil(sample.context(purpose))
+            }
+            sample.fieldParent = sample.group
+            for flag in [nil, false] {
+                sample.enabled = flag
+                XCTAssertNil(sample.context(purpose))
+                sample.enabled = true
+                sample.active = flag
+                XCTAssertNil(sample.context(purpose))
+                sample.active = true
+            }
+            sample.previousRole = kAXTextFieldRole
+            XCTAssertNil(sample.context(purpose))
+            sample.previousRole = kAXGroupRole
+            sample.value = nil
+            XCTAssertNil(sample.context(purpose))
+            sample.value = ""
         }
-        fieldParent = group
-        for flag in [nil, false] {
-            enabled = flag
-            XCTAssertFalse(matches(group))
-            enabled = true
-            active = flag
-            XCTAssertFalse(matches(nested))
-            active = true
+    }
+
+    func testRevisitingBridgedSearchKeepsBothOptionsButDoesNotReuseChangedText() throws {
+        let sample = Field()
+        for text in ["existing query", "地铁北京站", "🌉 San Francisco"] {
+            sample.value = text
+            let first = try XCTUnwrap(sample.context(.focusTiming, previous: sample.nested))
+            XCTAssertEqual(sample.context(.searchPress, previous: sample.nested), first)
+            XCTAssertEqual(first.value, text)
+            XCTAssertNil(sample.context(.searchPress, previous: sample.other))
+            XCTAssertNil(sample.context(.focusTiming, previous: sample.other))
+            sample.value = text + "1"
+            XCTAssertNotEqual(sample.context(.searchPress), first)
+            XCTAssertNotEqual(sample.context(.focusTiming), first)
         }
-        for text in [nil, "existing query"] {
-            value = text
-            XCTAssertFalse(matches(group))
+    }
+
+    func testRangeAndCountAloneDoNotAcceleratePastLateFocusToAnUnrelatedPress() async throws {
+        // This provider accepts the focus request but opens a panel if pressed.
+        let sample = Field()
+        sample.value = "Prior query"
+        for selected in [nil, "inconsistent"] {
+            sample.selectedText = selected
+            XCTAssertNil(sample.context(.focusTiming))
+            XCTAssertNotNil(sample.context(.searchPress))
+            var elapsed = 0.0
+            let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
+            let first = try await wait.poll(
+                unchanged: { elapsed < 0.9 }, responsiveFocus: { sample.context(.focusTiming) != nil },
+                verify: { elapsed >= 0.9 })
+            let result = try await wait.observeHandoff(
+                until: first.observeUntil, unchanged: { elapsed < 0.9 }, verify: { elapsed >= 0.9 })
+            XCTAssertEqual(result, .ready, "the original setter must get a chance before pressing")
         }
-        value = ""
-        oldRole = kAXTextFieldRole
-        XCTAssertFalse(matches(nested))
-        oldRole = kAXGroupRole
-        actions = nil
-        XCTAssertFalse(matches(nested))
-        XCTAssertFalse(matches(nested, .focusTiming))
-        actions = [kAXPressAction]
-        XCTAssertTrue(matches(nested))
-        XCTAssertFalse(matches(nested, .focusTiming))
-        actions = [kAXPressAction, kAXCancelAction]
-        for writable in [nil, false] {
-            rangeWritable = writable
-            XCTAssertFalse(matches(nested, .focusTiming))
-            XCTAssertTrue(matches(nested))
+    }
+
+    func testCaretOrSelectionProgressRetiresTheShortcutWithoutRejectingTheSearch() throws {
+        let sample = Field()
+        sample.value = "🌉 San Francisco"
+        let initial = try XCTUnwrap(sample.context(.focusTiming))
+        let press = try XCTUnwrap(sample.context(.searchPress))
+        sample.selection = CFRange(location: 2, length: 0)
+        XCTAssertNotEqual(try XCTUnwrap(sample.context(.focusTiming)), initial)
+        XCTAssertNotEqual(try XCTUnwrap(sample.context(.searchPress)), press)
+        sample.selection = CFRange(location: 0, length: 2)
+        sample.selectedText = "🌉"
+        XCTAssertNotEqual(try XCTUnwrap(sample.context(.focusTiming)), initial)
+        sample.selectedText = "🌟"
+        XCTAssertNil(sample.context(.focusTiming))
+        for position in [-1, Int.max] {
+            sample.selection = CFRange(location: position, length: 0)
+            sample.selectedText = ""
+            XCTAssertNil(sample.context(.focusTiming))
+            XCTAssertNotNil(sample.context(.searchPress))
         }
-        rangeWritable = true
-        subrole = nil
-        XCTAssertTrue(matches(nested, .focusTiming))
-        XCTAssertFalse(matches(nested))
-        subrole = "AXSecureTextField"
-        XCTAssertFalse(matches(group))
-        XCTAssertFalse(matches(group, .focusTiming))
+    }
+
+    func testOnlySearchFieldsCanBePressedAndOldTextRequiresAnEditableBridge() {
+        for text in ["", "previous"] {
+            let sample = Field()
+            sample.value = text
+            sample.subrole = nil
+            XCTAssertNotNil(sample.context(.focusTiming))
+            XCTAssertNil(sample.context(.searchPress))
+            sample.subrole = "AXSecureTextField"
+            XCTAssertNil(sample.context(.focusTiming))
+            XCTAssertNil(sample.context(.searchPress))
+            sample.subrole = "AXSearchField"
+            sample.actions = nil
+            XCTAssertNil(sample.context(.searchPress))
+            XCTAssertNil(sample.context(.focusTiming))
+            sample.actions = [kAXPressAction]
+            XCTAssertEqual(sample.context(.searchPress) != nil, text.isEmpty)
+            XCTAssertNil(sample.context(.focusTiming))
+            sample.actions = [kAXPressAction, kAXCancelAction]
+            for writable in [nil, false] {
+                sample.rangeWritable = writable
+                XCTAssertNil(sample.context(.focusTiming))
+                XCTAssertEqual(sample.context(.searchPress) != nil, text.isEmpty)
+            }
+        }
+    }
+
+    func testFocusedPopoverCanReturnToTheSearchFieldOfItsOwnWindowOnly() throws {
+        let window = application(1311), popover = application(1312), source = application(1313)
+        let target = application(1314), field = application(1315), other = application(1316)
+        let probe = NativeReceiverFocusProbe(root: application(1317), window: window, previous: source, field: field)
+        var role = "AXPopover"
+        var modal = false
+        var parent: AXUIElement? = window
+        var owner: AXUIElement? = window
+        var targetParent = window
+        var search = true
+        var value = "Apple Park"
+        func qualifies(_ purpose: NativeReceiverFocusProbe.Purpose) -> Bool {
+            probe.textGroup(
+                for: purpose,
+                read: { node, key in
+                    switch key {
+                    case kAXRoleAttribute:
+                        if CFEqual(node, popover) { return role as CFString }
+                        if CFEqual(node, window) { return kAXWindowRole as CFString }
+                        return (CFEqual(node, field) ? kAXTextFieldRole : kAXGroupRole) as CFString
+                    case kAXSubroleAttribute:
+                        if CFEqual(node, field) { return search ? "AXSearchField" as CFString : nil }
+                        if CFEqual(node, source) || CFEqual(node, target) { return "iOSContentGroup" as CFString }
+                    case kAXParentAttribute:
+                        if CFEqual(node, field) { return target }
+                        if CFEqual(node, source) { return popover }
+                        if CFEqual(node, target) { return targetParent }
+                        if CFEqual(node, popover) { return parent }
+                    case kAXWindowAttribute: return CFEqual(node, source) ? owner : window
+                    case kAXModalAttribute: return (CFEqual(node, popover) && modal) as NSNumber
+                    case kAXEnabledAttribute, kAXFrontmostAttribute: return kCFBooleanTrue
+                    case kAXValueAttribute: return value as CFString
+                    case kAXSelectedTextAttribute: return "" as CFString
+                    case kAXSelectedTextRangeAttribute:
+                        var position = CFRange(location: value.utf16.count, length: 0)
+                        return AXValueCreate(.cfRange, &position)
+                    default: break
+                    }
+                    return nil
+                }, actions: { _ in [kAXPressAction, kAXCancelAction] }, rangeWritable: { _ in true }) != nil
+        }
+        for purpose in [NativeReceiverFocusProbe.Purpose.focusTiming, .searchPress] {
+            XCTAssertTrue(qualifies(purpose))
+            for badRole in [kAXGroupRole, kAXSheetRole, kAXWindowRole, kAXMenuRole] {
+                role = badRole
+                XCTAssertFalse(qualifies(purpose))
+            }
+            role = "AXPopover"
+            modal = true
+            XCTAssertFalse(qualifies(purpose))
+            modal = false
+            for badLink in [nil, other] {
+                parent = badLink
+                XCTAssertFalse(qualifies(purpose))
+                parent = window
+                owner = badLink
+                XCTAssertFalse(qualifies(purpose))
+                owner = window
+            }
+            targetParent = other
+            XCTAssertFalse(qualifies(purpose))
+            targetParent = window
+            search = false
+            XCTAssertFalse(qualifies(purpose))
+            search = true
+            value = ""
+            XCTAssertFalse(qualifies(purpose))
+            value = "Apple Park"
+        }
     }
 
     func testSameOperationCannotRepeatPressButCanContinueWithOtherPreparations() throws {

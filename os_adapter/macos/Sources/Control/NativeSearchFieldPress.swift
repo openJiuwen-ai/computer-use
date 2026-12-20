@@ -15,29 +15,25 @@ import Foundation
         observeUntil: inout TimeInterval, verify: @MainActor () throws -> Bool,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void
     ) async throws -> NativeReceiverWait.Outcome {
-        guard !attempted, !target.isForeground, let group = try probe.textGroup(for: .searchPress) else {
+        guard !attempted, !target.isForeground, let context = try probe.textGroup(for: .searchPress) else {
             return .unchanged
         }
         let observation = try await wait.observeHandoff(until: observeUntil, unchanged: probe.unchanged, verify: verify)
         guard observation == .unchanged else { return observation }
 
+        func sameReceiver() throws -> Bool { return try probe.unchanged() && !target.isForeground }
         let result = try await NativeForegroundRestorationScope.perform(
             target: target, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown
         ) {
             try perform(
-                verify: verify,
-                eligible: {
-                    guard let current = try probe.textGroup(for: .searchPress), CFEqual(group, current) else {
-                        return false
-                    }
-                    return try probe.unchanged() && !target.isForeground
-                }, onPreparation: onPreparation,
+                verify: verify, eligible: sameReceiver, onPreparation: onPreparation,
                 invoke: { send in
-                    // Input diagnostics can take another AX snapshot. Recheck
-                    // the receiver at the actual call boundary as well.
+                    // Diagnostics can take another snapshot before the call.
+                    // A late receiver change or edited query cancels this press.
                     AXMessaging.performAction(
-                        allowCall: { !target.isForeground && (try? probe.unchanged()) == true }, probe.field,
-                        kAXPressAction as CFString, onCall: send)
+                        allowCall: {
+                            (try? probe.textGroup(for: .searchPress)) == context && (try? sameReceiver()) == true
+                        }, probe.field, kAXPressAction as CFString, onCall: send)
                 })
         }
         switch result {

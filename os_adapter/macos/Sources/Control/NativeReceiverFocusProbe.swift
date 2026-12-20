@@ -31,47 +31,91 @@ import Foundation
 
     enum Purpose { case focusTiming, searchPress }
 
-    /// The UIKit bridge can expose range editing even while an empty field
-    /// leaves the content group as receiver. This only affects how long to
-    /// observe a setter. A press still requires the actual search subrole.
+    /// Evidence for one optional shortcut, never a condition on the edit.
+    /// A change during the wait must not turn into an early second effect.
+    struct TextContext: Equatable {
+        let group: AXUIElement
+        let popover: AXUIElement?
+        let value: String
+        let selection: NSRange?
+    }
+
+    private static func selection(_ raw: CFTypeRef?, in text: String) -> NSRange? {
+        var range = CFRange()
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID(),
+            AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cfRange, &range), range.location >= 0,
+            range.length >= 0, range.location <= text.utf16.count, range.length <= text.utf16.count - range.location
+        else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
     func textGroup(
         for purpose: Purpose, read: (AXUIElement, String) throws -> CFTypeRef?,
         actions: (AXUIElement) throws -> [String]?, rangeWritable: (AXUIElement) throws -> Bool?
-    ) rethrows -> AXUIElement? {
+    ) rethrows -> TextContext? {
         guard try read(field, kAXRoleAttribute) as? String == kAXTextFieldRole,
             try read(previous, kAXRoleAttribute) as? String == kAXGroupRole,
             try AXAccess.enabledValue(read(field, kAXEnabledAttribute)) == true,
-            try read(field, kAXValueAttribute) as? String == "", try read(root, kAXFrontmostAttribute) as? Bool == true
+            try read(root, kAXFrontmostAttribute) as? Bool == true,
+            let value = try read(field, kAXValueAttribute) as? String
         else { return nil }
         let subrole = try read(field, kAXSubroleAttribute) as? String
-        switch purpose {
-        case .searchPress: guard subrole == "AXSearchField" else { return nil }
-        case .focusTiming:
-            guard subrole == nil || subrole == "AXSearchField", try rangeWritable(field) == true else { return nil }
-        }
-        guard let declared = try actions(field), declared.contains(kAXPressAction),
-            purpose == .searchPress || declared.contains(kAXCancelAction)
+        guard subrole == "AXSearchField" || (purpose == .focusTiming && subrole == nil),
+            let declared = try actions(field), declared.contains(kAXPressAction)
         else { return nil }
+        // Existing text can belong to a pressable result. Require the editable
+        // bridge for that case, preserving the original empty search action.
+        if purpose == .focusTiming || !value.isEmpty {
+            guard declared.contains(kAXCancelAction), try rangeWritable(field) == true else { return nil }
+        }
+        // A setter can move the caret before handing over the receiver.
+        // For existing text, require a live, coherent selection to shorten
+        // the wait. Missing selection data still allows ordinary preparation.
+        var selection: NSRange?
+        if !value.isEmpty {
+            let selected = purpose == .focusTiming ? try read(field, kAXSelectedTextAttribute) as? String : nil
+            selection = try Self.selection(read(field, kAXSelectedTextRangeAttribute), in: value)
+            if purpose == .focusTiming {
+                guard let selection, let selected, (value as NSString).substring(with: selection) == selected else {
+                    return nil
+                }
+            }
+        }
+
+        func parent(_ node: AXUIElement) throws -> AXUIElement? {
+            guard let raw = try read(node, kAXParentAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(),
+                !CFEqual(node, raw)
+            else { return nil }
+            return unsafeDowncast(raw, to: AXUIElement.self)
+        }
 
         func group(_ start: AXUIElement) throws -> AXUIElement? {
             var node = start
             for _ in 0..<16 {
                 guard !CFEqual(node, window) else { return nil }
                 if try read(node, kAXSubroleAttribute) as? String == "iOSContentGroup" { return node }
-                guard let parent = try read(node, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID(),
-                    !CFEqual(node, parent)
-                else { return nil }
-                node = unsafeDowncast(parent, to: AXUIElement.self)
+                guard let next = try parent(node) else { return nil }
+                node = next
             }
             return nil
         }
-        guard let source = try group(previous), let target = try group(field), CFEqual(source, target) else {
-            return nil
+        guard let source = try group(previous), let target = try group(field) else { return nil }
+        if CFEqual(source, target) {
+            return TextContext(group: target, popover: nil, value: value, selection: selection)
         }
-        return source
+
+        // Selecting a result can leave the popover's own content root
+        // focused. Only return to the main search field of its direct host.
+        guard !value.isEmpty, subrole == "AXSearchField", CFEqual(previous, source), let popover = try parent(source),
+            try read(popover, kAXRoleAttribute) as? String == "AXPopover",
+            try read(popover, kAXModalAttribute) as? Bool != true, try parent(popover) == window,
+            try parent(target) == window, try read(source, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+            try read(field, kAXWindowAttribute).map({ CFEqual($0, window) }) == true
+        else { return nil }
+        return TextContext(group: target, popover: popover, value: value, selection: selection)
     }
 
-    func textGroup(for purpose: Purpose) throws -> AXUIElement? {
+    func textGroup(for purpose: Purpose) throws -> TextContext? {
         let budget = purpose == .focusTiming ? 0.025 : 0.1
         let end = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + budget)
         return try textGroup(

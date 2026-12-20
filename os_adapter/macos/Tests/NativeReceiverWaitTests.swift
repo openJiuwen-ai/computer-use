@@ -72,6 +72,15 @@ import XCTest
         }
     }
 
+    func testLosingShortcutEvidenceDuringTheWaitAllowsTheOriginalSetterToFinish() async throws {
+        var elapsed = 0.0
+        let wait = NativeReceiverWait(now: { elapsed }, pause: { elapsed += $0 })
+        let result = try await wait.poll(
+            unchanged: { elapsed < 0.26 }, responsiveFocus: { elapsed < 0.15 }, verify: { elapsed >= 0.26 })
+        XCTAssertEqual(result.outcome, .ready)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.26)
+    }
+
     func testSlowOrMissingEvidenceKeepsPollingAndCanRecoverInTheOriginalRoute() async throws {
         for slow in [false, true] {
             var elapsed = 0.0

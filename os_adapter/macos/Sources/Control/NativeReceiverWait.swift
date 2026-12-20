@@ -84,10 +84,11 @@ import Foundation
                 if index == 1, stable, !slowCheck, let unchanged, try responsiveFocus() {
                     let early = began + Self.responsiveFocusWindow
                     let result = try await resume(until: early, unchanged: unchanged, verify: verify)
-                    if result != .unavailable { return (result, early) }
-                    // The receiver moved or a read failed during the short
-                    // interval. Give normal polling the rest of its checks.
-                    stable = false
+                    if result == .ready { return (result, early) }
+                    if result == .unchanged, try responsiveFocus() { return (result, early) }
+                    // A changed field or popover retires only the shortcut.
+                    // A lost receiver also retires the cross-route handoff.
+                    stable = result == .unchanged
                 }
             } else {
                 // The old cadence included validation *and* the interval.
