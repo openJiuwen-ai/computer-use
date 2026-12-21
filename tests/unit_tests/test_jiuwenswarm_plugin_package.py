@@ -206,7 +206,7 @@ def test_package_rejects_sdk_from_before_driver_binding(tmp_path):
 def test_concurrent_sdk_imports_register_only_one_finder(tmp_path, monkeypatch):
     start = Barrier(4)
     monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
-    monkeypatch.setattr(sdk, "__path__", [])
+    monkeypatch.setattr(sdk._SdkFinder, "root", None)
     monkeypatch.setattr(sdk, "import_module", lambda name: None)
 
     def prepare(root):
@@ -220,7 +220,7 @@ def test_concurrent_sdk_imports_register_only_one_finder(tmp_path, monkeypatch):
     monkeypatch.setattr(sdk, "_runtime_path", prepare)
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(load, range(4)))
-    assert sdk.__path__ == [str(tmp_path)]
+    assert sdk._SdkFinder.root == tmp_path
     assert sys.meta_path.count(sdk._SdkFinder) == 1
 
 
@@ -228,7 +228,7 @@ def test_upgrading_beside_a_loaded_host_sdk_keeps_imports_private(tmp_path, monk
     old = ModuleType("computer_use")
     monkeypatch.setitem(sys.modules, "computer_use", old)
     monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
-    monkeypatch.setattr(sdk, "__path__", [])
+    monkeypatch.setattr(sdk._SdkFinder, "root", None)
     monkeypatch.setattr(sdk, "_runtime_path", lambda root: tmp_path)
     for name, code in (
         ("computer_use", "version = 'bundled'"),
@@ -243,8 +243,11 @@ def test_upgrading_beside_a_loaded_host_sdk_keeps_imports_private(tmp_path, monk
         assert sys.modules["computer_use"] is old
         assert sys.path == original_path
     finally:
-        for name in ("computer_use", "computer_use_mcp"):
-            sys.modules.pop(f"{sdk.__name__}.{name}", None)
+        sdk.release_imports()
+        assert sdk._SdkFinder not in sys.meta_path
+        for name in list(sys.modules):
+            if name == sdk._NAMESPACE or name.startswith(sdk._PREFIX):
+                sys.modules.pop(name)
 
 
 def test_linux_desktop_python_can_differ_from_the_host(universal, monkeypatch):

@@ -268,8 +268,21 @@ def bind_packaged_driver(command, sha256):
     _packaged_driver = selected
 
 
+def parent_stdio_command(bundle):
+    """A packaged macOS host opts in for its own signed application only."""
+    if _packaged_driver is None or sys.platform != "darwin":
+        return None
+    command = _packaged_driver["command"]
+    if Path(command).parents[2] == bundle:
+        return command, *_packaged_driver["args"]
+    return None
+
+
 def native_driver(platform=None, root=None):
     if root is None and platform is None and _packaged_driver is not None:
+        with Path(_packaged_driver["command"]).open("rb") as executable:
+            if hashlib.file_digest(executable, "sha256").hexdigest() != _packaged_driver["sha256"]:
+                raise RuntimeError("Packaged desktop driver changed before launch")
         return dict(_packaged_driver)
     platform = platform or sys.platform
     check_frozen_windows_bundle = root is None and platform == sys.platform == "win32" and getattr(sys, "frozen", False)

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Launch the macOS bundle as the app responsible for desktop permissions."""
+"""Start a signed macOS driver under its own or an embedding host’s permissions."""
 
 import asyncio
 import math
@@ -11,6 +11,8 @@ import subprocess
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
+
+from computer_use.paths import parent_stdio_command
 
 # Darwin <sys/un.h>. Python does not expose LOCAL_PEERPID on all versions.
 _SOL_LOCAL, _LOCAL_PEERPID = 0, 2
@@ -112,7 +114,16 @@ class MacAppProcess:
 
 
 async def start_app(bundle, *, lifetime_fd, picker_windows=None):
-    """Hand the existing protocol pipes to a fresh Launch Services app instance."""
+    """The system picker stays with Launch Services. Embedded hosts can own ordinary stdio."""
+    command = parent_stdio_command(bundle)
+    if command and picker_windows is None:
+        return await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            pass_fds=(lifetime_fd,) if lifetime_fd >= 0 else (),
+        )
     loop = asyncio.get_running_loop()
     # Darwin Unix socket paths are limited to 103 bytes. Use a private directory
     # on a short path independent of the installation and TMPDIR.

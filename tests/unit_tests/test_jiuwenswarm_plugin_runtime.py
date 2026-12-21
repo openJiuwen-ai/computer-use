@@ -3,6 +3,8 @@
 """Desktop delegation cleanup owned by the plugin runtime."""
 
 import asyncio
+import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -67,9 +69,15 @@ def test_packaged_macos_driver_uses_host_permissions_only_for_bound_worker(monke
     monkeypatch.setattr(paths.sys, "platform", "darwin")
     monkeypatch.setattr(paths, "_packaged_driver", None)
     driver = paths.native_driver(root=tmp_path)
-    paths.bind_packaged_driver(driver["command"], "abc")
+    executable = Path(driver["command"])
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"signed")
+    paths.bind_packaged_driver(executable, hashlib.sha256(b"signed").hexdigest())
     assert paths.native_driver()["args"] == ["--parent-stdio"]
     assert paths.native_driver(root=tmp_path) == driver
+    executable.write_bytes(b"other")
+    with pytest.raises(RuntimeError, match="changed"):
+        paths.native_driver()
     with pytest.raises(RuntimeError):
         paths.bind_packaged_driver(driver["command"], "different")
 
@@ -116,3 +124,44 @@ def test_late_worker_exit_releases_desktop_after_close_timeout():
             assert runtime.closing
 
     asyncio.run(check())
+
+
+def test_parent_launch_inherits_the_worker_lifetime_pipe_only_for_its_bundle(tmp_path, monkeypatch):
+    from computer_use import paths
+    from computer_use.native import macos_app
+
+    driver = tmp_path / "Driver.app/Contents/MacOS/driver"
+    driver.parent.mkdir(parents=True)
+    driver.write_bytes(b"app")
+    monkeypatch.setattr(paths.sys, "platform", "darwin")
+    monkeypatch.setattr(paths, "_packaged_driver", None)
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    paths.bind_packaged_driver(driver, "digest")
+    assert paths.parent_stdio_command(tmp_path / "Other.app") is None
+    asyncio.run(macos_app.start_app(driver.parents[2], lifetime_fd=4))
+    assert spawn.await_args.args == (str(driver), "--parent-stdio")
+    assert spawn.await_args.kwargs["pass_fds"] == (4,)
+
+
+def test_worker_resolves_its_sdk_without_adding_a_directory_to_python_path(tmp_path):
+    import runpy
+    import shutil
+    import sys
+
+    from interface_adapter.plugins.jiuwenswarm import worker
+
+    for name in ("computer_use", "computer_use_mcp"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "__init__.py").write_text("source = 'package'", encoding="utf-8")
+    shutil.copyfile(worker.__file__, tmp_path / "worker.py")
+    before = list(sys.path)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "platform", "linux")
+        patch.setattr(sys, "path", before.copy())
+        patch.setattr(sys, "dont_write_bytecode", True)
+        patch.setattr(sys, "modules", sys.modules.copy())
+        patch.setattr(runpy, "run_module", lambda *args, **kwargs: None)
+        runpy.run_path(str(tmp_path / "worker.py"), run_name="__main__")
+        assert sys.path == before
+        assert sys.modules["computer_use"].source == sys.modules["computer_use_mcp"].source == "package"

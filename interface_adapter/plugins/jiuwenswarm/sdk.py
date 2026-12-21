@@ -5,15 +5,15 @@
 import builtins
 import sys
 from importlib import import_module
-from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from threading import Lock
 
 from .backend import ROOT, _runtime_path
 
 _PACKAGES = {"computer_use", "computer_use_mcp"}
-_PREFIX = __name__ + "."
+_NAMESPACE = __package__ + "._bundled"
+_PREFIX = _NAMESPACE + "."
 _INIT_LOCK = Lock()
-__path__ = []
 
 
 def _sdk_import(name, module_globals=None, module_locals=None, fromlist=(), level=0):
@@ -38,28 +38,40 @@ class _SdkSource(SourceFileLoader):
 
 
 class _SdkFinder:
-    @staticmethod
-    def find_spec(fullname, path=None, target=None):
+    """Last-resort finder for this generation's private SDK namespace only."""
+
+    root = None
+
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if fullname == _NAMESPACE:
+            return ModuleSpec(fullname, loader=None, is_package=True)
         if not fullname.startswith(_PREFIX):
             return None
-        spec = PathFinder.find_spec(fullname, path, target)
+        parts = fullname.removeprefix(_PREFIX).split(".")
+        if parts[0] not in _PACKAGES or not all(part.isidentifier() for part in parts):
+            return None
+        directory = cls.root.joinpath(*parts[:-1])
+        spec = PathFinder.find_spec(fullname, [str(directory)], target)
         if spec and isinstance(spec.loader, SourceFileLoader):
             spec.loader = _SdkSource(fullname, spec.origin)
+        if spec and spec.submodule_search_locations is not None:
+            # Ensure lazy submodules also receive the package-local absolute import hook.
+            spec.submodule_search_locations = []
         return spec
 
 
 def release_imports():
-    if _SdkFinder in sys.meta_path:
-        sys.meta_path.remove(_SdkFinder)
+    with _INIT_LOCK:
+        if _SdkFinder in sys.meta_path:
+            sys.meta_path.remove(_SdkFinder)
 
 
 def sdk_module(name):
     """Import from the active plugin generation, or the source checkout in development."""
     with _INIT_LOCK:
-        if not __path__:
-            runtime = _runtime_path(ROOT)
-            if runtime is not None:
-                __path__.append(str(runtime))
-        if __path__ and _SdkFinder not in sys.meta_path:
-            sys.meta_path.insert(0, _SdkFinder)
-    return import_module(_PREFIX + name if __path__ else name)
+        if _SdkFinder.root is None:
+            _SdkFinder.root = _runtime_path(ROOT)
+        if _SdkFinder.root is not None and _SdkFinder not in sys.meta_path:
+            sys.meta_path.append(_SdkFinder)
+    return import_module(_PREFIX + name if _SdkFinder.root is not None else name)
