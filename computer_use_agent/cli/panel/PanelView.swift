@@ -116,7 +116,7 @@ struct PanelView: View {
                         if state.busy && state.reply.isEmpty { Text(waitMessage).foregroundStyle(muted) }
                         Color.clear.frame(height: 1).id("end")
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.onChange(of: state.reply) { _ in proxy.scrollTo("end", anchor: .bottom) }
+                }.onChange(of: [state.reply, state.summary]) { _ in proxy.scrollTo("end", anchor: .bottom) }
             }
         }.padding(.horizontal, 3).frame(height: state.resultHeight)
     }

@@ -53,5 +53,57 @@ import Foundation
         precondition(panel.phase == .stopping && requests == 1)
         panel.receive(["type": "cancelled", "id": second, "calls": 1])
         precondition(panel.notice.contains("核对") && !panel.busy)
+        checkOutcomes(panel) { events.last!["id"] as! String }
+    }
+
+    @MainActor static func checkOutcomes(_ panel: PanelState, currentID: () -> String) {
+        panel.execute = true
+        func begin() -> String {
+            panel.draft = "打开应用并预约会议"
+            panel.start(voice: false)
+            let id = currentID()
+            panel.receive(["type": "text", "id": id, "text": "我来打开它。"])
+            panel.receive(["type": "checking", "id": id])
+            precondition(panel.phase.rawValue == "核对中" && panel.busy)
+            return id
+        }
+
+        let id = begin()
+        panel.receive(["type": "executing", "id": id])
+        precondition(panel.phase == .executing)
+        panel.receive([
+            "type": "done", "id": id, "outcome": "completed", "text": "已看到预约记录。", "calls": 3, "frames": 1,
+            "corrections": 2
+        ])
+        precondition(!panel.busy && panel.notice.isEmpty && panel.reply == "已看到预约记录。")
+        precondition(panel.summary.contains("模型核对") && panel.summary.contains("2 次纠偏"))
+
+        for (outcome, label) in [("needs_input", "待补充"), ("blocked", "受阻"), ("answered", "已回答")] {
+            let next = begin()
+            panel.receive(["type": "done", "id": next, "outcome": outcome, "text": "答复", "corrections": 0])
+            precondition(panel.reply == "答复" && panel.summary.contains(label))
+            precondition(!panel.summary.contains("纠偏") && !panel.summary.contains("完成"))
+        }
+
+        let uncertain = begin()
+        panel.receive(["type": "text", "id": uncertain, "text": "已完成"])
+        panel.receive(["type": "done", "id": uncertain, "outcome": "unverified", "calls": 1])
+        precondition(panel.notice.contains("未核实") && panel.reply.isEmpty && !panel.summary.contains("完成"))
+
+        let partial = begin()
+        panel.receive(["type": "done", "id": partial, "outcome": "unverified", "text": "只读到了应用列表。"])
+        precondition(panel.notice.contains("未核实") && panel.reply == "只读到了应用列表。")
+
+        let failed = begin()
+        panel.receive(["type": "text", "id": failed, "text": "已完成"])
+        panel.receive(["type": "error", "id": failed, "text": "已断开", "calls": 1])
+        precondition(panel.reply.isEmpty && panel.notice.contains("已断开"))
+
+        let stopped = begin()
+        panel.cancel()
+        panel.receive(["type": "checking", "id": stopped])
+        precondition(panel.phase == .stopping)
+        panel.receive(["type": "cancelled", "id": stopped, "calls": 1])
+        precondition(!panel.busy && panel.reply.isEmpty && panel.notice.contains("核对"))
     }
 }

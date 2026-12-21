@@ -54,6 +54,8 @@ class OutputBuffer:
         self._stdout = []
         self._slots = None
         self._read_positions = []
+        self._readback = []
+        self._readback_slots = {}
         self._read_bytes = self._read_count = 0
         self._read_omitted = False
 
@@ -217,36 +219,57 @@ class OutputBuffer:
         self._slots[position] = self._slots.pop()
         self._read_count -= 1
 
+    def mark_readback(self, text):
+        """Record the latest SDK text, never nearby stdout or omission notices."""
+        if not text:
+            return
+        if self._slots is not None:
+            # Optional reads are reflowed at final delivery. Record their slot until then.
+            self._readback_slots[len(self._slots) - 1] = len(text)
+        else:
+            end = len(self.content[-1]["text"])
+            self._readback.append([len(self.content) - 1, end - len(text), end])
+
     def _render_reads(self, count, diagnostic, reserved):
         output = OutputBuffer()
         reads = 0
-        for slot in self._slots:
+        spans = self._readback.copy()
+        for index, slot in enumerate(self._slots):
             if isinstance(slot, tuple):
                 # Merging text and fitting the final error can both edit the last block.
                 # Each trial must leave the original receipts and image captions intact.
                 block, merge_text = slot
                 output.append(dict(block), merge_text)
-                continue
-            if reads < count:
+            elif reads < count:
                 text = slot
                 if reads + 1 == count < self._read_count:
                     text += "\n" + self.READ_OMITTED
-                output.append({"type": "text", "text": text}, True)
-            elif reads == 0:
-                output.append({"type": "text", "text": self.READ_OMITTED}, True)
-            reads += 1
+                block = {"type": "text", "text": text}
+                output.append(block, True)
+                reads += 1
+            else:
+                if reads == 0:
+                    output.append({"type": "text", "text": self.READ_OMITTED}, True)
+                reads += 1
+                continue
+            if index in self._readback_slots:
+                start = len(output.content[-1]["text"]) - len(block["text"])
+                spans.append([len(output.content) - 1, start, start + self._readback_slots[index]])
         if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
             raise RuntimeError(self.LIMIT_ERROR)
-        return output.content
+        return output.content, spans
 
     def final_content(self, diagnostic=None, *, metadata=None, stopped=False):
         """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
         # The supervisor prepends this notice even when every read was explicitly printed.
         reserved = self.cost({"type": "text", "text": USER_STOP_NOTICE}) if stopped else OutputReservation()
-        if self._slots is not None:
-            content = self._fit_reads(diagnostic, reserved)
-            if content is not None:
-                return content
+        rendered = self._fit_reads(diagnostic, reserved) if self._slots is not None else None
+        if metadata is not None and diagnostic is None and not stopped:
+            spans = rendered[1] if rendered is not None else self._readback
+            if spans:
+                metadata["readback"] = spans
+        if rendered is not None:
+            return rendered[0]
         if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
             self.reclaim_stdout_for_diagnostic(diagnostic, reserved)
             if metadata is not None and diagnostic is not None:

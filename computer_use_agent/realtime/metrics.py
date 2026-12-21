@@ -24,6 +24,8 @@ class RealtimeMetrics:
         self.actions = []
         self.frame_ages = []
         self.responses = 0
+        self.outcome = None
+        self.corrections = 0
         self.input_tokens = 0
         self.output_tokens = 0
 
@@ -49,6 +51,7 @@ class RealtimeMetrics:
     def summary(self, *, completed: bool) -> dict:
         return {
             "completed": completed,
+            **({"outcome": self.outcome, "corrections": self.corrections} if self.outcome or self.corrections else {}),
             "elapsed_ms": _ms(self.started, monotonic()),
             "frames_sent": self.frames,
             "tool_calls": len(self.actions),

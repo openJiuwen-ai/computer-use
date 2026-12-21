@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from .task import DesktopTask
     from .vision import ActionVision
 
 
@@ -52,6 +53,9 @@ class RealtimeSession(Protocol):
     async def submit_results(self, results: dict[str, str], *, frames: tuple[bytes, ...] = ()) -> None:
         """Report each tool output, then optional ordered JPEGs, and request one continuation."""
 
+    async def reprompt(self, instruction: str) -> None:
+        """Request a new decision for an unresolved task without replaying any inputs."""
+
     async def interrupt(self) -> None:
         """Cancel an active response."""
 
@@ -67,9 +71,11 @@ async def run_response(
     max_calls: int = 40,
     vision: "ActionVision | None" = None,
     on_response: Callable[[Response], None] | None = None,
+    task: "DesktopTask | None" = None,
 ) -> None:
     """Consume a committed turn. Complete each batch before requesting the next decision."""
     seen = set()
+    dispatched = 0
     while True:
         reply = None
         async for event in session.response():
@@ -83,20 +89,33 @@ async def run_response(
             raise RuntimeError("Realtime response ended without a completion")
         if on_response is not None:
             on_response(reply)
+        ids = {call.call_id for call in reply.calls}
+        if not all(ids) or len(ids) != len(reply.calls) or ids & seen:
+            raise RuntimeError("Missing or repeated tool call ID")
+        seen.update(ids)
+        if task is not None and await task.review(
+            session, reply.calls, remaining=max_calls - dispatched, final_frame=bool(vision and vision.final_observed)
+        ):
+            if task.outcome is not None:
+                return
+            continue
         if not reply.calls:
             return
         if execute is None:
             raise RuntimeError("Model requested a tool with execution disabled")
-        ids = {call.call_id for call in reply.calls}
-        if not all(ids) or len(ids) != len(reply.calls) or ids & seen:
-            raise RuntimeError("Missing or repeated tool call ID")
-        if len(seen) + len(ids) > max_calls:
+        if dispatched + len(ids) > max_calls:
             raise RuntimeError("Realtime tool call limit exceeded")
-        seen.update(ids)
         results = {}
+        skipped = None
         for call in reply.calls:
+            if task is not None and results:
+                skipped = skipped or task.pending_batch(call)
+                if skipped:
+                    results[call.call_id] = skipped
+                    continue
             async with vision.during_action() if vision else nullcontext():
                 results[call.call_id] = await execute(call)
+                dispatched += 1
         if vision:
             await vision.submit(session, results)
         else:

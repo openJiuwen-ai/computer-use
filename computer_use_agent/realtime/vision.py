@@ -192,6 +192,7 @@ class ActionVision:
         self.sampler = sampler
         self.reference: Frame | None = None
         self._on_sent = on_sent
+        self.final_observed = False
         self._changes: deque[Frame] = deque(maxlen=4)
 
     def submitted(self, frame: Frame):
@@ -212,6 +213,7 @@ class ActionVision:
     @asynccontextmanager
     async def during_action(self):
         """Join the reader before the final sample, including on cancellation and tool failure."""
+        self.final_observed = False
         stop = asyncio.Event()
         reader = asyncio.create_task(self._watch(stop))
         try:
@@ -227,10 +229,12 @@ class ActionVision:
             self._changes.append(final)
 
     async def submit(self, session: "RealtimeSession", results: dict[str, str]):
-        if not self._changes:
+        if self._changes:
+            await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes))
+            for frame in self._changes:
+                self.submitted(frame)
+            self._changes.clear()
+        else:
             await session.submit_results(results)
-            return
-        await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes))
-        for frame in self._changes:
-            self.submitted(frame)
-        self._changes.clear()
+        # A successful final sample may be byte-identical to the previously submitted image.
+        self.final_observed = self.reference is not None

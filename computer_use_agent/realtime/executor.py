@@ -30,6 +30,20 @@ def _tool_text(text: str, image_count: int) -> str:
     return text
 
 
+class UserStopped(RuntimeError):
+    """The user stopped the active MCP execution through the desktop banner."""
+
+
+def _readback(data):
+    """Only delivered SDK reads count. Keep the MCP envelope and range metadata local."""
+    raw = data.get("mcp_result", {})
+    blocks = raw.get("content", ())
+    for index, start, end in raw.get("_meta", {}).get("computer-use", {}).get("readback", ()):
+        text = blocks[index]["text"][start:end]
+        if text and text in data["content"]:
+            yield text
+
+
 class DesktopExecutor:
     """One per realtime session. The caller owns the toolkit and its activity scope."""
 
@@ -53,6 +67,39 @@ class DesktopExecutor:
         self._on_dispatch = on_dispatch
         self._seen: set[str] = set()
         self._lock = asyncio.Lock()
+        self.readback = ()
+        self.uncertain = False
+        self.can_check_frame = False
+        self._pending_effects = set()
+
+    @property
+    def dispatched(self):
+        return self._calls > 0
+
+    def would_replay(self, call):
+        code = call.arguments.get("code")
+        return call.name == "computer_use" and isinstance(code, str) and code.strip() in self._pending_effects
+
+    def _record(self, name, inputs, result):
+        progress = result.data.get("execution_progress") or {}
+        if progress.get("stopReason") == "user_stopped":
+            raise UserStopped()
+        self.readback = ()
+        self.can_check_frame = False
+        self.uncertain = False
+        if name != "computer_use":
+            return
+        self.uncertain = progress.get("completion") == "unknown" or (progress.get("failure") or {}).get("effect") in (
+            "possible",
+            "partial",
+        )
+        if self.uncertain or progress.get("receipts"):
+            self._pending_effects.add(inputs["code"].strip())
+        if result.success and not self.uncertain and not progress.get("isError"):
+            self.can_check_frame = True
+            self.readback = tuple(_readback(result.data))
+            if self.readback:
+                self._pending_effects.clear()
 
     async def execute(self, call: FunctionCall) -> str:
         nonempty(call.call_id, "call_id")
@@ -75,6 +122,7 @@ class DesktopExecutor:
             self._calls += 1
             call_number = self._calls
             result = await self._toolkit.call(call.name, inputs)
+            self._record(call.name, inputs, result)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
         image_count = len(result.data.get("multimodal", ()))

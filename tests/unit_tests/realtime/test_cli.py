@@ -50,6 +50,9 @@ class Session:
     async def response(self):
         if self.options["tools"] and not self.continued:
             yield Response((FunctionCall("id", "computer_use", {"code": "pass"}),))
+        elif self.continued:
+            fields = {"status": "completed", "message": "answer", "evidence": "FRAME: updated window"}
+            yield Response((FunctionCall("end", "finish_task", fields),))
         else:
             yield "answer"
             yield Response()
@@ -133,6 +136,7 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys, type
     assert realtime.cli([*task, "--app", "App", "--window", "Title", "--mode", "execute", "--metrics"]) == 0
     stats = json.loads(capsys.readouterr().err)
     assert stats["completed"] and stats["responses"] == 2
+    assert stats["outcome"] == "completed" and stats["corrections"] == 0
     assert stats["tool_calls"] == 1 and stats["frames_sent"] == 2
     assert stats["first_tool_ms"] >= 0 and stats["frame_ages_ms"][0] >= 0
     assert stats["input_tokens"] is None
@@ -291,13 +295,15 @@ def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, s
             yield Response(tuple(FunctionCall(key, "computer_use", {"code": "pass"}) for key in ("a", "b")))
         else:
             yield "done"
-            yield Response()
+            fields = {"status": "needs_input", "message": "Which item?"}
+            yield Response((FunctionCall("end", "finish_task", fields),))
 
     monkeypatch.setattr(realtime, "_desktop", desktop)
     monkeypatch.setattr(Session, "response", response)
     args = realtime.parse_args(["--task", "test", "--mode", "execute"])
     metrics = realtime.RealtimeMetrics()
-    asyncio.run(realtime.run_turn(args, metrics, on_text=events.append, on_status=events.append))
+    answer = asyncio.run(realtime.run_turn(args, metrics, on_text=events.append, on_status=events.append))
+    assert answer == "Which item?" and metrics.outcome == "needs_input"
     assert events == ["ready", "thinking", "responding", "checking", "executing", "executing", "responding", "done"]
     assert call.await_count == len(metrics.actions) == 2
     assert not capsys.readouterr().out

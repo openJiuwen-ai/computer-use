@@ -183,6 +183,20 @@ class DashScopeRealtime:
         await self._send("response.create")
         self._state = "responding"
 
+    async def reprompt(self, instruction: str):
+        """Continue the original manual turn. No user audio, media or action is replayed."""
+        self._require("input")
+        if self._has_audio or self._cancelled:
+            raise RuntimeError("Cannot correct an active or cancelled input")
+        # Instructions replace the whole field. Keep the original goal, not prior reminders.
+        original = self._options.get("instructions", "")
+        self._state = "updating"
+        await self._send("session.update", session={"instructions": f"{original}\n{instruction}"})
+        await self._wait("session.updated")
+        self._state = "input"
+        await self.push_audio(SILENT_CHUNK)
+        await self.commit()
+
     async def interrupt(self):
         if self._state in ("responding", "reading") and not self._cancelled:
             self._cancelled = True

@@ -41,6 +41,7 @@ struct SharedWindow {
         case submitting = "正在发送"
         case thinking = "思考中"
         case executing = "操作中"
+        case checking = "核对中"
         case responding = "回复中"
         case stopping = "停止中"
     }
@@ -170,6 +171,24 @@ struct SharedWindow {
             onReady: { [weak self] in self?.phase = .listening })
     }
 
+    private func finishReply(_ event: [String: Any], text: String) {
+        let final = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !final.isEmpty { reply = final }
+        switch event["outcome"] as? String {
+        case "completed": summary = "模型核对通过  ·  " + summary
+        case "needs_input": summary = "待补充信息  ·  " + summary
+        case "blocked": summary = "执行受阻  ·  " + summary
+        case "answered": summary = "已回答  ·  " + summary
+        case "unverified":
+            // A streamed claim of success is not a checked result.
+            reply = final
+            notice = "结果未核实。请先检查桌面，避免重复操作。"
+        default: break
+        }
+        if let count = event["corrections"] as? Int, count > 0 { summary += "  ·  \(count) 次纠偏" }
+        if reply.isEmpty && notice.isEmpty { notice = "会话结束，模型没有返回文字。" }
+    }
+
     func receive(_ event: [String: Any]) {
         guard let kind = event["type"] as? String else { return }
         let text = event["text"] as? String ?? ""
@@ -190,12 +209,13 @@ struct SharedWindow {
             let frames = event["frames"] as? Int ?? 0
             phase = .idle
             microphone.stop()
+            if kind != "done" && execute { reply = "" }
             if kind == "error" { notice = text }
             if kind == "cancelled" && notice.isEmpty { notice = "已停止。" }
             if kind != "done" && calls > 0 { notice += " 已派发的操作可能生效，请先核对。" }
             if kind != "done" && !voice && draft.isEmpty { draft = question }
-            if kind == "done" && reply.isEmpty { notice = "会话结束，模型没有返回文字。" }
             summary = "\(calls) 次工具调用  ·  \(frames) 帧画面"
+            if kind == "done" { finishReply(event, text: text) }
             return
         }
         guard phase != .stopping else { return }
@@ -205,6 +225,7 @@ struct SharedWindow {
             if voice { beginRecording() } else { phase = .submitting }
         case "thinking": phase = .thinking
         case "executing": phase = .executing
+        case "checking": phase = .checking
         case "responding": phase = .responding
         case "text": reply += text
         default: break

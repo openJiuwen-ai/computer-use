@@ -322,3 +322,47 @@ def test_realtime_uses_system_socks_proxy(monkeypatch):
     asyncio.run(run())
     assert connect.await_count == 1
     assert connect.await_args.args[:2] == ("test-workspace.cn-beijing.maas.aliyuncs.com", 443)
+
+
+def test_reprompt_uses_existing_session_without_replaying_input_or_overwriting_the_task(socket):
+    socket.events.extend([ACK, DONE, event("session.updated"), ACK, DONE, event("session.updated"), ACK, DONE])
+
+    async def run():
+        async with client(instructions="original goal") as session:
+            await session.push_audio(b"ab")
+            await session.commit()
+            await run_response(session, on_text=str)
+            for reminder in ("first check", "second check"):
+                await session.reprompt(reminder)
+                await run_response(session, on_text=str)
+
+    asyncio.run(run())
+    messages = sent(socket)
+    for offset, reminder in ((4, "first check"), (8, "second check")):
+        stop = offset + 4
+        update, sound, commit, request = messages[offset:stop]
+        assert update["type"] == "session.update"
+        assert update["session"] == {"instructions": "original goal\n" + reminder}
+        assert sound["type"] == "input_audio_buffer.append" and b64decode(sound["audio"]) == bytes(3200)
+        assert commit["type"] == "input_audio_buffer.commit"
+        assert request["type"] == "response.create"
+
+
+def test_reprompt_never_consumes_inflight_audio_or_bypasses_pending_tool(socket):
+    socket.events.extend(
+        [ACK, event("response.done", response={"status": "completed", "output": [{"type": "function_call", **CALL}]})]
+    )
+
+    async def run():
+        async with client() as session:
+            await session.push_audio(b"ab")
+            with pytest.raises(RuntimeError):
+                await session.reprompt("invalid")
+            await session.commit()
+            async for _ in session.response():
+                pass
+            with pytest.raises(RuntimeError):
+                await session.reprompt("invalid")
+
+    asyncio.run(run())
+    assert sum(msg["type"] == "session.update" for msg in sent(socket)) == 1

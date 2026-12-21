@@ -15,6 +15,7 @@ from time import monotonic
 
 from computer_use_agent.realtime import DashScopeRealtime, run_response
 from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL, SILENT_CHUNK
+from computer_use_agent.realtime.executor import UserStopped
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.vision import ActionVision, FrameSampler, WindowSource, encode_jpeg
 
@@ -130,6 +131,7 @@ async def _run(args):
     try:
         await run_turn(args, metrics)
         completed = True
+        return metrics.outcome
     finally:
         if args.metrics:
             sys.stderr.write(json.dumps(metrics.summary(completed=completed)) + "\n")
@@ -149,6 +151,12 @@ async def run_turn(
     def status(name):
         if on_status is not None:
             on_status(name)
+
+    def checking():
+        nonlocal responding
+        responding = False
+        metrics.corrections += 1
+        status("checking")
 
     def tool_started():
         nonlocal responding
@@ -175,7 +183,7 @@ async def run_turn(
         if close is not None:
             stack.push_async_callback(close)
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
-        vision = executor = turn = None
+        vision = executor = turn = task = None
         check_target = None
         instructions = args.instructions
         if args.task:
@@ -192,14 +200,15 @@ async def run_turn(
 
         if args.mode == "execute":
             from computer_use_agent.realtime.executor import DesktopExecutor
+            from computer_use_agent.realtime.task import FINISH, INSTRUCTIONS, DesktopTask
 
             toolkit = await stack.enter_async_context(_desktop(args.allow_global_input))
             turn = await stack.enter_async_context(toolkit.connection.activity_turn())
             executor = DesktopExecutor(toolkit, task=args.task, on_dispatch=tool_started, check_target=check_target)
+            task = DesktopTask(executor, checking)
             feedback = (
                 "Window changes captured during tools follow the tool results in order. "
                 "A single action can produce multiple images. Check the latest one against the tool result. "
-                "If the task still needs actions, continue with the next tool call before reporting completion.\n"
                 if vision
                 else ""
             )
@@ -207,7 +216,7 @@ async def run_turn(
                 f"{toolkit.system_prompt}\n"
                 "Input images are scaled references. Resolve targets in the tool session before acting. "
                 "Tool results include text only. Use accessibility observations and verify the effect.\n"
-                f"{feedback}{instructions}"
+                f"{feedback}{instructions}\n{INSTRUCTIONS}"
             )
         session = await stack.enter_async_context(
             DashScopeRealtime(
@@ -216,7 +225,7 @@ async def run_turn(
                 model=args.model,
                 region=args.region,
                 instructions=instructions,
-                tools=executor.tools if executor else (),
+                tools=(*executor.tools, FINISH) if executor else (),
             )
         )
         try:
@@ -229,6 +238,7 @@ async def run_turn(
                 session,
                 on_text=text,
                 on_response=metrics.record,
+                task=task,
                 execute=executor.execute if executor else None,
                 max_calls=args.max_calls,
                 vision=vision,
@@ -237,6 +247,11 @@ async def run_turn(
                 await turn.run(response)
             else:
                 await response
+            if task is not None:
+                metrics.outcome = task.outcome
+                if on_text is None:
+                    _write("\n" + (task.message or "结果未核实，请检查桌面后再决定是否重试。") + "\n")
+                return task.message
             if on_text is None:
                 _write("\n")
         except Exception:
@@ -252,8 +267,10 @@ async def run_turn(
 def cli(argv=None):
     args = parse_args(argv)
     try:
-        asyncio.run(_run(args))
-    except KeyboardInterrupt:
+        outcome = asyncio.run(_run(args))
+        if outcome in ("blocked", "unverified", "needs_input"):
+            return 3
+    except (KeyboardInterrupt, UserStopped):
         sys.stderr.write("Interrupted. Previously dispatched actions may have taken effect.\n")
         return 130
     except Exception as error:  # noqa: BLE001 - CLI boundary must redact provider and tool errors

@@ -99,17 +99,22 @@ class Panel:
 
         try:
             args = options(request)
-            await realtime.run_turn(
+            final = await realtime.run_turn(
                 args,
                 self.metrics,
                 audio_chunks=self._audio(queue) if queue is not None else None,
                 on_text=lambda text: report("text", text=text),
                 on_status=report,
             )
+        except realtime.UserStopped:
+            self._finish("cancelled")
         except Exception as error:  # noqa: BLE001 - sanitize the failure at the UI boundary
             self._finish("error", text=failure(error))
         else:
-            self._finish("done")
+            if self.metrics.outcome:
+                self._finish("done", outcome=self.metrics.outcome, text=final, corrections=self.metrics.corrections)
+            else:
+                self._finish("done")
 
     async def _cancel(self, message=None):
         self.job.cancel()
