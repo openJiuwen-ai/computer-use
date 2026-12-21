@@ -224,8 +224,15 @@ class NativeExecution:
                 "nativeElementScroll",
                 "nativeScrollContentPath",
             ]
-            if getattr(backend.desktop, "can_capture", False):
-                self.capabilities += ["nativePointer", "nativeDesktopInput"]
+        if getattr(backend.desktop, "can_capture", False):
+            self.capabilities += ["nativePointer", "nativeDesktopInput"]
+        if getattr(backend.desktop, "can_capture", False):
+            self.capabilities.append("nativeFrameStreamV1")
+            from computer_use_linux.capture.frame_stream import FrameStreamHost
+
+            self.frames = FrameStreamHost(backend)
+        else:
+            self.frames = None
         if self.drags.supported or self.drags.app_supported:
             self.capabilities.append("nativeHeldDragStateV1")
         if self.drags.app_supported:
@@ -427,6 +434,10 @@ class NativeExecution:
             return self.begin_operation(
                 target, intent, writable, ctx, click_contract, action_intent_offers=action_intent_offers
             )
+        if method == "frameStream":
+            if self.frames is None:
+                require(False, "This desktop has no native pixel capture route.", "unsupported_operation")
+            return self.frames.run(params)
         if method == "capture":
             return self.capture_pipeline.run(params, ctx)
         if method == "execute":
@@ -435,6 +446,8 @@ class NativeExecution:
         return self.queries.run(params, ctx)
 
     def close(self):
+        if self.frames is not None:
+            self.frames.close()
         self.drags.close()
         self.keyboard_recipients.clear()
         if getattr(self.b.ax, "focus_lost", None) == self.keyboard_recipients.focus_lost:

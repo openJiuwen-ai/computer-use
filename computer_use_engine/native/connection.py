@@ -677,6 +677,12 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
+        if method == "frameStream" and "nativeFrameStreamV1" not in self._hello["capabilities"]:
+            raise local_failure(
+                "backend does not provide nativeFrameStreamV1",
+                "unsupported_operation",
+                method,
+            )
         missing_launch_support = (
             True
             if (

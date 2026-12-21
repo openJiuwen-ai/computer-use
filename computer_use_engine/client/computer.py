@@ -141,6 +141,9 @@ class Computer:
         return compile_skill_directory().joinpath("SKILL.md").read_text(encoding="utf-8")
 
     def close(self):
+        from .watch import stop_watch
+
+        stop_watch(self._controller)
         self._executor.close_client(self._controller)
 
     def __enter__(self):
@@ -236,6 +239,13 @@ class Computer:
         """Bring this session's exact macOS window forward without clicking its contents."""
         parameters.reference(window, "window reference")
         return self._global_input("showWindow", {"window": window})
+
+    @synchronous
+    async def watch(self, *, region=None, fps=60):
+        """Start a desktop frame stream and return its latest-frame view."""
+        from .watch import watch as start_watch
+
+        return await start_watch(self._controller, kind="desktop", region=region, fps=fps)
 
     @synchronous
     def click(self, options=None, *, at=None, target=None):
@@ -552,6 +562,37 @@ class App:
         self._visual_frame = None
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
+
+    @_on_bound_app
+    @synchronous
+    async def watch(self, *, window=None, region=None, fps=60):
+        """Start a frame stream for this application, one window, or a pixel region."""
+        from .watch import watch as start_watch
+
+        state = self._controller.state(self)
+        title = self._window_title
+        if window is not None:
+            parameters.reference(window, "window reference")
+            identity = state.windows.get(str(window))
+            if identity is None:
+                raise local_failure("observe this application before watching one of its windows")
+            title = None
+            for item in (state.directory or {}).get("surfaces", ()):
+                if item.get("window") == identity:
+                    title = item.get("title") or None
+                    break
+            if title is None:
+                raise local_failure("the selected window has no title to watch")
+        selector = state.name or state.selector
+        kind = "window" if title or window is not None or region is not None else "app"
+        return await start_watch(
+            self._controller,
+            kind=kind,
+            selector=selector,
+            title=title,
+            region=region,
+            fps=fps,
+        )
 
     @_on_bound_app
     @synchronous

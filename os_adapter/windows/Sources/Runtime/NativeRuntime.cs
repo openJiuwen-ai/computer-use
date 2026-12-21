@@ -42,6 +42,7 @@ namespace ComputerUse.Windows
                     .Concat(reader is INativeReadEventBackend ? new[] { "nativeReadEvents" } : new string[0])
                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
+                    .Concat(new[] { "nativeFrameStreamV1" })
                     .Concat(launch == null ? new string[0] : new[] { "nativeLaunch", "nativeWindowsApplicationLookup" })
                     .ToArray();
             }
@@ -54,6 +55,7 @@ namespace ComputerUse.Windows
         readonly NativeCapturePipeline captures;
         readonly NativeExecution writer;
         readonly INativeHeldDrag heldDrag;
+        readonly FrameStreamHost frames = new FrameStreamHost();
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
         readonly Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer;
@@ -174,6 +176,7 @@ namespace ComputerUse.Windows
                     var disposableCapture = capture as IDisposable;
                     if (disposableCapture != null)
                         disposableCapture.Dispose();
+                    frames.Stop();
                 }
             }
         }
@@ -216,6 +219,8 @@ namespace ComputerUse.Windows
         }
         object PerformCore(string method, Dictionary<string, object> p, Request r)
         {
+            if (method == "frameStream")
+                return frames.Run(p);
             if (method == "dragState")
             {
                 if (heldDrag == null) throw new Failure("unsupported_operation", "held drag state is unavailable");
