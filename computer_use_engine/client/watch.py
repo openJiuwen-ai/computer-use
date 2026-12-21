@@ -4,12 +4,26 @@
 """Start one native frame stream and open its local ring."""
 
 import logging
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from computer_use.diagnostics import local_failure
 from computer_use.frames.ring import FrameRing, new_ring_name
 from computer_use.frames.stream import FrameStream
 
 _active = {}
+_controller = ContextVar("computer_use_frame_controller", default=None)
+
+
+@contextmanager
+def frame_controller(controller):
+    """Bind the session that image capture should reuse for live frames."""
+    token = _controller.set(controller)
+    try:
+        yield
+    finally:
+        _controller.reset(token)
 
 
 async def watch(controller, *, kind, selector=None, title=None, region=None, fps=60):
@@ -32,7 +46,7 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
         raise local_failure("this desktop cannot publish a live frame stream", "unsupported_operation")
     previous = _active.pop(id(controller), None)
     if previous is not None:
-        previous.close()
+        previous["stream"].close()
     name = new_ring_name()
     params = {"action": "start", "kind": kind, "name": name, "fps": fps}
     if selector:
@@ -52,7 +66,9 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
         raise
 
     def stop():
-        _active.pop(id(controller), None)
+        current = _active.get(id(controller))
+        if current is not None and current["stream"] is stream:
+            _active.pop(id(controller), None)
         try:
             controller._executor.run(
                 lambda: transport.request("frameStream", {"action": "stop"}, {"timeoutMs": 5000})
@@ -61,11 +77,128 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
             logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
 
     stream = FrameStream(ring, stop)
-    _active[id(controller)] = stream
+    _active[id(controller)] = {"stream": stream, "kind": kind, "selector": selector, "title": title}
     return stream
 
 
 def stop_watch(controller):
-    stream = _active.pop(id(controller), None)
-    if stream is not None:
-        stream.close()
+    current = _active.pop(id(controller), None)
+    if current is not None:
+        current["stream"].close()
+
+
+def _observation_spec(controller, request):
+    """Image observations reuse one live stream. Tree reads keep the existing path."""
+    from computer_use.interaction.agent.requests import ObserveDesktop, ObserveUI
+
+    if isinstance(request, ObserveDesktop):
+        return {"kind": "desktop", "selector": None, "title": None} if request.view in ("image", "both") else None
+    if not isinstance(request, ObserveUI) or request.view not in ("image", "both") or request.menu_path:
+        return None
+    try:
+        state = controller.state(request.owner)
+    except Exception:
+        logging.getLogger(__name__).debug("live frames skipped an application without a session", exc_info=True)
+        return None
+    identity = None
+    if request.window is not None:
+        identity = state.windows.get(str(request.window))
+        if identity is None:
+            return None
+    elif state.selection is not None:
+        identity = getattr(state.selection.root, "window", None)
+    title = None
+    if identity is not None:
+        for item in (state.directory or {}).get("surfaces", ()):
+            if item.get("window") == identity:
+                title = item.get("title") or None
+                break
+        if request.window is not None and not title:
+            return None
+    return {
+        "kind": "window" if title else "app",
+        "selector": state.name or state.selector,
+        "title": title,
+    }
+
+
+def _window_capture_spec(controller, target):
+    """Resolve the live-stream selector for a window capture that already has a binding."""
+    windows = getattr(getattr(controller, "interfaces", None), "windows", None)
+    entries = getattr(windows, "_entries", None)
+    if not entries or target is None or not getattr(target, "root_window", None):
+        return None
+    title = None
+    selector = None
+    for entry in entries.values():
+        identity = getattr(entry, "identity", None)
+        if identity is None:
+            continue
+        if identity.window != target.root_window and identity.instance != getattr(target, "instance", None):
+            continue
+        selector = entry.name or entry.application or selector
+        for item in (entry.directory or {}).get("surfaces", ()):
+            if item.get("window") == target.root_window:
+                title = item.get("title") or title
+                break
+        if identity.window == target.root_window:
+            break
+    if not selector and not title:
+        return None
+    return {"kind": "window" if title else "app", "selector": selector, "title": title}
+
+
+def _covers(current, spec):
+    """Keep one running stream when it already captures the same desktop or window."""
+    if current["kind"] == "desktop" or spec["kind"] == "desktop":
+        return current["kind"] == spec["kind"] == "desktop"
+    if current["selector"] != spec["selector"]:
+        return False
+    if current["title"] and spec["title"] and current["title"] != spec["title"]:
+        return False
+    return True
+
+
+async def _ensure_spec(controller, spec):
+    current = _active.get(id(controller))
+    if current is not None and _covers(current, spec):
+        return
+    try:
+        await watch(controller, kind=spec["kind"], selector=spec["selector"], title=spec["title"])
+    except Exception:
+        logging.getLogger(__name__).debug("live observation frames stayed on the existing capture", exc_info=True)
+
+
+def _live_observation_enabled():
+    return os.environ.get("COMPUTER_USE_LIVE_OBSERVATION", "1") != "0"
+
+
+async def ensure_observation_frames(controller, request):
+    """Start or reuse the frame stream that matches this image observation.
+
+    A stream that cannot start leaves the original capture path in place.
+    """
+    if not _live_observation_enabled():
+        return
+    spec = _observation_spec(controller, request)
+    if spec is None:
+        return
+    await _ensure_spec(controller, spec)
+
+
+async def ensure_capture_frames(*, kind, target=None):
+    """Start live frames for the capture that is about to run, including post-write reads."""
+    if not _live_observation_enabled():
+        return
+    controller = _controller.get()
+    if controller is None:
+        return
+    if kind == "desktop":
+        spec = {"kind": "desktop", "selector": None, "title": None}
+    elif kind == "window":
+        spec = _window_capture_spec(controller, target)
+        if spec is None:
+            return
+    else:
+        return
+    await _ensure_spec(controller, spec)

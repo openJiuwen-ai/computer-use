@@ -111,6 +111,9 @@ namespace ComputerUse.Windows
             this.writer = writer;
             this.launch = launch;
             this.capture = capture;
+            var live = capture as NativeCapture;
+            if (live != null)
+                live.Attach(frames);
             this.displayPointer = displayPointer;
             captures = new NativeCapturePipeline(capture, binding, FinishCurrent, Expire);
             queries = new NativeQueryPipeline(

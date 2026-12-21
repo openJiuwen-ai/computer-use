@@ -174,9 +174,13 @@ class SessionController:
             result = None
             error = None
             try:
-                control = Control(remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id)
-                result = await self.pipeline.arun(request, control)
-                return result
+                from computer_use.client.watch import ensure_observation_frames, frame_controller
+
+                with frame_controller(self):
+                    await ensure_observation_frames(self, request)
+                    control = Control(remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id)
+                    result = await self.pipeline.arun(request, control)
+                    return result
             except BaseException as caught:
                 error = caught
                 raise
