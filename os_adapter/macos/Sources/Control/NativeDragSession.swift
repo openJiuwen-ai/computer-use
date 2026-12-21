@@ -171,7 +171,9 @@ import Foundation
         expire()
         guard writable else { return false }
         let staged = ["drag_begin", "drag_move", "drag_end"].contains(kind)
-        let request = staged ? try Request(kind: kind, parameters: parameters, permitsElement: !globalInput) : nil
+        var fields = parameters
+        let bound = globalInput && kind == "drag_begin" && fields.removeValue(forKey: "windowPoint") != nil
+        let request = staged ? try Request(kind: kind, parameters: fields, permitsElement: !globalInput || bound) : nil
         let scope = staged ? try Scope(globalInput: globalInput, target: target) : nil
         if let held {
             guard let request, request.id == held.id, scope == held.scope,

@@ -16,6 +16,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord, freeze, freeze_result
 from computer_use.interaction.agent.observations import current_observations
+from computer_use.interaction.global_input import foreground_enabled
 from computer_use.interaction.query.instances.membership import (
     ancestor,
     ancestry,
@@ -1003,7 +1004,7 @@ class AgentInterfacePipeline:
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None,
     ) -> ActionResult:
-        if intent == "key" and (
+        if intent == "key" and not foreground_enabled(self.controller) and (
             global_input or self.controller.transport.platform != "macos"
             or "nativeWindowPointKeyV1" not in self.controller.transport.capabilities
         ):

@@ -7,7 +7,12 @@ import asyncio
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
-from computer_use.interaction.global_input import primitive_failure, primitive_impact
+from computer_use.interaction.global_input import (
+    foreground_enabled,
+    foreground_write,
+    primitive_failure,
+    primitive_impact,
+)
 from computer_use.interaction.requests import AppDragInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
@@ -46,6 +51,9 @@ class AppDragInputPipeline(Node):
         observations_before_write(self.controller)
         with port.calls.claim(30000) as remaining:
             await port.connect(remaining())
+            if foreground_enabled(self.controller):
+                receipt = await foreground_write(port, request.target, request.intent, remaining)
+                return self._deliver(receipt, request.intent)
             try:
                 require_app_drag(port)
             except ComputerUseError as error:
@@ -118,6 +126,10 @@ class AppDragInputPipeline(Node):
             if error is caught:
                 raise
             raise error from caught
+        return self._deliver(receipt, intent)
+
+    def _deliver(self, receipt, intent):
+        port = self.controller.port
         try:
             action_completed(receipt)
             # The directed route uses the session-owned result constructor without object routing.

@@ -1113,6 +1113,94 @@ namespace ComputerUse.Windows
             }
         }
 
+        sealed class ForegroundProbe : PointerProbe, INativeForegroundWindow
+        {
+            internal bool Prepared, Lost;
+            public void Prepare(Dictionary<string, object> target, bool focus, bool text, Request r, List<string> effects)
+            {
+                Prepared = true;
+                effects.Add("activate window");
+            }
+            public void Check(Dictionary<string, object> target, bool focus, bool text, bool pointer, Request r)
+            {
+                if (!Prepared || Lost) throw new Failure("input_unavailable", "lost foreground");
+            }
+            public NativePointerPoint Point(Dictionary<string, object> target, object pixel, Request r)
+            {
+                Require(Prepared, "Resolve points after activation");
+                return new NativePointerPoint(Equals(target["node"], "source") ? 50 : 150, 200);
+            }
+        }
+
+        sealed class DesktopKeys : INativeKeyboardProvider, INativeKeyboardTextProvider,
+                                   INativeGlobalKeyboardAuthority, INativeKeyboardSequence
+        {
+            internal List<NativeKeyEvent[]> Sent = new List<NativeKeyEvent[]>();
+            internal Action AfterSend;
+            public void RequireGlobalInput() { }
+            public bool Held(int code) { return false; }
+            public int Send(NativeKeyEvent[] events)
+            {
+                Sent.Add(events);
+                if (AfterSend != null) AfterSend();
+                return events.Length;
+            }
+            public NativeKeyboardState Read(Dictionary<string, object> target, string[] within, Request r, bool text = false)
+            { return new NativeKeyboardState { Enabled = true, LocalFocus = true }; }
+            public void RequireIdle(NativeKeyEvent[] events, Request r) { }
+            public void Focus(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
+            public INativeKeyboardSequence BeginSequence(NativeKeyboardState s, Request r) { return this; }
+            public void Validate(Request r) { }
+            public NativeTextSelection Selection(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
+            public void SelectAll(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
+        }
+
+        static void CheckForeground(string kind, bool loseFocus = false)
+        {
+            var probe = new ForegroundProbe { Accepted = 64 };
+            var keys = new DesktopKeys();
+            if (loseFocus) keys.AfterSend = () => probe.Lost = true;
+            var execution = new NativeExecution(null, pointer: new NativePointer(probe),
+                                                desktopKeyboard: new NativeKeyboard(keys));
+            var desktop = Wire.Obj("session", "session", "global", true);
+            Func<string, object> point = node => Wire.Obj("point", null, "target", Wire.Obj(
+                "session", "session", "instance", "app", "rootWindow", "root", "surface", "window",
+                "capture", null, "node", node));
+            var args = Wire.Obj("windowPoint", point("source"));
+            if (kind == "drag") args["windowEnd"] = point("end");
+            if (kind == "replace") args["text"] = "";
+            if (kind == "insert") args["text"] = "x";
+            if (kind == "key")
+            {
+                args["key"] = "Left";
+                var locator = Wire.Object(args["windowPoint"]);
+                var image = Wire.Object(locator["target"]);
+                image["node"] = null;
+                image["capture"] = "image";
+                locator["point"] = Wire.Obj("x", 5, "y", 20);
+            }
+            if (kind == "scroll") { args["direction"] = "down"; args["pages"] = 1; }
+            var intent = Wire.Obj("kind", kind, "parameters", args);
+            execution.Validate(intent, desktop);
+            Require(!probe.Prepared, "validation must not activate a window");
+            var op = new NativeWriteOperation(desktop, intent) { DispatchEvidence = true };
+            var receipt = Wire.Object(execution.Execute(op, Wire.Obj("target", desktop, "kind", "global_input",
+                "primitiveId", "global", "foreground", false), new Request(CancellationToken.None, 5000, true)));
+            Require(probe.Prepared && Wire.Array(receipt["preparation"]).Length > 0, "Missing activation evidence");
+            if (loseFocus)
+                Require(keys.Sent.Count == 1 && Equals(receipt["dispatch"], "partial") && receipt["errorCode"] != null,
+                        "Stopped after select-all when receiver changed");
+            else if (kind == "focus") Require(Equals(receipt["confirmation"], "confirmed"), "Focus was not verified");
+            else
+            {
+                Require(Equals(receipt["dispatch"], "dispatched"), "Missing foreground input for " + kind + ": " + receipt["detail"]);
+                if (kind == "key") Require(probe.Sends.Count == 1 && keys.Sent.Count == 1,
+                                           "Point key moves the user pointer and sends one key, without a click");
+                if (kind == "drag") Require(probe.First.X == 50 && probe.Last.X == 150, "Wrong physical drag endpoints");
+                if (kind == "replace") Require(keys.Sent.Count == 2 && keys.Sent[1][0].Code == 8, "Expected select-all and Backspace");
+            }
+        }
+
         static void CheckGlobalWindowClick(int accepted, string expected)
         {
             var input = new PointerProbe { Reachable = true, Accepted = accepted };
@@ -1634,6 +1722,8 @@ namespace ComputerUse.Windows
                 CheckWheelAfterPatternWithdrawal(code: code);
             }
             CheckCapturedClickOptions();
+            foreach (string kind in new[] { "scroll", "drag", "focus", "replace", "insert", "key" }) CheckForeground(kind);
+            CheckForeground("replace", true);
             CheckGlobalWindowClick(3, "dispatched");
             CheckGlobalWindowClick(2, "partial");
             CheckPrimaryClick("ControlType.CheckBox", new[] { "Toggle.Toggle", "Invoke.Invoke", NativeClickAction.LegacyDefault },

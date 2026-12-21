@@ -22,7 +22,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
-from .instructions import CODE_DESCRIPTION, DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .instructions import CODE_DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
@@ -54,10 +54,12 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True):
+    def __init__(self, *, allow_global_input=True, input_mode="default"):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
+        self.input_mode = input_mode
+        description = input_description(input_mode)
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
         self._closing = None
@@ -84,7 +86,7 @@ class ComputerUseServer:
                 types.Tool(
                     name="computer_use",
                     _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
-                    description=DESCRIPTION if experiences is not None else DESCRIPTION.replace(EXPERIENCE_HINT, ""),
+                    description=description if experiences is not None else description.replace(EXPERIENCE_HINT, ""),
                     inputSchema=dict(
                         type="object",
                         properties=dict(
@@ -208,7 +210,7 @@ class ComputerUseServer:
                 latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
-                allow_global_input=self.allow_global_input,
+                allow_global_input=self.allow_global_input, input_mode=self.input_mode,
             )
             self.session.preview_stream = self.preview
         return self.session
@@ -239,8 +241,8 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True):
-    host = ComputerUseServer(allow_global_input=allow_global_input)
+async def main(*, allow_global_input=True, input_mode="default"):
+    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -262,6 +264,8 @@ def cli(argv=None):
         default=True,
         help="Allow global mouse and keyboard input (default: enabled); qualified low-impact routes remain preferred",
     )
+    parser.add_argument("--input-mode", choices=("default", "foreground"), default="default",
+                        help="Use the foreground mouse and keyboard for macOS and Windows app input.")
     # Existing MCP launch configurations may still pass the retired display name.
     parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
     isolated = parser.add_argument_group("isolated desktop")
@@ -308,13 +312,16 @@ def cli(argv=None):
                 preview=args.isolated_preview == "visible",
                 size=size,
                 topmost=args.isolated_topmost,
-                worker_args=("--allow-global-input" if args.allow_global_input else "--no-allow-global-input",),
+                worker_args=(
+                    "--allow-global-input" if args.allow_global_input else "--no-allow-global-input",
+                    *(("--input-mode", args.input_mode) if args.input_mode != "default" else ()),
+                ),
                 timeout=args.isolated_timeout,
             )
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input))
+    asyncio.run(main(allow_global_input=args.allow_global_input, input_mode=args.input_mode))
 
 
 if __name__ == "__main__":

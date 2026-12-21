@@ -118,9 +118,30 @@ Distinct popups and explicit reads remain separate. Object writes can include re
 `result.observation`, with `observation_status` and `observation_error`. An observation error leaves the action
 receipt available. Request screenshots explicitly and use the UI to judge the application outcome.
 
+### Experimental foreground input
+
+On macOS and Windows, enable system mouse and keyboard input for App, Element and visual targets when creating a session.
+
+```python
+from computer_use import Computer
+
+with Computer(input_mode="foreground") as computer:
+    app = computer.app("Example App")
+    app.read()
+    app.element("Search").type_text("example", replace=True)
+    app.press_key("Return")
+```
+
+- Pass `--input-mode foreground` to the MCP server or DeepAgent CLI. DeepAgent also accepts `"input_mode": "foreground"` in its configuration. For a custom MCP process, pass the flag to that server.
+- The driver brings the original window forward as needed, then resolves elements and image points using current geometry. Clicks, scrolling and drags move the system pointer. The session leaves focus and the pointer in place after input. Reads, lookups, launch and reopen keep their existing behavior.
+- `replace=True` selects all before typing. An empty replacement clears the field. On Windows, foreground paste leaves the text on the system clipboard like `computer.paste()`. Focus, menu opening and named native actions run after foreground preparation.
+- `allow_global_input=False` still blocks foreground input. An unsupported driver or failed activation returns an error. Check the target after partial dispatch before deciding whether to continue.
+
+The directed input descriptions below apply to `input_mode="default"`.
+
 ### Background input and receipts
 
-On macOS and Windows, App and Element prefer background execution. Clicks, scrolling, keys, text, paste and App drags stay on directed routes through preparation and cleanup. Supported controls can work behind another window. An application may still bring itself forward.
+On macOS and Windows, App and Element prefer background execution by default. Clicks, scrolling, keys, text, paste and App drags stay on directed routes through preparation and cleanup. Supported controls can work behind another window. An application may still bring itself forward.
 
 - Windows `app.type_text` and `app.press_key` use the selected window’s local receiver. The driver checks current focus, the internal editor and receivers retained in this session. If the destination is unclear, address a control through `app.element(...)`. Use `element.type_text(text, replace=True)` for full replacement.
 - Use an app screenshot point for `app.scroll`. Element scrolling prefers the control or its containing viewport. Check the resulting offset, especially for partial pages.

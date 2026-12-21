@@ -7,6 +7,12 @@ Find signatures in the computer-use://experience/catalog{?text} resource or the 
 When asked to save or revise a method, call computer.document("compile"). This SDK method automatically prints the guide.
 """
 
+_DEFAULT_INPUT = """macOS reads stay in the background. On macOS and Windows, App and Element prefer background
+input and can activate when necessary. A click can raise a window without changing the active app.
+Only Computer requests global input on these platforms. Use computer.click(target=p) for explicit
+foreground window input. Native screen points and global keys follow screen position and OS focus.
+"""
+
 DESCRIPTION = """Operate desktop or mobile apps with synchronous Python. The preloaded computer, variables and
 bindings persist across calls. Send known steps together. Stop at a decision that needs new evidence.
 Reads, images and action receipts display automatically. Use print for other values and
@@ -196,7 +202,7 @@ class App:
     ) -> Observation: ...
 
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
-    # force_pointer=True requests a window-directed mouse sequence on macOS and Windows.
+    # force_pointer=True requests a mouse sequence on macOS and Windows.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
         window: int | None = None, force_pointer: bool = False
@@ -210,7 +216,7 @@ class App:
         self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
     ) -> ActionResult: ...
     def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
-    # Capable macOS/Windows/X11 drivers: window-directed held input; never a global fallback.
+    # App holds use the configured input mode and keep the original window.
     # Directed events do not change system-wide pressed-button state.
     def begin_drag(
         self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
@@ -454,7 +460,7 @@ After a keyboard or layout change, use a fresh image. Reacquire recycled choices
 ## Dragging with visual feedback
 
 Use drag(start, end) for a known complete motion. For alignment before release, locate
-the handle and target on a current image. Use a window-directed hold when supported.
+the handle and target on a current image. Use an App hold when supported.
 
 ```python
 gesture = app.begin_drag((x, y), window=w, timeout=60)
@@ -467,7 +473,7 @@ gesture.release() in the next call. A release in the same script runs before you
 image. Preserve the grab offset. If the scene changes or the object never moves, release
 and check the receiver. Verify the result after release.
 
-App holds stay in their original window and never become global. Controls requiring
+In default mode App holds stay in their original window and never become global. Controls requiring
 system button state may ignore directed events. For explicit global feedback use
 computer.begin_drag(start, timeout=60) and gesture.move_and_observe(end, app=app, window=w)
 on a visible receiving surface. During a hold only observations and that gesture are allowed.
@@ -525,11 +531,7 @@ Older Windows drivers may lack the catalogue. Window references in App reads
 and action feedback also work. Select window=ref
 when the App reports multiple windows without a unique current window.
 
-macOS reads stay in the background. On macOS and Windows, App and Element prefer background
-input and can activate when necessary. A click can raise a window without changing the active app.
-Only Computer requests global input on these platforms. Use computer.click(target=p) for explicit
-foreground window input. Native screen points and global keys follow screen position and OS focus.
-Linux object operations may use global input. Windows App/Element paste restores the clipboard
+""" + _DEFAULT_INPUT + """Linux object operations may use global input. Windows App/Element paste restores the clipboard
 while it still owns the payload. Verify effects on the original target.
 
 Windows type_text also accepts line breaks as Return characters. Use paste for literal
@@ -553,3 +555,19 @@ RESET_DESCRIPTION = (
     "Applications, files and completed actions persist. Use for an explicit clean start or session recovery. "
     "The host closes the session at the end of the conversation. Idempotent; no parameters."
 )
+
+
+def input_description(mode):
+    if mode == "default":
+        return DESCRIPTION
+    if mode != "foreground":
+        raise ValueError("input_mode must be 'default' or 'foreground'")
+    return DESCRIPTION.replace(
+        _DEFAULT_INPUT,
+        "Foreground mode is enabled. App, Element and visual inputs bring the original window forward on "
+        "macOS and Windows and use the system pointer and keyboard, including held drags. Reads do not "
+        "select a window. Computer screen points and keys still use the live desktop and focus.\n",
+    ).replace(
+        "Windows App/Element paste restores the clipboard\nwhile it still owns the payload.",
+        "Windows foreground paste leaves its text on the clipboard.",
+    )

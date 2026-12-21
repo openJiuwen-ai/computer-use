@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from computer_use_mcp.instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from computer_use_mcp.instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from computer_use_mcp.progress import (
     cooperative_stop_notice,
     incomplete_steps,
@@ -348,7 +348,7 @@ class ComputerUseToolkit:
             DesktopTool(
                 self,
                 name="computer_use",
-                description=DESCRIPTION,
+                description=input_description(self.config.input_mode if self.config.mcp is None else "default"),
                 properties={
                     "title": {"type": "string", "description": TITLE_DESCRIPTION},
                     "code": {"type": "string", "description": CODE_DESCRIPTION},

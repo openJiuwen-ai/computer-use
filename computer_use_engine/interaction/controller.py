@@ -103,6 +103,7 @@ class SessionController:
             adapters: Public-result constructors and image-delivery hooks supplied
                 by the SDK host.
         """
+        self.input_mode = "default"
         self.adapters = adapters
         policy = HostPolicy(allow_global_input=allow_global_input)
         self._observation_state = adapters.observation_state

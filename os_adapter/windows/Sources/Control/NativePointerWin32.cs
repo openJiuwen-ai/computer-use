@@ -34,7 +34,7 @@ namespace ComputerUse.Windows
 
     // Uses HWND identity and physical screen geometry. No UIA traversal,
     // legacy input strategy, clipboard or synthetic keyboard focus is involved.
-    internal sealed partial class NativeWindowsPointer : INativePointerProvider,
+    internal sealed partial class NativeWindowsPointer : INativePointerProvider, INativeForegroundWindow,
                                                          INativeCapturedPointerProvider,
                                                          INativeGlobalPointer,
                                                          INativeElementPointerProvider,
@@ -277,6 +277,66 @@ namespace ComputerUse.Windows
             if (selected.Interaction != null)
                 NativeUiaBoundary.SameWindow(
                     window, new NativeUiaBoundary(windows).Validate(selected.Binding, selected.Within, r), r);
+        }
+
+        void INativeForegroundWindow.Prepare(Dictionary<string, object> target, bool focus, bool text,
+                                             Request r, List<string> preparation)
+        {
+            var original = windows.Validate(target, r);
+            var window = original.Native;
+            if (!Native.PointerForeground(window.Handle, Native.GetForegroundWindow()) || Native.IsIconic(window.Handle))
+            {
+                r.Check();
+                bool previous = r.Effect;
+                try
+                {
+                    Native.Foreground(window, true, r, true,
+                        () => NativeUiaBoundary.SameWindow(original, windows.Validate(target, r), r));
+                }
+                finally
+                {
+                    if (r.Effect && !previous) preparation.Add("activate original window");
+                }
+            }
+            if (!focus) return;
+            var keyboard = new NativeUiaKeyboard(windows);
+            var state = keyboard.Read(target, new string[0], r, text);
+            if (state.Foreground && state.Ready) return;
+            r.Check();
+            preparation.Add("focus original control");
+            r.Effect = true;
+            keyboard.Focus(state, r);
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                state = keyboard.Read(target, new string[0], r, text);
+                if (state.Foreground && state.Ready) return;
+                r.Wait(15);
+            }
+        }
+
+        void INativeForegroundWindow.Check(Dictionary<string, object> target, bool focus, bool text, bool pointer, Request r)
+        {
+            var window = windows.Validate(target, r).Native;
+            if (focus)
+            {
+                var state = new NativeUiaKeyboard(windows).Read(target, new string[0], r, text);
+                if (!state.Foreground || !state.Ready)
+                    throw new Failure("input_unavailable", "the selected control lost keyboard focus");
+            }
+            r.Check();
+            var front = Native.GetForegroundWindow();
+            if (pointer ? !Native.PointerForeground(window.Handle, front) : window.Handle != front)
+                throw new Failure("input_unavailable", "the original window is not in the foreground");
+        }
+
+        NativePointerPoint INativeForegroundWindow.Point(Dictionary<string, object> target, object pixel, Request r)
+        {
+            var point = Locate(target, pixel, r, false);
+            var window = windows.Validate(target, r).Native;
+            var hit = Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
+            if (!Native.Inside(window.Handle, hit))
+                throw new Failure("input_unavailable", "another window receives the requested point");
+            return point;
         }
 
         public bool CursorAt(NativePointerPoint requested)

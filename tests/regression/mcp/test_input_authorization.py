@@ -47,6 +47,27 @@ def test_windows_tool_call_does_not_launch_a_desktop_banner(monkeypatch, tmp_pat
     asyncio.run(verify())
 
 
+def test_foreground_input_survives_worker_reset_without_overriding_host_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+
+    async def verify():
+        host = server.ComputerUseServer(input_mode="foreground", allow_global_input=False)
+        try:
+            session = host._execution_session(SimpleNamespace(session=SimpleNamespace(client_params=None)))
+            for attempt in range(2):
+                if attempt:
+                    await session.reset()
+                result = await session.execute(
+                    "assert computer._controller.input_mode == 'foreground'\n"
+                    "assert not computer._controller.port.policy.allow_global_input"
+                )
+                assert not result.get("isError"), result
+        finally:
+            await host.close()
+
+    asyncio.run(verify())
+
+
 @pytest.mark.parametrize("setting", [None, False, True])
 def test_worker_receives_global_input_policy(tmp_path, monkeypatch, setting):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))

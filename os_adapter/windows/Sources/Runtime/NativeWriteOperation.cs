@@ -30,6 +30,7 @@ namespace ComputerUse.Windows
         readonly Func<bool> sameOwner;
         internal string RevocationReason { get; private set; }
         internal bool DispatchEvidence;
+        internal Action CheckReceiver;
         double slowestProbe;
         internal double ProbeReserve
         {

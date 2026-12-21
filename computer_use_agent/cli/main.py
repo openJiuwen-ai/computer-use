@@ -40,6 +40,7 @@ def parser():
         "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,
         help="Pause desktop dispatch while the user is active (default: disabled).",
     )
+    result.add_argument("--input-mode", choices=("default", "foreground"))
     result.add_argument("--max-iterations", type=int)
     result.add_argument("--debug", action="store_true")
     return result
@@ -145,6 +146,7 @@ async def main(argv=None):
                 "provider": args.provider,
                 "api_base": args.api_base,
                 "allow_global_input": args.allow_global_input,
+                "input_mode": args.input_mode,
                 "check_desktop": args.desktop_check,
                 "pause_on_user_input": args.pause_on_user_input,
                 "max_iterations": args.max_iterations,

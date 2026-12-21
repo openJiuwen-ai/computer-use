@@ -118,20 +118,24 @@ def _app_type(candidate):
 class Computer:
     """Operate the desktop. Read computer.document("compile") to find saved methods or when asked to save one."""
 
-    def __init__(self, *, allow_global_input=True, app_provider=None):
+    def __init__(self, *, allow_global_input=True, input_mode="default", app_provider=None):
         """Create a session. app_provider may return an App subclass for a selector or catalogue identifier.
 
-        On macOS only direct Computer input methods use global events.
+        On macOS and Windows, input_mode="foreground" also directs App and Element
+        input through the system mouse and keyboard. Reads stay independent.
         """
         from .factory import session_controller
 
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
+        if input_mode not in ("default", "foreground"):
+            raise ValueError("input_mode must be 'default' or 'foreground'")
         self._app_provider = app_provider
         self._executor = session_executor()
 
         def create():
             controller = session_controller(allow_global_input=allow_global_input and global_input_allowed())
+            controller.input_mode = input_mode
             # Client construction binds this controller to its owning session executor.
             # pylint: disable-next=protected-access
             controller._executor = self._executor
@@ -1019,15 +1023,12 @@ class App:
     @_on_bound_app
     @synchronous
     async def begin_drag(self, start, *, window=None, timeout=30):
-        """Begin a directed pair in one window. No fallback to global mouse input.
-
-        Directed events do not set system-wide pressed-button state;
-        controls that require that state may not accept this input transport.
-        """
+        """Hold the original window's drag, using the session's configured input mode."""
         return await self._begin_app_drag(start, window=window, timeout=timeout)
 
     async def _begin_app_drag(self, start, *, window=None, timeout=30):
         from computer_use.interaction.app_drag import require_app_drag
+        from computer_use.interaction.global_input import foreground_enabled
 
         from .app_drag import AppDragScope
 
@@ -1037,7 +1038,8 @@ class App:
         port = self._controller.port
         with port.calls.claim(30000) as remaining:
             await port.connect(remaining())
-        require_app_drag(port)
+        if not foreground_enabled(self._controller):
+            require_app_drag(port)
         transport = self._controller.transport
         with transport.retain_session(transport.session_identity):
             scope, point = await AppDragScope.create(self._controller, self, start, window)

@@ -6,7 +6,8 @@ import Foundation
 /// step selects a native contract; it cannot replace the payload or the intent.
 /// Unit-specific parameter validation still runs before any preparation/input.
 struct NativeIntent {
-    static let globalInputKinds = ["click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
+    static let boundInputKinds = ["replace", "focus", "openMenu", "action"]
+    static let globalInputKinds = boundInputKinds + ["click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
@@ -36,7 +37,8 @@ struct NativeIntent {
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
                         "launch", "reopen", "drag_begin", "drag_move", "drag_end"
                     ].contains(kind)),
-            !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
+            !globalInput || !Self.boundInputKinds.contains(kind) || parameters["windowPoint"] is [String: Any],
+            globalInput || !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
         if let marker = parameters.removeValue(forKey: "windowCaptureCatalogue") {
             guard kind == "read", try boolean(marker, label: "windowCaptureCatalogue")

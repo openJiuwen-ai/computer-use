@@ -3,7 +3,7 @@
 import AppKit
 import ApplicationServices
 
-/// A destination retained for one explicit global click. WindowServer still routes the physical events.
+/// A destination retained for one foreground input. WindowServer still routes the physical events.
 @MainActor final class NativeGlobalClickTarget {
     private let application: NSRunningApplication
     private let window: CGWindowID?
@@ -59,15 +59,80 @@ import ApplicationServices
         return AXAccess.elements(root, kAXWindowsAttribute, limit: 256)?.first { BackgroundEvents.nativeWindowID($0) == id }
     }
 
+    private func windowExposure() -> Exposure {
+        guard let window else { return .target }
+        guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else { return .unresolved }
+        if let windowElement, CFEqual(windowElement, focused.element) { return .target }
+        return Exposure(window: window, hit: focused.id)
+    }
+
+    private var focused: Bool {
+        guard let element else { return true }
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        if let current = AXAccess.element(root, kAXFocusedUIElementAttribute), CFEqual(current, element) { return true }
+        return AXAccess.read(element, kAXFocusedAttribute).value as? Bool == true
+    }
+
+    func checkReceiver(requireFocus: Bool = true) throws {
+        guard BackgroundTarget(application).isForeground, windowExposure() == .target,
+              !requireFocus || focused else {
+            throw DriverError("the requested foreground receiver is unavailable", code: .inputUnavailable)
+        }
+    }
+
+    func prepareReceiver(receipt: NativeExecutionReceipt, check: @escaping @MainActor () throws -> Void,
+                         requireFocus: Bool = true) async throws {
+        _ = try await prepare(at: .zero, receipt: receipt, check: check, keyboard: true)
+        if requireFocus, let element, !focused {
+            try check()
+            NativeInputActivity.$stage.withValue(.preparation) {
+                _ = AXMessaging.setAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue,
+                                                  window: window, timeout: 0.15) {
+                    receipt.recordPreparation("focus requested control")
+                }
+            }
+            let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.4)
+            while !focused && ProcessInfo.processInfo.systemUptime < deadline {
+                try check()
+                try await Task.sleep(for: .milliseconds(12))
+            }
+        }
+        try checkReceiver(requireFocus: requireFocus)
+    }
+
+    func perform(_ request: NativeObjectIntent, dispatch: () throws -> Void) throws {
+        guard let element else { throw DriverError("action requires a control", code: .invalidRequest) }
+        var raw: CFArray?
+        guard AXUIElementCopyActionNames(element, &raw) == .success, let actions = raw as? [String] else {
+            throw DriverError("could not read the control's actions", code: .inputUnavailable)
+        }
+        var name = request.value ?? kAXShowMenuAction
+        if request.kind == "openMenu", !actions.contains(name), actions.contains(kAXPressAction),
+           NativeMenuCommandPolicy.hasSubmenu(element) == true {
+            name = kAXPressAction
+        }
+        guard actions.contains(name) else {
+            throw DriverError("the control does not offer the requested action", code: .inputUnavailable)
+        }
+        try checkReceiver(requireFocus: false)
+        try dispatch()
+        let status = AXMessaging.performAction(element, name as CFString, window: window)
+        guard status == .success else {
+            throw DriverError("foreground action returned AX error \(status.rawValue)", code: .inputUnavailable)
+        }
+    }
+
     func prepare(at initial: CGPoint, receipt: NativeExecutionReceipt,
-                 check: @escaping @MainActor () throws -> Void) async throws -> CGPoint {
+                 check: @escaping @MainActor () throws -> Void, keyboard: Bool = false) async throws -> CGPoint {
+        func location() throws -> CGPoint { keyboard ? initial : try point() }
+        func receiver(at point: CGPoint) -> Exposure { keyboard ? windowExposure() : exposure(at: point) }
         try check()
         let target = BackgroundTarget(application)
         try target.validate(input: true)
         let regularWindow = window != nil && application.activationPolicy == .regular
         var at = initial
-        var hit = exposure(at: at)
-        if !regularWindow, hit == .target { return at }
+        var hit = receiver(at: at)
+        if !keyboard, !regularWindow, hit == .target { return at }
         var recovery: ForegroundActivation.Recovery?
         defer { recovery?.stop() }
         if !target.isForeground {
@@ -75,8 +140,8 @@ import ApplicationServices
             _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: receipt.recordCleanupUnknown,
                                                        stage: .preparation)
             receipt.recordPreparation("request target application foreground")
-            at = try point()
-            hit = exposure(at: at)
+            at = try location()
+            hit = receiver(at: at)
         }
         if let window {
             // An exposed document can still spend the first mouse-down selecting itself.
@@ -102,8 +167,8 @@ import ApplicationServices
                             }
                         }
                     }
-                    at = try point()
-                    hit = exposure(at: at)
+                    at = try location()
+                    hit = receiver(at: at)
                 }
             }
         }
@@ -113,24 +178,25 @@ import ApplicationServices
         while true {
             try check()
             let foreground = target.isForeground
-            if hit == .target, foreground || !regularWindow { return at }
+            if hit == .target, foreground || (!keyboard && !regularWindow) { return at }
             if ProcessInfo.processInfo.systemUptime >= deadline {
-                throw DriverError(hit.failure, code: .inputUnavailable)
+                throw DriverError(keyboard ? "the original window did not acquire keyboard focus" : hit.failure,
+                                  code: .inputUnavailable)
             }
             if try recovery?.prepareForeground(
                 started: started, deadline: deadline, application: applicationAX, window: window,
                 validate: {
                     try check()
                     try target.validate(input: true)
-                    _ = try point()
+                    _ = try location()
                     try check()
                 }, record: {
                     receipt.recordPreparation("request target application foreground through accessibility")
                 }) != true {
                 try await Task.sleep(for: .milliseconds(12))
             }
-            at = try point()
-            hit = exposure(at: at)
+            at = try location()
+            hit = receiver(at: at)
         }
     }
 

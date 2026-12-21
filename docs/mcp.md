@@ -104,9 +104,30 @@ SDK 的读取方法会自动打印结果，同时同步返回原对象。在普�
 对象写入可附带相关文字观察，查看 `result.observation`、`observation_status` 和
 `observation_error`。观察失败不抹掉动作回执。需要截图时显式读取，派发回执由调用方结合界面判断。
 
+### 实验性前台输入
+
+在 macOS 或 Windows 上，创建会话时可选择让 App、Element 和视觉定位后的操作使用系统鼠标和键盘。
+
+```python
+from computer_use import Computer
+
+with Computer(input_mode="foreground") as computer:
+    app = computer.app("示例应用")
+    app.read()
+    app.element("搜索框").type_text("示例", replace=True)
+    app.press_key("Return")
+```
+
+- MCP 服务和 DeepAgent 命令行使用 `--input-mode foreground`。DeepAgent 配置文件可设置 `"input_mode": "foreground"`。自定义 MCP 进程时，将参数传给该服务。
+- 输入时按需置前原窗口，按当前窗口位置解析元素和截图点。点击、滚动和拖动会移动系统指针，按键送到当前准备好的接收者。操作完成后不主动归还焦点或移回鼠标。读取、查找、启动和重开应用沿用原行为。
+- `replace=True` 使用全选后输入，空字符串会清空内容。Windows 前台粘贴与 `computer.paste()` 一样会把文本留在系统剪贴板。聚焦、打开菜单和指定的原生动作在目标置前后执行。
+- `allow_global_input=False` 仍会禁止前台输入。驱动不支持或目标无法置前时，操作返回错误。发生部分派发时，先检查目标状态再决定是否继续。
+
+以下定向输入说明适用于默认值 `input_mode="default"`。
+
 ### 后台输入与回执
 
-macOS 和 Windows 的 App 和 Element 优先在后台执行。对象点击、滚动、按键、输入、粘贴和 App 拖动，包括准备和清理，都不会自动改用全局键鼠。即使窗口被完全遮挡，也可以操作具备相应定向能力的控件。应用自身仍可能激活窗口。
+macOS 和 Windows 的 App 和 Element 默认优先在后台执行。对象点击、滚动、按键、输入、粘贴和 App 拖动，包括准备和清理，都不会自动改用全局键鼠。即使窗口被完全遮挡，也可以操作具备相应定向能力的控件。应用自身仍可能激活窗口。
 
 - Windows 的 `app.type_text` 和 `app.press_key` 使用所选窗口的局部接收者。驱动会检查实时焦点、编辑器和本次会话保留的接收者。无法确认目标时，可用 `app.element(...)` 指定控件。使用 `element.type_text(text, replace=True)` 请求整值替换。
 - `app.scroll` 使用来自该窗口的截图点。`element.scroll` 优先使用原控件或所属视口的滚动能力。按页或小数页滚动后核对实际偏移。

@@ -13,9 +13,25 @@ namespace ComputerUse.Windows
 
     internal sealed partial class NativePointer
     {
+        internal INativeForegroundWindow ForegroundWindow { get { return provider as INativeForegroundWindow; } }
+
         internal NativePointerPoint Locate(Dictionary<string, object> target, object pixel, Request r)
         {
             return ((INativeGlobalPointer)provider).Locate(target, pixel, r);
+        }
+
+        internal void PositionCursor(NativePointerPoint point, Request r, List<string> preparation)
+        {
+            var plan = new NativePointerPlan { Points = new[] { point } };
+            provider.RequireIdle(r);
+            plan.Screen = ((INativeGlobalPointer)provider).ScreenFor(plan.Points, r);
+            var move = plan.Move(0);
+            r.Check();
+            if (r.SystemInput.Send("preparation", 1, () => provider.Send(new[] { move })) != 1)
+                throw new Failure("input_unavailable", "system cursor movement failed");
+            r.Effect = true;
+            preparation.Add("move system cursor to requested point");
+            r.Wait(15);
         }
 
         internal object ExecuteGlobal(NativeWriteOperation op, Request r)
@@ -71,6 +87,7 @@ namespace ComputerUse.Windows
                         throw new Failure(submitted == 0 ? "input_unavailable" : "execution_unknown",
                                           "SendInput accepted only " + count + " of " + events.Length + " events");
                 };
+                if (op.CheckReceiver != null) op.CheckReceiver();
                 op.Indicate(start, kind != "scroll", plan.Count, kind == "drag");
                 if (kind == "scroll")
                 {

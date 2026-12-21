@@ -109,7 +109,7 @@ import ApplicationServices
         let target = try NativeTarget(locator["target"])
         try target.requireSession(session)
         guard let scope = target.surface, target.instance != nil else {
-            throw DriverError("window click requires an application target", code: .invalidRequest)
+            throw DriverError("foreground input requires an application target", code: .invalidRequest)
         }
         if let capture = target.capture, target.node == nil {
             let entry = try retainedCapture(target, id: capture)
@@ -118,6 +118,18 @@ import ApplicationServices
             return .init(application: entry.surface.owner, window: entry.mapping.id,
                          windowElement: entry.surface.element, element: nil,
                          point: { try Self.capturedPoint(entry, pixel: position) })
+        }
+        if target.node == nil, target.capture == nil, locator["point"] is NSNull, let instance = target.instance {
+            if target.rootWindow == nil, let menu = try directory.applicationRootScope(
+                instance: instance, root: nil, surface: scope, forInput: true
+            ), menu.kind != .applicationContent {
+                return .init(application: menu.owner, window: nil, windowElement: nil, element: nil,
+                             point: { throw DriverError("pointer input requires a point", code: .invalidRequest) })
+            }
+            let surface = try directory.windowScope(instance: instance, root: target.rootWindow, surface: scope).surface
+            return .init(application: surface.owner, window: surface.native?.mapping.id
+                ?? surface.element.flatMap(BackgroundEvents.nativeWindowID), windowElement: surface.element,
+                element: nil, point: { throw DriverError("pointer input requires a point", code: .invalidRequest) })
         }
         guard locator["point"] is NSNull, target.capture == nil, let node = target.node else {
             throw DriverError("window click requires an original image point or element", code: .invalidRequest)

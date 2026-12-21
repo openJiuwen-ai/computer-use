@@ -282,6 +282,9 @@ namespace ComputerUse.Windows
                 throw new Failure("invalid_request", "desktop key batches require an explicit Computer operation");
             var desktop = RequireGlobalInput();
             provider.RequireIdle(events, r);
+            // A foreground UIA query can run application callbacks. Check clipboard
+            // ownership and the pinned sequence after those callbacks, next to SendInput.
+            if (operation.CheckReceiver != null) operation.CheckReceiver();
             guard();
             events = DesktopKeyBatch.Owned(events, desktop.Held);
             bool priorInput = operation.Dispatched, priorEffect = r.Effect, priorRequestInput = r.Dispatched;
@@ -419,7 +422,7 @@ namespace ComputerUse.Windows
                         finally { trace.Include(result); }
                     }
                 }
-                else if (global && contract.Text &&
+                else if (global && contract.Text && !Equals(operation.Intent["kind"], "replace") &&
                     ((string)Wire.Object(operation.Intent["parameters"])["text"]).Length == 0)
                 {
                     result["confirmation"] = "confirmed";
@@ -456,10 +459,27 @@ namespace ComputerUse.Windows
                             throw new Failure("input_unavailable", "the foreground paste recipient is not ready");
                         var sequence = textProvider.BeginSequence(state, r);
                         NativePaste.SendGlobal(this, clipboard, operation, r, result, preparation,
-                                               () => sequence.Validate(r));
+                                               () =>
+                                               {
+                                                   if (operation.CheckReceiver != null) operation.CheckReceiver();
+                                                   sequence.Validate(r);
+                                               });
                     }
                     else if (contract.Text)
-                        NativeTypedText.Send(this, textProvider, operation, contract, r, result, preparation);
+                    {
+                        bool replace = Equals(operation.Intent["kind"], "replace");
+                        if (replace)
+                        {
+                            SendBatch(operation, NativeKeys.Chord("ctrl+a"), r, result, r.Check);
+                            result["dispatch"] = "partial";
+                        }
+                        if (replace && Equals(Wire.Object(operation.Intent["parameters"])["text"], ""))
+                        {
+                            SendBatch(operation, NativeKeys.Chord("BackSpace"), r, result, r.Check);
+                            result["detail"] = "Select-all and Backspace sent to the foreground control.";
+                        }
+                        else NativeTypedText.Send(this, textProvider, operation, contract, r, result, preparation);
+                    }
                     else
                     {
                         string key = (string)Wire.Object(operation.Intent["parameters"])["key"];

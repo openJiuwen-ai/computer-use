@@ -127,7 +127,9 @@ _PRELOADED_TYPES = _preloaded_types()
 
 
 class Runtime:
-    def __init__(self, send, computer_factory=Computer, *, send_observation=None, send_pipeline=None):
+    def __init__(self, send, computer_factory=Computer, *, send_observation=None, send_pipeline=None,
+                 input_mode="default"):
+        self.input_mode = input_mode
         self.send, self.computer_factory = send, computer_factory
         self.send_observation = send_observation
         self.send_pipeline = send_pipeline
@@ -1441,7 +1443,9 @@ class Runtime:
     def namespace(self):
         if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
             library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
-            computer = Computer(app_provider=library)
+            computer = Computer(app_provider=library, input_mode=self.input_mode)
+        elif self.computer_factory is Computer:
+            computer = Computer(input_mode=self.input_mode)
         else:
             computer = self.computer_factory()
         namespace = dict(
@@ -1665,6 +1669,7 @@ class ConsoleWriter(io.TextIOBase):
 async def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-global-input", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--input-mode", choices=("default", "foreground"), default="default")
     args = parser.parse_args(argv)
     from .worker_transport import worker_connection
 
@@ -1683,7 +1688,7 @@ async def main(argv=None):
     if not args.allow_global_input:
         disable_global_input_for_process()
     runtime = Runtime(
-        messages.send,
+        messages.send, input_mode=args.input_mode,
         send_observation=messages.send_observation,
         send_pipeline=messages.send_pipeline if canonical_pipeline else None,
     )

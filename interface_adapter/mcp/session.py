@@ -78,7 +78,9 @@ def _exec_timeout_ms() -> int:
 
 
 class ExecutionSession:
-    def __init__(self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True):
+    def __init__(
+        self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True, input_mode="default"
+    ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         if timeout_ms is None:
@@ -87,6 +89,7 @@ class ExecutionSession:
         if type(timeout_ms) is not int or timeout_ms < 1:
             raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
+        self.input_mode = input_mode
         self.demo_foreground = demo_foreground
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
         self.preview_stream = None
@@ -484,6 +487,9 @@ class ExecutionSession:
             COMPUTER_USE_WORKER_PROTOCOL=FRAMED_PROTOCOL,
             **{READY_ENV: "1", PIPELINE_TAG_ENV: "1"},
         )
+        worker_args = ("--allow-global-input" if self.allow_global_input else "--no-allow-global-input",)
+        if self.input_mode != "default":
+            worker_args += ("--input-mode", self.input_mode)
         if os.name == "nt":
             from .windows_input import GUARD_ENV, WorkerGuards
             from .windows_worker import WorkerInterpreterOutsideJob, start_windows_worker
@@ -511,7 +517,7 @@ class ExecutionSession:
             try:
                 child, self._reader, self._writer, job, listener = await start_windows_worker(
                     env,
-                    module_args=("--allow-global-input" if self.allow_global_input else "--no-allow-global-input",),
+                    module_args=worker_args,
                     stderr=asyncio.subprocess.PIPE,
                     on_spawned=spawned,
                     timeout=worker.remaining(),
@@ -543,7 +549,7 @@ class ExecutionSession:
                 sys.executable,
                 "-m",
                 "computer_use_mcp.runtime",
-                "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
+                *worker_args,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,

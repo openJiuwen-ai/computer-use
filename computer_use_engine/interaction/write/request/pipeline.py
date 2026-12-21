@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
 from computer_use.interaction.agent.observations import current_observations
+from computer_use.interaction.global_input import foreground_enabled, foreground_write
 from computer_use.interaction.operation import HostOperation
 from computer_use.interaction.query.pipeline import AppScopeReconciliation
 from computer_use.interaction.write.request.model import ActionPlan
@@ -75,6 +76,13 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
             options["forward_current"] = True
 
         async def dispatch(target):
+            if foreground_enabled(self.controller) and request.owner is not None and isinstance(target, Binding):
+                port = self.controller.port
+                if self.borrowed:
+                    return await foreground_write(port, target, intent, plan.remaining)
+                with port.calls.claim(30000) as remaining:
+                    await port.connect(remaining())
+                    return await foreground_write(port, target, intent, remaining)
             if self.borrowed:
                 return await engine.execute_in_call(intent, target, cast("Remaining", plan.remaining), **options)
             return await engine.execute(intent, target, **options)

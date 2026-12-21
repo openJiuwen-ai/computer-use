@@ -44,6 +44,7 @@ class RoutingConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     allow_global_input: bool = True
+    input_mode: str = "default"
     mcp: McpConfig | None = None
     max_iterations: int = 40
     context_window: int = 1_000_000
@@ -53,6 +54,8 @@ class AgentConfig:
     pause_on_user_input: bool = False
 
     def __post_init__(self):
+        if self.input_mode not in ("default", "foreground"):
+            raise ValueError("input_mode must be 'default' or 'foreground'")
         if self.allow_global_input is not True and self.allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
@@ -67,5 +70,6 @@ class AgentConfig:
                 "-m",
                 "computer_use_mcp",
                 "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
+                *(("--input-mode", self.input_mode) if self.input_mode != "default" else ()),
             ),
         )

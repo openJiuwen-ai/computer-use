@@ -199,12 +199,13 @@ def test_agent_defaults_and_explicit_opt_out_reach_mcp():
 def test_mcp_cli_forwards_default_and_explicit_restriction(monkeypatch, arguments, expected):
     received = []
 
-    async def start(*, allow_global_input):
-        received.append(allow_global_input)
+    async def start(*, allow_global_input, input_mode):
+        received.append((allow_global_input, input_mode))
 
     monkeypatch.setattr("computer_use_mcp.server.main", start)
     mcp_cli(arguments)
-    assert received == [expected]
+    mcp_cli([*arguments, "--input-mode", "foreground"])
+    assert received == [(expected, "default"), (expected, "foreground")]
 
 
 def test_mcp_isolated_desktop_drops_legacy_display_settings(monkeypatch):

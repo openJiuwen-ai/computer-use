@@ -167,7 +167,13 @@ namespace ComputerUse.Windows
         bool AdmitCore(string kind, Dictionary<string, object> parameters, bool global)
         {
             bool staged = NativeDragRequest.IsHeld(kind);
-            var value = staged ? new NativeDragRequest(kind, parameters, !global) : null;
+            bool bound = global && kind == "drag_begin" && parameters.ContainsKey("windowPoint");
+            if (bound)
+            {
+                parameters = new Dictionary<string, object>(parameters);
+                parameters.Remove("windowPoint");
+            }
+            var value = staged ? new NativeDragRequest(kind, parameters, !global || bound) : null;
             if (staged && !global && createAppInput == null)
                 throw new Failure("unsupported_operation", "window-directed held input is unavailable");
             if (staged && held != null && (held.Scope == null) != global)

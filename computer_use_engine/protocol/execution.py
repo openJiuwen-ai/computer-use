@@ -372,7 +372,13 @@ def decode_begin(value):
         )
         if (
             not explicit_global_write
-            or intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
+            or (
+                intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
+                and not (
+                    intent["kind"] in ("replace", "focus", "openMenu", "action")
+                    and isinstance(intent["parameters"], dict) and "windowPoint" in intent["parameters"]
+                )
+            )
             or "clickContract" in result
         ):
             raise ValueError("protocol: global scope requires an explicit primitive input")
@@ -419,7 +425,11 @@ def decode_begin(value):
             or target.get("capture") is not None
         ):
             raise ValueError("protocol: window preparation needs an exact window read")
-    if intent["kind"] in ("launch", "reopen", "focus") and parameters:
+    if "global" in result["target"] and "windowPoint" in parameters:
+        locator = decode_point_location_request(parameters["windowPoint"])
+        if locator["target"]["session"] != result["target"]["session"] or locator["target"]["surface"] is None:
+            raise ValueError("protocol: a foreground target requires a window in this session")
+    if intent["kind"] in ("launch", "reopen", "focus") and parameters and "global" not in result["target"]:
         raise ValueError("protocol: this operation intent has no parameters")
     if ("application" in result["target"]) != (intent["kind"] in ("launch", "reopen")):
         raise ValueError("protocol: an application target requires an application lifecycle intent")

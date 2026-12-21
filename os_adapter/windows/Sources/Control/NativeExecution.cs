@@ -28,6 +28,8 @@ namespace ComputerUse.Windows
                                                                         : new string[0])
                     .Concat(pointer != null && pointer.SupportsDesktop ? new[] { "nativeDesktopInput" } : new string[0])
                     .Concat(new[] { "nativeGlobalInputIntentsV1" })
+                    .Concat(SupportsGlobalPointer && pointer.ForegroundWindow != null && desktopKeyboard != null
+                            ? new[] { "nativeForegroundInputV1" } : new string[0])
                     .Concat(desktopKeyboard != null || SupportsGlobalPointer ? new[] { "nativeGlobalInput" } : new string[0])
                     .Concat(desktopKeyboard == null ? new string[0] : new[] { "nativeGlobalInput:key" })
                     .Concat(desktopKeyboard != null && desktopKeyboard.SupportsText ? new[] { "nativeGlobalInput:insert" } : new string[0])
@@ -96,7 +98,13 @@ namespace ComputerUse.Windows
             if (NativeBinding.IsGlobal(target))
             {
                 string kind = (string)intent["kind"];
-                if (heldDrag != null && NativeDragRequest.IsHeld(kind))
+                if (kind != "click" && Wire.Object(intent["parameters"]).ContainsKey("windowPoint"))
+                {
+                    if (!SupportsGlobalPointer || pointer.ForegroundWindow == null || desktopKeyboard == null)
+                        throw new Failure("unsupported_operation", "foreground input is unavailable");
+                    new NativeForegroundInput(intent, target, desktopKeyboard, heldDrag != null);
+                }
+                else if (heldDrag != null && NativeDragRequest.IsHeld(kind))
                     new NativeDragRequest(kind, Wire.Object(intent["parameters"]));
                 else if (SupportsGlobalPointer && kind == "click" && Wire.Object(intent["parameters"]).ContainsKey("windowPoint"))
                     NativeGlobalWindowClick.Resolve(intent, target, pointer);
@@ -538,6 +546,12 @@ namespace ComputerUse.Windows
                 if (kind != "global_input" || !Equals(command["primitiveId"], "global") || (bool)command["foreground"])
                     throw new Failure("invalid_request", "global input has no object contract or foreground preparation");
                 string intent = (string)operation.Intent["kind"];
+                if (intent != "click" && Wire.Object(operation.Intent["parameters"]).ContainsKey("windowPoint"))
+                {
+                    var input = new NativeForegroundInput(operation.Intent, target, desktopKeyboard, heldDrag != null);
+                    return input.Execute(operation, pointer, provider, r,
+                                         inner => Execute(inner, command, r));
+                }
                 if (heldDrag != null && NativeDragRequest.IsHeld(intent))
                 {
                     var receipt = Wire.Object(heldDrag.Execute(intent, Wire.Object(operation.Intent["parameters"]), operation.Original, r));

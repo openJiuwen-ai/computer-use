@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Explicit Computer input, with window-bound click preparation owned by the native write."""
+"""Global input and window-bound foreground input share one native transaction."""
 
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from computer_use.native.transport import encode_target
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
 from computer_use.session.events import action_completed, observations_before_write, publish_cancelled_action
+
+
+def foreground_enabled(controller):
+    """Only explicit session opt-in enables system input for object operations."""
+    return getattr(controller, "input_mode", "default") == "foreground"
 
 
 def point_locator(target):
@@ -66,7 +71,46 @@ def uses_global_primitive(port, request):
     return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
 
 
-async def global_parameters(port, request, remaining):
+def window_locator(target, point=None):
+    return {"target": encode_target(target), "point": None if point is None else {"x": point[0], "y": point[1]}}
+
+
+def require_foreground(port, kind):
+    if not port.policy.allow_global_input:
+        raise local_failure("Foreground input requires global input permission.", "permission_required", kind)
+    capability = "nativeGlobalWindowClickV1" if kind == "click" else "nativeForegroundInputV1"
+    if port.platform not in ("macos", "windows") or capability not in port.capabilities:
+        raise local_failure(
+            "Foreground input requires a compatible macOS or Windows driver.", "unsupported_operation", kind
+        )
+
+
+def foreground_parameters(target, intent):
+    """Preserve the original node or image until the driver has brought the window forward."""
+    args = dict(intent.parameters)
+    args.pop("pointerOnly", None)
+    args.pop("windowCloseControl", None)
+    args.pop("windowCloseControlRecovery", None)
+
+    def endpoint(value):
+        if "element" in value:
+            return {"target": value["element"], "point": None}
+        return {"target": encode_target(target), "point": value}
+
+    if intent.kind == "drag":
+        if "from" in args:
+            start, end = endpoint(args.pop("from")), endpoint(args.pop("to"))
+        else:
+            start = window_locator(target, (args.pop("fromX"), args.pop("fromY")))
+            end = window_locator(target, (args.pop("toX"), args.pop("toY")))
+        return {"windowPoint": start, "windowEnd": end}
+    point = args.pop("at", None)
+    if "x" in args:
+        point = {"x": args.pop("x"), "y": args.pop("y")}
+    return dict(args, windowPoint={"target": encode_target(target), "point": point})
+
+
+async def global_parameters(port, request, remaining, *, foreground=False):
     points = []
     for target in request.points:
         if isinstance(target, tuple):
@@ -80,10 +124,22 @@ async def global_parameters(port, request, remaining):
                     "unsupported_operation",
                     "Computer",
                 )
-            locator = {
-                "target": encode_target(binding), "point": None if point is None else {"x": point[0], "y": point[1]},
-            }
-            return {**request.intent.parameters, "windowPoint": locator}
+            return {**request.intent.parameters, "windowPoint": window_locator(binding, point)}
+        if foreground and not points and binding.surface is not None and request.intent.kind in (
+            "scroll", "drag", "drag_begin"
+        ):
+            require_foreground(port, request.intent.kind)
+            args = dict(request.intent.parameters, windowPoint=window_locator(binding, point))
+            if request.intent.kind == "drag":
+                end = request.points[1]
+                if not isinstance(end, tuple):
+                    last, pixel = point_locator(end)
+                    if last.surface is not None:
+                        args["windowEnd"] = window_locator(last, pixel)
+                        return args
+                    end = await port.locate_point(last, pixel, remaining())
+                args["windowEnd"] = {"x": end[0], "y": end[1]}
+            return args
         points.append(await port.locate_point(binding, point, remaining()))
     return input_parameters(request, points)
 
@@ -115,10 +171,10 @@ def primitive_failure(kind, target, step):
     )
 
 
-def primitive_impact(port, intent, step=None, error=None, *, entered=False, window_click=False):
+def primitive_impact(port, intent, step=None, error=None, *, entered=False, window_target=False):
     """One primitive receipt for both explicit global input and a bound held drag step."""
     route = "global_input" if intent.global_input else "app_drag"
-    address = "window" if window_click or not intent.global_input else "desktop"
+    address = "window" if window_target or not intent.global_input else "desktop"
     actual = asdict(step.impact) if step is not None and step.impact is not None else None
     if actual is not None:
         actual["foreground_changed"] = step.impact.foreground_changed.value
@@ -141,7 +197,7 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
                 "route": route,
                 "declared_global_input": "yes" if intent.global_input else "no",
                 "preparation_potential": None,
-                "foreground_requested": window_click,
+                "foreground_requested": window_target,
                 "preparation_only": False,
                 "preparation": step.preparation if step is not None else None,
                 "dispatch": dispatch,
@@ -174,6 +230,88 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
     return result
 
 
+async def global_receipt(port, scope, intent, remaining):
+    """Keep native input and cleanup progress independent of the caller's observation policy."""
+    window_target = "windowPoint" in intent.parameters
+    step, entered = None, False
+    receipt = None
+    try:
+        async with port.calls.operation(scope, remaining, intent=intent) as operation:
+            timeout = remaining()
+            entered = True
+            step = await port.execute_global(operation.token, scope, intent, timeout)
+            confirmed_noop = (
+                intent.kind in ("insert", "paste")
+                and intent.parameters["text"] == ""
+                and step.dispatch == Dispatch.NOT_DISPATCHED
+                and step.confirmation == Confirmation.CONFIRMED
+            ) or (
+                intent.kind == "drag_end"
+                and step.dispatch == Dispatch.NOT_DISPATCHED
+                and step.confirmation == Confirmation.CONFIRMED
+            )
+            confirmed_noop |= intent.kind == "focus" and step.confirmation == Confirmation.CONFIRMED
+            input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
+            if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
+                raise primitive_failure(intent.kind, "Computer", step)
+            receipt = {
+                "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
+                "detail": step.detail,
+                "target": "Computer",
+                "intent": intent.kind,
+                "impact": primitive_impact(port, intent, step, entered=True, window_target=window_target),
+            }
+    except asyncio.CancelledError as caught:
+        caught.impact = primitive_impact(port, intent, step, caught, entered=entered, window_target=window_target)
+        if receipt is not None:
+            publish_cancelled_action(caught, freeze_result(receipt))
+        raise
+    except BaseException as caught:
+        # Never replay: a lost or partial receipt may already have changed
+        # the desktop. Cleanup errors also retain known dispatch evidence.
+        if isinstance(caught, ComputerUseError):
+            error = caught
+            if step is not None:
+                error.effect = failure(
+                    error.code, error.target, error.detail, step.dispatch, step.preparation, error.effect
+                ).effect
+        else:
+            error = failure(
+                "execution_unknown" if entered else "execution_failed",
+                "Computer",
+                str(caught),
+                step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
+                step.preparation if step is not None else (),
+            )
+        error.impact = primitive_impact(port, intent, step, error, entered=entered, window_target=window_target)
+        if receipt is not None and port.calls.retired:
+            # Finish can fail independently of the completed native unit.
+            error.action_receipt = freeze_result(receipt)
+            error.scope_cleanup = "unknown"
+        # The execution boundary supplies the public-method name for error formatting.
+        # pylint: disable-next=protected-access
+        error._method = intent.kind
+        if error is caught:
+            raise
+        raise error from caught
+    return receipt
+
+
+async def foreground_write(port, target, intent, remaining):
+    require_foreground(port, intent.kind)
+    scope = GlobalTarget(target.session)
+    if intent.kind == "drag_end":
+        args = intent.parameters
+    elif intent.kind == "drag_move":
+        # A held drag owns the desktop. Do not reactivate a window mid-gesture.
+        args = dict(intent.parameters)
+        pixel = (args.pop("x"), args.pop("y")) if "x" in args else None
+        args["x"], args["y"] = await port.locate_point(target, pixel, remaining())
+    else:
+        args = foreground_parameters(target, intent)
+    return await global_receipt(port, scope, Intent(intent.kind, args, global_input=True), remaining)
+
+
 class GlobalInput(Node):
     """Dispatch a screen primitive or use the original window, element, or capture binding."""
 
@@ -200,71 +338,15 @@ class GlobalInput(Node):
 
     async def _primitive(self, request, scope, remaining):
         port = self.controller.port
-        intent = request.intent
-        window_click = False
-        step, entered = None, False
-        receipt = None
         try:
-            parameters = await global_parameters(port, request, remaining)
-            window_click = "windowPoint" in parameters
-            intent = Intent(request.intent.kind, parameters, global_input=True)
-            async with port.calls.operation(scope, remaining, intent=intent) as operation:
-                timeout = remaining()
-                entered = True
-                step = await port.execute_global(operation.token, scope, intent, timeout)
-                confirmed_noop = (
-                    intent.kind in ("insert", "paste")
-                    and intent.parameters["text"] == ""
-                    and step.dispatch == Dispatch.NOT_DISPATCHED
-                    and step.confirmation == Confirmation.CONFIRMED
-                ) or (
-                    intent.kind == "drag_end"
-                    and step.dispatch == Dispatch.NOT_DISPATCHED
-                    and step.confirmation == Confirmation.CONFIRMED
-                )
-                input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
-                if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
-                    raise primitive_failure(intent.kind, "Computer", step)
-                receipt = {
-                    "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
-                    "detail": step.detail,
-                    "target": "Computer",
-                    "intent": intent.kind,
-                    "impact": primitive_impact(port, intent, step, entered=True, window_click=window_click),
-                }
-        except asyncio.CancelledError as caught:
-            caught.impact = primitive_impact(port, intent, step, caught, entered=entered, window_click=window_click)
-            if receipt is not None:
-                publish_cancelled_action(caught, freeze_result(receipt))
+            parameters = await global_parameters(
+                port, request, remaining, foreground=foreground_enabled(self.controller)
+            )
+        except ComputerUseError as error:
+            error.impact = primitive_impact(port, request.intent, error=error)
             raise
-        except BaseException as caught:
-            # Never replay: a lost or partial receipt may already have changed
-            # the desktop. Cleanup errors also retain known dispatch evidence.
-            if isinstance(caught, ComputerUseError):
-                error = caught
-                if step is not None:
-                    error.effect = failure(
-                        error.code, error.target, error.detail, step.dispatch, step.preparation, error.effect
-                    ).effect
-            else:
-                error = failure(
-                    "execution_unknown" if entered else "execution_failed",
-                    "Computer",
-                    str(caught),
-                    step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
-                    step.preparation if step is not None else (),
-                )
-            error.impact = primitive_impact(port, intent, step, error, entered=entered, window_click=window_click)
-            if receipt is not None and port.calls.retired:
-                # Finish can fail independently of the completed native unit.
-                error.action_receipt = freeze_result(receipt)
-                error.scope_cleanup = "unknown"
-            # The execution boundary supplies the public-method name for error formatting.
-            # pylint: disable-next=protected-access
-            error._method = intent.kind
-            if error is caught:
-                raise
-            raise error from caught
+        intent = Intent(request.intent.kind, parameters, global_input=True)
+        receipt = await global_receipt(port, scope, intent, remaining)
         try:
             action_completed(receipt)
             # The global route uses the session-owned result constructor without object routing.

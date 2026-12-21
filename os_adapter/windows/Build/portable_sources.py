@@ -37,6 +37,7 @@ EXPANSIONS = {
     ),
     "NativePointer.cs": (
         "Control/NativeGlobalPointer.cs",
+        "Control/NativeForegroundInput.cs",
         "Control/NativeElementHit.cs",
         "Control/NativeCapturedPointerFrame.cs",
         "Control/NativePointerClickAdmission.cs",
