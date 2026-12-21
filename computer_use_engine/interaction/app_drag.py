@@ -7,7 +7,7 @@ import asyncio
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
-from computer_use.interaction.global_input import global_impact
+from computer_use.interaction.global_input import primitive_impact
 from computer_use.interaction.requests import AppDragInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
@@ -30,14 +30,6 @@ def require_app_drag(port):
         )
 
 
-def app_drag_impact(port, step=None, error=None, *, entered=False):
-    """Reuse receipt effects, while recording the actual directed transport authority."""
-    impact = global_impact(port, step, error, entered=entered)
-    for attempt in impact["attempts"]:
-        attempt.update(route="app_drag", declared_global_input="no")
-    return impact
-
-
 class AppDragInputPipeline(Node):
     """Execute a single held step on its immutable captured window owner."""
 
@@ -54,7 +46,12 @@ class AppDragInputPipeline(Node):
         observations_before_write(self.controller)
         with port.calls.claim(30000) as remaining:
             await port.connect(remaining())
-            require_app_drag(port)
+            try:
+                require_app_drag(port)
+            except ComputerUseError as error:
+                if port.platform == "windows":
+                    error.impact = primitive_impact(port, request.intent, error=error)
+                raise
             return await self._primitive(request, request.target, remaining)
 
     async def _primitive(self, request, scope, remaining):
@@ -64,8 +61,9 @@ class AppDragInputPipeline(Node):
         receipt = None
         try:
             async with port.calls.operation(scope, remaining, intent=intent) as operation:
+                timeout = remaining()
                 entered = True
-                step = await port.execute_app_drag(operation.token, scope, intent, remaining())
+                step = await port.execute_app_drag(operation.token, scope, intent, timeout)
                 confirmed_noop = (
                     intent.kind == "drag_end"
                     and step.dispatch == Dispatch.NOT_DISPATCHED
@@ -91,10 +89,10 @@ class AppDragInputPipeline(Node):
                     "detail": detail,
                     "target": "App.begin_drag",
                     "intent": intent.kind,
-                    "impact": app_drag_impact(port, step, entered=True),
+                    "impact": primitive_impact(port, intent, step, entered=True),
                 }
         except asyncio.CancelledError as caught:
-            caught.impact = app_drag_impact(port, step, caught, entered=entered)
+            caught.impact = primitive_impact(port, intent, step, caught, entered=entered)
             if receipt is not None:
                 publish_cancelled_action(caught, freeze_result(receipt))
             raise
@@ -115,7 +113,7 @@ class AppDragInputPipeline(Node):
                     step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
                     step.preparation if step is not None else (),
                 )
-            error.impact = app_drag_impact(port, step, error, entered=entered)
+            error.impact = primitive_impact(port, intent, step, error, entered=entered)
             if receipt is not None and port.calls.retired:
                 # Finish can fail independently of the completed native unit.
                 error.action_receipt = freeze_result(receipt)

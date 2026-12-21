@@ -52,6 +52,7 @@ from computer_use.interaction.read.app_read.passes.validate_explicit_startup imp
 from computer_use.interaction.read.app_read.startup.pipeline import StartupServiceNode
 from computer_use.native.contracts import ApplicationBinding, Dispatch, Intent
 from computer_use.native.query.directory import (
+    WINDOWS_APPLICATION_LOOKUP,
     applications_query,
     select_or_query_application,
     surfaces_query,
@@ -90,6 +91,22 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             async with services.port.calls.operation(None, call.remaining) as read:
                 yield DirectoryLease(call, read)
 
+        async def collect_pending(pending: PendingApplicationLaunch, read, query, control: Control):
+            try:
+                return await services.directory.collect(read, query, _control=control)
+            except ComputerUseError as error:
+                if "installation" not in query or not _renewable_lookup(error, services):
+                    raise
+                ticket = await _renew_windows_entry(
+                    services, read, pending.session, pending.path, pending.identifier, control,
+                )
+                if ticket == pending.installation:
+                    raise
+                # A startup may already have reached the Shell. Renew only
+                # the observation query. Never dispatch from this branch.
+                query["installation"] = ticket
+                return await services.directory.collect(read, query, _control=control)
+
         async def recover_launch(pending: PendingApplicationLaunch, read, control: Control):
             query = applications_query(
                 installation=pending.installation, capabilities=services.port.connection.capabilities
@@ -97,7 +114,7 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             try:
                 if read.target.session != pending.session:
                     raise failure("stale_target", "The pending startup belongs to an expired session.")
-                catalogue = await services.directory.collect(read, query, _control=control)
+                catalogue = await collect_pending(pending, read, query, control)
             except ComputerUseError as error:
                 # An expired installation must fail this binding, but it can no
                 # longer resolve future name/path lookups after an app update.
@@ -119,7 +136,8 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
             # after a confirmed process exit. The new read's ordinary launch
             # permission and window constraints still apply.
             if application is None or (
-                not application["isRunning"] and catalogue.get("installation") != pending.installation
+                not application["isRunning"]
+                and catalogue.get("installation") != query.get("installation", pending.installation)
             ):
                 raise failure("observation_incomplete", "The previous application startup remains unconfirmed.")
             services.pending_launches.pop(pending.installation)
@@ -208,6 +226,32 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
         )
 
 
+def _renewable_lookup(error, services):
+    if error.code != "stale_target" or error.effect != "none" or error.scope_cleanup is not None:
+        return False
+    return WINDOWS_APPLICATION_LOOKUP in services.port.connection.capabilities
+
+
+async def _renew_windows_entry(services, read, session, path, identifier, control):
+    """Refresh an evicted ticket using the original Shell identity, never a display name."""
+    selector = identifier or path
+    if not selector or session != read.target.session:
+        raise failure("stale_target", "The original installation identity is unavailable in this session.")
+    catalogue = await services.directory.collect(
+        read, {"kind": "applications", "launchSelector": selector}, _control=control,
+    )
+    entry = select_application(catalogue, selector, allow_catalogue_lookup=True)
+    same_catalogue = catalogue["session"] == session and catalogue.get("platform") == "windows"
+    if not same_catalogue or entry["isRunning"]:
+        raise failure("stale_target", "The original Windows installation changed during renewal.")
+    if (
+        (entry.get("path") or "").casefold() != (path or "").casefold()
+        or (entry.get("identifier") or "").casefold() != (identifier or "").casefold()
+    ):
+        raise failure("stale_target", "The original Windows installation changed during renewal.")
+    return entry["id"]
+
+
 class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
     """Dispatch the selected application startup.
 
@@ -233,9 +277,35 @@ class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
         session, installation = value.applications["session"], value.application["id"]
         try:
             try:
-                receipt = await pipeline.run_in_call(
-                    Intent("launch"), ApplicationBinding(session, installation), value.call.remaining, _control=control
-                )
+                try:
+                    receipt = await pipeline.run_in_call(
+                        Intent("launch"),
+                        ApplicationBinding(session, installation),
+                        value.call.remaining,
+                        _control=control,
+                    )
+                except ComputerUseError as error:
+                    if value.applications.get("platform") != "windows" or not _renewable_lookup(error, self.services):
+                        raise
+                    state = pipeline.state
+                    if state.steps or state.in_flight or state.dispatched != Dispatch.NOT_DISPATCHED:
+                        raise
+                    async with self.services.port.calls.operation(None, value.call.remaining) as read:
+                        ticket = await _renew_windows_entry(
+                            self.services, read, session, value.application.get("path"),
+                            value.application.get("identifier"), control,
+                        )
+                    if ticket == installation:
+                        raise
+                    installation = ticket
+                    pipeline = WritePipeline(self.services.port)
+                    self.children = (pipeline.intent, pipeline.main)
+                    receipt = await pipeline.run_in_call(
+                        Intent("launch"),
+                        ApplicationBinding(session, installation),
+                        value.call.remaining,
+                        _control=control,
+                    )
             except BaseException as error:
                 # NativeUnitPipeline marks interrupted in-flight dispatches
                 # unknown. Earlier cancellation needs no pending launch.
@@ -247,13 +317,18 @@ class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
                         candidates += (value.application.get("identifier"),)
                     selectors = tuple(selector for selector in candidates if isinstance(selector, str))
                     self.services.pending_launches[installation] = PendingApplicationLaunch(
-                        session, installation, selectors
+                        session,
+                        installation,
+                        selectors,
+                        value.application.get("path"),
+                        value.application.get("identifier"),
                     )
                 raise
             value.call.receipt.launch = MappingProxyType(
                 {**receipt, "application": MappingProxyType(dict(receipt["application"]))}
             )
-            installation = value.installation if receipt["dispatch"] == Dispatch.DISPATCHED.value else None
+            if value.installation is None or receipt["dispatch"] != Dispatch.DISPATCHED.value:
+                installation = None
             return replace(value, application=value.launch["application"], installation=installation)
         finally:
             self.children = ()

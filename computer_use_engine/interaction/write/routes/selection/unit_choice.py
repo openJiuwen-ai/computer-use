@@ -9,7 +9,11 @@ from dataclasses import replace
 
 from computer_use.interaction.write.routes.policy import preparation_pair_available, route_key
 from computer_use.interaction.write.routes.selection.admission import stage_admission
-from computer_use.interaction.write.routes.selection.impact import global_input_denied, least_disruptive_group
+from computer_use.interaction.write.routes.selection.impact import (
+    background_routes_only,
+    global_input_denied,
+    least_disruptive_group,
+)
 from computer_use.interaction.write.routes.selection.model import CandidateSet, EligibleRoutes, RouteOptions
 from computer_use.native.contracts import UnitCommand
 
@@ -33,20 +37,23 @@ def eligible_unit_routes(value: CandidateSet) -> EligibleRoutes:
             continue
         command = UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver)
         key = route_key(command)
-        if global_input_denied(command, request.policy, facts.platform) or key in attempts.unavailable:
+        if global_input_denied(command, request) or key in attempts.unavailable:
             continue
-        admission = stage_admission(primitive)
+        admission = stage_admission(primitive, facts)
         if admission.ready:
             commands.append(command)
             continue
-        if not preparation_pair_available(command, attempts):
+        if not preparation_pair_available(command, attempts, facts):
             continue
         background = "background" in admission.preparation and key not in attempts.background_unavailable
-        if background and (key, False) not in attempts.prepared:
-            commands.append(replace(command, prepare=True))
-        elif facts.platform != "macos" and (not background):
-            if "foreground" in admission.preparation and (key, True) not in attempts.prepared:
-                commands.append(replace(command, prepare=True, foreground=True))
+        if background:
+            if (key, False) not in attempts.prepared:
+                commands.append(replace(command, prepare=True))
+        elif (
+            "foreground" in admission.preparation and (key, True) not in attempts.prepared
+            and not background_routes_only(request)
+        ):
+            commands.append(replace(command, prepare=True, foreground=True))
     return EligibleRoutes(request, value.primitives, tuple(commands))
 
 

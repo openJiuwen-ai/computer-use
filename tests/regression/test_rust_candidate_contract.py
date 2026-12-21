@@ -93,3 +93,14 @@ def test_windows_ready_text_keys_and_independent_setter_both_keep_their_rank():
 )
 def test_native_action_meaning_preserves_absence_and_ambiguity(platform, role, actions, complete, expected):
     assert action_for_intent(platform, role, actions, complete, "click") == expected
+
+
+@pytest.mark.parametrize("role", [None, "ControlType.Custom", "ControlType.Button", "ControlType.SplitButton"])
+def test_windows_legacy_open_menu_keeps_a_concrete_expansion_method(role):
+    expand = "ExpandCollapse.Expand"
+    assert action_for_intent("windows", role, [expand], False, "openMenu") == expand
+
+
+@pytest.mark.parametrize("role", ["ControlType.TreeItem", "TreeItem"])
+def test_windows_tree_expansion_is_independent_of_opening_a_menu(role):
+    assert action_for_intent("windows", role, ["ExpandCollapse.Expand"], False, "openMenu") is None

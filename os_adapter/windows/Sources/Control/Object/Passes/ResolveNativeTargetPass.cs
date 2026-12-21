@@ -32,8 +32,8 @@ namespace ComputerUse.Windows
                         (string)Wire.Object(operation.Intent["parameters"])["action"] != contract.Action)
                     throw new Failure("invalid_request", "the native action does not match the original intent");
             }
-            else if (unit == "native_text_edit" &&
-                     (kind == "replace" || kind == "insert" && contract.SelectionInsert != null))
+            else if (unit == "native_value_replace" && kind == "replace" ||
+                     unit == "native_text_edit" && contract.SelectionInsert != null && (kind == "replace" || kind == "insert"))
                 text = (string)Wire.Object(operation.Intent["parameters"])["text"];
             else
                 throw new Failure("invalid_request", "the native unit cannot implement this intent");
@@ -42,7 +42,7 @@ namespace ComputerUse.Windows
             // snapshot even when a narrow object query is available.
             var evidence = kind == "action" && unit == "native_action" && provider is INativeExactActionObjectProvider
                                ? NativeObjectEvidenceRequirement.ExactAction
-                           : kind == "replace" && unit == "native_text_edit" &&
+                           : kind == "replace" && unit == "native_value_replace" &&
                                      provider is INativeValueReplacementObjectProvider
                                ? NativeObjectEvidenceRequirement.ValueReplacement
                                : NativeObjectEvidenceRequirement.SemanticSnapshot;

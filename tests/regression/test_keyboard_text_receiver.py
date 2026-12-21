@@ -221,9 +221,10 @@ class WindowsTextStreamPort(TextEvidencePort):
 
     async def inspect(self, operation, target, timeout_ms, **options):
         facts = await super().inspect(operation, target, timeout_ms, **options)
-        # Older UIA drivers need an independent writable TextPattern sample to qualify these keys.
+        # These older offers are tied to the original focused receiver.
         routes = tuple(
-            replace(route, text_route="legacyTextRange") if route.unit in ("key_sequence", "clipboard_paste") else route
+            replace(route, text_route="legacyTextRange", global_input=Knowledge.NO)
+            if route.unit in ("key_sequence", "clipboard_paste") else route
             for route in facts.primitives
         )
         return replace(facts, primitives=routes, input=replace(facts.input, keyboard_surface=self.keyboard_surface))
@@ -248,6 +249,27 @@ async def test_windows_focused_text_range_reuses_the_exact_ready_keyboard_offer(
         ("textReadOnly", True),
         ("textReadOnly", None),
         ("interfaces", ["ValuePatternIdentifiers.Pattern"]),
+        ("focus", None),
+        ("queue", None),
+    ],
+)
+async def test_windows_text_metadata_is_not_a_gate_for_an_existing_addressed_route(field, value):
+    port = WindowsTextStreamPort()
+    if field == "focus":
+        port.focused = value
+    elif field == "queue":
+        port.keyboard_surface = value
+    else:
+        port.declarations[field] = value
+    await Engine(port).execute(Intent("insert", {"text": "X"}), TARGET)
+    assert [c.target for c in port.commands] == [TARGET]
+    assert not port.commands[0].prepare and port.contents == "originalX"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
         ("focus", "other-node"),
         ("queue", "other-surface"),
         ("readiness", "preparable"),
@@ -261,8 +283,6 @@ async def test_windows_text_stream_retains_semantic_and_native_receiver_boundari
         port.keyboard_surface = value
     elif field == "readiness":
         port.key_state = value
-    else:
-        port.declarations[field] = value
     with pytest.raises(ComputerUseError):
         await Engine(port).execute(Intent("insert", {"text": "X"}), TARGET)
     assert port.commands == [] and port.contents == "original"

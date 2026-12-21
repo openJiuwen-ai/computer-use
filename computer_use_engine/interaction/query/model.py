@@ -48,3 +48,4 @@ class FindLease:
     read: OperationLease[Binding]
     selected: Binding | None = None
     tree: ReadSnapshot | None = None
+    menu_nodes: frozenset[str] = frozenset()

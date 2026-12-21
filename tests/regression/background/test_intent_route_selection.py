@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.write.model import ResolutionFrame
+from computer_use.interaction.write.model import AttemptView, ResolutionFrame, ResolutionInput, ResolutionMemory
 from computer_use.interaction.write.resolution.passes.ensure_facts import create as ensure_facts
 from computer_use.interaction.write.routes.policy import Attempts, choose, has_independent_text_route, route_key
 from computer_use.native.contracts import Binding, Channel, ClickOffer, Facts, Intent, Knowledge, Primitive
@@ -136,7 +136,8 @@ def test_scoped_observation_rechecks_missing_evidence_within_original_lease(init
     )
     budget = iter([500, 330])
     spec = SimpleNamespace(intent=Intent("click", {}), target=facts.binding)
-    request = SimpleNamespace(bound=SimpleNamespace(spec=spec, operation="op", remaining=lambda: next(budget)))
+    bound = SimpleNamespace(spec=spec, operation="op", remaining=lambda: next(budget))
+    request = ResolutionInput(bound, AttemptView(), ResolutionMemory())
     frame = ResolutionFrame(request, {"within": ("parent",)})
     if expected is None:
         result = asyncio.run(ensure_facts(native=native)(frame, None))
@@ -151,7 +152,7 @@ def test_scoped_observation_rechecks_missing_evidence_within_original_lease(init
     assert all(call.kwargs == {"within": ("parent",)} for call in native.inspect.await_args_list)
 
 
-def test_windows_click_on_a_combo_keeps_its_ready_uia_action_when_global_input_is_unavailable():
+def test_windows_combo_click_keeps_its_uia_action_with_either_global_policy():
     from computer_use.native.contracts import HostPolicy
 
     facts = button()
@@ -169,17 +170,11 @@ def test_windows_click_on_a_combo_keeps_its_ready_uia_action_when_global_input_i
     )
     facts = replace(facts, platform="windows", native_role="ControlType.ComboBox", primitives=(pointer, expand))
     policy = HostPolicy(allow_global_input=True)
-    assert choose(facts, Intent("click", {}), policy, Attempts()).primitive == pointer
+    assert choose(facts, Intent("click", {}), policy, Attempts()).primitive == expand
     assert choose(facts, Intent("click", {}), HostPolicy(allow_global_input=False), Attempts()).primitive == expand
     fallback = replace(expand, click=replace(expand.click, equivalence="fallbackOnly"))
-    assert (
-        choose(replace(facts, primitives=(fallback, pointer)), Intent("click", {}), policy, Attempts()).primitive.id
-        == pointer.id
-    )
-    assert (
-        choose(replace(facts, primitives=(fallback,)), Intent("click", {}), policy, Attempts()).primitive.id
-        == fallback.id
-    )
+    for offers in ((fallback, pointer), (fallback,)):
+        assert choose(replace(facts, primitives=offers), Intent("click", {}), policy, Attempts()).primitive == fallback
 
 
 @pytest.mark.parametrize("identity,expected", [(Knowledge.UNKNOWN, "blocked_by_modal"), (Knowledge.NO, "stale_target")])
@@ -363,21 +358,43 @@ def test_replace_with_a_ready_value_requires_local_evidence_to_prefer_keyboard(t
     facts = button()
     yes = Knowledge.YES
     value = Primitive("value", "native_value_replace", Channel.OBJECT, yes, yes, global_input=Knowledge.NO)
-    keyboard = Primitive("keyboard", "key_sequence", Channel.KEYBOARD, yes, yes, text_route=typed_route)
+    keyboard = Primitive("keyboard", "key_sequence", Channel.KEYBOARD, yes, yes, text_route=typed_route,
+                         global_input=Knowledge.NO)
     facts = replace(facts, platform="windows", primitives=(keyboard, value))
     intent, attempts, policy = Intent("replace", {"text": "whole field"}), Attempts(), HostPolicy()
     native = SimpleNamespace(inspect=AsyncMock(return_value=facts), policy=policy)
     spec = SimpleNamespace(intent=intent, target=facts.binding)
-    request = SimpleNamespace(bound=SimpleNamespace(spec=spec, operation="op", remaining=lambda: 500), history=attempts)
+    bound = SimpleNamespace(spec=spec, operation="op", remaining=lambda: 500)
+    request = ResolutionInput(bound, AttemptView(), ResolutionMemory())
     frame = asyncio.run(create(native=native)(ResolutionFrame(request, {}), None))
     native.inspect.assert_awaited_once()
     choice = choose(frame.facts, intent, policy, attempts, needs_editing_evidence=frame.needs_editing_evidence)
     assert choice.primitive.id == expected
 
 
+@pytest.mark.parametrize("equivalence", ["elementClick", "fallbackOnly"])
+def test_windows_button_keeps_equivalent_patterns_in_provider_order(equivalence):
+    from computer_use.native.contracts import HostPolicy
+
+    facts = button()
+    actions = tuple(
+        replace(facts.primitives[0], id=method, action=method,
+                click=ClickOffer("windows.uia." + method, "semantic", "object_action", "ready",
+                                 equivalence=equivalence))
+        for method in ("LegacyIAccessible.DoDefaultAction", "Invoke.Invoke")
+    )
+    facts = replace(facts, platform="windows", native_role="ControlType.Button", action_intent_offers=True,
+                    primitives=actions)
+    history, policy, intent = Attempts(), HostPolicy(), Intent("click", {})
+    choice = choose(facts, intent, policy, history)
+    assert choice.primitive == actions[0]
+    history.unavailable.add(route_key(choice))
+    assert choose(facts, intent, policy, history).primitive == actions[1]
+
+
 @pytest.mark.parametrize("modern", [False, True])
 @pytest.mark.parametrize("equivalence", ["elementClick", "fallbackOnly"])
-def test_windows_click_prefers_the_mouse_and_requires_a_supported_background_action(modern, equivalence):
+def test_windows_click_keeps_legacy_physical_requirements_local_to_the_offer(modern, equivalence):
     from computer_use.native.contracts import HostPolicy
 
     facts = button()
@@ -393,12 +410,8 @@ def test_windows_click_prefers_the_mouse_and_requires_a_supported_background_act
     facts = replace(facts, platform="windows", native_role="ControlType.Button",
                     action_intent_offers=modern, primitives=(action, pointer))
     intent = Intent("click", {})
-    background_only = HostPolicy(allow_global_input=False)
-    if modern:
-        assert choose(facts, intent, background_only, Attempts()).primitive == action
-    else:
-        with pytest.raises(ComputerUseError) as caught:
-            choose(facts, intent, background_only, Attempts())
-        assert caught.value.code == "permission_required"
-    allowed = choose(facts, intent, HostPolicy(allow_global_input=True), Attempts())
-    assert allowed.primitive == pointer
+    for allowed in (False, True):
+        policy = HostPolicy(allow_global_input=allowed)
+        # Even a legacy desktop offer cannot veto an independent Win32
+        # object action on the exact same binding.
+        assert choose(facts, intent, policy, Attempts()).primitive == action

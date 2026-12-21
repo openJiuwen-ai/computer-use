@@ -336,7 +336,7 @@ class ScrollPointerQuery(_ScrollRegionQuery):
         if addressed_container:
             region = self.root.node
         if expected_region is not None and region != expected_region:
-            self.fail("input_unavailable", "The original scrolling region changed before the wheel fallback.")
+            self.fail("stale_target", "The original scrolling region changed before the wheel fallback.")
         # A scroll bar has no content viewport; do not interpret its narrow
         # rectangle as a page. It retains the separate native-page route.
         if (

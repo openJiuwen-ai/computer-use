@@ -10,6 +10,7 @@ from computer_use.interaction.read.model import AppObservation
 class WindowSource:
     foreground_read_warning = None
     selected_member = None
+    replaceable_tree_roots = False
 
     @staticmethod
     def claim_layout_recovery(controller, changes, original, member, baseline, directory):

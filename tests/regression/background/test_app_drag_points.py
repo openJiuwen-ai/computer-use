@@ -152,8 +152,10 @@ def transparent_drag_view(drag_view, monkeypatch):
 
 
 @pytest.mark.parametrize("retained", [None, "start", "end"])
-def test_scoped_drag_can_end_in_a_transparent_pixel_of_its_bound_window(transparent_drag_view, retained):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_scoped_drag_can_end_in_a_transparent_pixel_of_its_bound_window(transparent_drag_view, retained, platform):
     app, window, write = transparent_drag_view
+    app._controller.port.platform = platform
     start = app.point((5, 6), window=7) if retained == "start" else (5, 6)
     end = app.point((12, 15), window=7) if retained == "end" else (12, 15)
     app.drag(start, end, window=7)
@@ -162,8 +164,10 @@ def test_scoped_drag_can_end_in_a_transparent_pixel_of_its_bound_window(transpar
     assert dict(request.intent.parameters) == {"fromX": 10, "fromY": 12, "toX": 24, "toY": 30}
 
 
-def test_transparent_release_does_not_admit_a_transparent_press_click_or_wheel(transparent_drag_view):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_transparent_release_does_not_admit_a_transparent_press_click_or_wheel(transparent_drag_view, platform):
     app, _, write = transparent_drag_view
+    app._controller.port.platform = platform
     point = app.point((12, 15), window=7)
     for action in (
         lambda: app.drag(point, (5, 6), window=7),
@@ -177,7 +181,7 @@ def test_transparent_release_does_not_admit_a_transparent_press_click_or_wheel(t
 
 def test_other_platform_keeps_verified_pixels_for_drag_release(transparent_drag_view):
     app, _, write = transparent_drag_view
-    app._controller.port.platform = "windows"
+    app._controller.port.platform = "linux"
     with pytest.raises(ComputerUseError, match="outside confirmed visible window pixels"):
         app.drag((5, 6), (12, 15), window=7)
     write.arun.assert_not_awaited()
@@ -284,3 +288,23 @@ def test_retained_drag_cannot_borrow_an_endpoint_from_a_different_window_view(tr
     with pytest.raises(ComputerUseError, match="same captured window"):
         app.drag(start, end, window=7)
     write.arun.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoints", ["start", "end", "both"])
+def test_scoped_drag_accepts_element_handles_without_reentering_the_public_session(drag_view, endpoints):
+    from computer_use import Element
+
+    app, window = drag_view
+
+    def element(node):
+        field = object.__new__(Element)
+        field._controller, field._owner = app._controller, window
+        field._snapshot = {"binding": Binding("s", "app", "window", "window", node)}
+        return field
+
+    first = element("first") if endpoints in ("start", "both") else (5, 6)
+    last = element("last") if endpoints in ("end", "both") else (12, 15)
+    app.drag(first, last, window=7)
+    request = app._controller.run.await_args.args[0]
+    assert request.owner is window
+    assert request.points == tuple(item._snapshot if isinstance(item, Element) else item for item in (first, last))

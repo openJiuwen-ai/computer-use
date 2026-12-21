@@ -5,7 +5,8 @@
 
 from collections.abc import Sequence
 
-from computer_use.native.contracts import Binding, HostPolicy, Knowledge, UnitCommand
+from computer_use.interaction.write.routes.selection.model import SelectionRequest
+from computer_use.native.contracts import Binding, Knowledge, UnitCommand
 
 
 def requires_global_input(command: UnitCommand) -> bool:
@@ -22,19 +23,36 @@ def requires_global_input(command: UnitCommand) -> bool:
     return offer is not None and offer.delivery == "desktop_pointer"
 
 
-def global_input_denied(command: UnitCommand, policy: HostPolicy | None, platform: str | None = None) -> bool:
-    # This selector belongs only to object execution. Explicit Computer input
-    # has a separate primitive branch, never a privilege on an object candidate.
-    scoped_macos = platform == "macos"
-    return requires_global_input(command) and (scoped_macos or not (policy is not None and policy.allow_global_input))
+def background_routes_only(request: SelectionRequest) -> bool:
+    """Keep desktop input and foreground preparation out of directed object calls."""
+    # App and Element share the non-global input boundary. Explicit
+    # desktop captures still use the host's global-input permission.
+    target = request.facts.binding
+    desktop = request.intent.global_input and isinstance(target, Binding) and target.is_desktop
+    return request.facts.platform in ("macos", "windows") and not desktop
 
 
-def global_input_failure(policy: HostPolicy | None, platform: str):
-    if platform == "macos":
+def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool:
+    policy = request.policy
+    directed = background_routes_only(request)
+    # macOS qualifies legacy raw events at dispatch. A Windows object
+    # operation needs the delivery scope declared before entering the unit.
+    raw = (
+        command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")
+        and command.primitive.click is None and request.intent.kind != "click"
+    )
+    if directed and raw and request.facts.platform == "windows":
+        return command.primitive.global_input != Knowledge.NO
+    return requires_global_input(command) and (directed or policy is None or not policy.allow_global_input)
+
+
+def global_input_failure(request: SelectionRequest):
+    if background_routes_only(request):
+        system = "Windows" if request.facts.platform == "windows" else "macOS"
         return (
             "input_unavailable",
             (
-                "This macOS object operation has no remaining non-global input route. "
+                f"This {system} object operation has no remaining non-global input route. "
                 "Use an explicit Computer input method if global input is intended. "
                 "Check recorded input progress before another action."
             ),

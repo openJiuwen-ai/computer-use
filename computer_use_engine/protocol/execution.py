@@ -12,6 +12,7 @@ from .captures import capture_metadata, decode_capture, decode_stamp
 from .desktop import decode_desktop_observation
 from .directory import _application, app_change, decode_directory
 from .drag import decode_drag_state
+from .input_progress import input_progress, mechanism_family, validate_mechanism, validate_progress
 from .observation.adapters import validate_driver_payload
 from .primitives import required_item
 from .schema import array, boolean, enum, identity, number, obj, string, union, unknown
@@ -131,6 +132,7 @@ current_receiver = obj(
         state=enum("confirmed", "absent", "unavailable", "conflict"),
         node=nullable_id,
         ancestors=array(identity, max=128),
+        source=enum("nativeEditor", "nativeWindow").optional(),
         detail=string().optional(),
     )
 )
@@ -230,7 +232,8 @@ primitive = obj(
         preparationOptions=array(enum(*preparation_modes), max=2).optional(),
         globalInput=knowledge.optional(),
         textRoute=enum("focusedWritableRange", "prepareOriginalEditor", "contextualReplacement").optional(),
-        keyboardEditing=enum("insert", "replace").optional(),
+        mechanismFamily=mechanism_family.optional(),
+        keyboardEditing=enum("insert", "replace", "paste").optional(),
         satisfiesIntent=enum("openMenu").optional(),
         preparationImpact=obj(
             dict(mouse=knowledge, keyboard=knowledge, activation=knowledge, clipboard=knowledge)
@@ -257,6 +260,29 @@ input_impact = obj(
             max=128,
         ),
         foregroundChanged=knowledge,
+        desktopChanges=obj({
+            "keyboardFocus": knowledge, "cursor": knowledge, "targetOrder": knowledge, "clipboard": knowledge,
+            "inputActivity": knowledge, "globalInput": knowledge, "capture": knowledge.optional(),
+            "cursorClip": knowledge.optional(),
+        }).optional(),
+        observations=array(obj({
+            "stage": enum("start", "before", "after", "finish"), "timeMs": number(min=0),
+            "source": enum("desktop"), "foreground": enum("target", "other", "unknown"),
+            "activations": number(integer=True, min=0).nullable(), "focusKnown": boolean(), "activityKnown": boolean(),
+        }), max=4).optional(),
+        revocationReason=string(min=1, max=96).optional(),
+        systemInput=array(obj({
+            "stage": enum("preparation", "input", "cleanup"), "entered": number(integer=True, min=1),
+            "returned": number(integer=True, min=0), "offered": number(integer=True, min=1),
+            "accepted": number(integer=True, min=0), "uncertain": boolean(),
+            "lastError": number(integer=True).nullable(),
+        }), min=1, max=3).optional(),
+        clipboardProgress=array(obj({
+            "phase": enum("publish", "reader", "consumer", "restore"),
+            "status": enum("entered", "published", "available", "changeObserved", "unknown", "notSent",
+                        "notUsed", "restored", "ownershipLost", "failed"),
+            "timeMs": number(min=0), "sequence": number(integer=True, min=1, max=4294967295).nullable(),
+        }), min=1, max=6).optional(),
         clipboardRestoration=enum("notUsed", "restored", "ownershipLost", "failed", "unknown"),
         foregroundRestoration=enum(
             "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
@@ -295,6 +321,7 @@ _begin = obj(
         clickContract=enum("v1", "v2", "v3").optional(),
         intentEvidence=enum("v1").optional(),
         actionIntentOffers=enum("v1").optional(),
+        dispatchEvidence=enum("v1").optional(),
         activityScope=identity.optional(),
     )
 )
@@ -354,6 +381,8 @@ def decode_begin(value):
         target = result["target"]
         if mode != "write" or any(target.get(key) is None for key in ("instance", "rootWindow", "surface")):
             raise ValueError("protocol: an App held drag requires an exact window binding")
+    if "dispatchEvidence" in result and mode != "write":
+        raise ValueError("protocol: dispatch evidence requires a write operation")
     if "intentEvidence" in result:
         if (
             mode != "write"
@@ -492,6 +521,7 @@ _inspect_queries = {
             receiver=receiver.optional(),
             basis=selection_basis.optional(),
             currentReceiver=boolean().optional(),
+            minimum=boolean().optional(),
         )
     ),
     "nodes": obj(
@@ -555,6 +585,11 @@ def decode_inspect_query(value):
         raise ValueError("protocol: Windows launch lookup requires a single application selector")
     if "profile" in result and "includeAccessibility" in result:
         raise ValueError("protocol: surface profile and legacy accessibility flag cannot be combined")
+    if "minimum" in result and (
+        result["minimum"] is not True
+        or any(key in result for key in ("actuator", "receiver", "basis", "currentReceiver"))
+    ):
+        raise ValueError("protocol: invalid original-address inspection")
     if "currentReceiver" in result and (
         result["currentReceiver"] is not True or any(key in result for key in ("actuator", "receiver", "basis"))
     ):
@@ -609,10 +644,10 @@ def validate_primitive_contract(unit, channel, supported, readiness, pending, ac
         raise ValueError("protocol: native unit cannot implement the declared channel")
     if len(set(pending)) != len(pending) or not set(pending) <= set(pending_conditions):
         raise ValueError("protocol: invalid or duplicate native readiness condition")
-    invalid_pending = (
-        True if readiness == "yes" and pending or supported == "yes" and readiness != "yes" and not pending else False
-    )
-    if invalid_pending:
+    # An unknown readiness verdict need not identify a concrete missing
+    # precondition. Admission is local to the addressed mechanism.
+    missing_reason = supported == "yes" and readiness == "no" and not pending
+    if (readiness == "yes" and pending) or missing_reason:
         raise ValueError("protocol: native readiness and pending conditions disagree")
     if (unit == "native_action") != (action is not None):
         raise ValueError("protocol: inconsistent native action declaration")
@@ -630,8 +665,12 @@ def _validate_primitive(p):
         raise ValueError("protocol: menu intent evidence requires an addressed native action")
     if "textRoute" in p:
         validate_text_route(p["textRoute"], p["unit"], p["channel"])
+    if "mechanismFamily" in p:
+        validate_mechanism(p["mechanismFamily"], p["unit"], p["channel"], p.get("globalInput"),
+                           p.get("preparationOptions"), p.get("click"))
     if "keyboardEditing" in p:
-        keyboard_primitive = p["unit"] == "key_sequence" and p["channel"] == "keyboard"
+        unit = "clipboard_paste" if p["keyboardEditing"] == "paste" else "key_sequence"
+        keyboard_primitive = p["unit"] == unit and p["channel"] == "keyboard"
         if not keyboard_primitive or p.get("globalInput") != "no":
             raise ValueError("protocol: keyboard editing evidence requires an addressed keyboard primitive")
     if p["unit"] == "native_selection" and "click" not in p:
@@ -735,6 +774,7 @@ _schemas = {
             clickContract=enum("v1", "v2", "v3").optional(),
             intentEvidence=enum("v1").optional(),
             actionIntentOffers=enum("v1").optional(),
+            dispatchEvidence=enum("v1").optional(),
             appChangeBaseline=app_change.nullable().optional(),
             windowVisibilityPrepared=boolean().optional(),
         )
@@ -755,6 +795,8 @@ _schemas = {
             actionsComplete=boolean().optional(),
             applicationMenu=boolean().optional(),
             unavailableReason=identity.optional(),
+            addressIssue=mechanism_family.optional(),
+            selectionIssue=mechanism_family.optional(),
             within=array(identity, max=16).optional(),
             actuator=actuator.nullable().optional(),
             basis=selection_basis.optional(),
@@ -776,6 +818,7 @@ _schemas = {
             observationIntent=enum("openMenu", "closeWindow").optional(),
             observeWindowLayout=boolean().optional(),
             application=_application.optional(),
+            inputProgress=input_progress.optional(),
             click=click_receipt.optional(),
             impact=input_impact.optional(),
             appChangeInputBaseline=app_change.nullable().optional(),
@@ -806,6 +849,7 @@ _schemas = {
             "kind": enum("applicationReopen"),
             "binding": application_binding,
             "dispatch": enum("notDispatched", "dispatched"),
+            "impact": input_impact.optional(),
         }
     ),
     "prepareObservation": obj(
@@ -996,6 +1040,10 @@ def decode_execution_result(method, value, *, retain_observation=False):
             node, ancestors = current["node"], current["ancestors"]
             if len(set(ancestors)) != len(ancestors) or node in ancestors:
                 raise ValueError("protocol: current receiver ancestry must be a distinct path")
+            if "source" in current:
+                exact = current["state"] == "confirmed" and not ancestors and node == result["binding"]["node"]
+                if not exact:
+                    raise ValueError("protocol: an exact native address must be the original receiver scope")
             if current["state"] == "confirmed":
                 scope = result["binding"]["node"]
                 if (
@@ -1066,10 +1114,15 @@ def decode_execution_result(method, value, *, retain_observation=False):
         impact = result.get("impact")
         if impact is not None and impact["coverage"] == "complete" and impact.get("omittedEffects", 0):
             raise ValueError("protocol: complete input impact cannot omit effects")
-    if method == "finish" and "foregroundPending" in result:
-        if result["foregroundPending"] is not True or result["cleanup"] != "complete":
-            raise ValueError("protocol: a foreground handoff requires successful operation closure")
+    handoff = method == "finish" and "foregroundPending" in result
+    if handoff and (result["foregroundPending"] is not True or result["cleanup"] != "complete"):
+        raise ValueError("protocol: a foreground handoff requires successful operation closure")
     if method == "execute":
+        if "inputProgress" in result:
+            if "click" in result or "global" in result["target"] or "application" in result["target"]:
+                raise ValueError("protocol: keyboard progress requires an addressed input step")
+            validate_progress(result["inputProgress"], result["dispatch"], result["confirmation"], result["cleanup"],
+                              result["retryReason"], result["errorCode"])
         if "click" in result:
             validate_click_receipt(result["click"], result["target"], result["dispatch"], result["cleanup"])
         if result["context"] is not None:

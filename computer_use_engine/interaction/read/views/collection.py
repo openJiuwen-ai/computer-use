@@ -122,9 +122,8 @@ class CollectionPlan:
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]
-        preserve_images = self.related is not None and observation_source(directory["platform"]).preserve_visual_view(
-            self.view
-        )
+        source = observation_source(directory["platform"]) if self.related is not None else None
+        preserve_images = source is not None and source.preserve_visual_view(self.view)
         keys = dict.fromkeys(
             (*(newly_seen if preserve_images else ()), self.principal, *attached, *newly_seen, *presented)
         )
@@ -156,6 +155,12 @@ class CollectionPlan:
         self.order = tuple(
             WindowIdentity.of(permitted[key]) for key in dict.fromkeys((*priority, *keys)) if key in permitted
         )
+        source_window = self.related.original_window if self.related is not None else None
+        source_live = (
+            source_window is not None and source_window.window in permitted
+            and WindowIdentity.of(permitted[source_window.window]) == source_window
+        )
+        check_attached = preserve_images and source_live and not self.strict_window
         for identity in self.order:
             item = permitted[identity.window]
             root = item.get("node")
@@ -163,11 +168,15 @@ class CollectionPlan:
             # A visual catalogue deliberately has no AX root. One attempted
             # read under that evidence does not satisfy a tree obligation when
             # this same lifetime subsequently supplies its accessible root.
-            first_ax_root = (
-                root is not None and identity in self.attempted_tree_roots
-                and self.attempted_tree_roots[identity] is None
+            previous_root = self.attempted_tree_roots.get(identity)
+            first_ax_root = identity in self.attempted_tree_roots and previous_root is None
+            # An isolated Windows worker can lose all its UIA references
+            # while the supervisor retains the exact same window lifetimes.
+            replaced_root = (
+                source is not None and source.replaceable_tree_roots
+                and previous_root is not None and previous_root != root
             )
-            needs_tree_upgrade = first_ax_root and not preserve_images
+            needs_tree_upgrade = root is not None and ((first_ax_root and not preserve_images) or replaced_root)
             if (
                 needs_tree_upgrade and "tree" not in self.captured_components.get(identity, ())
                 and identity not in self.tree_upgrades
@@ -195,6 +204,15 @@ class CollectionPlan:
                 )
                 if needs_both:
                     requested = components("both")
+            # A newly attached dialog needs its own delivered query root.
+            # A visual-only directory may acquire that root during the existing
+            # recheck. Keep the pixels and request only the missing component.
+            new_root = check_attached and root is not None and identity.window in newly_seen
+            if (
+                new_root and not transient_content(item)
+                and interaction_contains(directory, identity.window, source_window.window)
+            ):
+                requested = components("both")
             if identity == self.menu_origin:
                 requested = requested | {"tree"} if identity.window in keys else frozenset({"tree"})
             self.requested[identity] = self.requested.get(identity, frozenset()) | requested

@@ -296,7 +296,7 @@ def test_worker_timeout_preserves_receipt_and_reset_diagnostic_with_full_output(
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_user_stop_keeps_the_notice_and_receipt_with_full_read_output(tmp_path, monkeypatch, explicit):
+def test_client_reset_keeps_the_notice_and_receipt_with_full_read_output(tmp_path, monkeypatch, explicit):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
 
     async def run():
@@ -321,11 +321,11 @@ def test_user_stop_keeps_the_notice_and_receipt_with_full_read_output(tmp_path, 
             while not task.done() and not (session._pending and session._pending["receipts"]):
                 await asyncio.sleep(0.01)
             assert session._pending is not None
-            session._stop_by_user(session._pending["id"])
+            await session.reset()
             result = await task
             assert result["isError"]
             texts = [block["text"] for block in result["content"] if block["type"] == "text"]
-            assert "\n".join(texts).count("Execution stopped by the user (Esc).") == 1
+            assert "\n".join(texts).count("Execution reset requested.") == 1
             assert "Action [dispatched]" in "\n".join(texts)
             assert sum(len(text.encode()) for text in texts) <= OutputBuffer.TEXT_LIMIT
         finally:

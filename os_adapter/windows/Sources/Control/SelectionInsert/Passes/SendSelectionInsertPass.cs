@@ -17,6 +17,11 @@ namespace ComputerUse.Windows
             operation.Dispatched = true;
             result["dispatch"] = "unknown";
             result["retryReason"] = null;
+            var action = Wire.Obj("stage", "input", "device", "element", "transport", "process",
+                                  "mechanism", "EM_REPLACESEL", "state", "possible");
+            result["impact"] = Wire.Obj("coverage", operation.SelectionPreparationStarted ? "partial" : "complete",
+                                        "effects", new[] { action }, "foregroundChanged", "unknown",
+                                        "clipboardRestoration", "notUsed");
             NativeSelectionInsertSendResult sent;
             try
             {
@@ -33,6 +38,7 @@ namespace ComputerUse.Windows
                     "execution_unknown",
                     "native selection-edit call timed out or failed; it may have changed text and was not replayed" +
                         (sent == null || String.IsNullOrEmpty(sent.Detail) ? "." : ": " + sent.Detail));
+            action["state"] = "invoked";
             result["dispatch"] = "dispatched";
             result["confirmation"] = "unavailable";
             result["detail"] =

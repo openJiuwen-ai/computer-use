@@ -31,7 +31,14 @@ def _can_refresh(error):
 
 
 def _combine_impact(first, last):
-    return {**last, "attempts": (*first["attempts"], *last["attempts"])} if last is not None else first
+    if last is None:
+        return first
+    decisions = list(first.get("decisions", ()))
+    for decision in last.get("decisions", ()):
+        if decision.get("attempt") is not None:
+            decision = {**decision, "attempt": len(first["attempts"]) + decision["attempt"]}
+        decisions.append(decision)
+    return {**last, "attempts": (*first["attempts"], *last["attempts"]), "decisions": tuple(decisions)}
 
 
 async def execute_window_close(plan, native, dispatch):

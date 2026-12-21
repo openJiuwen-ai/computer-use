@@ -35,6 +35,7 @@ namespace ComputerUse.Windows
             bool directory = new[]
             {
                 "applications",
+                "windowCatalogue",
                 "surfaces",
                 "capturedText"
             }.Contains(Wire.Str(query, "kind"));

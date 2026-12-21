@@ -69,8 +69,13 @@ namespace ComputerUse.Windows
             internal string Kind;
         }
 
-        internal NativeWindowsPointer(NativeReadStore windows, NativePointerCaptures captures, bool allowGlobalInput = false)
+        readonly Func<Dictionary<string, object>, Request, object> pair;
+        readonly NativeUiaObjects objects;
+        internal NativeWindowsPointer(NativeReadStore windows, NativePointerCaptures captures, bool allowGlobalInput = false,
+                                      Func<Dictionary<string, object>, Request, object> pair = null, NativeUiaObjects objects = null)
         {
+            this.objects = objects;
+            this.pair = pair;
             this.windows = windows;
             globalInputAllowed = allowGlobalInput;
             this.captures = captures;
@@ -166,7 +171,8 @@ namespace ComputerUse.Windows
             bool threadKnown = Native.GetGUIThreadInfo(targetThread, ref gui);
             bool ownedGrab = threadKnown && Native.Inside(handle, gui.Capture);
             Rectangle bounds = Native.Bounds(handle);
-            var currentWindow = new NativeCapturedWindowFrame(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+            var currentWindow = new NativeCapturedWindowFrame(bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                                                               Native.WindowDpi(handle));
             // A window move/resize may be the drag's intended effect. Continue
             // its original absolute path only under that window's actual grab.
             NativeCapturedPointerFrame.RequireWindow(image, frozenWindow, currentWindow, dragging && ownedGrab);

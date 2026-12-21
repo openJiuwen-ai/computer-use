@@ -74,7 +74,7 @@ _schemas = {
             installation=identity.optional(),
             launchSelector=identity.optional(),
             endedApplications=array(identity, max=4096).optional(),
-            nativeProcessNames=array(obj({"application": identity, "name": identity}), max=512).optional(),
+            nativeProcessNames=array(obj({"application": identity.nullable(), "name": identity}), max=512).optional(),
             windowTitle=obj({"title": identity, "complete": boolean()}).optional(),
             **_common,
         )
@@ -165,12 +165,17 @@ def decode_directory(value):
         windows = result["windows"]
         identities = {item["window"]["window"] for item in windows}
         foreground = {item["selector"] for item in windows if item["appIsForeground"] is True}
-        if result["platform"] != "macos" or len(identities) != len(windows) or len(foreground) > 1:
+        if result["platform"] not in ("macos", "windows") or len(identities) != len(windows) or len(foreground) > 1:
             raise ValueError("protocol: invalid visible window catalogue")
+        # Windows retains separate identities for the running application and
+        # each of its windows. The latter is the native input binding.
+        prefix = "application:" if result["platform"] == "windows" else "instance:"
         for item in windows:
             surface = item["window"]
             validate_surface(surface)
-            exact_instance = item["selector"].startswith("instance:") and surface["nativeWindow"]
+            exact_instance = item["selector"].startswith(prefix) and surface["nativeWindow"]
+            if result["platform"] == "windows" and not surface["instance"].startswith("instance:"):
+                raise ValueError("protocol: invalid Windows window identity")
             native_metadata = (
                 exact_instance
                 and not surface["accessibility"]
@@ -225,12 +230,15 @@ def decode_directory(value):
                 raise ValueError("protocol: invalid Windows caption catalogue")
         native_names = result.get("nativeProcessNames")
         if native_names is not None:
-            named = {row["application"] for row in native_names}
+            bound = [row["application"] for row in native_names if row["application"] is not None]
+            if len(bound) < len(native_names) and not result["stopReasons"]:
+                raise ValueError("protocol: unretained Win32 processes require a directory gap")
+            named = set(bound)
             native_candidates = {
                 item["id"] for item in result["applications"] if item["isRunning"] and item.get("windows")
             }
             running_windows = result["platform"] == "windows" and result.get("scope") == "runningWindows"
-            if not running_windows or len(native_names) != len(named) or not named.issubset(native_candidates):
+            if not running_windows or len(bound) != len(named) or not named.issubset(native_candidates):
                 raise ValueError("protocol: invalid Win32 process name catalogue")
         for item in result["applications"]:
             summary = item.get("windowSummary")

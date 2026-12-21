@@ -26,8 +26,7 @@ def test_ready_pointer_preference_respects_platform_and_authority(platform, role
         native_role=role,
         input=InputContext(foreground_surface=TARGET.surface, pointer_hit=TARGET.node, geometry_current=Knowledge.YES),
     )
-    expected = pointer if platform == "windows" else native
-    assert choose(current, CLICK, HostPolicy(), Attempts()).primitive == expected
+    assert choose(current, CLICK, HostPolicy(), Attempts()).primitive == native
     assert choose(current, CLICK, HostPolicy(False), Attempts()).primitive == native
     explicit = Intent("action", {"action": action})
     assert choose(current, explicit, HostPolicy(), Attempts()).primitive == native
