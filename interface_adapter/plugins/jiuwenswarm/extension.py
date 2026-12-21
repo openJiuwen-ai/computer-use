@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Attach SDK tools to the main agent through the host's turn events."""
+"""Provide desktop delegation, settings and preview through WorkSwarm events."""
 
 import asyncio
 from collections.abc import Mapping

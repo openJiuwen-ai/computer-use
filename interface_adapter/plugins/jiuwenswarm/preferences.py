@@ -3,8 +3,7 @@
 from jiuwenswarm.common.config import get_config_raw, update_config
 
 PACKAGE_ID = "openjiuwen.computer-use"
-_FIELDS = ("enabled", "pause_on_user_input")
-DIRECT_APPROVAL = "direct_desktop_require_approval"
+_FIELDS = ("enabled", "pause_on_user_input", "snapshot_keep_last_k")
 
 
 def _legacy(config):
@@ -23,14 +22,12 @@ def preferences():
     config = get_config_raw()
     settings = {key: value for key, value in _legacy(config).items() if key in _FIELDS}
     settings.update(_stored(config))
-    # Desktop and delegated grants never carry over to direct Python calls.
-    settings["require_approval"] = settings.get(DIRECT_APPROVAL) is not False
     if settings.get("enabled") is None:
         settings["enabled"] = True
     return settings
 
 
-def require_enabled() -> dict:
+def require_enabled() -> None:
     """Recheck the switch after waiting for approval or desktop access."""
     try:
         settings = preferences()
@@ -38,12 +35,11 @@ def require_enabled() -> dict:
         raise RuntimeError("Cannot verify Computer Use settings. No desktop action was dispatched.") from exc
     if settings.get("enabled") is not True:
         raise RuntimeError("Computer Use is disabled. No new desktop action was dispatched.")
-    return settings
 
 
 def update_preference(key, value):
     """Save one setting atomically, importing legacy preferences on first write."""
-    if key not in _FIELDS and key != DIRECT_APPROVAL:
+    if key not in _FIELDS:
         raise ValueError(f"Unknown Computer Use preference: {key}")
 
     def update(config):

@@ -94,7 +94,7 @@ class ConversationPreview:
             document = _viewer(await stream.local_url())
             target = RenderTarget(self.session_id, "conversation.panel.right", PACKAGE_ID, _PANEL)
             root = RenderNode("Iframe", {"title": {"zh": "电脑操作", "en": "Computer Use"}, "srcDoc": document})
-            request = UiRenderInput(target, root, open_when=("tool.call:computer_use",))
+            request = UiRenderInput(target, root, open_when=("subagent:cua_agent", "tool.call:cua_repl"))
             result = await asyncio.wait_for(self.ui.render(request, self.session_id), 2)
             if result and result.status is RenderStatus.DELIVERED:
                 self.target = target

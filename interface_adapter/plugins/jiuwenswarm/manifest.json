@@ -3,7 +3,7 @@
   "package_type": "extension",
   "package": {
     "id": "openjiuwen.computer-use",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "domain": "agentserver"
   },
   "display": {
@@ -12,8 +12,8 @@
       "en": "Computer Use"
     },
     "description": {
-      "zh": "让智能体查看并操作桌面应用。",
-      "en": "Let the agent observe and operate desktop applications."
+      "zh": "由电脑操作子智能体查看和操作本机应用。",
+      "en": "Delegate desktop tasks to a Computer Use subagent."
     }
   },
   "extensions": [

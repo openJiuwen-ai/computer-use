@@ -1,23 +1,22 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Bind reversible WorkSwarm tools to the root agent for one turn, including approval resumes."""
+"""Contribute a desktop subagent for one parent turn, including approval resumes."""
 
 import asyncio
 import logging
 from contextlib import AsyncExitStack
 from functools import partial
-from uuid import uuid4
 
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.rail.base import AgentRail
-from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.subagent import SubagentRail
 
-from .approval import DirectComputerUseApproval
+from jiuwenswarm.agents.harness.common.rails.cua_delegation_approval_rail import CuaDelegationApprovalRail
+
+from .agent import build_child
 from .backend import backend_reason
 from .preferences import preferences
 from .preview import ConversationPreview
 from .runtime import ReplRuntime
-from .tool import EXECUTE, RESET, ComputerUseTool, ResetTool
 
 _LOG = logging.getLogger(__name__)
 _NAME = "cua_agent"
@@ -111,7 +110,7 @@ class TurnBindings:
                 await stack.aclose()
                 if isinstance(exc, asyncio.CancelledError):
                     raise
-                _LOG.warning("Could not register direct computer_use tools", exc_info=True)
+                _LOG.warning("Could not register the desktop subagent", exc_info=True)
         try:
             return await next_handler(event)
         except BaseException:
@@ -166,49 +165,29 @@ class TurnBindings:
             "jiuwenswarm_hosted_repl"
         ):
             return False  # Never displace a user-provided tool or child.
-        if any(agent.ability_manager.get(name) is not None for name in (EXECUTE, RESET)):
-            return False
         if enabled and sid not in self.sessions and await asyncio.to_thread(backend_reason):
-            return False
+            enabled = False
         if not enabled and existing is None:
             return False
-        builder = agent.system_prompt_builder
-        tools, rails = [], [guard]
+        language = agent.system_prompt_builder.language or "cn"
+        rails = [guard]
+        if enabled and not agent.find_rails_by_type((CuaDelegationApprovalRail,)):
+            rails.append(CuaDelegationApprovalRail(language))
+        record = await agent.load_plugin_ability(rails=rails)
+        stack.push_async_callback(agent.unload_extension, record)
+        stack.callback(_refresh, agent)
+        if existing is not None:
+            index = children.index(existing)
+            children.pop(index)
+            stack.callback(_reinsert, agent, existing, index)
         if enabled:
-            owner = "computer_use_" + uuid4().hex
             runtime = self.sessions.get(sid)
             if runtime is None or runtime.closing:
                 runtime = self.sessions[sid] = ReplRuntime()
                 runtime.preview = ConversationPreview(sid)
             stack.push_async_callback(runtime.finish_turn)
-            pause = options.get("pause_on_user_input") in (True, "true")
-            tools = [ComputerUseTool(runtime, owner, pause_on_user_input=pause), ResetTool(runtime, owner)]
-            rails.append(DirectComputerUseApproval(builder.language))
-        record = await agent.load_plugin_ability(tools=tools, rails=rails)
-        stack.push_async_callback(agent.unload_extension, record)
-
-        # WorkSwarm 0.2.11 adds either a delegation instruction or an unavailable
-        # message for the built-in desktop child. Suppress that part only.
-        flag = "_cua_agent_enabled"
-        affected = [r for r in agent.find_rails_by_type((SubagentRail,)) if enabled and getattr(r, flag, False)]
-        if existing is not None or affected:
-            stack.callback(_refresh, agent)
-            if existing is not None:
-                index = children.index(existing)
-                children.pop(index)
-                stack.callback(_reinsert, agent, existing, index)
-            for rail in affected:
-                stack.callback(setattr, rail, flag, getattr(rail, flag))
-                setattr(rail, flag, False)
-            _refresh(agent)
-        if enabled:
-            routing = {
-                "en": "Use computer_use directly for desktop tasks. Python variables persist in this conversation.",
-                "cn": "桌面任务直接调用 computer_use。同一对话中可以复用 Python 变量和应用对象。",
-            }
-            section = PromptSection(name="openjiuwen_computer_use", content=routing, priority=80)
-            builder.add_section(section)
-            stack.callback(agent.apply_prompt_builder_to_react_agent)
-            stack.callback(builder.remove_section, section.name)
-            agent.apply_prompt_builder_to_react_agent()
+            child = build_child(runtime, language, options, existing)
+            record = await agent.load_subagent_config(child)
+            stack.push_async_callback(agent.unload_extension, record)
+        _refresh(agent)
         return True

@@ -37,6 +37,8 @@ class Viewer:
         data = message["payload"]
         if data.get("target", {}).get("slot_id") == "conversation.panel.right":
             if data.get("root"):
+                assert "subagent:cua_agent" in data["open_when"]
+                assert data["target"]["session_id"] in ("chat", "other")
                 document = data["root"]["props"]["srcDoc"]
                 url = re.search(r"http://127[.]0[.]0[.]1:\d+/view/[-\w]+", document)[0]
                 self.readers.append(asyncio.create_task(asyncio.to_thread(_frame, url)))
@@ -45,7 +47,7 @@ class Viewer:
         return True
 
 
-async def settings(ui):
+async def settings(ui, *, on_disabled):
     from jiuwenswarm.extensions_v2.webui.models import RenderTarget, UiActionInput
 
     address = RenderTarget(
@@ -58,6 +60,8 @@ async def settings(ui):
         single = current.root.component == "Switch"
         switch = current.root if single else current.root.children[0]
         assert switch.props["checked"] is value
+        if not value:
+            await on_disabled()
         request = UiActionInput(
             "ui.change",
             address,
@@ -71,8 +75,9 @@ async def settings(ui):
         )
 
 
-def parent():
+def parent(*, builtin=True):
     from jiuwenswarm.agents.harness.common.rails.browser_task_prompt_rail import BrowserTaskPromptRail
+    from jiuwenswarm.agents.harness.common.rails.cua_delegation_approval_rail import CuaDelegationApprovalRail
     from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
     from openjiuwen.core.foundation.llm.model import Model
     from openjiuwen.core.single_agent import AgentCard
@@ -95,13 +100,16 @@ def parent():
     other = SubAgentConfig(
         agent_card=AgentCard(name="general", description="other child"), system_prompt="peer", model=model
     )
+    rails = [BrowserTaskPromptRail(cua_agent_enabled=builtin)]
+    if builtin:
+        rails.append(CuaDelegationApprovalRail("cn"))
     return DeepAgent(card).configure(
         DeepAgentConfig(
             model=model,
             card=card,
-            subagents=[old, other],
-            rails=[BrowserTaskPromptRail(cua_agent_enabled=True)],
-            tool_owner_id="test-owner",
+            subagents=[old, other] if builtin else [other],
+            rails=rails,
+            tool_owner_id=uuid4().hex,
             language="cn",
             enable_read_image_multimodal=True,
         )
@@ -140,28 +148,41 @@ async def check(home, package, title):
     await Runner.start()
     Runner.set_extension_bus(bus)
     agent = parent()
-    queue, approvals, outputs = [], [], []
-
-    runtimes = {}
+    standalone = parent(builtin=False)
+    queue, approvals, outputs, replies = [], [], [], []
+    runtimes, registered = {}, []
+    delegated = False
+    desktop_tools = {"cua_repl", "computer_use_reset"}
 
     async def response(messages, tools):
+        nonlocal delegated
         if not tools:
             return {"content": "OK"}
         cards = {tool.name: tool for tool in tools}
-        assert "computer_use_reset" in cards and "class Computer" in cards["computer_use"].description
-        assert "桌面任务直接调用 computer_use" in str(messages)
-        if not queue:
-            outputs.append(str(messages[-1]))
-            if "data:image/" in outputs[-1]:
-                assert await asyncio.wait_for(viewer.readers[-1], 6)
-            return {"content": "Done"}
-        code = queue.pop(0)
-        call = ToolCall(
-            id=uuid4().hex,
-            type="function",
-            name="computer_use" if code else "computer_use_reset",
-            arguments=json.dumps({"code": code} if code else {}),
-        )
+        if "cua_repl" in cards:
+            assert delegated and cards.keys() == desktop_tools, list(cards)
+            assert "class Computer" in cards["cua_repl"].description
+            if not queue:
+                outputs.append(str(messages[-1]))
+                if "data:image/" in outputs[-1]:
+                    assert await asyncio.wait_for(viewer.readers[-1], 6)
+                return {"content": "DELEGATED_RESULT"}
+            code = queue.pop(0)
+            name = "cua_repl" if code else "computer_use_reset"
+            args = {"code": code, "title": "测试桌面"} if code else {}
+        else:
+            assert cards.keys().isdisjoint(desktop_tools | {"computer_use"}), list(cards)
+            assert "task_tool" in cards and "cua_agent" in str(messages)
+            assert "class Computer" not in str(messages)
+            if delegated:
+                replies.append(str(messages[-1]))
+                return {"content": "Done"}
+            (child,) = (spec for spec in current.deep_config.subagents if spec.agent_card.name == "cua_agent")
+            registered[:] = child.tools
+            delegated = True
+            name = "task_tool"
+            args = {"subagent_type": "cua_agent", "task_description": "独立桌面任务"}
+        call = ToolCall(id=uuid4().hex, type="function", name=name, arguments=json.dumps(args))
         return {"content": "", "tool_calls": [call]}
 
     async def invoke(self, messages, **kwargs):
@@ -170,28 +191,71 @@ async def check(home, package, title):
     async def stream(self, messages, **kwargs):
         yield AssistantMessageChunk(**await response(messages, kwargs.get("tools")))
 
-    async def turn(sid, *actions, allow=True):
+    current = agent
+
+    async def turn(sid, *actions, allow=True, host=agent):
+        nonlocal delegated, current
+        current = host
+        delegated = False
+        previous = list(host.deep_config.subagents)
+        start = len(outputs)
+        replies.clear()
         queue[:] = actions
         query = "测试桌面工具"
         for _ in range(4):
             request = None
             inputs = {"query": query, "conversation_id": sid}
-            async for chunk in Runner.run_agent_streaming(agent=agent, inputs=inputs):
+            async for chunk in Runner.run_agent_streaming(agent=host, inputs=inputs):
                 if chunk.type == INTERACTION:
                     request = chunk.payload
             if not request:
                 break
             approvals.append(sid)
-            card = agent.ability_manager.get("computer_use")
-            runtimes[sid] = Runner.resource_mgr.get_tool(card.id).runtime
+            assert "独立桌面任务" in str(request)
+            runtimes[sid] = registered[0].runtime
             query = InteractiveInput()
             query.update(request.id, {"approved": allow, "auto_confirm": allow, "persist_allow": False})
-        assert not request and not queue and not agent.ability_manager.get("computer_use")
+        assert not request and delegated and replies, (request, delegated)
+        assert all(a is b for a, b in zip(host.deep_config.subagents, previous, strict=True))
+        assert all(not host.ability_manager.get(name) for name in desktop_tools)
+        if not allow:
+            assert len(outputs) == start and queue == list(actions)
+            return replies[-1]
+        assert "DELEGATED_RESULT" in replies[-1] and "cua_result" in replies[-1], replies[-1][:600]
+        assert "data:image/" not in replies[-1]
+        assert all(Runner.resource_mgr.get_tool(tool.card.id) is None for tool in registered), "leaked desktop tools"
+        assert not queue and len(outputs) == start + 1
         return outputs[-1]
 
+    async def check_roster(*, custom=False):
+        original = list(agent.deep_config.subagents)
+        called = False
+
+        async def inspect(self, messages, **kwargs):
+            nonlocal called
+            names = [spec.agent_card.name for spec in agent.deep_config.subagents]
+            assert "general" in names
+            if custom:
+                assert agent.deep_config.subagents[0] is original[0]
+            else:
+                assert "cua_agent" not in names
+            assert desktop_tools.isdisjoint(t.name for t in kwargs["tools"])
+            called = True
+            yield AssistantMessageChunk(content="OK")
+
+        inputs = {"query": "其他任务", "conversation_id": "custom" if custom else "disabled"}
+        with patch.object(Model, "stream", inspect):
+            async for chunk in Runner.run_agent_streaming(agent=agent, inputs=inputs):
+                assert chunk.type != INTERACTION
+        assert called and agent.deep_config.subagents == original
+
     try:
-        await settings(ui)
         await agent.ensure_initialized()
+        await standalone.ensure_initialized()
+        await settings(ui, on_disabled=check_roster)
+        stock = agent.deep_config.subagents[0]
+        with patch.object(stock, "factory_kwargs", {}):
+            await check_roster(custom=True)
         with (
             patch.object(Model, "invoke", invoke),
             patch.object(Model, "stream", stream),
@@ -199,8 +263,10 @@ async def check(home, package, title):
         ):
             assert "RESULT42" not in await turn("deny", "print('RESULT'+str(6*7))", allow=False)
             assert "RESULT42" in await turn("chat", "item=6*7", "print('RESULT'+str(item))")
+            assert "FAILED_TEST" in await turn("chat", "raise ValueError('FAILED_TEST')")
+            assert "partial" in replies[-1] and "FAILED_TEST" in replies[-1]
             assert "SAVED 42" in await turn("chat", "print('SAVED', item)")
-            assert "ISOLATED False" in await turn("other", "print('ISOLATED', 'item' in globals())")
+            assert "ISOLATED False" in await turn("other", "print('ISOLATED', 'item' in globals())", host=standalone)
             if title:
                 read = 'app.read(window=row.window_ref,view="both")'
                 assert "data:image/" in await turn(
@@ -226,6 +292,7 @@ async def check(home, package, title):
                         await asyncio.sleep(0.02)
                     await runtime.close_task
     finally:
+        await standalone.aclose()
         await agent.aclose()
         Runner.set_extension_bus(None)
         await manager.shutdown()

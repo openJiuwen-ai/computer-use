@@ -1,4 +1,4 @@
-"""Direct Python and reset tools on the main agent. Preserve the SDK result and images."""
+"""Python and reset tools scoped to the desktop child. Preserve the SDK result and images."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .preferences import require_enabled
 from .runtime import desktop_lane
 from .sdk import sdk_module
 
-EXECUTE = "computer_use"
+EXECUTE = "cua_repl"
 RESET = "computer_use_reset"
 
 
@@ -80,7 +80,7 @@ class ResetTool(Tool):
         yield await self.invoke(inputs, **kwargs)
 
 
-class ComputerUseTool(Tool):
+class CuaReplTool(Tool):
     def __init__(self, runtime, owner: str, *, pause_on_user_input=False):
         super().__init__(_card(owner, EXECUTE))
         self.runtime = runtime
@@ -89,7 +89,7 @@ class ComputerUseTool(Tool):
 
     async def invoke(self, inputs: Any, **kwargs):
         if not isinstance(inputs, dict) or set(inputs).difference({"code", "title"}):
-            return self._error("computer_use expects code and an optional title. No code was executed.")
+            return self._error("cua_repl expects code and an optional title. No code was executed.")
         code, title = inputs.get("code"), inputs.get("title", "")
         if not isinstance(code, str) or not code.strip() or len(code) > 65536:
             return self._error("Invalid code or title. No code was executed.")
