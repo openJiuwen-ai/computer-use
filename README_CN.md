@@ -32,6 +32,32 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 ## 开始使用
 
+### 启动 Jiuwen CUA 悬浮窗
+
+**首次安装**　按 [macOS 构建指南](docs/build-from-source/macos.md)准备工具链，在仓库根目录运行以下命令。
+
+```sh
+uv sync --python 3.12 --no-dev --extra realtime --extra agent
+uv run --python 3.12 --no-sync computer-use-build
+```
+
+**配置百炼**　使用同一个北京业务空间的 ID 和 API Key。若当前终端尚未设置这两个环境变量，可在 macOS 默认的 zsh 中按提示输入。密钥不会回显。
+
+```zsh
+read -r 'DASHSCOPE_WORKSPACE_ID?业务空间 ID > '
+read -rs 'DASHSCOPE_API_KEY?API Key > '
+echo
+export DASHSCOPE_WORKSPACE_ID DASHSCOPE_API_KEY
+```
+
+**日常启动**　在已配置环境变量的终端中，从仓库根目录运行这一行。
+
+```sh
+uv run --python 3.12 --no-sync jiuwen-cua
+```
+
+首次启动会自动编译悬浮窗。输入文字后按 `⌘ Return` 发送，或点麦克风并允许录音。显示“正在听”时，原始语音会实时上传至百炼 Qwen Omni，可能产生费用。默认只观察、未共享画面。[共享窗口与启用桌面操作](docs/realtime.md#jiuwen-cua-悬浮窗)
+
 ### 交给 Agent
 
 将对应文案发送给能修改项目代码、执行命令的编程 Agent：
@@ -55,7 +81,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](docs/realtime.md#jiuwen-cua-悬浮窗) |
+| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#启动-jiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：

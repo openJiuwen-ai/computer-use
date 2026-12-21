@@ -32,6 +32,32 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 ## Get started
 
+### Start the Jiuwen CUA panel
+
+**First-time setup** — Follow the [macOS build guide](docs/build-from-source/macos.en.md) to install the toolchain. Run these commands from the repository root.
+
+```sh
+uv sync --python 3.12 --no-dev --extra realtime --extra agent
+uv run --python 3.12 --no-sync computer-use-build
+```
+
+**Configure Alibaba Cloud Model Studio** — Use the ID and API key from the same Beijing workspace. If the variables are unset in your terminal, enter them at the prompts in zsh, the default macOS shell. The key stays hidden as you type.
+
+```zsh
+read -r 'DASHSCOPE_WORKSPACE_ID?Workspace ID > '
+read -rs 'DASHSCOPE_API_KEY?API key > '
+echo
+export DASHSCOPE_WORKSPACE_ID DASHSCOPE_API_KEY
+```
+
+**Launch** — With both variables set, run this command from the repository root each time you want to open the panel.
+
+```sh
+uv run --python 3.12 --no-sync jiuwen-cua
+```
+
+The first launch compiles the panel automatically. Type a task and press `⌘ Return`, or click the microphone and grant access. While the panel shows “正在听” (Listening), it streams raw audio to Qwen Omni on Model Studio. Charges may apply. The panel starts in observe-only mode with no window shared. [Window sharing and desktop controls (中文)](docs/realtime.md#jiuwen-cua-悬浮窗)
+
 ### For your agent
 
 Send the appropriate prompt to a coding agent that can edit your project and run commands:
@@ -55,7 +81,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel (中文)](docs/realtime.md#jiuwen-cua-悬浮窗) |
+| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#start-the-jiuwen-cua-panel) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
