@@ -193,19 +193,44 @@ namespace ComputerUse.Windows
         bool WaitFresh(Request r)
         {
             // SendInput returns before the application paints. Keep the same
-            // bounded rendering grace used by on-demand capture, then take the
-            // newest published frame.
+            // bounded rendering grace used by on-demand capture, then wait
+            // until the worker confirms a sample taken after that grace.
             Native.SettleRecentInput(r);
+            long baseline;
+            ReadConfirmed(out baseline);
             int deadline = Environment.TickCount + 500;
             while (true)
             {
                 r.Check();
-                long captured;
-                if (ReadPublished(out captured))
+                long confirmed;
+                if (ReadConfirmed(out confirmed) && confirmed > baseline)
                     return true;
                 if (Environment.TickCount - deadline >= 0)
                     return false;
                 r.Wait(5);
+            }
+        }
+
+        bool ReadConfirmed(out long confirmedNs)
+        {
+            confirmedNs = 0;
+            if (!OpenMap())
+                return false;
+            try
+            {
+                using (var view = mappedFile.CreateViewAccessor(0, 256))
+                {
+                    if (view.ReadUInt32(0) != 0x31465543 || (view.ReadUInt32(76) & 1) != 0)
+                        return false;
+                    if (view.ReadUInt64(32) == 0)
+                        return false;
+                    confirmedNs = view.ReadInt64(48);
+                    return confirmedNs > 0;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
             }
         }
 
@@ -224,41 +249,6 @@ namespace ComputerUse.Windows
                     seq = view.ReadUInt64(32);
                     windowId = (long)view.ReadUInt64(64);
                     return seq != 0;
-                }
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-        }
-
-        bool ReadPublished(out long capturedMs)
-        {
-            capturedMs = 0;
-            if (!OpenMap())
-                return false;
-            try
-            {
-                using (var view = mappedFile.CreateViewAccessor(0, 256))
-                {
-                    if (view.ReadUInt32(0) != 0x31465543 || (view.ReadUInt32(76) & 1) != 0)
-                        return false;
-                    ulong seq = view.ReadUInt64(32);
-                    if (seq == 0)
-                        return false;
-                    int slots = (int)view.ReadUInt32(20);
-                    int slotBytes = (int)view.ReadUInt32(112);
-                    if (slots < 2 || slotBytes < 160)
-                        return false;
-                    int index = (int)((seq - 1) % (ulong)slots);
-                    long offset = 256 + (long)index * slotBytes;
-                    using (var slot = mappedFile.CreateViewAccessor(offset, 32))
-                    {
-                        if (slot.ReadUInt64(0) != 2 || slot.ReadUInt64(8) != seq)
-                            return false;
-                        capturedMs = slot.ReadInt64(16) / 1000000;
-                        return capturedMs > 0;
-                    }
                 }
             }
             catch (Exception)

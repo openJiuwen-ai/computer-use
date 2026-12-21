@@ -62,6 +62,7 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
     private var previous: Data?
     private var seq: UInt64 = 0
     private var ended = false
+    private var released = false
     private let slots = 3
     private let slotBytes: Int
     private let stride: Int
@@ -103,39 +104,57 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
         producer.writeHeader(
             kind: crop == nil ? kind : "region", windowID: target.windowID, pid: target.pid, origin: target.origin,
             scale: target.scale, crop: crop)
-        let config = SCStreamConfiguration()
-        config.width = Int(target.pixelSize.width)
-        config.height = Int(target.pixelSize.height)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3
-        config.showsCursor = false
-        config.capturesAudio = false
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        let stream = SCStream(filter: target.filter, configuration: config, delegate: producer)
-        try stream.addStreamOutput(producer, type: .screen, sampleHandlerQueue: producer.queue)
-        producer.stream = stream
-        try await ScreenCaptureReply.start(stream)
-        return producer
+        do {
+            let config = SCStreamConfiguration()
+            config.width = Int(target.pixelSize.width)
+            config.height = Int(target.pixelSize.height)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            config.queueDepth = 3
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            let stream = SCStream(filter: target.filter, configuration: config, delegate: producer)
+            try stream.addStreamOutput(producer, type: .screen, sampleHandlerQueue: producer.queue)
+            producer.stream = stream
+            try await ScreenCaptureReply.start(stream)
+            return producer
+        } catch {
+            await producer.stop()
+            throw error
+        }
     }
 
     func stop() async {
         if let stream { try? await ScreenCaptureReply.stop(stream) }
         stream = nil
+        release()
+    }
+
+    private func release() {
+        var shouldUnmap = false
         queue.sync {
             ended = true
-            mapping.storeBytes(of: UInt32(1), toByteOffset: 76, as: UInt32.self)
+            if !released {
+                mapping.storeBytes(of: UInt32(1), toByteOffset: 76, as: UInt32.self)
+                released = true
+                shouldUnmap = true
+            }
         }
+        guard shouldUnmap else { return }
         munmap(mapping, size)
         close(fd)
         shm_unlink(shmName)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        queue.async { self.mapping.storeBytes(of: UInt32(3), toByteOffset: 76, as: UInt32.self) }
+        queue.async {
+            guard !self.released else { return }
+            self.mapping.storeBytes(of: UInt32(3), toByteOffset: 76, as: UInt32.self)
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !ended, let pixels = sample.imageBuffer,
+        guard type == .screen, !ended, !released, let pixels = sample.imageBuffer,
               CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA
         else { return }
         let sourceWidth = CVPixelBufferGetWidth(pixels)

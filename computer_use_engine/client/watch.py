@@ -3,6 +3,7 @@
 
 """Start one native frame stream and open its local ring."""
 
+import asyncio
 import logging
 import os
 from contextlib import contextmanager
@@ -34,8 +35,11 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
             not isinstance(region, tuple)
             or len(region) != 4
             or any(type(value) is not int for value in region)
+            or any(value < -2147483648 or value > 2147483647 for value in region)
             or region[2] < 1
             or region[3] < 1
+            or region[2] > 32768
+            or region[3] > 32768
         ):
             raise local_failure("region must be (x, y, width, height) in pixels")
         kind = "region"
@@ -46,7 +50,7 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
         raise local_failure("this desktop cannot publish a live frame stream", "unsupported_operation")
     previous = _active.pop(id(controller), None)
     if previous is not None:
-        previous["stream"].close()
+        await _close_stream(controller, previous["stream"])
     name = new_ring_name()
     params = {"action": "start", "kind": kind, "name": name, "fps": fps}
     if selector:
@@ -69,16 +73,55 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
         current = _active.get(id(controller))
         if current is not None and current["stream"] is stream:
             _active.pop(id(controller), None)
-        try:
-            controller._executor.run(
-                lambda: transport.request("frameStream", {"action": "stop"}, {"timeoutMs": 5000})
-            )
-        except Exception:
-            logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
+        _stop_native(controller)
 
     stream = FrameStream(ring, stop)
-    _active[id(controller)] = {"stream": stream, "kind": kind, "selector": selector, "title": title}
+    _active[id(controller)] = {
+        "stream": stream,
+        "kind": kind,
+        "selector": selector,
+        "title": title,
+        "region": region,
+    }
     return stream
+
+
+async def _close_stream(controller, stream):
+    stream._closed = True
+    current = _active.get(id(controller))
+    if current is not None and current["stream"] is stream:
+        _active.pop(id(controller), None)
+    try:
+        await controller.transport.request("frameStream", {"action": "stop"}, {"timeoutMs": 5000})
+    except Exception:
+        logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
+    finally:
+        stream._ring.close()
+
+
+def _stop_native(controller):
+    async def halt():
+        await controller.transport.request("frameStream", {"action": "stop"}, {"timeoutMs": 5000})
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    executor = controller._executor
+    if loop is not None and getattr(executor, "loop", None) is loop:
+        loop.create_task(_halt_native(halt))
+        return
+    try:
+        executor.run(halt)
+    except Exception:
+        logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
+
+
+async def _halt_native(halt):
+    try:
+        await halt()
+    except Exception:
+        logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
 
 
 def stop_watch(controller):
@@ -106,7 +149,7 @@ def _observation_spec(controller, request):
         if identity is None:
             return None
     elif state.selection is not None:
-        identity = getattr(state.selection.root, "window", None)
+        identity = getattr(state.selection.root, "root_window", None)
     title = None
     if identity is not None:
         for item in (state.directory or {}).get("surfaces", ()):
@@ -150,6 +193,13 @@ def _window_capture_spec(controller, target):
 
 def _covers(current, spec):
     """Keep one running stream when it already captures the same desktop or window."""
+    if current.get("region") is not None or spec.get("region") is not None:
+        return (
+            current["kind"] == spec["kind"]
+            and current.get("selector") == spec.get("selector")
+            and current.get("title") == spec.get("title")
+            and current.get("region") == spec.get("region")
+        )
     if current["kind"] == "desktop" or spec["kind"] == "desktop":
         return current["kind"] == spec["kind"] == "desktop"
     if current["selector"] != spec["selector"]:

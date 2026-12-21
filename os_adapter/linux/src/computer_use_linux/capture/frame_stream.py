@@ -20,7 +20,7 @@ class FrameStreamHost:
         self.ring = None
         self.desktop = None
         self.thread = None
-        self.stop = threading.Event()
+        self.stop = None
         self.started = None
 
     def run(self, params):
@@ -43,14 +43,18 @@ class FrameStreamHost:
         region = params.get("region")
         selector = params.get("selector") or ""
         title = params.get("title") or ""
-        self.desktop = X11(lambda xid: None)
+        stop = threading.Event()
+        desktop = X11(lambda xid: None)
         try:
-            image, origin, window_id, pid = self._grab(kind, selector, title, region)
+            image, origin, window_id, pid = self._grab(desktop, kind, selector, title, region)
         except Exception:
-            self.close()
+            try:
+                desktop.d.close()
+            except Exception:
+                logging.getLogger(__name__).debug("frame stream display close failed", exc_info=True)
             raise
         pixels = image.convert("RGBA").tobytes("raw", "BGRA")
-        self.ring = FrameRing.create(
+        ring = FrameRing.create(
             params["name"],
             width=image.width,
             height=image.height,
@@ -59,12 +63,17 @@ class FrameStreamHost:
             pid=pid,
             origin=origin,
         )
-        self.ring.publish(pixels)
-        self.stop.clear()
-        self.thread = threading.Thread(
-            target=self._loop, args=(kind, selector, title, region, fps, image.size), daemon=True
+        ring.publish(pixels)
+        thread = threading.Thread(
+            target=self._loop,
+            args=(stop, ring, desktop, kind, selector, title, region, fps, image.size, origin, window_id, pid),
+            daemon=True,
         )
-        self.thread.start()
+        self.stop = stop
+        self.desktop = desktop
+        self.ring = ring
+        self.thread = thread
+        thread.start()
         self.started = {
             "name": params["name"],
             "kind": kind,
@@ -75,44 +84,52 @@ class FrameStreamHost:
         return dict(self.started)
 
     def close(self):
-        self.stop.set()
-        if self.thread is not None:
-            self.thread.join(timeout=1)
-            self.thread = None
-        if self.ring is not None:
-            self.ring.mark_ended()
-            self.ring.unlink()
-            self.ring = None
-        if self.desktop is not None:
+        stop, thread, ring, desktop = self.stop, self.thread, self.ring, self.desktop
+        started = self.started
+        self.stop = None
+        self.thread = None
+        self.ring = None
+        self.desktop = None
+        self.started = None
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            thread.join(timeout=2)
+            if thread.is_alive():
+                self.stop, self.thread, self.ring, self.desktop, self.started = stop, thread, ring, desktop, started
+                raise Failure("frame stream did not stop", "observation_unavailable")
+        if ring is not None:
+            ring.mark_ended()
+            ring.unlink()
+        if desktop is not None:
             try:
-                self.desktop.d.close()
+                desktop.d.close()
             except Exception:
                 logging.getLogger(__name__).debug("frame stream display close failed", exc_info=True)
-            self.desktop = None
-        self.started = None
 
-    def _loop(self, kind, selector, title, region, fps, size):
+    def _loop(self, stop, ring, desktop, kind, selector, title, region, fps, size, origin, window_id, pid):
         previous = None
         interval = 1 / fps
-        while not self.stop.wait(interval):
+        while not stop.wait(interval):
             try:
-                image, _, _, _ = self._grab(kind, selector, title, region)
+                image, next_origin, next_window, next_pid = self._grab(desktop, kind, selector, title, region)
             except Exception:
                 logging.getLogger(__name__).debug("frame stream capture stopped", exc_info=True)
-                if self.ring is not None:
-                    self.ring.mark_ended(geometry=True)
+                ring.mark_ended(geometry=True)
                 return
-            if image.size != size:
-                if self.ring is not None:
-                    self.ring.mark_ended(geometry=True)
+            if (
+                image.size != size
+                or next_origin != origin
+                or next_window != window_id
+                or next_pid != pid
+            ):
+                ring.mark_ended(geometry=True)
                 return
             pixels = image.convert("RGBA").tobytes("raw", "BGRA")
-            if self.ring is not None:
-                self.ring.publish(pixels, previous=previous)
+            ring.publish(pixels, previous=previous)
             previous = pixels
 
-    def _grab(self, kind, selector, title, region):
-        desktop = self.desktop
+    def _grab(self, desktop, kind, selector, title, region):
         if kind in ("window", "app") or (kind == "region" and (selector or title)):
             window = self._window(desktop, selector, title)
             image = desktop.read_pixels(window["drawable"], window["width"], window["height"])

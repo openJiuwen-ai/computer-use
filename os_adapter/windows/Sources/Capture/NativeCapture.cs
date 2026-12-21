@@ -96,6 +96,8 @@ namespace ComputerUse.Windows
         public object Capture(Dictionary<string, object> target, string kind, int maxDimension, bool visualText, Request r)
         {
             Check(r);
+            Native.SettleRecentInput(r);
+            Check(r);
             double start = Wire.Now;
             if (kind == "window")
             {
@@ -111,12 +113,6 @@ namespace ComputerUse.Windows
                 string livePng = null;
                 NativeCaptureGeometry liveGeometry = null;
                 bool live = !visualText && TryLive("window", window.Handle, maxDimension, r, out livePng, out liveGeometry);
-                if (!live)
-                {
-                    Native.SettleRecentInput(r);
-                    Check(r);
-                    start = Wire.Now;
-                }
                 NativeWindowPixels windowPixels = live ? null : NativeWindowPixels.Read(window, maxDimension, visualText, r, worker);
                 var geometry = live ? liveGeometry : windowPixels.Geometry;
                 string png = live ? livePng : windowPixels.Png;
@@ -150,12 +146,8 @@ namespace ComputerUse.Windows
             string liveDesktop = null;
             NativeCaptureGeometry liveShape = null;
             bool liveDesktopPixels = !visualText && TryLive("desktop", IntPtr.Zero, maxDimension, r, out liveDesktop, out liveShape);
-            if (!liveDesktopPixels)
-            {
-                Native.SettleRecentInput(r);
-                Check(r);
-                start = Wire.Now;
-            }
+            if (liveDesktopPixels && liveShape != null)
+                shape = liveShape;
             string pixels = liveDesktopPixels ? liveDesktop : DesktopPixels(canvas, shape, r);
             if (SystemInformation.VirtualScreen != canvas || !displaysBefore.Select(s => s.Name + ":" + s.Bounds).SequenceEqual(Screen.AllScreens.Select(s => s.DeviceName + ":" + s.Bounds)))
                 throw new Failure("stale_target", "display geometry changed during capture");

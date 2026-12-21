@@ -225,8 +225,8 @@ class NativeExecution:
                 "nativeScrollContentPath",
             ]
         if getattr(backend.desktop, "can_capture", False):
-            self.capabilities += ["nativePointer", "nativeDesktopInput"]
-        if getattr(backend.desktop, "can_capture", False):
+            if getattr(backend.desktop, "can_input", False):
+                self.capabilities += ["nativePointer", "nativeDesktopInput"]
             self.capabilities.append("nativeFrameStreamV1")
             from computer_use_linux.capture.frame_stream import FrameStreamHost
 
