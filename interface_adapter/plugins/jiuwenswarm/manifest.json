@@ -3,7 +3,7 @@
   "package_type": "extension",
   "package": {
     "id": "openjiuwen.computer-use",
-    "version": "0.1.0",
+    "version": "0.3.0",
     "domain": "agentserver"
   },
   "display": {
@@ -26,6 +26,12 @@
   "ui": {
     "apiVersion": 1,
     "items": [
+      {
+        "type": "web.slot.contribution",
+        "slot": "conversation.panel.right",
+        "id": "computer-use.preview",
+        "renderer": {"kind": "webui-tree", "schemaVersion": 1}
+      },
       {
         "type": "web.slot.contribution",
         "slot": "application.settings",

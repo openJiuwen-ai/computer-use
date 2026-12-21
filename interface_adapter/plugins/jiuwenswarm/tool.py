@@ -1,4 +1,4 @@
-"""A single model-facing Python tool, with lossless MCP content conversion."""
+"""Direct Python and reset tools on the main agent. Preserve the SDK result and images."""
 
 from __future__ import annotations
 
@@ -11,19 +11,16 @@ from openjiuwen.core.foundation.tool.mcp.base import McpToolResult, extract_mcp_
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.harness.tools.cua.user_activity import build_default_user_activity_probe
 
+from .preferences import require_enabled
 from .runtime import desktop_lane
+from .sdk import sdk_module
+
+EXECUTE = "computer_use"
+RESET = "computer_use_reset"
 
 
-REPL_DESCRIPTION = (
-    "Run synchronous Python with the preloaded computer, print and print_image. Variables persist "
-    "within this desktop task. Reads automatically display the requested text and images. "
-    "Inspect a returned image before choosing coordinates. After errors, observe before retrying "
-    "actions that may already have executed."
-)
-
-
-def convert_result(result) -> ToolOutput:
-    extracted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name="cua_repl")
+def convert_result(result, name=EXECUTE) -> ToolOutput:
+    extracted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
     data = dict(extracted.data) if isinstance(extracted, McpToolResult) else {"content": extracted}
     data["mcp_meta"] = result.meta or {}
     if result.structuredContent is not None:
@@ -33,42 +30,76 @@ def convert_result(result) -> ToolOutput:
     return ToolOutput(success=not bool(result.isError), data=data, error=error)
 
 
-def repl_card(owner: str) -> ToolCard:
-    """Describe the sole tool on the desktop sub-agent."""
+def _valid_title(title):
+    return isinstance(title, str) and 0 < len(title) <= 200 and bool(title.strip())
+
+
+def _card(owner, name):
+    guide = sdk_module("computer_use_mcp.instructions")
+    if name == RESET:
+        return ToolCard(
+            id=f"{owner}.{name}",
+            name=name,
+            description=guide.RESET_DESCRIPTION,
+            input_params={"type": "object", "properties": {}, "additionalProperties": False},
+            parallel_safe=False,
+            stateless=False,
+            idempotent=True,
+        )
     return ToolCard(
-        id=owner + ".cua_repl", name="cua_repl", description=REPL_DESCRIPTION,
-        input_params={"type": "object", "properties": {
-            "code": {"type": "string", "minLength": 1, "maxLength": 65536},
-            "title": {"type": "string", "maxLength": 200},
-        }, "required": ["code"], "additionalProperties": False},
-        parallel_safe=False, stateless=False, idempotent=False,
+        id=f"{owner}.{name}",
+        name=name,
+        description=guide.DESCRIPTION.replace(guide.EXPERIENCE_HINT, ""),
+        input_params={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 200, "description": guide.TITLE_DESCRIPTION},
+                "code": {"type": "string", "minLength": 1, "maxLength": 65536, "description": guide.CODE_DESCRIPTION},
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+        parallel_safe=False,
+        stateless=False,
+        idempotent=False,
     )
 
 
-class CuaReplTool(Tool):
+class ResetTool(Tool):
+    def __init__(self, runtime, owner):
+        super().__init__(_card(owner, RESET))
+        self.runtime = runtime
+
+    async def invoke(self, inputs, **kwargs):
+        if inputs != {}:
+            return ToolOutput(success=False, data={}, error="computer_use_reset accepts no parameters.")
+        async with desktop_lane().acquire():
+            return convert_result(await self.runtime.reset(), RESET)
+
+    async def stream(self, inputs, **kwargs):
+        yield await self.invoke(inputs, **kwargs)
+
+
+class ComputerUseTool(Tool):
     def __init__(self, runtime, owner: str, *, pause_on_user_input=False):
-        super().__init__(repl_card(owner))
+        super().__init__(_card(owner, EXECUTE))
         self.runtime = runtime
         self.probe = build_default_user_activity_probe() if pause_on_user_input else None
         self.last_input = (0, 0)
-        self.last_failed_code, self.same_failures = None, 0
 
     async def invoke(self, inputs: Any, **kwargs):
         if not isinstance(inputs, dict) or set(inputs).difference({"code", "title"}):
-            return self._error("cua_repl expects code and an optional title. No code was executed.")
+            return self._error("computer_use expects code and an optional title. No code was executed.")
         code, title = inputs.get("code"), inputs.get("title", "")
         if not isinstance(code, str) or not code.strip() or len(code) > 65536:
             return self._error("Invalid code or title. No code was executed.")
-        if not isinstance(title, str) or len(title) > 200:
+        if "title" in inputs and not _valid_title(title):
             return self._error("Invalid code or title. No code was executed.")
-        if code == self.last_failed_code and self.same_failures >= 3:
-            return self._error(
-                "This exact code failed three times. Observe and correct the request; no code was replayed."
-            )
         dispatched = False
         try:
             async with desktop_lane().acquire():
                 await self.wait_for_idle()
+                require_enabled()
                 started = time.monotonic()
                 try:
                     dispatched = True
@@ -78,17 +109,12 @@ class CuaReplTool(Tool):
         except asyncio.CancelledError:
             await asyncio.shield(self.runtime.close())
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - propagate SDK dispatch uncertainty at the host boundary.
             if not dispatched:
                 return self._error(str(error))
             result = self._error(
                 str(error) + " Earlier actions may have executed; observe before continuing. No automatic retry."
             )
-        if not result.success:
-            self.same_failures = self.same_failures + 1 if code == self.last_failed_code else 1
-            self.last_failed_code = code
-        else:
-            self.same_failures, self.last_failed_code = 0, None
         return result
 
     async def wait_for_idle(self):

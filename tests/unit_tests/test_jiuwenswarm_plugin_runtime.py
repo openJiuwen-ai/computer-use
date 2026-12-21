@@ -27,13 +27,92 @@ def test_banner_failure_does_not_block_the_desktop():
     asyncio.run(check())
 
 
-def test_native_cleanup_failure_still_blocks_the_desktop():
+def test_cleanup_failure_is_reported_without_permanently_disabling_other_conversations():
     async def check():
         session = SimpleNamespace(close=AsyncMock(side_effect=OSError("unconfirmed session cleanup")))
         runtime = ReplRuntime(session=session)
         runtime._banner = SimpleNamespace(close=AsyncMock(side_effect=OSError("banner unavailable")))
         with pytest.raises(RuntimeError, match="unconfirmed session cleanup"):
             await runtime.close()
-        assert desktop_lane().blocker == "unconfirmed session cleanup"
+        assert runtime.cleanup_error == "unconfirmed session cleanup"
+        assert desktop_lane().blocker is None
+
+    asyncio.run(check())
+
+
+def test_frozen_launcher_runs_the_packaged_worker(tmp_path):
+    from computer_use_mcp.session import ExecutionSession
+
+    script = tmp_path / "installed plugin worker.py"
+    script.write_text(
+        'import os, runpy\nos.environ["JWS_ENTRY"] = "bundled"\n'
+        'runpy.run_module("computer_use_mcp.runtime", run_name="__main__", alter_sys=True)\n',
+        encoding="utf-8",
+    )
+
+    async def check():
+        session = ExecutionSession(worker_script=str(script), worker_env={"JWS_VALUE": "42"})
+        try:
+            result = await session.execute('import os; print(os.environ["JWS_ENTRY"], os.environ["JWS_VALUE"])')
+            assert "bundled 42" in str(result["content"])
+        finally:
+            await session.close()
+
+    asyncio.run(check())
+
+
+def test_packaged_macos_driver_uses_host_permissions_only_for_bound_worker(monkeypatch, tmp_path):
+    from computer_use import paths
+
+    monkeypatch.setattr(paths.sys, "platform", "darwin")
+    monkeypatch.setattr(paths, "_packaged_driver", None)
+    driver = paths.native_driver(root=tmp_path)
+    paths.bind_packaged_driver(driver["command"], "abc")
+    assert paths.native_driver()["args"] == ["--parent-stdio"]
+    assert paths.native_driver(root=tmp_path) == driver
+    with pytest.raises(RuntimeError):
+        paths.bind_packaged_driver(driver["command"], "different")
+
+
+def test_activity_uses_one_native_uuid_per_turn_and_preserves_the_worker():
+    from uuid import UUID
+
+    async def check():
+        session = SimpleNamespace(
+            execute=AsyncMock(return_value={"content": []}),
+            end_activity_scope=AsyncMock(return_value={}),
+        )
+        runtime = ReplRuntime(session=session)
+        for _ in range(2):
+            await runtime.execute("app.read()")
+            await runtime.execute("field.click()")
+            await runtime.finish_turn()
+        scopes = [call.kwargs["activity_scope"] for call in session.execute.await_args_list]
+        first, second = (call.args[0] for call in session.end_activity_scope.await_args_list)
+        assert str(UUID(first)) == first and str(UUID(second)) == second and first != second
+        assert scopes == [first, first, second, second]
+
+    asyncio.run(check())
+
+
+def test_late_worker_exit_releases_desktop_after_close_timeout():
+    from computer_use_mcp import session as engine
+
+    async def check():
+        old = engine.ExecutionSession()
+        old._exited = exited = asyncio.get_running_loop().create_future()
+        runtime = ReplRuntime(session=old)
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(engine, "CLEANUP_TIMEOUT_SECONDS", 0.05)
+            with pytest.raises(RuntimeError, match="pending"):
+                await runtime.close()
+        lane = desktop_lane()
+        with pytest.raises(RuntimeError, match="pending"):
+            async with lane.acquire():
+                pytest.fail("the old worker is still exiting")
+        exited.set_result(None)
+        await asyncio.sleep(0.01)
+        async with lane.acquire():
+            assert runtime.closing
 
     asyncio.run(check())

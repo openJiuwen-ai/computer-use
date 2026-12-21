@@ -30,6 +30,7 @@ agent = [
 
 [dependency-groups]
 test = [
+    "filelock>=3.25,<4",
     "mcp>=1.30,<2",
     "pytest>=8.3.5",
     "pytest-html>=4.1.1",

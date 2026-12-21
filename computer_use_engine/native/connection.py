@@ -72,6 +72,11 @@ def _now():
     return asyncio.get_running_loop().time() * 1000
 
 
+def _json_integer(value):
+    # JSON true and 1.0 compare equal to 1 but cannot identify picker windows.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _decode_json_line(line):
     def invalid_constant(value):
         raise ValueError("protocol: invalid JSON constant " + value)
@@ -216,16 +221,22 @@ class Connection:
         self._buffer, self._diagnostic, self._next_id = bytearray(), "", 1
         self._traces = {}
         lifetime = 4 if os.environ.get("COMPUTER_USE_LIFETIME_FD") == "4" else -1
-        bundle = sys.platform == "darwin" and default_path is not None and default_path.match("*.app/Contents/MacOS/*")
+        bundle = (
+            sys.platform == "darwin" and default_path is not None
+            and default_path.match("*.app/Contents/MacOS/*") and "--parent-stdio" not in driver.get("args", ())
+        )
         picker_windows = self._picker_windows
         if picker_windows is not None and not bundle:
             raise local_failure(
                 "Window picker setup requires the macOS app bundle.", "unsupported_operation", "connection"
             )
+        provenance = startup_provenance(command)
+        expected = driver.get("sha256") if default_path is not None else None
+        if expected and provenance["driver"]["sha256"] not in (None, expected):
+            raise local_failure("Desktop application changed before launch", "execution_failed", "connection")
         if bundle:
             from computer_use.native.macos_app import start_app
 
-            provenance = startup_provenance(command)
             if picker_windows is not None:
                 # A reconnect has neither this process's filter nor consent to show the picker again.
                 self._picker_windows = ()
@@ -247,7 +258,6 @@ class Connection:
         read_fd = write_fd = -1
         if preview is not None:
             read_fd, write_fd = os.pipe()
-        provenance = startup_provenance(command)
         try:
             env = dict(os.environ)
             if windows:
@@ -426,10 +436,10 @@ class Connection:
                 confirmed = receipt.get("windows")
                 exact = [{"windowID": window, "pid": pid} for window, pid in windows]
                 count = receipt.get("count")
-                ready = receipt.get("status") == "ready" and type(count) is int and count == len(windows)
+                ready = receipt.get("status") == "ready" and _json_integer(count) and count == len(windows)
                 confirmed_windows = ready and self._child is not None and confirmed == exact
                 if not confirmed_windows or any(
-                    (type(item[key]) is not int for item in confirmed for key in ("windowID", "pid"))
+                    (not _json_integer(item[key]) for item in confirmed for key in ("windowID", "pid"))
                 ):
                     reason = receipt.get("reason") or "The driver did not confirm every requested window."
                     raise local_failure(str(reason), "execution_failed", "connection")

@@ -27,6 +27,7 @@ _WINDOWS_CHILD_SESSION = "computer-use-child-session.exe"
 _WINDOWS_FILES = (_WINDOWS_DRIVER, _WINDOWS_CAPTURE, _WINDOWS_CHILD_SESSION, "Interop.NativeUIA.dll")
 # The bundled .NET Framework executables exit before Main at 253 UTF-16 units.
 _WINDOWS_FRAMEWORK_PATH_MAX = 252
+_packaged_driver = None
 
 
 def linux_python():
@@ -257,7 +258,19 @@ def macos_parent_driver_enabled(root: Path) -> bool:
     )
 
 
+def bind_packaged_driver(command, sha256):
+    """Pin a preverified driver in a private SDK instance or dedicated worker."""
+    global _packaged_driver
+    args = ["--parent-stdio"] if sys.platform == "darwin" else []
+    selected = {"command": str(command), "args": args, "sha256": sha256}
+    if _packaged_driver is not None and _packaged_driver != selected:
+        raise RuntimeError("A running SDK cannot switch desktop applications")
+    _packaged_driver = selected
+
+
 def native_driver(platform=None, root=None):
+    if root is None and platform is None and _packaged_driver is not None:
+        return dict(_packaged_driver)
     platform = platform or sys.platform
     check_frozen_windows_bundle = root is None and platform == sys.platform == "win32" and getattr(sys, "frozen", False)
     if check_frozen_windows_bundle and checkout_root() is None:
@@ -279,10 +292,12 @@ def native_driver(platform=None, root=None):
         driver = MACOS_PARENT_DRIVER if macos_parent_driver_enabled(root) else _MACOS_DRIVER
         return {"command": str(root / driver), "args": []}
     if platform == "linux":
-        runtime = Path(os.environ.get("COMPUTER_USE_LINUX_RUNTIME") or root / LINUX_RUNTIME)
+        packaged = os.environ.get("COMPUTER_USE_LINUX_RUNTIME")
+        runtime = Path(packaged or root / LINUX_RUNTIME)
         if (runtime / "__main__.py").is_file():
             # CPython adds the entry directory itself to the import path, including with -I.
-            return {"command": linux_python(), "args": ["-I", str(runtime)]}
+            flags = ["-I", "-B"] if packaged else ["-I"]
+            return {"command": linux_python(), "args": [*flags, str(runtime)]}
         return dict(command=str(root / "os_adapter/linux/.venv/bin/python"), args=["-m", "computer_use_linux"])
     if platform == "win32":
         return dict(command=str(root / _WINDOWS_BUILD / _WINDOWS_DRIVER), args=[])

@@ -1,89 +1,61 @@
-"""Expose the desktop sub-agent and its settings through JiuwenSwarm's extension bus."""
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Attach SDK tools to the main agent through the host's turn events."""
 
 import asyncio
-import logging
-import subprocess
-from pathlib import Path
+from collections.abc import Mapping
+from weakref import finalize
 
 from openjiuwen.core.events import HandlerLevel
-from openjiuwen.core.single_agent import AgentCard
-from openjiuwen.harness.schema.config import SubAgentConfig
 
-from jiuwenswarm.extensions_v2.subagents import SUBAGENT_CONTRIBUTIONS, SubagentContribution
 from jiuwenswarm.extensions_v2.webui.constants import WebUIEvent
-from jiuwenswarm.extensions_v2.webui.models import RenderNode, RenderStatus, UiActionOutput, UiRenderInput
-
-from .backend import backend_reason, load_runtime
-from .preferences import PACKAGE_ID, preferences, update_preference
-from .prompt import (
-    build_cua_app_launch_prompt,
-    build_cua_repl_prompt,
-    build_cua_task_prompt,
-    build_cua_unavailable_prompt,
+from jiuwenswarm.extensions_v2.webui.models import (
+    RenderNode,
+    RenderStatus,
+    UiActionOutput,
+    UiRenderInput,
 )
 
-logger = logging.getLogger(__name__)
+from .backend import backend_reason
+from .permissions import desktop_status
+from .preferences import PACKAGE_ID, preferences, update_preference
+from .sdk import release_imports
+from .turn import TurnBindings
 
 SETTINGS = "computer-use.enabled"
 REASONS = {
+    "accessibility": {
+        "zh": "请在系统设置的「隐私与安全性」中为启动 JiuwenSwarm 的应用开启「辅助功能」。",
+        "en": "Enable Accessibility for the app running JiuwenSwarm in Privacy & Security.",
+    },
+    "screen_capture": {
+        "zh": "请在系统设置的「隐私与安全性」中为启动 JiuwenSwarm 的应用开启「屏幕录制」。",
+        "en": "Enable Screen Recording for the app running JiuwenSwarm in Privacy & Security.",
+    },
+    "desktop_unavailable": {
+        "zh": "请登录并解锁 Windows 桌面，完成系统确认后重新检测。",
+        "en": "Sign in, unlock the Windows desktop, finish any system prompts and recheck.",
+    },
+    "backend_invalid": {
+        "zh": "驱动校验失败，请重新安装「电脑操作」插件。",
+        "en": "Driver verification failed. Reinstall Computer Use.",
+    },
     "backend_missing": {"zh": "没有可用的桌面驱动或桌面会话。", "en": "No desktop driver or session is available."},
     "unsupported_platform": {"zh": "当前平台暂不支持电脑操作。", "en": "Computer Use does not support this platform."},
-    "runtime_restart_required": {"zh": "重启 JiuwenSwarm 后即可使用更新的插件。",
-                                 "en": "Restart JiuwenSwarm to use the updated plugin."},
     "native_build_failed": {"zh": "电脑操作驱动构建失败。", "en": "The desktop driver build failed."},
 }
 
 
-def _positive_int(value, default):
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    if isinstance(value, str) and value.isdecimal() and int(value) > 0:
-        return int(value)
-    return default
-
-
-def _build_subagent(context, options):
-    from computer_use_mcp.instructions import DESCRIPTION
-    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
-    from openjiuwen.harness.rails.multimodal_context_summarizer_rail import MultimodalContextSummarizerRail
-    from openjiuwen.harness.rails.tool_call_resilience_rail import ToolCallResilienceRail
-
-    from .rail import CuaExtensionRail, DesktopProgressRail
-    from .tool import repl_card
-
-    language = context.language
-    policy = (build_cua_app_launch_prompt(language), build_cua_repl_prompt(language), DESCRIPTION)
-    pause = options.get("pause_on_user_input") in (True, "true")
-    keep = _positive_int(options.get("snapshot_keep_last_k"), 3)
-    description = (
-        "Operate and inspect local desktop apps with cua_repl."
-        if language == "en" else "使用 cua_repl 查看和操作本机桌面应用。"
-    )
-    return SubAgentConfig(
-        agent_card=AgentCard(name="cua_agent", description=description),
-        model=context.model,
-        system_prompt="\n\n".join(policy),
-        language=language,
-        max_iterations=_positive_int(options.get("max_iterations"), 100),
-        parallel_tool_calls=False,
-        enable_read_image_multimodal=True,
-        tools=[repl_card("desktop")],
-        rails=[
-            DesktopProgressRail(),
-            CuaExtensionRail(pause_on_user_input=pause),
-            MultimodalContextSummarizerRail(keep),
-            ModelAnomalyDetectionRail(),
-            ToolCallResilienceRail(),
-        ],
-    )
-
-
 class ComputerUseExtension:
-    """One installation contributes settings and session-local desktop delegation."""
+    def __init__(self):
+        self.bindings = TurnBindings()
 
     def register(self, registrar):
-        load_runtime()
-        registrar.register_event_handler(SUBAGENT_CONTRIBUTIONS, self.collect, {}, HandlerLevel.USER)
+        bindings = self.bindings
+        finalize(self, release_imports).atexit = False
+        finalize(self, bindings.unregister).atexit = False
+        registrar.register_event_handler("session.end", bindings.end, {}, HandlerLevel.USER)
+        registrar.register_event_handler("turn.start", bindings.start, {}, HandlerLevel.USER)
+        registrar.register_event_handler("turn.complete", bindings.complete, {}, HandlerLevel.USER)
         target = {
             "target.slot_id": "application.settings",
             "target.instance_key": SETTINGS,
@@ -91,81 +63,52 @@ class ComputerUseExtension:
         }
         registrar.register_event_handler(WebUIEvent.READY.value, self.settings, target, HandlerLevel.USER)
         registrar.register_event_handler(WebUIEvent.CHANGE.value, self.settings, target, HandlerLevel.USER)
+        registrar.register_event_handler(WebUIEvent.CLICK.value, self.settings, target, HandlerLevel.USER)
 
-    async def collect(self, event, ops, next_handler):
-        contributions = await next_handler(event)
-        options = preferences()
-        if options.get("enabled") is not True:
-            return contributions
-        context = event.event_input
-        from openjiuwen.harness.image_modality_probe import get_cached_image_support
-
-        reason = await asyncio.to_thread(backend_reason)
-        missing_vision = context.model is None or get_cached_image_support(context.model) is False
-        revision = (type(self), context.language, context.browser_available, reason, missing_vision, repr(options))
-        if reason or missing_vision:
-            return (*contributions, SubagentContribution(
-                PACKAGE_ID,
-                revision,
-                None,
-                guidance=build_cua_unavailable_prompt(context.language, backend_available=not reason),
-            ))
-        from .approval import CuaDelegationApprovalRail
-
-        return (*contributions, SubagentContribution(
-            PACKAGE_ID,
-            revision,
-            _build_subagent(context, options),
-            parent_rail=CuaDelegationApprovalRail(context.language),
-            guidance=build_cua_task_prompt(context.language, browser_available=context.browser_available),
-            synchronous=True,
-            managed_cancellation=True,
-        ))
-
-    @staticmethod
-    async def settings(event, ops, next_handler):
+    async def settings(self, event, ops, next_handler):
         receipt = await next_handler(event)
         if not receipt.accepted:
             return receipt
         request = event.event_input
         reason = await asyncio.to_thread(backend_reason)
-        if request.event_type == WebUIEvent.CHANGE.value and not reason:
-            value = request.payload.get("checked")
+        if request.event_type == WebUIEvent.CHANGE.value:
+            data = request.payload.get("data")
+            value = data.get("checked") if isinstance(data, Mapping) else None
             if not isinstance(value, bool):
                 return UiActionOutput(accepted=False, status="invalid_payload")
+            if value and reason:
+                return UiActionOutput(accepted=False, status="unavailable")
             await asyncio.to_thread(update_preference, "enabled", value)
-            if value:
-                try:
-                    await asyncio.to_thread(_show_permissions)
-                except (ImportError, LookupError, OSError, ValueError, subprocess.SubprocessError):
-                    logger.warning("Could not open the desktop permissions guide", exc_info=True)
+            if not value:
+                await self.bindings.disable()
+        enabled = preferences().get("enabled") is True
+        hint = reason or (await asyncio.to_thread(desktop_status) if enabled else None)
         root = RenderNode(
             "Switch",
-            {"checked": preferences().get("enabled") is True, "disabled": bool(reason),
-             "ariaLabel": {"zh": "电脑操作", "en": "Computer Use"}},
+            {
+                "checked": enabled,
+                "disabled": bool(reason) and not enabled,
+                "ariaLabel": {"zh": "启用电脑操作", "en": "Enable Computer Use"},
+            },
             events={"ui.change": {"id": "toggle"}},
         )
-        if reason:
-            label = REASONS.get(reason, REASONS["backend_missing"])
+        if hint:
+            label = REASONS.get(hint, REASONS["backend_missing"])
             root = RenderNode(
-                "Box", {"direction": "column", "gap": "sm"},
-                children=(root, RenderNode("Text", {"value": label, "type": "secondary"})),
+                "Box",
+                {"direction": "column", "gap": "sm"},
+                children=(
+                    root,
+                    RenderNode("Text", {"value": label, "type": "secondary"}),
+                    RenderNode(
+                        "Button", {"value": {"zh": "重新检测", "en": "Recheck"}}, events={"ui.click": {"id": "recheck"}}
+                    ),
+                ),
             )
         output = await ops.ui.render(UiRenderInput(target=request.target, root=root))
         if output.status is not RenderStatus.DELIVERED:
             return UiActionOutput(accepted=False, status="render_failed")
         return receipt
-
-
-def _show_permissions():
-    """Show the existing native onboarding when the capability is enabled."""
-    import sys
-
-    if sys.platform == "darwin":
-        from computer_use.native.macos_app import open_permission_guide
-        from computer_use.paths import native_driver
-
-        open_permission_guide(Path(native_driver()["command"]).parents[2], timeout=5)
 
 
 def create_extension():

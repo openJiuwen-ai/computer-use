@@ -7,12 +7,13 @@ import hashlib
 import io
 import json
 import stat
+import subprocess
 from collections import defaultdict
 from collections.abc import Iterable
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from packaging.tags import Tag, parse_tag
 from packaging.utils import canonicalize_name, parse_wheel_filename
@@ -94,14 +95,18 @@ def _backend_files(archive: ZipFile, members: set[str], target: str) -> dict[str
     return files
 
 
-def _write_layer(package: ZipFile, name: str, files: dict[str, bytes]) -> dict[str, str]:
+def _write_layer(package: ZipFile, name: str, files: dict[str, bytes]) -> dict:
     buffer = io.BytesIO()
     with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as layer:
         for path, data in sorted(files.items()):
-            layer.writestr(path, data)
+            layer.writestr(ZipInfo(path), data, compress_type=ZIP_DEFLATED)
     data = buffer.getvalue()
     package.writestr(name, data, compress_type=ZIP_STORED)
-    return {"archive": name, "sha256": hashlib.sha256(data).hexdigest()}
+    return {
+        "archive": name,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "files": {path: hashlib.sha256(payload).hexdigest() for path, payload in files.items()},
+    }
 
 
 def _stage_linux(destination: Path, target: str, python_tag: str) -> None:
@@ -110,11 +115,11 @@ def _stage_linux(destination: Path, target: str, python_tag: str) -> None:
     stage_linux_runtime(SOURCE, destination, target=target, python_tag=python_tag)
 
 
-def _collect_linux_layers(staging: Path) -> dict[tuple[str, ...], dict[str, bytes]]:
+def _collect_linux_layers(staging: Path, targets: set[str]) -> dict[tuple[str, ...], dict[str, bytes]]:
     # Group files by the desktop ABIs that can share the exact same bytes.
     files = defaultdict(dict)
     for platform, target in PLATFORMS.items():
-        if not target.startswith("linux-"):
+        if str(Tag("cp311", "abi3", platform)) not in targets:
             continue
         for abi in LINUX_PYTHONS:
             tag = str(Tag(abi, abi, platform))
@@ -134,8 +139,20 @@ def _collect_linux_layers(staging: Path) -> dict[tuple[str, ...], dict[str, byte
     return groups
 
 
-def _read_wheels(wheels: Iterable[Path]) -> tuple[dict[str, bytes], dict[str, dict[str, bytes]]]:
-    session = (SOURCE / "interface_adapter/mcp/session.py").read_bytes().replace(b"\r\n", b"\n")
+def _read_wheels(
+    wheels: Iterable[Path], *, single_platform: bool
+) -> tuple[dict[str, bytes], dict[str, dict[str, bytes]]]:
+    # A worker must know how to bind this plugin's driver, even when all five
+    # wheels consistently contain the same older SDK.
+    required = {
+        "computer_use_mcp/preview/targets.py": SOURCE / "interface_adapter/mcp/preview/targets.py",
+        "computer_use_mcp/preview/stream.py": SOURCE / "interface_adapter/mcp/preview/stream.py",
+        "computer_use_mcp/session.py": SOURCE / "interface_adapter/mcp/session.py",
+        "computer_use_mcp/windows_worker.py": SOURCE / "interface_adapter/mcp/windows_worker.py",
+        "computer_use/paths.py": SOURCE / "computer_use_engine/paths.py",
+        "computer_use/native/macos_app.py": SOURCE / "computer_use_engine/native/macos_app.py",
+        "computer_use/native/connection.py": SOURCE / "computer_use_engine/native/connection.py",
+    }
     sdk = {}
     backends = {}
     versions = set()
@@ -146,38 +163,53 @@ def _read_wheels(wheels: Iterable[Path]) -> tuple[dict[str, bytes], dict[str, di
             if str(tag) in backends:
                 raise ValueError(f"Duplicate wheel tag: {tag}")
             portable = {name: archive.read(name) for name in members if _shared_file(name)}
-            if portable["computer_use_mcp/session.py"].replace(b"\r\n", b"\n") != session:
+            if any(
+                portable.get(path, b"").replace(b"\r\n", b"\n") != source.read_bytes().replace(b"\r\n", b"\n")
+                for path, source in required.items()
+            ):
                 raise ValueError(f"Rebuild {wheel.name} from the same plugin revision")
             if sdk and portable != sdk:
                 raise ValueError(f"Shared SDK contents do not match: {wheel.name}")
             sdk = portable
             backends[str(tag)] = _backend_files(archive, members, PLATFORMS[tag.platform])
             versions.add(version)
+    if single_platform and len(backends) != 1:
+        raise ValueError("Supply exactly one wheel for a single-platform build")
     missing = {str(Tag("cp311", "abi3", platform)) for platform in PLATFORMS} - backends.keys()
-    if missing:
+    if missing and not single_platform:
         raise ValueError(f"Missing plugin wheel tags: {', '.join(sorted(missing))}")
     if len(versions) != 1:
         raise ValueError("Plugin wheels must have the same SDK version")
     return sdk, backends
 
 
-def build_plugin(wheels: Iterable[Path], output: Path) -> None:
-    """Write a standalone plugin from the five stable ABI wheels and Linux dependencies."""
-    sdk, backends = _read_wheels(wheels)
+def _write_backend(archive, tag, files):
+    layer = _write_layer(archive, f"backends/{tag}.zip", files)
+    metadata = json.loads(files[_RESOURCES + "backend.json"])
+    layer["executables"] = [_RESOURCES + name for name, info in metadata["files"].items() if info["mode"] & 0o111]
+    return layer
+
+
+def build_plugin(wheels: Iterable[Path], output: Path, *, single_platform=False) -> None:
+    """A release includes all backends. A local build may select a single wheel explicitly."""
+    sdk, backends = _read_wheels(wheels, single_platform=single_platform)
+    manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+    sources = [source for source in sorted(ROOT.glob("*.py")) if source.name != Path(__file__).name]
+    package = PurePosixPath(manifest["extensions"][0]["module"]).parent.name
     with TemporaryDirectory(dir=output.parent) as temp:
         pending = Path(temp) / output.name
         linux = defaultdict(list)
         with ZipFile(pending, "w", compression=ZIP_DEFLATED) as archive:
-            archive.write(ROOT / "manifest.json", "manifest.json")
-            for source in sorted(ROOT.glob("*.py")):
-                if source.name != Path(__file__).name:
-                    archive.write(source, f"jiuwenswarm_computer_use/{source.name}")
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+            for source in sources:
+                if source.name != "worker.py":
+                    archive.write(source, f"{package}/{source.name}")
+            sdk["worker.py"] = (ROOT / "worker.py").read_bytes()
             shared = _write_layer(archive, "sdk.zip", sdk)
-            native = {
-                tag: _write_layer(archive, f"backends/{tag}.zip", files)
-                for tag, files in sorted(backends.items())
-            }
-            for number, (tags, files) in enumerate(sorted(_collect_linux_layers(Path(temp)).items())):
+            native = {tag: _write_backend(archive, tag, files) for tag, files in sorted(backends.items())}
+            targets = {tag for tag in backends if "manylinux" in tag}
+            groups = _collect_linux_layers(Path(temp), targets) if targets else {}
+            for number, (tags, files) in enumerate(sorted(groups.items())):
                 layer = _write_layer(archive, f"linux/{number}.zip", files)
                 for tag in tags:
                     linux[tag].append(layer)
@@ -190,10 +222,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", required=True, nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--single-platform", action="store_true", help="Build for one supplied platform only.")
     args = parser.parse_args()
     try:
-        build_plugin(args.wheel, args.output)
-    except (KeyError, OSError, RuntimeError, ValueError) as error:
+        build_plugin(args.wheel, args.output, single_platform=args.single_platform)
+    except (KeyError, OSError, RuntimeError, ValueError, BadZipFile, subprocess.SubprocessError) as error:
         parser.exit(1, f"Could not package Computer Use plugin: {error}\n")
 
 

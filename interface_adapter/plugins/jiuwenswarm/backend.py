@@ -1,151 +1,118 @@
-"""Select and expose the shared SDK and this platform's native runtime."""
+"""Select and verify the shared SDK and this platform's native runtime."""
 
-import hashlib
 import json
 import logging
 import os
 import platform
-import re
-import shutil
 import subprocess
 import sys
 from functools import cache
-from importlib.abc import MetaPathFinder
-from importlib.machinery import PathFinder
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile
 
 from packaging.tags import Tag, sys_tags
 
+from .layers import install
+
 ROOT = Path(__file__).resolve().parent.parent
 _LOG = logging.getLogger(__name__)
-_RUNTIME_PACKAGES = frozenset({"computer_use", "computer_use_mcp"})
 
 
 class UnsupportedRuntime(ValueError):
     """The package has no runtime compatible with this interpreter."""
 
 
-class _RuntimeFinder(MetaPathFinder):
-    """Prefer the bundled SDK for its top-level packages only."""
-
-    def __init__(self, runtime: Path):
-        self.runtime = runtime
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname in _RUNTIME_PACKAGES:
-            return PathFinder.find_spec(fullname, [str(self.runtime)], target)
-        return None
-
-
-def _unpack_runtime(root: Path, layers: list[dict], *, folder: str = "vendor") -> Path:
-    for layer in layers:
-        archive, digest = layer["archive"], layer["sha256"]
-        if not re.fullmatch(r"(?:sdk|backends/[\w.-]+|linux/\d+)\.zip", archive):
-            raise ValueError("Invalid plugin runtime archive path")
-        if not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise ValueError("Invalid plugin runtime checksum")
-    identity = "".join(layer["sha256"] for layer in layers)
-    directory = root / ".runtimes"
-    destination = directory / hashlib.sha256(identity.encode()).hexdigest()[:20]
-    runtime = destination / folder
-    if runtime.is_dir():
-        return runtime
-    directory.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=directory, ignore_cleanup_errors=True) as temporary:
-        staging = Path(temporary) / "runtime"
-        for layer in layers:
-            name = layer["archive"]
-            with (root / name).open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != layer["sha256"]:
-                    raise ValueError(f"Plugin runtime checksum mismatch: {name}")
-                source.seek(0)
-                with ZipFile(source) as archive:
-                    archive.extractall(staging / folder)
-        # The frozen launcher recognizes an extension runtime by its adjacent manifest.
-        shutil.copyfile(root / "manifest.json", staging / "manifest.json")
-        try:
-            staging.rename(destination)
-        except OSError:
-            if not runtime.is_dir():
-                raise
-    return runtime
+def _cache_root():
+    # Keep running workers independent of the host's extension upgrade/uninstall.
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "OpenJiuwen" / "CU"
+    return Path.home() / ".computer-use" / "jiuwenswarm"
 
 
 @cache
+def _read_index(path, stamp):
+    return json.loads(path.read_bytes())
+
+
 def _runtime_index(root: Path) -> dict:
-    return json.loads((root / "runtimes.json").read_text(encoding="utf-8"))
+    path = root / "runtimes.json"
+    info = path.stat()
+    return _read_index(path, (info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
 
 
 @cache
+def _compatible_tags():
+    return tuple(map(str, sys_tags()))
+
+
+def _backend(runtimes):
+    for tag in _compatible_tags():
+        payload = runtimes["backends"].get(tag)
+        if payload:
+            return payload
+    raise UnsupportedRuntime("No matching prebuilt Computer Use runtime")
+
+
 def _runtime_path(root: Path) -> Path | None:
     if not (root / "runtimes.json").is_file():
-        if (root / "sdk.zip").is_file():
-            raise ValueError("Plugin runtime index is missing")
-        return None  # The development extension can use an installed SDK.
+        if (root / "jiuwenswarm/build_plugin.py").is_file():
+            return None  # A source checkout can use the developer's SDK.
+        raise ValueError("Plugin runtime index is missing")
     runtimes = _runtime_index(root)
-    backends = runtimes["backends"]
-    for tag in sys_tags():
-        payload = backends.get(str(tag))
-        if payload is not None:
-            return _unpack_runtime(root, [runtimes["sdk"], payload])
-    raise UnsupportedRuntime("No matching prebuilt Computer Use runtime")
+    return install(root, [runtimes["sdk"], _backend(runtimes)], _cache_root(), folder="vendor")
 
 
 def _runtime_status() -> tuple[Path | None, str]:
     try:
         runtime = _runtime_path(ROOT)
-        if runtime is not None:
-            for name in _RUNTIME_PACKAGES.intersection(sys.modules):
-                file = getattr(sys.modules[name], "__file__", None)
-                if file is None or not Path(file).resolve().is_relative_to(runtime):
-                    return None, "runtime_restart_required"
     except UnsupportedRuntime:
         return None, "unsupported_platform"
-    except (AttributeError, BadZipFile, KeyError, OSError, TypeError, ValueError):
-        _LOG.warning("Could not load the bundled Computer Use runtime", exc_info=True)
-        return None, "backend_missing"
+    except (AttributeError, BadZipFile, KeyError, OSError, TypeError, ValueError) as error:
+        _LOG.warning("Could not load the bundled Computer Use runtime (%s)", type(error).__name__)
+        return None, "backend_invalid"
     return runtime, ""
 
 
-def _expose_runtime(runtime: Path | None):
-    if runtime is None:
-        return
-    for finder in sys.meta_path:
-        if isinstance(finder, _RuntimeFinder) and finder.runtime == runtime:
-            return
-    # Resolve bundled SDK packages before the default finders without altering sys.path.
-    sys.meta_path[:0] = [_RuntimeFinder(runtime)]
-
-
-def load_runtime():
-    """Expose the selected wheel to the host process."""
-    runtime, reason = _runtime_status()
-    if not reason:
-        _expose_runtime(runtime)
-
-
 @cache
-def _linux_driver(root: Path, interpreter: str) -> Path:
+def _desktop_abi(interpreter: str) -> str:
     # The desktop interpreter supplies PyGObject and can differ from JiuwenSwarm's Python.
-    abi = subprocess.check_output(
-        [
-            interpreter, "-I", "-c",
-            (
-                "import gi, sys, sysconfig; gi.require_version('Atspi', '2.0'); "
-                "print(sys.implementation.cache_tag + ('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''))"
-            ),
-        ],
-        stderr=subprocess.DEVNULL,
-        timeout=4,
-        text=True,
-    ).strip().replace("cpython-", "cp")
+    abi = (
+        subprocess.check_output(
+            [
+                interpreter,
+                "-I",
+                "-c",
+                (
+                    "import gi, sys, sysconfig; gi.require_version('Atspi', '2.0'); "
+                    "print(sys.implementation.cache_tag + ('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''))"
+                ),
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            text=True,
+        )
+        .strip()
+        .replace("cpython-", "cp")
+    )
+    return abi
+
+
+def _linux_driver(root: Path, interpreter: str) -> Path:
+    abi = _desktop_abi(interpreter)
     host_platform = f"manylinux_2_28_{platform.machine()}"
     layers = _runtime_index(root)["linux"].get(str(Tag(abi, abi, host_platform)))
     if not layers:
         raise UnsupportedRuntime(f"No bundled Linux driver for {abi}/{host_platform}")
-    return _unpack_runtime(root, layers, folder="desktop")
+    return install(root, layers, _cache_root(), folder="desktop")
+
+
+def _bind_driver(runtime, paths):
+    layer = _backend(_runtime_index(ROOT))
+    assets = runtime / "computer_use/_resources"
+    executable = Path(paths.native_driver(root=assets)["command"])
+    digest = layer["files"][executable.relative_to(runtime).as_posix()]
+    paths.bind_packaged_driver(executable, digest)
+    return executable, digest
 
 
 def backend_reason():
@@ -159,34 +126,51 @@ def backend_reason():
         runtime, reason = _runtime_status()
         if reason:
             return reason
-        _expose_runtime(runtime)
-        from computer_use.paths import installed_backend_unavailable_reason, linux_python
-        from computer_use_mcp.session import ExecutionSession
+        from .sdk import sdk_module
 
-        reason = installed_backend_unavailable_reason()
-        if reason or not callable(ExecutionSession):
+        paths = sdk_module("computer_use.paths")
+        session = sdk_module("computer_use_mcp.session")
+
+        if runtime is not None and sys.platform in {"darwin", "win32"}:
+            _bind_driver(runtime, paths)
+        reason = paths.installed_backend_unavailable_reason()
+        if reason or not callable(session.ExecutionSession):
             return reason or "backend_missing"
         if sys.platform == "linux" and runtime is not None:
-            _linux_driver(ROOT, linux_python())
+            _linux_driver(ROOT, paths.linux_python())
         return None
     except UnsupportedRuntime:
         return "unsupported_platform"
-    except (BadZipFile, ImportError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return "backend_missing"
+    except (
+        AttributeError,
+        BadZipFile,
+        ImportError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as error:
+        _LOG.warning("Computer Use backend verification failed (%s)", type(error).__name__)
+        return "backend_invalid"
 
 
-def worker_environment():
+def worker_environment(runtime=None):
     """Keep the assembled SDK importable when a fresh desktop worker starts."""
-    result = {"COMPUTER_USE_DESKTOP": "exclusive"}
-    runtime = _runtime_path(ROOT)
+    result = {"COMPUTER_USE_EXPERIENCE_DISABLED": "1"}
+    runtime = runtime or _runtime_path(ROOT)
     if runtime is not None:
-        paths = [str(runtime), os.getenv("PYTHONPATH", "")]
-        result["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
         result["WORKSWARM_EXTENSION_RUNTIME_PATH"] = str(runtime)
         if sys.platform == "linux":
-            from computer_use.paths import linux_python
+            from .sdk import sdk_module
 
-            interpreter = linux_python()
+            interpreter = sdk_module("computer_use.paths").linux_python()
             result["COMPUTER_USE_PYTHON"] = interpreter
             result["COMPUTER_USE_LINUX_RUNTIME"] = str(_linux_driver(ROOT, interpreter))
+        elif sys.platform in {"darwin", "win32"}:
+            from .sdk import sdk_module
+
+            command, digest = _bind_driver(runtime, sdk_module("computer_use.paths"))
+            result.update(CUA_WORKER_DRIVER=str(command), CUA_WORKER_DRIVER_SHA256=digest)
     return result
