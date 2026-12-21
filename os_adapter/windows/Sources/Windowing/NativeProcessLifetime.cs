@@ -6,6 +6,11 @@ using System.Runtime.InteropServices;
 
 namespace ComputerUse.Windows
 {
+    internal sealed class NativeWindowEnded : Failure
+    {
+        internal NativeWindowEnded(string detail) : base("stale_target", detail) { }
+    }
+
     internal interface INativeProcessLifetimeQuery
     {
         IntPtr Open(uint pid, out int error);
@@ -52,6 +57,25 @@ namespace ComputerUse.Windows
     internal static class NativeProcessLifetime
     {
         static readonly INativeProcessLifetimeQuery native = new NativeProcessLifetimeQuery();
+        static void CheckStart(uint pid, long started, INativeProcessLifetimeQuery query, string missing)
+        {
+            // The framework can still identify the live process without the
+            // SYNCHRONIZE right, or after a failed call on the first handle.
+            long actual;
+            try { actual = query.LegacyStarted(pid); }
+            catch (Failure) { throw; }
+            catch (Exception error)
+            {
+                if (!(error is InvalidOperationException || error is ArgumentException ||
+                    error is System.ComponentModel.Win32Exception || error is UnauthorizedAccessException))
+                    throw;
+                throw new Failure("observation_incomplete", missing +
+                    "; the independent process start time is unavailable");
+            }
+            if (actual != started)
+                throw new NativeWindowEnded("the selected application process identity changed");
+        }
+
         internal static void Require(uint pid, long started, INativeProcessLifetimeQuery query = null)
         {
             query = query ?? native;
@@ -59,37 +83,27 @@ namespace ComputerUse.Windows
             IntPtr process = query.Open(pid, out error);
             if (process == IntPtr.Zero)
             {
-                // Preserve the original limited-info query capability when the
-                // added SYNCHRONIZE right is denied. This is a query branch,
-                // not permission retained for another request or input replay.
-                if (error == 5)
-                {
-                    if (query.LegacyStarted(pid) != started)
-                        throw new NativeWindowEnded("the selected application process identity changed");
-                    return;
-                }
-                throw new InvalidOperationException("process identity could not be queried");
+                CheckStart(pid, started, query, "process query failed (Win32 " + error + ")");
+                return;
             }
+            bool confirmed, closed;
             try
             {
                 long created;
-                if (!query.CreationTime(process, out created))
-                    throw new InvalidOperationException("process creation time is unavailable");
+                bool known = query.CreationTime(process, out created);
                 // Match Process.StartTime.ToUniversalTime().Ticks exactly,
                 // including Framework's FILETIME -> local -> UTC conversion.
-                if (DateTime.FromFileTime(created).ToUniversalTime().Ticks != started)
+                if (known && DateTime.FromFileTime(created).ToUniversalTime().Ticks != started)
                     throw new NativeWindowEnded("the selected application process identity changed");
                 uint state = query.Wait(process);
                 if (state == 0)
                     throw new NativeWindowEnded("the selected application process ended");
-                if (state != 258)
-                    throw new InvalidOperationException("process liveness is unavailable");
+                confirmed = known && state == 258;
             }
-            finally
-            {
-                if (!query.Close(process))
-                    throw new InvalidOperationException("process identity query handle could not be released");
-            }
+            finally { closed = query.Close(process); }
+            if (!closed)
+                throw new Failure("observation_incomplete", "process identity query handle could not be released");
+            if (!confirmed) CheckStart(pid, started, query, "process time or liveness query failed");
         }
     }
 }

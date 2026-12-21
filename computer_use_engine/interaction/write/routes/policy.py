@@ -45,8 +45,16 @@ def refuse(
 ReceiverPair = tuple[SelectedActuator | None, SelectedReceiver | None]
 
 
-def preparation_pair_available(command: UnitCommand, history: RouteHistory) -> bool:
-    """Bound new preparation recipients without restricting ready input routes."""
+def preparation_pair_available(command: UnitCommand, history: RouteHistory, facts: Facts | None = None) -> bool:
+    """Bound legacy preparation without charging an independently addressed endpoint."""
+    if facts is not None and not command.intent.global_input:
+        from computer_use.interaction.write.routes.selection.admission import directed_contract
+
+        # History already bounds preparation of this exact address and mode.
+        # Keep the original binding, native lease and total request deadline.
+        endpoint = command.target, command.actuator, command.receiver
+        if endpoint == (facts.binding, facts.actuator, facts.receiver) and directed_contract(facts, command.primitive):
+            return True
     pair = command.actuator, command.receiver
     return pair in history.preparation_pairs or len(history.preparation_pairs) < 2
 
@@ -70,7 +78,7 @@ class Attempts:
     precondition_changes: int = 0
     actuators: set[ReceiverPair] = field(default_factory=set)
     preparation_pairs: set[ReceiverPair] = field(default_factory=set)
-    refreshed_click_routes: set[RouteKey] = field(default_factory=set)
+    refreshed_routes: set[RouteKey] = field(default_factory=set)
     click_refresh: ClickRefresh | None = None
     failed_steps: dict[RouteKey, int] = field(default_factory=dict)
 
@@ -102,6 +110,10 @@ class RouteKey:
     receiver: SelectedReceiver | None
     click_family: str | None = None
     activation: bool | None = None
+    mechanism_family: str | None = None
+    # Named, independently callable native actions can satisfy the same
+    # intent. An opaque instance id does not distinguish implementations.
+    action: str | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +139,8 @@ def route_key(command: UnitCommand) -> RouteKey:
         command.receiver,
         command.primitive.click.route_family if command.primitive.click is not None else None,
         command.foreground if command.primitive.click is not None else None,
+        command.primitive.mechanism_family,
+        command.primitive.action if command.primitive.satisfies_intent == "openMenu" else None,
     )
 
 
@@ -148,6 +162,14 @@ def validate_target(facts: Facts) -> None:
         refuse("invalid_request", facts, "Session discovery has no input target.")
     if facts.identity == Knowledge.NO or facts.within_scope == Knowledge.NO:
         refuse("stale_target", facts, "The original target identity or working-window boundary changed.")
+    if facts.blocked_by or facts.identity != Knowledge.YES or facts.within_scope != Knowledge.YES:
+        from computer_use.interaction.write.routes.selection.admission import directed_contract
+
+        # The native unit is still bound to the original address. A modal
+        # owner can block UIA or foreground preparation without disabling
+        # a window message. Each offered unit rechecks its own endpoint.
+        if any(directed_contract(facts, p) for p in facts.primitives):
+            return
     if facts.blocked_by:
         # Native surface identities are diagnostic facts, not public window or
         # element references. A fresh read supplies the actionable references.
@@ -167,7 +189,7 @@ def has_independent_text_route(facts: Facts, intent: Intent, attempts: RouteHist
     for primitive in _candidates(facts, intent):
         if primitive.unit != "native_text_edit" or primitive.channel != Channel.OBJECT:
             continue
-        if not stage_admission(primitive).ready:
+        if not stage_admission(primitive, facts).ready:
             continue
         if attempts is not None:
             command = UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver)
@@ -188,20 +210,32 @@ def has_ready_route(
     request = SelectionRequest(facts, intent, policy, attempts, needs_editing_evidence)
     eligible = eligible_unit_routes(CandidateSet(request, tuple(_candidates(facts, intent, policy))))
     return any(
-        stage_admission(c.primitive).ready and c.primitive.unit != "native_value_replace" for c in eligible.commands
+        stage_admission(c.primitive, facts).ready and c.primitive.unit != "native_value_replace"
+        for c in eligible.commands
     )
 
 
 def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory) -> bool:
-    """An exact key/focus contract is ready or explicitly offers an unused background preparation."""
-    if intent.kind not in ("key", "focus") or facts.actuator is not None or facts.receiver is not None:
+    """An exact input contract is ready or offers an unused background preparation."""
+    edit = intent.kind in ("insert", "replace", "paste")
+    if not edit and intent.kind not in ("key", "focus"):
         return False
+    if facts.actuator is not None or facts.receiver is not None:
+        return False
+    from computer_use.interaction.write.routes.selection.admission import directed_contract
     from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
     from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
 
+    if edit and not any(directed_contract(facts, p) for p in facts.primitives):
+        return False
     unit = "key_sequence" if intent.kind == "key" else "prepare_receiver"
     request = SelectionRequest(facts, intent, policy, attempts)
-    primitives = tuple(p for p in _candidates(facts, intent, policy) if p.unit == unit)
+    # A driver can address its retained editor directly. Requiring
+    # an independent tree walk here used to lose the only callable route.
+    primitives = tuple(
+        p for p in _candidates(facts, intent, policy)
+        if (directed_contract(facts, p) and p.keyboard_editing in (None, intent.kind) if edit else p.unit == unit)
+    )
     return any(
         not command.foreground and (
             not command.prepare or command.primitive.readiness == Knowledge.YES and not command.primitive.pending
@@ -213,7 +247,7 @@ def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, 
 
 def has_exact_keyboard_edit_route(facts: Facts, intent: Intent, attempts: RouteHistory) -> bool:
     """Use a native exact-owner keyboard recipe without interpreting AX setters."""
-    if intent.kind not in ("insert", "replace"):
+    if intent.kind not in ("insert", "replace", "paste"):
         return False
     binding = facts.binding
     if not isinstance(binding, Binding) or binding.node is None or binding.capture is not None:

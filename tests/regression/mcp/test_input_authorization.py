@@ -5,10 +5,46 @@
 
 import asyncio
 import json
+import subprocess
+from types import SimpleNamespace
 
 import pytest
-
+from computer_use_mcp import server
 from computer_use_mcp.session import ExecutionSession
+
+
+def test_windows_tool_call_does_not_launch_a_desktop_banner(monkeypatch, tmp_path):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="win32"))
+    if not hasattr(subprocess, "CREATE_NO_WINDOW"):
+        monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    spawn = asyncio.create_subprocess_exec
+    banners = []
+
+    async def launch(*args, **kwargs):
+        if "--mcp-activity-banner" in args:
+            banners.append(args)
+            raise OSError("Do not open a desktop window during tests")
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+
+    async def verify():
+        host = server.ComputerUseServer()
+        try:
+            session = host._execution_session(SimpleNamespace(session=SimpleNamespace(client_params=None)))
+            result = await session.execute(
+                "from computer_use.diagnostics import diagnostic\n"
+                "diagnostic(dict(kind='sdk_operation_start', operationType='ObserveUI'))\n"
+                "print('ok')"
+            )
+            assert not result.get("isError"), result
+            assert not (await session.reset()).get("isError")
+        finally:
+            await host.close()
+        assert not banners
+
+    asyncio.run(verify())
 
 
 @pytest.mark.parametrize("setting", [None, False, True])

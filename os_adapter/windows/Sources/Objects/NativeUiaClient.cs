@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Provider;
 using System.Windows.Automation.Text;
 using UIA = NativeUIA;
 
@@ -260,6 +261,7 @@ namespace ComputerUse.Windows
     internal sealed class UiaElement
     {
         internal readonly UIA.IUIAutomationElement Native;
+        internal NativeAccessibleReference Accessible;
         internal UiaElement(UIA.IUIAutomationElement native)
         {
             Native = native;
@@ -441,13 +443,13 @@ namespace ComputerUse.Windows
     internal sealed class UiaTextPattern
     {
         readonly UIA.IUIAutomationTextPattern pattern;
-        readonly TextPattern legacy;
+        readonly ITextProvider legacy;
         internal UiaTextPattern(UIA.IUIAutomationTextPattern value)
         {
             pattern = value;
         }
 
-        internal UiaTextPattern(TextPattern value)
+        internal UiaTextPattern(ITextProvider value)
         {
             legacy = value;
         }
@@ -481,7 +483,7 @@ namespace ComputerUse.Windows
             return Enumerable.Range(0, values.Length).Select(i => new UiaTextRange(values.GetElement(i))).ToArray();
         }
 
-        static UiaTextRange[] Ranges(TextPatternRange[] values)
+        static UiaTextRange[] Ranges(ITextRangeProvider[] values)
         {
             return values == null ? null : values.Select(r => new UiaTextRange(r)).ToArray();
         }
@@ -509,13 +511,13 @@ namespace ComputerUse.Windows
     internal sealed class UiaTextRange
     {
         readonly UIA.IUIAutomationTextRange range;
-        readonly TextPatternRange legacy;
+        readonly ITextRangeProvider legacy;
         internal UiaTextRange(UIA.IUIAutomationTextRange value)
         {
             range = value;
         }
 
-        internal UiaTextRange(TextPatternRange value)
+        internal UiaTextRange(ITextRangeProvider value)
         {
             legacy = value;
         }
@@ -528,7 +530,7 @@ namespace ComputerUse.Windows
         internal object GetAttributeValue(AutomationTextAttribute field)
         {
             return legacy == null ? UiaClient.Value(range.GetAttributeValue(field.Id))
-                                  : legacy.GetAttributeValue(field);
+                                  : legacy.GetAttributeValue(field.Id) ?? AutomationElement.NotSupported;
         }
 
         internal object GetAttributeValue(int field)
@@ -539,7 +541,7 @@ namespace ComputerUse.Windows
             if (attribute == null)
                 throw new NativeFieldUnavailable("unsupported",
                                                  "Text attribute is unavailable through the legacy supplement");
-            return legacy.GetAttributeValue(attribute);
+            return legacy.GetAttributeValue(attribute.Id) ?? AutomationElement.NotSupported;
         }
 
         internal int CompareEndpoints(TextPatternRangeEndpoint a, UiaTextRange other, TextPatternRangeEndpoint b)
@@ -552,9 +554,7 @@ namespace ComputerUse.Windows
 
         internal Rect[] GetBoundingRectangles()
         {
-            if (legacy != null)
-                return legacy.GetBoundingRectangles();
-            var raw = range.GetBoundingRectangles();
+            var raw = legacy == null ? range.GetBoundingRectangles() : legacy.GetBoundingRectangles();
             if (raw == null || raw.Length % 4 != 0)
                 throw new InvalidOperationException("Invalid UIA text rectangle array");
             var values = raw.Cast<object>().Select(Convert.ToDouble).ToArray();
@@ -562,13 +562,20 @@ namespace ComputerUse.Windows
                 .Select(i => new Rect(values[i * 4], values[i * 4 + 1], values[i * 4 + 2], values[i * 4 + 3]))
                 .ToArray();
         }
+        internal UiaElement EnclosingElement()
+        {
+            // Managed text supplements do not carry a native UIA identity.
+            return legacy == null ? UiaClient.Wrap(range.GetEnclosingElement()) : null;
+        }
+
         internal UiaElement[] GetChildren(Action<int, Exception> onUnavailable = null)
         {
             if (legacy == null)
                 return UiaClient.Elements(range.GetChildren(), onUnavailable);
             // A legacy text supplement grants no native object/input identity.
             // Do not merge unrelated client objects by labels or coordinates.
-            if (legacy.GetChildren().Length != 0)
+            var children = legacy.GetChildren();
+            if (children != null && children.Length != 0)
                 throw new NativeFieldUnavailable(
                     "unsupported",
                     "Legacy text proxy exposes embedded objects without native COM identities; use RawViewChildren.");

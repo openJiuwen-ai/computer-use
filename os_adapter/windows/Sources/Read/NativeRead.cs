@@ -370,9 +370,9 @@ namespace ComputerUse.Windows
                 IntPtr host = store.NativeHandle(e, request);
                 Check();
                 node.Window.Native.Validate();
-                return host == IntPtr.Zero                              ? "unknown"
-                       : Native.Inside(node.Window.Native.Handle, host) ? "content"
-                                                                        : "independent";
+                if (host == IntPtr.Zero) return "unknown";
+                return Native.Inside(node.Window.Native.Handle, host) || store.InlineOwnedMenu(node, host, request)
+                    ? "content" : "independent";
             }
 
             if (name == "UIA.Collection")
@@ -394,7 +394,7 @@ namespace ComputerUse.Windows
                 return TextReader(node, name).ObjectRanges(child => store.KeepRelated(child, node, request));
             }
             if (name == "Text.LineRanges")
-                return TextReader(node, name).LineRanges();
+                return TextReader(node, name).LineRanges(request);
             if (name == "Text.CaretRange")
             {
                 if (!Patterns(e).Any(pattern => pattern.Id == 10024))
@@ -1149,6 +1149,9 @@ namespace ComputerUse.Windows
             var root = store.ReadNode((string)target["node"], (string)target["surface"], request);
             if (!NativeObservationTraversal.IncludesBody(root, strictWindow))
                 throw new Failure("outside_window_scope", "the selected native node belongs to another window");
+            if (depthLimit > 0 && root.Id == root.Window.RootNode &&
+                !query.ContainsKey("relationPage") && !query.ContainsKey("childrenPage"))
+                NativeAccessibleReference.RequestDocument(root.Window.Native, root.Element, request, until);
             var followed = query.ContainsKey("followRelations")
                                ? Wire.Array(query["followRelations"]).Cast<string>().ToArray()
                                : new string[0];
@@ -1435,14 +1438,21 @@ namespace ComputerUse.Windows
                 query.ContainsKey("poolProperties") && Wire.Bool(query, "poolProperties"));
         }
 
-        internal static object[] ApplicationRows(IEnumerable<NativeWindowRecord> windows, bool windowSummary = false)
+        internal static object[] ApplicationRows(IEnumerable<NativeWindowRecord> windows, List<string> notes, bool windowSummary = false)
         {
-            return windows.GroupBy(x => x.Application).Select(g =>
+            // The wire bounds are per result and per application. Apply
+            // them after matching, never to the desktop's first 512 HWNDs.
+            var groups = windows.GroupBy(x => x.Application).ToArray();
+            if (groups.Length > 4096)
+                NativeReadStore.Note(notes, "Application directory limited to 4096 applications.");
+            return groups.Take(4096).Select(g =>
             {
                 var item = g.First();
+                if (g.Count() > 512)
+                    NativeReadStore.Note(notes, "An application window list was limited to 512 entries.");
                 var row = Wire.Obj("id", g.Key, "displayName", NativeReadStore.Text(item.DisplayName),
                                    "isRunning", true, "path", null, "identifier", item.ApplicationIdentifier,
-                                   "windows", g.Select(w => Wire.Obj("selector", w.Native.Selector,
+                                   "windows", g.Take(512).Select(w => Wire.Obj("selector", w.Native.Selector,
                                                                       "window", w.Native.Ref)).ToArray());
                 if (windowSummary)
                 {
@@ -1508,8 +1518,52 @@ namespace ComputerUse.Windows
             if (!complete && matched.Count < 2)
                 NativeReadStore.Note(notes, "The Win32 caption query did not confirm the complete visible window scope.");
             return Wire.Obj("kind", "applications", "session", session, "platform", "windows", "observed", Stamp(start),
-                            "stopReasons", notes, "scope", "runningWindows", "applications", ApplicationRows(matched),
+                            "stopReasons", notes, "scope", "runningWindows", "applications", ApplicationRows(matched, notes),
                             "windowTitle", Wire.Obj("title", title, "complete", complete));
+        }
+
+        object WindowCatalogue(List<NativeWindowRecord> all, string name, double start, List<string> notes)
+        {
+            var front = Native.GetForegroundWindow();
+            var active = all.FirstOrDefault(x => x.Native.Handle == front);
+            var rows = new List<object>();
+            foreach (var entry in all)
+            {
+                // The Shell label can arrive after the first directory.
+                // The published application identifier remains usable.
+                if (!String.Equals(entry.DisplayName, name, StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(entry.ApplicationIdentifier, name, StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(entry.Native.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+                Check();
+                var w = entry.Native;
+                if (!Native.IsWindowVisible(w.Handle)) continue;
+                if (rows.Count >= 256)
+                {
+                    NativeReadStore.Note(notes, "The visible-window catalogue reached 256 matching windows.");
+                    break;
+                }
+                try
+                {
+                    w.Validate();
+                    string title = Native.Title(w.Handle);
+                    w.Validate();
+                    if (title.Length >= 4095)
+                        NativeReadStore.Note(notes, "A matching window title may be truncated.");
+                    var row = Wire.Obj("window", w.Ref, "instance", w.Selector, "surface", w.Scope, "node", null,
+                                       "title", NativeReadStore.Text(title), "kind", "window", "parent", null,
+                                       "parentState", "unknown", "modal", null, "nativeWindow", true, "accessibility", false);
+                    rows.Add(Wire.Obj("selector", entry.Application, "window", row, "appIsForeground",
+                                      active == null ? (bool?)null : active.Application == entry.Application));
+                }
+                catch (Failure error)
+                {
+                    if (error.Code != "stale_target" && error.Code != "observation_unavailable") throw;
+                    if (error is NativeWindowEnded) store.RetireEnded(entry);
+                    NativeReadStore.Note(notes, "A matching window changed during metadata collection.");
+                }
+            }
+            return Wire.Obj("kind", "windowCatalogue", "session", session, "platform", "windows", "observed",
+                            Stamp(start), "stopReasons", notes, "appName", name, "windows", rows.ToArray());
         }
 
         object Directory(Dictionary<string, object> query)
@@ -1525,11 +1579,14 @@ namespace ComputerUse.Windows
             var catalogue = store.Catalog(request, notes,
                 NativeWindowDiscovery.NeedsDesktopSupplement(kind, rootWindow, accessibility));
             var all = catalogue.Windows;
+            if (kind == "windowCatalogue")
+                return WindowCatalogue(all, Wire.Str(query, "appName"), start, notes);
             if (kind == "applications")
             {
                 var result = Wire.Obj(
                     "kind", kind, "session", session, "platform", "windows", "observed", Stamp(start), "stopReasons",
-                    notes, "scope", "runningWindows", "applications", ApplicationRows(all, query.ContainsKey("windowSummary") && catalogue.NativeProcessNames != null));
+                    notes, "scope", "runningWindows", "applications", ApplicationRows(all, notes,
+                        query.ContainsKey("windowSummary") && catalogue.NativeProcessNames != null));
                 if (catalogue.NativeProcessNames != null)
                     result["nativeProcessNames"] = catalogue.NativeProcessNames;
                 return result;
@@ -1550,6 +1607,13 @@ namespace ComputerUse.Windows
             }
 
             var entries = all.Where(x => selected.Contains(x.Native.Handle)).ToArray();
+            if (entries.Length > 512)
+            {
+                var pinned = entries.FirstOrDefault(x => x.Native.Ref == rootWindow);
+                entries = entries.Take(512).ToArray();
+                if (pinned != null && !entries.Contains(pinned)) entries[511] = pinned;
+                NativeReadStore.Note(notes, "The selected surface directory reached 512 windows.");
+            }
             var probes = NativeRootProbe.Candidates(entries, rootWindow);
             var roots = probes.Length != 0 && accessibility && !NeedsRestart ? rootProbe.Read(probes, request) : null;
             if (NeedsRestart)
@@ -1633,6 +1697,18 @@ namespace ComputerUse.Windows
                 {
                     row["kind"] = "menu";
                     row["content"] = menu;
+                    // A USER popup can also be a direct UIA child of its
+                    // physical owner. Publish its *host-scoped* identity.
+                    // Reuse still requires the actual subtree in that capture.
+                    if (node != null && root != null && parent != null && owner == root.MenuParent)
+                    {
+                        try
+                        {
+                            Check();
+                            menu["hostNode"] = store.Keep(root.Element, parent, request);
+                        }
+                        catch (Exception error) { Status(error); }
+                    }
                 }
                 rows.Add(row);
             }
@@ -1669,7 +1745,7 @@ namespace ComputerUse.Windows
             rangeNodes.Clear();
             cache = new NativeReadCache(
                 new string[0], Check, message => NativeReadStore.Note(observationNotes, message), RecordCachedFailure);
-            if (kind == "applications" || kind == "surfaces")
+            if (kind == "applications" || kind == "surfaces" || kind == "windowCatalogue")
                 return Directory(query);
             if (kind == "nodes")
                 return Nodes(target, query);

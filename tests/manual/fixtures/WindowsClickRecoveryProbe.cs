@@ -21,6 +21,11 @@ internal static class WindowsClickRecoveryProbe
         window.Content = checkbox;
 
         int checks = 0, coverInputs = 0;
+        int[] clickPosition = null;
+        window.PreviewMouseDown += (s, e) => {
+            var point = window.PointToScreen(e.GetPosition(window));
+            clickPosition = new[] { (int)Math.Round(point.X), (int)Math.Round(point.Y) };
+        };
         checkbox.Checked += delegate { checks++; };
         checkbox.Unchecked += delegate { checks++; };
         Window cover = null;
@@ -49,7 +54,7 @@ internal static class WindowsClickRecoveryProbe
             }
             var minimize = Path.Combine(folder, "minimize");
             if (File.Exists(minimize)) { File.Delete(minimize); window.WindowState = WindowState.Minimized; }
-            var snapshot = new { checks, coverInputs, covered = cover != null && cover.IsVisible,
+            var snapshot = new { checks, clickPosition, coverInputs, covered = cover != null && cover.IsVisible,
                 minimized = window.WindowState == WindowState.Minimized, hwnd = new WindowInteropHelper(window).Handle.ToInt64() };
             var file = Path.Combine(folder, "state.json");
             try

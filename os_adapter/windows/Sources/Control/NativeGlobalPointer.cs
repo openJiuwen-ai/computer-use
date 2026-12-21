@@ -51,11 +51,11 @@ namespace ComputerUse.Windows
                     bool prior = down;
                     foreach (var e in events)
                         if ((e.Flags & plan.Down) != 0) down = true;
-                    int count = provider.Send(events);
+                    int count = r.SystemInput.Send("input", events.Length, () => provider.Send(events));
                     if (count < 0 || count > events.Length)
                         throw new Failure("execution_unknown", "SendInput returned an invalid event count");
                     inFlight = false;
-                    if (kind == "scroll" && count == 0)
+                    if (count == 0)
                     {
                         r.Effect = priorEffect;
                         r.Dispatched = priorRequestInput;
@@ -75,7 +75,7 @@ namespace ComputerUse.Windows
                 if (kind == "scroll")
                 {
                     PrepareWheelPoint(plan, preparation, r, effects: effects);
-                    send(new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) });
+                    foreach (var wheel in plan.WheelEvents()) send(new[] { wheel });
                 }
                 else if (kind == "click")
                     for (int i = 0; i < plan.Count; i++)
@@ -110,11 +110,18 @@ namespace ComputerUse.Windows
                 if (entered)
                     effects.Add(Wire.Obj("stage", "input", "device", "mouse", "transport", "globalHID",
                                          "mechanism", "SendInput", "state", inFlight && submitted == 0 ? "possible"
-                                                    : plan.Kind == "scroll" && submitted == 0 ? "notInvoked" : "invoked"));
+                                                    : submitted == 0 ? "notInvoked" : "invoked"));
                 if (down)
                 {
                     string state = "invoked";
-                    try { if (provider.Send(new[] { new NativePointerEvent(plan.Up) }) != 1) op.Cleanup = "failed"; }
+                    try
+                    {
+                        if (r.SystemInput.Send("cleanup", 1, () => provider.Send(new[] { new NativePointerEvent(plan.Up) })) != 1)
+                        {
+                            op.Cleanup = "failed";
+                            state = "notInvoked";
+                        }
+                    }
                     catch { op.Cleanup = "failed"; state = "possible"; }
                     effects.Add(Wire.Obj("stage", "cleanup", "device", "mouse", "transport", "globalHID",
                                          "mechanism", "SendInput", "state", state));

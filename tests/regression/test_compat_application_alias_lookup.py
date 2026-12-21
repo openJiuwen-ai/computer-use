@@ -264,9 +264,9 @@ def test_explicit_element_read_keeps_fixed_window_and_original_menu_context():
     explicit_subtree(controller, fixed, snapshot)
     assert fixed._window_identity == root
     assert fixed._input_context == identity
-    assert fixed._lookup_context.window == identity
-    assert fixed._lookup_context.menu_only
-    source = controller.state(fixed._lookup_context.menus[0])
+    assert fixed.lookup_context.window == identity
+    assert fixed.lookup_context.menu_only
+    source = controller.state(fixed.lookup_context.menus[0])
     assert source.query_target == snapshot["binding"]
     assert source.menu_window_identity == identity
     assert app._instance.input_context == identity

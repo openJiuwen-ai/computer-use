@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""One macOS click can own foreground restitution through its public read suffix."""
+"""Retain an addressed write’s desktop evidence through its public read suffix."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ class ForegroundReturn:
     operation: str | None = None
     session: tuple[int, str] | None = None
     receipt: dict | None = None
+    separate_cleanup: bool = False
 
     async def finish(self):
         port = self.port

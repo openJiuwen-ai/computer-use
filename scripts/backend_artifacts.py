@@ -93,18 +93,22 @@ def artifact_name(root, target):
 MAC_BUNDLE = "os_adapter/macos/.build/Jiuwen CUA.app"
 MAC_DRIVER = f"{MAC_BUNDLE}/Contents/MacOS/computer-use-driver"
 MAC_INFO = f"{MAC_BUNDLE}/Contents/Info.plist"
+WINDOWS_REQUIRED = {
+    f"os_adapter/windows/.build/{name}"
+    for name in (
+        "computer-use-driver.exe",
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    )
+}
 
 
 def payload_allowed(name, target):
     if target.startswith("macos-"):
         return name.startswith(f"{MAC_BUNDLE}/")
     if target.startswith("windows-"):
-        return name in {
-            "os_adapter/windows/.build/computer-use-driver.exe",
-            "os_adapter/windows/.build/computer-use-capture.exe",
-            "os_adapter/windows/.build/computer-use-child-session.exe",
-            "os_adapter/windows/.build/Interop.NativeUIA.dll",
-        }
+        return name in WINDOWS_REQUIRED
     return PurePosixPath(name).parent.as_posix() == "os_adapter/linux/.build" and name.endswith(".whl")
 
 
@@ -166,7 +170,7 @@ def inspect_archive(path, *, root=None, target=None):
         }.get(TARGETS[actual_target][0])
         if not manifest["files"] or (required and required not in manifest["files"]):
             raise ValueError("Backend artifact has no driver.")
-        if actual_target.startswith("windows-") and len(manifest["files"]) != 4:
+        if actual_target.startswith("windows-") and not WINDOWS_REQUIRED.issubset(manifest["files"]):
             raise ValueError(
                 "Windows backend requires driver, capture helper, child-session host and UIA interop DLL."
             )
