@@ -4,8 +4,10 @@
 
 import asyncio
 import json
+import tomllib
 from base64 import b64decode
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -293,3 +295,30 @@ def test_tool_output_precedes_visual_input_and_one_confirmed_continuation(socket
             offsets.append(size)
     assert len(offsets) == 2 and offsets[0] > 0 and offsets[1] - offsets[0] >= 32000
     assert size - offsets[-1] >= 32000
+
+
+def test_realtime_installs_async_socks_support():
+    project = tomllib.loads((Path(__file__).resolve().parents[3] / "pyproject.toml").read_text(encoding="utf-8"))
+    runtime = project["project"]["optional-dependencies"]["realtime"]
+    tests = project["dependency-groups"]["test"]
+    assert any(dep.startswith("python-socks[asyncio]") and dep in tests for dep in runtime)
+
+
+def test_realtime_uses_system_socks_proxy(monkeypatch):
+    from python_socks.async_.asyncio import Proxy
+
+    # Exercise websockets' SOCKS path but stop before opening a network connection.
+    connect = AsyncMock(side_effect=OSError("proxy probe"))
+    monkeypatch.setattr("websockets.asyncio.client.get_proxy", lambda _: "socks5h://127.0.0.1:1080")
+    monkeypatch.setattr(Proxy, "connect", connect)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "create_connection", AsyncMock(side_effect=AssertionError("unexpected network I/O")))
+        with pytest.raises(OSError, match="proxy probe"):
+            async with client():
+                pytest.fail("Unexpected real connection")
+
+    asyncio.run(run())
+    assert connect.await_count == 1
+    assert connect.await_args.args[:2] == ("test-workspace.cn-beijing.maas.aliyuncs.com", 443)

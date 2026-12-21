@@ -53,7 +53,13 @@ def options(request):
 def failure(error):
     # Neither raw SDK exceptions nor provider diagnostics belong in the panel.
     if isinstance(error, ImportError):
-        return "缺少依赖，请安装 realtime 和 agent 可选组件。"
+        if error.name == "python_socks" or "python-socks" in str(error):
+            return "当前连接使用 SOCKS 代理，缺少 python-socks。请更新 realtime 组件后重启悬浮窗。"
+        if error.name == "websockets":
+            return "缺少 websockets，请安装 realtime 组件后重启悬浮窗。"
+        if error.name in {"openjiuwen", "mcp"}:
+            return "缺少桌面工具依赖，请安装 agent 组件后重启悬浮窗。"
+        return "组件加载失败，请检查当前 Python 环境中的依赖和版本。"
     if isinstance(error, (OSError, TimeoutError)):
         return "连接中断或超时，请检查网络及服务。"
     if isinstance(error, ValueError) and str(error) == "No audio received":

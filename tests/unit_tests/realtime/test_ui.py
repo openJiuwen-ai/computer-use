@@ -193,3 +193,20 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
     assert not {"DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(launch.call_args.kwargs["env"])
     assert json.loads(child.stdin.write.call_args.args[0]) == {"type": "config", "configured": True}
     child.stdin.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["connecting through a SOCKS proxy requires python-socks", "python-socks is required to use a SOCKS proxy"],
+)
+def test_missing_proxy_support_identifies_dependency_without_leaking_details(detail):
+    message = ui.failure(ImportError(detail))
+    assert "python-socks" in message and "SOCKS" in message
+    assert "agent" not in message
+    other = ui.failure(ImportError("sensitive input"))
+    assert "sensitive" not in other and "python-socks" not in other
+
+
+@pytest.mark.parametrize("module,extra", [("websockets", "realtime"), ("mcp", "agent"), ("openjiuwen", "agent")])
+def test_panel_names_missing_extra(module, extra):
+    assert extra in ui.failure(ModuleNotFoundError(name=module))

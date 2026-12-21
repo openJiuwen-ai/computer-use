@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.30,<2"]
-realtime = ["websockets>=15,<17"]
+realtime = ["websockets>=15,<17", "python-socks[asyncio]>=2.8,<3"]
 agent = [
     "anyio>=4.5",
     "mcp>=1.30,<2",
@@ -32,6 +32,7 @@ agent = [
 [dependency-groups]
 test = [
     "websockets>=15,<17",
+    "python-socks[asyncio]>=2.8,<3",
     "mcp>=1.30,<2",
     "pytest>=8.3.5",
     "pytest-html>=4.1.1",
