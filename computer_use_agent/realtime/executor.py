@@ -1,0 +1,77 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Dispatch completed realtime calls through the existing desktop toolkit."""
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
+
+from computer_use.protocol.primitives import nonempty, trim
+from computer_use.protocol.schema import obj, string
+
+from .session import FunctionCall, ToolSpec
+
+if TYPE_CHECKING:
+    from ..toolkit import ComputerUseToolkit
+
+# Match the MCP endpoint's strict fields, UTF-16 limits and title normalization.
+_INPUTS = {
+    "computer_use": obj({"code": string(nonblank=True, max=65536), "title": string(min=1, max=200).optional()}),
+    "computer_use_reset": obj({}),
+}
+
+
+def _tool_text(text: str, image_count: int) -> str:
+    """Correct openJiuwen's attachment notice only for images omitted by this bridge."""
+    notice = f"{image_count} image(s) attached as multimodal input."
+    if image_count and text.endswith(notice):
+        return text.removesuffix(notice) + f"{image_count} image(s) omitted from this tool result."
+    return text
+
+
+class DesktopExecutor:
+    """One per realtime session. The caller owns the toolkit and its activity scope."""
+
+    def __init__(
+        self,
+        toolkit: "ComputerUseToolkit",
+        *,
+        check_target: Callable[[], Awaitable[bool | None]] | None = None,
+    ):
+        self.tools: tuple[ToolSpec, ...] = tuple(
+            ToolSpec(name=tool.card.name, description=tool.card.description, parameters=tool.card.input_params)
+            for tool in toolkit.tools
+            if tool.card.name in _INPUTS
+        )
+        self._toolkit = toolkit
+        self._check_target = check_target
+        self._seen: set[str] = set()
+        self._lock = asyncio.Lock()
+
+    async def execute(self, call: FunctionCall) -> str:
+        nonempty(call.call_id, "call_id")
+        if call.call_id in self._seen:
+            raise ValueError("duplicate desktop tool call ID")
+        if not any(tool.name == call.name for tool in self.tools):
+            raise ValueError("Unknown realtime desktop tool")
+        arguments = call.arguments
+        if isinstance(arguments, dict) and isinstance(arguments.get("title"), str):
+            arguments = {**arguments, "title": trim(arguments["title"])}
+        inputs = _INPUTS[call.name].parse(arguments)
+
+        # Reserve before any await. Cancellation or a lost reply cannot rule out dispatch.
+        self._seen.add(call.call_id)
+        async with self._lock:
+            if self._check_target is not None and await self._check_target() is False:
+                raise RuntimeError("Realtime desktop target changed")
+            result = await self._toolkit.call(call.name, inputs)
+
+        # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
+        image_count = len(result.data.get("multimodal", ()))
+        payload = {"success": result.success, "content": _tool_text(result.data["content"], image_count)}
+        if "execution_progress" in result.data:
+            payload["execution_progress"] = result.data["execution_progress"]
+        if result.error:
+            payload["error"] = _tool_text(result.error, image_count)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
