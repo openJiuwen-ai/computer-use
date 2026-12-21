@@ -28,9 +28,9 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.operations import current_operation_budget
 from computer_use.session.surface_content import transient_content
 
+from .preparation import PreparedWindowSource
 from .publication import publish
 from .related import original_lifecycle
-from .source import WindowSource
 from .window_parts import _SELECTED_ITEM_GAP, _gap_line
 
 
@@ -255,7 +255,7 @@ async def reconcile_close(controller, related, directory, error):
     )
 
 
-class MacWindowSource(WindowSource):
+class MacWindowSource(PreparedWindowSource):
     foreground_read_warning = "macOS reads stay in the background. Use app.reopen() if the running app needs a window."
     capture_omitted = staticmethod(capture_omitted)
     reconcile_close = staticmethod(reconcile_close)

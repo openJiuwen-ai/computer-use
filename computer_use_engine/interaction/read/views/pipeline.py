@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.global_input import foreground_enabled
 from computer_use.interaction.query.instances.scope import resolve, sample_directory
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
@@ -100,6 +101,8 @@ class InterfaceReadPipeline:
         """
         # pylint: disable-next=protected-access
         controller, instance = self.controller, ui._instance
+        # Follow-up observations must not steal focus back from a newly opened window.
+        foreground_read = explicit_read and foreground_enabled(controller)
         changes = getattr(related, "changes", None)
         response = getattr(changes, "response", None)
         try:
@@ -129,14 +132,19 @@ class InterfaceReadPipeline:
             await source.reconcile_close(controller, related, instance.directory, error)
             raise
         finally:
-            if allow_foreground:
+            if allow_foreground and not foreground_read:
                 warning = observation_source(controller.transport.platform).foreground_read_warning
                 if warning:
                     warnings.warn(warning, FutureWarning, stacklevel=2)
         source = observation_source(directory["platform"])
-        async with source.prepared(controller, ui, directory, first, allow_foreground) as preparation:
-            if preparation is not None:
-                # A preparation can change geometry or modal membership. Rebind before acquisition.
+        prepare = foreground_read or (allow_foreground and directory["platform"] == "windows")
+        async with source.prepared(controller, ui, directory, first, prepare) as preparation:
+            already_front = (
+                foreground_read and preparation is not None and preparation["foreground"]
+                and preparation["activation"] == "notRequested" and preparation["raiseStatus"] == "notRequested"
+            )
+            if preparation is not None and not already_front:
+                # Activation and window ordering can change geometry or modal membership.
                 directory, _ = await resolve(controller, ui, view)
                 first = source.launch_receipt(first)
             return await self.collect_resolved(

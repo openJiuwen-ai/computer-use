@@ -179,7 +179,7 @@ import CoreGraphics
                                 "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
-                                "nativeForegroundInputV1",
+                                "nativeForegroundInputV1", "nativeObservationPreparation",
                                 "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
                                 "nativeGlobalInput:key", "nativeGlobalInput:insert", "nativeGlobalInput:paste",
                                 "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",

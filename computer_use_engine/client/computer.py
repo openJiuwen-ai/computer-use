@@ -121,8 +121,8 @@ class Computer:
     def __init__(self, *, allow_global_input=True, input_mode="default", app_provider=None):
         """Create a session. app_provider may return an App subclass for a selector or catalogue identifier.
 
-        On macOS and Windows, input_mode="foreground" also directs App and Element
-        input through the system mouse and keyboard. Reads stay independent.
+        On macOS and Windows, input_mode="foreground" brings the target window
+        forward before App.read() and uses the system mouse and keyboard for App and Element input.
         """
         from .factory import session_controller
 
@@ -694,7 +694,8 @@ class App:
                    visual="never"):
         """Display and return the app or window observation, with optional visual references.
 
-        Foreground preparation is available on Windows.
+        In foreground mode, macOS and Windows prepare the target window before collection.
+        The per-read allow_foreground option applies only to Windows in default mode.
         ``view="tree"`` returns accessibility text only and ignores ``visual``:
         OCR is never requested. OCR applies only to ``view="image"`` or
         ``view="both"``: ``visual="never"`` keeps the image without OCR;

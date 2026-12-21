@@ -131,7 +131,12 @@ def test_agent_mode_reaches_mcp():
 
     from computer_use_agent.config import AgentConfig
 
-    assert "Foreground mode is enabled" in input_description("foreground")
+    instructions = input_description("foreground")
+    assert "Foreground mode is enabled" in instructions
+    assert "app.read() brings" in instructions
+    assert "Reads do not select a window" not in instructions
+    assert "macOS reads in the background" not in instructions
+    assert "Foundation" in instructions and "field.type_text(value, replace=True)" in instructions
     assert "Only Computer requests global" not in input_description("foreground")
     assert "Only Computer requests global" in input_description("default")
     assert AgentConfig(input_mode="foreground").mcp_config().args[-2:] == ("--input-mode", "foreground")

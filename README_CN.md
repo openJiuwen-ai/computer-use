@@ -26,7 +26,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 **读取。** 获取应用的无障碍树和截图，通过控件名称、观察中的编号或图上的坐标定位。
 
-**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 和 Windows 的 App / Element 操作默认优先使用后台或定向路线。实验功能 [`Computer(input_mode="foreground")`](docs/mcp.md#实验性前台输入) 可让整个会话使用系统鼠标和键盘。
+**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 和 Windows 的 App / Element 操作默认优先使用后台或定向路线。实验功能 [`Computer(input_mode="foreground")`](docs/mcp.md#实验性前台输入) 可在读取前置前目标窗口，并使用系统鼠标和键盘操作。
 
 **确认。** 结合动作回执和写后观察核对结果。若证据不足，再按需读取界面。
 

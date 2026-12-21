@@ -40,7 +40,10 @@ def parser():
         "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,
         help="Pause desktop dispatch while the user is active (default: disabled).",
     )
-    result.add_argument("--input-mode", choices=("default", "foreground"))
+    result.add_argument(
+        "--input-mode", choices=("default", "foreground"),
+        help="Use foreground to activate the target before App.read() and operate it with the system mouse and keyboard.",
+    )
     result.add_argument("--max-iterations", type=int)
     result.add_argument("--debug", action="store_true")
     return result
@@ -185,6 +188,8 @@ async def main(argv=None):
 
             terminal.line(
                 f"Computer Use · DeepAgent\n模型：{settings['model']}\n"
+                f"输入模式 {config.input_mode if config.mcp is None else '由目标 MCP 配置'} · "
+                f"检测到用户输入时暂停 {'开启' if config.pause_on_user_input else '关闭'}\n"
                 f"全局输入授权：{config.allow_global_input if config.mcp is None else '由目标 MCP 配置'}\n"
                 f"运行记录：{journal.directory}\n"
                 "回车发送 · Ctrl+J / Alt+回车换行 · /help 查看命令 · Ctrl+C 中断并退出",
@@ -195,6 +200,7 @@ async def main(argv=None):
                 {
                     "model": settings["model"],
                     "allow_global_input": config.allow_global_input if config.mcp is None else None,
+                    "input_mode": config.input_mode if config.mcp is None else None,
                     "check_desktop": config.check_desktop,
                     "pause_on_user_input": config.pause_on_user_input,
                 },

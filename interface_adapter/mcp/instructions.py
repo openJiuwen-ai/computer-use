@@ -562,11 +562,21 @@ def input_description(mode):
         return DESCRIPTION
     if mode != "foreground":
         raise ValueError("input_mode must be 'default' or 'foreground'")
-    return DESCRIPTION.replace(
+    return (
+        "Foreground mode is enabled. Operate through the preloaded computer and the SDK directly. "
+        "Use Python's standard library for helpers. Do not assume Foundation, AppKit or other native "
+        "automation modules are installed. For a new query or complete value, call "
+        "field.type_text(value, replace=True) once. The driver handles focus and select-all. "
+        "A click followed by app.type_text inserts at the caret and may keep old text. "
+        "Use the returned observation before requesting another read.\n\n"
+    ) + DESCRIPTION.replace(
         _DEFAULT_INPUT,
-        "Foreground mode is enabled. App, Element and visual inputs bring the original window forward on "
-        "macOS and Windows and use the system pointer and keyboard, including held drags. Reads do not "
-        "select a window. Computer screen points and keys still use the live desktop and focus.\n",
+        "On macOS and Windows, app.read() brings the target window forward before collecting the tree "
+        "or screenshot. Use window=ref for a specific window. App, Element and visual inputs use the "
+        "system pointer and keyboard, including held drags. "
+        "Computer screen points and keys still use the live desktop and focus.\n",
+    ).replace(
+        "macOS reads in the background.", "Foreground preparation is automatic.",
     ).replace(
         "Windows App/Element paste restores the clipboard\nwhile it still owns the payload.",
         "Windows foreground paste leaves its text on the clipboard.",

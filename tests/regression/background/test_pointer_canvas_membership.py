@@ -552,7 +552,7 @@ def test_windows_read_with_only_desktop_pixels_keeps_original_coordinate_space(m
 
 def test_windows_explicit_preparation_rebinds_original_window_before_capturing_its_pixels(monkeypatch):
     from computer_use.interaction.read.acquisition.images.fixed import FixedWindowImagePipeline
-    from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
+    from computer_use.interaction.read.views.preparation import ObservationPreparationPipeline
 
     member = _member("original")
     part = _part(member, 145, "blue")

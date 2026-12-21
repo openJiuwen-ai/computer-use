@@ -15,7 +15,7 @@ enum NativeCommandResult {
         resource: NativeResourceAccess, query: NativeQueryAccess, control: NativeControlAccess,
         launch: NativeLaunchAccess
     ) async throws -> NativeCommandResult {
-        if ["inspect", "capture", "reopenApplication", "execute", "finishForegroundReturn"].contains(method) {
+        if ["inspect", "capture", "prepareObservation", "reopenApplication", "execute", "finishForegroundReturn"].contains(method) {
             let op = try operation((raw as? [String: Any])?["operation"])
             let deadline = ResolveNativeRequestDeadlinePass.run(op, enclosing: RequestDiagnostics.deadline)
             return try await RequestDiagnostics.$deadline.withValue(deadline) {
@@ -66,6 +66,9 @@ enum NativeCommandResult {
         case "locatePoint": return try .fields(resource.scopes.locatePoint(raw))
         case "capture": return try await .fields(CapturePipeline.collect(
             raw, operation: operation, scopes: resource.scopes))
+        case "prepareObservation":
+            return try await .fields(NativeObservationPreparation.run(
+                raw, operation: operation, resolve: resource.scopes.globalClickTarget, onEffect: control.recordEffect))
         case "reopenApplication":
             return try await .fields(NativeApplicationReopen.run(
                 raw, operation: operation, launch: launch))

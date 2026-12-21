@@ -26,7 +26,7 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 **Read.** Get an app's accessibility tree and screenshots. Use control names, observed references, or points from the image.
 
-**Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS and Windows, App / Element operations prefer background or directed input by default. Opt in to [experimental foreground input](docs/mcp.en.md#experimental-foreground-input) with `Computer(input_mode="foreground")` to use the system mouse and keyboard throughout a session.
+**Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS and Windows, App / Element operations prefer background or directed input by default. Opt in to [experimental foreground input](docs/mcp.en.md#experimental-foreground-input) with `Computer(input_mode="foreground")` to bring the target window forward before reading it and use the system mouse and keyboard for input.
 
 **Check.** Check the receipt and resulting observation. Read again if you need more evidence to verify the task.
 

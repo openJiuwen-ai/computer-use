@@ -91,7 +91,7 @@ import ApplicationServices
         return facts.readiness.awaitingReceiver()
     }
 
-    private func selection() -> CFRange? {
+    static func selection(of element: AXUIElement) -> CFRange? {
         guard let value = AXAccess.read(element, kAXSelectedTextRangeAttribute).value,
             CFGetTypeID(value) == AXValueGetTypeID()
         else { return nil }
@@ -117,7 +117,7 @@ import ApplicationServices
             try cellEditor?.requireAssociation(element: element, window: window)
         }
         let access = PreparationAccess(
-            ready: { try currentReceiver()?.ready == true }, selection: selection,
+            ready: { try currentReceiver()?.ready == true }, selection: { Self.selection(of: element) },
             preparePointer: {
                 try await pointer.prepare(
                     check: check, onPreparation: onPreparation,
@@ -261,12 +261,17 @@ import ApplicationServices
         guard [.focus, .insert, .replace, .paste].contains(intent) else {
             throw DriverError("pointer focus is preparation only", code: .invalidRequest)
         }
+        try await prepareEditor(preservesSelection: intent == .insert || intent == .paste,
+                                access: access, check: check, wait: wait)
+    }
+
+    // Foreground and directed clicks share the same receiver and selection contract.
+    static func prepareEditor(
+        preservesSelection: Bool, access: PreparationAccess, check: @MainActor () throws -> Void,
+        wait: @MainActor () async throws -> Void
+    ) async throws {
         try check()
         if try access.ready() { return }
-        // Insertion and paste preserve the existing caret or selection. Focus
-        // only establishes this exact receiver; whole replacement owns its
-        // later full-selection recipe.
-        let preservesSelection = intent == .insert || intent == .paste
         let range = preservesSelection ? access.selection() : nil
         try await access.preparePointer()
         // Preparing the window can itself finish an earlier focus request.

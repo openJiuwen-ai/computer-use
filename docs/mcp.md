@@ -119,7 +119,8 @@ with Computer(input_mode="foreground") as computer:
 ```
 
 - MCP 服务和 DeepAgent 命令行使用 `--input-mode foreground`。DeepAgent 配置文件可设置 `"input_mode": "foreground"`。自定义 MCP 进程时，将参数传给该服务。
-- 输入时按需置前原窗口，按当前窗口位置解析元素和截图点。点击、滚动和拖动会移动系统指针，按键送到当前准备好的接收者。操作完成后不主动归还焦点或移回鼠标。读取、查找、启动和重开应用沿用原行为。
+- `app.read()` 在采集界面树或截图前激活应用并置前已选窗口。有多个窗口且没有当前窗口时，按目录顺序用首个普通顶层窗口激活应用。用 `app.read(window=ref)` 选择特定窗口。可通过返回值的 `preparation` 查看置前结果。列举应用、列举窗口和读取整个桌面不会切换应用。
+- 输入时按需重新置前原窗口，按当前位置解析元素和截图点。点击、滚动和拖动会移动系统指针，按键送到当前准备好的接收者。操作完成后不主动归还焦点或移回鼠标。
 - `replace=True` 使用全选后输入，空字符串会清空内容。Windows 前台粘贴与 `computer.paste()` 一样会把文本留在系统剪贴板。聚焦、打开菜单和指定的原生动作在目标置前后执行。
 - `allow_global_input=False` 仍会禁止前台输入。驱动不支持或目标无法置前时，操作返回错误。发生部分派发时，先检查目标状态再决定是否继续。
 
@@ -235,7 +236,7 @@ SDK 先向原窗口发送移动事件，再向该窗口当前的本地接收者�
 移动事件可能改变悬停状态。若接收者随后变化，回执会保留已执行的准备，检查界面后再决定下一步。
 业务效果以写后观察为准。普通键和 Command 组合键使用 `app.press_key(key, window=ref)`。
 
-**前台与全局输入。** macOS 的 `app.read()` 直接观察运行中的应用，旧参数 `allow_foreground=True`
+**前台与全局输入。** 默认模式下，macOS 的 `app.read()` 直接观察运行中的应用，旧参数 `allow_foreground=True`
 在此平台已弃用。若应用正在运行且没有窗口，使用 `app.reopen()` 在后台请求打开窗口；
 回执区分请求已派发与已确认的窗口状态。Windows 可显式传入
 `app.read(window=ref, allow_foreground=True)` 为观察准备目标窗口，结果包含 `preparation`。

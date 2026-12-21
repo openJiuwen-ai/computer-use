@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
-from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
+from computer_use.interaction.read.views.preparation import ObservationPreparationPipeline
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import FixedWindowInvalidated
 from computer_use.protocol.execution import decode_execution_result, decode_observation_preparation_request
@@ -49,9 +49,9 @@ def setup(monkeypatch):
     ui = SimpleNamespace(_instance=instance, _anchor=None)
     resolve = AsyncMock(return_value=(directory, None))
     monkeypatch.setattr(MODULE + ".resolve", resolve)
-    monkeypatch.setattr("computer_use.interaction.read.views.windows_content.allowed", lambda _: {"root": item})
+    monkeypatch.setattr("computer_use.interaction.read.views.preparation.allowed", lambda _: {"root": item})
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.windows_content.select_surface",
+        "computer_use.interaction.read.views.preparation.select_surface",
         lambda *_: SimpleNamespace(surface="surface"),
     )
     pipeline = InterfaceReadPipeline(
@@ -126,3 +126,69 @@ def test_preparation_receipt_never_claims_redraw_confirmation():
     assert decode_execution_result("prepareObservation", RECEIPT) == RECEIPT
     with pytest.raises(ValueError):
         decode_execution_result("prepareObservation", {**RECEIPT, "redraw": "confirmed"})
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("view", ["tree", "image", "both"])
+def test_foreground_explicit_read_prepares_before_capture(monkeypatch, platform, view):
+    pipeline, ui, port, resolve, calls, directory = setup(monkeypatch)
+    pipeline.controller.input_mode = "foreground"
+    pipeline.controller.transport.platform = directory["platform"] = platform
+    fresh = {**directory, "observed": {"id": "after activation"}}
+    resolve.side_effect = [(directory, "old pixels"), (fresh, None)]
+    asyncio.run(pipeline.run(ui, view, False, None, explicit_read=True))
+    assert calls == [(TARGET, 3000)]
+    port.prepare_observation.assert_awaited_once_with("operation", TARGET, 2800)
+    args = pipeline.collect_resolved.call_args.args
+    assert args[4] is fresh and args[5] is None and args[6] is RECEIPT
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize(("mode", "explicit"), [("default", True), ("foreground", False)])
+def test_default_and_automatic_reads_do_not_switch_windows(monkeypatch, platform, mode, explicit):
+    pipeline, ui, port, resolve, calls, directory = setup(monkeypatch)
+    pipeline.controller.input_mode = mode
+    pipeline.controller.transport.platform = directory["platform"] = platform
+    asyncio.run(pipeline.run(ui, "tree", False, None, explicit_read=explicit))
+    port.prepare_observation.assert_not_awaited()
+    assert not calls and resolve.await_count == 1
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_foreground_read_of_already_active_window_skips_extra_directory(monkeypatch, platform):
+    pipeline, ui, port, resolve, _, directory = setup(monkeypatch)
+    pipeline.controller.input_mode = "foreground"
+    pipeline.controller.transport.platform = directory["platform"] = platform
+    prepared = {**RECEIPT, "activation": "notRequested", "raiseStatus": "notRequested"}
+    port.prepare_observation.return_value = prepared
+    asyncio.run(pipeline.run(ui, "image", False, None, explicit_read=True))
+    assert resolve.await_count == 1
+    assert pipeline.collect_resolved.call_args.args[6] is prepared
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("has_documents", [False, True])
+def test_foreground_app_read_without_a_primary_only_uses_a_document(monkeypatch, platform, has_documents):
+    pipeline, ui, port, _, calls, directory = setup(monkeypatch)
+    pipeline.controller.input_mode = "foreground"
+    pipeline.controller.transport.platform = directory["platform"] = platform
+    ui._instance.anchor = None
+    document = dict(directory["surfaces"][0], kind="window", nativeWindow=True, parentState="none")
+    directory["surfaces"] = [
+        dict(document, surface="popup", window="popup", kind="menu"),
+        dict(document, surface="panel", window="panel", parentState="known", parent="root"),
+    ]
+    if has_documents:
+        directory["surfaces"].extend([document, dict(document, surface="other", window="other")])
+    selected = []
+
+    def select(_, anchor):
+        selected.append(anchor)
+        return SimpleNamespace(surface=document["surface"])
+
+    monkeypatch.setattr("computer_use.interaction.read.views.preparation.select_surface", select)
+    asyncio.run(pipeline.run(ui, "tree", False, None, explicit_read=True))
+    assert selected == (["root"] if has_documents else [])
+    assert calls == ([(TARGET, 3000)] if has_documents else [])
+    assert port.prepare_observation.await_count == int(has_documents)
+    assert ui._instance.anchor is None

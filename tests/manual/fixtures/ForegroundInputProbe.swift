@@ -10,9 +10,15 @@ final class Pad: NSView {
     override func mouseUp(with event: NSEvent) {}
 }
 
+// A successful accessibility setter can leave focus in the previous editor.
+final class SearchField: NSSearchField {
+    override func setAccessibilityFocused(_ focused: Bool) {}
+}
+
 final class Document: NSWindow {
     var presses = 0, releases = 0, drags = 0, wheels = 0, keys = 0
-    let editor = NSTextView(frame: NSRect(x: 25, y: 110, width: 360, height: 90))
+    let editor = NSTextView(frame: NSRect(x: 25, y: 110, width: 360, height: 60))
+    let search = SearchField(frame: NSRect(x: 25, y: 177, width: 360, height: 26))
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown: presses += 1
@@ -26,7 +32,7 @@ final class Document: NSWindow {
     }
 
     var state: [String: Any] {
-        ["key": isKeyWindow, "text": editor.string, "keys": keys, "presses": presses,
+        ["key": isKeyWindow, "text": editor.string, "query": search.stringValue, "keys": keys, "presses": presses,
          "releases": releases, "wheels": wheels, "drags": drags]
     }
 }
@@ -52,6 +58,9 @@ for name in ["target", "sibling"] {
     window.editor.string = name
     window.editor.isRichText = false
     window.editor.setAccessibilityLabel("Probe editor")
+    window.search.stringValue = "大兴机场"
+    window.search.setAccessibilityLabel("Probe search")
+    window.contentView!.addSubview(window.search)
     window.contentView!.addSubview(window.editor)
     window.contentView!.addSubview(Pad(frame: NSRect(x: 0, y: 0, width: 410, height: 108)))
     window.makeFirstResponder(window.editor)

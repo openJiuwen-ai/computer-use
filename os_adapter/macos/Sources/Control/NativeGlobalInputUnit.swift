@@ -102,33 +102,17 @@ import CoreGraphics
             guard let from = request.start else {
                 throw DriverError("global pointer requires screen coordinates", code: .invalidRequest)
             }
-            // Pages are measured in display points. This supplies event distance
-            // only; it neither validates nor redirects the supplied coordinates.
-            var display = CGMainDisplayID(), count: UInt32 = 0
-            _ = CGGetDisplaysWithPoint(from, 1, &display, &count)
-            let bounds = CGDisplayBounds(display)
-            let viewport = CGSize(width: max(1, bounds.width), height: max(1, bounds.height))
-            let sequence = try NativePointerEvents(
-                request: request, from: from, to: request.end, viewport: viewport, source: Input.source())
+            let sequence = try pointerEvents(request, from: from)
             try await deliverPointer(sequence, receipt: receipt, check: check, onDispatch: dispatched,
                                      beforeUnheldEvent: { exposed = try window?.exposedPoint() }) { event, planned in
                 let point = request.kind == .drag ? planned : (exposed ?? planned)
-                AgentPointer.current?.move(
-                    to: point, window: nil,
-                    pulse: request.kind == .click
-                        && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
-                    count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
-                event.location = point
-                let effect = NativeInputActivity.begin(
-                    device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
-                event.post(tap: .cghidEventTap)
-                effect?.returned()
+                postPointer(event, at: point, request: request)
             }
         case "key", "insert", "paste", "replace", "focus":
             let request = try NativeKeyboardIntent(
                 unit: kind == "paste" ? "clipboard_paste" : kind == "focus" ? "prepare_receiver" : "key_sequence",
                 kind: kind, parameters: parameters, foreground: false)
-            try await window?.prepareReceiver(receipt: receipt, check: check)
+            try await window?.prepareReceiver(receipt: receipt, check: check, intent: request.kind)
             if request.kind == .focus {
                 receipt.confirmation = "confirmed"
                 receipt.detail = "The requested control has keyboard focus."
@@ -178,12 +162,57 @@ import CoreGraphics
         case "openMenu", "action":
             let request = try NativeObjectIntent(unit: "native_action", kind: kind, parameters: parameters)
             guard let window else { throw DriverError("action requires a foreground target", code: .invalidRequest) }
-            try await window.prepareReceiver(receipt: receipt, check: check, requireFocus: false)
+            try await window.prepareReceiver(receipt: receipt, check: check, intent: nil)
             try window.perform(request, dispatch: dispatched)
             posted()
         default: throw DriverError("unsupported global input intent", code: .invalidRequest)
         }
         receipt.dispatch = "dispatched"
+    }
+
+    private static func pointerEvents(_ request: NativePointerIntent, from: CGPoint) throws -> NativePointerEvents {
+        // Pages are measured in display points. This supplies event distance
+        // only; it neither validates nor redirects the supplied coordinates.
+        var display = CGMainDisplayID(), count: UInt32 = 0
+        _ = CGGetDisplaysWithPoint(from, 1, &display, &count)
+        let bounds = CGDisplayBounds(display)
+        let viewport = CGSize(width: max(1, bounds.width), height: max(1, bounds.height))
+        return try NativePointerEvents(
+            request: request, from: from, to: request.end, viewport: viewport, source: Input.source())
+    }
+
+    private static func postPointer(_ event: CGEvent, at point: CGPoint, request: NativePointerIntent) {
+        AgentPointer.current?.move(
+            to: point, window: nil,
+            pulse: request.kind == .click
+                && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
+            count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
+        event.location = point
+        let effect = NativeInputActivity.begin(
+            device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
+        event.post(tap: .cghidEventTap)
+        effect?.returned()
+    }
+
+    /// Use the same physical click sequence as a requested click. Only the later
+    /// key or text is requested input, even when focus acquisition changes the UI.
+    static func clickToFocus(at start: CGPoint, receipt: NativeExecutionReceipt,
+                             validate: () throws -> CGPoint) async throws {
+        let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click",
+            parameters: ["x": start.x, "y": start.y], foreground: false, screen: true)
+        let events = try pointerEvents(click, from: start)
+        var at = start, began = false
+        try await events.deliver(
+            check: { _, held in if !held { at = try validate() } },
+            post: { event, _ in
+                if !began {
+                    receipt.recordPreparation("position system pointer for editor focus")
+                    began = true
+                }
+                if event.type == .leftMouseDown { receipt.recordPreparation("click original editor for focus") }
+                postPointer(event, at: at, request: click)
+            }, canRelease: { true }, skipped: receipt.recordCleanupUnknown,
+            onDispatch: { try Input.requireDesktopInput() }, onPosted: {})
     }
 
     private static func objectEndpoint(

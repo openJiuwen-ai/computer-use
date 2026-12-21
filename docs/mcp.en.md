@@ -133,7 +133,8 @@ with Computer(input_mode="foreground") as computer:
 ```
 
 - Pass `--input-mode foreground` to the MCP server or DeepAgent CLI. DeepAgent also accepts `"input_mode": "foreground"` in its configuration. For a custom MCP process, pass the flag to that server.
-- The driver brings the original window forward as needed, then resolves elements and image points using current geometry. Clicks, scrolling and drags move the system pointer. The session leaves focus and the pointer in place after input. Reads, lookups, launch and reopen keep their existing behavior.
+- `app.read()` activates the app and brings its selected window forward before collecting the tree or screenshot. If several windows have no current selection, activation uses the first ordinary top-level window in the catalogue. Use `app.read(window=ref)` to choose a specific window. Check the returned `preparation` for the outcome. Listing apps or windows and reading the desktop leave the foreground unchanged.
+- Input brings the original window back to the front as needed, then resolves elements and image points using current geometry. Clicks, scrolling and drags move the system pointer. The session leaves focus and the pointer in place after input.
 - `replace=True` selects all before typing. An empty replacement clears the field. On Windows, foreground paste leaves the text on the system clipboard like `computer.paste()`. Focus, menu opening and named native actions run after foreground preparation.
 - `allow_global_input=False` still blocks foreground input. An unsupported driver or failed activation returns an error. Check the target after partial dispatch before deciding whether to continue.
 
@@ -314,7 +315,7 @@ selects from the newly delivered image.
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 
-**Foreground and global input.** On macOS, `app.read()` observes a running application in place. The
+**Foreground and global input.** By default, macOS `app.read()` observes a running application in place. The
 `allow_foreground=True` read option is deprecated on this platform. When the app is running without a window,
 use `app.reopen()` to request a window in the background. Its receipt distinguishes dispatch from confirmed window state.
 On Windows, `app.read(window=ref, allow_foreground=True)` allows observation preparation and returns a `preparation` record.

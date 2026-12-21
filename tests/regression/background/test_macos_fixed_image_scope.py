@@ -29,9 +29,9 @@ from computer_use.interaction.read.views.changes import PostwriteChanges
 from computer_use.interaction.read.views.close_transition import wait_for_close_transition
 from computer_use.interaction.read.views.collection import CollectionPlan
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.preparation import ObservationPreparationPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.window_parts import WindowPart
-from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
 from computer_use.interaction.write.request.observation import WriteWithObservation
 from computer_use.native.contracts import Binding
 from computer_use.native.lifecycle import OperationLease
