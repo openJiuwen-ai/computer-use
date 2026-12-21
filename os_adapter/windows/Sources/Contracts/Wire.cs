@@ -137,7 +137,7 @@ namespace ComputerUse.Windows
         }
     }
 
-    internal sealed class Request
+    internal sealed partial class Request
     {
         // Preparation and collection share one soft observation budget. The
         // isolated worker retains a separate hard bound for blocked providers.
@@ -149,6 +149,7 @@ namespace ComputerUse.Windows
         internal double Deadline;
         internal double ObservationDeadline = Double.PositiveInfinity;
         internal bool Effect, Dispatched;
+        internal bool MinimumInput = false;
         internal bool ForegroundRecoveryAttempted = false;
         // Present only during a negotiated click's native preparation scope.
         internal INativePreparationJournal ClickPreparation = null;

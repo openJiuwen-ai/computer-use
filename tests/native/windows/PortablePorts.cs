@@ -36,6 +36,7 @@ namespace System.Web.Script.Serialization
 
 namespace System.Windows.Automation
 {
+    internal sealed class ElementNotAvailableException : System.Exception {}
     internal sealed class ControlType
     {
         internal static readonly ControlType Edit = new ControlType(), Document = new ControlType();
@@ -103,6 +104,8 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeApplicationLaunch
     {
+        internal object Reopen(System.Collections.Generic.Dictionary<string, object> target, Request r)
+        { throw new System.NotSupportedException(); }
         internal void Require(string id) { throw new System.NotSupportedException(); }
         internal object Execute(NativeWriteOperation op, System.Collections.Generic.Dictionary<string, object> target,
             System.Collections.Generic.Dictionary<string, object> command, Request r) { throw new System.NotSupportedException(); }

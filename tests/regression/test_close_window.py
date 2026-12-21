@@ -211,18 +211,22 @@ def test_closed_a_does_not_lower_close_to_remaining_b():
 
 
 @pytest.mark.parametrize("confirm", [False, True])
-def test_windows_close_dispatches_once_to_exact_window_and_reports_observed_lifetime(confirm):
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_windows_close_dispatches_once_to_exact_window_and_reports_observed_lifetime(confirm, metadata_only):
     controller, app = setup()
     app._instance.input_context = window_scope(controller, app, ref(app, "b")).identity
-    a, b = {**surface("a"), "node": ROOT.node}, surface("b")
+    addressed = replace(ROOT, node=None) if metadata_only else ROOT
+    a, b = {**surface("a"), "node": addressed.node, "accessibility": not metadata_only}, surface("b")
     current = {**directory(a, b, focus="b"), "platform": "windows"}
     close = Primitive("close", "native_action", Channel.OBJECT, Knowledge.YES, Knowledge.YES, action="Window.Close")
     port = RecordingPort(
-        [observed(close, binding=ROOT, platform="windows")],
-        [StepResult(ROOT, Dispatch.DISPATCHED, "Close request sent")],
+        [observed(close, binding=addressed, platform="windows")],
+        [StepResult(addressed, Dispatch.DISPATCHED, "Close request sent")],
         policy=HostPolicy(allow_global_input=False),
     )
     controller.transport.platform = "windows"
+    if metadata_only:
+        controller.transport.capabilities = (*controller.transport.capabilities, "nativeWindowCloseBinding")
     controller.port.calls = port.calls
     controller.transport.retain_session = lambda _: nullcontext()
     controller.engine = Engine(port)
@@ -241,7 +245,7 @@ def test_windows_close_dispatches_once_to_exact_window_and_reports_observed_life
 
     assert len(port.commands) == 1
     command = port.commands[0]
-    assert command.target == ROOT and command.primitive == close
+    assert command.target == addressed and command.primitive == close
     assert not command.prepare and not command.foreground and not command.intent.global_input
     assert port.finished == ["operation"]
     assert result.intent == "closeWindow" and result.target == f"Window {ref(app, 'a')}"

@@ -97,10 +97,10 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
-def test_public_window_catalogue_reports_unsupported_without_fallback(platform):
+def test_public_window_catalogue_reports_unsupported_without_any_metadata_route(platform):
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
     native.connection.platform = platform
-    if platform != "macos":
+    if platform == "linux":
         native.capabilities.add("nativeWindowCatalogue")
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
     native.directory = AsyncMock()
@@ -111,6 +111,86 @@ def test_public_window_catalogue_reports_unsupported_without_fallback(platform):
         assert failure.value.code == "unsupported_operation"
     native.directory.assert_not_awaited()
     assert not native.queries
+
+
+@pytest.mark.parametrize("isolated", ["nativeReadIsolation", "nativeVisualSurfaceQuery"])
+def test_windows_legacy_catalogue_joins_the_original_window_identities_without_a_tree(isolated):
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.connection.platform = "windows"
+    native.capabilities.update({"nativeDirectory", isolated})
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    controller = session_controller(native)
+    leases, requests = set(), []
+
+    async def lookup(operation, _binding, query, _timeout):
+        leases.add(operation)
+        requests.append(query)
+        if query["kind"] == "applications":
+            return decode_directory({
+                "kind": "applications", "platform": "windows", "session": "session", "scope": "runningWindows",
+                "observed": directory()["observed"], "stopReasons": ["missing unrelated metadata"],
+                "applications": [
+                    {"id": key, "displayName": "Editor", "aliases": ["Fixture" if key != "other" else "Peer"],
+                     "isRunning": True, "path": None, "identifier": None,
+                     "windows": [{"selector": "instance:" + key, "window": key}]}
+                    for key in ("one", "other", "two")
+                ],
+            })
+        key = query["application"]
+        assert key != "other"
+        profile = {"includeAccessibility": False} if isolated == "nativeReadIsolation" else {"profile": "visual"}
+        assert query == {"kind": "surfaces", "application": key, **profile}
+        owned = surface(key, "Same title")
+        if key == "two":
+            owned["instance"] = "replacement"
+        return {**directory(owned, surface("other", "Same title")), "application": key, "platform": "windows"}
+
+    native.directory = lookup
+    with computer_for_controller(controller) as computer:
+        catalogue = computer.list_windows(app_name="fixture")
+        (row,) = catalogue.windows
+        assert row.title == "Same title" and row.app_is_foreground is None
+        assert controller.interfaces.application(row.app_id)["selector"] == "one"
+        assert "missing unrelated metadata" in catalogue.stop_reasons
+        assert any("nativeWindowCatalogue" in reason for reason in catalogue.stop_reasons)
+        assert len(requests) == 3 and len(leases) == 1
+        assert not native.queries
+
+
+def test_windows_metadata_catalogue_reuses_the_application_and_distinguishes_its_windows():
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.connection.platform = "windows"
+    native.capabilities.add("nativeWindowCatalogue")
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    controller = session_controller(native)
+    entries = [
+        {"selector": "application:a", "window": {**surface(k, "same"), "instance": "instance:" + k},
+         "appIsForeground": True}
+        for k in ("first", "second")
+    ]
+    answer = {
+        "kind": "windowCatalogue",
+        "appName": "Fixture",
+        "session": "session",
+        "platform": "windows",
+        "windows": entries,
+        "observed": directory(window("first"))["observed"],
+        "stopReasons": ["one inaccessible window"],
+    }
+
+    async def lookup(_operation, _binding, query, _timeout):
+        assert query == {"kind": "windowCatalogue", "appName": "Fixture"}
+        return decode_directory(answer)
+
+    native.directory = lookup
+    with computer_for_controller(controller) as computer:
+        catalogue = computer.list_windows(app_name="Fixture")
+        a, b = catalogue.windows
+        assert a.app_id == b.app_id and a.window_ref != b.window_ref
+        assert catalogue.stop_reasons == ("one inaccessible window",)
+        assert not native.queries
+    with pytest.raises(ValueError):
+        decode_directory({**answer, "windows": [entries[0], entries[0]]})
 
 
 def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():

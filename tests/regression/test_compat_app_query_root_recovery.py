@@ -183,6 +183,33 @@ def test_app_display_uses_one_confirmed_window_family_without_guessing_unrelated
     )
 
 
+@pytest.mark.parametrize(
+    ("node", "target", "effect", "lost_proxy"),
+    [
+        ("root", "observationNode", "none", True),
+        ("child", "observationNode", "none", False),
+        ("root", "request", "none", False),
+        ("root", "observationNode", "possible", False),
+    ],
+)
+def test_expired_uia_observation_is_only_recoverable_on_the_requested_query_root(node, target, effect, lost_proxy):
+    root = Binding("session", "instance", "window", "surface", "root")
+    error = ComputerUseError(
+        {"code": "stale_target", "effect": effect, "target": target, "detail": "opaque native diagnostic"},
+        method="inspect",
+    )
+    port = SimpleNamespace(platform="windows", query_nodes=AsyncMock(side_effect=error))
+    query = TargetQuery(port, "lease", root, lambda: 1000)
+    with pytest.raises(ComputerUseError) as caught:
+        asyncio.run(query._node(node))
+    if lost_proxy:
+        assert isinstance(caught.value, QueryRootUnavailable)
+        assert caught.value.binding == root and caught.value.__cause__ is error
+    else:
+        assert caught.value is error
+    port.query_nodes.assert_awaited_once()
+
+
 def test_recorded_invalid_root_is_classified_structurally_without_weakening_children_checks():
     payload = json.loads(
         gzip.decompress((Path(__file__).parents[1] / "fixtures/recorded/live9-invalid-popup-root.json.gz").read_bytes())

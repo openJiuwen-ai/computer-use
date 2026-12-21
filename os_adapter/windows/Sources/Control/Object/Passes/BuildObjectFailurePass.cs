@@ -15,8 +15,6 @@ namespace ComputerUse.Windows
         internal const string Effects = "PURE/RESOURCE";
         internal static void Run(Exception error, NativeWriteOperation operation, Dictionary<string, object> result)
         {
-            if (operation.AppInsertPin != null && operation.AppInsertPin.AppInsertRecipient != null)
-                error = NativeAppInsertRecipientFailure.Preserve(error);
             var desktopCleanup = error as NativeDesktopCleanupFailure;
             if (desktopCleanup != null)
                 operation.RetireWorker(desktopCleanup.Reason);
@@ -28,8 +26,7 @@ namespace ComputerUse.Windows
             result["detail"] = error.Message.Length == 0 ? "Native object operation failed." : error.Message;
             if (operation.SelectionPreparationStarted && !operation.Dispatched)
                 result["detail"] += " Replacement text was not sent; native selection preparation may have changed the selection.";
-            if (!(error is NativeAppInsertRecipientFailure) && !operation.Dispatched && !operation.SelectionPreparationStarted &&
-                (string)result["errorCode"] == "input_unavailable")
+            if (operation.RouteUnavailable(error, (string)result["errorCode"]))
                 result["retryReason"] = "routeUnavailable";
         }
     }

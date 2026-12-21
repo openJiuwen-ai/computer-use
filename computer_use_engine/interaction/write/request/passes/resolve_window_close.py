@@ -56,6 +56,13 @@ def create(*, controller):
             raise local_failure("normal window close is unavailable on this platform", "input_unavailable")
         target = plan.request.target
         identity = WindowIdentity(target.root_window, target.surface, target.instance)
+        if platform == "windows" and "nativeWindowCloseBinding" in native.capabilities:
+            # A metadata-only window is sufficient. The driver revalidates this
+            # lifetime next to its single WindowPattern or WM_CLOSE submission.
+            require_identity(owner, identity)
+            return replace(
+                plan, target=replace(target, node=None), mechanism=Intent("action", {"action": "Window.Close"})
+            )
         # Refresh only technical facts, retaining the original exact identity.
         # Neither the foreground window nor a modal child becomes the close target.
         # UIHandle exposes the separate instance catalogue to internal pipelines.

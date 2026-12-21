@@ -200,8 +200,9 @@ def test_macos_focus_requires_one_confirmed_application_seed(native_read, extra)
         (True, 4, None, "Malformed text-range evidence cannot establish confirmed offsets."),
     ],
 )
+@pytest.mark.parametrize("line_source", ["IUIAutomation.TextPattern.TextUnit.Line", "Win32.Edit.EM_LINEINDEX"])
 def test_windows_text_retains_confirmed_utf16_ranges_and_rejected_provider_evidence(
-    native_read, position, units, expected_start, expected_issue
+    native_read, position, units, expected_start, expected_issue, line_source
 ):
     raw = observation("windows")
     text = "中文😀"
@@ -225,7 +226,7 @@ def test_windows_text_retains_confirmed_utf16_ranges_and_rejected_provider_evide
             "state": "complete",
         },
         "Text.LineRanges": {
-            "source": "IUIAutomation.TextPattern.TextUnit.Line",
+            "source": line_source,
             "requestedUnit": "Line",
             "unitSupport": "unconfirmed",
             "anchor": anchor,

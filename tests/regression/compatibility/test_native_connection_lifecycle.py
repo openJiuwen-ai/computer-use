@@ -302,7 +302,10 @@ def test_native_launch_preserves_driver_override_and_platform_transport(
     monkeypatch.setattr(native, "startup_provenance", lambda _command: provenance)
     monkeypatch.setattr(native, "get_preview_handler", preview)
     monkeypatch.setattr(native.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(native.asyncio, "create_subprocess_exec", spawn)
+    if platform == "win32":
+        monkeypatch.setattr(native, "start_windows_driver", spawn)
+    else:
+        monkeypatch.setattr(native.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setenv("COMPUTER_USE_PREVIEW_FD", "3")
     monkeypatch.setenv("COMPUTER_USE_LIFETIME_FD", "4")
 

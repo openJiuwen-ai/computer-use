@@ -43,6 +43,8 @@ def create(
         row = next(row for row in rows if row["node"] == selected.node)
         result = native_snapshots(selected, tree.session, [row])[row["reference"]]
         result["source"]["ref"] = None
+        if value.menu_nodes:
+            result["lookup_menu_nodes"] = value.menu_nodes
         if result.get("scope_kind") == "applicationMenu":
             result["menu_window_identity"] = value.plan.state.menu_window_identity
         return result

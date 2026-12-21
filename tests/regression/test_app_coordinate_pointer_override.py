@@ -63,7 +63,7 @@ def test_retained_point_override_preserves_binding_and_other_platform_wire(platf
     executed = writes.call_args.args[0]
     assert executed.target == captured.target
     assert executed.intent.global_input is False
-    assert executed.intent.parameters.get("pointerOnly") is (True if platform == "macos" else None)
+    assert executed.intent.parameters.get("pointerOnly") is (True if platform in ("macos", "windows") else None)
     assert executed.intent.parameters["x"] == 10 and executed.intent.parameters["y"] == 20
 
 

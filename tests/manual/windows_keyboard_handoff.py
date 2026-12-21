@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Exercise an Element key and a pinned text sequence while two real WPF fields exchange focus."""
+"""Exercise an Element key and directed text while two real WPF fields exchange focus."""
 
 import argparse
 import json
@@ -26,6 +26,7 @@ def run(output):
         "System.Xaml.dll",
         "WPF/WindowsBase.dll",
         "WPF/UIAutomationClient.dll",
+        "WPF/UIAutomationClientsideProviders.dll",
         "WPF/UIAutomationTypes.dll",
         "WPF/UIAutomationProvider.dll",
         "WPF/PresentationCore.dll",
@@ -34,7 +35,7 @@ def run(output):
     executable = output / "KeyboardFocusHandoff.exe"
     arguments = [
         "/nologo",
-        "/target:winexe",
+        "/target:exe",
         "/platform:x64",
         "/warnaserror+",
         "/main:ComputerUse.Windows.KeyboardFocusHandoff",
@@ -49,11 +50,12 @@ def run(output):
     subprocess.run([framework / "csc.exe", f"@{response}"], check=True)
     (output / interop.name).write_bytes(interop.read_bytes())
     report = output / "received.json"
-    subprocess.run([executable, report], timeout=45, check=True)
+    subprocess.run([executable, report], timeout=45, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
     cases = json.loads(report.read_bytes())["cases"]
     changed_key, stable_key, changed_sequence, stable_sequence = cases
     assert changed_key["switches"] == 1 and changed_key["dispatch"] == "notDispatched", cases
     assert changed_key["originalKeys"] == changed_key["neighborKeys"] == 0, cases
+    assert stable_key["error"] is None and stable_key["dispatch"] == "dispatched", cases
     assert stable_key["originalKeys"] == 1 and stable_key["neighborKeys"] == 0, cases
     assert changed_sequence["moved"] and changed_sequence["error"] == "input_unavailable", cases
     assert changed_sequence["originalAdded"] == changed_sequence["neighborAdded"] == 0, cases

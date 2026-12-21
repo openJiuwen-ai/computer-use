@@ -28,12 +28,14 @@ from computer_use.native.contracts import (
     ClickTransportEvidence,
     Confirmation,
     CurrentReceiverEvidence,
+    DesktopImpact,
     Dispatch,
     Facts,
     GlobalTarget,
     HostPolicy,
     InputContext,
     InputEffect,
+    InputProgress,
     Knowledge,
     NativeImpact,
     OpenedOperation,
@@ -50,7 +52,7 @@ from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
 from computer_use.protocol.records import relation_end, relation_slots
 from computer_use.session.capture_options import visual_text_requested
-from computer_use.session.operations import application_activity_scope
+from computer_use.session.operations import application_activity_scope, current_operation_budget
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import Record
@@ -112,7 +114,8 @@ def decode_context(value):
     current = value.get("currentReceiver")
     if current is not None:
         values["current_receiver"] = CurrentReceiverEvidence(
-            current["state"], current["node"], tuple(current["ancestors"]), current.get("detail", "")
+            current["state"], current["node"], tuple(current["ancestors"]),
+            current.get("detail", ""), current.get("source"),
         )
     for name in ("selection_known", "geometry_current", "window_route", "pointer_route"):
         values[name] = Knowledge(values[name])
@@ -175,13 +178,60 @@ def decode_click_receipt(value):
 def decode_native_impact(value):
     if value is None:
         return None
-    return NativeImpact(
+    desktop = value.get("desktopChanges")
+    detail = {}
+    if any(field in value for field in ("observations", "revocationReason", "clipboardProgress", "systemInput")):
+        detail["observations"] = tuple(
+            {
+                "stage": item["stage"],
+                "time_ms": item["timeMs"],
+                "source": item["source"],
+                "foreground": item["foreground"],
+                "activations": item["activations"],
+                "focus_known": item["focusKnown"],
+                "activity_known": item["activityKnown"],
+            }
+            for item in value.get("observations", ())
+        )
+        detail["revocation_reason"] = value.get("revocationReason")
+        detail["clipboard_progress"] = tuple(
+            {"phase": item["phase"], "status": item["status"], "time_ms": item["timeMs"], "sequence": item["sequence"]}
+            for item in value.get("clipboardProgress", ())
+        )
+        counts = {}
+        for batch in value.get("systemInput", ()):
+            stage, entered, returned = batch["stage"], batch["entered"], batch["returned"]
+            if stage in counts or not returned <= entered <= batch["offered"]:
+                raise ValueError("protocol: inconsistent SendInput event counts")
+            outstanding = entered - returned
+            if batch["accepted"] > batch["offered"] - outstanding or (outstanding and not batch["uncertain"]):
+                raise ValueError("protocol: inconsistent SendInput event counts")
+            counts[stage] = {
+                "stage": stage,
+                "entered": entered,
+                "returned": returned,
+                "offered": batch["offered"],
+                "accepted": batch["accepted"],
+                "uncertain": batch["uncertain"],
+                "last_error": batch["lastError"],
+            }
+        detail["system_input"] = tuple(counts.values())
+    impact_type = DesktopImpact if detail else NativeImpact
+    return impact_type(
         value["coverage"],
         tuple(InputEffect(**item) for item in value["effects"]),
         Knowledge(value["foregroundChanged"]),
         value["clipboardRestoration"],
         value.get("omittedEffects", 0),
         value.get("foregroundRestoration", "unavailable"),
+        None if desktop is None else {
+            "keyboard_focus": desktop["keyboardFocus"], "cursor": desktop["cursor"],
+            "target_order": desktop["targetOrder"], "clipboard": desktop["clipboard"],
+            "input_activity": desktop["inputActivity"], "global_input": desktop["globalInput"],
+            **({"capture": desktop["capture"]} if "capture" in desktop else {}),
+            **({"cursor_clip": desktop["cursorClip"]} if "cursorClip" in desktop else {}),
+        },
+        **detail,
     )
 
 
@@ -201,6 +251,7 @@ def decode_step_result(value, *, platform=None):
             InputEffect("preparation", "focus", "process", "processApplicationActivationNotification", "invoked"),
         )
     )
+    progress = value.get("inputProgress")
     return StepResult(
         decode_binding(value["target"]), Dispatch(value["dispatch"]), value["detail"],
         tuple(value["preparation"]), Confirmation(value["confirmation"]), Cleanup(value["cleanup"]),
@@ -208,6 +259,10 @@ def decode_step_result(value, *, platform=None):
         decode_click_receipt(value.get("click")), impact,
         value.get("appChangeInputBaseline"), value.get("satisfiedIntent"), value.get("observeWindowLayout", False),
         value.get("observationIntent"), local_activity_only,
+        input_progress=None if progress is None else InputProgress(
+            progress["unit"], progress["planned"], progress["acceptedAtLeast"], progress["confirmedAtLeast"],
+            progress["moreMayHaveRun"], progress["stopReason"], tuple(progress["held"]),
+        ),
     )
 
 
@@ -235,6 +290,11 @@ class ConnectionPort:
     @property
     def capabilities(self):
         return self.connection.capabilities
+
+    @property
+    def supports_address_inspection(self):
+        """The peer accepts a narrower inputContext query for the original binding."""
+        return "nativeDirectedFallbackV1" in self.capabilities
 
     @property
     def activity_scopes(self):
@@ -375,7 +435,12 @@ class ConnectionPort:
         )
         if intent_evidence:
             request["intentEvidence"] = "v1"
+        if mode == "write" and "nativeDispatchEvidenceV1" in self.capabilities:
+            request["dispatchEvidence"] = "v1"
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
+        if value.get("dispatchEvidence") != request.get("dispatchEvidence"):
+            self.calls.retired = True
+            raise ValueError("Native begin did not preserve dispatch evidence negotiation")
         if value.get("actionIntentOffers") != request.get("actionIntentOffers"):
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested action intent offers")
@@ -388,9 +453,13 @@ class ConnectionPort:
         bound = decode_binding(value["target"])
         if mode == "write":
             follow_input_preview(self.connection, target, bound, intent)
-        self._operations[value["operation"]] = (self.connection.session_identity, original, version, action_offers)
-        while len(self._operations) > 8:
-            self._operations.pop(next(iter(self._operations)))
+        # Only an addressed write may retain desktop observations across the
+        # public read suffix. Nested read leases and Computer keep ordinary cleanup.
+        addressed = mode == "write" and isinstance(target, Binding) and target.root_window is not None
+        self._operations[value["operation"]] = (
+            self.connection.session_identity, original, version, action_offers, addressed,
+            "dispatchEvidence" in request,
+        )
         return OpenedOperation(
             value["operation"], bound, version, value.get("appChangeBaseline"),
             value.get("windowVisibilityPrepared"),
@@ -520,6 +589,7 @@ class ConnectionPort:
         receiver=None,
         basis=(),
         current_receiver=False,
+        minimum=False,
     ):
         self._check(operation)
         launch = isinstance(target, ApplicationBinding)
@@ -531,6 +601,12 @@ class ConnectionPort:
         if invalid_launch:
             raise ValueError("Application launch cannot select an element or editor")
         query = dict(kind="launch") if launch else dict(kind="inputContext", within=list(within))
+        if minimum:
+            original_window = not launch and target.surface is not None
+            selected = any((actuator, receiver, basis, current_receiver))
+            if not self.supports_address_inspection or not original_window or selected:
+                raise ValueError("Address-only inspection requires an original input binding")
+            query["minimum"] = True
         if current_receiver:
             invalid_basis = (
                 True
@@ -648,6 +724,8 @@ class ConnectionPort:
         native_intent_evidence = "nativeIntentEvidenceV1" in self.capabilities
         original_intent = json.loads(self._operations[operation][1])
         action_offers = self._operations[operation][3]
+        if any("mechanismFamily" in p for p in value["primitives"]) and not self._operations[operation][4]:
+            raise ValueError("An independent mechanism requires a bound window")
         if any("satisfiesIntent" in p for p in value["primitives"]) and (
             not action_offers or original_intent["kind"] != "openMenu"
         ):
@@ -678,6 +756,7 @@ class ConnectionPort:
                 click=decode_click_offer(p.get("click"), version, self.platform, action_offers=action_offers),
                 global_input=Knowledge(p.get("globalInput", "unknown")),
                 keyboard_editing=p.get("keyboardEditing"),
+                mechanism_family=p.get("mechanismFamily"),
                 satisfies_intent=p.get("satisfiesIntent"),
                 text_route=(p.get("textRoute") if native_intent_evidence
                             else legacy_text_route(self.platform, original_intent, value, p)),
@@ -718,6 +797,8 @@ class ConnectionPort:
             receiver=receiver,
             application_menu=value.get("applicationMenu"),
             unavailable_reason=value.get("unavailableReason"),
+            address_issue=value.get("addressIssue"),
+            selection_issue=value.get("selectionIssue"),
             action_intent_offers=action_offers,
         )
 
@@ -996,7 +1077,8 @@ class ConnectionPort:
         query = dict(kind="appChanges", application=application)
         if after is not None:
             valid_token = isinstance(after, str) and bool(after)
-            if not valid_token or type(delay_ms) is not int or not 1 <= delay_ms <= 400:
+            integer_delay = isinstance(delay_ms, int) and not isinstance(delay_ms, bool)
+            if not valid_token or not integer_delay or not 1 <= delay_ms <= 400:
                 raise ValueError("Invalid application change token or event-wait limit")
             query = dict(kind="waitAppChange", application=application, after=after, timeoutMs=delay_ms)
         result = await self.connection.request(
@@ -1120,6 +1202,8 @@ class ConnectionPort:
         )
         if decode_binding(result["binding"]) != target:
             raise ValueError("Application reopen returned a different running instance")
+        if "impact" in result:
+            return {**result, "impact": decode_native_impact(result["impact"])}
         return result
 
     async def prepare_observation(self, operation, target, timeout_ms):
@@ -1169,9 +1253,47 @@ class ConnectionPort:
             raise ValueError("Native capture exceeded its requested image budget")
         return value
 
+    def _addressed_evidence(self, operation):
+        opened = self._operations[operation]
+        return opened[4] and opened[5]
+
+    def _check_capture(self, operation, value):
+        desktop = (value.get("impact") or {}).get("desktopChanges") or {}
+        if ("capture" in desktop or "cursorClip" in desktop) and not self._addressed_evidence(operation):
+            self.calls.retired = True
+            raise ValueError("Unnegotiated foreground capture or cursor confinement evidence")
+
+    def _check_progress(self, operation, command, value):
+        progress = value.get("inputProgress")
+        if progress is None:
+            return
+        if (not self._addressed_evidence(operation) or command.prepare
+                or command.primitive.unit not in ("key_sequence", "native_text_edit")):
+            self.calls.retired = True
+            raise ValueError("Unnegotiated or misplaced input progress")
+        intent = command.intent
+        if intent.kind == "key":
+            valid = command.primitive.unit == "key_sequence" and progress["unit"] in ("keyEvent", "command")
+        else:
+            length = utf16_length(intent.parameters["text"])
+            valid = progress["unit"] == "utf16" and progress["planned"] == length
+            if intent.kind == "replace" and length == 0:
+                # An empty replacement may use a command or a sequence of
+                # key events. The native sender owns the event count.
+                valid = progress["unit"] == "command" or (
+                    command.primitive.unit == "key_sequence" and progress["unit"] == "keyEvent"
+                )
+            if command.primitive.unit == "native_text_edit":
+                valid = valid and progress["acceptedAtLeast"] in (0, progress["planned"])
+        if not valid:
+            self.calls.retired = True
+            raise ValueError("Input progress changed the requested input units")
+
     async def execute(self, operation, step, command, timeout_ms):
         original = self._check(operation)
         version = self._operations[operation][2]
+        if command.primitive.mechanism_family is not None and not self._operations[operation][4]:
+            raise ValueError("An independent mechanism requires a bound window")
         if command.primitive.unit == "native_selection" and version not in ("v2", "v3"):
             raise ValueError("Native selection requires the negotiated v2 click contract")
         if (
@@ -1186,26 +1308,8 @@ class ConnectionPort:
                 "invalid_request",
                 "execute",
             )
-        if (
-            command.intent.kind == "replace"
-            and command.primitive.unit == "key_sequence"
-            and "nativeTextReplacement" not in self.capabilities
-        ):
-            raise local_failure(
-                "backend does not provide nativeTextReplacement",
-                "unsupported_operation",
-                "execute",
-            )
-        if (
-            command.primitive.unit == "pointer_sequence"
-            and command.target.node is not None
-            and "nativeElementPointer" not in self.capabilities
-        ):
-            raise local_failure(
-                "backend does not provide nativeElementPointer",
-                "unsupported_operation",
-                "execute",
-            )
+        # The bound primitive is the execution contract. Additional wire
+        # features are needed only for relations carried in the request.
         if (
             command.actuator is not None
             and command.actuator.relation == "controlPart"
@@ -1248,9 +1352,22 @@ class ConnectionPort:
             target=encode_target(command.target),
             foreground=command.foreground,
         )
-        value = await self.connection.request(
-            "execute", dict(operation=operation, step=step, command=wire), dict(timeoutMs=timeout_ms)
-        )
+        options = dict(timeoutMs=timeout_ms)
+        if self._operations[operation][4] and command.primitive.unit in ("key_sequence", "native_text_edit"):
+            def cancelled_reply(raw):
+                self._check(operation)
+                receipt = self._decode_execute(operation, command, version, raw)
+                if receipt.target != command.target:
+                    raise ValueError("Cancelled input changed its target")
+                return receipt
+
+            options["onCancelledReply"] = cancelled_reply
+        value = await self.connection.request("execute", dict(operation=operation, step=step, command=wire), options)
+        return self._decode_execute(operation, command, version, value)
+
+    def _decode_execute(self, operation, command, version, value):
+        self._check_capture(operation, value)
+        self._check_progress(operation, command, value)
         if ("click" in value) != (version in ("v1", "v2", "v3")):
             self.calls.retired = True
             raise ValueError("Native receipt does not match the negotiated click contract")
@@ -1336,13 +1453,26 @@ class ConnectionPort:
         self._check(operation)
         owner = current_return.get()
         params = {"operation": operation}
-        # The click contract is present only on an addressed write. Ordinary
-        # reads and direct Computer calls retain their existing finish contract.
-        owned_click = owner is not None and owner.port is self and (self._operations[operation][2] is not None)
-        if owned_click and self.platform == "macos" and ("nativePostwriteForegroundReturn" in self.capabilities):
-            params["afterObservation"] = True
+        if owner is not None and owner.port is self and "nativePostwriteForegroundReturn" in self.capabilities:
+            opened = self._operations[operation]
+            if self.platform == "macos" and opened[2] is not None:
+                params["afterObservation"] = True
+            elif self.platform == "windows" and opened[4]:
+                # A cancelled directed operation has no read suffix.
+                # Close it with finish.
+                # Deferring would leave the driver waiting for a new claim
+                # that the cancelled operation budget cannot admit.
+                budget = current_operation_budget()
+                if budget is None or not budget.cancelled():
+                    params["afterObservation"] = True
+                    # This contract finishes the input pair now. The later
+                    # desktop handoff has an independent cleanup result.
+                    owner.separate_cleanup = True
         generation = self.connection.session_identity
-        value = await self.connection.request("finish", params, dict(timeoutMs=1000))
+        # A write can span arbitrarily many per-window reads. Keep its
+        # negotiated evidence until the last phase, independent of read count.
+        opened = self._operations.pop(operation)
+        value = await self.connection.request("finish", params, {"timeoutMs": 1000})
         if "foregroundPending" in value:
             if (
                 not params.get("afterObservation")
@@ -1351,12 +1481,18 @@ class ConnectionPort:
             ):
                 raise ValueError("Unexpected native foreground return handoff")
             owner.operation, owner.session = operation, generation
+            self._operations[operation] = opened
         return Cleanup(value["cleanup"])
 
     async def finish_foreground_return(self, operation, timeout_ms):
-        value = await self.connection.request(
-            "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
-        )
+        self._check(operation)
+        try:
+            value = await self.connection.request(
+                "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
+            )
+            self._check_capture(operation, value)
+        finally:
+            self._operations.pop(operation, None)
         return ForegroundReturnReceipt(
             decode_native_impact(value["impact"]), tuple(value["preparation"]), Cleanup(value["cleanup"])
         )
