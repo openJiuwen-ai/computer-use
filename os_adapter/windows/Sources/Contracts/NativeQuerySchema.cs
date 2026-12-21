@@ -39,11 +39,13 @@ namespace ComputerUse.Windows
             switch (kind)
             {
             case "applications":
-                Wire.Keys(query, "kind", "windowTitle,launchSelector,installation");
+                Wire.Keys(query, "kind", "windowTitle,launchSelector,installation,windowSummary");
                 if (query.Count > 2)
                     throw new Failure("invalid_request", "applications discovery accepts one scope");
                 if (query.ContainsKey("windowTitle") && Wire.Str(query, "windowTitle").Length > 4094)
                     throw new Failure("invalid_request", "windowTitle exceeds the Win32 caption query limit");
+                if (query.ContainsKey("windowSummary") && !Wire.Bool(query, "windowSummary"))
+                    throw new Failure("invalid_request", "windowSummary must be true when requested");
                 if (query.ContainsKey("launchSelector"))
                     Wire.Str(query, "launchSelector");
                 if (query.ContainsKey("installation"))

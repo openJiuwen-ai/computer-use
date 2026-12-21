@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import os
 import time
 import weakref
 from contextlib import contextmanager
@@ -22,7 +23,26 @@ _active = 0
 application_activity_scope = ContextVar("computer_use_application_activity_scope", default=None)
 _budget = ContextVar("computer_use_operation_budget", default=None)
 _cancellation_source = ContextVar("computer_use_operation_cancellation", default=None)
-OPERATION_TARGET_MS = 1000
+
+
+def env_milliseconds(name: str, default: int, *, floor: int = 1) -> int:
+    """Read a millisecond budget from the environment, falling back to ``default``.
+
+    ``floor`` is the smallest value that still counts as configured: below it the
+    shipped default wins, so an empty, malformed or nonsensical entry leaves the
+    historical behaviour untouched.  Slow hosts raise their budgets through these
+    names; nothing here changes a default on its own.
+    """
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= floor else default
+
+
+# Optional settling keeps its one-second latency target unless a host is known to
+# answer native requests slower than that; widening it never reorders input.
+OPERATION_TARGET_MS = env_milliseconds("COMPUTER_USE_LATENCY_TARGET_MS", 1000)
 _NATIVE_CLOCK = time.monotonic
 _EVENT_IS_SET = Event.is_set
 

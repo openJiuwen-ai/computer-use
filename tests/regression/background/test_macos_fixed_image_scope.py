@@ -541,11 +541,9 @@ def test_public_read_resolves_number_from_recovered_original_window(monkeypatch,
         else:
             record = prop(name, {"items": [{"nativeType": "AXUIElement", "data": {"ref": target}}
                                            for target in targets]}, "CFArray")
-        return {**record, "read": {"complete": True, "details": [
-            [key, {"nativeType": "provider", "data": value}]
-            for key, value in {"relation": True, "certainty": "confirmed", "state": "complete",
-                               "offset": 0, "total": len(targets)}.items()
-        ]}}
+        fields = {"relation": True, "certainty": "confirmed", "state": "complete", "offset": 0, "total": len(targets)}
+        details = [[key, {"nativeType": "provider", "data": value}] for key, value in fields.items()]
+        return {**record, "read": {"complete": True, "details": details}}
 
     def capture(which):
         title = "Read back from original window" if which == "element" else "Recovered command field"
@@ -854,6 +852,7 @@ def test_related_fixed_window_waits_for_its_late_content(monkeypatch, scenario, 
         return {**changed, "reason": "event", "events": [event]}
 
     monkeypatch.setattr(pipeline.windows, "member", member)
+
     def monotonic():
         return clock[0]
 
@@ -1067,7 +1066,10 @@ def test_omitted_window_pixels_need_native_confirmation_and_never_update_members
     result = pipeline.run(scope, view, False, None, allow_foreground=allow_foreground, explicit_read=True)
     if live:
         observed = asyncio.run(result)
-        assert observed.screenshot is image
+        assert observed.source_screenshot is image
+        with Image.open(BytesIO(observed.screenshot)) as frame, Image.open(BytesIO(image)) as original:
+            assert frame.size == (original.width + 64, original.height + 38)
+            assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
         metadata = observation_data(observed)
         assert metadata["partial"] and metadata["content_available"]
         assert {gap.component for gap in metadata["gaps"]} == (
@@ -1165,11 +1167,14 @@ def _deliver_recovered_pixels(monkeypatch, *, earlier_image=False):
         "coordinates": {"toNative": [1, 0, 0, 1, 0, 0]},
     }))
     observation = asyncio.run(pipeline.run(scope, "image", False, None, explicit_read=True))
-    assert observation.screenshot is new_image
+    assert observation.source_screenshot is new_image
+    with Image.open(BytesIO(observation.screenshot)) as frame, Image.open(BytesIO(new_image)) as original:
+        assert frame.size == (original.width + 64, original.height + 38)
+        assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
     assert not state.members
 
     recovered = app.point((1, 1), window=ref)
-    assert recovered._image.png is observation.screenshot
+    assert recovered._image.png is observation.source_screenshot
     assert recovered._binding == replace(expected, capture="recovered")
     return controller, state, app, ref, entry, recovered, earlier
 
@@ -1871,9 +1876,7 @@ def test_omitted_exact_native_root_reaches_the_write_engine(monkeypatch, gesture
     "options",
     [
         ClickOption(button=button, count=count)
-        for button in ("left", "right", "middle")
-        for count in (1, 2)
-        if (button, count) != ("left", 1)
+        for button, count in (("left", 2), ("right", 1), ("right", 2), ("middle", 1), ("middle", 2))
     ],
 )
 @pytest.mark.parametrize("retained", [False, True])

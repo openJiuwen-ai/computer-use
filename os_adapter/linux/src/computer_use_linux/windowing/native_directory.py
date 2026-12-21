@@ -114,9 +114,10 @@ class NativeDirectory:
             self.accessibility_gap(error, ctx, notes, detail)
             return [], False
 
-    def discover(self, ctx, *, include_installations=True) -> DirectoryRead:
+    def discover(self, ctx, *, include_installations=True, window_summary=False) -> DirectoryRead:
         ax, notes = self.b.ax, []
         windows = self.windows(ctx, notes)
+        windows_complete = not notes
         applications, process_ids = {}, {}
         entries, _ = self.accessibility_entries(ax.applications, ctx, notes, "Application accessibility unavailable: ")
         for obj in entries:
@@ -171,6 +172,12 @@ class NativeDirectory:
                 )
             members.setdefault(identifier_local, []).append(item)
             match_keys.setdefault(identifier_local, set()).update(window_class_keys(w.wm_class))
+        if window_summary and windows_complete:
+            for app_id, app in applications.items():
+                visible = [item.window for item in members.get(app_id, ()) if item.window.mapped]
+                app["windowSummary"] = {
+                    "count": len(visible), "titles": [w.title[:512] for w in visible if w.title][:2],
+                }
         for identifier_local, keys in match_keys.items():
             if len(keys) > 64:
                 gap(notes, "Application window-class identities exceed 64 entries.")
@@ -214,9 +221,9 @@ class NativeDirectory:
                 gap(notes, "Installed application metadata unavailable: " + str(error))
         return DirectoryRead(applications, members, windows, list(dict.fromkeys(notes))[:128])
 
-    def applications(self, ctx):
+    def applications(self, ctx, *, window_summary=False):
         start = int(now())
-        apps, _, _, notes = self.discover(ctx)
+        apps, _, _, notes = self.discover(ctx, window_summary=window_summary)
         return dict(
             kind="applications",
             session=self.session,

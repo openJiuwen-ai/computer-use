@@ -101,7 +101,7 @@ import XCTest
         }
     }
 
-    private func asciiLayout(_ text: String) -> Input.LayoutText? {
+    private let asciiLayout: @MainActor (String) -> Input.LayoutText? = { text in
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
         return Input.LayoutText.plan(text, source: Input.LayoutText.Source.read(source))
     }
@@ -705,6 +705,46 @@ import XCTest
         XCTAssertFalse(accepts("list", kAXMenuItemRole, false, nil))
         XCTAssertFalse(accepts("list", kAXTextFieldRole, false, true))
         XCTAssertFalse(accepts("none", kAXMenuItemRole, false, true))
+    }
+
+    func testLiteralContinuationRevalidatesTheOriginalAutocompleteCaret() throws {
+        let pid: pid_t = 901
+        let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        let root = AXUIElementCreateApplication(901), editor = AXUIElementCreateApplication(902)
+        let suggestion = AXUIElementCreateApplication(903), other = AXUIElementCreateApplication(904)
+        let refreshed = AXUIElementCreateApplication(905)
+        var queries = NativeKeyboardRecipient.Queries()
+        queries.focusReport = { _ in .element(suggestion) }
+        queries.actualPID = { _ in pid }
+        queries.windowID = { _ in window.id }
+        queries.focusedWindow = { _ in root }
+        queries.fieldWindow = { _ in root }
+        var recipient = try NativeKeyboardRecipient.resolve(window, using: queries)
+        recipient.expectedLocalFocus = .init(element: editor, window: root)
+        let dispatch = NativeKeyboardRecipient.DispatchFocus()
+        let delivery = NativeKeyboardDelivery.process(recipient)
+        let continuation = try XCTUnwrap(
+            delivery.followingLocalReceiver(dispatch, allowsAutocomplete: true).processRecipient)
+        let ordinary = try XCTUnwrap(delivery.followingLocalReceiver(dispatch).processRecipient)
+        queries.matchesAutocompleteCaret = { original, current, scope, actualPID in
+            CFEqual(original, editor) && (CFEqual(current, suggestion) || CFEqual(current, refreshed))
+                && CFEqual(scope, root) && actualPID == pid
+        }
+
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        dispatch.updateAutocomplete(editor: editor, window: root)
+        XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(refreshed) }
+        XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        XCTAssertThrowsError(try ordinary.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(other) }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(suggestion) }
+        queries.focusedWindow = { _ in other }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
+        queries.focusedWindow = { _ in root }
+        queries.matchesAutocompleteCaret = { _, _, _, _ in false }
+        XCTAssertThrowsError(try continuation.validateFocus(using: queries))
     }
 
     func testExplicitlyInactiveTextPreparesLocallyButUnknownActivityDoesNotDisqualifyIt() throws {

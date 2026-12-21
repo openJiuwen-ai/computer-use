@@ -450,23 +450,26 @@ enum NativeRecreatedChildHit {
 }
 
 enum NativeOwnedElementHit {
+    enum Click { case none, plain, other }
     enum Part { case passiveContent, directRowCell, editorContent }
 
     static func matches<Object>(
-        _ target: Object, hit: Object, frame: CGRect, plainClick: Bool = false, same: (Object, Object) -> Bool,
+        _ target: Object, hit: Object, frame: CGRect, click: Click = .none, same: (Object, Object) -> Bool,
         role: (Object) throws -> String?, parent: (Object) throws -> Object?,
         inWindow: (Object) throws -> Bool, passive: (Object, Part) throws -> Bool,
         hitFrame: (Object) throws -> CGRect?, webControlLabel: (Object) -> Object? = { _ in nil },
-        editableOwner: (Object) -> Object? = { _ in nil }
+        editableOwner: (Object) -> Object? = { _ in nil }, requiresToggleLabel: Bool = false
     ) rethrows -> Bool {
         guard let targetRole = try role(target) else { return false }
-        if plainClick, targetRole == kAXTextFieldRole || targetRole == kAXTextAreaRole {
+        let toggle = targetRole == kAXCheckBoxRole || targetRole == kAXRadioButtonRole
+        if requiresToggleLabel && !toggle { return false }
+        if click == .plain, targetRole == kAXTextFieldRole || targetRole == kAXTextAreaRole {
             guard let partRole = try role(hit), [kAXGroupRole, kAXStaticTextRole].contains(partRole),
                 let owner = editableOwner(hit), same(owner, target)
             else { return false }
             return try passive(hit, .editorContent)
         }
-        if plainClick, targetRole == kAXCheckBoxRole || targetRole == kAXRadioButtonRole {
+        if click == .plain, toggle {
             // A wrapping HTML label activates its associated control. An arbitrary
             // ancestor, or an interactive child hit inside the label, cannot.
             guard try role(hit) == kAXGroupRole, let owner = try parent(target), same(owner, hit),
@@ -474,7 +477,7 @@ enum NativeOwnedElementHit {
             else { return false }
             return try passive(hit, .passiveContent)
         }
-        guard targetRole == kAXButtonRole || targetRole == kAXRowRole || (plainClick && targetRole == kAXCellRole),
+        guard targetRole == kAXButtonRole || targetRole == kAXRowRole || (click != .none && targetRole == kAXCellRole),
             let hitRole = try role(hit), try inWindow(target), try inWindow(hit)
         else { return false }
         if targetRole == kAXCellRole {

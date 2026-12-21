@@ -14,7 +14,11 @@ from computer_use.interaction.query.instances.scope import (
     member_target,
     refresh,
 )
-from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.components.support import (
+    ObservationGap,
+    expired_image_trees,
+    retain_expired_image_trees,
+)
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
@@ -30,8 +34,9 @@ from .capture_companions import (
     SHARING_CONTROL_BUDGET_MS,
     SHARING_CONTROL_FIELDS,
     CapturedSharingControl,
-    captured_parent,
+    captured_family_parent,
     optional_classification_exhausted,
+    unclassified_visual_child,
 )
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
@@ -48,8 +53,8 @@ from .window_parts import (
 )
 
 
-def raise_unrecoverable_probe_error(controller, session, generation, error):
-    """Only a local, effect-free observation failure may fall back to pixels."""
+def raise_unrecoverable_observation_error(controller, session, generation, error):
+    """Preserve failures that cannot be isolated to an optional component."""
     if isinstance(error, OperationDeadlineExceeded):
         raise error
     if (
@@ -67,11 +72,18 @@ def raise_unrecoverable_probe_error(controller, session, generation, error):
 
 
 async def probe_capture_status(reader, ui, request, plan, directory, permitted, identity, parts):
-    """Classify an optional child without turning incomplete evidence into a pixel request."""
+    """Classify a capture companion with a narrow, optional AX query."""
     controller = reader.controller
     supports_budget = "nativeOptionalObservationBudgetV1" in controller.transport.capabilities
     item = permitted[identity.window]
-    parent = captured_parent(item, directory, parts)
+    unclassified = supports_budget and request.view == "image" and unclassified_visual_child(item, directory)
+
+    def captured_parent(candidate, *, allow_unclassified=False):
+        return captured_family_parent(
+            candidate, directory, parts, allow_unclassified=allow_unclassified, allow_focused_sheet=supports_budget,
+        )
+
+    parent = captured_parent(item, allow_unclassified=unclassified)
     if parent is None:
         return directory, permitted, None
     session = directory["session"]
@@ -91,7 +103,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
         current = permitted.get(identity.window)
         if current is None or WindowIdentity.of(current) != identity or identity.window == plan.principal:
             return None
-        if captured_parent(current, directory, parts) is None:
+        if captured_parent(current) is None:
             return None
         if probe is None:
             probe = WindowPart(member_target(instance_state(ui), current))
@@ -111,7 +123,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 item = permitted.get(identity.window)
                 if item is None or WindowIdentity.of(item) != identity:
                     return directory, permitted, None
-                parent = captured_parent(item, directory, parts) if identity.window != plan.principal else None
+                parent = captured_parent(item) if identity.window != plan.principal else None
             if parent is None or item.get("node") is None or item.get("accessibility") is not True:
                 return directory, permitted, None
             remaining_observation_budget_ms()
@@ -120,7 +132,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 fields=None if request.full else list(SHARING_CONTROL_FIELDS),
             )
     except (ComputerUseError, TimeoutError) as error:
-        raise_unrecoverable_probe_error(controller, session, generation, error)
+        raise_unrecoverable_observation_error(controller, session, generation, error)
         if isinstance(error, OptionalObservationBudgetExceeded) or (
             isinstance(error, ComputerUseError) and optional_classification_exhausted(error.code, error.detail)
         ):
@@ -131,7 +143,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
     if matches_window and probe.target.session == session and probe.target.node == item["node"]:
         signature = probe.tree.capture.sharing_control_signature(probe.target.node)
         if signature is not None:
-            probe.capture_status = CapturedSharingControl(parent.identity, *signature)
+            probe.capture_status = CapturedSharingControl(parent, *signature)
             plan.fold_capture_status(identity, item, directory)
             return directory, permitted, probe
     same_source = probe.identity == identity and probe.target.session == session and probe.target.node == item["node"]
@@ -353,16 +365,34 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             if item is None or WindowIdentity.of(item) != identity:
                 continue
         if part is None:
-            part = await reader.member(
-                ui,
-                item,
-                member_view,
-                max_nodes=DEFAULT_WINDOW_MAX_NODES
-                if not parts or recollecting or identity == plan.menu_origin
-                else 200,
-                component_budget_ms=2000 if related is not None else None,
-                **source.member_options(controller, ui, request, item, member_view, recollecting),
+            # Missing AX evidence does not remove this child's own pixel route.
+            optional_pixels = (
+                companion_image and member_view == "image" and key != plan.principal and identity != plan.menu_origin
+                and unclassified_visual_child(item, directory)
+                and captured_family_parent(
+                    item, directory, parts, allow_unclassified=True, allow_focused_sheet=True,
+                ) is not None
             )
+            generation = controller.port.connection.session_identity if optional_pixels else None
+            try:
+                with controller.port.calls.limit(600) if optional_pixels else nullcontext():
+                    part = await reader.member(
+                        ui,
+                        item,
+                        member_view,
+                        max_nodes=DEFAULT_WINDOW_MAX_NODES
+                        if not parts or recollecting or identity == plan.menu_origin
+                        else 200,
+                        component_budget_ms=2000 if related is not None else None,
+                        **source.member_options(controller, ui, request, item, member_view, recollecting),
+                    )
+            except (ComputerUseError, TimeoutError) as error:
+                if not optional_pixels:
+                    if expired_image_trees(error) is not None:
+                        retain_expired_image_trees(error, (part.tree for part in parts if part.tree is not None))
+                    raise
+                raise_unrecoverable_observation_error(controller, directory["session"], generation, error)
+                part = WindowPart(member_target(instance, item), gaps=(_collection_gap("image", error),))
         part = merge_member_capture(
             parts, part, recollecting=recollecting,
             upgraded_tree=identity in plan.tree_upgrades and "tree" in components(member_view),

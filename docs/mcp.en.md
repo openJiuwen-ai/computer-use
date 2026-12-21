@@ -82,11 +82,10 @@ the `computer_use` and `computer_use_reset` tools, then send your agent:
 Use computer_use to list the running applications and verify calls to this computer's backend.
 ```
 
-The tool provides `computer`, `print()` and `print_image()`. The code for this first
-check is:
+The tool provides `computer`. Calling `list_apps()` directly prints the application list.
 
 ```python
-print(computer.list_apps())
+computer.list_apps()
 ```
 
 You should receive the backend's application list. Tool discovery verifies the MCP
@@ -104,9 +103,12 @@ still requires system permissions.
 
 ## 4. Interface reference
 
-SDK methods return synchronously. Select an application with `computer.app(id)`, observe it with
-`app.read(view="both")`, then use methods such as `app.element(name_or_path).click()`.
-Every explicit read samples again. MCP first shows the complete observation and then shows diffs by default.
+SDK reads print their results and return the original Python values synchronously. In Python scripts and MCP,
+assigning a result still displays app and window catalogues, accessibility trees, text pages and captured details.
+Select an application with `computer.app(id)`.
+`app.read(view="both")` automatically displays its tree and screenshot. Then use methods such as
+`app.element(name_or_path).click()`. An explicit UI read samples again. MCP first shows the complete observation
+and then shows diffs by default.
 Use `app.read(full=True)` for the full view. In the SDK, `observation.text` remains complete.
 
 Every action keeps its receipt in a batched call. Automatic observations of the same scope may be coalesced.
@@ -126,10 +128,11 @@ from computer_use import Computer
 
 
 with Computer() as computer:
-    for app in computer.list_apps():
-        print(app.id, app.display_name, app.is_running)
+    computer.list_apps()
 ```
 
+Use `apps = computer.list_apps()` to keep the displayed list for further work. A read that captures a screenshot
+prints its byte count in the terminal and returns the PNG in `observation.screenshot`. MCP displays the image.
 The context manager calls `Computer.close()` on exit. When embedding the SDK in an asyncio or GUI application,
 run blocking SDK calls in a worker thread.
 
@@ -139,7 +142,9 @@ Existing Elements and image points retain their bindings. Name and path lookups 
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
 On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
-same-name instances. Select a row from `catalogue.windows` and call `computer.app(row.app_id).read(window=row.window_ref)`.
+same-name instances. If a display name has no match, an exact bundle name can identify a single running app, such as
+`TextEdit` when its display name is localized. Select a row from `catalogue.windows` and call
+`computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.
 On macOS and Windows, `app.close_window(ref)` requests normal window closure. The caller handles save prompts.
 
@@ -154,6 +159,32 @@ app.click(at=p)
 p = computer.point((120, 80))         # From a desktop screenshot already received.
 computer.click(target=p)
 ```
+
+To aim a screenshot click, preview the point in one tool call.
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+Window and desktop screenshots have right and bottom rulers starting at zero. Their ticks span the whole PNG,
+including the margins. Screenshot content starts at `(0, 0)`. Use points inside the content for input.
+
+MCP returns a 3x magnified crop with a crosshair at the selected point. Both images place the horizontal ruler
+below the content and the vertical ruler to its right. The full screenshot has ticks every 20 pixels and labels
+every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
+To correct the aim, use `p = p.at((x, y))` and call `p.preview()` again. The corrected point stays on the original
+screenshot even after a new read of the same window.
+Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
+the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
+
+![Queue screenshot with full-canvas rulers](assets/screenshot-point-rulers.png)
+
+![3x preview of point (1437, 633) on the same screenshot](assets/screenshot-point-zoom.png)
+
+If a later read delivers a new window image, existing points keep their original mapping. Calling `app.point()` again
+selects from the newly delivered image.
 
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
@@ -223,9 +254,10 @@ Moves do not renew it, and an expired gesture cannot continue. Local SDK loops c
 If you crop or scale an image for analysis, map its coordinates back to the delivered full image using the crop offset
 and scale. A custom PNG does not automatically provide that mapping.
 
-`print(gesture.status())` reads the native state through the connection that created the gesture, without sending input,
-renewing the deadline or reconnecting. `holding` means the native down/up pair was still open at sampling time;
-`expired` means it ended at its deadline, and `released` indicates another terminal state. `unknown` means the driver
+`gesture.status()` reads the native state through the connection that created the gesture. It automatically prints
+the sample. The call sends no input and preserves the original deadline and connection. `holding` means the native
+down/up pair was still open at sampling time. `expired` means it ended at its deadline, and `released` indicates
+another terminal state. `unknown` means the driver
 cannot confirm the gesture state. `remainingMs` and `timeoutMs` are milliseconds; `sampledAtUptimeMs` uses the driver's
 monotonic clock. `position` is the last dispatched native screen point, not an image-pixel coordinate.
 The deadline continues while images are delivered and the model responds; a sample does not guarantee the gesture
@@ -234,7 +266,7 @@ When the original recipient disappears, a terminal gesture can carry `releaseDis
 confirm that the control received mouse-up. See [window-directed drag semantics](app-drag.md).
 
 `move_and_observe()` returns `DragFeedback(action, observation, gesture, ...)`: move, read, then sample native state.
-Direct SDK callers consume those fields themselves; MCP automatically presents the available parts in its normal tool result.
+The SDK prints the move receipt, observation summary and sampled state and returns their fields. MCP also displays the captured image.
 If reading or querying state fails after movement, the original exception is raised with the completed parts in
 `drag_feedback`, and the feedback identifies the missing stage. The move is never automatically replayed.
 An observation without an image returns `observation_error`; check what already happened before issuing input again.
@@ -335,10 +367,19 @@ Add another MCP connector; the command is unchanged except for `--desktop isolat
 }
 ```
 
-The client still sees `computer_use` and `computer_use_reset`. A preview appears in the lower-right
-corner by default; use `--isolated-preview hidden`, `--isolated-topmost`, and
-`--isolated-size 1872x1248` to change it. A second child session does not connect, so do not run
-parallel isolated tasks through child sessions; use one virtual machine per parallel task.
+The client still sees `computer_use` and `computer_use_reset`. A resizable preview window appears
+by default, and it can be maximized. The window size only affects the monitor view; it does not
+change the isolated desktop resolution. The window opens at native 1:1 when the desktop fits the
+screen, and scales the whole desktop into the work area when it does not. Dragging the window
+larger than the desktop returns to 1:1; dragging it smaller scales the whole desktop into the
+current window. Minimize sends the preview to the taskbar and does not stop the isolated desktop
+task. Clicking the picture does not steal focus from the main desktop.
+Omit `--isolated-size` and the desktop becomes the largest 1:1 view that fits the primary
+screen's working area, so another machine does not need a new size. Pass
+`--isolated-size 1872x1248` when the resolution must stay fixed.
+Use `--isolated-preview hidden` or `--isolated-topmost` to change the window.
+A second child session does not connect, so do not run parallel isolated tasks through child
+sessions; use one virtual machine per parallel task.
 
 ### 5.3 Boundaries
 

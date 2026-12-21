@@ -192,9 +192,16 @@ import ApplicationServices
                     app, sharing: sharing, retainedWindow: retainedWindow, nativeTarget: attemptTarget,
                     maxDimension: maxDimension, queryTiming: queryTiming)
             } else {
-                result = try await self.captureWindowOnce(
-                    app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
-                    maxDimension: maxDimension, queryTiming: queryTiming, selected: { retainedWindow = $0 })
+                try await self.checkDrawableGeometry(app, window: retainedWindow)
+                let deadline = retainedWindow == nil ? nil : WindowCaptureRetry.catalogueDeadline
+                result = try await WindowCaptureRetry.selecting(until: deadline) { selected in
+                    try await self.captureWindowOnce(
+                        app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
+                        maxDimension: maxDimension, queryTiming: queryTiming, selected: { id in
+                            retainedWindow = id
+                            selected()
+                        })
+                }
             }
             try validateDelivery(result.window, { try validateOriginalScope(checkDeclaration: true) })
             return result
@@ -205,6 +212,23 @@ import ApplicationServices
                       "window": result.window.id, "pid": result.window.pid, "captureID": result.image.id])
         }
         return result
+    }
+
+    private func checkDrawableGeometry(_ app: NSRunningApplication, window id: CGWindowID?) async throws {
+        // ScreenCaptureKit excludes these dimensions below. Wait only for the
+        // original window to acquire drawable geometry; a catalogue request
+        // for an impossible mapping may itself stall inside the system service.
+        if let id, let info = WindowServerInfo.window(id),
+            (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier,
+            let bounds = info[kCGWindowBounds as String] as? [String: Any],
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+            frame.width <= 1 || frame.height <= 1
+        {
+            let remaining = (WindowCaptureRetry.catalogueDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
+            try await Task.sleep(for: .seconds(max(0, min(0.04, remaining))))
+            throw WindowCapturePending(description: "no capturable application window",
+                                       catalogue: .noDrawableGeometry)
+        }
     }
 
     private func capturePickerWindow(
@@ -301,7 +325,7 @@ import ApplicationServices
                     \(source)=\(expected), ScreenCaptureKit=\(conflict.frame); window identity is known, but \
                     a safe screenshot coordinate mapping is unavailable; read the window again after its \
                     layout settles
-                    """)
+                    """, catalogue: .geometryMismatch(expected: expected, candidate: conflict.frame))
             }
             let details = candidates.sorted { $0.visible && !$1.visible }.prefix(6).map {
                 "\($0.id):\(String(reflecting: $0.title)) \($0.frame) visible=\($0.visible)"
@@ -313,7 +337,7 @@ import ApplicationServices
                     : "window screenshot target is ambiguous or not ready")\
                 ;\(focused) candidates=\(candidates.count) [\(details)]
                 """
-            if retainedWindow != nil { throw WindowCapturePending(description: description) }
+            if retainedWindow != nil { throw WindowCapturePending(description: description, catalogue: .missingCandidate) }
             throw DriverError(description)
         }
         // SCWindow comes from the enumeration above; foreground is a separate

@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
@@ -20,6 +19,7 @@ from openjiuwen.core.runner.runner import Runner
 from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
+from .outcome import annotate_result
 from .prompt import system_prompt
 from .routing import (
     GUI_FALLBACK_ID,
@@ -287,6 +287,11 @@ class ComputerUseToolkit:
         self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
+        # The MCP extractor wraps text-only failures in a result envelope.
+        # Keep their text in the same model-facing format as successful replies.
+        error_text = data.get("result")
+        if result.isError and set(data) == {"result"} and isinstance(error_text, str):
+            data = {"content": error_text}
         images = [block for block in raw["content"] if block["type"] == "image"]
         for index, (item, block) in enumerate(zip(data.get("multimodal", ()), images), start=1):
             metadata = block.get("_meta", {}).get("computer-use", {})
@@ -310,7 +315,8 @@ class ComputerUseToolkit:
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
-        return ToolOutput(success=not result.isError, data=data, error=getattr(converted, "error", None))
+        data, error = annotate_result(data, getattr(converted, "error", None))
+        return ToolOutput(success=not result.isError, data=data, error=error)
 
     def _record_gui_sample(self, name, inputs, started, success, receipts):
         routing = self.routing

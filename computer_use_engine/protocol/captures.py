@@ -3,13 +3,16 @@
 
 """Capture identities are object-local; never recovered from equal PNG bytes."""
 
-import weakref
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from computer_use.identity import WeakIdentityMap
 
 from .png import PNG, decode_png, png_size
 from .primitives import frozen
 from .schema import array, enum, identity, number, obj, string
 
-__all__ = ["PNG", "capture_metadata", "decode_capture", "decode_stamp", "discard_visual_text"]
+__all__ = ["PNG", "bind_capture_metadata", "capture_metadata", "decode_capture", "decode_stamp", "discard_visual_text"]
 
 MAX_VISUAL_LINES = 64
 MAX_VISUAL_UTF16 = 8192
@@ -58,7 +61,14 @@ _capture = obj(
         visualText=_visual_text.optional(),
     )
 )
-_captures = {}
+
+
+@dataclass
+class _Capture:
+    metadata: Mapping
+
+
+_captures = WeakIdentityMap()
 
 
 def decode_stamp(value):
@@ -108,20 +118,20 @@ def decode_capture(value, kind, scope=None, observed=None):
         metadata["visualText"] = frozen(
             {**visual, "lines": tuple(frozen({**line, "rect": frozen(line["rect"])}) for line in visual["lines"])}
         )
-    key = id(png)
-
-    def release(ref):
-        item = _captures.get(key)
-        if item is not None and item[0] is ref:
-            _captures.pop(key, None)
-
-    _captures[key] = (weakref.ref(png, release), frozen(metadata))
+    _captures.set(png, _Capture(frozen(metadata)))
     return png
 
 
+def bind_capture_metadata(presentation, source):
+    """Keep the native capture facts attached to this exact presentation object."""
+    capture = _captures.get(source)
+    if capture is not None:
+        _captures.set(presentation, capture)
+
+
 def capture_metadata(png):
-    item = _captures.get(id(png))
-    return item[1] if item is not None and item[0]() is png else None
+    capture = _captures.get(png)
+    return capture.metadata if capture is not None else None
 
 
 def discard_visual_text(png):
@@ -135,11 +145,8 @@ def discard_visual_text(png):
     Returns:
         True when OCR evidence was removed, False when the capture had none.
     """
-    item = _captures.get(id(png))
-    if item is None or item[0]() is not png:
+    capture = _captures.get(png)
+    if capture is None or "visualText" not in capture.metadata:
         return False
-    metadata = item[1]
-    if "visualText" not in metadata:
-        return False
-    _captures[id(png)] = (item[0], frozen({key: value for key, value in metadata.items() if key != "visualText"}))
+    capture.metadata = frozen({key: value for key, value in capture.metadata.items() if key != "visualText"})
     return True

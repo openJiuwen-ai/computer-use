@@ -25,12 +25,13 @@ import ApplicationServices
                 throw DriverError("the selected native action does not implement the requested click", code: .invalidRequest)
             }
         }
-        if op.requiresRevealedLeafHit(command.target, within: contract.within) {
+        let continuesReveal = op.requiresRevealedLeafHit(command.target, within: contract.within)
+        if continuesReveal {
             guard case .pointer(.click) = contract.unit, resolved.binding.node != nil,
                 contract.actuator == nil, contract.receiver == nil, !command.foreground,
                 NativeClickClippedLeaf.permitsContinuation(offer)
             else {
-                throw DriverError("the revealed element requires a ready exact click", code: .inputUnavailable)
+                throw DriverError("the revealed element requires a confirmed original control hit", code: .inputUnavailable)
             }
         }
         let target: NativeClickTarget, pointer: NativePointerIntent?
@@ -67,12 +68,10 @@ import ApplicationServices
             target = .action(node: node, name: name, description: description)
             pointer = nil
         case .menuAction(let name, let description):
-            guard command.kind == "native_action", offer.delivery == .objectAction, let node = resolved.binding.node
+            guard command.kind == "native_action", offer.delivery == .objectAction, let menu = resolved.menuClick
             else { throw DriverError("click menu contract mismatch", code: .invalidRequest) }
             _ = try NativeObjectIntent(unit: command.kind, kind: "click", parameters: op.request.parameters)
-            target = .menu(
-                try access.units.menuUnit(command.target, within: contract.within), node: node, name: name,
-                description: description)
+            target = .menu(menu, name: name, description: description)
             pointer = nil
         case .pointer(.click):
             guard command.kind == "pointer_sequence", offer.delivery == .windowDirected else {
@@ -84,10 +83,10 @@ import ApplicationServices
                 element: !capture)
             pointer = request
             if offer.routeFamily == NativeMenuCommandPolicy.pointerFamily {
-                guard !capture, contract.actuator == nil, contract.receiver == nil,
+                guard !capture, contract.actuator == nil, contract.receiver == nil, let menu = resolved.menuClick,
                     NativePopupClickPolicy.permitsIntent(op.request)
                 else { throw DriverError("menu mouse contract mismatch", code: .invalidRequest) }
-                target = .menuPointer(try access.units.menuUnit(command.target, within: contract.within))
+                target = .menuPointer(menu)
             } else if let qualification = offer.popupPointer {
                 guard !capture, contract.actuator == nil,
                     offer.delivery == .windowDirected, !command.foreground,
@@ -116,6 +115,7 @@ import ApplicationServices
                         exactElementHit: offer.requiresExactElementHit)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 unit.singleLeftClick = op.request.isPlainAddressedClick
+                if offer.clippedLeaf != nil || continuesReveal { unit = unit.requiringRevealedControlHit() }
                 unit.requiresPassiveCellMember = offer.requiresPassiveCellMember
                 unit.textGroupPoint = offer.textGroupPoint
                 unit.interiorCandidate = offer.interiorCandidate

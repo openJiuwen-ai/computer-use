@@ -58,7 +58,15 @@ class Observation(Protocol):
 
 
 class AppInfo(Protocol):
-    """Discovered application with a public ID, display name, and running state."""
+    """Discovered application and its optional visible-window summary."""
+
+    @property
+    def visible_window_count(self) -> int | None:
+        pass
+
+    @property
+    def window_titles(self) -> tuple[str, ...]:
+        pass
 
     @property
     def identifier(self) -> str | None:

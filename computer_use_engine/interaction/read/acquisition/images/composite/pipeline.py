@@ -422,13 +422,12 @@ class InterfaceImagePipeline:
         previous = (
             self.controller.interfaces.windows.delivered_image(state, ui) if fixed_window else state.delivered_image
         )
-        if canvas.source_canvas is None:
+        # A derived view inherits its capture's generation even when its pixels
+        # have a different origin from the composite.
+        if not canvas.generation:
             state.image_generation += 1
-            generation = state.image_generation
-        else:
-            # A delivery view retains the source capture's acquisition order.
-            generation = canvas.source_canvas.generation
-        canvas.generation = generation
+            canvas.generation = state.image_generation
+        generation = canvas.generation
         for piece in canvas.pieces:
             if not piece.scope_confirmed:
                 continue

@@ -272,14 +272,16 @@ import ApplicationServices
                         else {
                             throw DriverError("the revealed original element's route changed", code: .inputUnavailable)
                         }
-                        let exact = unit.requiring(.contentReceiver, exactElementHit: true)
-                        let geometry = try exact.geometry()
-                        let pointer = exact.pointerUnit(mapping: geometry.mapping)
+                        let revealed = unit.requiringRevealedControlHit(role: role)
+                        let (geometry, hit) = try revealed.geometryWithHit()
+                        let pointer = revealed.pointerUnit(mapping: geometry.mapping)
                         try BackgroundEvents.requirePointerRoute(window: geometry.mapping)
                         foreground = pointer.foregroundWindow(at: geometry.point)
                         let ready = pointer.ready(at: geometry.point, delivery: .windowDirected)
                         input["geometryCurrent"] = "yes"
-                        input["pointerHit"] = node
+                        // The reveal's native proof retains an owned label in the original control scope.
+                        // It is not an exact hit on the leaf or a separate actuator for the host to resolve.
+                        if hit.map({ CFEqual($0, revealed.element) }) == true { input["pointerHit"] = node }
                         input["pointerRoute"] = ready ? "yes" : "no"
                         declarations.declareClick(.pointer(.click), offer: NativeClickClippedLeaf.continuationOffer(ready: ready))
                         return false

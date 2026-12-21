@@ -18,19 +18,24 @@ final class NativeCellContentHitTests: XCTestCase {
     func testOuterCellKeepsItsPassiveContentsAndExcludesIndependentTargets() {
         let frame = CGRect(x: 16, y: 50, width: 240, height: 56)
         func accepts(_ wrapper: String, hit: Int, active: Int? = nil, outside: Int? = nil,
-                     inset: Bool = false, wrapperParent: Int = 2, plainClick: Bool = true) -> Bool {
+                     inset: Bool = false, wrapperParent: Int = 2,
+                     click: NativeOwnedElementHit.Click = .plain) -> Bool {
             let roles = ["AXOutline", "AXRow", "AXCell", wrapper, "AXStaticText"]
             let parents: [Int?] = [nil, 0, 1, wrapperParent, 3]
-            return NativeOwnedElementHit.matches(2, hit: hit, frame: frame, plainClick: plainClick, same: { $0 == $1 },
+            func hitFrame(_ node: Int) -> CGRect? {
+                node == 3 && inset ? frame.insetBy(dx: 8, dy: 8) : frame
+            }
+            return NativeOwnedElementHit.matches(2, hit: hit, frame: frame, click: click, same: { $0 == $1 },
                 role: { roles[$0] }, parent: { parents[$0] }, inWindow: { $0 != outside },
-                passive: { node, _ in node != active },
-                hitFrame: { node in node == 3 && inset ? frame.insetBy(dx: 8, dy: 8) : frame })
+                passive: { node, _ in node != active }, hitFrame: hitFrame)
         }
         for wrapper in ["AXCell", "AXUnknown"] {
             XCTAssertTrue(accepts(wrapper, hit: 3))
             XCTAssertTrue(accepts(wrapper, hit: 4))
         }
-        XCTAssertFalse(accepts("AXCell", hit: 4, plainClick: false))
+        XCTAssertTrue(accepts("AXCell", hit: 4, click: .other))
+        XCTAssertFalse(accepts("AXCell", hit: 4, active: 3, click: .other))
+        XCTAssertFalse(accepts("AXCell", hit: 4, click: .none))
         XCTAssertFalse(accepts("AXButton", hit: 4))
         XCTAssertFalse(accepts("AXCell", hit: 4, active: 3))
         XCTAssertFalse(accepts("AXCell", hit: 4, outside: 3))

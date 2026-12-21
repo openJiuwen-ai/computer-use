@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from computer_use.identity import FrozenRecord
 from computer_use.session.detail_pages import CapturedDetailPages
+from computer_use.session.results import displayed_read
 
 _UNSET = object()
 
@@ -37,6 +38,7 @@ class ObservationPresentation:
 
     document: ObservationDocument
     screenshot: Any
+    coordinates: ImageCoordinates | None = None
 
 
 class CapturedObservationText(str):
@@ -148,13 +150,16 @@ class LazyObservation(FrozenRecord):
             # A bound presentation is what the host delivers. Keep its document
             # projection but replace the pixels with the marked display copy so
             # the numbered evidence is not silently dropped.
-            presentation = ObservationPresentation(document, marked if marked is not None else presentation.screenshot)
+            presentation = ObservationPresentation(
+                document, marked if marked is not None else presentation.screenshot, presentation.coordinates
+            )
         object.__setattr__(clone, "_presentation", presentation)
         object.__setattr__(clone, "_rendered_text", None)
         return clone
 
+    @displayed_read
     def read_details(self, *, element: int | None = None, cursor: str | None = None, length: int = 4096) -> TextPage:
-        """Page retained native facts and diagnostics from this observation.
+        """Print and return a page of retained native facts and diagnostics from this observation.
 
         Default pages share this observation's text/image presentation. Explicit
         native detail documents retain their original screen/AX coordinate space.
@@ -236,7 +241,8 @@ def observation_presentation(state: Mapping[str, Any]) -> ObservationPresentatio
 
 
 def bind_observation_presentation(
-    state: LazyObservation, document: ObservationDocument, screenshot: Any
+    state: LazyObservation, document: ObservationDocument, screenshot: Any, *,
+    coordinates: ImageCoordinates | None = None,
 ) -> ObservationPresentation:
     """Bind the host's text/image pair before returning the SDK call to its user.
 
@@ -247,7 +253,7 @@ def bind_observation_presentation(
     previous = observation_presentation(state)
     if previous is not None:
         return previous
-    presentation = ObservationPresentation(document, screenshot)
+    presentation = ObservationPresentation(document, screenshot, coordinates)
     object.__setattr__(state, "_presentation", presentation)
     object.__setattr__(state, "_rendered_text", None)
     # Only the default presentation fallback follows image pixels. Explicit
@@ -260,4 +266,5 @@ def bind_observation_presentation(
 
 
 if TYPE_CHECKING:
+    from computer_use.session.image_coordinates import ImageCoordinates
     from computer_use.types import TextPage

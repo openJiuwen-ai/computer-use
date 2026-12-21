@@ -192,7 +192,8 @@ class _IsolatedImageCollection(Node["ComponentLease", "ComponentParts"]):
 
     async def _arun(self, value: ComponentLease, control: Control) -> ComponentParts:
         image, gap = await collect_component(
-            self.services.port, "image", lambda: self.scope.arun(value.request, control)
+            self.services.port, "image", lambda: self.scope.arun(value.request, control),
+            captured_tree=value.parts.tree,
         )
         return replace(value.parts, image=image, gaps=value.parts.gaps + ((gap,) if gap else ()) + image_notes(image))
 

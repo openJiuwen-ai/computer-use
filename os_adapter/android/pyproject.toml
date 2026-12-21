@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openjiuwen-computeruse-android"
+version = "0.0.1"
+description = "Android foreground adapter for the Computer Use SDK"
+readme = "GUIDE.md"
+requires-python = ">=3.11"
+dependencies = ["openjiuwen-computeruse"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+computer_use_android = ["native/*.java", "native/AndroidManifest.xml"]

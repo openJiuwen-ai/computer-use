@@ -77,10 +77,10 @@ uv run --python 3.12 --no-sync computer-use-mcp
 请使用 computer_use 列出正在运行的应用，确认能够调用本机后端。
 ```
 
-工具中已提供 `computer`、`print()` 和 `print_image()`，对应的首次验证代码为：
+工具中已提供 `computer`。直接调用 `list_apps()` 就会打印应用列表。
 
 ```python
-print(computer.list_apps())
+computer.list_apps()
 ```
 
 应看到后端返回的应用列表。工具发现确认 MCP 连通，应用枚举确认 Agent 能实际调用本机后端。
@@ -94,8 +94,10 @@ macOS 的 App 和 Element 操作使用对象或定向输入。需要全局输入
 
 ## 4. 接口使用参考
 
-SDK 方法同步返回结果。通过 `computer.app(id)` 选应用，用 `app.read(view="both")` 观察，再用
-`app.element(name_or_path).click()` 等方法操作。显式读取每次重新采集。MCP 首次交付完整观察，
+SDK 的读取方法会自动打印结果，同时同步返回原对象。在普通 Python 脚本和 MCP 中，
+即使把结果赋给变量，也能直接看到应用和窗口目录、界面树、文本页以及观察详情页。
+通过 `computer.app(id)` 选应用，`app.read(view="both")` 会自动展示界面树和截图，再用
+`app.element(name_or_path).click()` 等方法操作。显式读取界面时会重新采集。MCP 首次交付完整观察，
 后续默认返回 diff，可用 `app.read(full=True)` 请求全文。SDK 的 `observation.text` 始终是完整文字。
 
 同次工具调用保留每条动作回执。同一范围的自动观察可合并，独立弹层和显式读取仍分别交付。
@@ -112,10 +114,11 @@ from computer_use import Computer
 
 
 with Computer() as computer:
-    for app in computer.list_apps():
-        print(app.id, app.display_name, app.is_running)
+    computer.list_apps()
 ```
 
+需要继续使用列表时，可以写成 `apps = computer.list_apps()`。请求截图的读取会在终端打印截图字节数，
+PNG 数据可从返回对象的 `screenshot` 字段获取。MCP 会把截图作为图片展示。
 上下文管理器退出时调用 `Computer.close()`。嵌入 asyncio 或 GUI 应用时，在工作线程中运行阻塞的 SDK 操作。
 
 **窗口范围。** 公开对象为 `Computer → App → Element`。用观察结果中 `choices` 提供的窗口编号调用
@@ -124,6 +127,7 @@ with Computer() as computer:
 明确现场查询。
 
 macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名查找同名实例的窗口。
+显示名无匹配时，也可以按准确的应用包名称定位唯一运行实例，例如使用 `TextEdit` 查找本地化显示名的文本编辑应用。
 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
 macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。
@@ -142,6 +146,28 @@ app.click(at=p)
 p = computer.point((120, 80))         # 取自已收到的桌面截图。
 computer.click(target=p)
 ```
+
+估计截图落点时，先在一次工具调用中预览截图点。
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+桌面和窗口截图在右侧和底部显示从 0 起算的标尺。刻度覆盖包含标尺的整张 PNG，内容左上角是 `(0, 0)`。点选时使用图中内容的坐标，标尺边距仅供读数。
+
+MCP 自动返回选点附近的 3 倍局部放大图，准星标出所选位置。两张图都把横尺画在底部、纵尺画在右侧。
+全图每 20 像素一格、每 100 像素标数。局部图每 5 个原截图像素一格、每 20 像素标数，读数直接对应选点时收到的截图。
+若需修正，用 `p = p.at((x, y))` 传入刻度读数，再调用 `p.preview()`。即使同一窗口已经交付了新截图，修正点仍绑定原图。
+看准后在下一次工具调用中执行 `app.click(at=p)`。同轮提前点击会返回预览及尚未派发的提示。
+桌面截图点使用相同的 `p.preview()`，看准后执行 `computer.click(target=p)`。
+在普通 Python 中，`png = p.preview()` 同步返回 PNG 数据，供调用方展示。
+
+![任务队列的完整截图和坐标标尺](assets/screenshot-point-rulers.png)
+
+![同一截图中选点 (1437, 633) 的 3 倍预览](assets/screenshot-point-zoom.png)
+
+预览只读取点所绑定的截图。若之后又读取了窗口，已有的 `p` 保留原图映射，再次调用 `app.point()` 会使用新交付的截图。
 
 macOS 的 App 单左键坐标点击精确命中已展开菜单的可选项时，可以使用该项的 Press。
 需要实际鼠标事件时用 `app.click(at=p, force_pointer=True)`。
@@ -201,7 +227,7 @@ feedback = gesture.move_and_observe(app.point((260, 240), window=ref), app=app, 
 `dispatched` 不代表已经对齐或保存，应在松开后核对界面结果。局部裁剪放大仅用于观察时，
 必须把局部坐标按裁剪偏移和缩放映回实际交付的整图；自定义 PNG 不会自动提供这个映射。
 
-`print(gesture.status())` 从创建手势的原生连接读取真实状态，不发送输入、不续期、不重连。
+`gesture.status()` 从创建手势的原生连接读取状态并自动打印采样结果。该调用不发送输入、不续期、不重连。
 `holding` 表示采样时原生配对手势尚未结束，`expired` 表示已因期限结束，`released` 表示其他已结束状态；
 `unknown` 表示驱动无法确认该手势状态。`remainingMs`、`timeoutMs` 是毫秒，
 `sampledAtUptimeMs` 是驱动单调时钟采样时刻，`position` 是最后派发的原生屏幕 point，不能当成图片像素。
@@ -210,7 +236,7 @@ App 的 `holding` 不代表系统全局左键位已改变；原接收者消失�
 可与已终结状态同时出现，不能据此确认控件收到松开。详见[窗口定向拖动说明](app-drag.md)。
 
 `move_and_observe()` 返回 `DragFeedback(action, observation, gesture, ...)`，移动后取图，再采样状态。
-直接使用 SDK 时由调用方处理这些字段；MCP 在通用工具结果中自动呈现已取得的部分。
+直接使用 SDK 时会打印移动回执、观察摘要和采样状态，脚本可以继续使用返回字段。MCP 还会展示取得的图片。
 移动完成而取图或状态查询失败时，原异常继续抛出，已完成部分保存在异常的 `drag_feedback` 中，
 反馈标明缺失阶段；不会自动重放移动。观察未包含图片时返回 `observation_error`，
 调用方应先核对已完成动作，避免重复输入。不支持新状态能力的旧驱动会明确报错，不会按本地计时伪造状态。
@@ -313,8 +339,14 @@ computer-use-isolated enroll --force
 ```
 
 客户端看到的仍然是 `computer_use` 和 `computer_use_reset` 两个工具，调用方式不变。
-需要预览时默认会在主桌面右下角显示缩略窗口；可用 `--isolated-preview hidden` 隐藏，
-`--isolated-topmost` 置顶，`--isolated-size 1872x1248` 指定独立桌面尺寸。
+需要预览时默认会在主桌面显示可拖边缩放的监视窗口，也可以最大化。
+窗口大小只影响监视画面，不改变独立桌面分辨率。
+打开时，桌面放得进屏幕就按 1:1 显示整桌；放不下就把整桌缩进工作区。
+之后把窗口拖大到能放下桌面时恢复 1:1，拖小则继续把整桌缩进当前窗口。
+点最小化会把预览收到任务栏，不影响独立桌面任务。点画面也不会抢走主桌面焦点。
+不写 `--isolated-size` 时，独立桌面按当前主屏幕工作区自动取一块能以 1:1 完整显示的尺寸，换机器不用改。
+需要固定分辨率时再写 `--isolated-size 1872x1248`。
+可用 `--isolated-preview hidden` 隐藏，`--isolated-topmost` 置顶。
 
 child session 是单实例的：第二个 `ConnectToChildSession` 连接会停在“连接中”，不会建立，
 因此不要为并行任务同时启动多个隔离桌面实例。需要并行且互不干扰时，使用多个虚拟机，

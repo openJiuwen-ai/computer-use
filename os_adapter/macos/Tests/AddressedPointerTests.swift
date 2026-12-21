@@ -27,7 +27,7 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertEqual(requirement(button, hit: .ownedControlPart, exact: false), .contentReceiver)
         XCTAssertNil(requirement(button, hit: .rejected, exact: false))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(.ownedControlPart, requirement: .addressedWindow,
-            exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
     }
 
     @MainActor func testOptionalDragActivityKeepsUnrelatedWindowsOutsideItsScope() {
@@ -132,11 +132,11 @@ final class AddressedPointerTests: XCTestCase {
             kind: .click, foreground: false, windowKind: .keyRequiring, focus: .otherWindow,
             backgroundPrepared: false, requirement: requirement))
         XCTAssertTrue(NativeElementPointerUnit.allowsDispatchBasis(
-            .exactHit, requirement: requirement, exactOriginalHit: true, hasMember: false, requiresExactElementHit: true))
+            .exactHit, requirement: requirement, exactOriginalHit: true, hasMember: false, hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
-            .rejected, requirement: requirement, exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            .rejected, requirement: requirement, exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
-            .ownedControlPart, requirement: requirement, exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            .ownedControlPart, requirement: requirement, exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
     }
 
     func testSameWindowObscuredButtonRequiresAnIndependentControlAndAnExactAlternateHit() {
@@ -919,7 +919,7 @@ final class AddressedPointerTests: XCTestCase {
         let frame = CGRect(x: 0, y: 0, width: 120, height: 26)
         func accepts(_ role: String, owner: String? = "field", plain: Bool = true,
                      action: Bool = false, target: String = kAXTextFieldRole) -> Bool {
-            NativeOwnedElementHit.matches("field", hit: "content", frame: frame, plainClick: plain, same: ==,
+            NativeOwnedElementHit.matches("field", hit: "content", frame: frame, click: plain ? .plain : .other, same: ==,
                 role: { $0 == "field" ? target : role }, parent: { _ in nil }, inWindow: { _ in false },
                 passive: { _, part in part == .editorContent && !action }, hitFrame: { _ in frame },
                 editableOwner: { _ in owner })
@@ -937,7 +937,7 @@ final class AddressedPointerTests: XCTestCase {
         let bounds = CGRect(x: 10, y: 20, width: 80, height: 40)
         func matches(_ role: String, label: String? = "hit", parent: String = "hit",
                      hitRole: String = kAXGroupRole, sameWindow: Bool = true, plain: Bool = true) -> Bool {
-            NativeOwnedElementHit.matches("control", hit: "hit", frame: bounds, plainClick: plain, same: ==,
+            NativeOwnedElementHit.matches("control", hit: "hit", frame: bounds, click: plain ? .plain : .other, same: ==,
                 role: { $0 == "control" ? role : hitRole }, parent: { _ in parent }, inWindow: { _ in sameWindow },
                 passive: { _, _ in true }, hitFrame: { _ in bounds }, webControlLabel: { _ in sameWindow ? label : nil })
         }

@@ -42,6 +42,36 @@ def load(path: Path | None = None, *, overrides=None):
     return value
 
 
+def client_settings(value, native_client):
+    """Translate the documented top-level timeout keys into client settings.
+
+    `model_timeout` used to be accepted and then dropped on the floor, so every
+    provider stream kept the SDK's short idle budget.  A gateway that thinks for
+    more than that budget aborts the whole task mid-trajectory, which is what
+    killed a drawio run after three otherwise fine attempts.  Explicit
+    `model_client_config` keys always win; these are only defaults.
+    """
+    settings = dict(native_client)
+    budget = value.get("model_timeout")
+    if isinstance(budget, (int, float)) and budget > 0:
+        settings.setdefault("timeout", float(budget))
+        settings.setdefault("stream_idle_timeout", float(budget))
+        # Waiting for the first frame is a different risk from a stalled body:
+        # cap it below the whole-call budget so a dead endpoint fails while the
+        # task still has time to retry.  The cap was 120s, which was too tight
+        # for this gateway on a large history: five scored attempts across the
+        # 12-03/12-04 batches died at exactly 120.0s with chunk_count=0 and were
+        # discarded as infra, while the identical task passed on the next try.
+        # 300s is the library default and still leaves 300s of the 600s call.
+        if "stream_first_chunk_timeout" not in settings:
+            cap = value.get("stream_first_chunk_timeout") or 300.0
+            settings["stream_first_chunk_timeout"] = float(min(float(cap), budget))
+    retries = value.get("model_max_retries")
+    if isinstance(retries, int) and retries > 0:
+        settings.setdefault("max_retries", retries)
+    return settings
+
+
 def build(value, *, workspace):
     from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 
@@ -56,11 +86,19 @@ def build(value, *, workspace):
     )
     if "api_base" in value:
         native_client["api_base"] = value["api_base"]
+    native_client = client_settings(value, native_client)
     native_request = {**value.get("model_request_config", {}), "model": value["model"]}
     model = Model(
         model_client_config=ModelClientConfig(**native_client),
         model_config=ModelRequestConfig(**native_request),
     )
+    # A dropped connection used to end the run: the SDK clients are built with
+    # max_retries=0, so nothing between here and the provider tries again.
+    # `model_stream_retries: 1` opts out; anything >= 2 sets the attempt count.
+    from computer_use_agent.resilience import install_stream_retry
+
+    attempts = value.get("model_stream_retries", 3)
+    install_stream_retry(model, attempts=int(attempts) if isinstance(attempts, int) else 3)
     mcp = value.get("mcp")
     routing = value.get("routing")
     config = AgentConfig(

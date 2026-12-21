@@ -55,7 +55,7 @@ class NativeQueryPipeline:
                 result = self.context.run(scope, ctx)
             elif scope.directory:
                 if scope.kind == "applications":
-                    result = collect_applications(ctx, self.directory)
+                    result = collect_applications(ctx, self.directory, scope.request.get("windowSummary", False))
                 elif scope.kind == "surfaces":
                     result = collect_surfaces(scope, ctx, self.directory)
                 else:

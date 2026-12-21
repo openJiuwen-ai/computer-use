@@ -40,7 +40,13 @@ final class ActivityWindow: NSWindow {
 }
 let window = ActivityWindow(contentRect: .init(x: 360, y: 320, width: 420, height: 210),
                       styleMask: [.titled, .closable], backing: .buffered, defer: false)
-window.title = "Application activity fixture"
+let countActions = CommandLine.arguments.contains("--count-actions")
+window.title = countActions ? directory.lastPathComponent : "Application activity fixture"
+let completed = NSTextField(labelWithString: "Completed 0 runs")
+if countActions {
+    completed.frame = .init(x: 175, y: 18, width: 225, height: 25)
+    window.contentView?.addSubview(completed)
+}
 var downs = [Int](), businessSelections = 0, activations = 0, deactivations = 0, frontmostSeen = false
 var lastPress: CGPoint?
 
@@ -85,6 +91,9 @@ final class Actions: NSObject {
     @objc func performButton(_ sender: NSButton) {
         buttonActivity.append(NSApp.isActive)
         events.append("button")
+        if countActions {
+            completed.stringValue = buttonActivity.count == 1 ? "Completed 1 run." : "Completed \(buttonActivity.count) runs"
+        }
     }
 }
 let actions = Actions()
@@ -220,7 +229,7 @@ let sampling = Timer(timeInterval: 0.025, repeats: true) { _ in
         "frontmostSeen": frontmostSeen, "pid": getpid(),
         "editing": editor.currentEditor() != nil, "text": editor.stringValue,
         "menuOpens": menuOpens, "menuCloses": menuCloses]
-    if endEditingAction || nonKeyWindow || replaceSelection || resignActivity {
+    if endEditingAction || nonKeyWindow || replaceSelection || resignActivity || countActions {
         state["actions"] = actions.events
         state["uptime"] = ProcessInfo.processInfo.systemUptime
     }

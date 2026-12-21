@@ -262,23 +262,12 @@ fn details(output: &mut Vec<String>, row: &Declaration) -> Result<()> {
 fn supporting(row: &Declaration) -> Result<String> {
     let action = &row.action;
     let key = field(action, "key");
-    let description = field(action, "description");
-    let label = field(action, "label");
-    let kind = field(action, "kind").unwrap_or_default();
-    let friendly = match kind { "show_menu" => "Show menu", "scroll_into_view" => "Scroll into view", _ => kind };
-    let title = [description, label, key].into_iter().flatten().find(|item| !item.is_empty()).unwrap_or(friendly);
-    let mut fields = vec![format_field(title)];
-    let mut represented = HashSet::from([title]);
-    if let Some(key) = key {
-        if key != title { fields[0].push_str(&format!(" [name: {}]", plain(&text(key))?)); }
-        represented.insert(key);
-    } else { fields[0].push_str(" (no callable name)"); }
-    for (name, value) in [("Description", description), ("Label", label)] {
-        if let Some(value) = value.filter(|value| represented.insert(value)) {
-            fields.push(format!("{name}: {}", format_field(value)));
-        }
-    }
-    fields.push(availability(action).to_owned());
+    let title = if let Some(key) = key {
+        crate::render::quoted(key)
+    } else {
+        format!("{} (no callable name)", field(action, "kind").unwrap_or_default())
+    };
+    let mut fields = vec![title, availability(action).to_owned()];
     details(&mut fields, row)?;
     let references = reference_set(row.refs.iter().map(String::as_str))?;
     Ok(format!("Supporting actions [elements {references}]: {}", fields.join("; ")))
@@ -359,7 +348,9 @@ impl ActionAccounting {
             let node = projection.node(*id).ok_or(TextError::Invalid("supporting action projection"))?;
             let secondary = secondaries(&node.native_fields);
             let state = facts.get("actions").and_then(|actions| field(actions, "state")).unwrap_or("not_read");
-            for (index, action) in seq(native.get("actions")).iter().enumerate() {
+            let catalogue = seq(native.get("actions"));
+            let keys = crate::action_keys::aliases(catalogue);
+            for (index, action) in catalogue.iter().enumerate() {
                 let key = field(action, "key");
                 let kind = field(action, "kind").unwrap_or_default();
                 let supports = (matches!(kind, "show_menu" | "scroll_into_view") || deferred.contains(&(*id, index)))
@@ -369,7 +360,11 @@ impl ActionAccounting {
                 let data = action_record(action);
                 let related = related_issues(issues, token, index);
                 if supports {
-                    self.supporting.add(&data, state, &related, None, reference, index)?;
+                    let mut display = data.clone();
+                    if let Some(alias) = key.and_then(|key| keys.get(key)) {
+                        crate::action_keys::set_key(&mut display, alias);
+                    }
+                    self.supporting.add(&display, state, &related, None, reference, index)?;
                     supporting.push(record(&data, state, &related, reference, token, index, None));
                 } else {
                     self.capabilities.add(&data, state, &related, Some(scope), reference, index)?;

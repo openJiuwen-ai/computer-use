@@ -7,9 +7,10 @@ from pathlib import Path
 
 import gi
 
+# Select GI versions before importing their namespaces.
 gi.require_version("Gtk", "3.0")
 gi.require_version("Atk", "1.0")
-from gi.repository import Atk, GLib, Gtk
+from gi.repository import Atk, GLib, Gtk  # noqa: E402
 
 TITLE = "Retained workbook"
 windows = {}

@@ -8,6 +8,8 @@ ObservationPresenter and per-execution ObservationOutput; co-location does not
 share their state across processes. Delivered baselines persist for this session.
 """
 
+from dataclasses import dataclass
+
 from computer_use.client.images import image_output_scope
 from computer_use.identity import WeakIdentityMap
 from computer_use.interaction.read.delivery.baseline.model import BaselineInput
@@ -28,37 +30,244 @@ from computer_use.session.observation_data import observation_data
 
 from .baseline_store import DeliveredBaselineStore
 
+USER_STOP_NOTICE = "Execution stopped by the user (Esc)."
+
+
+@dataclass
+class OutputReservation:
+    bytes: int = 0
+    text: int = 0
+    blocks: int = 0
+
 
 class OutputBuffer:
+    BYTE_LIMIT = 8 * 1024 * 1024
+    BLOCK_LIMIT = 128
     TEXT_LIMIT = 256 * 1024
+    LIMIT_ERROR = "Output limit reached (8 MiB / 128 blocks); this block was omitted."
+    READ_OMITTED = "Further read results omitted (MCP output limit)."
 
     def __init__(self):
         self.content = []
         self._bytes = self._text_bytes = 0
         self._merge_text = False
+        self._stdout = []
+        self._slots = None
+        self._read_positions = []
+        self._read_bytes = self._read_count = 0
+        self._read_omitted = False
+
+    @property
+    def remaining_bytes(self):
+        return self.BYTE_LIMIT - self._bytes
 
     @property
     def remaining_text_bytes(self):
         return self.TEXT_LIMIT - self._text_bytes
 
-    def append(self, block, merge_text=False):
-        last = self.content[-1] if self.content else None
-        append = (
-            merge_text and self._merge_text and last is not None and last["type"] == "text" and block["type"] == "text"
+    @staticmethod
+    def encoded_size(block):
+        # PNG payloads are base64. For unescaped ASCII the JSON string grows
+        # by exactly its length, without serializing megabytes for each budget.
+        data = block.get("data") if isinstance(block, dict) and block.get("type") == "image" else None
+        plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+        if plain_ascii and '"' not in data and "\\" not in data:
+            return len(data) + len(utf8(dumps(dict(block, data=""))))
+        return len(utf8(dumps(block)))
+
+    @classmethod
+    def cost(cls, block, *, merged=False):
+        return OutputReservation(
+            bytes=cls.encoded_size(block["text"] if merged else block),
+            text=len(utf8(block["text"])) + int(merged) if block["type"] == "text" else 0,
+            blocks=int(not merged),
         )
-        size = len(utf8(dumps(block["text"] if append else block)))
-        if self._bytes + size > 8 * 1024 * 1024 or not append and len(self.content) >= 128:
-            raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this block was omitted.")
-        text_bytes = len(utf8(block["text"])) + (1 if append else 0) if block["type"] == "text" else 0
-        if text_bytes > self.remaining_text_bytes:
-            raise RuntimeError(("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted."))
-        self._bytes += size
-        self._text_bytes += text_bytes
-        if append:
+
+    @staticmethod
+    def merges(previous, block, *, previous_merge, merge):
+        return previous is not None and previous_merge and merge and previous["type"] == block["type"] == "text"
+
+    def admits(self, *blocks, reserved=None):
+        """Check consecutive unmerged blocks without depositing partial output."""
+        if reserved is None:
+            reserved = OutputReservation()
+        return (
+            len(self.content) + len(blocks) + reserved.blocks <= self.BLOCK_LIMIT
+            and sum(len(utf8(block["text"])) for block in blocks if block["type"] == "text") + reserved.text
+            <= self.remaining_text_bytes
+            and sum(map(self.encoded_size, blocks)) + self._bytes + reserved.bytes <= self.BYTE_LIMIT
+        )
+
+    def replace(self, *pairs, reserved=None):
+        """Replace already admitted blocks only if their combined size still fits."""
+        if reserved is None:
+            reserved = OutputReservation()
+        byte_delta = sum(self.encoded_size(new) - self.encoded_size(old) for old, new in pairs)
+        text_delta = sum(
+            len(utf8(new.get("text", ""))) - len(utf8(old.get("text", ""))) for old, new in pairs
+        )
+        if (
+            self._bytes + byte_delta + reserved.bytes > self.BYTE_LIMIT
+            or text_delta + reserved.text > self.remaining_text_bytes
+        ):
+            return False
+        for old, new in pairs:
+            old.clear()
+            old.update(new)
+        self._bytes += byte_delta
+        self._text_bytes += text_delta
+        return True
+
+    def append_terminal_diagnostic(self, message, *, reserved=None):
+        if message is None:
+            return self.admits(reserved=reserved)
+        block = {"type": "text", "text": message}
+        if self.admits(block, reserved=reserved):
+            self.append(block)
+            return True
+        if not self.content or self.content[-1]["type"] != "text":
+            return False
+        # A full block list can still have space in its trailing text.
+        tail = self.content[-1]
+        return self.replace((tail, {"type": "text", "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
+
+    def reclaim_stdout_for_diagnostic(self, message, reserved):
+        """Make room on failure by shortening printed text, without changing receipts or images."""
+        tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
+        if not self._stdout or tail is None:
+            return
+        suffix = "\n\n[Printed text shortened to show the stop notice.]"
+        if message is not None:
+            suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
+        text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
+        bytes_short = self._bytes + self.encoded_size(suffix) - 2 + reserved.bytes - self.BYTE_LIMIT
+        cuts = {}
+        for block, start, end in reversed(self._stdout):
+            needed = max(text_short, bytes_short)
+            if needed <= 0:
+                break
+            first = max(start, end - needed)
+            removed = block["text"][first:end]
+            cuts.setdefault(id(block), (block, []))[1].append((first, end))
+            text_short -= len(utf8(removed))
+            bytes_short -= self.encoded_size(removed) - 2
+        if text_short > 0 or bytes_short > 0:
+            return
+        cuts.setdefault(id(tail), (tail, []))
+        pairs = []
+        for block, spans in cuts.values():
+            text = block["text"]
+            portions, end = [], len(text)
+            for left, right in spans:
+                portions.append(text[right:end])
+                end = left
+            shortened = text[:end] + "".join(reversed(portions))
+            pairs.append((block, dict(block, text=shortened + (suffix if block is tail else ""))))
+        self.replace(*pairs, reserved=reserved)
+
+    def append(self, block, merge_text=False, *, stdout=False):
+        last = self.content[-1] if self.content else None
+        merged = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
+        cost = self.cost(block, merged=merged)
+        if self._bytes + cost.bytes > self.BYTE_LIMIT or len(self.content) + cost.blocks > self.BLOCK_LIMIT:
+            raise RuntimeError(self.LIMIT_ERROR)
+        if cost.text > self.remaining_text_bytes:
+            raise RuntimeError("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted.")
+        self._bytes += cost.bytes
+        self._text_bytes += cost.text
+        start = 0
+        if merged:
+            start = len(last["text"]) + 1
             last["text"] += "\n" + block["text"]
         else:
             self.content.append(block)
+        if stdout and block["text"]:
+            destination = last if merged else block
+            end = len(destination["text"])
+            if self._stdout and self._stdout[-1][0] is destination and self._stdout[-1][2] + 1 == start:
+                start = self._stdout.pop()[1]
+            self._stdout.append((destination, start, end))
         self._merge_text = merge_text
+        if self._slots is not None:
+            self._slots.append((dict(block) if merge_text else block, merge_text))
+
+    def append_read(self, text):
+        """Retain a bounded prefix of automatic reads separately from required output."""
+        if self._read_omitted:
+            return None
+        if self._slots is None:
+            self._slots = [(block, False) for block in self.content]
+            if self._merge_text:
+                self._slots[-1] = (dict(self.content[-1]), True)
+        size = len(utf8(text)) + int(bool(self._read_positions))
+        if self._read_bytes + size > self.TEXT_LIMIT:
+            self._read_omitted = True
+            text = self.READ_OMITTED
+        self._read_positions.append(len(self._slots))
+        self._slots.append(text)
+        self._read_count += 1
+        self._read_bytes += size
+        return len(self._read_positions) - 1, text
+
+    def pin_read(self, index):
+        """Charge an explicitly printed read as stdout, keeping its original position."""
+        position = self._read_positions[index]
+        block = {"type": "text", "text": self._slots[position]}
+        self.append(block, True, stdout=True)
+        self._slots[position] = self._slots.pop()
+        self._read_count -= 1
+
+    def _render_reads(self, count, diagnostic, reserved):
+        output = OutputBuffer()
+        reads = 0
+        for slot in self._slots:
+            if isinstance(slot, tuple):
+                # Merging text and fitting the final error can both edit the last block.
+                # Each trial must leave the original receipts and image captions intact.
+                block, merge_text = slot
+                output.append(dict(block), merge_text)
+                continue
+            if reads < count:
+                text = slot
+                if reads + 1 == count < self._read_count:
+                    text += "\n" + self.READ_OMITTED
+                output.append({"type": "text", "text": text}, True)
+            elif reads == 0:
+                output.append({"type": "text", "text": self.READ_OMITTED}, True)
+            reads += 1
+        if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            raise RuntimeError(self.LIMIT_ERROR)
+        return output.content
+
+    def final_content(self, diagnostic=None, *, metadata=None, stopped=False):
+        """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
+        # The supervisor prepends this notice even when every read was explicitly printed.
+        reserved = self.cost({"type": "text", "text": USER_STOP_NOTICE}) if stopped else OutputReservation()
+        if self._slots is not None:
+            content = self._fit_reads(diagnostic, reserved)
+            if content is not None:
+                return content
+        if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            self.reclaim_stdout_for_diagnostic(diagnostic, reserved)
+            if metadata is not None and diagnostic is not None:
+                metadata["terminalDiagnostic"] = diagnostic
+        return self.content.copy()
+
+    def _fit_reads(self, diagnostic, reserved):
+        # Try all reads first. On overflow find a prefix that also fits the
+        # omission notice using the same byte, separator and block accounting.
+        best = None
+        low, high = 0, self._read_count
+        count = high
+        while low <= high:
+            try:
+                best = self._render_reads(count, diagnostic, reserved)
+            except RuntimeError:
+                high = count - 1
+            else:
+                low = count + 1
+            count = (low + high) // 2
+        return best
 
 
 def is_output(value):
