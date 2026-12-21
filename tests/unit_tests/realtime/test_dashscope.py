@@ -252,3 +252,44 @@ def test_cannot_replay_call_id_in_next_turn(socket):
     with pytest.raises(RuntimeError, match="repeated"):
         asyncio.run(run())
     execute.assert_awaited_once()
+
+
+def test_tool_output_precedes_visual_input_and_one_confirmed_continuation(socket):
+    socket.events.extend(
+        [
+            ACK,
+            event("response.done", response={"status": "completed", "output": [{"type": "function_call", **CALL}]}),
+            event("conversation.item.created"),
+            ACK,
+            DONE,
+        ]
+    )
+
+    async def run():
+        async with client() as session:
+            await session.push_audio(bytes(3200))
+            await session.commit()
+            async for reply in session.response():
+                assert reply.calls
+            await session.submit_results({"id": "ok"}, frames=(image(), image()))
+            await run_response(session, on_text=str)
+
+    asyncio.run(run())
+    requests = sent(socket)
+    kinds = [item["type"] for item in requests]
+    assert kinds.count("response.create") == 2
+    assert kinds[-2:] == ["input_audio_buffer.commit", "response.create"]
+    start = kinds.index("conversation.item.create") + 1
+    chunks = requests[start:-2]
+    offsets = []
+    size = 0
+    for item in chunks:
+        if item["type"] == "input_audio_buffer.append":
+            audio = b64decode(item["audio"])
+            assert audio == bytes(3200)
+            size += len(audio)
+        else:
+            assert item["type"] == "input_image_buffer.append" and b64decode(item["image"]) == image()
+            offsets.append(size)
+    assert len(offsets) == 2 and offsets[0] > 0 and offsets[1] - offsets[0] >= 32000
+    assert size - offsets[-1] >= 32000

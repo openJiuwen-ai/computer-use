@@ -37,6 +37,7 @@ class DesktopExecutor:
         self,
         toolkit: "ComputerUseToolkit",
         *,
+        task: str | None = None,
         on_dispatch: Callable[[], None] | None = None,
         check_target: Callable[[], Awaitable[bool | None]] | None = None,
     ):
@@ -46,6 +47,8 @@ class DesktopExecutor:
             if tool.card.name in _INPUTS
         )
         self._toolkit = toolkit
+        self._task = task
+        self._calls = 0
         self._check_target = check_target
         self._on_dispatch = on_dispatch
         self._seen: set[str] = set()
@@ -69,6 +72,8 @@ class DesktopExecutor:
                 raise RuntimeError("Realtime desktop target changed")
             if self._on_dispatch is not None:
                 self._on_dispatch()
+            self._calls += 1
+            call_number = self._calls
             result = await self._toolkit.call(call.name, inputs)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
@@ -78,4 +83,8 @@ class DesktopExecutor:
             payload["execution_progress"] = result.data["execution_progress"]
         if result.error:
             payload["error"] = _tool_text(result.error, image_count)
+        if self._task is not None:
+            # A visual continuation adds a new input turn. Keep the original goal with the
+            # receipt. The ordinal counts tool dispatches, not successful task steps.
+            payload = {"tool_call_number": call_number, "result": payload, "task": self._task}
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

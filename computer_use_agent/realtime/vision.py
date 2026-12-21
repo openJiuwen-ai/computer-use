@@ -5,10 +5,17 @@
 import asyncio
 import io
 import math
+from collections import deque
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from PIL import Image
+
+if TYPE_CHECKING:
+    from .session import RealtimeSession
 
 # Base64 encodes each three bytes as four bytes. The limit is on encoded data.
 _MAX_JPEG_BYTES = 256 * 1024 // 4 * 3
@@ -55,6 +62,23 @@ def encode_jpeg(data: bytes) -> bytes:
     """Encode an unannotated image, omitting its source metadata and never upscaling."""
     with Image.open(io.BytesIO(data)) as image:
         return _encode(image)[0]
+
+
+async def _finish_read(operation):
+    # A cancelled await cannot stop a synchronous SDK read. Keep the source locked
+    # until it returns so a later sample or Computer.close() cannot race the worker.
+    worker = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.wait((worker,))
+            except asyncio.CancelledError:
+                continue
+        if not worker.cancelled():
+            worker.exception()
+        raise
 
 
 class WindowSource:
@@ -107,18 +131,22 @@ class WindowSource:
     async def capture(self) -> Frame:
         """Capture only the selected window, never the app composite or the full screen."""
         async with self._lock:
-            self._last = await asyncio.to_thread(self._capture)
+            self._last = await _finish_read(self._capture)
             return self._last
 
-    async def check_target(self) -> None:
-        """Recheck identity and SDK pixel dimensions before acting on a sampled frame."""
+    async def check_target(self, reference: Frame | None = None) -> None:
+        """Check against the submitted frame or, by default, the latest local capture."""
         async with self._lock:
             if self._last is None:
                 raise RuntimeError("Capture a frame before checking its target")
-            pixels, *_ = await asyncio.to_thread(self._read)
+            if reference is None:
+                reference = self._last
+            if reference.binding != self._last.binding:
+                raise RuntimeError("The submitted frame belongs to another window")
+            pixels, *_ = await _finish_read(self._read)
             with Image.open(io.BytesIO(pixels)) as image:
-                if image.size != self._last.source_size:
-                    raise RuntimeError("Window image size changed since the last frame")
+                if image.size != reference.source_size:
+                    raise RuntimeError("Window image size changed since the reference frame")
 
 
 class FrameSampler:
@@ -133,9 +161,16 @@ class FrameSampler:
         self._busy = False
         self._previous = None
 
-    async def sample(self, *, force: bool = False) -> Frame | None:
-        """Force can seed a new turn even when its first image is unchanged."""
-        if self._busy or (not force and monotonic() < self._next_at):
+    @property
+    def interval(self) -> float:
+        """Minimum seconds between regular samples."""
+        return self._interval
+
+    async def sample(self, *, force: bool = False, final: bool = False) -> Frame | None:
+        """Force sends even an unchanged first frame. Final skips only the interval."""
+        if self._busy:
+            return None
+        if not force and not final and monotonic() < self._next_at:
             return None
         self._busy = True
         try:
@@ -148,3 +183,54 @@ class FrameSampler:
             return frame
         finally:
             self._busy = False
+
+
+class ActionVision:
+    """Keep recent changes while tools run. Only submitted frames can guide the next action."""
+
+    def __init__(self, sampler: FrameSampler, *, on_sent: Callable[[float], None] | None = None):
+        self.sampler = sampler
+        self.reference: Frame | None = None
+        self._on_sent = on_sent
+        self._changes: deque[Frame] = deque(maxlen=4)
+
+    def submitted(self, frame: Frame):
+        self.reference = frame
+        if self._on_sent is not None:
+            self._on_sent(frame.captured_at)
+
+    async def _watch(self, stop: asyncio.Event):
+        while not stop.is_set():
+            frame = await self.sampler.sample()
+            if frame is not None:
+                self._changes.append(frame)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.sampler.interval)
+            except TimeoutError:
+                continue
+
+    @asynccontextmanager
+    async def during_action(self):
+        """Join the reader before the final sample, including on cancellation and tool failure."""
+        stop = asyncio.Event()
+        reader = asyncio.create_task(self._watch(stop))
+        try:
+            yield
+        except BaseException:
+            stop.set()
+            await asyncio.gather(reader, return_exceptions=True)
+            raise
+        stop.set()
+        await reader
+        final = await self.sampler.sample(final=True)
+        if final is not None:
+            self._changes.append(final)
+
+    async def submit(self, session: "RealtimeSession", results: dict[str, str]):
+        if not self._changes:
+            await session.submit_results(results)
+            return
+        await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes))
+        for frame in self._changes:
+            self.submitted(frame)
+        self._changes.clear()

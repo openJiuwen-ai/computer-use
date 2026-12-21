@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Manual audio turns with optional window sharing and explicit desktop execution."""
+"""Manual text or audio turns with optional window sharing and explicit desktop execution."""
 
 import argparse
 import asyncio
@@ -13,24 +13,31 @@ from pathlib import Path
 from time import monotonic
 
 from computer_use_agent.realtime import DashScopeRealtime, run_response
-from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL
+from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL, SILENT_CHUNK
 from computer_use_agent.realtime.metrics import RealtimeMetrics
-from computer_use_agent.realtime.vision import FrameSampler, WindowSource, encode_jpeg
+from computer_use_agent.realtime.vision import ActionVision, FrameSampler, WindowSource, encode_jpeg
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Stream one audio turn to DashScope Realtime. Network usage is billed."
+        description="Give DashScope Realtime a text or audio task. Network usage is billed."
     )
-    parser.add_argument("--audio", required=True, help="16 kHz mono signed 16-bit WAV, or - for raw s16le PCM on stdin")
+    task = parser.add_mutually_exclusive_group(required=True)
+    task.add_argument("--task", help="Text task via session instructions and silent PCM. No microphone required")
+    task.add_argument("--audio", help="16 kHz mono signed 16-bit WAV, or - for raw s16le PCM on stdin")
     parser.add_argument("--instructions", default="", help="Additional instructions for this session")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--region", choices=("cn-beijing", "ap-southeast-1"), default="cn-beijing")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--image", type=Path, help="Share a single local image")
-    source.add_argument("--app", help="Share a macOS application window while sending audio")
+    source.add_argument("--app", help="Share a macOS window at input and during tool execution")
     parser.add_argument("--window", help="Exact window title for --app")
-    parser.add_argument("--fps", type=float, default=1.0, help="Maximum window samples per second")
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=1.0,
+        help="Periodic window samples per second, plus a final check after each action",
+    )
     parser.add_argument(
         "--mode",
         choices=("observe", "execute"),
@@ -41,6 +48,8 @@ def parse_args(argv):
     parser.add_argument("--max-calls", type=int, default=40)
     parser.add_argument("--metrics", action="store_true", help="Emit timing and token counts as JSON on stderr")
     args = parser.parse_args(argv)
+    if args.task is not None and not args.task.strip():
+        parser.error("--task must contain a task")
     if (args.app is None) != (args.window is None):
         parser.error("Specify --app and --window together")
     if args.allow_global_input and args.mode != "execute":
@@ -52,6 +61,11 @@ def parse_args(argv):
 
 @contextmanager
 def _audio(path):
+    if path is None:
+        # DashScope requires audio before an image and a manual commit, even for typed tasks.
+        chunks = iter((SILENT_CHUNK,))
+        yield lambda: next(chunks, b"")
+        return
     if path == "-":
         if sys.stdin.isatty():
             raise ValueError("Pipe raw PCM to stdin or provide a WAV file")
@@ -65,7 +79,7 @@ def _audio(path):
         yield lambda: source.readframes(1600)
 
 
-async def _stream(session, read, *, image, sampler, paced, metrics):
+async def _stream(session, read, *, image, vision, paced, metrics):
     """The SDK captures on demand. Never enqueue a backlog of old window images."""
     started = monotonic()
     total = 0
@@ -79,11 +93,11 @@ async def _stream(session, read, *, image, sampler, paced, metrics):
         if image and not total:
             await session.push_frame(image)
             metrics.frame_sent()
-        if sampler:
-            frame = await sampler.sample(force=not total)
+        if vision:
+            frame = await vision.sampler.sample(force=not total)
             if frame:
                 await session.push_frame(frame.jpeg)
-                metrics.frame_sent(frame.captured_at)
+                vision.submitted(frame)
         total += len(chunk)
     metrics.commit_started()
     await session.commit()
@@ -116,27 +130,41 @@ async def _turn(args, metrics):
     async with AsyncExitStack() as stack:
         read = stack.enter_context(_audio(args.audio))
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
-        source = sampler = executor = turn = None
+        vision = executor = turn = None
+        check_target = None
         instructions = args.instructions
+        if args.task:
+            instructions = f"{instructions}\nUser task (typed, no speech): {args.task}".strip()
         if args.app is not None:
             from computer_use import Computer
 
             computer = stack.enter_context(Computer(allow_global_input=False))
             source = WindowSource(computer, args.app, args.window)
-            sampler = FrameSampler(source, args.fps)
+            vision = ActionVision(FrameSampler(source, args.fps), on_sent=metrics.frame_sent)
+
+            async def check_target():
+                await source.check_target(vision.reference)
+
         if args.mode == "execute":
             from computer_use_agent.realtime.executor import DesktopExecutor
 
             toolkit = await stack.enter_async_context(_desktop(args.allow_global_input))
             turn = await stack.enter_async_context(toolkit.connection.activity_turn())
             executor = DesktopExecutor(
-                toolkit, on_dispatch=metrics.tool_started, check_target=source.check_target if source else None
+                toolkit, task=args.task, on_dispatch=metrics.tool_started, check_target=check_target
+            )
+            feedback = (
+                "Window changes captured during tools follow the tool results in order. "
+                "A single action can produce multiple images. Check the latest one against the tool result. "
+                "If the task still needs actions, continue with the next tool call before reporting completion.\n"
+                if vision
+                else ""
             )
             instructions = (
                 f"{toolkit.system_prompt}\n"
                 "Input images are scaled references. Resolve targets in the tool session before acting. "
                 "Tool results include text only. Use accessibility observations and verify the effect.\n"
-                f"{instructions}"
+                f"{feedback}{instructions}"
             )
         session = await stack.enter_async_context(
             DashScopeRealtime(
@@ -150,7 +178,12 @@ async def _turn(args, metrics):
         )
         try:
             await _stream(
-                session, read, metrics=metrics, image=image, sampler=sampler, paced=bool(source and args.audio != "-")
+                session,
+                read,
+                metrics=metrics,
+                image=image,
+                vision=vision,
+                paced=bool(vision and args.audio and args.audio != "-"),
             )
             response = run_response(
                 session,
@@ -158,12 +191,17 @@ async def _turn(args, metrics):
                 on_response=metrics.record,
                 execute=executor.execute if executor else None,
                 max_calls=args.max_calls,
+                vision=vision,
             )
             if turn:
                 await turn.run(response)
             else:
                 await response
             _write("\n")
+        except Exception:
+            if metrics.actions:
+                sys.stderr.write("Previously dispatched actions may have taken effect. Check before retrying.\n")
+            raise
         except asyncio.CancelledError:
             with suppress(Exception):
                 await session.interrupt()

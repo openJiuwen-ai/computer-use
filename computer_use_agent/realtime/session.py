@@ -3,8 +3,12 @@
 """Provider-independent, manually committed multimodal turns."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .vision import ActionVision
 
 
 @dataclass(frozen=True)
@@ -45,8 +49,8 @@ class RealtimeSession(Protocol):
     def response(self) -> AsyncIterator[str | Response]:
         """Stream text deltas followed by a single completed response, or raise."""
 
-    async def submit_results(self, results: dict[str, str]) -> None:
-        """Report one output per call ID and request one continuation."""
+    async def submit_results(self, results: dict[str, str], *, frames: tuple[bytes, ...] = ()) -> None:
+        """Report each tool output, then optional ordered JPEGs, and request one continuation."""
 
     async def interrupt(self) -> None:
         """Cancel an active response."""
@@ -61,6 +65,7 @@ async def run_response(
     on_text: Callable[[str], None],
     execute: Callable[[FunctionCall], Awaitable[str]] | None = None,
     max_calls: int = 40,
+    vision: "ActionVision | None" = None,
     on_response: Callable[[Response], None] | None = None,
 ) -> None:
     """Consume a committed turn. Complete each batch before requesting the next decision."""
@@ -90,5 +95,9 @@ async def run_response(
         seen.update(ids)
         results = {}
         for call in reply.calls:
-            results[call.call_id] = await execute(call)
-        await session.submit_results(results)
+            async with vision.during_action() if vision else nullcontext():
+                results[call.call_id] = await execute(call)
+        if vision:
+            await vision.submit(session, results)
+        else:
+            await session.submit_results(results)

@@ -19,6 +19,7 @@ from PIL import Image
 from .session import FunctionCall, Response, ToolSpec
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
+SILENT_CHUNK = bytes(3200)  # 100 ms of mono 16 kHz s16le PCM.
 _PCM = {
     "type": "pcm",
     "sample_rate": 16000,
@@ -230,7 +231,7 @@ class DashScopeRealtime:
                     raise RuntimeError("Duplicate function completion")
                 arguments[call.call_id] = call
 
-    async def submit_results(self, results: dict[str, str]):
+    async def submit_results(self, results: dict[str, str], *, frames: tuple[bytes, ...] = ()):
         self._require("tools")
         if set(self._pending) != results.keys() or len(self._pending) != len(results):
             raise ValueError("Expected exactly one result per pending call")
@@ -238,4 +239,17 @@ class DashScopeRealtime:
         for call_id in self._pending:
             item = {"type": "function_call_output", "call_id": call_id, "output": results[call_id]}
             await self._send("conversation.item.create", item=item)
-        await self._request()
+        if not frames:
+            await self._request()
+            return
+
+        # In manual-mode tests, images buffered before function_call_output were missing at inference.
+        # Space successive images on its audio timeline, without sleeping or using a mic.
+        self._state = "input"
+        for jpeg in frames:
+            await self.push_audio(SILENT_CHUNK)
+            await self.push_frame(jpeg)
+            # Complete the last image's time slot too, or it can be absent from the response.
+            for _ in range(10):
+                await self.push_audio(SILENT_CHUNK)
+        await self.commit()

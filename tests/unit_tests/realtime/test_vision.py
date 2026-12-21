@@ -7,6 +7,7 @@ import base64
 import io
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -186,3 +187,79 @@ def test_sampler_skips_busy_or_early_calls_and_deduplicates(monkeypatch):
 def test_sampling_requires_positive_finite_rate(fps):
     with pytest.raises(ValueError):
         FrameSampler(None, fps)
+
+
+@pytest.mark.parametrize("check_only", [False, True])
+def test_cancel_drains_sdk_read_before_returning_or_reusing_source(check_only):
+    async def scenario():
+        desktop = Desktop()
+        source = WindowSource(desktop, "Editor", "Report")
+        sampler = FrameSampler(source)
+        await sampler.sample(force=True)
+        original = desktop.read
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def blocked_read(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return original(**kwargs)
+
+        desktop.read = blocked_read
+        desktop.image = png((180, 120))
+        pending = asyncio.create_task(source.check_target() if check_only else sampler.sample(force=True))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            for _ in range(2):
+                pending.cancel()
+                await asyncio.sleep(0)
+                assert not pending.done()
+            if not check_only:
+                assert await sampler.sample(force=True) is None
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        # The discarded capture must not silently change the previous frame's dimensions.
+        desktop.read = original
+        with pytest.raises(RuntimeError, match="size"):
+            await source.check_target()
+        assert await sampler.sample(force=True) is not None
+
+    asyncio.run(scenario())
+
+
+def test_target_check_uses_the_submitted_frame_even_after_an_unsent_capture():
+    async def scenario():
+        desktop = Desktop()
+        source = WindowSource(desktop, "Editor", "Report")
+        submitted = await source.capture()
+        desktop.image = png((180, 120))
+        latest = await source.capture()
+        await source.check_target()
+        with pytest.raises(RuntimeError, match="size"):
+            await source.check_target(reference=submitted)
+        with pytest.raises(RuntimeError, match="window"):
+            await source.check_target(reference=replace(latest, window_ref=9))
+        desktop.image = png()
+        await source.check_target(reference=submitted)
+
+    asyncio.run(scenario())
+
+
+def test_final_sample_ignores_interval_but_still_omits_duplicate_pixels(monkeypatch):
+    async def scenario():
+        desktop = Desktop()
+        sampler = FrameSampler(WindowSource(desktop, "Editor", "Report"), fps=0.5)
+        monkeypatch.setattr("computer_use_agent.realtime.vision.monotonic", lambda: 1.0)
+        assert sampler.interval == 2.0
+        first = await sampler.sample(force=True)
+        assert await sampler.sample(final=True) is None
+        assert desktop.captures == [0, 0]
+        desktop.image = png(color="blue")
+        assert await sampler.sample() is None
+        assert (await sampler.sample(final=True)).jpeg != first.jpeg
+        assert await sampler.sample(force=True) is not None
+
+    asyncio.run(scenario())
