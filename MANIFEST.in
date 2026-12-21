@@ -17,3 +17,5 @@ include computer_use_engine/interaction/read/accessibility/Cargo.toml computer_u
 include computer_use_engine/interaction/read/accessibility/build.rs computer_use_engine/interaction/read/accessibility/build_unicode.py
 recursive-include computer_use_engine/interaction/read/accessibility/src *.rs
 recursive-include interface_adapter/mcp/preview *.js package.json
+recursive-include computer_use_agent/cli/panel *.swift
+include computer_use_agent/cli/panel/JiuwenCUA.png

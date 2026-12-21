@@ -50,6 +50,7 @@ dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group =
 
 [project.scripts]
 computer-use-realtime = "computer_use_agent.cli.realtime:cli"
+jiuwen-cua = "computer_use_agent.cli.realtime_ui:cli"
 computer-use-mcp = "computer_use_mcp.server:cli"
 computer-use-isolated = "computer_use_mcp.isolated:cli"
 computer-use-build = "computer_use_native_tools.native:build_cli"
@@ -65,7 +66,7 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use.skills" = ["compile-app/SKILL.md"]
-"computer_use_agent.cli" = ["config.example.json"]
+"computer_use_agent.cli" = ["config.example.json", "panel/*.swift", "panel/JiuwenCUA.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

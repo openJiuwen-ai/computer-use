@@ -194,3 +194,110 @@ def test_invalid_task_input(argv, sessions):
     with pytest.raises(SystemExit):
         realtime.cli(argv)
     assert not sessions
+
+
+def test_panel_audio_is_consumed_live_after_ready_without_stdin(monkeypatch, sessions, capsys):
+    events = []
+    monkeypatch.setattr(realtime, "_audio", MagicMock(side_effect=AssertionError("Unexpected local audio access")))
+
+    async def chunks():
+        assert events == ["ready"]
+        yield bytes(3200)
+        assert sessions[0].events == [3200]
+        yield bytes(480)
+
+    async def reply(_session):
+        yield "早"
+        yield "安"
+        yield Response()
+
+    monkeypatch.setattr(Session, "response", reply)
+    args = realtime.parse_args(["--audio", "-"])
+    metrics = realtime.RealtimeMetrics()
+    asyncio.run(realtime.run_turn(args, metrics, audio_chunks=chunks(), on_text=events.append, on_status=events.append))
+    assert events == ["ready", "thinking", "responding", "早", "安"]
+    assert sessions[0].events == [3200, 480, "commit", "close"]
+    assert metrics.responses == 1 and metrics.committed is not None
+    assert not capsys.readouterr().out
+
+
+def test_panel_empty_audio_closes_without_commit(sessions):
+    async def chunks():
+        for chunk in ():
+            yield chunk
+
+    states = []
+    args = realtime.parse_args(["--audio", "-"])
+    metrics = realtime.RealtimeMetrics()
+    with pytest.raises(ValueError, match="audio"):
+        asyncio.run(realtime.run_turn(args, metrics, audio_chunks=chunks(), on_status=states.append))
+    assert states == ["ready"] and metrics.committed is None
+    assert sessions[0].events == ["close"]
+
+
+def test_panel_cancellation_while_uploading_releases_the_audio_source(monkeypatch, sessions):
+    async def scenario():
+        uploading = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def chunks():
+            try:
+                yield bytes(3200)
+            finally:
+                closed.set()
+
+        async def block(_session, _pcm):
+            uploading.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(Session, "push_audio", block)
+        interrupt = AsyncMock()
+        monkeypatch.setattr(Session, "interrupt", interrupt, raising=False)
+        args = realtime.parse_args(["--audio", "-"])
+        source = chunks()
+        task = asyncio.create_task(realtime.run_turn(args, realtime.RealtimeMetrics(), audio_chunks=source))
+        await asyncio.wait_for(uploading.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set() and sessions[0].events == ["close"]
+        interrupt.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, sessions, capsys):
+    events = []
+    call = AsyncMock(return_value=SimpleNamespace(data={"content": "done"}, success=True, error=None))
+
+    @asynccontextmanager
+    async def scope():
+        async def run(response):
+            await response
+
+        yield SimpleNamespace(run=run)
+
+    @asynccontextmanager
+    async def desktop(allow_global):
+        assert not allow_global
+        tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="test", input_params={}))
+        yield SimpleNamespace(
+            tools=[tool], system_prompt="test", call=call, connection=SimpleNamespace(activity_turn=scope)
+        )
+
+    async def response(session):
+        if not session.continued:
+            yield "checking"
+            yield Response(tuple(FunctionCall(key, "computer_use", {"code": "pass"}) for key in ("a", "b")))
+        else:
+            yield "done"
+            yield Response()
+
+    monkeypatch.setattr(realtime, "_desktop", desktop)
+    monkeypatch.setattr(Session, "response", response)
+    args = realtime.parse_args(["--task", "test", "--mode", "execute"])
+    metrics = realtime.RealtimeMetrics()
+    asyncio.run(realtime.run_turn(args, metrics, on_text=events.append, on_status=events.append))
+    assert events == ["ready", "thinking", "responding", "checking", "executing", "executing", "responding", "done"]
+    assert call.await_count == len(metrics.actions) == 2
+    assert not capsys.readouterr().out

@@ -2,6 +2,27 @@
 
 用文字或语音交代任务。共享 macOS 窗口时，客户端在执行动作期间持续采样，将变化画面和工具回执交给模型判断下一步。整个任务使用同一条百炼 WebSocket 连接。默认模型为 `qwen3.8-omni-flash-realtime`，默认地域为北京。普通 `computer-use-agent` 和 SDK 同步接口保持原有行为。
 
+## Jiuwen CUA 悬浮窗
+
+在 macOS 上，可以直接用键盘或麦克风给 **Jiuwen CUA** 交代任务。文字和原始语音都发给百炼 Qwen Omni Realtime，模型回复以文字逐步显示。每次发送开启一次独立会话。
+
+按[在 macOS 上构建](build-from-source/macos.md)准备工具链。先在终端通过密钥管理工具设置北京业务空间的 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_WORKSPACE_ID`，再从源码根目录启动。
+
+```sh
+uv sync --python 3.12 --no-dev --extra realtime --extra agent
+uv run --no-sync computer-use-build
+uv run --no-sync jiuwen-cua
+```
+
+首次启动会用本机 Swift 工具链构建并签名悬浮窗，后续复用缓存。从终端启动可以让 Python 进程负责会话和工具，悬浮窗进程只负责交互和收音。未配置百炼时可打开面板查看配置提示。
+
+1. **选择范围。** 默认只观察，未共享画面。点击“共享窗口”，选择已打开的应用和标题唯一的窗口。选择后仅在执行任务时采样。重新打开列表可取消共享。
+2. **文字输入。** 输入任务后点发送按钮或按 `⌘ Return`。例如先选中表格窗口，发送“哪些单元格还没填公式？”。
+3. **语音输入。** 点击麦克风，连接成功并获系统授权后开始收音。显示“正在听”时，语音和所选画面就会实时上传至百炼，可能计费。初次使用请允许麦克风访问。面板不保存录音文件。
+4. **结束录音。** 默认检测到约 0.2 秒持续发声后，停顿约 1.2 秒会结束录音并请求回复。也可点箭头提前结束。自动模式下 12 秒未检测到说话声会取消。单次录音最长 60 秒。环境噪声或过低音量可能影响判断，可在设置中关闭自动结束。
+5. **允许操作。** 需要模型动手时，点“只观察”并确认切换到“操作桌面”。全局键鼠输入需在设置里另行开启。桌面驱动需要相应的辅助功能与屏幕录制权限。**选中窗口只限定画面采样，执行模式可以操作其他应用。** 详见下方桌面工具说明。
+6. **停止或纠正。** 点“停止”取消，已上传的输入无法撤回，已派发的动作可能生效。请核对结果，再完整交代新任务。执行期间麦克风已关闭，暂不支持直接说话打断。关闭悬浮窗也会结束当前会话。
+
 ## 运行一次观察
 
 在源码根目录按[构建指南](build-from-source.md)准备 Python 3.12 和平台依赖。在已配置百炼环境变量的终端中执行以下命令。`DASHSCOPE_WORKSPACE_ID` 和 `DASHSCOPE_API_KEY` 必须属于同一地域的业务空间。请通过自己的密钥管理工具注入，勿将密钥放入命令参数或项目文件。
@@ -91,5 +112,16 @@ uv run --no-sync python tests/manual/qwen_realtime.py --help
 ```
 
 两种真实验证都消耗百炼额度，均使用合成画面，不访问桌面。`--text` 无需音频文件，要求模型调用一次本地工具，识别操作前、操作中和结束时的圆形颜色。工具回执不包含答案。音频验证按 `--help` 中的语句准备 WAV 并传入路径，检查两帧颜色顺序和本地工具回执。
+
+在 macOS 上还可以单独运行合成音频转换和界面状态测试。这两项测试不录音、不连接百炼。
+
+```sh
+work=$(mktemp -d)
+panel=computer_use_agent/cli/panel
+xcrun swiftc -swift-version 5 "$panel/Microphone.swift" tests/native/realtime/MicrophoneTests.swift -o "$work/mic"
+"$work/mic"
+xcrun swiftc -swift-version 5 "$panel/Microphone.swift" "$panel/PanelState.swift" tests/native/realtime/PanelTests.swift -o "$work/panel"
+"$work/panel"
+```
 
 协议依据包括[百炼实时模型接入指南](https://help.aliyun.com/zh/model-studio/realtime)、[客户端事件](https://help.aliyun.com/zh/model-studio/client-events)和[服务端事件](https://help.aliyun.com/zh/model-studio/server-events)。

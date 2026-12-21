@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import wave
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, contextmanager, suppress
 from pathlib import Path
 from time import monotonic
@@ -79,28 +80,36 @@ def _audio(path):
         yield lambda: source.readframes(1600)
 
 
-async def _stream(session, read, *, image, vision, paced, metrics):
-    """The SDK captures on demand. Never enqueue a backlog of old window images."""
+async def _read_chunks(read, *, paced: bool) -> AsyncIterator[bytes]:
+    """Only a local recording needs pacing to align window samples with audio time."""
     started = monotonic()
     total = 0
     while True:
         chunk = await asyncio.to_thread(read)
         if not chunk:
-            break
+            return
         if paced:
             await asyncio.sleep(max(0, started + total / 32000 - monotonic()))
+        yield chunk
+        total += len(chunk)
+
+
+async def _stream(session, chunks, *, image, vision, metrics):
+    """The SDK captures on demand. Never enqueue a backlog of old window images."""
+    first = True
+    async for chunk in chunks:
         await session.push_audio(chunk)
-        if image and not total:
+        if image and first:
             await session.push_frame(image)
             metrics.frame_sent()
         if vision:
-            frame = await vision.sampler.sample(force=not total)
+            frame = await vision.sampler.sample(force=first)
             if frame:
                 await session.push_frame(frame.jpeg)
                 vision.submitted(frame)
-        total += len(chunk)
-    metrics.commit_started()
-    await session.commit()
+        first = False
+    if first:
+        raise ValueError("No audio received")
 
 
 def _write(text):
@@ -119,16 +128,52 @@ async def _run(args):
     metrics = RealtimeMetrics()
     completed = False
     try:
-        await _turn(args, metrics)
+        await run_turn(args, metrics)
         completed = True
     finally:
         if args.metrics:
             sys.stderr.write(json.dumps(metrics.summary(completed=completed)) + "\n")
 
 
-async def _turn(args, metrics):
+async def run_turn(
+    args,
+    metrics,
+    *,
+    audio_chunks: AsyncIterator[bytes] | None = None,
+    on_text: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
+):
+    """Serve one CLI or panel request. Live audio starts after ready and ends at iterator exhaustion."""
+    responding = False
+
+    def status(name):
+        if on_status is not None:
+            on_status(name)
+
+    def tool_started():
+        nonlocal responding
+        responding = False
+        status("executing")
+        metrics.tool_started()
+
+    def text(delta):
+        nonlocal responding
+        if not responding and delta:
+            status("responding")
+            responding = True
+        if on_text is None:
+            _write(delta)
+        else:
+            on_text(delta)
+
     async with AsyncExitStack() as stack:
-        read = stack.enter_context(_audio(args.audio))
+        if audio_chunks is None:
+            read = stack.enter_context(_audio(args.audio))
+            paced = bool(args.app and args.audio and args.audio != "-")
+            audio_chunks = _read_chunks(read, paced=paced)
+        close = getattr(audio_chunks, "aclose", None)
+        if close is not None:
+            stack.push_async_callback(close)
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
         vision = executor = turn = None
         check_target = None
@@ -150,9 +195,7 @@ async def _turn(args, metrics):
 
             toolkit = await stack.enter_async_context(_desktop(args.allow_global_input))
             turn = await stack.enter_async_context(toolkit.connection.activity_turn())
-            executor = DesktopExecutor(
-                toolkit, task=args.task, on_dispatch=metrics.tool_started, check_target=check_target
-            )
+            executor = DesktopExecutor(toolkit, task=args.task, on_dispatch=tool_started, check_target=check_target)
             feedback = (
                 "Window changes captured during tools follow the tool results in order. "
                 "A single action can produce multiple images. Check the latest one against the tool result. "
@@ -177,17 +220,14 @@ async def _turn(args, metrics):
             )
         )
         try:
-            await _stream(
-                session,
-                read,
-                metrics=metrics,
-                image=image,
-                vision=vision,
-                paced=bool(vision and args.audio and args.audio != "-"),
-            )
+            status("ready")
+            await _stream(session, audio_chunks, metrics=metrics, image=image, vision=vision)
+            status("thinking")
+            metrics.commit_started()
+            await session.commit()
             response = run_response(
                 session,
-                on_text=_write,
+                on_text=text,
                 on_response=metrics.record,
                 execute=executor.execute if executor else None,
                 max_calls=args.max_calls,
@@ -197,7 +237,8 @@ async def _turn(args, metrics):
                 await turn.run(response)
             else:
                 await response
-            _write("\n")
+            if on_text is None:
+                _write("\n")
         except Exception:
             if metrics.actions:
                 sys.stderr.write("Previously dispatched actions may have taken effect. Check before retrying.\n")
