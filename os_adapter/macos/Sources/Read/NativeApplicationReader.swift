@@ -10,10 +10,12 @@ import ApplicationServices
     private let registry: ApplicationElements
     private let inspection: NativeElementInspection
     private let query: NativeWindowQueryAPI
+    private(set) var leafHints = NativeWindowLeafHints()
     init(registry: ApplicationElements, inspection: NativeElementInspection, query: NativeWindowQueryAPI? = nil) {
         self.registry = registry
         self.inspection = inspection
-        self.query = query ?? NativeWindowQueryAPI(attribute: inspection.attribute)
+        self.query = query ?? NativeWindowQueryAPI(
+                attribute: inspection.attribute, batch: AXAttributeReader.API().batch, peerQuery: AXPeerRead.read)
     }
 
     struct ReadRoot {
@@ -124,6 +126,26 @@ import ApplicationServices
         let detail: String
     }
 
+    /// Only establishes the lifetime of a known primary root, never input
+    /// readiness. An omitted or changed proxy must take the normal collector.
+    func confirmsDeclaredRoot(_ window: AXUIElement, native: NativeWindows.Window, ref: String) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        let pid = native.process.pid
+        guard query.trusted(), query.nativeID(window) == native.mapping.id,
+            registry.knownReference(
+                for: .init(
+                    pid: pid, launched: native.application.launchDate, element: window,
+                    incarnation: native.process.incarnation)) == ref
+        else { return false }
+        let (status, provider) = query.pid(window)
+        guard status == .success, provider == pid,
+            query.attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
+            let roots = AXAccess.completeElements(query.read(query.application(pid), kAXWindowsAttribute).value)
+        else { return false }
+        try RequestDiagnostics.checkCancellation()
+        return roots.contains { CFEqual($0, window) }
+    }
+
     func focusedWindow(_ app: NSRunningApplication, windows: [Window]) -> String? {
         guard query.trusted() else { return nil }
         let root = query.application(app.processIdentifier)
@@ -135,13 +157,14 @@ import ApplicationServices
     func windows(
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose = .observation, profile: NativeInspectQuery.SurfaceProfile = .accessibility,
-        modalHints: [ModalHint] = [], reportIssue: ((WindowIssue) -> Void)? = nil
+        modalHints: [ModalHint] = [], response: NativeResponseEvidence.Request? = nil,
+        reportIssue: ((WindowIssue) -> Void)? = nil
     ) throws -> [Window] {
         guard
             case .catalogue(let windows) = try collectWindows(
                 app, nativeWindows: nativeWindows, contentRoot: contentRoot, purpose: purpose,
                 projection: profile == .visual ? .visualCatalogue : .catalogue,
-                reportIssue: reportIssue, modalHints: modalHints)
+                reportIssue: reportIssue, modalHints: modalHints, response: response)
         else { preconditionFailure("catalogue adapter received a boundary projection") }
         return windows
     }
@@ -203,11 +226,16 @@ import ApplicationServices
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose, projection: Projection, reportIssue: ((WindowIssue) -> Void)? = nil,
         parentQuery: String? = nil, required: [AXUIElement] = [], modalHints: [ModalHint] = [],
-        discoverRequired: Bool = false, expandMissingRequired: Bool = true
+        discoverRequired: Bool = false, expandMissingRequired: Bool = true,
+        response: NativeResponseEvidence.Request? = nil
     ) throws -> Collection {
+        // A fixed input binding never selects by display text. Identity
+        // fallback may still require a title and geometry later. Keep the
+        // full graph, including sheets, popovers and shared content.
+        let boundInput = projection == .catalogue && purpose == .inputValidation
         let timing = NativeWindowQueryTiming.start(metadata: {
-            ["pid": app.processIdentifier, "purpose": purpose == .inputValidation ? "inputValidation" : "observation",
-             "projection": String(describing: projection),
+            ["pid": app.processIdentifier, "purpose": purpose == .observation ? "observation" : "inputValidation",
+             "projection": String(describing: projection), "boundInput": boundInput,
              "parentQuery": parentQuery as Any? ?? NSNull(), "hasContentRoot": contentRoot != nil]
         })
         if let contentRoot { timing?.root(contentRoot, selected: true) }
@@ -222,6 +250,33 @@ import ApplicationServices
             _ node: AXUIElement, _ key: String, stage: String = "getter.catalogue", root: AXUIElement? = nil
         ) -> CFTypeRef? {
             timed(stage, property: key, root: root ?? node) { query.attribute(node, key) }
+        }
+        // The visual probe has a separate deadline. A captured pointer
+        // boundary accepts only typed fields sampled inside this collection.
+        let pointerBoundary = projection == .inputBoundary && expandMissingRequired
+        let batch = projection == .catalogue || pointerBoundary ? query.batch : nil
+        let leafKeys = [kAXRoleAttribute, kAXChildrenAttribute]
+        func windowValues(
+            _ node: AXUIElement, _ keys: [String], leafProbe: Bool = false,
+            partialSheets: ([AXUIElement]) -> Void = { _ in }
+        ) throws -> [String: AXRead<CFTypeRef>] {
+            // Keyboard projections keep their original focus/window getters.
+            // Their deep modal search can use the same live leaf packet.
+            guard let batch = leafProbe ? query.batch : batch else { return [:] }
+            try RequestDiagnostics.checkCancellation()
+            let phase = pointerBoundary ? "getter.boundary.batch" : "getter.catalogue.batch"
+            let (status, raw) = timed(phase, property: keys.joined(separator: "+"), root: node) {
+                AXMessaging.optionalObservation(node, unavailable: (AXError.cannotComplete, CFArray?.none),
+                                                configureTimeout: query.configureMessaging) { batch(node, keys) }
+            }
+            try RequestDiagnostics.checkCancellation()
+            return NativeWindowQueryAPI.windowValues(keys, status: status, raw: raw, partialSheets: partialSheets)
+        }
+        let roles = NativeWindowRoleSamples()
+        func readRole(
+            _ node: AXUIElement, stage: String = "getter.catalogue", root: AXUIElement? = nil, supplied: String? = nil
+        ) -> String? {
+            roles.read(node) { supplied ?? attribute(node, kAXRoleAttribute, stage: stage, root: root) as? String }
         }
         func linkedElement(_ node: AXUIElement, _ key: String) -> AXUIElement? {
             timed("getter.link", property: key) { query.element(node, key) }
@@ -258,27 +313,42 @@ import ApplicationServices
         // actual declaration attempt. Observation and final receiver samples
         // retain their independent reads; no earlier array is fed to helpers.
         let capture: NativeWindowDeclarationCapture? =
-            purpose == .inputValidation ? process.map { NativeWindowDeclarationCapture(root: root, process: $0) } : nil
+            purpose != .observation ? process.map { NativeWindowDeclarationCapture(root: root, process: $0) } : nil
         defer { capture?.close() }
+        var pairFreshDeclaration = false
+        var currentFocus: AXUIElement?
         let sources: NativeWindowCandidateQuery.Sources<AXUIElement> = try NativeWindowCandidateQuery.collect(
             purpose: purpose,
             declared: {
-                let read = try rootRead { queryRead(root, kAXWindowsAttribute) } ?? .unavailable(.cannotComplete)
-                if projection != .catalogue {
-                    guard let raw = read.value, let elements = NativeWindowDeclarationCapture.completeElements(raw)
-                    else {
-                        issue("AXWindows catalogue unavailable or malformed", .roots)
-                        return []
+                // Only a fresh getter after the input helper immediately precedes
+                // focus. If AXWindows needs a retry, discard any earlier focus.
+                if pairFreshDeclaration {
+                    let packet = try windowValues(root, [kAXWindowsAttribute, kAXFocusedUIElementAttribute])
+                    if let windows = AXAccess.completeElements(packet[kAXWindowsAttribute]?.value) {
+                        if let raw = packet[kAXFocusedUIElementAttribute]?.value {
+                            currentFocus = unsafeDowncast(raw, to: AXUIElement.self)
+                            timing?.count("pairedDeclarationFocus")
+                        }
+                        return windows
                     }
-                    return elements
                 }
-                if read.value as? [AXUIElement] == nil { issue("AXWindows catalogue unavailable or malformed", .roots) }
-                return read.value as? [AXUIElement] ?? []
+                let read = try rootRead { queryRead(root, kAXWindowsAttribute) } ?? .unavailable(.cannotComplete)
+                let decoded = AXAccess.typedElements(read.value)
+                if !decoded.complete {
+                    issue("AXWindows catalogue unavailable or malformed", .roots)
+                    if projection != .catalogue { return [] }
+                }
+                return decoded.elements
             },
             hints: {
                 var hints = [AXUIElement]()
-                for key in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-                    if let raw = try rootRead({ attribute(root, key) }), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                let keys = [kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+                let values = try windowValues(root, keys)
+                pairFreshDeclaration = (boundInput || pointerBoundary) && values.count == keys.count
+                for key in keys {
+                    if let raw = try values[key]?.value ?? rootRead({ attribute(root, key) }),
+                        CFGetTypeID(raw) == AXUIElementGetTypeID()
+                    {
                         hints.append(unsafeDowncast(raw, to: AXUIElement.self))
                     }
                 }
@@ -295,7 +365,7 @@ import ApplicationServices
                     observer = nil
                 }
                 return timed("helper.inputWindow") {
-                    query.inputWindow(app.processIdentifier, observer, timing)
+                    query.inputWindow(app.processIdentifier, observer, timing, roles)
                 }
             },
             latestDeclared: {
@@ -306,29 +376,36 @@ import ApplicationServices
                 timing?.count(captured == nil ? "declarationCaptureMiss" : "declarationCaptureHit")
                 return captured
             })
-        let declaredRoots = sources.declared
+        let declaredRoots = Set(sources.declared)
         var candidates = sources.candidates
         var result = [Window]()
         var owners = [(child: AXUIElement, parent: AXUIElement)]()
+        var partialSheets = [(child: AXUIElement, parent: AXUIElement)]()
         let surfaceRoles = [kAXWindowRole, kAXSheetRole, "AXPopover"]
         let keyboardBoundary = projection == .inputBoundary && !expandMissingRequired
-        var focus = projection == .visualCatalogue ? nil : linkedElement(root, kAXFocusedUIElementAttribute)
+        var focus = projection == .visualCatalogue ? nil
+            : currentFocus ?? linkedElement(root, kAXFocusedUIElementAttribute)
         var focusPath = [AXUIElement]()
         var focusedSurface: AXUIElement?
         let focusDeadline = ProcessInfo.processInfo.systemUptime + 0.1
-        while let node = focus, focusPath.count < 32, ProcessInfo.processInfo.systemUptime < focusDeadline,
-            !focusPath.contains(where: { CFEqual($0, node) })
+        // The exact AX application already terminates its own surface path.
+        // Its parent can neither identify nor own a window within this app.
+        while let node = focus, !CFEqual(node, root), focusPath.count < 32,
+            ProcessInfo.processInfo.systemUptime < focusDeadline, !focusPath.contains(where: { CFEqual($0, node) })
         {
             try RequestDiagnostics.checkCancellation()
             focusPath.append(node)
-            if surfaceRoles.contains(attribute(node, kAXRoleAttribute) as? String ?? "") {
+            if surfaceRoles.contains(readRole(node) ?? "") {
                 candidates.append(node)
                 if let child = focusedSurface { owners.append((child, node)) }
                 focusedSurface = node
             }
             focus = linkedElement(node, kAXParentAttribute)
         }
-        if focus != nil { issue("focused surface ancestry incomplete", .roots) }
+        if let focus {
+            if CFEqual(focus, root) { timing?.count("focusedApplicationRoot") }
+            else { issue("focused surface ancestry incomplete", .roots) }
+        }
         if keyboardBoundary, let contentRoot, !focusPath.contains(where: { CFEqual($0, contentRoot) }) {
             issue("focused ancestry no longer confirms the original keyboard window", .roots)
         }
@@ -337,9 +414,19 @@ import ApplicationServices
         // through actual child edges; never infer ownership from screen overlap.
         let surfaceDeadline = min(ProcessInfo.processInfo.systemUptime + 0.4,
                                   RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
-        var scanned = [AXUIElement]()
-        var contentEdges = [(node: AXUIElement, children: [AXUIElement])] ()
-        var contentRoles = [(node: AXUIElement, role: String)] ()
+        // Keep discovery order in candidates and child arrays. Graph lookups
+        // need only membership and each object's latest sampled fact.
+        var scanned = Set<AXUIElement>()
+        var contentEdges = [AXUIElement: [AXUIElement]]()
+        var contentRoles = [AXUIElement: String]()
+        // Hints only select a request shape. A leaf must supply *both*
+        // fields in this collection before it can save a child-count query.
+        let probeLeaves = (projection == .catalogue || keyboardBoundary) && query.batch != nil && process != nil
+        let leafRequests = probeLeaves && leafHints.process == process ? leafHints.roles : [:]
+        var next = NativeWindowLeafHints(process: process)
+        var empty = Set<AXUIElement>()
+        var probeEnabled = !leafRequests.isEmpty
+        defer { if probeLeaves, outcome == "returned", !scanned.isEmpty { leafHints = next } }
         let relationAPI = timing?.relationAPI(query.relations) ?? query.relations
         // Catalogue relations have no tree collector's per-getter budget.
         // Bound only these calls; retain existing tree/branch message ceilings.
@@ -361,7 +448,9 @@ import ApplicationServices
         let surfaceIssue: @MainActor (String) -> Void = { detail in
             if surfaceIssues.insert(detail).inserted { issue(detail, .descendants) }
         }
-        let nestedSurfaces: @MainActor (AXUIElement, Bool) throws -> [AXUIElement] = { parent, recursive in
+        enum SurfaceScan { case recursive, direct, peer }
+        let nestedSurfaces: @MainActor (AXUIElement, SurfaceScan) throws -> [AXUIElement] = { parent, scan in
+            let recursive = scan == .recursive
             let began = timing?.beginSpan()
             timing?.surfaceRoot = parent
             let initialScanned: Int? = timing == nil ? nil : scanned.count
@@ -384,11 +473,17 @@ import ApplicationServices
                 let node = pending[index]
                 index += 1
                 try RequestDiagnostics.checkCancellation()
-                if self.containsElement(node, in: scanned) { continue }
-                scanned.append(node)
+                guard scanned.insert(node).inserted else { continue }
+                if empty.remove(node) != nil {
+                    contentEdges[node] = []
+                    next.roles[node] = contentRoles[node]
+                    timing?.count("surfaceEmptyChildren")
+                    continue
+                }
                 let available = max(0, 512 - scanned.count - (pending.count - index))
                 let relation = try surfaceRelations.read(
                     node, source: "surface-discovery", property: kAXChildrenAttribute, limit: available,
+                    preferPeerLength: scan == .peer,
                     withinBudget: {
                         try RequestDiagnostics.checkCancellation()
                         return ProcessInfo.processInfo.systemUptime < surfaceDeadline
@@ -411,17 +506,51 @@ import ApplicationServices
                     stop("relation_incomplete")
                     surfaceIssue("attached surface discovery incomplete: child/node budget or changing relation")
                 } else {
-                    contentEdges.append((node, Array(page.targets)))
+                    contentEdges[node] = Array(page.targets)
+                    if probeLeaves, page.total == 0, let role = contentRoles[node],
+                        NativeWindowLeafHints.controls.contains(role)
+                    {
+                        next.roles[node] = role
+                    }
                 }
-                for child in page.targets {
+                var peers = AXPeerRead.Page()
+                let targets = page.targets
+                for position in targets.indices {
+                    let child = targets[position]
                     if ProcessInfo.processInfo.systemUptime >= surfaceDeadline {
                         stop("time_budget")
                         surfaceIssue("attached surface discovery incomplete: time budget")
                         break
                     }
-                    let role = attribute(child, kAXRoleAttribute, stage: "getter.surface.role", root: parent) as? String ?? ""
+                    var supplied: String?
+                    if recursive, !roles.hasRole(child), let expected = leafRequests[child] {
+                        var packet: CFArray?
+                        if let read = self.query.peerQuery {
+                            packet = try peers.take(
+                                position, from: targets, until: surfaceDeadline, demand: .surface,
+                                eligible: { probeEnabled && leafRequests[$0] != nil && !roles.hasRole($0) }, query: read
+                            )?.surface
+                        }
+                        let sample: [String: AXRead<CFTypeRef>]
+                        if let packet {
+                            timing?.count("surfacePeerPacket")
+                            sample = NativeWindowQueryAPI.windowValues(leafKeys, status: .success, raw: packet)
+                        } else if probeEnabled {
+                            sample = try windowValues(child, leafKeys, leafProbe: true)
+                            if sample.isEmpty { probeEnabled = false }
+                        } else {
+                            sample = [:]
+                        }
+                        supplied = sample[kAXRoleAttribute]?.value as? String
+                        if supplied == expected, let children = sample[kAXChildrenAttribute]?.value as? [AnyObject],
+                            children.isEmpty
+                        {
+                            empty.insert(child)
+                        }
+                    }
+                    let role = readRole(child, stage: "getter.surface.role", root: parent, supplied: supplied) ?? ""
                     if keyboardBoundary && role.isEmpty { surfaceIssue("keyboard surface role unavailable") }
-                    contentRoles.append((child, role))
+                    contentRoles[child] = role
                     if returnedRoles != nil { returnedRoles![role, default: 0] += 1 }
                     if surfaceRoles.contains(role) {
                         found.append(child)
@@ -446,9 +575,10 @@ import ApplicationServices
             returned = true
             return found
         }
-        var inputFrontiers = [AXUIElement](), frontierCursor = 0
+        var inputFrontiers = [(element: AXUIElement, topLevel: Bool)](), frontierCursor = 0
         var inputParents = [(child: AXUIElement, parent: AXUIElement?, known: Bool)]()
         var inputSheets = [AXUIElement]()
+        var failedSheetDeclarations = Set<AXUIElement>()
         // Give Swift 6.3 an explicit actor owner for the mutable IDs used by nested lookups.
         @MainActor final class ReportedWindowIDs {
             var entries = [(element: AXUIElement, id: CGWindowID?)]()
@@ -517,9 +647,9 @@ import ApplicationServices
                 ["window": window, "nativeWindow": nativeWindow as Any? ?? NSNull(), "proof": proof]
             })
         }
-        func inputParent(_ child: AXUIElement) throws -> (parent: AXUIElement?, known: Bool) {
+        func inputParent(_ child: AXUIElement, first: AXUIElement?) throws -> (parent: AXUIElement?, known: Bool) {
             try RequestDiagnostics.checkCancellation()
-            var current = linkedElement(child, kAXParentAttribute), seen = [child]
+            var current = first ?? linkedElement(child, kAXParentAttribute), seen = [child]
             for _ in 0..<32 {
                 try RequestDiagnostics.checkCancellation()
                 guard let node = current, !seen.contains(where: { CFEqual($0, node) }) else { return (nil, false) }
@@ -527,23 +657,31 @@ import ApplicationServices
                 seen.append(node)
                 let (status, pid) = query.pid(node)
                 guard status == .success, pid == app.processIdentifier else { return (nil, false) }
-                guard let role = attribute(node, kAXRoleAttribute) as? String else { return (nil, false) }
+                guard let role = readRole(node) else { return (nil, false) }
                 if surfaceRoles.contains(role) { return (node, true) }
                 current = linkedElement(node, kAXParentAttribute)
             }
             return (nil, false)
         }
+        // A declared AXWindow may itself be another window's accessory.
+        // Read it normally. Only independent peers may size each other's first page.
+        func independentPeer(_ window: AXUIElement, topLevel: Bool) -> Bool {
+            topLevel && (boundInput || pointerBoundary) && contentRoot.map { !CFEqual($0, window) } == true
+                && !required.contains(window) && declaredRoots.contains(window)
+                && contentRoles[window] == kAXWindowRole && !inputSheets.contains(window)
+        }
         // One bounded page per surface; never enqueue ordinary controls here.
         // All candidates' scalars/sheets/parents are sampled before this phase.
         // Every getter shares the original request deadline; there is no renewed
         // per-root tree-discovery clock or operation budget.
-        func immediateSurfaces(_ parent: AXUIElement) throws -> [AXUIElement] {
+        func immediateSurfaces(_ parent: AXUIElement, topLevel: Bool) throws -> [AXUIElement] {
             try timed("phase.inputSurfaceFrontier", root: parent) {
                 try RequestDiagnostics.checkCancellation()
                 timing?.surfaceRoot = parent
                 defer { timing?.surfaceRoot = nil }
                 let relation = try surfaceRelations.read(
                     parent, source: "input-surface-frontier", property: kAXChildrenAttribute, limit: 512,
+                    preferPeerLength: independentPeer(parent, topLevel: topLevel),
                     withinBudget: { try RequestDiagnostics.checkCancellation(); return true })
                 guard case .page(let page) = relation else {
                     if case .failure(let failure) = relation,
@@ -555,7 +693,7 @@ import ApplicationServices
                 var found = [AXUIElement]()
                 for child in page.targets {
                     try RequestDiagnostics.checkCancellation()
-                    let role = attribute(child, kAXRoleAttribute, stage: "getter.frontier.role", root: parent) as? String
+                    let role = readRole(child, stage: "getter.frontier.role", root: parent)
                     if let role, surfaceRoles.contains(role) {
                         found.append(child)
                     }
@@ -567,7 +705,7 @@ import ApplicationServices
         // Only a previously observed modal identity requests this bounded path
         // query. Neither old modality/parent data nor a retained Role proves
         // liveness. Check each current parent edge in its forward relation.
-        @MainActor func modalMembership(_ hint: AXUIElement) throws -> Membership {
+        @MainActor func modalMembership(_ hint: AXUIElement, isSheet: Bool) throws -> Membership {
             var reason = "unknown"
             defer { NativePointerTiming.record("modalMembership", metadata: {
                 ["nativeWindow": reportedID(hint) as Any? ?? NSNull(), "reason": reason]
@@ -587,8 +725,23 @@ import ApplicationServices
                     parent, source: "observed-modal-membership", property: kAXChildrenAttribute, limit: 512,
                     withinBudget: { try RequestDiagnostics.checkCancellation(); return true })
                 guard case .page(let page) = relation else { return .unknown }
-                guard self.containsElement(child, in: page.targets) else {
+                if !self.containsElement(child, in: page.targets) {
                     guard page.prefix.count == page.total, page.issue == nil else { return .unknown }
+                    // Sheets need not appear in ordinary children. Only a
+                    // previously observed sheet and a failed declaration on
+                    // this exact parent need one live retry before dismissal.
+                    var declared: Bool? = false
+                    if isSheet, CFEqual(child, hint), failedSheetDeclarations.contains(parent) {
+                        try RequestDiagnostics.checkCancellation()
+                        switch queryRead(parent, "AXSheets") {
+                        case .value(let raw):
+                            let retry = AXAccess.typedElements(raw)
+                            if self.containsElement(child, in: retry.elements) { declared = true }
+                            else if !retry.complete { declared = nil }
+                        case .unsupported, .unavailable(.noValue): break
+                        default: declared = nil
+                        }
+                    }
                     // Absence from an old parent is not absence after a
                     // concurrent reparent. Keep that transition unknown.
                     try RequestDiagnostics.checkCancellation()
@@ -596,7 +749,10 @@ import ApplicationServices
                     if case .invalid = current, CFEqual(child, hint) { reason = "invalidProxy"; return .invalid }
                     guard let raw = current.value, CFGetTypeID(raw) == AXUIElementGetTypeID(),
                         CFEqual(raw, parent) else { return .unknown }
-                    reason = "forwardAbsent"; return .forwardAbsent
+                    guard let declared else { return .unknown }
+                    if !declared { reason = "forwardAbsent"; return .forwardAbsent }
+                    inputSheets.append(child)
+                    owners.append((child, parent))
                 }
                 if CFEqual(parent, root) { reason = "live"; return .live }
                 for window in result where CFEqual(window.element, parent) { reason = "live"; return .live }
@@ -605,34 +761,48 @@ import ApplicationServices
             return .unknown
         }
         var cursor = 0
-        func exploreScope(of element: AXUIElement) throws -> Bool {
-            try timed("phase.recursiveAncestry", root: element) {
+        func exploreScope(of element: AXUIElement, firstParent: AXUIElement? = nil) throws -> SurfaceScan {
+            var topLevel = false
+            let recursive = try timed("phase.recursiveAncestry", root: element) {
                 try contentRoot.map { selected in
                     try NativeWindowBoundary.exploreContents(
                         of: element, root: selected, same: { CFEqual($0, $1) },
                         parent: { node in
                             try RequestDiagnostics.checkCancellation()
-                            return linkedElement(node, kAXParentAttribute)
+                            guard CFEqual(element, node) else { return linkedElement(node, kAXParentAttribute) }
+                            let parent = firstParent ?? linkedElement(node, kAXParentAttribute)
+                            if let parent { topLevel = CFEqual(parent, root) }
+                            return parent
                         },
                         isApplication: { node in
                             let (status, pid) = query.pid(node)
                             return status == .success && pid == app.processIdentifier
-                                && attribute(node, kAXRoleAttribute) as? String == kAXApplicationRole
+                                && (CFEqual(node, root) || readRole(node) == kAXApplicationRole)
                         })
                 } ?? true
             }
+            if recursive { return .recursive }
+            return independentPeer(element, topLevel: topLevel) ? .peer : .direct
         }
+        // Keep the native window ID between the modal declaration and the
+        // live surface links. Either side can retire a proxy or attach a sheet.
+        let pointerRole = [kAXRoleAttribute, kAXModalAttribute]
+        let pointerLinks = ["AXSheets", kAXParentAttribute]
+        let rowFields = boundInput ? [kAXModalAttribute, "AXSheets"]
+            : [kAXSubroleAttribute, kAXTitleAttribute, kAXModalAttribute, "AXSheets"]
+        let otherRootFields = [kAXRoleAttribute, kAXModalAttribute, "AXSheets", kAXParentAttribute]
+        var batchRows = batch != nil
         while cursor < candidates.count || frontierCursor < inputFrontiers.count || modalHintCursor < modalHints.count {
             if cursor == candidates.count, frontierCursor < inputFrontiers.count {
-                let parent = inputFrontiers[frontierCursor]
+                let (parent, topLevel) = inputFrontiers[frontierCursor]
                 frontierCursor += 1
                 let children: [AXUIElement]
-                if discoverRequired { children = try nestedSurfaces(parent, true) }
+                if discoverRequired { children = try nestedSurfaces(parent, .recursive) }
                 else if keyboardBoundary {
                     // Deep AX-only modals can block keyboard input even while
                     // the old field retains focus and CG has no new window.
                     children = try nestedSurfaces(parent, exploreScope(of: parent))
-                } else { children = try immediateSurfaces(parent) }
+                } else { children = try immediateSurfaces(parent, topLevel: topLevel) }
                 for child in children {
                     owners.append((child, parent))
                     candidates.append(child)
@@ -676,7 +846,7 @@ import ApplicationServices
                     absentModalHints.insert(hint.identity.window); continue
                 }
                 if let native = hint.identity.native, let id = query.nativeID(element), id != native.id { continue }
-                switch try modalMembership(element) {
+                switch try modalMembership(element, isSheet: hint.identity.isSheet) {
                 case .live: candidates.append(element)
                 case .invalid:
                     if hint.identity.native == nil { absentModalHints.insert(hint.identity.window) }
@@ -696,7 +866,7 @@ import ApplicationServices
             // Visual discovery keeps the declared identity; uncertain native
             // correspondence remains an explicit native-only/AX-only row.
             let element = projection == .visualCatalogue ? candidate : timed("helper.presentedWindow", root: candidate) {
-                query.presentedWindow(candidate, app.processIdentifier, timing)
+                query.presentedWindow(candidate, app.processIdentifier, timing, roles)
             }
             cursor += 1
             let collected = result.contains { CFEqual($0.element, element) }
@@ -709,23 +879,67 @@ import ApplicationServices
                 if keyboardBoundary { issue("keyboard surface candidate owner unavailable", .roots) }
                 continue
             }
-            let reportedRole = attribute(element, kAXRoleAttribute) as? String
+            // Only other declared roots can share their role this way.
+            // A captured input keeps ownership separate until after the
+            // native ID. Its selected window and later checks stay live.
+            let other = batchRows && (boundInput || (pointerBoundary && !roles.hasRole(element)))
+                && !collected && declaredRoots.contains(element)
+                && contentRoot.map { !CFEqual($0, element) } == true
+            var priorSheets = [AXUIElement]()
+            var partialDeclaration = false
+            func rowValues(_ fields: [String]) throws -> [String: AXRead<CFTypeRef>] {
+                try windowValues(element, fields) { partial in
+                    guard purpose != .observation else { return }
+                    partialDeclaration = true
+                    for child in partial where !priorSheets.contains(child) { priorSheets.append(child) }
+                }
+            }
+            var row = other ? try rowValues(pointerBoundary ? pointerRole : otherRootFields) : nil
+            // A role fallback can observe a newly attached sheet. Read the
+            // original boundary fields after it, using singles on a failed batch.
+            var priorModal: Bool?
+            if let packet = row, packet[kAXRoleAttribute] == nil {
+                // A failed retry does not clear a positive boundary on this
+                // exact root. Never reuse an old parent or infer its absence.
+                if packet[kAXModalAttribute]?.value as? Bool == true { priorModal = true }
+                priorSheets = AXAccess.completeElements(packet["AXSheets"]?.value) ?? priorSheets
+                row = packet.count > 1 ? nil : [:]
+            }
+            let reportedRole = readRole(element, supplied: row?[kAXRoleAttribute]?.value as? String)
             if keyboardBoundary && reportedRole == nil { issue("keyboard surface candidate role unavailable", .roots) }
             // Input candidates already come from native declarations/hints or
             // confirmed surface edges. A failed optional role must not erase a
             // positive AXModal or AXSheets fact on that exact candidate.
             let role = reportedRole ?? ""
-            contentRoles.append((element, role))
-            guard (projection == .inputBoundary || projection == .visualCatalogue || (reportedRole != nil &&
-                ([kAXWindowRole, kAXSheetRole, "AXPopover"].contains(role)
-                    || declaredRoots.contains { CFEqual($0, element) }))),
-                !collected
-            else {
-                continue
-            }
+            contentRoles[element] = role
+            let admitted = projection != .catalogue
+                || (reportedRole != nil && (surfaceRoles.contains(role) || declaredRoots.contains(element)))
+            // A direct AXSheets edge from a live owner identifies this exact
+            // child even when its role is missing. Never infer one from focus.
+            let recoveredSheet = !admitted && purpose != .observation && (role.isEmpty || role == kAXUnknownRole)
+                && (inputSheets.contains(element) || partialSheets.contains { CFEqual($0.child, element) })
+            guard !collected && (admitted || recoveredSheet) else { continue }
             timing?.root(element, role: reportedRole, selected: contentRoot.map { CFEqual($0, element) })
+            let values = try row ?? (batchRows && !pointerBoundary ? rowValues(rowFields) : [:])
+            // Only an attempted batch can retire batching for this collection.
+            if !pointerBoundary || row != nil { batchRows = values.count > 1 }
+            let metadataFallback = purpose == .menuInputValidation
+                && (values[kAXSubroleAttribute] == nil || values[kAXTitleAttribute] == nil)
+            let inputFallback = projection == .catalogue && purpose != .observation
+                && (metadataFallback || values[kAXModalAttribute] == nil)
+            func property(_ key: String) -> CFTypeRef? {
+                if let field = values[key] {
+                    // A menu validation can issue a scalar title or subrole
+                    // getter before consuming an earlier modal slot.
+                    if metadataFallback, key == kAXModalAttribute, let live = attribute(element, key),
+                        CFGetTypeID(live) == CFBooleanGetTypeID()
+                    { return live }
+                    return field.value
+                }
+                return attribute(element, key)
+            }
             if projection == .inputBoundary {
-                let read = queryRead(element, kAXModalAttribute)
+                let read = values[kAXModalAttribute] ?? queryRead(element, kAXModalAttribute)
                 // Invalid proxies can remain in a provider's declaration.
                 // Drop that row, not the separate retained CG identity.
                 if case .invalid = read {
@@ -735,7 +949,7 @@ import ApplicationServices
                 if keyboardBoundary, case .unavailable(let error) = read, error != .noValue {
                     issue("keyboard surface modality unavailable", .roots)
                 }
-                let modal = read.value as? Bool
+                let modal = read.value.flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0 as? Bool : nil } ?? priorModal
                 let ref = registry.reference(
                     for: Identity(pid: pid, launched: app.launchDate, element: element, incarnation: incarnation))
                 result.append(
@@ -747,12 +961,23 @@ import ApplicationServices
                 // Some providers declare an inline editor/control as a window
                 // root. Preserve its identity and boundary facts, without
                 // asking that control for presentation/body metadata.
-                let presentation = projection != .visualCatalogue || surfaceRoles.contains(role)
-                let subrole = presentation ? attribute(element, kAXSubroleAttribute) as? String ?? "" : ""
+                let classify = projection != .visualCatalogue || surfaceRoles.contains(role)
+                let presentation = classify && !boundInput
+                let subrole = presentation ? property(kAXSubroleAttribute) as? String ?? "" : ""
+                let title = presentation ? property(kAXTitleAttribute) as? String ?? "" : ""
+                // An absent role does not imply modality. Require a Boolean
+                // on this child, including a positive slot from this same row.
+                let modal = property(kAXModalAttribute).flatMap { value -> Bool? in
+                    // Swift bridges numeric zero and one to Bool. Scalar input
+                    // checks require the same CFBoolean as the original batch.
+                    if purpose != .observation && CFGetTypeID(value) != CFBooleanGetTypeID() { return nil }
+                    return value as? Bool
+                } ?? priorModal
+                if recoveredSheet && modal == nil { continue }
                 let kind =
-                    !presentation ? "unknown" : role == "AXPopover"
+                    !classify ? "unknown" : role == "AXPopover"
                     ? "popover"
-                    : role == kAXSheetRole
+                    : (role == kAXSheetRole || recoveredSheet)
                         ? "sheet"
                         : ["AXDialog", "AXSystemDialog"].contains(subrole)
                             ? "dialog"
@@ -762,8 +987,8 @@ import ApplicationServices
                         ref: registry.reference(
                             for: Identity(
                                 pid: pid, launched: app.launchDate, element: element, incarnation: incarnation)),
-                        title: presentation ? attribute(element, kAXTitleAttribute) as? String ?? "" : "", element: element,
-                        kind: kind, modal: attribute(element, kAXModalAttribute) as? Bool,
+                        title: title, element: element,
+                        kind: kind, modal: modal,
                         contentKind: role == kAXApplicationRole ? "application" : role == kAXMenuRole ? "menu"
                             : role == kAXSheetRole || subrole == kAXStandardWindowSubrole ? "window" : "unknown",
                         contentEvidence: role == kAXApplicationRole || role == kAXMenuRole || role == kAXSheetRole || subrole == kAXStandardWindowSubrole
@@ -772,15 +997,25 @@ import ApplicationServices
             if let timing, let item = result.last { timing.root(item.element, ref: item.ref) }
             if projection == .inputBoundary || projection == .visualCatalogue {
                 try RequestDiagnostics.checkCancellation()
-                let nativeID = query.nativeID(element)
+                let nativeID = timed("getter.hint.nativeID", root: element) { query.nativeID(element) }
                 inputNativeIDs.entries.append((element, nativeID))
                 timing?.root(element, nativeID: nativeID)
             }
             // Sheets are often absent from AXWindows. Explicit native ownership
             // is retained; title, screen position and current focus prove no owner.
             let sheets: [AXUIElement]
+            let links = pointerBoundary && batchRows ? try rowValues(pointerLinks) : [:]
+            if pointerBoundary { batchRows = links.count == pointerLinks.count }
+            var declared = values["AXSheets"]
+            if inputFallback, declared != nil {
+                // A missing list cannot clear a prior declaration. The
+                // catalogue can recover individual links from a partial list.
+                try RequestDiagnostics.checkCancellation()
+                let live = queryRead(element, "AXSheets")
+                if live.value != nil { declared = live }
+            }
             if projection != .catalogue {
-                let read = queryRead(element, "AXSheets")
+                let read = links["AXSheets"] ?? queryRead(element, "AXSheets")
                 NativePointerTiming.record("windowSheetsDeclaration", metadata: {
                     let status: String
                     switch read {
@@ -789,38 +1024,61 @@ import ApplicationServices
                     case .unsupported: status = "unsupported"
                     case .unavailable(let error): status = "unavailable:\(error.rawValue)"
                     }
-                    let values = read.value.flatMap { NativeWindowDeclarationCapture.completeElements($0) }
+                    let values = read.value.flatMap { AXAccess.completeElements($0) }
                     return ["nativeWindow": reportedID(element) as Any? ?? NSNull(), "status": status,
                             "completeCount": values?.count as Any? ?? NSNull(), "projection": String(describing: projection)]
                 })
                 switch read {
                 case .value(let raw):
-                    if let values = NativeWindowDeclarationCapture.completeElements(raw) {
-                        sheets = values
-                    } else {
+                    let decoded = AXAccess.typedElements(raw)
+                    partialDeclaration = !decoded.complete
+                    if !decoded.complete {
+                        if !modalHints.isEmpty { failedSheetDeclarations.insert(element) }
                         issue("AXSheets malformed", .roots)
-                        sheets = []
                     }
-                case .unsupported, .unavailable(.noValue): sheets = []
+                    // Input still validates the owner of each candidate. A bad
+                    // sibling slot must not hide a positive sheet declaration.
+                    if decoded.complete { sheets = decoded.elements }
+                    else if projection == .inputBoundary {
+                        sheets = decoded.elements + priorSheets.filter { !decoded.elements.contains($0) }
+                    } else { sheets = priorSheets }
+                case .unsupported, .unavailable(.noValue): sheets = priorSheets
                 default:
+                    if !modalHints.isEmpty { failedSheetDeclarations.insert(element) }
                     issue("AXSheets unavailable", .roots)
-                    sheets = []
+                    sheets = priorSheets
                 }
-            } else {
-                sheets = attribute(element, "AXSheets") as? [AXUIElement] ?? []
-            }
+            } else if let raw = declared?.value ?? property("AXSheets") {
+                let decoded = AXAccess.typedElements(raw)
+                partialDeclaration = purpose != .observation && !decoded.complete
+                if decoded.complete {
+                    sheets = decoded.elements
+                } else {
+                    issue("AXSheets malformed", .roots)
+                    let previous = AXAccess.completeElements(values["AXSheets"]?.value) ?? priorSheets
+                    sheets = decoded.elements + previous.filter { !decoded.elements.contains($0) }
+                }
+            } else { sheets = priorSheets }
             for child in sheets {
-                if projection == .inputBoundary || projection == .visualCatalogue { inputSheets.append(child) }
-                owners.append((child, element))
+                if partialDeclaration {
+                    partialSheets.append((child, element))
+                } else {
+                    if projection != .catalogue || purpose != .observation { inputSheets.append(child) }
+                    owners.append((child, element))
+                }
                 candidates.append(child)
             }
             if projection == .inputBoundary || projection == .visualCatalogue {
-                let parent = try inputParent(element)
+                // A missing scalar can trigger a getter before the parent walk.
+                // Keep the original fresh link after any such fallback.
+                let first = links.count == pointerLinks.count
+                    ? links[kAXParentAttribute]?.value.map { unsafeDowncast($0, to: AXUIElement.self) } : nil
+                let parent = try inputParent(element, first: first)
                 inputParents.append((element, parent.parent, parent.known))
                 if let parent = parent.parent { candidates.append(parent) }
                 if projection == .inputBoundary || surfaceRoles.contains(role)
                     || inputSheets.contains(where: { CFEqual($0, element) })
-                { inputFrontiers.append(element) }
+                { inputFrontiers.append((element, parent.known && parent.parent == nil)) }
                 continue
             }
             // Discovery reads still expand every window. Input validation may
@@ -829,8 +1087,12 @@ import ApplicationServices
             // children are always live. In particular, this keeps global
             // modals and all ancestor sheets without walking their file lists
             // again before each character sent to a nested Go To sheet.
-            let recursive = try exploreScope(of: element)
-            for child in try nestedSurfaces(element, recursive) {
+            // An intervening fallback getter can outlive this ownership
+            // sample. Re-read it before excluding any descendant content.
+            let first = row?.count == otherRootFields.count
+                ? row?[kAXParentAttribute]?.value.map { unsafeDowncast($0, to: AXUIElement.self) } : nil
+            let scan = try exploreScope(of: element, firstParent: first)
+            for child in try nestedSurfaces(element, scan) {
                 owners.append((child, element))
                 candidates.append(child)
             }
@@ -872,12 +1134,24 @@ import ApplicationServices
             let item = result[index]
             let forward = owners.filter { CFEqual($0.child, item.element) }.map(\.parent)
             var parent = forward.first
+            // A partial AXSheets list can discover a sheet but cannot invent
+            // modality or reparent a declared peer. Prefer a live reverse edge,
+            // including an explicit application parent, over this fallback.
+            var partialOwner: AXUIElement?
+            if parent == nil, !partialSheets.isEmpty {
+                let role = contentRoles[item.element] ?? ""
+                let missingRole = role.isEmpty || role == kAXUnknownRole
+                if item.kind == "sheet" || (item.modal == true && (missingRole || !declaredRoots.contains(item.element))) {
+                    partialOwner = partialSheets.first { CFEqual($0.child, item.element) }?.parent
+                }
+            }
             if projection == .inputBoundary || projection == .visualCatalogue {
                 if inputSheets.contains(where: { CFEqual($0, item.element) }) { result[index].kind = "sheet" }
                 if let parent, forward.dropFirst().contains(where: { !CFEqual($0, parent) }) {
                     result[index].parentUnknown = true
                 }
                 let actual = inputParents.first { CFEqual($0.child, item.element) }
+                if actual?.known != true, parent == nil { parent = partialOwner }
                 if projection == .visualCatalogue, actual?.known == true, actual?.parent == nil, parent == nil {
                     result[index].applicationParent = true
                 }
@@ -893,10 +1167,12 @@ import ApplicationServices
             {
                 parent = unsafeDowncast(raw, to: AXUIElement.self)
             }
+            if projection == .catalogue, parent == nil { parent = partialOwner }
             if let parent,
                 let owner = result.first(where: { !CFEqual($0.element, item.element) && CFEqual($0.element, parent) })
             {
                 result[index].parent = owner.ref
+                if let partialOwner, CFEqual(partialOwner, owner.element) { result[index].kind = "sheet" }
                 // AXSheet is the native document-modal role; an explicit false
                 // or unavailable owner is never changed into application-wide modality.
                 if result[index].kind == "sheet" && item.modal == nil { result[index].modal = true }
@@ -942,12 +1218,17 @@ import ApplicationServices
         var remapped = [String: String]()
         var exactNativeIDs = [String: CGWindowID]()
         var sharedNativeHosts = [String: String]()
-        // Visual matching already has the original object's native ID when available.
+        // Catalogue matching uses an exact ID without any position, size or
+        // title. A missing ID still needs the full hint and its public-data
+        // fallback. Capture and input geometry always use their own live reads.
         let hints: [WindowSelection.Hint?] = try result.map { item in
             try RequestDiagnostics.checkCancellation()
             if projection == .visualCatalogue {
                 if let id = reportedID(item.element) { return .init(frame: nil, title: "", id: id) }
                 if item.kind == "unknown" { return nil }
+            } else if let id = timed("getter.hint.nativeID", root: item.element, { query.nativeID(item.element) }) {
+                timing?.root(item.element, nativeID: id)
+                return .init(frame: nil, title: "", id: id)
             }
             return timed("helper.nativeHint", root: item.element) {
                 query.hint(item.element, timing)
@@ -963,10 +1244,10 @@ import ApplicationServices
                             visible: $0.onScreen), hint: hint)
             }
         }
-        lazy var declaredWindows = Set(declaredRoots.filter { element in
-            let role = contentRoles.last(where: { CFEqual($0.node, element) })?.role
+        lazy var declaredWindows = declaredRoots.filter { element in
+            let role = contentRoles[element]
             return role == kAXWindowRole || role == kAXSheetRole
-        })
+        }
         for (index, item) in result.enumerated() {
             let matches = matchesByWindow[index]
             if matches.count == 1, let native = matches.first,
@@ -1006,7 +1287,7 @@ import ApplicationServices
                 ref: remapped[item.ref] ?? item.ref, title: item.title, element: item.element, kind: item.kind,
                 parent: item.parent.map { remapped[$0] ?? $0 },
                 parentUnknown: item.parentUnknown, applicationParent: item.applicationParent,
-                applicationDeclared: declaredRoots.contains { CFEqual($0, item.element) },
+                applicationDeclared: declaredRoots.contains(item.element),
                 nativeID: exactNativeIDs[remapped[item.ref] ?? item.ref], modal: item.modal,
                 contentKind: sharedNativeHosts[item.ref] == nil ? item.contentKind : "unknown",
                 contentHost: sharedNativeHosts[item.ref],
@@ -1028,10 +1309,10 @@ import ApplicationServices
         // No additional tree traversal is added to visual/input projections.
         if projection == .catalogue {
             func sampledRole(_ node: AXUIElement) -> String? {
-                contentRoles.last(where: { CFEqual($0.node, node) })?.role
+                contentRoles[node]
             }
             func sampledChildren(_ node: AXUIElement) -> [AXUIElement]? {
-                contentEdges.last(where: { CFEqual($0.node, node) })?.children
+                contentEdges[node]
             }
             for index in mapped.indices {
                 let item = mapped[index]
@@ -1060,23 +1341,41 @@ import ApplicationServices
         if projection == .visualCatalogue, !unresolvedModalHints(result).isEmpty {
             issue("previously observed modal identity could not be revalidated; input still requires a fresh boundary check", .roots)
         }
-        // Identical titles are insufficient for choosing a newly opened file.
-        // Preserve each exact window's own native URI, without inspecting its
-        // contents, guessing from a parent or querying unrelated unique titles.
-        let titleCounts = Dictionary(grouping: mapped, by: \.title).mapValues(\.count)
-        let documentDeadline = ProcessInfo.processInfo.systemUptime + 0.2
-        for index in mapped.indices where (titleCounts[mapped[index].title] ?? 0) > 1 {
-            try RequestDiagnostics.checkCancellation()
-            if projection == .visualCatalogue, mapped[index].kind == "unknown" { continue }
-            guard ProcessInfo.processInfo.systemUptime < documentDeadline else { break }
-            if let raw = attribute(mapped[index].element, kAXDocumentAttribute),
-                let value = (raw as? String) ?? (raw as? URL)?.absoluteString, !value.isEmpty
-            {
-                mapped[index].document = value
+        if !boundInput {
+            // Identical titles are insufficient for choosing a newly opened file.
+            // Preserve each exact window's own native URI, without inspecting its
+            // contents, guessing from a parent or querying unrelated unique titles.
+            let titleCounts = Dictionary(grouping: mapped, by: \.title).mapValues(\.count)
+            let documentDeadline = ProcessInfo.processInfo.systemUptime + 0.2
+            for index in mapped.indices where (titleCounts[mapped[index].title] ?? 0) > 1 {
+                try RequestDiagnostics.checkCancellation()
+                if projection == .visualCatalogue, mapped[index].kind == "unknown" { continue }
+                guard ProcessInfo.processInfo.systemUptime < documentDeadline else { break }
+                if let raw = attribute(mapped[index].element, kAXDocumentAttribute),
+                    let value = (raw as? String) ?? (raw as? URL)?.absoluteString, !value.isEmpty
+                {
+                    mapped[index].document = value
+                }
             }
         }
         if let timing {
             for item in mapped { timing.root(item.element, ref: item.ref, nativeID: item.nativeID) }
+        }
+        // An absent children attribute need not invalidate a window list. It
+        // cannot attest to the absence of a later embedded dialog, though.
+        if let response, !boundInput, projection == .catalogue, let process, boundaryIssue == nil,
+            let window = mapped.first(where: { $0.ref == response.window }),
+            !contentRoles.values.contains(where: { $0.isEmpty || $0 == kAXUnknownRole }),
+            mapped.allSatisfy({ scanned.contains($0.element) }),
+            let display = try NativeResponseEvidence.display(
+                window.element, children: contentEdges,
+                otherWindows: Set(mapped.map(\.element)).subtracting([window.element]), until: surfaceDeadline,
+                query: query)
+        {
+            response.publish(
+                .init(
+                    process: process, roots: mapped.map(\.element), focus: focusPath, roles: contentRoles,
+                    children: contentEdges, display: display))
         }
         outcome = "returned"
         return .catalogue(mapped)

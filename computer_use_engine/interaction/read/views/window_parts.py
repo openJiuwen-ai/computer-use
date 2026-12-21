@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
@@ -14,13 +14,14 @@ from computer_use.interaction.read.acquisition.content import prefer_earlier_bud
 from computer_use.interaction.read.model import AppObservation
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.native.contracts import Binding
+from computer_use.native.query.directory import select_surface
 from computer_use.native.scopes import window_binding
 from computer_use.session.interfaces import WindowIdentity
 
 from .capture_companions import CapturedSharingControl
-from .collection import CollectionPlan
+from .collection import CollectionPlan, component_view, components
 from .presentations import CLOSED_MENU_GAP
-from .related import RelatedRead
+from .related import RelatedRead, window_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -46,6 +47,7 @@ class WindowPart:
         menus: Menu snapshots collected for the same application scope.
         gaps: Explicit collection failures or omissions retained in the observation.
         source: Full application observation used to construct this window part, when available.
+        image_confirmed: Coordinate evidence held separately when pixels and tree have different sources.
         snapshots_numbered: Whether tree and menu refs may be registered and publicly presented.
         local_detail: A bounded element capture whose query root remains the window.
     """
@@ -62,6 +64,44 @@ class WindowPart:
     local_detail: bool = False
     capture_status: CapturedSharingControl | None = None
     tree_directory: NativeDirectory | None = None
+    image_confirmed: bool | None = None
+
+    def recheck_image_after_timeout(self, directory: NativeDirectory) -> None:
+        """An already scheduled later directory can confirm the original image alone."""
+        source, image = self.source, self.image
+        if (
+            source is None or source.scope_confirmed or image is None or source.image is not image
+            or self.image_confirmed is not None or image.rechecked_scope is not None
+            or image.target.root_window != self.identity.window
+            or not any(gap.component == "directory" for gap in source.gaps)
+            or directory["observed"]["id"] == source.directory["observed"]["id"]
+        ):
+            return
+        try:
+            current = select_surface(directory, self.identity.window)
+        except ComputerUseError:
+            return
+        self.image = image.recheck_member(current, source.source_directory, directory)
+
+    def confirms_image(self, directory: NativeDirectory) -> bool:
+        """Keep the image's own scope across tree and image upgrades."""
+        image = self.image
+        if image is not None and image.rechecked_scope is not None:
+            return (
+                image.target.root_window == self.identity.window
+                and image.rechecked_scope == image.member_scope(directory)
+            )
+        if self.image_confirmed is None:
+            return self.source is None or self.source.scope_confirmed
+        if not self.image_confirmed or image is None or window_binding(image.target) != window_binding(self.target):
+            return False
+        # A known change in the captured member's parent chain supersedes
+        # its original confirmation. Do not require a second directory query.
+        origin = self.image_directory
+        if origin is None or origin is directory:
+            return True
+        scope = image.member_scope(origin)
+        return scope is None or scope == image.member_scope(directory)
 
     @property
     def identity(self) -> WindowIdentity:
@@ -197,6 +237,73 @@ class WindowBatch:
     gaps: list[ObservationGap]
     supplemental: WindowPart | None
 
+    def separate_related(self, requested):
+        """Partition acquired components without widening an explicit view or fixed window."""
+        allowed = components(self.plan.view)
+        primary, additional = {}, {}
+        for identity, wanted in self.plan.requested.items():
+            visible = wanted & allowed if identity.window in requested else frozenset()
+            if visible:
+                primary[identity] = visible
+            if wanted - visible:
+                additional[identity] = wanted - visible
+        if not additional:
+            return None
+
+        plan = self.plan
+        acquired = self.parts
+
+        def project(requirements):
+            return replace(
+                plan, requested=requirements, order=tuple(k for k in plan.order if k in requirements),
+                attempted={k: v & requirements[k] for k, v in plan.attempted.items() if k in requirements},
+                reused_content={k: v for k, v in plan.reused_content.items() if "tree" in requirements.get(k, ())},
+                reused_images={k: v for k, v in plan.reused_images.items() if "image" in requirements.get(k, ())},
+            )
+
+        def parts(requirements):
+            for part in acquired:
+                keep = requirements.get(part.identity)
+                if keep:
+                    yield replace(
+                        part,
+                        tree=part.tree if "tree" in keep else None,
+                        menus=part.menus if "tree" in keep else None,
+                        image=part.image if "image" in keep else None,
+                        gaps=tuple(g for g in part.gaps if g.component not in ("tree", "image") or g.component in keep),
+                    )
+
+        # A sheet can close while its parent is being read. Its lifetime
+        # belongs in the parent directory. Publish a separate view only if
+        # there was actual content or an outstanding, unconfirmed gap.
+        captured = {
+            part.identity for part in acquired
+            if part.tree is not None or part.image is not None or part.menus is not None
+        }
+        additional = {
+            key: value for key, value in additional.items()
+            if key in captured or window_lifecycle(key, self.scope.directory) != "closed"
+        }
+        members = self.scope.members
+        self.plan = project(primary)
+        self.parts = list(parts(primary))
+        self.scope.members = requested
+        if not additional:
+            return None
+        extra_keys = {identity.window for identity in additional}
+        extra = {key: item for key, item in members.items() if key in extra_keys}
+        principal = plan.related.preferred(self.scope.directory, plan.anchor)
+        if principal not in extra:
+            principal = next(iter(extra), None)
+        view = component_view(frozenset().union(*additional.values()))
+        extra_plan = replace(
+            project(additional), principal=principal, anchor=principal, selection_error=None, view=view,
+        )
+        return WindowBatch(
+            CollectedWindowScope(self.scope.directory, extra, principal, None), extra_plan,
+            list(parts(additional)), list(self.gaps), None,
+        )
+
 
 def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
     previous = next((old for old in parts if old.identity == part.identity), None)
@@ -230,6 +337,22 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         # Keep the current reason alongside the retained pixels.
         resolved.add("tree")
     previous.gaps = tuple(gap for gap in previous.gaps if gap.component not in resolved)
+    fresh_image = part.image is not None and (
+        previous.image is None or part.image.target.capture is None
+        or previous.image.target.capture != part.image.target.capture
+    )
+    if fresh_image:
+        previous.image, previous.image_directory = part.image, part.image_directory
+        previous.image_confirmed = part.image_confirmed
+        if (
+            previous.source is not None and part.source is None
+            and previous.source.source_directory.get("platform") == "macos"
+        ):
+            # The older application observation cannot vouch for new pixels.
+            previous.image_confirmed = part.image_confirmed is True
+    elif previous.image is not None and previous.image_confirmed is None:
+        # A tree refresh cannot promote historical pixels or revoke a live frame.
+        previous.image_confirmed = previous.source is None or previous.source.scope_confirmed
     if part.tree is not None or replacing_missing_tree:
         # The replacement attempt uses the current root. Do not
         # retain the old no-root target or its source observation's
@@ -238,9 +361,6 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         previous.tree_directory = part.tree_directory
         previous.snapshots_numbered = part.snapshots_numbered
     previous.tree = part.tree if part.tree is not None else previous.tree
-    previous.image = part.image if part.image is not None else previous.image
-    if part.image is not None:
-        previous.image_directory = part.image_directory
     previous.capture_status = part.capture_status
     previous.gaps += part.gaps
     return previous

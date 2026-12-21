@@ -57,7 +57,7 @@ def register_image(png, source, summarize):
     previous = _sources.get(png)
     if previous is not None and "bytes" in previous:
         _byte_sources.pop(id(previous["bytes"]), None)
-    _sources.set(png, {"source": source, "hash": _hash(png), "metadata": capture_metadata(png), "summarize": summarize})
+    _sources.set(png, dict(source=source, hash=_hash(png), capture=weakref.ref(png), summarize=summarize))
     # The pipeline shares retained bindings with their owning service.
     # pylint: disable-next=protected-access
     png._bytes_copied = _bytes_copied
@@ -108,9 +108,14 @@ def _source(png):
     return known
 
 
+def _source_metadata(known):
+    # Registration precedes automatic coverage filtering. Resolve the original
+    # capture at delivery time so that bytes aliases see the same final facts.
+    return capture_metadata(known["capture"]()) if known is not None else None
+
+
 def image_metadata(png):
-    known = _source(png)
-    return known["metadata"] if known is not None else None
+    return _source_metadata(_source(png))
 
 
 def register_image_delivery(png, callback):
@@ -118,6 +123,15 @@ def register_image_delivery(png, callback):
     known = _source(png)
     if known is not None:
         known.setdefault("delivery_callbacks", []).append(callback)
+
+
+def retain_visual_point(image, epoch):
+    """A script-retained visual center can outlive its scope only after delivery."""
+    known = _sources.get(image.png)
+    if known is not None:
+        if "visual_points" not in known:
+            known["visual_points"] = weakref.WeakValueDictionary()
+        known["visual_points"][id(image), epoch] = image
 
 
 def is_coordinate_screenshot(png):
@@ -181,6 +195,11 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels:
                 delivered()
             else:
                 delivered(coordinates)
+            # Commit only this exact source's private point copies. A
+            # reset, historical or undelivered image grants no authority.
+            for (_, epoch), image in known.pop("visual_points", {}).items():
+                if epoch == image_delivery_epoch():
+                    image.delivered = epoch
     # Display accounting is independent of current input authority: an exact
     # historical image can be shown without renewing its native coordinate map.
     for callback in known.pop("delivery_callbacks", ()):

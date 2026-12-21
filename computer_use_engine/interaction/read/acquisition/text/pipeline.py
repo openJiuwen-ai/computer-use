@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.control import NativeScopeBody
+from computer_use.interaction.read.acquisition.components.support import require_observation_session
 from computer_use.interaction.read.acquisition.text.model import (
     LocalCapturedTextRead,
     OpenCapturedTextRead,
@@ -40,6 +41,7 @@ from computer_use.interaction.read.acquisition.text.passes.validate_captured_tex
 )
 from computer_use.native.contracts import Binding
 from computer_use.pipeline import Pipeline, Scope, Select, Sequence
+from computer_use.session.operations import current_operation_budget
 
 if TYPE_CHECKING:
     from typing import AsyncIterator, Iterator
@@ -77,8 +79,14 @@ class CapturedTextPipeline(Pipeline["CapturedTextRequest", "NativeTextPage"]):
         @asynccontextmanager
         async def native_scope(plan: CapturedTextPlan, control: Control) -> AsyncIterator[OpenCapturedTextRead]:
             target = Binding(plan.session, None, None, None)
+            generation = port.connection.session_identity
             async with port.calls.open(target, plan.request.timeout_ms) as read:
                 yield OpenCapturedTextRead(plan, read)
+            # The final page has no next lease to catch a stop or buffered EOF.
+            require_observation_session(port, plan.session, generation)
+            budget = current_operation_budget()
+            if budget is not None:
+                budget.available_ms()
 
         local = Scope(
             name="LocalCapturedTextScope",

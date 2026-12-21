@@ -50,6 +50,89 @@ import XCTest
         }
     }
 
+    func testUserCopyDuringCommandOrderSampleStopsBeforeTheFirstDown() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        XCTAssertTrue(board.setString("old", forType: .string))
+        let transaction = try PasteboardTransaction(board)
+        try transaction.install("task")
+        let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
+        let intent = try NativeIntent(["kind": "paste", "parameters": ["text": "task"]], mode: "write")
+        let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                                 foregroundResponsibility: owner, release: {}, cancelActive: {})
+        defer { _ = op.finish() }
+        owner.commandOrder = NativeCommandWindowOrder(
+            user: desktop.user.pid, owner: desktop.doc.pid, window: desktop.doc.id, original: desktop.windows,
+            sample: {
+                desktop.events.append("sample")
+                board.clearContents()
+                XCTAssertTrue(board.setString("user", forType: .string))
+                return desktop.windows
+            }, owned: { true }, raise: { _, _, _, _ in XCTFail("no crossing"); return false })
+        XCTAssertThrowsError(try op.recordInputDispatch {
+            desktop.events.append("validate")
+            try transaction.validateOwnership()
+        }) { XCTAssertTrue($0 is PasteboardTransaction.OwnershipChanged) }
+        XCTAssertEqual(desktop.events, ["sample", "validate"])
+        XCTAssertFalse(op.inputStarted)
+        XCTAssertEqual(transaction.restore(), .ownershipLost)
+        XCTAssertEqual(board.string(forType: .string), "user")
+    }
+
+    func testOrderSampleOccursOnceButTheEndpointIsCheckedForEveryPress() throws {
+        for hasOrder in [false, true] {
+            let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
+            let intent = try NativeIntent(["kind": "key", "parameters": ["key": "super+s"]], mode: "write")
+            let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                foregroundResponsibility: hasOrder ? owner : nil, release: {}, cancelActive: {})
+            defer { _ = op.finish() }
+            if hasOrder {
+                owner.commandOrder = NativeCommandWindowOrder(
+                    user: desktop.user.pid, owner: desktop.doc.pid, window: desktop.doc.id, original: desktop.windows,
+                    sample: { desktop.events.append("sample"); return nil },
+                    owned: { true }, raise: { _, _, _, _ in XCTFail(); return false })
+            }
+            op.recordInputDispatch { desktop.events.append("first") }
+            XCTAssertThrowsError(try op.recordInputDispatch {
+                desktop.events.append("second")
+                throw CancellationError()
+            })
+            XCTAssertTrue(op.inputStarted)
+            XCTAssertEqual(desktop.events, hasOrder ? ["sample", "first", "second"] : ["first", "second"])
+        }
+    }
+
+    func testRestoringTheUsersOrderRecordsTheRaiseButPreservesTheOtherProcessesPendingFocus() async throws {
+        let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
+        let intent = try NativeIntent(["kind": "replace", "parameters": ["text": "x"]], mode: "write")
+        let op = NativeOperation(
+            timeoutMs: 3000, writable: true, intent: intent, target: [:], foregroundResponsibility: owner, release: {},
+            cancelActive: {})
+        defer { _ = op.finish() }
+        let history = try XCTUnwrap(op.receiverFocus)
+        let probe = NativeReceiverFocusProbe(
+            root: AXUIElementCreateApplication(desktop.doc.pid), window: AXUIElementCreateApplication(11),
+            previous: AXUIElementCreateApplication(12), field: AXUIElementCreateApplication(13))
+        let attempt = NativeReceiverFocusHandoff.Attempt(probe: probe, foreground: false, observeUntil: 2)
+        func take() -> TimeInterval? {
+            history.take(root: probe.root, window: probe.window, field: probe.field, foreground: false)?.observeUntil
+        }
+        var effects = 0
+        let receipt = NativeExecutionReceipt(target: [:], receiverFocus: history) { effects += 1 }
+        owner.commandOrder = desktop.capture()
+        desktop.windows = [desktop.doc, desktop.user]
+        history.retain(attempt)
+        await owner.finishCommandWindowOrder(keepForKey: false, deadline: op.deadline, receipt: receipt)
+        XCTAssertEqual(desktop.events, ["AXRaise"])
+        XCTAssertEqual(receipt.preparation.count, 1)
+        XCTAssertEqual(effects, 1)
+        XCTAssertEqual(take(), 2)
+        history.retain(attempt)
+        receipt.recordPreparation("select a different window")
+        XCTAssertNil(take())
+        XCTAssertEqual(effects, 2)
+    }
+
     func testOnePreparationCrossingIsRestoredAfterTheKeyPairWithoutAProcessActivation() async throws {
         let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
         let intent = try NativeIntent(["kind": "key", "parameters": ["key": "super+p"], "globalInput": false], mode: "write")

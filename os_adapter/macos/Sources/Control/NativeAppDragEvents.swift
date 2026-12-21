@@ -7,12 +7,14 @@ import ApplicationServices
 /// CoreGraphics screen coordinates. The bridge flips y, so restore the plan
 /// before the shared gesture owner samples or posts event.location.
 @MainActor enum NativeAppDragEvents {
+    static func buttonDown(for type: CGEventType) -> Bool { type == .leftMouseDown || type == .leftMouseDragged }
+
     static func event(_ type: CGEventType, at point: CGPoint, source: CGEventSource, window: CGWindowID) throws -> CGEvent {
         guard let nativeType = NSEvent.EventType(rawValue: UInt(type.rawValue)),
               let event = NSEvent.mouseEvent(
                 with: nativeType, location: point, modifierFlags: [], timestamp: 0,
                 windowNumber: Int(window), context: nil, eventNumber: 0, clickCount: 1,
-                pressure: type == .leftMouseDown || type == .leftMouseDragged ? 1 : 0)?.cgEvent else {
+                pressure: buttonDown(for: type) ? 1 : 0)?.cgEvent else {
             throw DriverError("cannot allocate application drag event", code: .inputUnavailable)
         }
         event.setSource(source)

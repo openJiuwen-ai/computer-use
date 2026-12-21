@@ -140,13 +140,25 @@ enum ApplicationCatalog {
     }
 
     static func list(
-        roots: [URL], running: [Running], path: URL? = nil, continuing: () -> Bool = { true }
+        roots: [URL], running: [Running], path: URL? = nil, runningHint: String? = nil,
+        continuing: () -> Bool = { true }
     ) -> [Entry] {
         let exact = path?.standardizedFileURL.resolvingSymlinksInPath()
-        let running = running.filter { app in
+        // Exact running instance/bundle IDs outrank installed entries in the SDK.
+        // Compare verbatim, retain every matching lifetime, and leave ambiguity to the caller.
+        // A localized name can still collide with a different installed bundle's identifier.
+        let candidatesByID: [Running]
+        if exact == nil, let hint = runningHint {
+            candidatesByID = running.filter {
+                $0.id.utf8.elementsEqual(hint.utf8) || $0.identifier?.utf8.elementsEqual(hint.utf8) == true
+            }
+        } else {
+            candidatesByID = []
+        }
+        let running = candidatesByID.isEmpty ? running.filter { app in
             guard let exact else { return true }
             return app.url?.standardizedFileURL.resolvingSymlinksInPath().path == exact.path
-        }
+        } : candidatesByID
         var candidates = [String: Candidate]()
         func nonempty(_ values: String?...) -> String? {
             values.compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -165,28 +177,29 @@ enum ApplicationCatalog {
                 url: canonical, identifier: identifier, name: name, regularUI: declaredRegularUI(bundle))
         }
         // Explicit paths may lie outside the standard enumeration roots.
-        for url in exact.map({ [$0] }) ?? installedURLs(roots: roots, continuing: continuing) {
-            guard continuing() else { break }
-            add(url)
+        if candidatesByID.isEmpty {
+            for url in exact.map({ [$0] }) ?? installedURLs(roots: roots, continuing: continuing) {
+                guard continuing() else { break }
+                add(url)
+            }
         }
         // Deduplicate observations of one native lifetime, not installations.
         // NSWorkspace supplies application instances, not arbitrary helper PIDs.
         var activeByID = [String: Running]()
         for app in running { if activeByID[app.id] == nil { activeByID[app.id] = app } }
         let activePaths = Set(running.compactMap { $0.url?.standardizedFileURL.resolvingSymlinksInPath().path })
-        // Include active bundles outside search roots when assessing duplicate IDs.
+        // An instance can have a bundle identifier without a public bundle URL.
+        // Its identifier must not double as an exclusive installation selector.
+        let activeIdentifiers = Set(running.compactMap(\.identifier))
         var pathsByIdentifier = [String: Set<String>]()
         for app in candidates.values {
             if let id = app.identifier { pathsByIdentifier[id, default: []].insert(app.url.path) }
         }
-        for app in running {
-            if let id = app.identifier, let path = app.url?.standardizedFileURL.resolvingSymlinksInPath().path {
-                pathsByIdentifier[id, default: []].insert(path)
-            }
-        }
         let installed = candidates.values.filter { !activePaths.contains($0.url.path) }.map { app in
             // Duplicate bundle IDs must remain selectable without ambiguous resolution.
-            let id = app.identifier.flatMap { pathsByIdentifier[$0]?.count == 1 ? $0 : nil } ?? app.url.path
+            let id = app.identifier.flatMap {
+                !activeIdentifiers.contains($0) && pathsByIdentifier[$0]?.count == 1 ? $0 : nil
+            } ?? app.url.path
             return (
                 entry: Entry(
                     id: id, displayName: app.name, isRunning: false, path: app.url.path, identifier: app.identifier),

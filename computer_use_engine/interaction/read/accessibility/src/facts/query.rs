@@ -3,6 +3,7 @@
 // Project ordered driver properties into the native query evidence used by
 // normalization. Query records retain provider facts and their coverage.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::{array, integer, map, required, set, text, truthy, FactsError, Result, Value};
@@ -11,16 +12,35 @@ use crate::wire_value::{WireProperty, WireValues};
 pub(crate) struct Query {
     pub(crate) facts: Value,
     pub(crate) has_semantic_urls: bool,
+    /// Only retained on a traced replay. Each row parallels requestedFields,
+    /// which excludes relations and the out-of-band action catalogue.
+    pub(super) provider_ordinals: Option<Vec<Vec<usize>>>,
     pub(super) interval: Value,
     pub(super) kinds: HashMap<String, String>,
     pub(super) properties: HashMap<String, Vec<(usize, WireProperty<'static>)>>,
 }
 
-fn field_status(state: &str, read: &Value) -> Option<Value> {
+pub(super) fn field_status(state: &str, read: &Value, source: &str, provider: &str) -> Option<Value> {
     let state = if state != "value" {
         state
     } else if read.get("complete") == Some(&Value::Bool(false)) {
         "truncated"
+    } else if matches!((source, provider),
+        ("macos.ax", "AXTitle" | "AXPlaceholderValue" | "AXValue" | "AXSelectedText" | "AXSelectedTextRange"
+            | "AXSelectedTextRanges" | "AXNumberOfCharacters" | "AXVisibleCharacterRange"
+            | "AXSelected" | "AXEnabled" | "AXFocused" | "AXElementBusy" | "AXExpanded" | "AXDisclosing"
+            | "AXEditable" | "settable.AXFocused" | "settable.AXSelected" | "settable.AXValue" | "settable.AXSelectedText")
+        | ("windows.uia", "SelectionItem.IsSelected" | "Toggle.ToggleState" | "IsEnabled" | "HasKeyboardFocus"
+            | "ExpandCollapse.ExpandCollapseState" | "IsKeyboardFocusable" | "SupportedPatterns"
+            | "Value.IsReadOnly" | "Text.IsReadOnly" | "Value.Value" | "Text.DocumentRange" | "ItemStatus")
+        | ("linux.atspi", "selected" | "checked" | "indeterminate" | "enabled" | "focused" | "busy" | "expanded"
+            | "editable" | "focusable" | "selectable" | "readOnly" | "interfaces" | "Text.text")
+    ) && read.get("issues").and_then(Value::as_seq).into_iter().flatten().any(|issue|
+        matches!(issue.get("reason").and_then(Value::as_str), Some("truncated" | "partial")))
+    {
+        // A value can accompany explicit evidence of an incomplete read.
+        // Keep that report without treating it as a complete field.
+        "partial"
     } else {
         return None;
     };
@@ -45,15 +65,15 @@ fn relation(
     kinds: &HashMap<String, String>,
     node: &str,
     property: Value,
-    value: Value,
+    value: &Value,
     default_state: &str,
     details: &Value,
     completed: i64,
 ) -> Result<Value> {
     let items = match value {
-        Value::Null => Vec::new(),
-        Value::Seq(items) => items,
-        item => vec![item],
+        Value::Null => &[][..],
+        Value::Seq(items) => items.as_slice(),
+        item => std::slice::from_ref(item),
     };
     let mut targets = Vec::with_capacity(items.len());
     for item in items {
@@ -181,11 +201,11 @@ fn actions(value: Value, read: &Value, details: &Value) -> Result<Value> {
 }
 
 pub(crate) fn collect(raw: &Value) -> Result<Query> {
-    collect_values(raw, true)
+    collect_values(raw, true, false)
 }
 
 pub(crate) fn collect_wire(raw: &Value) -> Result<Query> {
-    collect_values(raw, false)
+    collect_values(raw, false, false)
 }
 
 impl Query {
@@ -194,7 +214,7 @@ impl Query {
     }
 }
 
-fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
+pub(crate) fn collect_values(raw: &Value, semantic: bool, trace: bool) -> Result<Query> {
     let session = required(raw, "session")?.as_str().ok_or(FactsError::Invalid("expected a session"))?;
     let mut wire = WireValues::new(raw, semantic)?;
     let platform = wire.platform;
@@ -202,6 +222,8 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
         "macos" => "macos.ax",
         "windows" => "windows.uia",
         "linux" => "linux.atspi",
+        "android" => "android.accessibility",
+        "ios" => "ios.xcui",
         _ => unreachable!("platform admitted by WireValues"),
     };
     let raw_nodes = array(required(raw, "nodes")?)?;
@@ -211,7 +233,7 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
         let kind = required(node, "kind")?.as_str().ok_or(FactsError::Invalid("expected a node kind"))?;
         kinds.insert(token.to_owned(), kind.to_owned());
     }
-    let read = wire.read.clone();
+    let read = std::mem::replace(&mut wire.read, Value::Null);
     let interval = required(&read, "intervalNs")?.clone();
     let interval_bounds = array(&interval)?;
     let began = interval_bounds.first().and_then(integer).ok_or(FactsError::Invalid("expected observation interval"))?;
@@ -227,6 +249,7 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
     let mut unread = Vec::new();
     let mut outside = Vec::new();
     let mut properties = HashMap::new();
+    let mut provider_ordinals = trace.then(Vec::new);
     for raw_node in raw_nodes {
         let token = required(raw_node, "id")?.as_str().ok_or(FactsError::Invalid("expected node identity"))?;
         if let Some(identity) = raw_node.get("identity").filter(|value| !matches!(value, Value::Null)) {
@@ -256,8 +279,10 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
         let mut values = Value::Map(Vec::new());
         let mut statuses = Value::Map(Vec::new());
         let mut requested = Vec::new();
+        let mut ordinals = trace.then(Vec::new);
         let mut action_catalogue = map([
-            ("state", text("unavailable")), ("items", Value::Seq(Vec::new())),
+            ("state", text(if matches!(platform, "android" | "ios") { "not_read" } else { "unavailable" })),
+            ("items", Value::Seq(Vec::new())),
             ("detail", text("Action catalogue was not read")),
         ]);
         for (index, raw_property) in array(raw_properties)?.iter().enumerate() {
@@ -267,6 +292,9 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
             let name = key.as_str();
             let value = &property.value;
             let state = property.state;
+            let catalogue = namespace == "toolkit" && matches!(name,
+                Some("attribute_names" | "action_names" | "parameterized_attribute_names" | "actions"));
+            let mut retain = catalogue || !property.arguments.is_empty();
             let details = required(&property.read, "details")?;
             if token == focus_root.unwrap_or_default() && namespace == "toolkit" && name == Some("focused_read_seed") {
                 let focused = state == "value" && property.arguments.is_empty()
@@ -279,39 +307,52 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
                 focus_seeds.push(if focused { value.get("node").cloned() } else { None });
             }
             if details.get("relation") == Some(&Value::Bool(true)) {
-                relations.push(relation(&kinds, token, key.clone(), value.clone(), state, details, ended / 1_000_000)?);
+                relations.push(relation(&kinds, token, key.clone(), value, state, details, ended / 1_000_000)?);
             } else if namespace == "toolkit" && name == Some("actions") {
                 action_catalogue = actions(value.clone(), &property.read, details)?;
             } else {
                 let provider = match key {
-                    Value::Text(name) => name.clone(),
+                    Value::Text(name) => name.as_str().to_owned(),
                     Value::Int(number) => number.to_string(),
                     Value::BigInt(number) => number.clone(),
                     _ => return Err(FactsError::Invalid("invalid property key")),
                 };
-                let provider = if namespace != source || name.is_none()
-                    || !property.arguments.is_empty() || requested.iter().any(|item: &Value| item.as_str() == name)
-                {
+                // A repeated plain field is different evidence from another
+                // namespace or a call with arguments, even under the same key.
+                let qualified = namespace != source || name.is_none() || !property.arguments.is_empty();
+                let repeat = !qualified && requested.iter().any(|item: &Value| item.as_str() == name);
+                retain |= repeat;
+                let provider = if qualified || repeat {
                     format!("{namespace}::{provider}#{index}")
                 } else {
                     provider
                 };
                 if state == "value" {
-                    set(&mut values, &provider, value.clone());
+                    // The query is the only owner of ordinary field values.
+                    // Catalogues, duplicate fields and calls keep independent
+                    // evidence for normalization and detailed observation.
+                    let field = match &mut property {
+                        Cow::Owned(item) if !retain => std::mem::replace(&mut item.value, Value::Null),
+                        item => item.value.clone(),
+                    };
+                    set(&mut values, &provider, field);
                 }
-                if let Some(status) = field_status(state, &property.read) {
+                if let Some(status) = field_status(state, &property.read, source, &provider) {
                     set(&mut statuses, &provider, status);
                 }
                 requested.push(text(provider));
+                if let Some(positions) = &mut ordinals { positions.push(index); }
             }
-            let catalogue = namespace == "toolkit" && matches!(name,
-                Some("attribute_names" | "action_names" | "parameterized_attribute_names" | "actions"));
-            if !property.arguments.is_empty() {
-                property.read = wire.property(raw_property, false)?.read;
+            if retain {
+                let mut property = property.into_owned().into_retained();
+                if !property.arguments.is_empty() {
+                    property.read = wire.property(raw_property, false)?.into_owned().read.into_owned();
+                }
+                retained.push((index, property));
             }
-            if catalogue || !property.arguments.is_empty() {
-                retained.push((index, property.into_owned()));
-            }
+        }
+        if let (Some(all), Some(positions)) = (&mut provider_ordinals, ordinals) {
+            all.push(positions);
         }
         properties.insert(token.to_owned(), retained);
         rows.push(map([
@@ -360,5 +401,8 @@ fn collect_values(raw: &Value, semantic: bool) -> Result<Query> {
     if let Some(token) = details.get("change_token") {
         set(&mut facts, "changeToken", token.clone());
     }
-    Ok(Query { facts, interval, kinds, properties, has_semantic_urls: wire.has_semantic_urls })
+    if let Some(profile) = details.get("mobile_snapshot") {
+        set(&mut facts, "mobileSnapshot", profile.clone());
+    }
+    Ok(Query { facts, interval, kinds, properties, provider_ordinals, has_semantic_urls: wire.has_semantic_urls })
 }

@@ -10,6 +10,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from computer_use_mcp.instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from computer_use_mcp.progress import (
+    cooperative_stop_notice,
+    incomplete_steps,
+    interruption_notice,
+    post_notice,
+    unconfirmed_posts,
+)
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
 from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_content
@@ -19,7 +26,8 @@ from openjiuwen.core.runner.runner import Runner
 from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
-from .outcome import annotate_result
+from .history import observation_marks, observed_text
+from .outcome import annotate_result, has_input_receipt, unconfirmed_input, user_stopped
 from .prompt import system_prompt
 from .routing import (
     GUI_FALLBACK_ID,
@@ -32,7 +40,7 @@ from .routing import (
     RoutingPolicy,
     ScoreWeights,
 )
-from .routing.executors import CodeOutcome
+from .routing.executors import CodeOutcome, ObservationOutput
 from .routing.paths import ExecutionStatus, Verdict
 
 
@@ -44,6 +52,213 @@ def _meta_receipts(raw):
     if not isinstance(receipts, list):
         return ()
     return tuple(item for item in receipts if isinstance(item, dict))
+
+
+def _script_delivery(raw, receipts):
+    """Classify worker dispatch and uncertainty of the current script's effects."""
+    metadata = (raw.get("_meta") or {}).get("computer-use") or {}
+    progress = metadata.get("progress") or {}
+    completion = progress.get("completion")
+    if completion == "not_started" or metadata.get("scriptDispatched") is False:
+        return False, False
+    failed = raw.get("isError")
+    if failed and not (completion in ("finished", "unknown") or receipts or metadata.get("failure")):
+        return None, True
+    uncertain = (
+        completion == "unknown" or progress.get("stopReason") == "user_stopped"
+        or bool(failed and (unconfirmed_input(raw) or has_input_receipt(progress, metadata)))
+    )
+    return True, uncertain
+
+
+_ROUTE_OUTPUT_CHARS = 2000
+
+
+def _route_recovery(meta, stopped, previous_turn):
+    latest = meta.get("interruptedProgress")
+    if not latest:
+        return "", ""
+    notice = interruption_notice(meta, previous_turn=previous_turn)
+    if len(notice) <= 600:
+        return notice, notice
+    # Retain the latest identity and known lower bounds even for a full
+    # recovery queue. Keep each count separate from the current execution.
+    omitted = meta.get("omittedInterruptions") or {}
+    dispatched, verified = omitted.get("dispatchCount", 0), omitted.get("verifiedCount", 0)
+    events = dict(omitted)
+    for entry in (*meta.get("earlierInterruptedProgress", ()), latest):
+        dispatched += entry.get("dispatchCount", 0)
+        verified += entry.get("verifiedCount", 0)
+        events.update(unconfirmed_posts(entry))
+    warning = "Stopped by the user. Do not continue." if stopped else "Do not replay."
+    if not stopped and previous_turn:
+        warning = "The user stopped an earlier request. Do not replay."
+    if posted := post_notice(events, aggregate=True):
+        warning = f"{posted} {warning}"
+    return notice, (
+        f"\nInterrupted replies through Execution #{latest['executionId']}: "
+        f"at least {dispatched} dispatched, {verified} verified action receipts. {warning}"
+    )
+
+
+def _route_captures(meta, blocks, success):
+    """Only the trailing blocks or error lines identified by the worker are continuations."""
+    numbers = meta.get("captureNotices")
+    if not numbers:
+        return ()
+    if success:
+        notes = [block.get("text", "") for block in blocks[-len(numbers):]]
+    else:
+        terminal = meta.get("terminalDiagnostic") or (blocks[-1].get("text", "") if blocks else "")
+        notes = terminal.rsplit("\n", len(numbers))[1:]
+    return tuple(zip(numbers, notes, strict=True)) if len(numbers) == len(notes) else ()
+
+
+def _route_observation(meta, blocks, captures, worker):
+    trees = observation_marks(blocks, meta.get("observationBlocks"))
+    omitted = observation_marks(blocks, meta.get("omittedObservationBlocks"))
+    if not trees and not omitted and len(blocks) <= 1:
+        return None, {}
+    displayed, aliases, searchable = [], [], []
+    deferred = {}
+    incomplete = bool(omitted)
+    for index, block in enumerate(blocks[:len(blocks) - len(captures)]):
+        if block["type"] != "text":
+            continue
+        text = block["text"]
+        if index in omitted:
+            # Never verify against a continuation, or join text across it.
+            # The plan already tracks alias eviction and worker replacement.
+            continuation, separator, diagnostic = text.partition("\n\n")
+            title, _, instructions = continuation.partition("\n")
+            displayed.append(title)
+            number = omitted[index].get("capture")
+            if worker and type(number) is int and instructions:
+                deferred[index] = title + separator + diagnostic
+                execution = meta["progress"]["executionId"]
+                aliases.append((number, f"\nDeferred observation (Execution #{execution})\n{instructions}"))
+        elif index in trees:
+            displayed.append(text)
+            parts, partial = observed_text(text)
+            incomplete |= partial
+            searchable.extend((text, part) for part in parts if part)
+        else:
+            # The client inserts separators between blocks. Those separators
+            # cannot establish a match spanning prints or unrelated frames.
+            searchable.append((None, text))
+    return ObservationOutput(tuple(displayed), tuple(searchable), incomplete, tuple(aliases)), deferred
+
+
+def _route_terminal(meta, blocks):
+    """Only the producer identifies the diagnostic inside the printed text."""
+    if diagnostic := meta.get("terminalDiagnostic"):
+        return diagnostic
+    chars = meta.get("terminalSuffixChars")
+    tail = blocks[-1].get("text", "") if blocks else ""
+    return tail[-chars:] if type(chars) is int and 0 < chars <= len(tail) else ""
+
+
+def _route_diagnostic(meta, terminal):
+    progress = meta.get("progress") or {}
+    failure = meta.get("failure") or progress.get("failure")
+    stop = ""
+    if progress.get("completion") == "finished" and progress.get("stopReason") == "user_stopped":
+        stop = cooperative_stop_notice(progress)
+    if failure:
+        effect = failure.get("effect", "unknown")
+        cleanup = ", scope cleanup unknown" if failure.get("scope_cleanup") == "unknown" else ""
+        code, target = failure.get("code", "unknown"), failure.get("target", "request")
+        message = f"Failed step [{code[:100]}] {target[:200]} (effect {effect}{cleanup})."
+        return f"{stop}\n{message}" if stop else message
+    if stop:
+        return stop
+    if terminal and progress.get("completion") in ("unknown", "not_started"):
+        if len(terminal) <= 330 and not progress.get("receiptCount"):
+            return terminal
+        # A host reset starts with Esc or its cause and ends in cleanup.
+        # Render the interrupted step from progress. Receipts have their own
+        # bounded tail and could otherwise displace it or be shown twice.
+        first, _, rest = terminal.partition("\n")
+        last = rest.rpartition("\n")[-1]
+        step = incomplete_steps(
+            progress.get("steps", ()), progress.get("receipts", ()),
+            brief=True, omitted=progress.get("omittedStepPosts"),
+        )
+        pending = f"{step} Do not replay." if step else ""
+        return "\n".join(part for part in (first[:48], pending, last[-68:]) if part)
+    return terminal[:360] + ("…" if len(terminal) > 360 else "")
+
+
+def _route_excerpt(display, receipts, meta, stop, recovery, notice, diagnostic, terminal, observation):
+    """A long tree or print can precede every action in the response."""
+    if len(display) <= _ROUTE_OUTPUT_CHARS:
+        return display
+    progress = meta.get("progress") or {}
+    if recovery:
+        display = display.removesuffix("\n" + notice)
+    if terminal:
+        display = display.removesuffix(terminal)
+    elif stop == "current" and progress.get("completion") == "finished":
+        # The supervisor prepends cooperative Esc unless it marked a
+        # terminal diagnostic. Keep the diagnostic once in the bounded tail.
+        display = display.removeprefix(cooperative_stop_notice(progress)).removeprefix("\n\n")
+    elif stop == "current":
+        recovery += "\nCurrent execution stopped by the user. Do not continue."
+    if diagnostic:
+        recovery = "\n" + diagnostic + recovery
+    note = "\n[Output shortened.]"
+    opening = 450
+    available = progress.get("receipts") or receipts
+    tail = available[-8:]
+    if tail:
+        count = max(len(available), progress.get("receiptCount", len(receipts)))
+        note = f"\n[Output shortened. Showing {len(tail)} of {count} action receipts.]"
+        # Leave space for the outcome guidance and the opening of the reply.
+        width = min(1024, _ROUTE_OUTPUT_CHARS - opening - len(recovery)) // len(tail)
+        for number, item in enumerate(tail, count - len(tail) + 1):
+            action = item.get("number", number)
+            status, target = item.get("status", "unknown"), item.get("target", "")
+            intent = f" / {item['intent']}" if item.get("intent") else ""
+            line = f"\nAction [{status}]: #{action} {target}{intent}"
+            cleanup = " (scope cleanup unknown)" if item.get("scope_cleanup") == "unknown" else ""
+            room = width - len(cleanup)
+            note += (line if len(line) <= room else line[:room - 1] + "…") + cleanup
+    room = _ROUTE_OUTPUT_CHARS - len(note) - len(recovery)
+    if observation:
+        # A long print can hide the baseline of the next diff. Keep the
+        # latest complete blocks in script order without using them as
+        # evidence for a later verification or displacing receipt guidance.
+        separator = "\n[…]\n"
+        before = len(display)
+        for block in reversed(observation.blocks):
+            size = len(separator) + len(block)
+            if room - size < opening:
+                break
+            # Equal unchanged markers can straddle a real change.
+            before = display.rfind(block, 0, before)
+            if before < 0 or before + len(block) <= room:
+                break
+            room -= size
+            note = separator + block + note
+    return display[:room] + note + recovery
+
+
+def _with_interruption_notice(name, content, metadata, previous_turn):
+    notice = interruption_notice(metadata, previous_turn=previous_turn)
+    if not notice:
+        return content
+    if name == "computer_use_reset" or "progress" not in metadata:
+        if content.endswith(notice):
+            return content
+        # The reset reply may already end in a single host-generated report.
+        # Replace only that exact suffix when earlier lost replies are added.
+        reports = (metadata["interruptedProgress"], *(metadata.get("earlierInterruptedProgress") or ()))
+        for report in reports:
+            earlier = interruption_notice({"progress": report})
+            if earlier and content.endswith(earlier):
+                content = content[:-len(earlier)]
+                break
+    return content + "\n" + notice
 
 
 def _gui_disturbance_cost(receipts):
@@ -84,7 +299,8 @@ the user instead of forcing operations. Pass subtasks to split the task into ind
 Pass choose to execute a specific path id from the returned candidate list (eligibility rules still apply).
 The result is JSON: selection identifies the chosen path, outcome records task success and dispatch, and
 next gives the follow-up action/tool. routing_status=completed means routing returned normally, not that the
-task succeeded. outcome.success=null means unknown or unexecuted. Never retry an unknown effect blindly."""
+task succeeded. outcome.success=null means unknown or unexecuted. SDK dispatched tracks whether the script
+was sent (null if unknown). Check action receipts for actual input. Never retry an unknown effect blindly."""
 
 
 class DesktopTool(Tool):
@@ -127,7 +343,6 @@ class ComputerUseToolkit:
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
         self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
-        self._route_depth = 0
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -254,9 +469,12 @@ class ComputerUseToolkit:
                 },
             )
             return output
+        return await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
+
+    async def _call_mcp(self, name, inputs, *, sample_gui):
         self.emit("tool_call", {"name": name, "arguments": inputs})
         pause = self._pause if name == "computer_use" else None
-        if pause is not None:
+        if pause is not None and not self.connection.turn_stopped:
             try:
                 advisory = await pause.wait(self.emit)
             except asyncio.CancelledError:
@@ -268,22 +486,22 @@ class ComputerUseToolkit:
             if advisory is not None:
                 result = {"isError": True, "content": [{"type": "text", "text": advisory}]}
                 self.emit("tool_result", {"name": name, "result": result})
-                return ToolOutput(success=False, data={"content": advisory}, error=advisory)
+                return ToolOutput(success=False, data={"content": advisory, "script_dispatched": False}, error=advisory)
         started = time.monotonic()
         try:
             result = await self.connection.call(name, inputs)
         except asyncio.CancelledError:
             self.emit("tool_cancelled", {"name": name, "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            self._record_gui_sample(sample_gui, inputs, started, None)
             raise
         except Exception as error:
             logger.exception("Computer Use tool transport failed")
             self.emit("tool_error", {"name": name, "error": str(error), "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            self._record_gui_sample(sample_gui, inputs, started, None)
             raise
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        self._record_gui_sample(name, inputs, started, result.isError is False, _meta_receipts(raw))
+        self._record_gui_sample(sample_gui, inputs, started, raw)
         self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
@@ -302,11 +520,14 @@ class ComputerUseToolkit:
             label = f"Image {identifier}"
             after_action = metadata.get("capturedAfterAction")
             if type(after_action) is int and after_action > 0:
+                item["captured_after_action"] = after_action
                 label += f"\nCaptured after Action #{after_action}."
             item["source_path"] = label + (f"\n{caption}" if caption else "")
             scope = metadata.get("observationScope")
             if isinstance(scope, str) and scope:
                 item["observation_scope"] = scope
+                if metadata.get("superseded") is True:
+                    item["superseded"] = True
         data = {**data, "content": render_payload_text(data) or "Execution returned no text."}
         data = {**data, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
@@ -315,15 +536,41 @@ class ComputerUseToolkit:
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
-        data, error = annotate_result(data, getattr(converted, "error", None))
+        terminal = tool_metadata.get("terminalDiagnostic") if isinstance(tool_metadata, dict) else None
+        if result.isError and isinstance(terminal, str) and terminal:
+            # The extractor can append an image note after the final text
+            # block, including a diagnostic that reclaimed space from stdout.
+            tail = next((b["text"] for b in reversed(raw["content"]) if b["type"] == "text"), "")
+            if not tail.endswith(terminal):
+                data["content"] += "\n\n" + terminal
+        interrupted = tool_metadata.get("interruptedProgress") if isinstance(tool_metadata, dict) else None
+        if isinstance(interrupted, dict) and type(interrupted.get("executionId")) is int:
+            data["interrupted_progress"] = interrupted
+            if earlier := tool_metadata.get("earlierInterruptedProgress"):
+                data["earlier_interrupted_progress"] = earlier
+            if omitted := tool_metadata.get("omittedInterruptions"):
+                data["omitted_interruptions"] = omitted
+            previous = self.connection.previous_turn_stop(interrupted)
+            if previous:
+                data["previous_turn_stop"] = True
+            data["content"] = _with_interruption_notice(name, data["content"], tool_metadata, previous)
+        error = getattr(converted, "error", None)
+        if name == "computer_use":
+            data, error = annotate_result(data, error)
         return ToolOutput(success=not result.isError, data=data, error=error)
 
-    def _record_gui_sample(self, name, inputs, started, success, receipts):
+    def _record_gui_sample(self, sample_gui, inputs, started, raw):
         routing = self.routing
-        if routing is None or name != "computer_use" or self._route_depth > 0:
+        if not sample_gui or routing is None or not self.config.routing.auto_record_gui:
             return
-        if not self.config.routing.auto_record_gui:
-            return
+        receipts = _meta_receipts(raw)
+        success = None
+        if raw is not None:
+            dispatched, uncertain = _script_delivery(raw, receipts)
+            if dispatched is False:
+                return  # No operation took place, so there is no GUI sample.
+            if not uncertain:
+                success = not raw.get("isError")
         # Charge on top of the neutral per-op prior so disturbed samples cost more than quiet
         # ones; quiet samples still record the base prior, keeping the EMA unbiased.
         base = routing.store.priors.cost_prior.get(PathKind.GUI, 0.0)
@@ -340,15 +587,68 @@ class ComputerUseToolkit:
         )
 
     async def _run_routed_code(self, code):
-        self._route_depth += 1
-        try:
-            output = await self.call("computer_use", {"title": "Routed path execution", "code": code})
-        finally:
-            self._route_depth -= 1
+        # The route is sampled as a whole. Other calls on the same toolkit
+        # may still be running while this script waits for the connection.
+        output = await self._call_mcp(
+            "computer_use", {"title": "Routed path execution", "code": code}, sample_gui=False,
+        )
         data = output.data if isinstance(output.data, dict) else {}
         mcp_result = data.get("mcp_result")
-        receipts = _meta_receipts(mcp_result) if isinstance(mcp_result, dict) else ()
-        return CodeOutcome(output.success, data.get("content", ""), receipts)
+        display = data.get("content", "")
+        if not isinstance(mcp_result, dict):
+            return CodeOutcome(output.success, display, dispatched=data.get("script_dispatched", True))
+        # Only text from this script can satisfy its verifier. Agent advice
+        # and recovered receipts from other executions stay in the display.
+        blocks = mcp_result["content"]
+        original = "\n\n".join(block["text"] for block in blocks if block["type"] == "text")
+        text = visible = original
+        receipts = _meta_receipts(mcp_result)
+        stop = None
+        if user_stopped(data):
+            current = (data.get("execution_progress") or {}).get("stopReason") == "user_stopped"
+            stop = "current" if current else "recovered"
+        meta = (mcp_result.get("_meta") or {}).get("computer-use") or {}
+        notice, recovery = _route_recovery(meta, stop == "recovered", data.get("previous_turn_stop", False))
+        progress = meta.get("progress") or {}
+        session, generation = progress.get("sessionId"), progress.get("workerGeneration")
+        worker = (session, generation) if session and type(generation) is int else None
+        captures = _route_captures(meta, blocks, output.success) if worker is not None else ()
+        observation, deferred = _route_observation(meta, blocks, captures if output.success else (), worker)
+        if deferred:
+            # Move only the marked instructions to the plan before clipping.
+            # Keep a shared diagnostic and any identical script prints intact.
+            visible = "\n\n".join(
+                deferred.get(index, block["text"]) for index, block in enumerate(blocks) if block["type"] == "text"
+            )
+            text = "\n\n".join(
+                block["text"] for index, block in enumerate(blocks) if block["type"] == "text" and index not in deferred
+            )
+        capture = ("\n\n" if output.success else "\n").join(note for _, note in captures)
+        terminal = _route_terminal(meta, blocks) if not output.success else ""
+        if captures:
+            # Move the marked suffix of the actual worker text. Image and
+            # recovery notes are outside that text, as is a separate error.
+            if output.success:
+                visible = visible.removesuffix(capture).removesuffix("\n\n")
+                text = text.removesuffix(capture).removesuffix("\n\n")
+            elif terminal and not original.endswith(terminal):
+                suffix = "\n" + notice if notice else ""
+                display = display.removesuffix(suffix).removesuffix("\n" + capture) + suffix
+            else:
+                visible = visible.removesuffix("\n" + capture)
+            terminal = terminal.removesuffix("\n" + capture)
+            captures = tuple((n, f"\n{note} (Execution #{progress['executionId']})") for n, note in captures)
+        if visible != original:
+            display = display.replace(original, visible, 1)
+        diagnostic = _route_diagnostic(meta, terminal) if not output.success else ""
+        excerpt = _route_excerpt(display, receipts, meta, stop, recovery, notice, diagnostic, terminal, observation)
+        dispatched, uncertain = _script_delivery(mcp_result, receipts)
+        return CodeOutcome(
+            output.success, text, receipts, display=excerpt, stop=stop, recovery=recovery,
+            effect_unknown=uncertain, dispatched=dispatched, diagnostic=diagnostic,
+            captures=captures, capture_floor=meta.get("captureFloor", 0), worker=worker,
+            observation=observation,
+        )
 
     async def route_task(self, inputs):
         router = self.routing
@@ -469,9 +769,12 @@ def _route_payload(task, result=None, *, status="completed", error=None):
     route.update(plan_payload(result.plan))
     route["reason"] = result.summary or result.plan.reason
     executions = result.executions
+    dispatched = any(execution.dispatched for execution in executions)
+    if not dispatched and any(execution.dispatched is None for execution in executions):
+        dispatched = None
     route["outcome"] = {
         "success": result.success if executions or result.success is True else None,
-        "dispatched": any(execution.dispatched for execution in executions),
+        "dispatched": dispatched,
         "executions": [
             {
                 "path_id": execution.path_id,
@@ -480,25 +783,26 @@ def _route_payload(task, result=None, *, status="completed", error=None):
                 "verdict": str(execution.verdict),
                 "latency_s": execution.latency_s,
                 "error": execution.error,
-                "output": execution.output[:2000],
+                "output": execution.output[:_ROUTE_OUTPUT_CHARS],
+                **({"observation": execution.observation} if execution.observation else {}),
             }
             for execution in executions
         ],
     }
     diagnostics = plan_diagnostics(result.plan)
     next_step = route["next"]
-    if result.plan.decision == "refuse":
+    if result.user_stopped or result.plan.decision == "refuse":
         next_step.update(action="ask_user", tool=None)
     elif result.success is True:
         next_step.update(action="done", tool=None)
     elif any(
         execution.status is ExecutionStatus.EFFECT_UNKNOWN
-        or (execution.dispatched and execution.verdict is Verdict.UNKNOWN)
+        or (execution.dispatched is not False and execution.verdict is Verdict.UNKNOWN)
         for execution in executions
     ):
         # Keep the default read-before-retry instruction whenever effects are uncertain.
         pass
-    elif result.success is False or (executions and not executions[-1].dispatched):
+    elif result.success is False or (executions and executions[-1].dispatched is False):
         next_step.update(action="replan", tool="route_task")
     elif result.plan.chosen and result.plan.chosen.path.id == GUI_FALLBACK_ID:
         next_step.update(action="continue")

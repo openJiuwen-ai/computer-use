@@ -171,6 +171,31 @@ def test_receipt_keeps_verification_and_cleanup(status, detail, shown):
     assert actions.receipts() == [receipt]
 
 
+@pytest.mark.parametrize(
+    ("intent", "detail", "rendered"),
+    [
+        ("insert", "insert dispatched to the selected receiver.", "To selected receiver."),
+        ("replace", "Target text-value replacement dispatched.", "Via text value."),
+        ("key", "Key sent to the window. In-app receiver unconfirmed.", None),
+        ("paste", "paste dispatched to the selected receiver. Original clipboard restored.", None),
+        ("insert", "replace dispatched to the selected receiver.", None),
+        ("click", "Sent.", None),
+    ],
+)
+def test_action_detail_preserves_receiver_and_never_expands_short_repeats(intent, detail, rendered):
+    actions = ActionPresentation()
+    expected = rendered or detail
+    for number in (1, 2):
+        receipt = {"status": "dispatched", "detail": detail, "target": "Window 0", "intent": intent}
+        with actions.render_for_output(receipt) as (_, text):
+            reference = "Result detail: same as action #1."
+            suffix = expected if number == 1 or len(expected) <= len(reference) else reference
+            assert text == f"Action [dispatched]: #{number} Window 0 / {intent}. {suffix}"
+        assert actions.for_notice(receipt, number).endswith(expected)
+        assert receipt["detail"] == detail
+    assert detail in actions.for_notice({**receipt, "status": "verified"}, 3)
+
+
 def test_caught_and_uncaught_failures_show_final_effect_and_preserve_diagnostics(monkeypatch, tmp_path):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
 
@@ -306,6 +331,60 @@ def test_empty_selection_returns_a_script_error_and_keeps_prior_work(monkeypatch
             assert [item["intent"] for item in result["_meta"]["computer-use"]["receipts"]] == ["click"]
             continued = await session.execute('print(apps[0], "selected" in globals())')
             assert continued["content"] == [{"type": "text", "text": "Editor False"}]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_only_an_admitted_print_of_the_original_result_settles_a_receipt(monkeypatch, tmp_path):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+
+    async def run():
+        session = ExecutionSession(allow_global_input=False)
+        try:
+            setup = dedent("""
+                from computer_use.session.events import action_completed
+                from computer_use.session.results import action_result
+                from computer_use_mcp.output import OutputBuffer
+
+                def omitted():
+                    receipt = dict(status="dispatched", target="Window 2", intent="click", detail="Sent.")
+                    limit = OutputBuffer.TEXT_LIMIT
+                    try:
+                        OutputBuffer.TEXT_LIMIT = 1
+                        action_completed(receipt)
+                    except RuntimeError:
+                        pass
+                    finally:
+                        OutputBuffer.TEXT_LIMIT = limit
+                    return action_result(receipt)
+            """)
+            # Equal fields do not identify a dispatch. Text can also be printed
+            # without an SDK result, and a second attempted print can itself fail.
+            duplicate = await session.execute(setup + dedent("""
+                first, second = omitted(), omitted()
+                print("first", first, sep=" | ")
+                print("Action [dispatched]: Window 2 / click. Sent.")
+                try:
+                    print("x" * OutputBuffer.TEXT_LIMIT, second)
+                except RuntimeError:
+                    pass
+            """))
+            text = "\n".join(block["text"] for block in duplicate["content"])
+            assert duplicate["isError"] and "first | Action [dispatched]" in text
+            assert "#1 " not in text and text.count("#2 ") == 1
+            assert duplicate["_meta"]["computer-use"]["progress"]["receiptCount"] == 2
+
+            task = session.execute("value = omitted()\nprint(value)\nwhile True:\n    pass")
+            async with asyncio.timeout(5):
+                while session._pending is None or not session._pending["output"].content:
+                    await asyncio.sleep(0.01)
+            await session.reset()
+            reset = await asyncio.wait_for(task, 8)
+            text = "\n".join(block["text"] for block in reset["content"])
+            assert "Completion: unknown" in text and text.count("Action [dispatched]") == 1
+            assert reset["_meta"]["computer-use"]["progress"]["receiptCount"] == 1
         finally:
             await session.close()
 

@@ -114,9 +114,9 @@ pub(crate) fn set_key(row: &mut Value, key: &str) {
     let Some(raw) = name(row) else { return };
     let same_label = row.get("label").and_then(Value::as_str) == Some(raw);
     let field = if row.get("key").is_some() { "key" } else { "name" };
-    if let Some(value) = row.get_mut(field) { *value = Value::Text(key.to_owned()); }
+    if let Some(value) = row.get_mut(field) { *value = Value::text(key.to_owned()); }
     if same_label {
-        if let Some(value) = row.get_mut("label") { *value = Value::Text(key.to_owned()); }
+        if let Some(value) = row.get_mut("label") { *value = Value::text(key.to_owned()); }
     }
 }
 

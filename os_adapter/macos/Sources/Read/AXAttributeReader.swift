@@ -17,6 +17,30 @@ import ApplicationServices
             return (status, value)
         }
     }
+    /// Extra relation slots always have an independent fallback. They
+    /// must never force a previously supported value batch to fail.
+    struct Plan {
+        let deferredRange: Bool
+        let first: [String]
+        var extras: [String]
+        var fields: [String] { first + extras }
+
+        init(_ requested: [String], extras: [String], deferRange: Bool) {
+            let range = kAXSelectedTextRangeAttribute
+            deferredRange = deferRange && requested.contains(range)
+            first = deferredRange ? requested.filter { $0 != range } : requested
+            self.extras = first.isEmpty ? [] : extras.filter { !requested.contains($0) }
+        }
+    }
+    struct Packet {
+        let fields: [String]
+        let raw: CFArray
+        func matches(_ request: [String]) -> Bool {
+            CFArrayGetCount(raw) == request.count && fields.count == request.count
+                && zip(fields, request).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
+        }
+    }
+
     struct Field {
         let name: String
         let value: CFTypeRef?
@@ -24,10 +48,19 @@ import ApplicationServices
         let batchIndex: Int?
         let timedOut: Bool
 
-        var batchedElement: AXUIElement? {
-            guard batchIndex != nil, status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        var batchedRelation: AXRead<AXUIElement>? {
+            guard batchIndex != nil, status == .success, let value else { return nil }
+            let type = CFGetTypeID(value)
+            if type == AXUIElementGetTypeID() { return .value(unsafeDowncast(value, to: AXUIElement.self)) }
+            // Live, single-object title slots may report a precise AXError.
+            // CFNull and transient errors still require the independent read.
+            guard name == kAXTitleUIElementAttribute, type == AXValueGetTypeID() else { return nil }
+            let slot = unsafeDowncast(value, to: AXValue.self)
+            var error = AXError.failure
+            guard AXValueGetType(slot) == .axError, AXValueGetValue(slot, .axError, &error),
+                [.noValue, .attributeUnsupported].contains(error)
             else { return nil }
-            return unsafeDowncast(value, to: AXUIElement.self)
+            return .result(error, nil)
         }
     }
     struct Result {
@@ -40,32 +73,47 @@ import ApplicationServices
 
     static func read(
         _ element: AXUIElement, fields requestedFields: [String], batchOnlyFields: [String] = [], api: API = API(),
-        deferStaticTextRange: Bool = false,
+        deferStaticTextRange: Bool = false, packet: Packet? = nil,
         withinBudget: () throws -> Bool
     ) throws -> Result {
         let range = kAXSelectedTextRangeAttribute as String
-        let deferredRange = deferStaticTextRange && requestedFields.contains(range)
-        let firstFields = deferredRange ? requestedFields.filter { $0 != range } : requestedFields
-        // Opportunistic relation slots share an existing batch. The relation
-        // reader owns their independent fallback when no typed value arrives.
-        let extras = firstFields.isEmpty ? [] : batchOnlyFields.filter { !requestedFields.contains($0) }
-        let fields = firstFields + extras
+        var plan = Plan(requestedFields, extras: batchOnlyFields, deferRange: deferStaticTextRange)
+        let firstFields = plan.first, deferredRange = plan.deferredRange
+        var fields = plan.fields
         let queried = try !fields.isEmpty && withinBudget()
-        let (status, raw) =
-            fields.isEmpty
-            ? (AXError.success, nil as CFArray?) : queried ? api.batch(element, fields) : (.cannotComplete, nil)
-        let values = raw as? [Any]
-        let validBatch = status == .success && values?.count == fields.count
+        var status: AXError = fields.isEmpty ? .success : .cannotComplete
+        var raw: CFArray?
+        if queried {
+            if let packet, packet.matches(fields) {
+                (status, raw) = (.success, packet.raw)
+            } else {
+                (status, raw) = api.batch(element, fields)
+            }
+            if plan.extras.last == kAXChildrenAttribute, status != .invalidUIElement, status != .apiDisabled,
+                status != .success || raw.map(CFArrayGetCount) != fields.count, try withinBudget()
+            {
+                plan.extras.removeLast()
+                fields = plan.fields
+                (status, raw) = api.batch(element, fields)
+            }
+        }
+        let extras = plan.extras
+        // Validate the shape before bridging slots. Keep the original array
+        // for diagnostics even when the individual getters must take over.
+        let values: [AnyObject]? =
+            if status == .success, let raw, CFArrayGetCount(raw) == fields.count { raw as [AnyObject] }
+            else { nil }
         let fallback =
-            queried && !validBatch
+            queried && values == nil
             && (status == .success || status == .notImplemented || status == .cannotComplete || status == .failure
                 || !extras.isEmpty && status == .attributeUnsupported)
         var result = [Field]()
+        result.reserveCapacity(fields.count + (deferredRange ? 1 : 0))
         for (index, name) in fields.enumerated() {
-            if validBatch {
+            if let values {
                 result.append(
                     Field(
-                        name: name, value: values![index] as CFTypeRef, status: .success, batchIndex: index,
+                        name: name, value: values[index], status: .success, batchIndex: index,
                         timedOut: false))
             } else if index >= firstFields.count {
                 result.append(

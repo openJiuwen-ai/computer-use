@@ -6,13 +6,14 @@ import ApplicationServices
 /// QUERY/RESOURCE: collect the fixed window image through the original capture owner.
 @MainActor enum CollectNativeWindowPixelsPass {
     static func run(
-        _ request: NativeCaptureRequest, scopes: NativeScopeResolver, checkDelivery: @MainActor () throws -> Void
+        _ request: NativeCaptureRequest, scopes: NativeScopeResolver, catalogue: WindowCataloguePreparation?,
+        checkDelivery: @MainActor () throws -> Void
     ) async throws -> NativeCapturedWindow {
         let binding = try scopes.windowTarget(request.target)
         let result = try await scopes.captures.capture(
             binding: binding, maxDimension: request.maxDimension, retainedCaptures: request.retainedCaptures,
-            visualText: request.visualText,
-            confirmRetainedWindow: request.confirmRetainedWindow, checkDelivery: checkDelivery)
+            visualText: request.visualText, visualTextConfidence: request.visualTextConfidence,
+            confirmRetainedWindow: request.confirmRetainedWindow, catalogue: catalogue, checkDelivery: checkDelivery)
         return NativeCapturedWindow(binding: binding, result: result)
     }
 }

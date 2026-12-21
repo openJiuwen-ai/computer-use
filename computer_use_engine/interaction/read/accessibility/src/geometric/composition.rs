@@ -99,7 +99,8 @@ fn memberships(plan: &GeometricPlan, context: &GeometricContext<'_>) -> Vec<Memb
         }
         if let Some(label) = field_text(node, "visualLabelRef") { visual.link(target, named(label)); }
     }
-    for relation in &plan.relations {
+    for (index, relation) in plan.native.relations.iter().enumerate() {
+        if !plan.native.relevant(index, context) { continue; }
         let members = match relation.kind.as_str() {
             "labelled_by" | "labels" => &mut labels,
             "described_by" | "describes" => &mut descriptions,
@@ -167,43 +168,100 @@ pub(super) struct MemberSpan {
     pub(super) children: Vec<BlockId>,
 }
 
-pub(super) fn member_span(plan: &GeometricPlan, context: &GeometricContext<'_>, refs: &[NodeId]) -> Option<MemberSpan> {
-    let parents: HashMap<_, _> = plan.active_ids().flat_map(|id| plan.block(id).into_iter()
-        .flat_map(move |block| block.children.iter().map(move |&child| (child, id)))).collect();
-    let mut paths = Vec::with_capacity(refs.len());
-    for &reference in refs {
-        let mut key = plan.source_block(reference)?;
-        let mut path = vec![key];
-        while let Some(&parent) = parents.get(&key) {
-            path.push(parent);
-            key = parent;
+/// Layout proposals all refer to the same pre-pass tree. Indexed positions
+/// stay valid while disjoint replacements are collected. Each affected
+/// sibling list is rebuilt once, in source order.
+#[derive(Default)]
+pub(super) struct MemberIndex {
+    parents: Vec<Option<(BlockId, usize)>>,
+    reserved: HashSet<BlockId>,
+    edits: HashMap<BlockId, Vec<(usize, usize, BlockId)>>,
+    links: usize,
+    visits: usize,
+}
+
+impl MemberIndex {
+    pub(super) fn span(
+        &mut self, plan: &GeometricPlan, context: &GeometricContext<'_>, refs: &[NodeId],
+    ) -> Option<MemberSpan> {
+        if self.parents.is_empty() {
+            self.parents.resize(plan.blocks.len(), None);
+            for parent in plan.active_ids() {
+                for (slot, child) in plan.block(parent)?.children.iter().enumerate() {
+                    self.parents[child.0] = Some((parent, slot));
+                    self.links += 1;
+                }
+            }
         }
-        paths.push(path);
-    }
-    let parent = paths.first()?[1..].iter().copied().find(|id| paths.iter().all(|path| path[1..].contains(id)))?;
-    let child_roots: HashSet<_> = paths.iter().map(|path| path.iter().position(|id| *id == parent).map(|index| path[index - 1]))
-        .collect::<Option<_>>()?;
-    let children = &plan.block(parent)?.children;
-    let indices: Vec<_> = children.iter().enumerate().filter_map(|(i, child)| child_roots.contains(child).then_some(i)).collect();
-    let (start, stop) = (*indices.first()?, *indices.last()? + 1);
-    if stop - start != child_roots.len() { return None; }
-    let mut pending = children[start..stop].to_vec();
-    let wanted: HashSet<_> = refs.iter().copied().collect();
-    let mut encountered = HashSet::new();
-    while let Some(id) = pending.pop() {
-        let block = plan.block(id)?;
-        block.primary_ref?;
-        for &source in &block.source_refs {
-            if wanted.contains(&source) { encountered.insert(source); }
-            else if !transparent(plan, context, source) { return None; }
+        let mut paths = Vec::with_capacity(refs.len());
+        for &reference in refs {
+            let mut key = plan.source_block(reference)?;
+            let mut path = Vec::new();
+            while let Some((parent, slot)) = self.parents[key.0] {
+                self.visits += 1;
+                if self.reserved.contains(&key) || path.len() >= self.parents.len() { return None; }
+                path.push((parent, slot));
+                key = parent;
+            }
+            path.reverse();
+            paths.push(path);
         }
-        pending.extend(block.children.iter().copied());
+        let (depth, &(parent, _)) = paths.first()?.iter().enumerate()
+            .take_while(|(i, (owner, _))| paths.iter().all(|p| p.get(*i).is_some_and(|(id, _)| id == owner)))
+            .last()?;
+        let slots: HashSet<_> = paths.iter().map(|path| path[depth].1).collect();
+        let start = *slots.iter().min()?;
+        let stop = slots.iter().max()? + 1;
+        if stop - start != slots.len() { return None; }
+        let children = plan.block(parent)?.children.get(start..stop)?;
+        let mut pending = children.to_vec();
+        let wanted: HashSet<_> = refs.iter().copied().collect();
+        let mut encountered = HashSet::new();
+        while let Some(id) = pending.pop() {
+            self.visits += 1;
+            if self.reserved.contains(&id) { return None; }
+            let block = plan.block(id)?;
+            block.primary_ref?;
+            for &source in &block.source_refs {
+                if wanted.contains(&source) { encountered.insert(source); }
+                else if !transparent(plan, context, source) { return None; }
+            }
+            pending.extend(block.children.iter().copied());
+        }
+        (wanted == encountered).then(|| MemberSpan { parent, start, stop, children: children.to_vec() })
     }
-    (wanted == encountered).then(|| MemberSpan { parent, start, stop, children: children[start..stop].to_vec() })
+
+    pub(super) fn reserve(&mut self, parent: BlockId, start: usize, stop: usize, block: BlockId, plan: &GeometricPlan) {
+        self.edits.entry(parent).or_default().push((start, stop, block));
+        self.reserved.extend(&plan.block(parent).expect("indexed parent").children[start..stop]);
+    }
+
+    pub(super) fn apply(self, plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+        let projection = context.projection;
+        projection.work.count(projection.root, "member_links", self.links);
+        projection.work.count(projection.root, "member_visits", self.visits);
+        projection.work.count(projection.root, "member_index_builds", usize::from(!self.parents.is_empty()));
+        projection.work.count(projection.root, "member_parent_edits", self.edits.len());
+        for (parent, mut edits) in self.edits {
+            let children = &mut plan.block_mut(parent).ok_or(GeometryError::MissingBlock(parent))?.children;
+            edits.sort_unstable_by_key(|e| e.0);
+            let mut output = Vec::with_capacity(children.len());
+            let mut prev = 0;
+            for (start, stop, block) in edits {
+                output.extend_from_slice(&children[prev..start]);
+                output.push(block);
+                prev = stop;
+            }
+            output.extend_from_slice(&children[prev..]);
+            *children = output;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn associate_field_labels(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
     if !plan.enabled { return Ok(()); }
+    let mut index = MemberIndex::default();
     for member in memberships(plan, context) {
         let descriptions: Vec<_> = member.descriptions.into_iter()
             .filter(|ref_id| *ref_id != member.target && Some(*ref_id) != member.label).collect();
@@ -213,7 +271,7 @@ pub(super) fn associate_field_labels(plan: &mut GeometricPlan, context: &Geometr
         if refs.len() < 2 || !plan.same_scope(&refs, context) || refs.iter().any(|id| {
             plan.evidence.get(id).is_none_or(|evidence| evidence.incomplete || evidence.hidden)
         }) { continue; }
-        let Some(span) = member_span(plan, context, &refs) else { continue; };
+        let Some(span) = index.span(plan, context, &refs) else { continue; };
         let parent = plan.block(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?;
         if parent.kind == "field" { continue; }
         let children = span.children.iter().map(|id| plan.block(*id).ok_or(GeometryError::MissingBlock(*id)))
@@ -229,13 +287,12 @@ pub(super) fn associate_field_labels(plan: &mut GeometricPlan, context: &Geometr
         block.member_roles.extend(member.label.map(|label| (label, "label")));
         block.member_roles.extend(descriptions.into_iter().map(|description| (description, "help")));
         let block = plan.insert(block);
-        plan.block_mut(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?
-            .children.splice(span.start..span.stop, [block]);
+        index.reserve(span.parent, span.start, span.stop, block, plan);
         let target = context.projection.node(member.target).ok_or(GeometryError::Invalid("missing field target"))?;
         let decision = if member.label.is_some() { "field-label" } else { "field-description" };
         plan.decisions.push(format!("{decision}:{}", target.reference));
     }
-    Ok(())
+    index.apply(plan, context)
 }
 
 #[derive(Clone, Copy)]
@@ -650,7 +707,7 @@ fn form_bands(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: &Blo
             }
             if members.len() < 2 { continue; }
             let related: HashSet<_> = refs.iter().copied().collect();
-            if plan.relations.iter().any(|relation| {
+            if refs.iter().flat_map(|&id| plan.native.captions_at(id, context)).any(|relation| {
                 matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes")
                     && (related.contains(&relation.source) || relation.targets.iter().any(|target| related.contains(target)))
                     && (!relation.complete || !relation.confirmed || !related.contains(&relation.source)
@@ -820,7 +877,7 @@ mod tests {
         for (source, length) in [(source.to_owned(), 3), (source.replacen("window", "document", 1), 5)] {
             let source = decode_json(source.as_bytes()).unwrap();
             let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
-            let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+            let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
             let plan = GeometricPlan::build(&context, true).unwrap();
             let section = plan.active_ids().find(|&id| plan.block(id).unwrap().label_ref == Some(NodeId(1))).unwrap();
             assert_eq!(plan.block_sources(section), (1..=length).map(NodeId).collect::<Vec<_>>());
@@ -836,7 +893,7 @@ mod tests {
         let aliases = (0..5).map(|id| (id.to_string(), NodeId(id))).collect();
         let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let plan = GeometricPlan::build(&context, true).unwrap();
         let section = plan.active_ids().find(|&id| plan.block(id).unwrap().label_ref == Some(NodeId(1))).unwrap();
         assert_eq!(plan.block_sources(section), [NodeId(1), NodeId(2)]);
@@ -851,7 +908,7 @@ mod tests {
         let aliases = (0..4).map(|id| (id.to_string(), NodeId(id))).collect();
         let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         group_heading_sections(&mut plan, &context, &HashMap::new()).unwrap();
         let root = plan.block(plan.roots[0]).unwrap();
@@ -881,7 +938,7 @@ mod tests {
             (5, 10.0, 64.0, 40.0, 18.0),
             (6, 60.0, 64.0, 50.0, 18.0),
         ].map(|(id, x, y, width, height)| (NodeId(id), Box { space: "screen".into(), x, y, width, height })));
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         group_form_bands(&mut plan, &context).unwrap();
         let root = plan.block(plan.roots[0]).unwrap();

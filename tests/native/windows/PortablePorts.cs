@@ -8,7 +8,12 @@ namespace System.Web.Script.Serialization
     {
         public int MaxJsonLength { get; set; }
         public int RecursionLimit { get; set; }
-        public string Serialize(object value) { return System.Text.Json.JsonSerializer.Serialize(value); }
+        [System.ThreadStatic] internal static int Serializations;
+        public string Serialize(object value)
+        {
+            Serializations++;
+            return System.Text.Json.JsonSerializer.Serialize(value);
+        }
         public object DeserializeObject(string value) { return Convert(System.Text.Json.JsonDocument.Parse(value).RootElement); }
         static object Convert(System.Text.Json.JsonElement value)
         {
@@ -46,6 +51,12 @@ namespace System.Windows.Automation
 namespace ComputerUse.Windows
 {
     internal sealed class NativeWindowRecord {}
+    internal sealed class NativeNodeRecord { internal bool Outside; }
+    internal sealed class NativeFieldUnavailable : System.Exception {}
+    internal static class NativeReadStore
+    {
+        internal static void Note(System.Collections.Generic.List<string> notes, string value) { notes.Add(value); }
+    }
 
 }
 

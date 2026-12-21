@@ -10,10 +10,10 @@ import ApplicationServices
     let window: AXUIElement
 
     /// Exact native window geometry, independent of PNGs or AX tree coverage.
-    func mapping() throws -> WindowGeometry.WindowMapping {
+    func mapping(retainedID: CGWindowID? = nil) throws -> WindowGeometry.WindowMapping {
         try BackgroundTarget(application).validate(input: true)
         let current = NativeInputWindowHit.identity(
-            pid: application.processIdentifier, nativeID: BackgroundEvents.nativeWindowID(window),
+            pid: application.processIdentifier, nativeID: BackgroundEvents.nativeWindowID(window) ?? retainedID,
             current: { WindowServerInfo.window($0).flatMap(NativeInputWindowQuery.row) },
             publicIdentity: {
                 NativeInputWindowQuery.publicIdentity(of: window, pid: application.processIdentifier).window

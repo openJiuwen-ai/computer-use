@@ -272,6 +272,7 @@ enum NativeObservationEncoding {
         let nodes: [PublishedNode]
         let read: Record
         let metadataValues: [Record]
+        var observationBase: Int?
 
         func record() -> Record {
             [

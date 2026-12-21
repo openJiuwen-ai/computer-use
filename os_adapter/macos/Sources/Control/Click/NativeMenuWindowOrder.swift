@@ -67,7 +67,8 @@ import ApplicationServices
         guard binding["node"] is String, let source = scopes.retainedForegroundSource(binding), let element = source.element
         else { return nil }
         return capture(app: source.application, trigger: .confirmedContextMenu) {
-            guard let fixed = try? scopes.fixedInputWindow(binding), fixed.application.isEqual(source.application)
+            guard let fixed = try? scopes.fixedInputWindow(.live(binding)),
+                fixed.application.isEqual(source.application)
             else { return nil }
             return contextualDocument(element, in: fixed.window)
         }

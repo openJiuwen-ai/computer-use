@@ -34,7 +34,8 @@ def test_public_sdk_declarations_and_exports(stub):
     exports = next(item for item in stub.body if isinstance(item, ast.Assign) and item.targets[0].id == "__all__")
     declared = {item.name for item in stub.body if isinstance(item, ast.ClassDef) and not item.name.startswith("_")}
     listed = set(ast.literal_eval(exports.value))
-    assert set(sdk.__all__) == listed | declared
+    assert declared <= listed
+    assert set(sdk.__all__) == listed
     assert all(hasattr(sdk, name) for name in sdk.__all__)
     scope = {**vars(sdk), "Literal": typing.Literal}
     for item in stub.body:
@@ -103,6 +104,7 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
         "ObservationError",
         "TextPage",
         "ElementMatch",
+        "ElementState",
         "ClickOption",
     ):
         actual_type = getattr(sdk, name)
@@ -171,7 +173,7 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         | pointer
         | keyboard,
         "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
-        "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
+        "Element": {"state_in", "target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
         "TouchGesture": {"finger", "down", "move_to", "hold", "up", "perform"},
@@ -180,7 +182,10 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         "VisualElementInfo": {"center"},
         "VisualElement": {"ref", "label", "rect", "confidence", "target", "click", "scroll", "read_text"},
     }
-    record_types = {"AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage", "DragState", "DragFeedback"}
+    record_types = {
+        "AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage", "DragState", "DragFeedback",
+        "ElementState",
+    }
     assert set(documented) == {
         *methods_by_handle, *record_types, "ClickOption", "ElementMatch", "Target", "ActionResult", "ComputerUseError", "VisualRef",
     }
@@ -189,8 +194,8 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         expected = next(cls for cls in stub.body if isinstance(cls, ast.ClassDef) and cls.name == name)
         assert ast.unparse(documented[name]) == ast.unparse(expected)
     for name, fields in {
-        "Observation": {"text", "screenshot", "visual"},
-        "ActionResult": {"status", "observation", "window_lifecycle", "choices"},
+        "Observation": {"text", "screenshot", "source_screenshot", "visual"},
+        "ActionResult": {"status", "observation", "observation_status", "window_lifecycle", "choices"},
         "ComputerUseError": {"code", "effect"},
     }.items():
         assert {item.target.id for item in documented[name].body if isinstance(item, ast.AnnAssign)} == fields

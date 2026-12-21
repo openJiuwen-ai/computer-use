@@ -88,7 +88,8 @@ namespace ComputerUse.Windows
         internal static void SameWindow(NativeWindowRecord expected, NativeWindowRecord current, Request r)
         {
             expected.Native.Validate();
-            current.Native.Validate();
+            if (!ReferenceEquals(expected, current))
+                current.Native.Validate();
             r.Check();
             if (!ReferenceEquals(expected, current))
                 throw new Failure(
@@ -118,7 +119,8 @@ namespace ComputerUse.Windows
         static void RequireInteraction(NativeWindowRecord observed, NativeWindowRecord interaction, Request r)
         {
             observed.Native.Validate();
-            interaction.Native.Validate();
+            if (!ReferenceEquals(observed, interaction))
+                interaction.Native.Validate();
             r.Check();
             if (!ReferenceEquals(observed, interaction) &&
                 (!OwnedBy(interaction.Native.Handle, observed.Native.Handle, r) ||
@@ -126,7 +128,8 @@ namespace ComputerUse.Windows
                 throw new Failure("stale_target", "the selected element's owned modal interaction window changed");
         }
 
-        NativeWindowRecord WindowBoundary(NativeWindowRecord window, NativeNodeRecord node, Request r)
+        NativeWindowRecord WindowBoundary(NativeWindowRecord window, NativeNodeRecord node, Request r,
+                                          IntPtr nearest)
         {
             window.Native.Validate();
             r.Check();
@@ -134,7 +137,7 @@ namespace ComputerUse.Windows
             var modals = new List<NativeWindowRecord>();
             if (node != null)
             {
-                IntPtr host = store.NativeHandle(node.Element, r),
+                IntPtr host = nearest == IntPtr.Zero ? store.NativeHandle(node.Element, r) : nearest,
                        top = host == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(host, 2);
                 if (top != IntPtr.Zero && top != window.Native.Handle && !OwnedBy(top, window.Native.Handle, r) &&
                     Modal(top, r) != null)
@@ -168,7 +171,10 @@ namespace ComputerUse.Windows
 
             window.Native.Validate();
             r.Check();
-            if (node != null && !store.Within(node.Element, interaction, r))
+            // Validate() immediately rechecks the original owner on the same
+            // node after the modal queries. A distinct modal also needs its
+            // own membership check.
+            if (node != null && !ReferenceEquals(window, interaction) && !store.Within(node.Element, interaction, r))
                 throw new Failure("stale_target", "the selected control left its native interaction window");
             foreach (var modal in modals)
             {
@@ -219,13 +225,14 @@ namespace ComputerUse.Windows
         }
         // A message can be addressed directly without walking unrelated UIA
         // trees. Preserve the original object and explicit ancestor constraints.
-        internal NativeInputTargetIdentity Address(Dictionary<string, object> target, string[] within, Request r)
+        internal NativeInputTargetIdentity Address(Dictionary<string, object> target, string[] within, Request r,
+                                                   Action<IntPtr> nearest = null)
         {
             r.Check();
             if (!Native.Interactive(requireForeground: false))
                 throw Failure.DesktopUnavailable(
                                   "native input requires the current unlocked interactive desktop");
-            var identity = store.ValidateInputTarget(target, r);
+            var identity = store.ValidateInputTarget(target, r, within.Length == 0 ? nearest : null);
             var window = identity.Window;
             if (window == null)
                 throw new Failure("invalid_request", "native input needs an observed working window");
@@ -235,22 +242,22 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request", "window input cannot have element ancestors");
                 return identity;
             }
-            RequireWithin(identity.Node, within, window, r);
+            if (within.Length != 0)
+                RequireWithin(identity.Node, within, window, r);
             return identity;
         }
 
         internal NativeWindowRecord Validate(Dictionary<string, object> target, string[] within, Request r)
         {
-            var identity = Address(target, within, r);
+            // This host never survives an explicit ancestor query, another
+            // validation, or the input it prepares.
+            IntPtr nearest = IntPtr.Zero;
+            var identity = Address(target, within, r, handle => nearest = handle);
             var window = identity.Window;
-            if (identity.Node == null) return WindowBoundary(window, null, r);
-            // ValidateInputTarget just checked this original Node; no provider
-            // callback occurred since. The final store.Validate below remains
-            // mandatory after ancestor/modal queries and is not memoized.
             var node = identity.Node;
-
-            // UIA callbacks during parent queries may destroy or move windows.
-            var interaction = WindowBoundary(window, node, r);
+            var interaction = WindowBoundary(window, node, r, nearest);
+            if (node == null) return interaction;
+            // Recheck the original identity and owner after provider callbacks.
             store.Validate(target, r);
             // Modal and final original-identity provider queries can reparent the
             // same live node. Recheck only explicit constraints, never the whole boundary.

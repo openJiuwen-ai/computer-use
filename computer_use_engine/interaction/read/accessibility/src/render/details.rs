@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use crate::{capture::ReadCapture, numbering::{NodeId, PartAliases}};
 use super::super::value::{diagnostic, Value};
 use super::text::{json, JsonFormat};
 use super::{quoted, RenderedNode, RenderedSection, TextError};
@@ -24,7 +25,7 @@ const FIRST_FIELDS: [&str; 9] = [
 type Result<T> = std::result::Result<T, TextError>;
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 fn map<const N: usize>(items: [(&str, Value); N]) -> Value {
@@ -69,10 +70,91 @@ fn issue_node(issue: &Value) -> Option<&Value> {
 
 fn belongs_to(value: &Value, token: &str) -> bool {
     match value {
-        Value::Text(value) | Value::BigInt(value) => value == token,
+        Value::Text(value) => value == token,
+        Value::BigInt(value) => value == token,
         Value::Int(value) => value.to_string() == token,
         _ => false,
     }
+}
+
+pub(crate) fn render_issues<'a>(
+    session: &str, observation: &str, alternatives: Option<&Value>, element: Option<&str>,
+    indexed: impl Iterator<Item = (usize, &'a Value)>, alias: impl Fn(&str) -> Option<Value>,
+) -> Result<(String, Vec<Value>)> {
+    let mut records = Vec::new();
+    for (index, issue) in indexed {
+        let owner = issue_node(issue);
+        if owner.zip(element).is_some_and(|(owner, element)| !belongs_to(owner, element)) {
+            continue;
+        }
+        let reference = owner.and_then(Value::as_str)
+            .and_then(&alias).unwrap_or(Value::Null);
+        records.push(map([
+            ("index", Value::Int(index as i64)),
+            ("ref", reference),
+            ("issue", encode_issue(issue, alternatives.and_then(|items| items.get(&index.to_string())))?),
+        ]));
+    }
+    if records.is_empty() {
+        return Ok((String::new(), records));
+    }
+    let identity = map([("session", text(session)), ("observation", text(observation))]);
+    let mut body = format!("Native read issues {}:", json(&identity, JsonFormat::Diagnostic)?);
+    for record in &records {
+        body.push_str("\n\t");
+        body.push_str(&json(record, JsonFormat::Diagnostic)?);
+    }
+    Ok((body, records))
+}
+
+/// Positions in immutable capture arrays, never a display number or a
+/// rendered detail. Fact rows already follow observation node order.
+#[derive(Default)]
+pub(crate) struct DetailIndex {
+    relations: HashMap<NodeId, Vec<usize>>,
+    issues: HashMap<NodeId, Vec<usize>>,
+    global: Vec<usize>,
+}
+
+impl DetailIndex {
+    fn build(capture: &ReadCapture, edges: &[Value], issues: &[Value]) -> Self {
+        capture.work.capture("detail_index_builds");
+        let mut out = Self::default();
+        for (i, edge) in edges.iter().enumerate() {
+            if let Some(id) = edge.get("source").and_then(Value::as_str).and_then(|s| capture.ordinal(s)) {
+                out.relations.entry(id).or_default().push(i);
+            }
+        }
+        for (i, issue) in issues.iter().enumerate() {
+            let id = match issue_node(issue) {
+                None => { out.global.push(i); continue; }
+                Some(Value::Text(token)) => capture.ordinal(token),
+                Some(Value::BigInt(token)) => capture.ordinal(token),
+                Some(Value::Int(number)) => capture.ordinal(&number.to_string()),
+                _ => None,
+            };
+            if let Some(id) = id { out.issues.entry(id).or_default().push(i); }
+        }
+        out
+    }
+}
+
+enum DetailRows<'a> {
+    All {
+        references: HashMap<&'a str, &'a str>,
+        aliases: HashMap<&'a str, &'a str>,
+        nodes: HashMap<&'a str, &'a Value>,
+        relations: HashMap<&'a str, Vec<&'a Value>>,
+    },
+    One {
+        capture: &'a ReadCapture,
+        aliases: &'a PartAliases,
+        reference: &'a str,
+        token: &'a str,
+        node: &'a Value,
+        relations: Vec<&'a Value>,
+        issues: Vec<usize>,
+    },
 }
 
 pub(crate) struct DetailSource<'a> {
@@ -83,10 +165,7 @@ pub(crate) struct DetailSource<'a> {
     facts: &'a Value,
     issues: &'a [Value],
     typed_alternatives: Option<&'a Value>,
-    references: HashMap<&'a str, &'a str>,
-    aliases: HashMap<&'a str, &'a str>,
-    nodes: HashMap<&'a str, &'a Value>,
-    relations: HashMap<&'a str, Vec<&'a Value>>,
+    rows: DetailRows<'a>,
 }
 
 impl<'a> DetailSource<'a> {
@@ -125,59 +204,92 @@ impl<'a> DetailSource<'a> {
             facts,
             issues,
             typed_alternatives: None,
-            references,
-            aliases,
-            nodes,
-            relations,
+            rows: DetailRows::All { references, aliases, nodes, relations },
         })
     }
 
+    pub(crate) fn for_element(
+        capture: &'a ReadCapture, aliases: &'a PartAliases, id: NodeId, reference: &'a str, scope: &'a [Value],
+    ) -> Result<Self> {
+        let snapshot = &capture.snapshot;
+        let facts = &snapshot.facts;
+        let token = &capture.tokens()[id.0];
+        let node = member_seq(facts, "nodes")?.get(id.0)
+            .filter(|node| node.get("node").and_then(Value::as_str) == Some(token))
+            .ok_or(TextError::Invalid("detail row identity"))?;
+        let edges = member_seq(facts, "relations")?;
+        let issues = member_seq(&snapshot.observation, "issues")?;
+        let index = capture.detail_index.get_or_init(|| DetailIndex::build(capture, edges, issues));
+        let relations = index.relations.get(&id).into_iter().flatten().map(|&i| &edges[i]).collect();
+        let mut selected = index.global.clone();
+        selected.extend(index.issues.get(&id).into_iter().flatten().copied());
+        selected.sort_unstable();
+        Ok(Self {
+            backend: member_text(&snapshot.observation, "backend")?,
+            session: capture.part().session,
+            observation: snapshot.observation.get("id").and_then(Value::as_str).unwrap_or_default(),
+            scope, facts, issues, typed_alternatives: snapshot.metadata.get("issue_alternatives"),
+            rows: DetailRows::One { capture, aliases, reference, token, node, relations, issues: selected },
+        })
+    }
+
+    fn token(&self, reference: &str) -> Option<&'a str> {
+        match &self.rows {
+            DetailRows::All { references, .. } => references.get(reference).copied(),
+            DetailRows::One { reference: key, token, .. } => (*key == reference).then_some(*token),
+        }
+    }
+
+    fn alias(&self, token: &str) -> Option<Value> {
+        match &self.rows {
+            DetailRows::All { aliases, .. } => Some(text(aliases.get(token)?)),
+            DetailRows::One { capture, aliases, .. } => Some(Value::text(aliases.alias(capture.ordinal(token)?)?.to_string())),
+        }
+    }
+
+    fn node(&self, token: &str) -> Option<&'a Value> {
+        match &self.rows {
+            DetailRows::All { nodes, .. } => nodes.get(token).copied(),
+            DetailRows::One { token: key, node, .. } => (*key == token).then_some(*node),
+        }
+    }
+
+    fn relations(&self, token: &str) -> &[&'a Value] {
+        match &self.rows {
+            DetailRows::All { relations, .. } => relations.get(token).map(Vec::as_slice).unwrap_or_default(),
+            DetailRows::One { relations, .. } => relations,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_typed_alternatives(mut self, alternatives: Option<&'a Value>) -> Self {
         self.typed_alternatives = alternatives;
         self
     }
 
     pub(crate) fn read_issues(&self, element: Option<&str>) -> Result<(String, Vec<Value>)> {
-        let mut records = Vec::new();
-        for (index, issue) in self.issues.iter().enumerate() {
-            let owner = issue_node(issue);
-            if owner.zip(element).is_some_and(|(owner, element)| !belongs_to(owner, element)) {
-                continue;
-            }
-            let reference = owner.and_then(Value::as_str)
-                .and_then(|value| self.aliases.get(value))
-                .map_or(Value::Null, |value| text(value));
-            records.push(map([
-                ("index", Value::Int(index as i64)),
-                ("ref", reference),
-                ("issue", encode_issue(issue, self.typed_alternatives.and_then(|items| items.get(&index.to_string())))?),
-            ]));
+        let format = |i: usize| (i, &self.issues[i]);
+        match (&self.rows, element) {
+            (DetailRows::One { issues, token, .. }, Some(wanted)) if *token == wanted => render_issues(
+                self.session, self.observation, self.typed_alternatives, element,
+                issues.iter().copied().map(format), |token| self.alias(token),
+            ),
+            _ => render_issues(
+                self.session, self.observation, self.typed_alternatives, element,
+                self.issues.iter().enumerate(), |token| self.alias(token),
+            ),
         }
-        if records.is_empty() {
-            return Ok((String::new(), records));
-        }
-        let identity = map([("session", text(self.session)), ("observation", text(self.observation))]);
-        let mut body = format!("Native read issues {}:", json(&identity, JsonFormat::Diagnostic)?);
-        for record in &records {
-            body.push_str("\n\t");
-            body.push_str(&json(record, JsonFormat::Diagnostic)?);
-        }
-        Ok((body, records))
     }
 
     fn record(&self, reference: &str, node: &Value, first_fields: &[&str]) -> Result<String> {
         let mut output = format!("{reference} native element");
         let token = member_text(node, "node")?;
-        let requested = member_seq(node, "requestedFields")?;
-        let mut fields = Vec::new();
-        for name in requested {
-            fields.push(name.as_str().ok_or(TextError::Invalid("requested field"))?);
-        }
+        let paths = node.get("fieldPaths").and_then(Value::as_map).ok_or(TextError::Invalid("fieldPaths"))?;
         let ordered = first_fields
             .iter()
             .copied()
-            .filter(|name| fields.contains(name))
-            .chain(fields.iter().copied().filter(|name| !first_fields.contains(name)));
+            .filter(|name| paths.iter().any(|(key, _)| key == name))
+            .chain(paths.iter().map(|(key, _)| key.as_str()).filter(|name| !first_fields.contains(name)));
         let values = node.get("values").ok_or(TextError::Invalid("values"))?;
         let status = node.get("fieldStatus").ok_or(TextError::Invalid("fieldStatus"))?;
         for name in ordered {
@@ -187,44 +299,41 @@ impl<'a> DetailSource<'a> {
                 let _ = write!(output, "\n\t{name_text}: {value}");
             }
             if let Some(value) = status.get(name) {
-                let value = json(value, JsonFormat::Literal)?;
+                let expanded = crate::facts::field_status_details(value, self.issues)
+                    .ok_or(TextError::Invalid("field issue index"))?;
+                let value = json(&expanded, JsonFormat::Literal)?;
                 let _ = write!(output, "\n\t{name_text} status: {value}");
             }
         }
         let actions = node.get("actions").ok_or(TextError::Invalid("actions"))?;
         let _ = write!(output, "\n\tNative actions: {}", json(&crate::action_keys::details(actions), JsonFormat::Literal)?);
-        if let Some(relations) = self.relations.get(token) {
-            for relation in relations {
-                let property = quoted(member_text(relation, "property")?);
-                let mut fields = relation
-                    .as_map()
-                    .ok_or(TextError::Invalid("relation"))?
-                    .iter()
-                    .filter(|(key, _)| !matches!(key.as_str(), "source" | "property" | "targets"))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut targets = Vec::new();
-                for item in member_seq(relation, "targets")? {
-                    let token = item.as_str().ok_or(TextError::Invalid("relation target"))?;
-                    let target = self.aliases.get(token).map_or_else(
-                        || map([("native", text(token)), ("ref", Value::Null)]),
-                        |alias| text(alias),
-                    );
-                    targets.push(target);
-                }
-                fields.push(("targets".to_owned(), Value::Seq(targets)));
-                let _ = write!(
-                    output,
-                    "\n\tRelation {property}: {}",
-                    json(&Value::Map(fields), JsonFormat::Literal)?
-                );
+        for relation in self.relations(token) {
+            let property = quoted(member_text(relation, "property")?);
+            let mut fields = relation
+                .as_map()
+                .ok_or(TextError::Invalid("relation"))?
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "source" | "property" | "targets"))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut targets = Vec::new();
+            for item in member_seq(relation, "targets")? {
+                let token = item.as_str().ok_or(TextError::Invalid("relation target"))?;
+                let target = self.alias(token).unwrap_or_else(|| map([("native", text(token)), ("ref", Value::Null)]));
+                targets.push(target);
             }
+            fields.push(("targets".to_owned(), Value::Seq(targets)));
+            let _ = write!(
+                output,
+                "\n\tRelation {property}: {}",
+                json(&Value::Map(fields), JsonFormat::Literal)?
+            );
         }
         Ok(output)
     }
 
     pub(crate) fn element_source(&self, reference: &str) -> Result<String> {
-        let token = self.references.get(reference).ok_or(TextError::Invalid("element was not recorded"))?;
+        let token = self.token(reference).ok_or(TextError::Invalid("element was not recorded"))?;
         self.render_element(reference, token)
     }
 
@@ -244,7 +353,7 @@ impl<'a> DetailSource<'a> {
             ),
         ]);
         let mut output = format!("Source: {}\n", json(&identity, JsonFormat::Literal)?);
-        if let Some(node) = self.nodes.get(token) {
+        if let Some(node) = self.node(token) {
             if node.get("observed").and_then(Value::as_bool) == Some(false) {
                 output.push_str("Collection: referenced element was not expanded; retained boundary facts follow.\n");
             }
@@ -278,11 +387,8 @@ impl<'a> DetailSource<'a> {
         let mut text = prefix.clone();
         let mut nodes = Vec::with_capacity(members.len());
         for reference in members {
-            let token = self
-                .references
-                .get(reference.as_str())
-                .ok_or(TextError::Invalid("fallback reference"))?;
-            let node = self.nodes.get(token).ok_or(TextError::Invalid("fallback node"))?;
+            let token = self.token(reference).ok_or(TextError::Invalid("fallback reference"))?;
+            let node = self.node(token).ok_or(TextError::Invalid("fallback node"))?;
             let record = self.record(reference, node, &[])?;
             text.push('\n');
             text.push_str(&record);
@@ -294,6 +400,14 @@ impl<'a> DetailSource<'a> {
             });
         }
         Ok(RenderedSection {
+            decorations: Default::default(),
+            shared: Vec::new(),
+            selection_literals: Vec::new(),
+            empty_values: Default::default(),
+            retry_details: Default::default(),
+            comparison_keys: Default::default(),
+            record_fields: Vec::new(),
+            local_status: Vec::new(),
             text,
             nodes,
             prefix,
@@ -311,7 +425,7 @@ pub(crate) fn element_details(reference: &str, sources: &[DetailSource<'_>]) -> 
     let mut identity = None;
     let mut instance = None;
     for source in sources {
-        let Some(&token) = source.references.get(reference) else {
+        let Some(token) = source.token(reference) else {
             continue;
         };
         let key = (source.backend, source.session, token);

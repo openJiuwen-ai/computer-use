@@ -29,7 +29,7 @@ import AppKit
             // Focus teardown needs only the retirement of this peer's exact window streams.
             // All other media is drained on EOF, including when this acknowledgement is lost.
             await sharing.stop()
-            guard sharing.startedWindowIDs.isEmpty else {
+            guard sharing.windowCleanupConfirmed else {
                 throw DriverError("capture stream cleanup remains unconfirmed", code: .desktopUnavailable)
             }
             return [:]
@@ -96,7 +96,7 @@ import AppKit
             await sharing.stop()
             let previewEnded = await preview.close()
             let pasteEnded = await paste.close()
-            return previewEnded && pasteEnded && sharing.startedWindowIDs.isEmpty
+            return previewEnded && pasteEnded && sharing.windowCleanupConfirmed
         }
         shutdown = task
         return await task.value

@@ -66,7 +66,7 @@ impl PatternPlan {
     }
 
     pub(crate) fn to_value(&self, plan: &GeometricPlan, context: &GeometricContext<'_>) -> Result<Value> {
-        let text = |value: &str| Value::Text(value.to_owned());
+        let text = |value: &str| Value::text(value.to_owned());
         let record = |items: Vec<(&str, Value)>| Value::Map(items.into_iter().map(|(key, value)| (key.to_owned(), value)).collect());
         let reference = |id| -> Result<Value> {
             context.projection.node(id).map(|node| text(&node.reference)).ok_or(GeometryError::Invalid("pattern reference"))

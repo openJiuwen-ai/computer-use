@@ -6,6 +6,83 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class RequestCancellationTests: XCTestCase {
+    // Keep the main actor inside a synchronous validation, as it would be
+    // during AX reads between selecting a window and sending the next down.
+    private nonisolated static func closeDuringValidation(_ lifetime: RequestLifetime) {
+        let closed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            lifetime.inputClosed { _ = lifetime.cancel() }
+            closed.signal()
+        }
+        XCTAssertEqual(closed.wait(timeout: .now() + 2), .success)
+    }
+
+    @MainActor func testDisconnectInterruptsNextDownWithoutWaitingForMainQueue() async {
+        for posted in 0...2 {
+            let lifetime = RequestLifetime()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let started = lifetime.start {
+                    await Self.exerciseDisconnectedPaste(lifetime, posted: posted)
+                    continuation.resume()
+                }
+                XCTAssertTrue(started)
+                if !started { continuation.resume() }
+            }
+        }
+    }
+
+    @MainActor private static func exerciseDisconnectedPaste(_ lifetime: RequestLifetime, posted: Int) async {
+        var events = [String]()
+        let pair = PairedInput<String>(post: { events.append($0) }, canRelease: { true }, settle: {})
+        do {
+            try await pair.run {
+                for (index, key) in ["cmd", "v"].enumerated() {
+                    try pair.press(release: key + "-up") {
+                        if index == posted { Self.closeDuringValidation(lifetime) }
+                        try RequestDiagnostics.checkCancellation()
+                        events.append(key)
+                    }
+                }
+                if posted == 2 { Self.closeDuringValidation(lifetime) }
+                try RequestDiagnostics.checkCancellation()
+                XCTFail("the disconnected request was still allowed to send input")
+            }
+        } catch is CancellationError {
+            XCTAssertNil(lifetime.cancellation, "EOF is not an explicit cancel command")
+        } catch { XCTFail(String(describing: error)) }
+        XCTAssertEqual(events, [[], ["cmd", "cmd-up"], ["cmd", "v", "v-up", "cmd-up"]][posted])
+    }
+
+    @MainActor func testOnlyExplicitlyCancelledInputCanFinishItsReplyAfterInputEOF() async {
+        for reason in [nil, .caller, .deadline] as [RequestLifetime.Cancellation?] {
+            let lifetime = RequestLifetime()
+            XCTAssertTrue(lifetime.canReply(to: "execute"))
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                let started = lifetime.start {
+                    if let reason { lifetime.cancelActive(reason) }
+                    Self.closeDuringValidation(lifetime)
+                    _ = lifetime.cancel()
+                    XCTAssertFalse(lifetime.canReply(to: "capture"))
+                    XCTAssertFalse(lifetime.canReply(to: "inspect"))
+                    XCTAssertFalse(lifetime.canReply(to: "finish"))
+                    if case .caller = reason {
+                        XCTAssertTrue(lifetime.canReply(to: "execute"))
+                    } else { XCTAssertFalse(lifetime.canReply(to: "execute")) }
+                    done.resume()
+                }
+                XCTAssertTrue(started)
+                if !started { done.resume() }
+            }
+            XCTAssertFalse(lifetime.canReply(to: "execute"))
+        }
+    }
+
+    @MainActor func testConnectionClosedRejectsPendingStartBeforeShutdownRuns() {
+        let lifetime = RequestLifetime()
+        Self.closeDuringValidation(lifetime)
+        XCTAssertFalse(lifetime.start { XCTFail("request after EOF") })
+    }
+
     @MainActor private final class Stream: WindowSharingStream {
         func startCapture() async throws {}
         func stopCapture() async throws {}

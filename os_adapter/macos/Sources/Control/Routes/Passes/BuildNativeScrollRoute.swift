@@ -34,9 +34,7 @@ import ApplicationServices
                         let blocked = try context.access.scopes.inputBinding(
                             receiver, input: true, addressedAction: false).blocked
                         guard blocked.isEmpty else {
-                            throw DriverError(
-                                "target became blocked by modal \(blocked.joined(separator: ", "))",
-                                code: .blockedByModal)
+                            throw DriverError("A modal dialog now blocks the requested target.", code: .blockedByModal)
                         }
                     }
                     try op.check(write: true)

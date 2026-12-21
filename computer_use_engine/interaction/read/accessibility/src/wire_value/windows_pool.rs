@@ -26,8 +26,8 @@ impl<'a> WireValues<'a> {
                         pending.extend(items);
                     }
                 }
-                let full = self.inline_property(entry, false)?.into_owned();
-                let query = self.inline_property(entry, true)?.into_owned();
+                let full = self.inline_property(entry, false)?.own_with(|read| Cow::Owned(read.into_owned()));
+                let query = self.inline_property(entry, true)?.own_with(|read| Cow::Owned(read.into_owned()));
                 let size = owned_size(entry).saturating_add(owned_size(&full.read));
                 self.property_pool.push((full, query, size));
             }
@@ -35,7 +35,7 @@ impl<'a> WireValues<'a> {
         Ok(())
     }
 
-    pub(crate) fn property(&mut self, raw: &'a Value, query_only: bool) -> WireResult<WireProperty<'a>> {
+    pub(crate) fn property(&mut self, raw: &'a Value, query_only: bool) -> WireResult<Cow<'_, DecodedProperty<'_>>> {
         if let Some(index) = raw.get("property") {
             self.debit(0)?;
             record(raw, &["property"], &[])?;
@@ -45,8 +45,10 @@ impl<'a> WireValues<'a> {
             let (full, query, size) = &self.property_pool[index];
             self.metadata_expansion_remaining = self.metadata_expansion_remaining.checked_sub(*size)
                 .ok_or(WireError::Unsupported("property expansion limit"))?;
-            return Ok(if query_only { query } else { full }.clone());
+            // The pool owns this validated entry for the frame. Charge every
+            // occurrence, but copy only data the query actually retains.
+            return Ok(Cow::Borrowed(if query_only { query } else { full }));
         }
-        self.inline_property(raw, query_only)
+        self.inline_property(raw, query_only).map(Cow::Owned)
     }
 }

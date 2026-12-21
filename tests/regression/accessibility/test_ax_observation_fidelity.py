@@ -173,8 +173,10 @@ def test_pagination_controls_above_table_remain_independent_of_column_headings(n
     )
     if headers in ("indexed", "cell"):
         assert heading.index("Name") < heading.index("Size")
+        assert "Column: 1" in heading and "Column: 2" in heading
     else:
         assert "Column 1" in heading and "Column 2" in heading
+        assert "Column:" not in heading
     if headers == "table":
         assert "Name" in text and "Size" in text
 

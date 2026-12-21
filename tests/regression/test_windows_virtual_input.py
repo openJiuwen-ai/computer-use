@@ -790,6 +790,32 @@ async def test_disconnected_input_settles_the_original_driver_within_the_cleanup
 
 
 @pytest.mark.anyio
+async def test_disconnect_during_cancel_is_consumed_by_the_owning_input():
+    """The host has a receiver for this late error. Do not report it twice to the loop."""
+    import asyncio
+
+    conn, port = interrupted_input("lost")
+    loop = asyncio.get_running_loop()
+    prior, leaked = loop.get_exception_handler(), []
+    loop.set_exception_handler(lambda _, context: leaked.append(context))
+    try:
+        call = asyncio.create_task(Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET))
+        await asyncio.wait_for(conn.signal.wait(), 2)
+        call.cancel("host stop")
+        await asyncio.sleep(0)
+        assert conn.methods == ["begin", "execute", "cancel"]
+        conn.close(RuntimeError("input channel lost"))
+        with pytest.raises(asyncio.CancelledError) as stopped:
+            await call
+        await conn.wait_closed()
+        await asyncio.sleep(0)
+        assert stopped.value.input_failure.effect == "possible"
+        assert not leaked
+    finally:
+        loop.set_exception_handler(prior)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_cancelled_addressed_input_closes_without_deferring_to_a_cancelled_read(cancel):
     import asyncio

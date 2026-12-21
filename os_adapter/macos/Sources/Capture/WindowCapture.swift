@@ -72,6 +72,29 @@ import ApplicationServices
 
     func inputMapping(_ mapping: WindowMapping) throws -> WindowMapping { try observation.inputMapping(mapping) }
 
+    /// A hover may translate the original image before its first input.
+    /// Project each planned event once, including a paired release.
+    @MainActor struct PositionedImage {
+        private var plannedOrigin: CGPoint?
+        private var shift = CGSize.zero
+
+        mutating func confirm(
+            _ retained: WindowMapping, screen: WindowCapture
+        ) throws -> WindowMapping {
+            let current = try screen.observation.positionedInputMapping(retained)
+            // A renewed hover can trigger a second check. The retained
+            // frame follows the window, but the planned points never move.
+            let base = plannedOrigin ?? retained.frame.origin
+            plannedOrigin = base
+            shift = CGSize(width: current.frame.minX - base.x, height: current.frame.minY - base.y)
+            return current
+        }
+
+        func point(_ planned: CGPoint) -> CGPoint {
+            CGPoint(x: planned.x + shift.width, y: planned.y + shift.height)
+        }
+    }
+
     @discardableResult func validateInputGeometry(
         _ mapping: WindowMapping, continuingDrag: Bool = false
     ) throws -> WindowMapping {
@@ -81,6 +104,7 @@ import ApplicationServices
     func captureWindow(
         _ app: NSRunningApplication, target: AXUIElement? = nil, nativeTarget: WindowMapping? = nil,
         maxDimension: Int? = nil, declaredWindowID: CGWindowID? = nil, maximumAttempts: Int? = nil,
+        preparedWindow: MediaWindow? = nil,
         validateWindowScope: @MainActor () throws -> Void,
         validateDelivery: @MainActor (WindowMapping, @MainActor () throws -> Void) throws -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
@@ -171,6 +195,7 @@ import ApplicationServices
             }
             if checkDeclaration, let attemptTarget { try observation.validateCaptureGeometry(attemptTarget) }
         }
+        var firstCatalogue = preparedWindow
         let result = try await WindowCaptureRetry.run(
             maximumAttempts: maximumAttempts ?? (RequestDiagnostics.deadline == nil ? 4 : Int.max),
             check: RequestDiagnostics.checkObservationBudget,
@@ -195,8 +220,10 @@ import ApplicationServices
                 try await self.checkDrawableGeometry(app, window: retainedWindow)
                 let deadline = retainedWindow == nil ? nil : WindowCaptureRetry.catalogueDeadline
                 result = try await WindowCaptureRetry.selecting(until: deadline) { selected in
-                    try await self.captureWindowOnce(
+                    defer { firstCatalogue = nil }
+                    return try await self.captureWindowOnce(
                         app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
+                        preparedWindow: firstCatalogue,
                         maxDimension: maxDimension, queryTiming: queryTiming, selected: { id in
                             retainedWindow = id
                             selected()
@@ -264,12 +291,16 @@ import ApplicationServices
 
     private func captureWindowOnce(
         _ app: NSRunningApplication, target: AXUIElement?, nativeTarget: WindowMapping?, retainedWindow: CGWindowID?,
-        maxDimension: Int?, queryTiming: NativeWindowQueryTiming?, selected: (CGWindowID) -> Void
+        preparedWindow: MediaWindow?, maxDimension: Int?, queryTiming: NativeWindowQueryTiming?, selected: (CGWindowID) -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkObservationBudget()
         let interval = CaptureInterval()
         var windows: [MediaWindow]
-        do {
+        if let preparedWindow, preparedWindow.windowID == retainedWindow,
+            nativeTarget?.id == preparedWindow.windowID, nativeTarget?.frame == preparedWindow.frame
+        {
+            windows = [preparedWindow]
+        } else {
             let metric = RequestDiagnostics.metrics?.start(.captureEnumeration)
             defer { metric?.end() }
             windows = try await MediaWindow.windows(of: app)

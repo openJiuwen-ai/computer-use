@@ -31,7 +31,7 @@ final class NativeDragPair: @unchecked Sendable {
     private var point = CGPoint.zero
     private var closed = false
     private var timer: DispatchSourceTimer?
-    private var releasedAt: TimeInterval?
+    private var releasedAt: DispatchTime?
     private var deadlineUptimeMs: Double?
     private var timeoutMs: Int?
     private var endReason: EndReason?
@@ -124,19 +124,21 @@ final class NativeDragPair: @unchecked Sendable {
             event.timestamp = DispatchTime.now().uptimeNanoseconds
             let dispatched = post(event)
             releaseDispatch = dispatched ? "dispatched" : "notDispatched"
-            if dispatched { releasedAt = ProcessInfo.processInfo.systemUptime }
+            if dispatched { releasedAt = .now() }
             return true
         }
     }
 
-    func settle() async {
-        let remaining = lock.withLock { releasedAt.map { max(0, 0.030 - (ProcessInfo.processInfo.systemUptime - $0)) } ?? 0 }
-        guard remaining > 0 else { return }
-        // A cancelled caller still holds the desktop lease until delivery has
-        // settled. MainActor bookkeeping may run later, but mouse-up does not.
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().asyncAfter(deadline: .now() + remaining) { continuation.resume() }
+    @MainActor func settle(
+        directed: Bool = false, waitPrecisely: @MainActor (Int) async throws -> Void = {
+            try await NativeDirectedInputDelay.wait($0)
         }
+    ) async {
+        // The independent timer may have released well before the main
+        // actor could continue. Do not start a second full wait.
+        guard let release = lock.withLock({ releasedAt }) else { return }
+        await NativeDirectedInputDelay.settleDelivery(
+            prompt: directed, since: release, fallbackQueue: .global(), waitPrecisely: waitPrecisely)
     }
 
     private func requireOpen() throws {

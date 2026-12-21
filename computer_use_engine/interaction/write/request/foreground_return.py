@@ -3,11 +3,79 @@
 """Settle foreground evidence and restitution without changing the original delivery or its read suffix."""
 
 import asyncio
+from dataclasses import replace
+from time import monotonic
 
+from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
+from computer_use.interaction.query.instances.scope import sample_directory
+from computer_use.interaction.read.views.changes import InputResponse, PostwriteChanges
 from computer_use.interaction.write.impact import actual_impact
+from computer_use.native.queries import write_result_observation
 from computer_use.session.events import action_completed
+from computer_use.session.operations import current_operation_budget
+
+
+async def _toggle_progress(controller, related):
+    """A checkbox can change without posting any AX event. Probe just that node.
+
+    A second click may restore the initial value. Use the preceding sample
+    of this same binding, without promoting the sample to an observation.
+    """
+    target = related.original
+    tree = related.changes.before_tree
+    if target.node is None or tree is None or tree.session != target.session:
+        return None
+    before = related.checked or (tree.capture.control_states(target.node) or {}).get("checked")
+    if before not in ("on", "off"):
+        return None
+    allowance = min(100, current_operation_budget().target_available_ms() // 4)
+    if allowance < 1:
+        return None
+    try:
+        with write_result_observation():
+            sample = await controller.reader.reader.read(
+                target, max_nodes=1, max_depth=0, fields=["AXRole", "AXValue", "AXSubrole"], timeout_ms=allowance,
+            )
+    except (ComputerUseError, TimeoutError):
+        return None
+    if sample.session != target.session or sample.roots != (target.node,):
+        return None
+    after = (sample.capture.control_states(target.node) or {}).get("checked")
+    return after if after in ("on", "off") and after != before else None
+
+
+async def watch_foreground_return(controller, app, related):
+    """Keep the original desktop evidence without acquiring an intermediate observation."""
+    changes = related.changes
+    if controller.port.platform == "windows" and "nativeVisualResponseV1" in controller.port.capabilities:
+        # Each native write has already completed its input cleanup. Its
+        # desktop sample remains live until the read or next input boundary.
+        changes = changes or PostwriteChanges(None)
+        return replace(related, changes=replace(changes, response=InputResponse.native_visual()))
+    if changes is None or changes.baseline is None or "nativeAppChangeEvents" not in controller.port.capabilities:
+        return None
+    settling_started = monotonic()
+    try:
+        checked = await _toggle_progress(controller, related)
+        events = ()
+        if checked is None:
+            events = await changes.watch_click(controller, settling_started=settling_started)
+            if events is None:
+                return None
+            if isinstance(events, InputResponse):
+                return replace(related, changes=replace(changes, response_watched=True, response=events))
+        if checked is not None or events:
+            # Even AXValueChanged can be the first symptom of a new window.
+            # The workspace switch may arrive *after* the AX notification.
+            directory = await sample_directory(controller, app)
+            if related.new_surfaces(directory):
+                await changes.wait(controller, directory, collection_ms=0, settling_started=settling_started)
+    except Exception as error:  # noqa: BLE001 - retain the original click observation if the watcher is unavailable
+        diagnostic({"kind": "foreground_observation_fallback", "reason": type(error).__name__})
+        return None
+    return replace(related, checked=checked, changes=replace(changes, response_watched=True))
 
 
 def merge_return(impact, delta, *, separate_cleanup):
@@ -59,7 +127,7 @@ def merge_return(impact, delta, *, separate_cleanup):
     return {**impact, "attempts": (*earlier, attempt)}
 
 
-async def complete_return(owner, outcome, primary):
+async def complete_return(owner, outcome, primary, *, published=False):
     """Always retire unconfirmed cleanup on the owning generation and preserve accepted input."""
     if owner.operation is None:
         return
@@ -89,13 +157,17 @@ async def complete_return(owner, outcome, primary):
         }, cause=fault)
     if receipt is not None:
         receipt["impact"] = impact
+        if fault is not None:
+            receipt["scope_cleanup"] = "unknown"
         if failure is not None:
             failure.action_receipt = freeze_result(receipt)
         # Only the pending operation deferred its ordinary action event. Its
         # host gets this one receipt even if observation was cancelled.
-        if owner.receipt is not None:
+        if owner.receipt is not None and not published:
+            # A deferred read can retain this exact receipt. Publishing a copy would
+            # identify the same write as an earlier action when printed.
             try:
-                action_completed(receipt if fault is None else {**receipt, "scope_cleanup": "unknown"})
+                action_completed(receipt)
             except Exception as display_error:
                 if failure is None:
                     raise
@@ -111,3 +183,4 @@ async def complete_return(owner, outcome, primary):
                 setattr(failure, name, getattr(outcome, name))
         if failure is not primary:
             raise failure
+    return delta

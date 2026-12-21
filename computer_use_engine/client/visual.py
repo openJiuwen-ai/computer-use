@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.session.operations import operation
 from computer_use.session.results import VisualTextPage, displayed_read
 
 from ..visual.model import VisualElement as VisualElementRecord
@@ -59,7 +60,7 @@ class VisualElement:
         return self._element.rect
 
     @property
-    def confidence(self) -> float:
+    def confidence(self) -> float | None:
         return self._element.confidence
 
     def _require_current_frame(self):
@@ -80,7 +81,7 @@ class VisualElement:
             detail += f" Current elements: {hints}."
         raise local_failure(detail, "stale_frame")
 
-    async def _retain_target(self):
+    async def _resolve_point(self):
         from computer_use.interaction.agent.scope import request_scope
 
         from .targets import visual_target
@@ -88,11 +89,12 @@ class VisualElement:
         self._require_current_frame()
         owner = await request_scope(self._controller, self._owner, self._window)
         try:
-            return visual_target(self._controller, owner, self._element)
+            index = getattr(self._owner, "_visual", None)
+            return owner, visual_target(self._controller, owner, self._element, index)
         except ComputerUseError as error:
             if error.code == "snapshot_expired":
                 raise local_failure(
-                    "visual reference requires a delivered image; read in one call, then act in a later call",
+                    "visual reference requires a delivered image. Read again and resolve the region on the new frame.",
                     "stale_target",
                 ) from error
             raise
@@ -100,14 +102,19 @@ class VisualElement:
     @property
     @synchronous
     async def target(self):
-        """Retain the region center in the owner's delivered image."""
-        return await self._retain_target()
+        """Retain the region center in its own delivered frame."""
+        _, target = await operation(self._resolve_point)
+        return target
 
     async def _point_action(self, intent, args):
         from .targets import target_request
 
-        target = await self._retain_target()
-        return await self._controller.run(target_request(self._controller, target, intent, args))
+        async def execute():
+            owner, target = await self._resolve_point()
+            request = target_request(self._controller, target, intent, args, owner=owner)
+            return await self._controller.run(request)
+
+        return await operation(execute)
 
     @synchronous
     async def click(self, options=None):

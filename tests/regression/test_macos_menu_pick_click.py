@@ -15,10 +15,26 @@ from computer_use.interaction.write.model import (
     ResolutionMemory,
 )
 from computer_use.interaction.write.resolution.passes import resolve_menu
-from computer_use.interaction.write.routes.policy import Attempts, choose
+from computer_use.interaction.write.routes.policy import Attempts, choose, route_key
 from computer_use.native.contracts import HostPolicy, Intent
 from computer_use.native.semantics import action_for_intent, control_capabilities
 from regression.test_unified_write_routing import CLICK, click_route, facts
+
+
+def test_document_popup_prefers_the_press_that_can_return_the_sibling_window():
+    pointer = click_route("surface_pointer")
+    press = click_route("object_action", "preparationRequired", ("background",))
+    press = replace(press, click=replace(press.click, equivalence="elementClick"))
+    observed = facts(press, pointer, native_role="AXPopUpButton", action_intent_offers=True)
+    selected = choose(observed, CLICK, HostPolicy(), Attempts())
+    assert selected.primitive == press and not selected.foreground
+    # A failed preparation has not dispatched anything. The independent
+    # directed mouse route must remain available in the same call.
+    history = Attempts(background_unavailable={route_key(selected)})
+    assert choose(observed, CLICK, HostPolicy(), history).primitive == pointer
+    for role in ("AXComboBox", "AXButton", "AXMenuItem"):
+        other = replace(observed, native_role=role)
+        assert choose(other, CLICK, HostPolicy(), Attempts()).primitive == pointer
 
 
 def test_menu_pick_click_dispatches_an_independent_native_choice():

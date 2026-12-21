@@ -37,6 +37,7 @@ class FactReadRequest:
             positive integer milliseconds or raises TimeoutError on expiry.
             Normalization and its final check retain the enclosing lease deadline.
         settle_result_rows: Permit bounded stabilization of a recently edited window result list.
+        text_page: Request the facts retained for an element text page.
     """
 
     read: OperationLease[Binding]
@@ -50,6 +51,7 @@ class FactReadRequest:
     query_remaining: Remaining | None = None
     strict_window: bool = False
     settle_result_rows: bool = False
+    text_page: bool = False
 
 
 @dataclass(frozen=True)

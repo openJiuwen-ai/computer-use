@@ -45,7 +45,7 @@ def observe(directory, predicate):
 def bind(client, identifier):
     app = client.app(identifier)
     tree = app.read(view="tree", full=True, allow_foreground=False).text
-    index = int(re.search(r"(\d+) text Select this test row", tree)[1])
+    index = int(re.search(r"(\d+) text (?:Value: )?Select this test row", tree)[1])
     return app, app.element(index)
 
 
@@ -81,11 +81,12 @@ def directed_activity(directory, evidence):
         initial = observe(path, lambda s: not s["active"])
         point = app.point(tuple(initial["activityButtonPoint"]))
         button = app.element("Run once")
-        for index, (name, click, downs, activations) in enumerate((
-            ("coldPoint", lambda: app.click(at=point), 1, 1),
-            ("warmElement", button.click, 1, 1),
-            ("resignedElement", button.click, 1, 2),
-            ("warmPoint", lambda: app.click(at=point), 2, 2),
+        downs = 0
+        for index, (name, click, activations) in enumerate((
+            ("coldPoint", lambda: app.click(at=point), 1),
+            ("warmElement", button.click, 1),
+            ("resignedElement", button.click, 2),
+            ("warmPoint", lambda: app.click(at=point), 2),
         ), 1):
             if name == "resignedElement":
                 (path / "resign").touch()
@@ -94,8 +95,15 @@ def directed_activity(directory, evidence):
                 assert not observe(path, lambda _: True)["active"]
             receipt = click()
             state = observe(path, lambda s, count=index: len(s["actions"]) >= count)
-            evidence[name] = {"status": receipt.status, "receiver": state}
             assert receipt.status == "dispatched" and len(receipt.impact.attempts) == 1
+            route = receipt.impact.attempts[0]["route"]
+            evidence[name] = {"status": receipt.status, "route": route, "receiver": state}
+            # Count actual pointer pairs for the selected delivery. A plain
+            # push button may use a directed mouse click even when named.
+            if route == "macos.windowDirected.v1":
+                downs += 1
+            else:
+                assert name.endswith("Element") and route == "macos.axAction.AXPress", route
             assert len(state["windowDown"]) == downs and all(event["active"] for event in state["windowDown"]), state
             assert state["actions"] == ["button"] * index, state
             assert state["buttonActivity"] == [True] * index and state["notifications"] == [0] * activations, state
@@ -305,14 +313,23 @@ def non_key_button(directory, evidence):
             evidence["receipt"] = json.loads(json.dumps(result.impact.attempts, default=dict))
             assert len(evidence["receipt"]) == 1
             attempt = evidence["receipt"][0]
-            assert attempt["route"] == "macos.axAction.AXPress"
-            assert attempt["preparation"] in ([], ["process-local application activation notification"])
+            # The button accepts both a semantic press and a directed click.
+            # Neither needs a title press or a key-window handoff.
+            assert attempt["route"] in ("macos.axAction.AXPress", "macos.windowDirected.v1")
+            pointer = attempt["route"] == "macos.windowDirected.v1"
+            assert not attempt["foreground_requested"] and attempt["actual"]["foreground_changed"] == "no"
+            preparation = list(attempt["preparation"])
+            if pointer and preparation[-1:] == ["window-directed hover"]:
+                preparation.pop()
+            assert preparation in ([], ["process-local application activation notification"])
             observe(path, lambda s: s["actions"])
         after = settled_after_close(path)
         evidence["receiver"] = after
         assert after["actions"] == ["button"] and after["becameKey"] == before["becameKey"] == 0, after
         assert not after["canBecomeKey"] and not after["key"] and after["down"] == [], after
-        assert after["activations"] == len(attempt["preparation"]), after
+        assert after["activations"] == len(preparation) and not after["frontmostSeen"], after
+        assert after["buttonActivity"] == [True] and len(after["windowDown"]) == int(pointer), after
+        assert all(event["active"] and not event["key"] for event in after["windowDown"]), after
 
 
 def actionable_title_row(directory, evidence):
@@ -338,12 +355,13 @@ def actionable_title_row(directory, evidence):
                     record[stage] = {"attempts": attempts}
                     assert receipt.status == "dispatched" and len(attempts) == 1, attempts
                     expected = ["process-local application activation notification"] if stage == "cold" else []
-                    assert attempts[0]["preparation"] == expected and not attempts[0]["foreground_requested"], attempts
+                    assert attempts[0]["preparation"] in (expected, [*expected, "window-directed hover"]), attempts
+                    assert not attempts[0]["foreground_requested"], attempts
                     state = observe(path, lambda state, count=i: len(state["down"]) == count and state["selected"] == 1)
                     record[stage]["receiver"] = state
                     assert state["down"] == [1] * i and len(state["windowDown"]) == i
                     assert state["titleCommands"] == 0 and state["activations"] == 1 and state["selections"] == 1
-                    assert state["windowDown"][0]["active"] and not state["windowDown"][0]["key"]
+                    assert all(down["active"] for down in state["windowDown"]) and not state["windowDown"][0]["key"]
             final = observe(path, lambda state: state["deactivations"] == 1)
             assert final["selected"] == 1 and final["titleCommands"] == 0 and final["down"] == [1, 1]
             record["closed"] = final

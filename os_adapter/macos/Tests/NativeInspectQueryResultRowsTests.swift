@@ -11,7 +11,7 @@ final class NativeInspectQueryResultRowsTests: XCTestCase {
 
     func testNodeQueriesDecodeWithAndWithoutAResultRowSettlingBudget() throws {
         func budget(in query: [String: Any]) throws -> Int? {
-            guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, let budget) = try NativeInspectQuery(query) else {
+            guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, let budget, _) = try NativeInspectQuery(query) else {
                 XCTFail("Expected a nodes query")
                 return nil
             }

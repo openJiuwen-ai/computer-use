@@ -33,6 +33,7 @@ _surface_fields = {
     "parentState": enum("known", "none", "unknown"),
     "modal": boolean().nullable(),
     "nativeWindow": boolean(),
+    "detachedDocument": boolean().optional(),
     "accessibility": boolean(),
     "content": obj({
         "kind": enum("window", "menu", "popup", "application", "unknown"),
@@ -73,6 +74,7 @@ _schemas = {
             path=identity.optional(),
             installation=identity.optional(),
             launchSelector=identity.optional(),
+            runningHint=identity.optional(),
             endedApplications=array(identity, max=4096).optional(),
             nativeProcessNames=array(obj({"application": identity.nullable(), "name": identity}), max=512).optional(),
             windowTitle=obj({"title": identity, "complete": boolean()}).optional(),
@@ -84,6 +86,7 @@ _schemas = {
             kind=enum("surfaces"),
             application=identity,
             appChange=app_change.nullable().optional(),
+            responseRevision=unknown().optional(),
             surfaces=array(obj({**_surface_fields, "windowLayoutToken": unknown().optional()}), max=512),
             rootDiscoveryComplete=boolean(),
             endedWindows=array(
@@ -185,7 +188,14 @@ def decode_directory(value):
             if not native_metadata or item["selector"] in foreground and item["appIsForeground"] is not True:
                 raise ValueError("protocol: window catalogue requires native metadata for the exact instance")
     elif result["kind"] == "applications":
-        if "launchSelector" in result:
+        if "runningHint" in result:
+            if (
+                result["platform"] != "macos" or result["runningHint"].startswith("/")
+                or any(key in result for key in ("path", "installation", "scope", "windowTitle", "endedApplications",
+                                                 "launchSelector", "nativeProcessNames"))
+            ):
+                raise ValueError("protocol: invalid running application hint scope")
+        elif "launchSelector" in result:
             mixed_scope = any(key in result for key in ("path", "installation", "scope", "windowTitle"))
             invalid_candidate = any(
                 item["isRunning"] or not (item["identifier"] or item["path"]) for item in result["applications"]

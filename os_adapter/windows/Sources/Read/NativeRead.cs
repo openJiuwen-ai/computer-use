@@ -33,6 +33,33 @@ namespace ComputerUse.Windows
         readonly NativeReadStore store;
         readonly NativeRootProbe rootProbe = new NativeRootProbe();
         readonly NativeCapturedText texts = new NativeCapturedText();
+        readonly NativeWorkerRows workerRows = new NativeWorkerRows();
+        NativeWindowRecord responseWindow;
+        double responseStarted;
+
+        internal void NoteVisualInput(Dictionary<string, object> target, string kind)
+        {
+            Native.NoteVisualInput();
+            responseStarted = Wire.Now;
+            responseWindow = kind == "click" || kind == "action" || kind == "openMenu" || kind == "key"
+                ? store.RetainedWindow(target) : null;
+        }
+
+        void SettleDocument(Dictionary<string, object> query, Request r)
+        {
+            var owner = responseWindow;
+            if (owner == null || !Equals(owner.Application, query["application"]) ||
+                (query.ContainsKey("rootWindow") && !Equals(owner.Native.Ref, query["rootWindow"]))) return;
+            var window = owner.Native;
+            int delay;
+            Func<bool> detached = () => Native.Generation(window.Handle) == window.Generation &&
+                                        Native.PID(window.Handle) == window.Pid &&
+                                        Native.DetachedDocumentFrame(window.Handle);
+            while ((delay = NativeDocumentStart.Response(responseStarted, Wire.Now,
+                                                         Math.Min(r.ObservationDeadline, r.Deadline), detached)) > 0)
+                r.Wait(delay);
+        }
+
         internal NativeReadStore Store
         {
             get {
@@ -594,18 +621,20 @@ namespace ComputerUse.Windows
             NativeNodeRecord parent;
             if (observedParents.TryGetValue(node.Id, out parent))
                 return parent;
-            parent = store.KeepObservedParent(node, request);
+            IntPtr? handle;
+            var member = cache.Parent(node.Element, out handle);
+            parent = store.KeepObservedParent(node, member, handle, request);
             observedParents[node.Id] = parent;
             return parent;
         }
 
-        string RetainRelationMember(UiaElement item, NativeNodeRecord source)
+        string RetainRelationMember(UiaElement item, NativeNodeRecord source, bool cachedChild = false)
         {
             try
             {
                 if (item == null)
                     throw new NativeFieldUnavailable("error", "UIA relation contains an unavailable object");
-                return store.KeepRelated(item, source, request);
+                return store.KeepRelated(item, source, request, cachedChild ? cache.RelationHandle(item) : null);
             }
             catch (Exception error)
             {
@@ -712,7 +741,7 @@ namespace ComputerUse.Windows
                 }
                 else if (property == "RawViewChildren")
                 {
-                    var children = cache.Children(node.Element);
+                    var children = cache.Children(node.Element, node.HadChildren);
                     var collected = NativeReadChildCollection.Collect(
                         children.Items, children.FiniteSnapshot,
                         child =>
@@ -720,7 +749,7 @@ namespace ComputerUse.Windows
                             if (child == null)
                                 throw new NativeFieldUnavailable("error",
                                                                  "UIA relation contains an unavailable object");
-                            return RetainRelationMember(child, node);
+                            return RetainRelationMember(child, node, children.FiniteSnapshot);
                         },
                         Check,
                         error =>
@@ -729,6 +758,7 @@ namespace ComputerUse.Windows
                     state = NativeReadChildRoutes.Complete(collected.Complete, children.ConflictingEmptyCache)
                                 ? "complete"
                                 : "partial";
+                    node.HadChildren = state == "complete" && targets.Count != 0;
                     detail = collected.Detail;
                     if (children.ConflictingEmptyCache)
                         detail =
@@ -986,9 +1016,16 @@ namespace ComputerUse.Windows
         sealed class NodeRead
         {
             internal NativeNodeRecord Node;
-            internal int Depth;
+            internal int Depth, ChargedBytes;
             internal Dictionary<string, object> Values, Statuses, Result;
             internal bool EarlyRead, TextTimedOut;
+
+            internal int UpdateCharge()
+            {
+                int prior = ChargedBytes;
+                ChargedBytes = Encoding.UTF8.GetByteCount(Wire.Json(Result));
+                return ChargedBytes - prior;
+            }
         }
 
         internal static bool PrimaryTextCandidate(Dictionary<string, object> values, int depth)
@@ -1151,7 +1188,8 @@ namespace ComputerUse.Windows
                 throw new Failure("outside_window_scope", "the selected native node belongs to another window");
             if (depthLimit > 0 && root.Id == root.Window.RootNode &&
                 !query.ContainsKey("relationPage") && !query.ContainsKey("childrenPage"))
-                NativeAccessibleReference.RequestDocument(root.Window.Native, root.Element, request, until);
+                NativeAccessibleReference.RequestDocument(root.Window.Native, root.Element, request, until,
+                                                          refreshDetached: true);
             var followed = query.ContainsKey("followRelations")
                                ? Wire.Array(query["followRelations"]).Cast<string>().ToArray()
                                : new string[0];
@@ -1270,7 +1308,6 @@ namespace ComputerUse.Windows
             var primaryText = textFields.Where(f => f == "Text.DocumentRange" || f == "Text.Source").ToArray();
             Action<NodeRead, string[], bool> enrich = (row, names, relations) =>
             {
-                int before = Encoding.UTF8.GetByteCount(Wire.Json(row.Result));
                 double saved = until;
                 until = Math.Min(saved, Wire.Now + 350);
                 try
@@ -1310,7 +1347,7 @@ namespace ComputerUse.Windows
                     until = saved;
                 }
 
-                wireBytes += Encoding.UTF8.GetByteCount(Wire.Json(row.Result)) - before;
+                wireBytes += row.UpdateCharge();
             };
             while (pending.Count > 0 && nodes.Count < maximum || deferred.Count > 0)
             {
@@ -1381,7 +1418,8 @@ namespace ComputerUse.Windows
                         Status(error);
                     }
                 }
-                if (!NativeObservationTraversal.IncludesBody(node, strictWindow))
+                if (!NativeObservationTraversal.IncludesBody(node, strictWindow) ||
+                    (strictWindow && node != root && store.SeparatelyOwnedWindow(node, request)))
                 {
                     outside.Add(node.Id);
                     continue;
@@ -1395,7 +1433,7 @@ namespace ComputerUse.Windows
                 rowRead.Result = Wire.Obj("node", node.Id, "requestedFields", fields, "values", values, "fieldStatus",
                                           statuses, "actions", Actions(node.Element));
                 nodes.Add(rowRead.Result);
-                wireBytes += Encoding.UTF8.GetByteCount(Wire.Json(rowRead.Result));
+                wireBytes += rowRead.UpdateCharge();
                 readEdges(rowRead, ordinaryRelations);
                 if (textFields.Length != 0 || textRelations.Length != 0)
                     deferred.Add(rowRead);
@@ -1424,7 +1462,7 @@ namespace ComputerUse.Windows
                                            "certainty", "unknown", "state", "partial", "detail", detail));
                 }
             }
-            return NativeObservationGraph.Encode(
+            var observation = NativeObservationGraph.Encode(
                 session, root.Surface, Stamp(start), new[] { root.Id }, nodes, edges,
                 traversal.Unread(seen, notes, outside), notes,
                 properties, changeToken, nativeValues, rangeNodes.Values,
@@ -1436,6 +1474,9 @@ namespace ComputerUse.Windows
                 RetainOpaque, cachedFailures, outside,
                 query.ContainsKey("poolReadMetadata") && Wire.Bool(query, "poolReadMetadata"),
                 query.ContainsKey("poolProperties") && Wire.Bool(query, "poolProperties"));
+            return query.ContainsKey("observationBase")
+                ? workerRows.Encode(observation, request.NativeRequestId, Convert.ToInt64(query["observationBase"]))
+                : observation;
         }
 
         internal static object[] ApplicationRows(IEnumerable<NativeWindowRecord> windows, List<string> notes, bool windowSummary = false)
@@ -1691,6 +1732,9 @@ namespace ComputerUse.Windows
                                   : owner == IntPtr.Zero ? "none"
                                                          : "unknown",
                                   "modal", modal, "nativeWindow", true, "accessibility", node != null);
+                if (query.ContainsKey("settleVisualInput") && Wire.Bool(query, "settleVisualInput") &&
+                    Native.DetachedDocumentFrame(entry.Native.Handle))
+                    row["detachedDocument"] = true;
                 var menu = NativeRootProbe.MenuContent(entry.ObservedPopupRole,
                                                        parent == null ? null : parent.Native.Ref);
                 if (menu != null)
@@ -1733,8 +1777,17 @@ namespace ComputerUse.Windows
         public object Inspect(Dictionary<string, object> target, Dictionary<string, object> query, Request r)
         {
             request = r;
-            until = Math.Min(r.ObservationDeadline, Math.Min(r.Deadline, Wire.Now + 2500));
             string kind = Wire.Str(query, "kind");
+            // Capture used to wait *after* the list of windows was frozen.
+            // Share that input timestamp with the directory so a late popup
+            // gets its own HWND, identity and pixels. A later capture sees
+            // the same elapsed time and does not start another interval.
+            if (kind == "surfaces" && query.ContainsKey("settleVisualInput") && Wire.Bool(query, "settleVisualInput"))
+            {
+                Native.SettleRecentInput(r);
+                SettleDocument(query, r);
+            }
+            until = Math.Min(r.ObservationDeadline, Math.Min(r.Deadline, Wire.Now + 2500));
             if (kind == "nodes" && Wire.Now >= until)
                 throw new Failure("observation_unavailable",
                                   "the observation budget ended before root collection",

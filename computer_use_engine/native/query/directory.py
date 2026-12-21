@@ -178,13 +178,17 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
 
 
 def applications_query(selector=None, *, installation=None, capabilities=()):
-    """Resolve exact paths or retained installations on the driver host."""
+    """Pass exact paths, retained installations or a running identity hint after negotiation."""
     query = dict(kind="applications")
     if installation is not None:
         if "nativeApplicationPath" in capabilities or WINDOWS_APPLICATION_LOOKUP in capabilities:
             query["installation"] = installation
-    elif "nativeApplicationPath" in capabilities and selector is not None and selector.startswith("/"):
-        query["path"] = selector
+    elif selector is not None:
+        if selector.startswith("/"):
+            if "nativeApplicationPath" in capabilities:
+                query["path"] = selector
+        elif "nativeRunningApplicationHint" in capabilities:
+            query["runningHint"] = selector
     return query
 
 
@@ -255,6 +259,7 @@ class SurfaceReadProfile(Enum):
 
     ACCESSIBILITY = "accessibility"
     VISUAL = "visual"
+    RESPONSE = "response"
 
 
 def surfaces_query(application, *, profile=SurfaceReadProfile.ACCESSIBILITY, capabilities=(), root_window=None):
@@ -262,6 +267,12 @@ def surfaces_query(application, *, profile=SurfaceReadProfile.ACCESSIBILITY, cap
     if not isinstance(profile, SurfaceReadProfile):
         raise ValueError("A typed surface read profile is required")
     query = dict(kind="surfaces", application=application)
+    if profile is SurfaceReadProfile.RESPONSE:
+        if root_window is not None and "nativeResponseCatalogueV1" in capabilities:
+            # This window limits only the optional comparison. A strict
+            # catalogue root would hide new independent windows.
+            query.update(profile="response", responseWindow=root_window)
+        return query
     if root_window is not None:
         query["rootWindow"] = root_window
     if profile is SurfaceReadProfile.VISUAL:

@@ -12,6 +12,7 @@ from computer_use.interaction.query.instances.membership import interaction_cont
 from computer_use.interaction.query.instances.scope import member_target
 from computer_use.interaction.read.acquisition.components.support import (
     ObservationGap,
+    catalogue_options,
     collect_component,
     retain_expired_image_trees,
 )
@@ -26,13 +27,16 @@ from computer_use.interaction.read.acquisition.view_facts import (
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import window_binding
 from computer_use.pipeline.core import Control
+from computer_use.session.capture_options import window_visual_text
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
 from computer_use.session.surface_content import content_kind
 
+from .publication import retain_retired_read
 from .window_parts import ViewImages, WindowPart, _collection_gap
 
 if TYPE_CHECKING:
+    from computer_use.interaction.read.acquisition.model import AttachedTree
     from computer_use.interaction.records import UIHandle
     from computer_use.native.lifecycle import OperationLease
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
@@ -100,16 +104,18 @@ class WindowReader:
         if part.tree is None or not part.snapshots_numbered:
             return None
         for root in captured_metadata(part.tree).roots:
-            node = captured_node(part.tree, root, "role", "states", "actions")
-            states = field(node, "states")
-            if field(node, "role") not in ("text_field", "text_area") or field(states, "focused") is not True:
+            node = captured_node(part.tree, root, "role")
+            if field(node, "role") not in ("text_field", "text_area"):
                 continue
-            if field(states, "editable") is True or any(
-                field(action, "available") is True
-                and field(action, "kind") in ("replace_selection", "insert_text", "set_value")
-                for action in field(node, "actions") or ()
-            ):
+            if part.tree.capture.focused_editor(root):
                 break
+            # An uncertain editor cannot stand in for its host. A complete
+            # capture can still satisfy this member's own tree obligation.
+            if (
+                part.tree.roots == (part.target.node,) and not part.gaps
+                and not part.tree.capture.collection_issues() and part.tree.capture.complete_content(root)
+            ):
+                return part
         else:
             return None
         plan.focused_editor = (WindowIdentity.of(host), part.identity)
@@ -124,7 +130,7 @@ class WindowReader:
         component_budget_ms: int | None = None,
         fields: list[str] | None = None, max_depth: int | None = None, detail: Binding | None = None,
         window_visibility: bool = False, read: OperationLease[Binding] | None = None,
-        settle_result_rows: bool = False,
+        settle_result_rows: bool = False, attached_tree: AttachedTree | None = None,
     ) -> WindowPart:
         """Collect one confirmed window member of the interface scope.
 
@@ -138,16 +144,29 @@ class WindowReader:
         # pylint: disable-next=protected-access
         target = detail or member_target(ui._instance, item)
         if window_visibility:
-            async with controller.port.calls.open(
-                replace(target, node=None, capture=None), 30000, window_visibility=True,
-            ) as prepared:
-                return await self.member(
-                    ui, item, view, max_nodes=max_nodes, component_budget_ms=component_budget_ms,
-                    fields=fields, max_depth=max_depth, detail=detail, read=prepared,
-                    settle_result_rows=settle_result_rows,
-                )
+            part = None
+            try:
+                async with controller.port.calls.open(
+                    replace(target, node=None, capture=None), 30000, window_visibility=True,
+                    **catalogue_options(controller.port, view == "both" and component_budget_ms is None and detail is None),
+                ) as prepared:
+                    part = await self.member(
+                        ui, item, view, max_nodes=max_nodes, component_budget_ms=component_budget_ms,
+                        fields=fields, max_depth=max_depth, detail=detail, read=prepared,
+                        settle_result_rows=settle_result_rows,
+                    )
+                return part
+            except Exception as error:
+                # Only the enclosing lease can fail after the member returned.
+                # Never publish a current view or reuse a retired target.
+                if part is not None and part.tree is not None and controller.port.calls.retired:
+                    try:
+                        retain_retired_read(error, part.tree)
+                    except Exception:  # noqa: BLE001 - preserve the original cleanup failure
+                        error.add_note("Historical AX text could not be retained.")
+                raise
         # pylint: disable-next=protected-access
-        source_directory = ui._instance.directory
+        source_directory = attached_tree.directory if attached_tree is not None else ui._instance.directory
         tree = image = None
         snapshots_numbered = True
         gaps = []
@@ -163,9 +182,10 @@ class WindowReader:
         async def capture_image():
             nonlocal image
             try:
-                captured = await FixedWindowImagePipeline(
-                    controller.port, controller.reader.images, read=read,
-                ).arun(target)
+                with window_visual_text(tree):
+                    captured = await FixedWindowImagePipeline(
+                        controller.port, controller.reader.images, read=read,
+                    ).arun(target)
                 image = captured.image
                 if captured.gap is not None:
                     gaps.append(captured.gap)
@@ -190,7 +210,7 @@ class WindowReader:
                     controller.port.calls.limit(component_budget_ms)
                     if component_budget_ms is not None else nullcontext()
                 ):
-                    tree, gap = await collect_component(
+                    tree, gap = (attached_tree.tree, None) if attached_tree is not None else await collect_component(
                         controller.port, "tree",
                         lambda: controller.reader.reader.collect(
                             read, node=target.node, max_nodes=max_nodes,
@@ -201,6 +221,8 @@ class WindowReader:
                             fields=fields, max_depth=max_depth, **options,
                         ),
                     )
+                if attached_tree is not None:
+                    gaps.extend(attached_tree.gaps)
                 if gap:
                     gaps.append(gap)
                 if tree is not None:
@@ -235,8 +257,18 @@ class WindowReader:
                     gaps.append(_collection_gap("coverage", error))
         if view != "tree" and not image_first:
             await capture_image()
+        # A successful fixed capture validates the original process, window
+        # identity and geometry at delivery. It does not re-enumerate parents.
+        # Keep that evidence separate from the earlier application tree.
+        fixed = (
+            image is not None and source_directory.get("platform") == "macos"
+            and not image.scope_changed and image.target.capture is not None
+            and window_binding(image.target) == window_binding(target)
+            and image.member_scope(source_directory) is not None
+        )
         return WindowPart(
             target, tree, image, gaps=tuple(gaps), image_directory=source_directory if image is not None else None,
+            image_confirmed=True if fixed else None,
             snapshots_numbered=snapshots_numbered, local_detail=detail is not None,
             tree_directory=source_directory if tree is not None else None,
         )
@@ -269,7 +301,7 @@ async def window_images(controller, ui, request, batch, source, displayed_parts)
                     )
         except Exception as error:  # noqa: BLE001 - image composition must not discard independent text content
             collection_gaps.append(_collection_gap("image", error))
-    if screenshot is None and image_parts and related is None:
+    if screenshot is None and image_parts and (related is None or request.explicit_read):
         desktop, gap = await source.desktop_image(controller, directory, ui)
         if gap is not None:
             collection_gaps.append(gap)

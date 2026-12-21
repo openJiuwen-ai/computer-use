@@ -78,36 +78,53 @@ import ApplicationServices
         return unsafeDowncast(reported, to: AXUIElement.self)
     }
 
-    private static func localTextFocus(_ editor: AXUIElement, in root: AXUIElement) -> Bool {
+    static func localTextFocus(_ editor: AXUIElement, in root: AXUIElement) -> Bool {
         AXAccess.read(editor, kAXFocusedAttribute).value as? Bool == true
             && AXAccess.element(editor, kAXWindowAttribute).map { CFEqual($0, root) } == true
     }
 
     /// Hosted AppKit windows may publish a focused field only within their WebArea.
-    private static func windowFocusedText(in root: AXUIElement) throws -> AXUIElement? {
+    static func windowFocusedText(
+        in root: AXUIElement, documentSelection: ((AXUIElement) -> AXUIElement?)? = nil
+    ) throws -> AXUIElement? {
         let limit = 48
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.4
+        // Optional mark discovery is part of ordinary typing. Only inspect
+        // the host and a document's selection, never its entire page or cells.
+        let deadline = ProcessInfo.processInfo.systemUptime + (documentSelection == nil ? 0.4 : 0.045)
+        func read<T>(_ node: AXUIElement, _ query: () -> T?) throws -> T? {
+            guard documentSelection != nil else { return query() }
+            return try AXMessaging.read(node, until: deadline, query)
+        }
         var pending: [(AXUIElement, Int)] = [(root, 0)], visited: [AXUIElement] = []
         var focused: AXUIElement?
         while let (node, depth) = pending.popLast() {
             try RequestDiagnostics.checkCancellation()
             guard visited.count < limit, depth <= 12, ProcessInfo.processInfo.systemUptime < deadline,
-                let role = AXAccess.read(node, kAXRoleAttribute).value as? String
+                let role = try read(node, { AXAccess.read(node, kAXRoleAttribute).value as? String })
             else { return nil }
             if visited.contains(where: { CFEqual($0, node) }) { continue }
             visited.append(node)
             if !CFEqual(node, root), [kAXWindowRole, kAXSheetRole, kAXApplicationRole].contains(role) { continue }
-            if [kAXTextFieldRole, kAXTextAreaRole].contains(role) {
-                guard let fieldFocused = AXAccess.read(node, kAXFocusedAttribute).value as? Bool else { return nil }
-                if fieldFocused {
-                    guard focused == nil, AXAccess.element(node, kAXWindowAttribute).map({ CFEqual($0, root) }) == true
-                    else { return nil }
-                    focused = node
-                }
+            let field: AXUIElement
+            if role == "AXWebArea", let documentSelection {
+                guard let editor = documentSelection(node) else { continue }
+                field = editor
+            } else if [kAXTextFieldRole, kAXTextAreaRole].contains(role) {
+                field = node
+            } else {
+                if documentSelection != nil && [kAXCellRole, "AXPopover"].contains(role) { continue }
+                let room = limit - visited.count - pending.count
+                guard let children = try read(node, { boundedChildren(node, remaining: room) }) else { return nil }
+                pending.append(contentsOf: children.reversed().map { ($0, depth + 1) })
                 continue
             }
-            guard let children = boundedChildren(node, remaining: limit - visited.count - pending.count) else { return nil }
-            pending.append(contentsOf: children.reversed().map { ($0, depth + 1) })
+            guard let active = try read(field, { AXAccess.read(field, kAXFocusedAttribute).value as? Bool })
+            else { return nil }
+            if active {
+                guard focused == nil, let owner = try read(field, { AXAccess.element(field, kAXWindowAttribute) }),
+                    CFEqual(owner, root) else { return nil }
+                focused = field
+            }
         }
         return focused
     }
@@ -123,9 +140,8 @@ import ApplicationServices
         guard count >= 0, count <= remaining else { return nil }
         if count == 0 { return [] }
         var raw: CFArray?
-        guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &raw) == .success,
-            let children = raw as? [AXUIElement], children.count == count
+        guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &raw) == .success
         else { return nil }
-        return children
+        return AXAccess.completeElements(raw, count: count)
     }
 }

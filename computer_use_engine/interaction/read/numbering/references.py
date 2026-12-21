@@ -46,8 +46,17 @@ class DisplayReferences:
             return tuple(self._native.scoped_batch(surface, kind, tokens))
         return self.reference_batch((surface, kind, token) for token in tokens)
 
+    def existing_batch(self, surface: str | None, kind: str | None, tokens: tuple[str, ...]) -> dict[str, str] | None:
+        """Return the complete native mapping without allocating any missing identities."""
+        if self._native is None:
+            return None
+        aliases = self._native.existing_batch(surface, kind, tokens)
+        return None if aliases is None else dict(zip(tokens, aliases, strict=True))
 
-def read_references(session: str, platform: str | None) -> DisplayReferences:
+
+def read_references(session: str, platform: str | None, *, first: int = 0) -> DisplayReferences:
     """Select one alias owner for the entire driver session."""
+    if platform in ("android", "ios"):
+        return DisplayReferences(session, native=require_read_engine().NativeReadReferences(session, first))
     native = require_read_engine().NativeReadReferences(session) if platform in ("macos", "windows", "linux") else None
     return DisplayReferences(session, native=native)

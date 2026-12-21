@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Returned semantic scopes for name lookup within one host execution.
+"""Returned lookup and visual references within one host execution.
 
 These facts do not commit model-delivery, image or keyboard-input baselines.
 The host owns their bounded lifetime; copied async contexts share a cleared
@@ -27,12 +27,15 @@ class LookupContinuation:
 
 
 @contextmanager
-def lookup_continuation_scope():
+def lookup_continuation_scope(*, visual_coordinates=None):
     """Allow a host script to query observations already returned to that script."""
     scopes = WeakIdentityMap()
     token = _scopes.set(scopes)
     try:
-        yield
+        from .visual_continuation import visual_continuation_scope
+
+        with visual_continuation_scope(visual_coordinates):
+            yield
     finally:
         scopes.clear()
         _scopes.reset(token)

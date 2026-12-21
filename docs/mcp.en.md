@@ -153,6 +153,70 @@ For Windows directed keys and text, each entry in `impact["attempts"]` on a resu
 - Check `stop_reason` and any outstanding keys in `held`. If dispatch is partial or unknown, or `more_may_have_run` is true, read the original target first. Avoid resuming at a code unit offset, replaying the request or sending global input automatically.
 - Character delivery normally yields to takeover or cancellation at a Unicode grapheme boundary. A receiver change, timeout or disconnect can interrupt it sooner. Cancellation progress and operation cleanup are reported separately.
 
+### Multiple actions and delayed results
+
+Run known steps in order in one synchronous tool script. You can bind controls in advance
+or use a previously delivered number such as `app.element(21, window=win).click()`.
+Inputs run immediately. The SDK automatically shares the final observation across compatible
+edits, keys and clicks. It refreshes window and receiver information as needed.
+
+This example assumes that editing the destination cannot change the express option and that
+the user wants express delivery and one submission. `first` is the observation that supplied the numbers.
+
+```python
+dest, express, save = (app.element(i, window=win) for i in (12, 17, 21))
+toggle = express.state_in(first).toggle
+if toggle in ("on", "off"):
+    dest.type_text("Lake", replace=True)
+    if toggle == "off":
+        express.click()
+    result = save.click()
+    print(result.status)
+else:
+    print("Check the express option before editing")
+```
+
+`state_in` uses the original captured object. It makes no live query. An unreported or
+contradictory field is `None`. A mixed checkbox has `toggle="mixed"`. Selecting a different
+window or using a stale control cannot substitute another object's state. If an earlier step
+may affect the decision, use a fresh `express.read()` at that point.
+
+Use `result.status` for the receipt. For a decision that depends on a change, inspect
+`result.observation` before the next write, or request a fresh `app.read(window=win, view="both")`.
+The explicit read also supplies a compatible pending observation. A read after inspecting
+a result still refreshes the UI. Check a transient menu or dialog while it is open.
+
+Accessing `observation`, `observation_status`, `observation_error`, `window_lifecycle` or `choices`
+resolves a pending observation once. Earlier steps superseded before inspection retain their
+receipts with `observation=None` and `observation_status="not_requested"`.
+An error before the next input preserves the preceding action. A cancellation starts no new read.
+
+The SDK completes pending observations before the script ends or its Computer closes.
+Key release and foreground restoration stay within the original action. Independent scripts
+have separate observation scopes. Standalone Python SDK calls complete their observations
+synchronously before returning.
+
+For a delayed status, compare the previous value with a unique new fact. A stable status
+element can wait for a case-sensitive literal with
+`status.read(until_text=expected, timeout_ms=1800)`. A wait shares one budget across
+samples (default 2000 ms, valid range 1 to 30000 ms). Omit the cursor. Only the last
+observation is published. It can still show the old value. Check the returned text,
+including the source and meaning of the match. For example, `Saved #1` also matches
+an old `Saved #19`. If the status always ends with a period, include it in `Saved #1.`
+and verify that the match belongs to the current order's status. A failed read or
+cancellation can still raise. Keep the original receipt and avoid repeating an uncertain submission.
+Long text may appear as excerpts. To check a missing match, inspect the captured facts with
+`observation.read_details(element=ref)`. To read current text, start with `element.read_text()`
+and continue with `element.read_text(cursor=page.next)` when the page has a next cursor.
+While waiting, the SDK tries to keep an excerpt containing the literal in the requested subtree.
+Separate related branches may appear in the observation without ending the wait. Verify the control
+number, field and complete message. Generated roles, labels and excerpt markers also appear in
+displayed text and cannot prove task completion on their own. Uncollected text remains unknown.
+If the app replaces the message on every save, bind the stable status region that
+contains it and read that subtree. If the region itself disappears, recheck the
+original window. A previous reference still identifies the original object.
+See [execution progress](design/execution-progress.md) for recovery after an interruption.
+
 ### Python SDK
 
 Save this example as `list_apps.py` and run it with `uv run --python 3.12 --no-sync python list_apps.py`.
@@ -215,8 +279,8 @@ below the content and the vertical ruler to its right. The full screenshot has t
 every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
 To correct the aim, use `p = p.at((x, y))` and call `p.preview()` again. The corrected point stays on the original
 screenshot even after a new read of the same window.
-Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
-the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+To inspect the preview before deciding, end the call and use `app.click(at=p)` in the next one.
+A click issued in the same script runs before you see the preview. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
 In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
 
 ![Queue screenshot with full-canvas rulers](assets/screenshot-point-rulers.png)

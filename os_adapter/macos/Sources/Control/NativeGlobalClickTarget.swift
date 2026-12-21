@@ -68,7 +68,10 @@ import ApplicationServices
         var at = initial
         var hit = exposure(at: at)
         if !regularWindow, hit == .target { return at }
+        var recovery: ForegroundActivation.Recovery?
+        defer { recovery?.stop() }
         if !target.isForeground {
+            if regularWindow { recovery = .watchingPrevious(for: application) }
             _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: receipt.recordCleanupUnknown,
                                                        stage: .preparation)
             receipt.recordPreparation("request target application foreground")
@@ -104,7 +107,9 @@ import ApplicationServices
                 }
             }
         }
-        let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.9)
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = min(RequestDiagnostics.deadline ?? .infinity, started + 0.9)
+        lazy var applicationAX = AXUIElementCreateApplication(application.processIdentifier)
         while true {
             try check()
             let foreground = target.isForeground
@@ -112,7 +117,18 @@ import ApplicationServices
             if ProcessInfo.processInfo.systemUptime >= deadline {
                 throw DriverError(hit.failure, code: .inputUnavailable)
             }
-            try await Task.sleep(for: .milliseconds(12))
+            if try recovery?.prepareForeground(
+                started: started, deadline: deadline, application: applicationAX, window: window,
+                validate: {
+                    try check()
+                    try target.validate(input: true)
+                    _ = try point()
+                    try check()
+                }, record: {
+                    receipt.recordPreparation("request target application foreground through accessibility")
+                }) != true {
+                try await Task.sleep(for: .milliseconds(12))
+            }
             at = try point()
             hit = exposure(at: at)
         }

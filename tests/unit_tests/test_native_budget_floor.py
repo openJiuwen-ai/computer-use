@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import runpy
 import os
 import subprocess
 import sys
@@ -13,7 +14,16 @@ import pytest
 
 from computer_use.client.computer import Computer
 from computer_use.native import lifecycle as lifecycle_module
-from computer_use.native.lifecycle import CallLifecycle, NativeClaimDeadline
+
+
+def _configured_lifecycle(monkeypatch, floor=None):
+    if floor is None:
+        monkeypatch.delenv("COMPUTER_USE_MIN_CALL_MS", raising=False)
+    else:
+        monkeypatch.setenv("COMPUTER_USE_MIN_CALL_MS", str(floor))
+    # A global reload changes NativeClaimDeadline's identity for consumers
+    # that already imported it. Run the environment probe in its own namespace.
+    return runpy.run_path(lifecycle_module.__file__)
 
 
 class PortStub:
@@ -32,16 +42,22 @@ class PortStub:
 
 
 def test_call_below_floor_is_refused_without_retiring(monkeypatch):
-    monkeypatch.setattr(lifecycle_module, "MIN_CALL_MS", 1500)
+    lifecycle = _configured_lifecycle(monkeypatch, 1500)
 
     async def scenario():
-        calls = CallLifecycle(PortStub())
-        with pytest.raises(NativeClaimDeadline, match="floor"):
+        calls = lifecycle["CallLifecycle"](PortStub())
+        with pytest.raises(lifecycle["NativeClaimDeadline"]) as caught:
             with calls.claim(400) as remaining:
                 remaining()
-        assert calls.retired is False
+        return calls, str(caught.value)
 
-    asyncio.run(scenario())
+    calls, message = asyncio.run(scenario())
+    assert "floor" in message
+    assert calls.retired is False
+
+
+def test_floor_is_off_by_default(monkeypatch):
+    assert _configured_lifecycle(monkeypatch)["MIN_CALL_MS"] == 0
 
 
 @pytest.mark.parametrize("floor", [None, 1500])

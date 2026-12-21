@@ -571,8 +571,8 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             process_post = effect.transport == "process" and effect.mechanism == "CGEvent.postToPid"
             if mouse_input and process_post and effect.state == "invoked":
                 receipt["detail"] += (
-                    " A control that reads the session-wide button state may see the left button up during "
-                    "this window-directed drag. Check whether the control moved."
+                    " The session-wide button state can remain up during a directed drag."
+                    " Native drag tracking may end before release. Verify the drop target."
                 )
                 break
     if step.context is not None:

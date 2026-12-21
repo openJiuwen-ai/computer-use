@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .executors import (
+    CodeOutcome,
     CodeRunner,
+    ObservationOutput,
     PathArgumentError,
     execute_api,
     execute_cli,
@@ -58,6 +60,57 @@ class RouterConfig:
     weights: ScoreWeights = field(default_factory=ScoreWeights)
     priors: MetricPriors = field(default_factory=MetricPriors)
     global_input_allowed: bool = True  # mirrors AgentConfig.allow_global_input
+
+
+@dataclass
+class _PlanNotices:
+    recovered: list[str] = field(default_factory=list)
+    captures: dict[int, str] = field(default_factory=dict)
+    worker: tuple[str, int] | None = None
+
+    def record(self, script: CodeOutcome | None):
+        # A replacement worker may reuse an identical variable for a
+        # different capture. A lost response cannot confirm the old binding.
+        worker = script.worker if script else None
+        if self.captures and self.worker != worker:
+            self.captures.clear()
+            self.recovered.append("\nDo not use earlier capture variables after a reset or lost connection.")
+        self.worker = worker
+        if script and worker is not None:
+            self.captures.update(script.captures)
+            if script.observation:
+                self.captures.update(script.observation.captures)
+            if script.capture_floor:
+                self.captures = {n: note for n, note in self.captures.items() if n >= script.capture_floor}
+
+    def summary(self, stopped: bool):
+        notes = [] if stopped else list(self.captures.values())
+        if len(notes) > 4:
+            notes[2:-2] = [f"\n{len(notes) - 4} additional capture notices omitted."]
+        return "".join(self.recovered + notes)
+
+
+@dataclass(frozen=True)
+class _Verification:
+    verdict: Verdict
+    detail: str
+    user_stopped: bool = False
+    recovery: str = ""
+    observation: str = ""
+
+    @classmethod
+    def stopped(cls, script, *, observing=False):
+        # A cancelled verification cannot change a completed dispatch into
+        # a cancelled action. It still stops this route and later subtasks.
+        subject = "the confirmation read" if observing else "this execution"
+        if script.stop == "recovered":
+            if observing and script.recovery:
+                return cls(Verdict.UNKNOWN, script.recovery.lstrip(), True)
+            subject = "an earlier execution"
+        recovery = script.recovery if observing else ""
+        if observing and script.stop == "current" and script.diagnostic:
+            recovery = "\n" + script.diagnostic + recovery
+        return cls(Verdict.UNKNOWN, f"The user stopped {subject}. Do not continue.", True, recovery)
 
 
 class Router:
@@ -132,16 +185,27 @@ class Router:
         )
 
     async def execute_plan(self, plan: RoutePlan, arguments: dict | None = None) -> RouteResult:
+        # A successful confirmation may carry a lost reply. A later subtask
+        # replaces the summary, so attach these notices once to the whole plan.
+        notices = _PlanNotices()
+        result = await self._execute_plan(plan, arguments, notices)
+        suffix = notices.summary(result.user_stopped)
+        return replace(result, summary=result.summary + suffix) if suffix else result
+
+    async def _execute_plan(self, plan: RoutePlan, arguments: dict | None, notices: _PlanNotices) -> RouteResult:
         if plan.decision == "refuse":
             return RouteResult(plan=plan, success=False, summary=plan.reason or "refused")
         if plan.decision == "decompose":
             executions: list[RouteExecution] = []
             for subtask in plan.subtasks:
-                result = await self.execute_plan(subtask.plan, arguments)
+                result = await self._execute_plan(subtask.plan, arguments, notices)
                 executions.extend(result.executions)
                 if result.success is not True:
                     summary = f"subtask {subtask.index} ({subtask.goal}) did not succeed: {result.summary}"
-                    return RouteResult(plan=plan, executions=tuple(executions), success=result.success, summary=summary)
+                    return RouteResult(
+                        plan=plan, executions=tuple(executions), success=result.success, summary=summary,
+                        user_stopped=result.user_stopped,
+                    )
             return RouteResult(plan=plan, executions=tuple(executions), success=True, summary="all subtasks succeeded")
         chosen = plan.chosen
         if chosen is None:
@@ -154,9 +218,10 @@ class Router:
             )
         validation_error = False
         try:
-            execution = await self._dispatch(chosen.path, arguments or {})
+            execution, script = await self._dispatch(chosen.path, arguments or {})
         except PathArgumentError as error:
             validation_error = True
+            script = None
             execution = RouteExecution(
                 path_id=chosen.path.id,
                 status=ExecutionStatus.FAILED,
@@ -164,16 +229,25 @@ class Router:
                 latency_s=0.0,
                 error=str(error),
             )
-        verdict, verdict_detail = await self._verify(chosen.path, execution, arguments or {})
-        success, verdict = _outcome_success(execution.status, verdict, validation_error)
-        execution = RouteExecution(
-            **{**execution.__dict__, "verdict": verdict, "detail": f"{execution.detail} {verdict_detail}".strip()}
+        if script is not None or (chosen.path.sdk and execution.status is ExecutionStatus.EFFECT_UNKNOWN):
+            notices.record(script)
+        check = await self._verify(chosen.path, execution, arguments or {}, script, notices)
+        unsent = script is not None and script.dispatched is False
+        if check.user_stopped or unsent:
+            success, verdict = None, Verdict.UNKNOWN
+        else:
+            success, verdict = _outcome_success(execution.status, check.verdict, validation_error)
+        execution = replace(
+            execution, verdict=verdict, detail=f"{execution.detail} {check.detail}".strip(), observation=check.observation
         )
         failure = None
-        if validation_error:
+        if check.user_stopped:
+            failure = FailureClass.CANCELLED
+        elif validation_error:
             failure = FailureClass.VALIDATION
         elif success is False:
-            failure = FailureClass.VERIFICATION if verdict is Verdict.FAIL else FailureClass.EXECUTION
+            mismatch = verdict is Verdict.FAIL and (script is None or script.success)
+            failure = FailureClass.VERIFICATION if mismatch else FailureClass.EXECUTION
         self.store.record(
             OutcomeRecord(
                 path_id=chosen.path.id,
@@ -186,8 +260,12 @@ class Router:
             ),
             chosen.path.kind,
         )
-        summary = _summarize(execution, success)
-        return RouteResult(plan=plan, executions=(execution,), success=success, summary=summary)
+        summary = check.detail if check.user_stopped or unsent else _summarize(execution, success, check.detail)
+        if check.recovery:
+            notices.recovered.append(check.recovery)
+        return RouteResult(
+            plan=plan, executions=(execution,), success=success, summary=summary, user_stopped=check.user_stopped,
+        )
 
     async def route(
         self,
@@ -328,29 +406,58 @@ class Router:
                 return False, "destructive path denied by confirmation"
         return True, ""
 
-    async def _verify(self, path: TaskPath, execution: RouteExecution, arguments: dict) -> tuple[Verdict, str]:
+    async def _verify(
+        self, path: TaskPath, execution: RouteExecution, arguments: dict, script: CodeOutcome | None,
+        notices: _PlanNotices,
+    ) -> _Verification:
+        if script is not None and script.stop:
+            return _Verification.stopped(script)
+        if script is not None and (script.effect_unknown or script.dispatched is not True):
+            # A match in a partial reply may describe only the first action.
+            return _Verification(Verdict.UNKNOWN, execution.error)
         spec = path.verify
-        if spec is None or spec.kind != "gui_observe":
-            return await verify(spec, _evidence(execution))
-        return await self._verify_gui_observe(spec, execution, arguments)
+        if spec is not None and spec.kind == "gui_observe":
+            return await self._verify_gui_observe(spec, execution, arguments, notices)
+        if script is not None:
+            if not script.success and spec is not None and spec.kind in ("output_contains", "output_regex", "json_field"):
+                # A diagnostic or a print before failure cannot satisfy the
+                # output contract of the failed script.
+                return _Verification(Verdict.FAIL, "script failed before producing a successful result")
+            # An excerpt can manufacture an end-of-input regex match or
+            # change JSON validity. Only the delivered script has those facts.
+            evidence = {"output": script.output, "receipts": list(script.receipts)}
+        else:
+            evidence = _evidence(execution)
+        return _Verification(*await verify(spec, evidence))
 
     async def _verify_gui_observe(
-        self, spec: VerifySpec, execution: RouteExecution, arguments: dict
-    ) -> tuple[Verdict, str]:
+        self, spec: VerifySpec, execution: RouteExecution, arguments: dict, notices: _PlanNotices
+    ) -> _Verification:
         blocked = _gui_observe_block(spec, execution, self._run_code is not None)
         if blocked is not None:
-            return Verdict.UNKNOWN, blocked
+            return _Verification(Verdict.UNKNOWN, blocked)
         try:
             code = substitute(spec.field, arguments)
         except PathArgumentError as error:
-            return Verdict.UNKNOWN, f"gui_observe argument error: {error}"
+            return _Verification(Verdict.UNKNOWN, f"gui_observe argument error: {error}")
         try:
             outcome = await self._run_code(code)
         except Exception as error:  # pylint: disable=broad-exception-caught  # transport failure: no evidence either way
-            return Verdict.UNKNOWN, f"gui_observe read unavailable: {error}"
-        if not outcome.success:
-            return Verdict.UNKNOWN, f"gui_observe read failed: {outcome.output[:200]}"
-        return _observation_verdict(spec, outcome.output)
+            notices.record(None)
+            return _Verification(Verdict.UNKNOWN, f"gui_observe read unavailable: {error}")
+        notices.record(outcome)
+        if outcome.stop:
+            return _Verification.stopped(outcome, observing=True)
+        if outcome.success:
+            verdict, detail = _observation_verdict(spec, outcome)
+        else:
+            # An earlier tree can still be useful, but cannot confirm a failed script.
+            verdict, detail = Verdict.UNKNOWN, "gui_observe read failed"
+            if outcome.diagnostic:
+                detail += f": {outcome.diagnostic}"
+        match = str(spec.expect) if verdict is Verdict.PASS else ""
+        excerpt = _confirmation_excerpt(outcome.observation, match) if outcome.observation else ""
+        return _Verification(verdict, detail, recovery=outcome.recovery, observation=excerpt)
 
     async def _fallback_unproven(self, fallback: RouteCandidate) -> bool:
         attempts = self.store.snapshot(fallback.path.id, fallback.path.kind).attempts
@@ -359,11 +466,11 @@ class Router:
             and fallback.breakdown.get("success", 1.0) < self.config.policy.refuse_floor
         )
 
-    async def _dispatch(self, path: TaskPath, arguments: dict) -> RouteExecution:
+    async def _dispatch(self, path: TaskPath, arguments: dict) -> tuple[RouteExecution, CodeOutcome | None]:
         if path.api is not None:
-            return await execute_api(path, arguments)
+            return await execute_api(path, arguments), None
         if path.cli is not None:
-            return await execute_cli(path, arguments)
+            return await execute_cli(path, arguments), None
         if self._run_code is None:
             return RouteExecution(
                 path_id=path.id,
@@ -371,7 +478,7 @@ class Router:
                 dispatched=False,
                 latency_s=0.0,
                 error="no code runner available for sdk/gui path",
-            )
+            ), None
         return await execute_sdk(path, arguments, self._run_code)
 
 
@@ -406,25 +513,66 @@ def _gui_observe_block(spec: VerifySpec, execution: RouteExecution, has_runner: 
         return f"execution {execution.status.value}; target state not re-read"
     if not has_runner:
         return "gui_observe verifier needs a code runner"
-    if not spec.field:
+    if not isinstance(spec.field, str) or not spec.field:
         return "gui_observe verifier needs observation code in 'field'"
     return None
 
 
-def _observation_verdict(spec: VerifySpec, output: str) -> tuple[Verdict, str]:
+def _observation_verdict(spec: VerifySpec, outcome: CodeOutcome) -> tuple[Verdict, str]:
     if not str(spec.expect):
         return Verdict.PASS, "observation completed"
-    if str(spec.expect) in output:
+    observation = outcome.observation
+    evidence = observation.searchable if observation else ((None, outcome.output),)
+    if any(str(spec.expect) in text for _, text in evidence):
         return Verdict.PASS, f"observation contains {spec.expect!r}"
+    if observation and observation.incomplete:
+        if observation.captures:
+            return Verdict.UNKNOWN, "deferred confirmation. Inspect the retained read before retrying."
+        return Verdict.UNKNOWN, "incomplete confirmation. Read the same target with full=True before retrying."
+    if observation and str(spec.expect) in outcome.output:
+        return Verdict.UNKNOWN, "only tool metadata or a block boundary matched. Check the target value directly."
     return Verdict.FAIL, f"observation missing {spec.expect!r}"
 
 
-def _summarize(execution: RouteExecution, success: bool | None) -> str:
-    if success is None:
-        return f"{execution.path_id}: effect unknown ({execution.error or 'no response'})"
+def _confirmation_excerpt(observation: ObservationOutput, needle: str) -> str:
+    # Once the worker has delivered a change, the next read can be unchanged.
+    # Show that change now, without displacing the original action receipts.
+    blocks = observation.blocks
+    if not blocks:
+        return ""
+    body, fragment = next(
+        ((block, part) for block, part in reversed(observation.searchable) if block and needle and needle in part),
+        (None, ""),
+    )
+    note = ""
+    if needle and body is None:
+        # A focused print may have checked the same capture's full SDK text.
+        # Preserve its actual match without copying unrelated script output.
+        sample = repr(needle)
+        if len(sample) > 180:
+            sample = sample[:179] + "…"
+        note = f"[Script output matched {sample}.]\n"
+    text = "\n\n".join(blocks)
+    if len(note) + len(text) <= 1500:
+        return note + text
+    note += "[Observation excerpt. Read the same target with full=True for omitted context.]\n"
+    body = body or blocks[-1]
+    room = 1500 - len(note)
+    offset = body.find(fragment) + fragment.find(needle)
+    if offset + len(needle) <= room or offset < 0:
+        return note + body[:room]
+    head = body[:180] + "\n…\n"
+    start = max(0, offset - min(100, max(0, room - len(head) - len(needle))))
+    return note + head + body[start:start + room - len(head)]
+
+
+def _summarize(execution: RouteExecution, success: bool | None, verdict_detail: str) -> str:
     if success:
         return f"{execution.path_id}: success in {execution.latency_s:.1f}s"
-    return f"{execution.path_id}: failed ({execution.error or execution.detail})"
+    detail = execution.error or (verdict_detail[:360] + "…" if len(verdict_detail) > 360 else verdict_detail)
+    if success is None:
+        return f"{execution.path_id}: effect unknown ({detail or 'no response'})"
+    return f"{execution.path_id}: failed ({detail})"
 
 
 async def _maybe_await(value):

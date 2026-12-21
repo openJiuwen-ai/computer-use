@@ -10,12 +10,14 @@ enum NativeInputUnit: Equatable {
     case selection(NativeSelectionContract)
     case textValue(NativeElementControl.TextValueContract)
     case selectedText(NativeSelectedTextUnit.Contract)
+    case documentText(NativeDocumentTextEdit.Contract)
     case receiverContext(NativeReceiverPreparation.Contract)
     case cellSelection(NativeCellSelectionPreparation.Contract)
     case pointerFocus(NativePointerFocusUnit.TargetKind)
     case keyboard(
         NativeKeyboardIntent.Kind, NativeReplacementUnit.Selection? = nil,
         NativeKeyboardInterpreterEvidence.Policy = .existing)
+    case windowPointKey
     case presentedMenuKey(NativePresentedMenu.Proof)
     case applicationCommand(NativeApplicationKeyboardUnit.Command)
     case pointer(NativePointerIntent.Kind)
@@ -42,9 +44,10 @@ enum NativeInputUnit: Equatable {
             if let description { action["description"] = description }
             wire["action"] = action
         case .textValue(let contract): wire["unit"] = contract.unit
+        case .documentText: wire["unit"] = "native_text_edit"
         case .selectedText(let contract):
             wire["unit"] = "native_text_edit"
-            wire["channel"] = contract.webKitRange == nil ? "editor" : "object"
+            if contract.webKitRange == nil || contract.webKitRange?.markedField != nil { wire["channel"] = "editor" }
         case .receiverContext, .cellSelection:
             wire["unit"] = "prepare_receiver"
             wire["channel"] = "editor"
@@ -58,7 +61,7 @@ enum NativeInputUnit: Equatable {
             if kind == .replace, replacement == .structuredScalarShortcut, supported, readiness.ready {
                 wire["keyboardEditing"] = kind.rawValue
             }
-        case .applicationCommand, .presentedMenuKey:
+        case .applicationCommand, .presentedMenuKey, .windowPointKey:
             wire["unit"] = "key_sequence"
             wire["channel"] = "keyboard"
         case .pointer:
@@ -74,13 +77,14 @@ enum NativeInputUnit: Equatable {
     private var preparationImpact: [String: String] {
         var value = ["mouse": "no", "keyboard": "no", "activation": "no", "clipboard": "no"]
         switch self {
-        case .textValue, .selection, .cellSelection, .scroll, .launch, .applicationCommand, .presentedMenuKey: break
+        case .textValue, .documentText, .selection, .cellSelection, .scroll, .launch, .applicationCommand, .presentedMenuKey: break
         case .selectedText(let contract):
             if contract.webKitRange == nil, contract.chromiumRange == nil { value["activation"] = "yes" }
         case .receiverContext:
             value["activation"] = "yes"
         case .action, .menuAction:
             value["activation"] = "unknown"
+        case .windowPointKey: value["mouse"] = "yes"
         case .pointerFocus, .pointer:
             value["mouse"] = "yes"
             value["activation"] = "yes"

@@ -6,7 +6,25 @@ use super::{
     units, value_units, Background, BlockId, Classified, GroupError, GroupKind, GroupOverview, NodeId, Result,
     Value, WindowContext,
 };
-use crate::render::atoms::Format;
+use crate::{geometric::GeometricPlan, render::atoms::Format};
+
+const MIN_MEMBERS: usize = 12;
+
+fn confirmed(context: &WindowContext) -> bool {
+    context.scope_confirmed && !context.confirmed_blockers.is_empty() && !context.current && context.modal != Some(true)
+}
+
+pub(crate) fn needs_background_records(interface: &GeometricPlan, window: Option<&WindowContext>) -> bool {
+    // Layout assigns each target to exactly one block. A root's own sources
+    // cannot be members of its overview. For multiple roots this upper bound
+    // deliberately allows extra records until the exact child ranges exist.
+    window.is_some_and(confirmed) && interface.roots.iter().any(|&id| {
+        interface.block(id).is_some_and(|root| {
+            root.primary_ref.is_some() && !root.children.is_empty()
+                && interface.target_refs.len().saturating_sub(root.source_refs.len()) >= MIN_MEMBERS
+        })
+    })
+}
 
 pub(super) fn notices(classified: &Classified<'_, '_>, refs: &[NodeId], context: &WindowContext) -> Result<Background> {
     let request = classified.request;
@@ -61,8 +79,7 @@ pub(super) fn candidate(
     classified: &Classified<'_, '_>, parent: BlockId, prefix: usize,
 ) -> Result<(Option<GroupOverview>, &'static str)> {
     let request = classified.request;
-    let Some(context) = request.window.filter(|context|
-        context.scope_confirmed && !context.confirmed_blockers.is_empty() && !context.current && context.modal != Some(true))
+    let Some(context) = request.window.filter(|context| confirmed(context))
         else { return Ok((None, "background-requires-fixed-scope-and-confirmed-blocking")); };
     let root = request.interface.block(parent).ok_or(GroupError::MissingBlock(parent))?;
     let Some(reference) = root.primary_ref.filter(|_| !root.children.is_empty())
@@ -75,8 +92,11 @@ pub(super) fn candidate(
         return Ok((None, "background-root-is-not-its-bound-native-window"));
     }
     let refs = classified.refs(&root.children)?;
+    if refs.len() < MIN_MEMBERS {
+        return Ok((None, "background-too-small-or-source-unavailable"));
+    }
     let recovery = classified.recovery(&refs)?;
-    if refs.len() < 12 || recovery.iter().any(|id| classified.native(*id).is_none()) {
+    if recovery.iter().any(|id| classified.native(*id).is_none()) {
         return Ok((None, "background-too-small-or-source-unavailable"));
     }
     let entries = capture_entries(classified, &refs)?;

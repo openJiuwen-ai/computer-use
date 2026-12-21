@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,6 +21,16 @@ class ForegroundReturnReceipt:
     preparation: tuple[str, ...]
     cleanup: Cleanup
 
+    @property
+    def unchanged(self) -> bool:
+        """Only an uneventful release can leave a receiver sample usable."""
+        impact = self.impact
+        return (
+            impact is not None and self.cleanup == "complete" and not self.preparation
+            and impact.coverage == "complete" and not impact.effects and not impact.omitted_effects
+            and impact.foreground_changed == "no" and impact.foreground_restoration in ("notNeeded", "notUsed")
+        )
+
 
 @dataclass
 class ForegroundReturn:
@@ -27,14 +38,18 @@ class ForegroundReturn:
     operation: str | None = None
     session: tuple[int, str] | None = None
     receipt: dict | None = None
+    deadline: float | None = None
     separate_cleanup: bool = False
 
     async def finish(self):
         port = self.port
         if port.calls.retired or self.session != port.connection.session_identity:
             raise RuntimeError("The foreground return belongs to an unavailable native session")
-        # The enclosing public call's original limit also covers this phase.
-        with port.connection.retain_session(self.session), port.calls.claim(30000) as remaining:
+        # A transferred click outlives the initiating claim, never its deadline.
+        timeout = 30000 if self.deadline is None else int((self.deadline - monotonic()) * 1000)
+        if timeout < 1:
+            raise TimeoutError("The original foreground return budget expired")
+        with port.connection.retain_session(self.session), port.calls.claim(timeout) as remaining:
             return await port.finish_foreground_return(self.operation, remaining())
 
 

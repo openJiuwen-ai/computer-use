@@ -21,19 +21,25 @@ namespace ComputerUse.Windows
     internal static class NativeReadChildRoutes
     {
         internal static NativeReadChildRoute<T> Inspect<T>(Func<T> firstChild, Func<T[]> cachedChildren,
-                                                          Action<Exception> failedFirst, Action<Exception> failedCache)
+                                                          Action<Exception> failedFirst, Action<Exception> failedCache,
+                                                          bool preferSnapshot = false)
             where T : class
         {
             // Most controls are leaves. A successful Raw View query that has
             // no first child is already a complete empty relation; building a
             // full child-property cache and then asking this same question
             // again adds no evidence. Non-leaves still use one batched cache.
-            try
+            // Last time's positive shape changes only the order of fresh
+            // queries. An empty/failed batch still needs a live walker.
+            if (!preferSnapshot)
             {
-                if (firstChild() == null)
-                    return new NativeReadChildRoute<T>(false);
+                try
+                {
+                    if (firstChild() == null)
+                        return new NativeReadChildRoute<T>(false);
+                }
+                catch (Exception error) { failedFirst(error); }
             }
-            catch (Exception error) { failedFirst(error); }
             T[] cached = null;
             bool cacheSucceeded = false;
             try

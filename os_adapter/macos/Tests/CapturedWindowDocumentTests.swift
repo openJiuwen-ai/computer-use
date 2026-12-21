@@ -24,6 +24,8 @@ final class CapturedWindowDocumentTests: XCTestCase {
         var result: AXRead<String> = .value("file:///A")
         var next: AXRead<String>?
         var reads = 0
+        var windowReads = 0
+        var onWindowRead: ((Int) -> Void)?
         var cancelOnRead = false
         lazy var identity = CapturedWindowIdentity(readDocument: { [unowned self] window, _ in
             XCTAssertTrue(CFEqual(window, self.target))
@@ -36,9 +38,146 @@ final class CapturedWindowDocumentTests: XCTestCase {
             return self.result
         }, windowInfo: { [unowned self] id in
             XCTAssertEqual(id, self.mapping.id)
+            self.windowReads += 1
+            self.onWindowRead?(self.windowReads)
             return self.row
         })
         lazy var screen = WindowCapture(observation: identity)
+    }
+
+    func testCapturedClickUsesOperationGuardBetweenTranslationAndReadiness() async throws {
+        enum Stop: Error { case cancelled }
+        let cases: [(String, [String: Any])] = [
+            ("click", ["x": 24, "y": 36, "button": "left", "count": 1]),
+            ("scroll", ["x": 24, "y": 36, "direction": "down", "pages": 0.25]),
+            ("drag", ["fromX": 24, "fromY": 36, "toX": 96, "toY": 36]),
+        ]
+        for (kind, parameters) in cases {
+            let fixture = Fixture()
+            try fixture.identity.beginCapture(fixture.target)
+            let entry = NativeCapture.Entry(
+                binding: ["capture": "original"], surface: .init(
+                    owner: .current, window: "window", scope: "scope", parent: nil, element: fixture.target, native: nil),
+                screen: fixture.screen, mapping: fixture.mapping, windowAttributes: [:])
+            let unit = NativePointerUnit(capture: .init(entry: entry, mapping: fixture.mapping, blocked: []))
+            let intent = try NativePointerIntent(
+                unit: "pointer_sequence", kind: kind, parameters: parameters, foreground: false)
+            var stages = [String]()
+            fixture.onWindowRead = { _ in stages.append("translation") }
+            do {
+                try await unit.deliver(intent, check: {
+                    stages.append("scope")
+                    if fixture.windowReads > 0 { throw Stop.cancelled }
+                }, guardOperation: {
+                    stages.append("guard")
+                    throw Stop.cancelled
+                }, onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() })
+                XCTFail("a cancelled query must not post")
+            } catch Stop.cancelled {}
+            XCTAssertEqual(stages, ["scope", "translation", kind == "drag" ? "scope" : "guard"], kind)
+        }
+    }
+
+    func testElementPointChecksCancellationAfterSelectionWithOrWithoutAPositionRefresh() async throws {
+        enum Stop: Error { case cancelled }
+        let fixture = Fixture()
+        let unit = NativePointerUnit(application: .current, window: fixture.mapping)
+        let click = try NativePointerIntent(
+            unit: "pointer_sequence", kind: "click", parameters: [:], foreground: false, element: true)
+        let refresh: () throws -> NativeElementPointerUnit.Geometry = {
+            XCTFail()
+            throw Stop.cancelled
+        }
+        for point in [NativePointerUnit.ElementPoint(refresh: refresh), .init(refresh: nil)] {
+            var stages = [String]()
+            do {
+                try await unit.deliver(
+                    click, from: .zero, to: nil, viewport: fixture.mapping.frame.size,
+                    check: {
+                        stages.append("scope")
+                        throw Stop.cancelled
+                    },
+                    guardOperation: {
+                        stages.append("guard")
+                        throw Stop.cancelled
+                    }, onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() },
+                    elementPoint: point)
+                XCTFail("a cancelled query must not post")
+            } catch Stop.cancelled {}
+            XCTAssertEqual(stages, ["guard"])
+        }
+    }
+
+    func testSuppliedGeometryAloneDoesNotProveTheOriginalScopeWasChecked() async throws {
+        enum Stop: Error { case cancelled }
+        let fixture = Fixture()
+        let unit = NativePointerUnit(application: .current, window: fixture.mapping)
+        let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: ["x": 24, "y": 36],
+                                            foreground: false)
+        var stages = [String]()
+        do {
+            try await unit.deliver(
+                click, from: .zero, to: nil, viewport: fixture.mapping.frame.size,
+                check: { stages.append("scope"); throw Stop.cancelled },
+                guardOperation: { stages.append("guard"); throw Stop.cancelled },
+                captureGeometry: { _, _ in XCTFail(); throw Stop.cancelled },
+                onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() })
+            XCTFail("a cancelled query must not post")
+        } catch Stop.cancelled {}
+        XCTAssertEqual(stages, ["scope"])
+    }
+
+    func testCaptureScopeOnlySpansTranslationAndReadyAddressedClickQuery() throws {
+        enum Mode: CaseIterable {
+            case single, right, double, wheel, prepared, unavailable, content, blocked, cancelled, replaced
+        }
+        enum Stop: Error { case blocked }
+        for mode in Mode.allCases {
+            let fixture = Fixture()
+            try fixture.identity.beginCapture(fixture.target)
+            let entry = NativeCapture.Entry(
+                binding: ["capture": "original"], surface: .init(
+                    owner: .current, window: "window", scope: "scope", parent: nil, element: fixture.target, native: nil),
+                screen: fixture.screen, mapping: fixture.mapping, windowAttributes: [:])
+            let unit = NativePointerUnit(capture: .init(entry: entry, mapping: fixture.mapping, blocked: []),
+                                         pointerRequirement: mode == .content ? .contentReceiver : .addressedWindow)
+            let parameters: [String: Any] = mode == .wheel
+                ? ["x": 24, "y": 36, "direction": "down", "pages": 0.25]
+                : ["x": 24, "y": 36, "button": mode == .right ? "right" : "left", "count": mode == .double ? 2 : 1]
+            let request = try NativePointerIntent(
+                unit: "pointer_sequence", kind: mode == .wheel ? "scroll" : "click",
+                parameters: parameters, foreground: false)
+            var stages = [String]()
+            fixture.onWindowRead = { _ in stages.append("translation") }
+            let scope: @MainActor () throws -> Void = {
+                stages.append("scope")
+                if mode == .blocked || mode == .replaced && fixture.windowReads > 0 { throw Stop.blocked }
+            }
+            do {
+                let capture = try unit.checkedCapture(
+                    request, preparedClick: mode == .prepared ? .restoredLocalRow(row: fixture.target, window: fixture.target) : nil,
+                    check: scope, guardOperation: {
+                        stages.append("guard")
+                        if mode == .cancelled { throw CancellationError() }
+                    })
+                try capture.afterReadiness(mode != .unavailable)
+                // The next boundary must still read the original window.
+                if mode == .replaced { try scope() }
+                XCTAssertFalse([.blocked, .cancelled, .replaced].contains(mode))
+            } catch is CancellationError {
+                XCTAssertEqual(mode, .cancelled)
+            } catch Stop.blocked {
+                XCTAssertTrue(mode == .blocked || mode == .replaced)
+            }
+            let expected: [String]
+            switch mode {
+            case .blocked: expected = ["scope"]
+            case .cancelled, .single: expected = ["scope", "translation", "guard"]
+            case .replaced: expected = ["scope", "translation", "guard", "scope"]
+            default: expected = ["scope", "translation", "scope"]
+            }
+            XCTAssertEqual(stages, expected, "\(mode)")
+        }
     }
 
     func testStartupDocumentSurvivesUnavailableReadBeforePixelsThroughPublicationAndInput() async throws {
@@ -59,6 +198,46 @@ final class CapturedWindowDocumentTests: XCTestCase {
         XCTAssertThrowsError(try unit.resolvingCaptureTranslation()) { error in
             XCTAssertEqual((error as? DriverError)?.code, .staleTarget)
         }
+    }
+
+    func testSampledImageSuppliesOnlyItsOwnUnitAndStillReadsCurrentGeometryAndDocument() async throws {
+        let fixture = Fixture()
+        try fixture.identity.beginCapture(fixture.target)
+        let entry = NativeCapture.Entry(
+            binding: ["capture": "original"], surface: .init(
+                owner: .current, window: "window", scope: "scope", parent: nil, element: fixture.target, native: nil),
+            screen: fixture.screen, mapping: fixture.mapping, windowAttributes: [:])
+        var reads = 0
+        var modal = [String]()
+        func current() -> NativeCapture.InputScope {
+            reads += 1
+            return .init(entry: entry, blocked: modal)
+        }
+        func live(_ wire: [String: Any]) throws -> NativeCapture.Input {
+            XCTAssertEqual(wire["capture"] as? String, "original")
+            return try current().input()
+        }
+        let first = NativeInputBinding(current())
+        let moved = fixture.mapping.frame.offsetBy(dx: 64, dy: -18)
+        fixture.row?[kCGWindowBounds as String] = moved.dictionaryRepresentation
+        let unit = try first.unit.resolveCapture(live)
+        XCTAssertEqual(unit.mapping.frame, moved)
+        XCTAssertTrue(unit.blocked.isEmpty)
+        XCTAssertEqual(reads, 1)
+        modal = ["sheet"]
+        let next = NativeInputBinding(current())
+        XCTAssertEqual(try next.unit.resolveCapture(live).blocked, modal)
+        XCTAssertEqual(reads, 2)
+        let unsampled = NativeInputBinding(wire: entry.binding, blocked: [], node: nil)
+        XCTAssertEqual(try unsampled.unit.resolveCapture(live).blocked, modal)
+        XCTAssertEqual(reads, 3)
+        let last = NativeInputBinding(current())
+        fixture.result = .value("file:///B")
+        XCTAssertThrowsError(try last.unit.resolveCapture(live)) {
+            XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
+        }
+        XCTAssertEqual(reads, 4)
+        XCTAssertEqual(fixture.windowReads, 3)
     }
 
     func testTransientInputEvidenceRecoversWithoutAnotherScreenshotAndPersistentFailureKeepsBinding() async throws {
@@ -85,6 +264,256 @@ final class CapturedWindowDocumentTests: XCTestCase {
         fixture.result = .invalid
         XCTAssertThrowsError(try fixture.screen.validateInputScope()) { error in
             XCTAssertEqual((error as? DriverError)?.code, .staleTarget)
+        }
+    }
+
+    func testRefreshedHoverKeepsBothButtonsRelativeToTheOriginalImage() async throws {
+        let point = CGPoint(x: 42, y: 95)
+        let first = CGSize(width: 96, height: -16)
+        for last in [first, CGSize(width: 144, height: 8), .zero] {
+            let fixture = Fixture()
+            try fixture.identity.beginCapture(fixture.target)
+            let request = try NativePointerIntent(
+                unit: "pointer_sequence", kind: "click",
+                parameters: ["x": 24, "y": 36, "button": "left", "count": 1], foreground: false)
+            let sequence = try NativePointerEvents(
+                request: request, from: point, to: nil, viewport: fixture.mapping.frame.size,
+                source: Input.source(), windowID: fixture.mapping.id)
+            var mapping = fixture.mapping, image = WindowCapture.PositionedImage()
+            var position = false, types = [CGEventType](), delivered = [CGPoint]()
+            var motion: UInt32 = 0
+            try await sequence.deliver(check: { _, _ in
+                if position {
+                    mapping = try image.confirm(mapping, screen: fixture.screen)
+                    position = false
+                }
+            }, post: { event, planned in
+                let live = image.point(planned)
+                BackgroundEvents.addressPointerEvent(event, window: mapping, point: live)
+                types.append(event.type)
+                delivered.append(event.location)
+                if event.type == .mouseMoved {
+                    motion += 1
+                    let delta = motion == 1 ? first : last
+                    let frame = fixture.mapping.frame.offsetBy(dx: delta.width, dy: delta.height)
+                    fixture.row?[kCGWindowBounds as String] = frame.dictionaryRepresentation
+                }
+            }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+               willPostPointerPreparation: { _ in }, beforeFirstInput: { _, positioned in position = positioned },
+               physicalMotion: { motion }, sleep: { _ in })
+            let end = CGPoint(x: point.x + last.width, y: point.y + last.height)
+            XCTAssertEqual(types, [.mouseMoved, .mouseMoved, .leftMouseDown, .leftMouseUp])
+            XCTAssertEqual(delivered, [point, CGPoint(x: 138, y: 79), end, end])
+        }
+    }
+
+    func testOnlyOrdinaryPositionedImageClicksAndWheelsCanFollowTheOriginalWindow() async throws {
+        enum Mode: CaseIterable { case click, wheel, context, row, unchanged, resize, document, special, right, double, global, content }
+        let point = CGPoint(x: 42, y: 95)
+        for mode in Mode.allCases {
+            let fixture = Fixture()
+            try fixture.identity.beginCapture(fixture.target)
+            let entry = NativeCapture.Entry(
+                binding: ["capture": "original"], surface: .init(
+                    owner: .current, window: "window", scope: "scope", parent: nil, element: fixture.target, native: nil),
+                screen: fixture.screen, mapping: fixture.mapping, windowAttributes: [:])
+            let unit = NativePointerUnit(capture: .init(entry: entry, mapping: fixture.mapping, blocked: []),
+                                         pointerRequirement: mode == .content ? .contentReceiver : .addressedWindow)
+            let parameters: [String: Any] = mode == .wheel
+                ? ["x": 24, "y": 36, "direction": "down", "pages": 0.25]
+                : ["x": 24, "y": 36, "button": mode == .right ? "right" : "left", "count": mode == .double ? 2 : 1]
+            let request = try NativePointerIntent(unit: "pointer_sequence", kind: mode == .wheel ? "scroll" : "click",
+                                                  parameters: parameters, foreground: false)
+            let events = try NativePointerEvents(request: request, from: point, to: nil, viewport: fixture.mapping.frame.size,
+                source: Input.source(), windowID: fixture.mapping.id)
+            var preparation = NativeClickWindowPreparation(pointer: unit, point: point, needed: false)
+            var contextReady = false
+            if mode == .context { preparation.preparePointerContext = { contextReady = true } }
+            if mode == .row { preparation.preparedClick = .restoredLocalRow(row: fixture.target, window: fixture.target) }
+            let follows = NativeInputAuthorization.$globalInputRequested.withValue(mode == .global) {
+                unit.followsImageAfterHover(request, preparedOrRemote: preparation.hasFixedPressPoint || mode == .special)
+            }
+            var mapping = fixture.mapping
+            var image = WindowCapture.PositionedImage()
+            var delivered = [CGPoint](), types = [CGEventType](), hovered = false, positioned = false
+            var failure: Error?
+            do {
+                try await events.deliver(check: { _, _ in
+                    if positioned, follows {
+                        mapping = try image.confirm(mapping, screen: fixture.screen)
+                    } else {
+                        try fixture.screen.validateInputGeometry(mapping)
+                    }
+                }, post: { event, planned in
+                    if event.type == .mouseMoved {
+                        XCTAssertEqual(planned, point)
+                        XCTAssertFalse(hovered)
+                        XCTAssertEqual(contextReady, mode == .context)
+                        hovered = true
+                        var moved = fixture.mapping.frame.offsetBy(dx: mode == .unchanged ? 0 : 64, dy: 0)
+                        if mode == .resize { moved.size.width += 20 }
+                        if mode == .document { fixture.result = .value("file:///different") }
+                        fixture.row?[kCGWindowBounds as String] = moved.dictionaryRepresentation
+                    } else if [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .scrollWheel].contains(event.type) {
+                        let current = image.point(planned)
+                        BackgroundEvents.addressPointerEvent(event, window: mapping, point: current)
+                        types.append(event.type)
+                        delivered.append(event.location)
+                    }
+                }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                   willPostPointerPreparation: { _ in }, preparePointerContext: preparation.preparePointerContext,
+                   beforeFirstInput: { _, afterHover in positioned = afterHover }, sleep: { _ in })
+            } catch { failure = error }
+            XCTAssertTrue(hovered)
+            if [.click, .wheel, .context, .unchanged].contains(mode) {
+                XCTAssertNil(failure, "\(mode)")
+                let expected = CGPoint(x: point.x + (mode == .unchanged ? 0 : 64), y: point.y)
+                XCTAssertEqual(types, mode == .wheel ? [.scrollWheel] : [.leftMouseDown, .leftMouseUp])
+                XCTAssertEqual(delivered, mode == .wheel ? [expected] : [expected, expected])
+            } else {
+                XCTAssertEqual((failure as? ClassifiedFailure)?.code, .staleTarget, "\(mode)")
+                XCTAssertTrue(types.isEmpty)
+            }
+        }
+    }
+
+    func testWindowDragTranslatesOneImageOnlyBeforeDownAndPreservesHeldScreenPath() async throws {
+        enum Change: CaseIterable { case stable, translated, resize, document, movedAgain, absent, foreign }
+        let start = CGPoint(x: 42, y: 95), end = CGPoint(x: 85, y: 111)
+        for change in Change.allCases {
+            let fixture = Fixture()
+            try fixture.identity.beginCapture(fixture.target)
+            let request = try NativePointerIntent(unit: "pointer_sequence", kind: "drag", parameters: [
+                "fromX": start.x, "fromY": start.y, "toX": end.x, "toY": end.y,
+            ], foreground: false)
+            let events = try NativePointerEvents(request: request, from: start, to: end,
+                viewport: fixture.mapping.frame.size, source: Input.source(), windowID: fixture.mapping.id, capturedDrag: true)
+            // Different x/y scales exercise a separately sized delivery.
+            var mapping = WindowGeometry.WindowMapping(
+                id: fixture.mapping.id, pid: fixture.mapping.pid, frame: fixture.mapping.frame,
+                title: nil, width: 360, height: 125)
+            var press = WindowCapture.PositionedImage()
+            var moves = [CGPoint](), down = [CGPoint](), up = [CGPoint](), hover = [CGPoint]()
+            var verified = 0
+            func moveWindow(_ delta: CGFloat) {
+                var frame = fixture.mapping.frame.offsetBy(dx: delta, dy: 0)
+                if change == .resize { frame.size.width += 20 }
+                fixture.row?[kCGWindowBounds as String] = frame.dictionaryRepresentation
+            }
+            var failure: Error?
+            do {
+                try await events.deliver(check: { _, held in
+                    if !held, !hover.isEmpty {
+                        let startReads = fixture.windowReads
+                        fixture.onWindowRead = { index in
+                            verified = index - startReads
+                            if change == .movedAgain, verified == 2 { moveWindow(90) }
+                        }
+                        defer { fixture.onWindowRead = nil }
+                        mapping = try press.confirm(mapping, screen: fixture.screen)
+                    } else {
+                        try fixture.screen.validateInputGeometry(mapping, continuingDrag: held)
+                    }
+                }, post: { event, planned in
+                    let point = press.point(planned)
+                    BackgroundEvents.addressPointerEvent(event, window: mapping, point: point)
+                    XCTAssertEqual(event.location, point)
+                    XCTAssertEqual(event.getIntegerValueField(CGEventField(rawValue: 51)!), Int64(mapping.id))
+                    switch event.type {
+                    case .mouseMoved:
+                        hover.append(point)
+                        if change != .stable { moveWindow(72) }
+                        if change == .document { fixture.result = .value("file:///different") }
+                        if change == .foreign { fixture.row?[kCGWindowOwnerPID as String] = 7822 }
+                        if change == .absent { fixture.row = nil }
+                    case .leftMouseDown:
+                        down.append(point)
+                        moveWindow(160)
+                    case .leftMouseDragged: moves.append(point)
+                    case .leftMouseUp: up.append(point)
+                    default: break
+                    }
+                }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {}, sleep: { _ in })
+            } catch { failure = error }
+            XCTAssertEqual(hover, [start])
+            if change == .translated || change == .stable {
+                let delta: CGFloat = change == .translated ? 72 : 0
+                let first = CGPoint(x: start.x + delta, y: start.y), last = CGPoint(x: end.x + delta, y: end.y)
+                XCTAssertNil(failure)
+                XCTAssertEqual(mapping.width, 360)
+                XCTAssertEqual(mapping.height, 125)
+                let pixel = CGPoint(x: 43.2, y: 35.9375)
+                let actual = try NativeCapturedPointerPlan(mapping: mapping).point(pixel)
+                XCTAssertEqual(actual.x, first.x, accuracy: 0.000001)
+                XCTAssertEqual(actual.y, first.y, accuracy: 0.000001)
+                XCTAssertEqual(down, [first])
+                XCTAssertEqual(moves.first, first)
+                XCTAssertEqual(moves.last, last)
+                XCTAssertEqual(up, [last])
+                XCTAssertEqual(verified, change == .translated ? 2 : 1)
+            } else {
+                XCTAssertNotNil(failure)
+                XCTAssertTrue(down.isEmpty && moves.isEmpty && up.isEmpty)
+            }
+        }
+    }
+
+    func testStagedImageDragDoesNotPressAnotherDocumentOrSendPastReplacement() async throws {
+        enum Mode { case unchanged, hover, mid, temporary, noDocument, unavailable }
+        for mode in [Mode.unchanged, .hover, .mid, .temporary, .noDocument, .unavailable] {
+            let fixture = Fixture()
+            if mode == .noDocument { fixture.result = .unsupported }
+            try fixture.identity.beginCapture(fixture.target)
+            let entry = NativeCapture.Entry(
+                binding: ["capture": "original"], surface: .init(
+                    owner: .current, window: "window", scope: "scope", parent: nil, element: fixture.target, native: nil),
+                screen: fixture.screen, mapping: fixture.mapping, windowAttributes: [:])
+            let unit = NativePointerUnit(capture: .init(entry: entry, mapping: fixture.mapping, blocked: []))
+            let scope = NativeDragSession.Scope(session: "s", instance: "i", rootWindow: "w", surface: "v")
+            let session = NativeDragSession()
+            let id = UUID().uuidString
+            var posted = [CGEventType](), points = [CGPoint](), released = 0
+            var failure: Error?
+            func check() throws {
+                try unit.validateDragDocument(continuing: posted.contains(.leftMouseDown))
+            }
+            do {
+                try await session.begin(
+                    parameters: ["gestureId": id, "x": 54, "y": 108, "timeoutMs": 5000],
+                    source: Input.source(), takeDesktop: { { released += 1 } }, check: check, onDispatch: {},
+                    post: { event in
+                        posted.append(event.type)
+                        points.append(event.location)
+                        if event.type == .mouseMoved {
+                            if mode == .hover || mode == .noDocument { fixture.result = .value("file:///B") }
+                            if mode == .unavailable { fixture.result = .unavailable(.cannotComplete) }
+                        }
+                        if event.type == .leftMouseDown, mode == .temporary {
+                            fixture.result = .unavailable(.cannotComplete)
+                        }
+                        if mode == .mid, posted.filter({ $0 == .leftMouseDragged }).count == 3 {
+                            fixture.result = .value("file:///B")
+                        }
+                    }, postRelease: { _ in }, onPosted: {}, scope: scope, windowID: entry.mapping.id)
+                try await session.move(
+                    parameters: ["gestureId": id, "x": 94, "y": 108], check: check, onDispatch: {}, onPosted: {},
+                    scope: scope, windowID: entry.mapping.id)
+            } catch { failure = error }
+            _ = try await session.end(parameters: ["gestureId": id], onDispatch: {}, onPosted: {}, scope: scope)
+            XCTAssertEqual(released, 1)
+            if mode == .hover || mode == .unavailable {
+                XCTAssertEqual(posted, [.mouseMoved])
+                XCTAssertEqual((failure as? ClassifiedFailure)?.code, mode == .hover ? .staleTarget : .observationIncomplete)
+            } else {
+                XCTAssertEqual(posted.first, .mouseMoved)
+                XCTAssertEqual(posted.filter { $0 == .leftMouseDown }.count, 1)
+                XCTAssertEqual(posted.filter { $0 == .leftMouseUp }.count, 1)
+                XCTAssertEqual(posted.filter { $0 == .leftMouseDragged }.count, mode == .mid ? 3 : 6)
+                XCTAssertEqual(points.last, CGPoint(x: mode == .mid ? 70 : 94, y: 108))
+                if mode == .mid { XCTAssertEqual((failure as? ClassifiedFailure)?.code, .staleTarget) }
+                else { XCTAssertNil(failure) }
+            }
+            if mode == .noDocument { XCTAssertEqual(fixture.reads, 1) }
         }
     }
 

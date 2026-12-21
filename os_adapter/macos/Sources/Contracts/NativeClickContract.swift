@@ -38,6 +38,7 @@ struct NativeClickContract: Equatable {
     let preparationOptions: [String]
     var popupPointer: NativePopupPointerQualification? = nil
     var qtComboChoice: NativeQtComboChoice? = nil
+    var comboList: NativeComboListChoice? = nil
     var coordinateMenuPress: NativeCoordinateMenuPress? = nil
     var clippedLeaf: NativeClickClippedLeaf? = nil
     var coveringSibling: CGWindowID? = nil
@@ -48,6 +49,7 @@ struct NativeClickContract: Equatable {
     var readsSystemCursor = false
     var interiorCandidate: NativeElementHitSelection.Candidate? = nil
     var exposedButtonCandidate: NativeElementHitSelection.Candidate? = nil
+    var backgroundButtonPress = false
     var prefersReadyWindowDirected = false
     /// Original-element geometry must be confirmed in the exposed foreground
     /// window, even when addressed transport already has a background lease.
@@ -92,6 +94,7 @@ struct NativeClickContract: Equatable {
         default: coordinateMatches = false
         }
         return coordinateMatches && comboMatches && popupMatches && lhs.clippedLeaf == rhs.clippedLeaf
+            && lhs.comboList == rhs.comboList
             && lhs.coveringSibling == rhs.coveringSibling
             && lhs.actionRequirement == rhs.actionRequirement
             && lhs.fallbackOnly == rhs.fallbackOnly
@@ -103,6 +106,7 @@ struct NativeClickContract: Equatable {
             && lhs.readsSystemCursor == rhs.readsSystemCursor
             && lhs.interiorCandidate == rhs.interiorCandidate
             && lhs.exposedButtonCandidate == rhs.exposedButtonCandidate
+            && lhs.backgroundButtonPress == rhs.backgroundButtonPress
             && lhs.prefersReadyWindowDirected == rhs.prefersReadyWindowDirected
             && lhs.requiresForegroundGeometry == rhs.requiresForegroundGeometry
             && lhs.requiresExactElementHit == rhs.requiresExactElementHit

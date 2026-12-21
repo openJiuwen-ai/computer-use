@@ -368,6 +368,8 @@ namespace ComputerUse.Windows
 
             public void Validate(Request r)
             {
+                if (document != null && !document.Active && pair == null)
+                    NativeWindowDocument.AllowInitialRender(root, r);
                 currentRequest = r;
                 var original = addressed ? owner.boundary.Address(binding, within, r).Window.Native :
                                            owner.boundary.Validate(binding, within, r).Native;

@@ -8,7 +8,7 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
-from computer_use.interaction.query.instances.membership import retained_root
+from computer_use.interaction.query.instances.membership import native_retained_input, retained_root
 from computer_use.interaction.query.instances.scope import refresh_element_scope, refresh_input_scope, validate_session
 from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction
@@ -63,7 +63,6 @@ def input_image(controller, ui, image=None, *, current=True):
         # pylint: disable-next=protected-access
         instance = ui._instance
         image = WindowReferences.delivered_image(instance, ui) if fixed_window else instance.delivered_image
-    adapters = controller.adapters
     image_invalid = image is not None and current and (
         image.expired or hashlib.sha256(image.png).digest() != image.digest
     )
@@ -72,9 +71,21 @@ def input_image(controller, ui, image=None, *, current=True):
         if image is None and not current:
             note_pending_point_image(controller, ui, error)
         raise error
-    if current and adapters.image_delivery_required() and image.delivered != adapters.image_delivery_epoch():
-        raise local_failure("this image has not been delivered to the model", "input_unavailable")
+    if current:
+        validate_image_delivery(controller.adapters, image)
     return image
+
+
+def validate_image_delivery(adapters, image):
+    """Allow a private visual center inside the script that received its table."""
+    if not adapters.image_delivery_required():
+        return
+    epoch = adapters.image_delivery_epoch()
+    if image.delivered != epoch:
+        from computer_use.session.visual_continuation import script_visual_target
+
+        if not script_visual_target(image, epoch):
+            raise local_failure("this image has not been delivered to the model", "input_unavailable")
 
 
 class InterfacePointerPipeline:
@@ -149,13 +160,17 @@ class InterfacePointerPipeline:
         # When a drag uses both pictures and nodes, native admission can resolve a
         # catalogue gap only for endpoints pinned to the very same original window.
         target = piece.image.target
-        check_native_member = not global_input and intent in ("click", "drag", "scroll") and all(
+        check_native_member = not global_input and intent in ("click", "drag", "scroll", "key") and all(
             window_binding(snapshot["binding"]) == window_binding(target) for snapshot in elements
         )
         if elements:
             directory = (
                 await refresh_element_scope(self.controller, ui, elements, target) or instance_state(ui).directory
             )
+        elif check_native_member and self._fixed_image(ui, image, piece, intent):
+            # Native input checks this exact capture, live window and modality.
+            # No other member can replace the explicitly addressed window.
+            directory = instance_state(ui).directory
         else:
             directory = await refresh_input_scope(
                 self.controller, ui, root=window_binding(target) if check_native_member else None, accessibility=False,
@@ -181,7 +196,8 @@ class InterfacePointerPipeline:
             parameters = {"fromX": start[0], "fromY": start[1], "toX": end[0], "toY": end[1]}
         elif not elements:
             x, y = mapped[0][1]
-            parameters = dict(x=x, y=y, **options)
+            # The selected primitive is still a key. Location is preparation on this exact capture.
+            parameters = dict(at={"x": x, "y": y}, **options) if intent == "key" else dict(x=x, y=y, **options)
         # The model may have received the popup pixels under its document's
         # public alias. Carry that captured display identity to the receipt,
         # independently of the physical popup binding used for every input.
@@ -226,6 +242,28 @@ class InterfacePointerPipeline:
             # release to one physical window. Logical surfaces may differ.
             parameters = {"from": {"x": x, "y": y}, "to": locator}
         return piece, parameters
+
+    def _fixed_image(self, ui, image, piece, intent):
+        """No fresh directory selection is needed for one proved, explicitly bound image."""
+        target = piece.image.target
+        if len(image.pieces) != 1 or window_binding(target) != getattr(ui, "_window_identity", None):
+            return False
+        if not piece.scope_confirmed:
+            return False
+        instance = instance_state(ui)
+        current = instance.members.get(piece.window)
+        if current is None or not current["nativeWindow"]:
+            return False
+        if not native_retained_input(self.controller.transport) and not (
+            intent == "key" and current["kind"] == "window" and current["parentState"] == "none"
+            and current["modal"] is False
+        ):
+            return False
+        evidence = instance.evidence.get(WindowIdentity.of(current))
+        return (
+            evidence is not None and evidence.membership is Knowledge.YES
+            and self._retained_native_root(ui, piece, instance.directory)
+        )
 
     def _retained_native_root(self, ui, piece, directory):
         """Let the native operation check a captured root omitted or incompletely described by the catalogue."""

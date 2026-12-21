@@ -114,6 +114,41 @@ class WindowsWindowSource(WindowSource):
     replaceable_tree_roots = True
 
     @staticmethod
+    def supplement_visual_result(image, member):
+        """An occluded page can retain old pixels. PrintWindow can also return just the frame."""
+        from io import BytesIO
+
+        from computer_use.native.queries import reading_write_result
+        from computer_use.protocol.captures import capture_metadata
+        from PIL import Image
+
+        if not reading_write_result.get():
+            return False
+        if image is None or member.get("detachedDocument") is True:
+            return True
+        if not (capture_metadata(image.image) or {}).get("stopReasons"):
+            return False
+        try:
+            with Image.open(BytesIO(image.image), formats=["PNG"]) as pixels:
+                # This is only a positive hint to add a tree. Even a real,
+                # entirely blank canvas keeps its exact pixels and coordinates.
+                w, h = pixels.size
+                with pixels.crop((w // 12, h // 6, w - w // 12, h - h // 12)) as interior:
+                    return interior.getcolors(1) is not None
+        except (ValueError, OSError, Image.DecompressionBombError):
+            return False
+
+    @staticmethod
+    def owned_window_notice(anchor, surfaces):
+        """Fixed-title scope cannot show a separate HWND or loan out its refs."""
+        if anchor is not None and any(item["window"] == anchor for item in surfaces) and any(
+            item.get("parentState") == "known" and item.get("parent") == anchor and item["window"] != anchor
+            for item in surfaces
+        ):
+            return "An owned window is open outside this exact window. Use the application scope to inspect it."
+        return None
+
+    @staticmethod
     def read_app_root(plan, directory, item, anchor, view):
         # UIA reads each HWND with its own strict scope. Reading the application
         # tree here would collect owned popups twice and confuse their pixel maps.

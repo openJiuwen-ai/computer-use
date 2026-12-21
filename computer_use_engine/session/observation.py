@@ -104,8 +104,11 @@ class LazyObservation(FrozenRecord):
                     raise TypeError("observation document must render text")
                 object.__setattr__(self, "_rendered_text", CapturedObservationText(text, self))
             return self._rendered_text
-        if key == "screenshot" and self._presentation is not None:
-            return self._presentation.screenshot
+        if key == "screenshot":
+            if self._presentation is not None:
+                return self._presentation.screenshot
+            if self._data.get("marked") is not None:
+                return self._data["marked"]
         return super().__getitem__(key)
 
     @property
@@ -118,7 +121,7 @@ class LazyObservation(FrozenRecord):
         """Return frame-scoped visual references, or None when this read had none."""
         return self._data.get("visual")
 
-    def with_visual(self, visual, marked=None):
+    def with_visual(self, visual, marked=None, *, window=None):
         """Attach a visual reference table without changing captured source facts.
 
         ``source_screenshot`` stays the exact capture used for input mapping. The
@@ -129,13 +132,15 @@ class LazyObservation(FrozenRecord):
         from computer_use.interaction.read.presentation.document import DisplayDocument
         from computer_use.visual.render import render_legend
 
-        legend = render_legend(visual)
-        # Keep the visual table ahead of the accessibility text: a long tree can
-        # otherwise hide the only addressable references from the reader.
-        if isinstance(self._document, DisplayDocument):
-            document = DisplayDocument.join((legend, self._document))
-        else:
-            document = CapturedTextDocument(f"{legend}\n{self._document.text}")
+        legend = render_legend(visual, window=window, marked=marked is not None)
+
+        def prepend(document):
+            if isinstance(document, DisplayDocument):
+                parts = DisplayDocument.join((legend, document)).parts
+                return DisplayDocument(parts, context=document.context)
+            return CapturedTextDocument(f"{legend}\n{document.text}")
+
+        document = prepend(self._document)
         clone = object.__new__(type(self))
         data = dict(self._data)
         data["visual"] = visual
@@ -151,7 +156,7 @@ class LazyObservation(FrozenRecord):
             # projection but replace the pixels with the marked display copy so
             # the numbered evidence is not silently dropped.
             presentation = ObservationPresentation(
-                document, marked if marked is not None else presentation.screenshot, presentation.coordinates
+                prepend(presentation.document), marked if marked is not None else presentation.screenshot, presentation.coordinates
             )
         object.__setattr__(clone, "_presentation", presentation)
         object.__setattr__(clone, "_rendered_text", None)
@@ -255,6 +260,10 @@ def bind_observation_presentation(
         return previous
     presentation = ObservationPresentation(document, screenshot, coordinates)
     object.__setattr__(state, "_presentation", presentation)
+    if screenshot is not None and state._data.get("marked") is not None:
+        # Replace the full-size draft with the exact output. Keeping both
+        # would retain two different badge layouts after fitting.
+        object.__setattr__(state, "_data", MappingProxyType(dict(state._data, marked=screenshot)))
     object.__setattr__(state, "_rendered_text", None)
     # Only the default presentation fallback follows image pixels. Explicit
     # native facts retain screen/AX geometry and are never display-transformed.

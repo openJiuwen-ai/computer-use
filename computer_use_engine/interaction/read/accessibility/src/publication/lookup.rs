@@ -234,7 +234,7 @@ where
         Ok(targets)
     }
 
-    fn name(&mut self, token: &'a str) -> std::result::Result<Field<'a>, Error<E>> {
+    fn name(&mut self, token: &'a str, matching: bool) -> std::result::Result<Field<'a>, Error<E>> {
         for property in ["AXTitle", "AXDescription"] {
             let value = self.field(token, property)?;
             if value == Field::Unknown || value.truthy() {
@@ -252,6 +252,19 @@ where
             return Ok(title);
         }
         let value = self.field(label, "AXValue")?;
+        if matching && label == token && value == Field::Unknown {
+            // Match the live path query. A self-referential label's scalar
+            // state cannot name the control or prove wrapper transparency.
+            let node = self.node(token)?;
+            if field(node, "fieldStatus")?.get("AXValue").is_none()
+                && matches!(
+                    field(node, "values")?.get("AXValue"),
+                    Some(Value::Bool(_) | Value::Int(_) | Value::BigInt(_) | Value::Float(_))
+                )
+            {
+                return Ok(Field::Text(""));
+            }
+        }
         Ok(if value == Field::Absent {
             Field::Text("")
         } else {
@@ -276,7 +289,7 @@ where
             let value = match selector {
                 "role" => self.field(token, "AXRole")?,
                 "identifier" => self.field(token, "AXIdentifier")?,
-                _ => self.name(token)?,
+                _ => self.name(token, true)?,
             };
             if value == Field::Unknown {
                 unknown = true;
@@ -302,7 +315,7 @@ where
             _ => return Ok(Some(false)),
         }
         let values = [
-            self.name(token)?,
+            self.name(token, false)?,
             self.field(token, "AXIdentifier")?,
             self.field(token, "AXSubrole")?,
             self.field(token, "AXFocused")?,

@@ -7,7 +7,6 @@ import ApplicationServices
 @MainActor enum BuildNativePointerFocusRoutePass {
     static func run(_ context: NativeRouteContext, target: NativePointerFocusUnit.TargetKind) throws -> SelectedNativeRoute {
         let contract = context.resolved.contract
-        let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
         let receipt = context.receipt
@@ -22,7 +21,7 @@ import ApplicationServices
             throw DriverError("scalar text-point preparation only authorizes replacement", code: .invalidRequest)
         }
         let selected = try context.access.units.selectedTextUnit(
-            bound, actuator: contract.actuator, receiver: contract.receiver)
+            context.resolved.binding.unit, actuator: contract.actuator, receiver: contract.receiver)
         let unit = NativePointerFocusUnit(
             application: selected.application, window: selected.window, element: selected.element,
             receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor, targetKind: target)

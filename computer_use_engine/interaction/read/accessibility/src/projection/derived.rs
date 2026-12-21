@@ -109,12 +109,12 @@ impl Projection {
                     return Ok(Vec::new());
                 }
                 if seen.insert(fact) {
-                    let reference = Value::Text(source.reference.clone());
-                    let attribute = Value::Text(fact.attribute.clone());
+                    let reference = Value::text(source.reference.clone());
+                    let attribute = Value::text(fact.attribute.clone());
                     result.push(Value::Map(vec![
                         ("sourceRef".to_owned(), reference.clone()),
                         ("attribute".to_owned(), attribute.clone()),
-                        ("value".to_owned(), Value::Text(text.to_owned())),
+                        ("value".to_owned(), Value::text(text.to_owned())),
                         ("targetRef".to_owned(), reference),
                         ("field".to_owned(), attribute),
                     ]));
@@ -173,7 +173,7 @@ impl Projection {
                 })
                 || ["linkedLabel", "titleRef", "labelTargets", "incompleteLabelRelation"].iter()
                     .any(|key| rules::truth(owner, key))
-                || self.targets.iter().any(|(_, targets)| targets.contains(&owner.reference))
+                || self.sources.labels.by_target.contains_key(&owner.id)
                 || !self.complete_path(owner, id, evidence)?
             {
                 continue;
@@ -189,12 +189,12 @@ impl Projection {
             }
             let kind = if single { "repeatedDerivedSingleChildName" } else { "repeatedDerivedContainerName" };
             let targets = targets.into_iter().map(|id| {
-                self.display_node(id).map(|node| Value::Text(node.reference.clone()))
+                self.display_node(id).map(|node| Value::text(node.reference.clone()))
             }).collect::<Result<_>>()?;
             let event = Value::Map(vec![
-                ("sourceRef".to_owned(), Value::Text(owner.reference.clone())),
-                ("kind".to_owned(), Value::Text(kind.to_owned())),
-                ("field".to_owned(), Value::Text("name".to_owned())),
+                ("sourceRef".to_owned(), Value::text(owner.reference.clone())),
+                ("kind".to_owned(), Value::text(kind.to_owned())),
+                ("field".to_owned(), Value::text("name".to_owned())),
                 ("previous".to_owned(), owner.field("name").expect("admitted nonempty caption").clone()),
                 ("primaryTargets".to_owned(), Value::Seq(targets)),
                 ("destinations".to_owned(), Value::Seq(sources)),

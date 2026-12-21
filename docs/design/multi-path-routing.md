@@ -70,6 +70,16 @@ t̂ = 预计时延 / time_scale，ĉ = 预计成本 / cost_scale
 6. **Verify**：按契约校验（http_status / exit_code / output_contains / output_regex / json_field / gui_observe；llm_judge 为扩展口）。`json_field` 先查执行证据本身（含回执列表，支持下标路径如 `receipts.0.status`），未命中再解析输出文本中的 JSON。`gui_observe` 仅对执行完成的路径经同一会话对目标做只读复读（`VerifySpec.field` 为观察代码模板，`expect` 为输出需包含的子串，留空则复读成功即 PASS）；执行失败/未派发不复读，复读不可用（执行器异常/会话失败）记 UNKNOWN。UNKNOWN 既保留不确定性，也不计为失败——执行完成但 verdict 为 UNKNOWN 时效果按未知处理，不写入后验。指标加载对损坏/不兼容行逐行跳过，历史文件不阻断启动。
 7. **Record**：`OutcomeRecord` 写回指标库；工具层对非路由发起的 `computer_use` 调用按 operation 粒度自动采样到兜底路径。GUI 采样按回执 impact 计干扰成本：触发全局输入准备（mouse/keyboard/activation/clipboard 任一 yes）或前台变化的回执每个 +0.001，无干扰样本回退到既有成本先验。
 
+### GUI 复读的证据范围
+
+`gui_observe` 使用本次检查脚本实际交付的文字。写入回执留在 `outcome.executions[].output`，同次检查收到的观察节选单独放在 `observation`。这样即使下次读取只显示 `Tree: unchanged`，本次交付的变化仍可见。每个交付块独立检查。窗口标题、应用名、界面正文或普通脚本打印命中 `expect` 可以通过。仅命中树模式、窗口寻址提示、采集状态或跨块拼接的文字时记 UNKNOWN。差分没显示目标、树不可用或正文延期时，未命中只说明证据不足，结果为 UNKNOWN，`next.action` 为 `observe`。路由不会据此重放写操作，也不会把上次窗口的文本当作本次证据。
+
+例如检查保存回执时，可在 `field` 中使用 `state = app.read()\nprint("receipt-matched" if "7314" in state.text else "missing")`，令 `expect="receipt-matched"`，直接检查本次 SDK 读到的文本。要对完整交付的内容做子串校验，显式使用 `app.read(full=True)`。检查脚本只运行一次，路由保留调用者选择的读取范围和模式。
+
+脚本输出的节选最多 2,000 个字符。要留住回执、错误诊断和恢复提示，再在剩余位置保留最近能放下的完整观察块。若主脚本看到一次更新，稍后的检查只收到未变，两次证据各自保留。检查不能借主脚本的旧文字断言本次命中。
+
+当正文被延后交付时，客户端按执行号、工作进程和捕获变量保留可用的续读入口。工作进程被替换或该变量被淘汰后，旧提示失效。脚本随后抛错、尾部还有图片说明或失败信息时，仍只保留一份有效入口。只有由生产端标记、索引和摘要一致的续读说明会从校验候选中排除。脚本主动打印的相同文字按正常输出处理。见[路由交付测试](../../tests/regression/agent/test_routed_observation.py)。
+
 ## 集成
 
 - `AgentConfig.routing: RoutingConfig`（开关、权重、先验、paths/metrics 文件、风险策略）。

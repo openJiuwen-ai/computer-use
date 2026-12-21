@@ -11,7 +11,7 @@ use super::{
 use super::{reference_set, AtomPlan, HashMap};
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 fn map<const N: usize>(values: [(&str, Value); N]) -> Value {

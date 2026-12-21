@@ -43,6 +43,7 @@ def assemble(draft: ObservationDraft, control: Control) -> AppObservation:
         menus=components.menus,
         overview=draft.overview,
         snapshots_numbered=draft.source.snapshots_numbered,
+        attached_tree=components.attached_tree,
     )
 
 

@@ -4,13 +4,15 @@ import Foundation
 
 /// Let queued control events run between inputs, then count preflight work
 /// toward the existing interval. Every suspension precedes fresh validation.
-@MainActor enum InputPacing {
-    static func validate(
+extension PairedInput {
+    func validateKeyDown(
         notBefore: TimeInterval?, now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         wait: (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         check: () async throws -> Void
     ) async throws {
-        if notBefore != nil {
+        // A chord has no inter-character delay. A held modifier still
+        // needs the same opportunity to receive a stop before the next down.
+        if hasPendingRelease || notBefore != nil {
             // Slow synchronous AX checks can consume the whole pacing interval
             // without ever suspending. Cancel/EOF/signal callbacks also use the
             // main queue, so merely calling an async function (or Task.yield)

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{FactSnapshot, Value};
+use crate::capture::ReadCapture;
 
 fn number(value: &Value) -> Option<f64> {
     match value {
@@ -223,6 +224,221 @@ fn shell(observation: &Value) -> bool {
     true
 }
 
+/// The enclosing window and its immediate content group identify the same
+/// web document, but this capture shows only its host. A complete toolbar
+/// enumeration does not establish that the page is visible to accessibility.
+/// Never use this evidence to wait for loading or to reject a target.
+pub(crate) fn web_body_unobserved(snapshot: &FactSnapshot) -> bool {
+    let observation = &snapshot.observation;
+    let [root] = items(observation, "roots") else { return false };
+    let Some(nodes) = observation.get("nodes") else { return false };
+    let Some(window) = root.as_str().and_then(|token| nodes.get(token)) else { return false };
+    if window.get("role").and_then(Value::as_str) != Some("window") {
+        return false;
+    }
+    let Some(uri) = items(window, "supplements")
+        .iter()
+        .find(|item| item.get("key").and_then(Value::as_str) == Some("document_uri"))
+        .and_then(|item| item.get("value"))
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    else { return false };
+    let Some(children) = inner(window, "relations", "children") else { return false };
+    if !items(children, "targets").iter().any(|target| {
+        target.as_str().and_then(|id| nodes.get(id)).is_some_and(|node| {
+            node.get("role").and_then(Value::as_str) == Some("group")
+                && node.get("url").and_then(Value::as_str) == Some(uri)
+        })
+    }) {
+        return false;
+    }
+    let mut toolbar = false;
+    for (_, node) in entries(observation, "nodes") {
+        match node.get("role").and_then(Value::as_str) {
+            Some("toolbar") => toolbar = true,
+            Some("web_area" | "document") => return false,
+            Some("text_area" | "window" | "sheet") if nonempty(inner(node, "text", "content")) => return false,
+            _ => {}
+        }
+    }
+    toolbar
+}
+
+// UIA exposes the small images of buttons, tabs and non-content chrome
+// even in a complete, readable interface. Only a passive, unlabelled leaf
+// with provider evidence of decoration can stand down. This affects OCR
+// demand alone: the image and its relations remain in the observation.
+fn uia_icon(node: &Value, capture: &ReadCapture) -> bool {
+    if named_content(node)
+        || inner(node, "states", "focusable").and_then(Value::as_bool) != Some(false)
+        || items(node, "actions").iter().any(|action| {
+            action.get("available").and_then(Value::as_bool) != Some(false)
+                && action.get("kind").and_then(Value::as_str) != Some("scroll_into_view")
+        })
+    {
+        return false;
+    }
+    let Some(children) = inner(node, "relations", "children") else { return false };
+    if children.get("total").and_then(Value::as_i64) != Some(0) || !items(children, "targets").is_empty() {
+        return false;
+    }
+    let Some(parent) = inner(node, "relations", "parent") else { return false };
+    let [id] = items(parent, "targets") else { return false };
+    let Some(owner) = id.as_str().and_then(|key| capture.observed_node(key)) else { return false };
+    let Some(bounds) = inner(node, "geometry", "bounds") else { return false };
+    let Some(space) = bounds.get("space").and_then(Value::as_str) else { return false };
+    let same_space = |item: &Value| inner(item, "geometry", "bounds")
+        .filter(|value| value.get("space").and_then(Value::as_str) == Some(space))
+        .and_then(rect);
+    let Some([x, y, w, h]) = rect(bounds) else { return false };
+    let Some([px, py, pw, ph]) = same_space(owner) else { return false };
+    if parent.get("evidence").and_then(Value::as_str) != Some("reported")
+        || x < px || y < py || x + w > px + pw || y + h > py + ph
+    {
+        return false;
+    }
+    match owner.get("role").and_then(Value::as_str) {
+        Some("button" | "tab") => return true,
+        Some("window") => {}
+        _ => return false,
+    }
+
+    // A non-content image can still be a whole painted page. The window
+    // icon sits beside its own title, within the measured title row.
+    if !["windows.is_control_element", "windows.is_content_element"].iter().all(|key| {
+        items(node, "supplements").iter().any(|item| {
+            item.get("key").and_then(Value::as_str) == Some(*key)
+                && item.get("value").and_then(Value::as_bool) == Some(false)
+        })
+    }) {
+        return false;
+    }
+    let Some(title) = owner.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some(siblings) = inner(owner, "relations", "children") else { return false };
+    items(siblings, "targets").iter().filter_map(|id| id.as_str().and_then(|key| capture.observed_node(key))).any(|label| {
+        if label.get("role").and_then(Value::as_str) != Some("static_text")
+            || label.get("name").and_then(Value::as_str) != Some(title)
+        {
+            return false;
+        }
+        let Some([tx, ty, _, th]) = same_space(label) else { return false };
+        let center = ty + th / 2.0;
+        let row = ty + th - py;
+        (0.0..=th).contains(&(ty - py)) && (0.0..=th).contains(&(tx - x - w))
+            && (y..=y + h).contains(&center) && w <= row && h <= row
+    })
+}
+
+/// Decide only whether to supplement these facts with OCR on the associated
+/// pixels. This does not declare that a window lacks AX content or is loading.
+/// Flags and localized help in the rendered tree can be as long as body labels.
+pub(crate) fn visual_text_needed(capture: &ReadCapture) -> bool {
+    let snapshot = &capture.snapshot;
+    let mut labels = 0;
+    let mut body = 0;
+    let mut drawable = false;
+    let nodes = entries(&snapshot.observation, "nodes");
+    let uia = snapshot.observation.get("backend").and_then(Value::as_str) == Some("windows");
+    // A legacy UIA host can expose a document fragment before its pane.
+    // Inspect the actual provider role and name: normal text, captions and
+    // Group nodes can contain the same words without indicating a bridge.
+    if uia && items(&snapshot.query, "nodes").iter().any(|row| {
+        matches!(inner(row, "values", "ControlType").and_then(Value::as_str), Some("ControlType.Pane" | "Pane"))
+            && inner(row, "values", "Name").and_then(Value::as_str) == Some("Chrome Legacy Window")
+    }) {
+        return true;
+    }
+    for (_, node) in nodes {
+        let role = node.get("role").and_then(Value::as_str).unwrap_or_default();
+        let content = inner(node, "text", "content").and_then(Value::as_str);
+        if matches!(role, "document" | "web_area" | "text_area" | "window" | "sheet")
+            && content.is_some_and(|text| !text.trim().is_empty())
+        {
+            return false;
+        }
+        if matches!(role, "window" | "sheet" | "application" | "toolbar" | "menu_bar")
+            || (role == "button"
+                && matches!(
+                    node.get("role_detail").and_then(Value::as_str),
+                    Some("close" | "minimize" | "zoom" | "fullscreen")
+                ))
+        {
+            continue;
+        }
+        drawable |= matches!(role, "canvas" | "document");
+        if role == "image" && !drawable {
+            drawable = !uia || !uia_icon(node, capture);
+        }
+        let label = [
+            node.get("name"),
+            node.get("description"),
+            inner(node, "text", "content"),
+            inner(node, "control_value", "value"),
+            node.get("placeholder"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|label| !label.is_empty());
+        if let Some(label) = label {
+            labels += 1;
+            if matches!(role, "static_text" | "heading" | "text_field" | "text_area")
+                || label.chars().take(8).count() >= 8
+                || label.contains(char::is_whitespace)
+            {
+                body += 1;
+            }
+        }
+    }
+    // Match the existing auto threshold without counting window decorations.
+    drawable || (body < 3 && (labels < 8 || body == 0)) || web_body_unobserved(snapshot)
+}
+
+/// Would a fresh picture add the missing body of a previously visual window?
+/// This describes what we can show, even when AX enumeration was incomplete.
+/// Unlike loading evidence it never authorizes waiting, hiding nodes or retrying.
+pub(crate) fn needs_visual_feedback(snapshot: &FactSnapshot) -> bool {
+    let observation = &snapshot.observation;
+    let [root] = items(observation, "roots") else { return false };
+    let Some(root) = root.as_str() else { return false };
+    let Some(window) = observation.get("nodes").and_then(|nodes| nodes.get(root)) else { return false };
+    if !matches!(window.get("role").and_then(Value::as_str), Some("window" | "sheet")) {
+        return false;
+    }
+    if web_body_unobserved(snapshot) {
+        return true;
+    }
+    let titles = entries(window, "relations")
+        .iter()
+        .filter(|(_, relation)| relation.get("kind").and_then(Value::as_str) == Some("labelled_by"))
+        .flat_map(|(_, relation)| items(relation, "targets").iter().filter_map(Value::as_str))
+        .collect::<HashSet<_>>();
+    entries(observation, "nodes").iter().all(|(key, node)| {
+        let role = node.get("role").and_then(Value::as_str);
+        if role == Some("static_text") && titles.contains(key.as_str()) {
+            return true;
+        }
+        if nonempty(inner(node, "text", "content"))
+            || nonempty(inner(node, "control_value", "value"))
+            || inner(node, "states", "editable").and_then(Value::as_bool) == Some(true)
+        {
+            return false;
+        }
+        key == root || match role {
+            Some("button") => matches!(
+                node.get("role_detail").and_then(Value::as_str),
+                Some("close" | "minimize" | "zoom" | "fullscreen")
+            ),
+            Some("canvas" | "image") => true,
+            Some("group" | "split_group" | "scroll_area" | "unknown") | None => !named_content(node),
+            _ => false,
+        }
+    })
+}
+
 pub(crate) fn window_content_unexposed(snapshot: &FactSnapshot) -> bool {
     let observation = &snapshot.observation;
     let [key] = items(observation, "roots") else { return false };
@@ -267,14 +483,17 @@ pub(crate) fn window_content_unexposed(snapshot: &FactSnapshot) -> bool {
     true
 }
 
-pub(crate) fn busy_nodes(snapshot: &FactSnapshot) -> Vec<&str> {
-    entries(&snapshot.observation, "nodes")
-        .iter()
-        .filter_map(|(key, node)| {
-            (inner(node, "states", "busy").and_then(Value::as_bool) == Some(true))
-                .then_some(key.as_str())
-        })
-        .collect()
+fn busy_reports(snapshot: &FactSnapshot) -> impl Iterator<Item = &str> {
+    entries(&snapshot.observation, "nodes").iter().filter_map(|(key, node)| {
+        (inner(node, "states", "busy").and_then(Value::as_bool) == Some(true)).then_some(key.as_str())
+    })
+}
+
+pub(crate) fn busy_nodes(capture: &ReadCapture) -> Vec<&str> {
+    // Only positive reports need validation before an optional recollection or a busy-content gap.
+    busy_reports(&capture.snapshot).filter(|token| {
+        capture.control_states(token).is_some_and(|states| states.get("busy") == Some(&Value::Bool(true)))
+    }).collect()
 }
 
 pub(crate) fn refreshable(snapshot: &FactSnapshot) -> bool {
@@ -299,13 +518,58 @@ mod tests {
     fn snapshot(nodes: &str, issues: &str) -> FactSnapshot {
         FactSnapshot {
             observation: decode_json(
-                format!(r#"{{"roots":["root"],"nodes":{nodes},"issues":{issues}}}"#).as_bytes(),
+                format!(r#"{{"session":"test","roots":["root"],"nodes":{nodes},"issues":{issues}}}"#).as_bytes(),
             )
             .unwrap(),
             facts: Value::Null,
             metadata: Value::Null,
             query: Value::Null,
         }
+    }
+
+    fn wants_ocr(nodes: &str) -> bool {
+        let capture = ReadCapture::new(snapshot(nodes, "[]"), None, Vec::new()).unwrap();
+        visual_text_needed(&capture)
+    }
+
+    #[test]
+    fn auto_text_uses_exposed_body_instead_of_frame_chrome_or_rendered_hints() {
+        let chrome = r#"
+            "root":{"role":"window","name":"Document text: a title"},
+            "close":{"role":"button","role_detail":"close","name":"Close this window"},
+            "zoom":{"role":"button","role_detail":"zoom","name":"Zoom this window"},
+            "min":{"role":"button","role_detail":"minimize","name":"Minimize this window"}
+        "#;
+        let ask = |extra: &str| wants_ocr(&format!("{{{chrome}{extra}}}"));
+        assert!(ask(""));
+        assert!(!ask(r#","body":{"role":"text_area","text":{"content":"订单明细"}}"#));
+        let labels = r#",
+            "a":{"role":"static_text","name":"Owner name"},
+            "b":{"role":"text_field","name":"Recipient name"},
+            "c":{"role":"button","name":"Export as PDF"}
+        "#;
+        assert!(!ask(labels));
+        assert!(ask(&format!(r#"{labels},"image":{{"role":"image","name":"Board"}}"#)));
+    }
+
+    #[test]
+    fn toolbar_entries_do_not_prove_the_addressed_page_is_present() {
+        let shell = r#"
+            "root":{"role":"window","supplements":[{"key":"document_uri","value":"https://example.test/doc"}],
+                "relations":{"children":{"targets":["frame"]}}},
+            "frame":{"role":"group","url":"https://example.test/doc"},
+            "toolbar":{"role":"toolbar"},
+            "back":{"role":"button","name":"Return to previous page"},
+            "forward":{"role":"button","name":"Continue forward"},
+            "address":{"role":"text_field","name":"Address or search"}
+        "#;
+        let needs = |base: &str, extra: &str| wants_ocr(&format!("{{{base}{extra}}}"));
+        assert!(needs(shell, ""));
+        assert!(!needs(shell, r#","page":{"role":"web_area","name":"Current page"}"#));
+        assert!(!needs(shell, r#","body":{"role":"text_area","text":{"content":"Notes"}}"#));
+        assert!(!needs(&shell.replace("https:", "file:"), ""));
+        assert!(!needs(&shell.replace(r#""url":"https:"#, r#""url":"http:"#), ""));
+        assert!(!needs(&shell.replace(r#""group""#, r#""link""#), ""));
     }
 
     #[test]
@@ -330,9 +594,12 @@ mod tests {
             "chrome":{"role":"button","role_detail":"close","states":{"busy":true},
                       "relations":{"children":{"kind":"children","targets":[]}}}
         }"#;
-        let complete = snapshot(nodes, "[]");
-        assert_eq!(busy_nodes(&complete), ["chrome"]);
+        let mut complete = snapshot(nodes, "[]");
         assert!(window_content_unexposed(&complete));
+        complete.facts = decode_json(br#"{"nodes":[{"node":"root"},{"node":"chrome","observed":true,
+            "values":{"states.busy":true},"fieldPaths":{"states.busy":["states","busy"]},"fieldStatus":{}}]}"#).unwrap();
+        let capture = ReadCapture::new(complete, None, Vec::new()).unwrap();
+        assert_eq!(busy_nodes(&capture), ["chrome"]);
         let incomplete = snapshot(nodes, r#"[{"path":["nodes"],"state":"partial"}]"#);
         assert!(!window_content_unexposed(&incomplete));
         let content = snapshot(

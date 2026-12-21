@@ -84,7 +84,12 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
         assert not native.queries
         assert len(native.finished) == len(calls)
         app = computer.app(new.app_id)
-        assert "Search" in app.read(window=new.window_ref).text
+        observation = app.read(window=new.window_ref)
+        assert "Search" in observation.text
+        heading = observation.text.splitlines()[0]
+        assert f"computer.app({new.app_id}).read(window={new.window_ref})" in heading
+        assert "instance:owned" not in heading
+        assert "instance:owned" in observation.read_details().text
         assert native.queries and all(query[0].root_window == "owned" for query in native.queries)
         assert sum(query["kind"] == "applications" for query in calls) == int(prime_directory)
         current_directory = app._instance.directory

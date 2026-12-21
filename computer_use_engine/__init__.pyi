@@ -33,6 +33,7 @@ __all__ = [
     "ElementMatch",
     "ElementPath",
     "ElementSelector",
+    "ElementState",
     "Observation",
     "ObservationError",
     "Point",
@@ -40,8 +41,11 @@ __all__ = [
     "TextPage",
     "View",
     "VisualElement",
+    "VisualElementInfo",
     "VisualIndex",
     "VisualRef",
+    "WindowCatalogue",
+    "WindowChoice",
     "WindowInfo",
     "__version__",
 ]
@@ -55,6 +59,16 @@ Button = Literal["left", "right", "middle"]
 class ClickOption:
     button: Button = "left"
     count: Literal[1, 2] = 1
+
+@dataclass(frozen=True, kw_only=True)
+class ElementState:
+    toggle: Literal["on", "off", "mixed"] | None
+    selected: bool | None
+    enabled: bool | None
+    focused: bool | None
+    busy: bool | None
+    expansion: Literal["expanded", "collapsed", "partial", "leaf"] | None
+
 
 class ElementMatch(TypedDict, total=False):
     # Canonical role words: 'menuItem' and 'menu item' select the same role.
@@ -72,7 +86,7 @@ class VisualElementInfo:
     label: str
     rect: tuple[float, float, float, float]
     source: str
-    confidence: float
+    confidence: float | None
     frame_id: str
     @property
     def center(self) -> tuple[float, float]: ...
@@ -81,7 +95,7 @@ class VisualIndex:
     frame_id: str
     elements: tuple[VisualElementInfo, ...]
     truncated: bool
-    source: str
+    source: str  # "unavailable" if there was no OCR provider evidence.
     detail: str
     def element(self, ref: int) -> VisualElementInfo | None: ...
 
@@ -239,14 +253,16 @@ class App:
     # 后端准备该目标的接收链，不因执行瞬间焦点变化改选窗口。
     def type_text(self, text: str, *, window: int | None = None) -> ActionResult: ...
     def paste(self, text: str, *, window: int | None = None) -> ActionResult: ...
-    def press_key(self, key: str, *, window: int | None = None) -> ActionResult: ...
+    def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
 
 class Element:
+    # Frozen provider state from this capture. None means unknown. No new UI query.
+    def state_in(self, observation: Observation) -> ElementState: ...
     @property
     def target(self) -> Target: ...
-    # 自动展示并返回控件子树，可通过游标继续读取。
-    def read(self, *, cursor: str | None = None) -> Observation: ...
-    # 打印并返回捕获的文本页，后续游标随页展示。
+    def read(
+        self, *, cursor: str | None = None, until_text: str | None = None, timeout_ms: int | None = None
+    ) -> Observation: ...
     def read_text(self, *, cursor: str | None = None, length: int = 4096) -> TextPage: ...
 
     # 操作这个控件；不转发给碰巧获得焦点的另一个控件。
@@ -272,7 +288,7 @@ class VisualElement:
     @property
     def rect(self) -> tuple[float, float, float, float]: ...
     @property
-    def confidence(self) -> float: ...
+    def confidence(self) -> float | None: ...
     @property
     def target(self) -> Target: ...
     def click(self, options: ClickOption | None = None) -> ActionResult: ...
@@ -290,6 +306,7 @@ class Observation:
     ) -> TextPage: ...
     text: str
     screenshot: bytearray | None
+    source_screenshot: bytearray | None
     preparation: Mapping[str, object] | None
     visual: VisualIndex | None
 

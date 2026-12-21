@@ -20,6 +20,9 @@ namespace ComputerUse.Windows
         internal readonly NativeOwnershipState State;
         internal readonly string Detail;
         internal readonly bool RestrictInput;
+        // A provider can nest a separate HWND under its owner. This hint
+        // belongs to the observed edge and never participates in input.
+        internal IntPtr ForeignHandle;
         internal NativeObservationScope(NativeOwnershipState state, string detail, bool restrictInput = false)
         {
             State = state;
@@ -82,7 +85,8 @@ namespace ComputerUse.Windows
         // A foreign HWND alone is not outside: hosted fragments can cross
         // HWND/process boundaries. Only a completed path to the UIA desktop
         // proves outside; an incomplete/broken provider path remains unknown.
-        internal static NativeObservationScope Read(object element, INativeObservationAncestry tree, Request request)
+        internal static NativeObservationScope Read(object element, INativeObservationAncestry tree, Request request,
+                                                     Action<IntPtr> nearest = null)
         {
             var seen = new HashSet<string>();
             string incomplete = "";
@@ -95,8 +99,15 @@ namespace ComputerUse.Windows
                 {
                     handle = tree.Handle(element);
                     if (tree.Inside(handle))
+                    {
+                        // Only an unbroken Raw View prefix can also answer the
+                        // immediate 64-step nearest-HWND query. Hosted fragments,
+                        // missing facts and deeper paths keep that separate query.
+                        if (nearest != null && depth < 64 && !foreignAncestor && incomplete.Length == 0)
+                            nearest(handle);
                         return new NativeObservationScope(NativeOwnershipState.Confirmed,
                                                           "Native HWND belongs to the selected window." + incomplete);
+                    }
                 }
                 catch (Exception error)
                 {

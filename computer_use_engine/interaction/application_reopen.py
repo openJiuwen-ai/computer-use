@@ -77,7 +77,7 @@ async def reopen_application(controller, ui, collect):
     if window_present:
         action_completed(receipt)
     else:
-        observations_before_write(ui)
+        observations_before_write(controller)
         try:
             with controller.port.calls.claim(3000) as remaining:
                 async with controller.port.calls.operation(target, remaining, intent=Intent("reopen")) as lease:

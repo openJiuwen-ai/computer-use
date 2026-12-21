@@ -199,6 +199,10 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
         }
     }
 
+    func requireCurrent(_ connection: CaptureWire) throws {
+        guard current === connection else { throw CaptureConnectionLost() }
+    }
+
     func call(_ method: String, _ params: [String: Any], on connection: CaptureWire? = nil,
               onSend: (() -> Void)? = nil) async throws -> [String: Any] {
         guard !closing || method == "session.close" else { throw CancellationError() }
@@ -211,7 +215,7 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
         func expiry() -> Error { cutoff < deadline ? ObservationBudgetExceeded() : RequestDeadlineExceeded() }
         let wire: CaptureWire
         if let connection {
-            guard current === connection else { throw CaptureConnectionLost() }
+            try requireCurrent(connection)
             wire = connection
         } else {
             do { wire = try await open(deadline: cutoff) }

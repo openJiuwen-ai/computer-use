@@ -8,7 +8,7 @@ import logging
 import os
 import socket
 import sys
-from collections import deque
+from copy import deepcopy
 
 from computer_use.native import driver_exec
 from computer_use.native.preview import is_preview_event
@@ -16,6 +16,7 @@ from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
 from .output import OutputBuffer, is_output
+from .progress import USER_STOP_NOTICE, ProgressHistory, cooperative_stop_notice, interruption_notice, without_delivery
 from .worker_lifecycle import EXIT_SETTLE_SECONDS, READY_ENV, WorkerLifecycle, WorkerStartupFailure
 from .worker_transport import (
     FRAMED_PROTOCOL,
@@ -35,6 +36,29 @@ _LOG = logging.getLogger(__name__)
 
 def execution_error(message):
     return dict(content=[dict(type="text", text=message)], isError=True)
+
+
+def unsent_script(message):
+    """A rejection before reservation has no execution ID or progress record."""
+    return {**execution_error(message), "_meta": {"computer-use": {"scriptDispatched": False}}}
+
+
+def _blocked_by_reset(result, previous):
+    # Reset also exposes historical progress for its own caller. A waiting
+    # script can only inherit the interruption that it actually waited for.
+    metadata = result.get("_meta", {}).get("computer-use", {})
+    reason = result["content"][0]["text"].removesuffix(interruption_notice(metadata))
+    blocked = unsent_script(reason + "\nThe current script was not sent.")
+    progress = metadata.get("progress") or {}
+    if (
+        previous and all(progress.get(key) == value for key, value in previous.items())
+        and (progress.get("completion") == "unknown" or progress.get("stopReason") == "user_stopped"
+             or progress.get("replyInterrupted"))
+    ):
+        facts = blocked["_meta"]["computer-use"]
+        facts["interruptedProgress"] = deepcopy(progress)
+        blocked["content"][0]["text"] += interruption_notice(facts)
+    return blocked
 
 
 def completed(value):
@@ -78,9 +102,22 @@ class ExecutionSession:
         self._worker = None
         self._generation = 0
         self._next_id = 1
-        self._last_progress = None
+        self._history = ProgressHistory()
+        self._request = None
         self._journal = Journal(allow_global_input=allow_global_input)
         self._tasks = set()
+
+    @property
+    def _last_progress(self):
+        return self._history.latest
+
+    def read_progress(self, *, execution_id=None, session_id=None):
+        """Read retained evidence without starting, stopping or querying a worker."""
+        result = self._history.read(execution_id=execution_id, session_id=session_id)
+        pending, progress = self._pending, result["progress"]
+        if pending and pending["userStopped"] and progress and progress["executionId"] == pending["id"]:
+            progress["stopReason"] = "user_stopped"
+        return result
 
     def _track(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -146,34 +183,50 @@ class ExecutionSession:
         self._activity_ends[scope] = result
         return result
 
-    def execute(self, code, signal=None, title=None, on_progress=None, *, activity_scope=None):
+    def execute(self, code, signal=None, title=None, on_progress=None, *, activity_scope=None, request_id=None):
         """Reserve execution before scheduling, including when not yet awaited."""
         try:
             asyncio.get_running_loop()
         except RuntimeError:
 
             async def deferred():
-                return await self.execute(code, signal, title, on_progress, activity_scope=activity_scope)
+                return await self.execute(
+                    code, signal, title, on_progress, activity_scope=activity_scope, request_id=request_id
+                )
 
             return deferred()
+        reject = unsent_script if code is not None else execution_error
         if code is not None and activity_scope in self._activity_ends:
-            return completed(execution_error("Application activity scope has ended."))
+            return completed(reject("Application activity scope has ended."))
         if self._closed:
-            return completed(execution_error("Execution session is closed."))
+            return completed(reject("Execution session is closed."))
         if self._resetting is not None:
-            return self._track(self._after_reset(self._resetting, code, signal, title, on_progress, activity_scope))
+            current = self._history.current
+            return self._track(self._after_reset(
+                self._resetting, current.identity if current else None,
+                code, signal, title, on_progress, activity_scope, request_id,
+            ))
         if self._retiring is not None:
-            return completed(execution_error("Native cleanup: pending. Code execution: not started."))
+            return completed(reject("Native cleanup: pending. Code execution: not started."))
         if self._pending is not None or self._starting:
-            return completed(execution_error("Another call is running. This call's code execution: not started."))
+            return completed(reject("Another call is running. This call's code execution: not started."))
         if signal is not None and signal.is_set():
-            return completed(execution_error("Call cancelled before execution."))
+            return completed(reject("Call cancelled before execution."))
         self._starting = True
         generation = self._generation
         starting = self._track(self._start())
         self._start_task = starting
 
-        execution = self._track(self._execute(starting, generation, code, signal, title, on_progress, activity_scope))
+        execution_id = self._next_id
+        self._next_id += 1
+        if code is not None:
+            self._history.start(execution_id, generation)
+            # Only a reserved script can claim a progress record. Rejected
+            # calls and activity cleanup have no script execution of their own.
+            self._request = (request_id, self._history.session_id, execution_id) if type(request_id) is int else None
+        execution = self._track(
+            self._execute(starting, generation, execution_id, code, signal, title, on_progress, activity_scope)
+        )
         self._current_call = execution
         self._current_scope = activity_scope
 
@@ -182,19 +235,32 @@ class ExecutionSession:
                 self._current_call = self._current_scope = None
             # Cancellation before the coroutine's first step cannot enter its
             # try/finally. Retire the already reserved startup in that case too.
-            if task.cancelled() and generation == self._generation:
+            if task.cancelled() and generation == self._generation and self._start_task is starting:
                 self.reset("Call cancelled.")
 
         execution.add_done_callback(finished)
         return execution
 
-    async def _after_reset(self, resetting, code, signal, title, on_progress, activity_scope):
+    async def _after_reset(self, resetting, previous, code, signal, title, on_progress, activity_scope, request_id):
         result = await asyncio.shield(resetting)
-        return result if result.get("isError") else await self.execute(
-            code, signal, title, on_progress, activity_scope=activity_scope
+        if result.get("isError"):
+            return result if code is None else _blocked_by_reset(result, previous)
+        return await self.execute(
+            code, signal, title, on_progress, activity_scope=activity_scope, request_id=request_id
         )
 
-    async def _execute(self, starting, generation, code, signal, title, on_progress, activity_scope):
+    async def _execute(self, starting, generation, id_, code, signal, title, on_progress, activity_scope):
+        def not_started(reason):
+            result = execution_error(reason)
+            meta = self._journal.metadata()
+            if code is not None:
+                if generation == self._generation and self._history.current is not None:
+                    self._history.finish("not_started", failed=True)
+                meta.update(self.read_progress(session_id=self._history.session_id, execution_id=id_))
+                meta["executionId"] = id_
+            result["_meta"] = {"computer-use": meta}
+            return result
+
         startup_cancel = None
         if signal is not None:
 
@@ -213,7 +279,8 @@ class ExecutionSession:
                     await worker.settle(min(EXIT_SETTLE_SECONDS, worker.remaining()))
                     raise WorkerStartupFailure(worker.failure("The worker channel closed before this call was sent."))
         except asyncio.CancelledError:
-            await asyncio.shield(self.reset("Call cancelled."))
+            if generation == self._generation and self._start_task is starting:
+                await asyncio.shield(self.reset("Call cancelled."))
             raise
         except Exception as error:
             worker = self._worker
@@ -228,11 +295,9 @@ class ExecutionSession:
                 reset = await self.reset(reason)
             else:
                 reset = await asyncio.shield(self._resetting) if self._resetting is not None else None
-            result = execution_error(
+            return not_started(
                 reason + ("\n" + reset["content"][0]["text"] if reset is not None and reset.get("isError") else "")
             )
-            result["_meta"] = {"computer-use": self._journal.metadata()}
-            return result
         finally:
             if startup_cancel is not None:
                 startup_cancel.cancel()
@@ -246,15 +311,13 @@ class ExecutionSession:
                 if signal is not None and signal.is_set()
                 else "Execution was reset before code was sent. "
             )
-            return execution_error(
+            return not_started(
                 reason
                 + "Code execution: not started."
                 + ("\n" + reset["content"][0]["text"] if reset is not None and reset.get("isError") else "")
             )
         if signal is not None and signal.is_set():
-            return execution_error("Call cancelled before execution.")
-        id_ = self._next_id
-        self._next_id += 1
+            return not_started("Call cancelled before execution.")
         if code is not None:
             self._journal.record(dict(kind="execution_start", executionId=id_, title=title, code=code))
         loop = asyncio.get_running_loop()
@@ -267,12 +330,13 @@ class ExecutionSession:
             title=title,
             startedAt=loop.time(),
             output=OutputBuffer(),
-            receipts=deque(maxlen=8),
+            evidence=self._history.current,
             experienceCalls={},
             future=future,
             timer=None,
             cancel=None,
             sent=False,
+            userStopped=False,
             waitAllowance=60.0,
             deadline=loop.time() + self.timeout_ms / 1000,
         )
@@ -287,6 +351,8 @@ class ExecutionSession:
             self.reset(f"Execution exceeded {self.timeout_ms} ms without native command progress.")
 
         def schedule():
+            if pending["userStopped"] or self._resetting is not None:
+                return
             deadline = min(script_deadline, min(command_deadlines.values(), default=script_deadline))
             if pending["timer"] is not None:
                 pending["timer"].cancel()
@@ -337,7 +403,8 @@ class ExecutionSession:
 
             async def cancel():
                 await signal.wait()
-                self.reset("Call cancelled.")
+                if self._pending is pending:
+                    self.reset("Call cancelled.", cancel_running=True)
 
             pending["cancel"] = self._track(cancel())
         try:
@@ -364,8 +431,26 @@ class ExecutionSession:
         except asyncio.CancelledError:
             # Cancellation while draining an already-written request has the
             # same unknown effects and retirement barrier as awaiting its result.
-            await asyncio.shield(self.reset("Call cancelled."))
+            # Once the worker result is committed, a later call may own the worker.
+            if self._pending is pending:
+                await asyncio.shield(self.reset("Call cancelled.", cancel_running=True))
             raise
+
+    def _stop_by_user(self, execution_id):
+        pending = self._pending
+        if self._resetting is not None or pending is None:
+            return
+        if pending["id"] != execution_id or pending["userStopped"]:
+            return
+        pending["userStopped"] = True
+        pending["timer"].cancel()
+        loop = asyncio.get_running_loop()
+        pending["deadline"] = loop.time() + CLEANUP_TIMEOUT_SECONDS
+        pending["timer"] = loop.call_at(pending["deadline"], self.reset, "Worker did not settle after Esc.")
+        try:
+            write_message(self._writer, {"cancelExecutionId": execution_id})
+        except (OSError, RuntimeError):
+            self.reset("Lost worker connection while stopping execution.")
 
     def configure_preview(self, output):
         if self._writer is not None and not self._writer.is_closing():
@@ -547,6 +632,8 @@ class ExecutionSession:
                         pending = self._pending
                         if pending is not None and message.get("executionId") == pending["id"]:
                             kind = event.get("kind")
+                            if pending["evidence"] is not None:
+                                pending["evidence"].record_event(event)
                             if kind in ("command_start", "command_end"):
                                 pending["progress"](event)
                             elif kind == "script_wait":
@@ -557,16 +644,22 @@ class ExecutionSession:
                     pending = self._pending
                     if pending is not None and message.get("executionId") == pending["id"]:
                         pending["output"].pin_read(message["pinRead"])
-                elif "output" in message:
+                elif "output" in message or "receipt" in message:
                     pending = self._pending
                     if pending is None or message.get("executionId") != pending["id"]:
+                        continue
+                    receipt = message.get("receipt")
+                    if isinstance(receipt, dict) and pending["evidence"] is not None:
+                        pending["evidence"].record_receipt(receipt)
+                    # Omitted receipts and admitted reprints both update the
+                    # interruption notice. Only original receipts count as input.
+                    if isinstance(message.get("receiptNotice"), str):
+                        pending["receiptNotice"] = message["receiptNotice"]
+                    if "output" not in message:
                         continue
                     if not is_output(message["output"]):
                         raise ValueError("Execution process returned invalid output.")
                     block = message["output"]
-                    receipt = message.get("receipt")
-                    if isinstance(receipt, dict):
-                        pending["receipts"].append(receipt)
                     self._journal.record(
                         dict(
                             kind="output",
@@ -579,14 +672,26 @@ class ExecutionSession:
                     if message.get("readResult") is True:
                         pending["output"].append_read(block["text"])
                     else:
-                        pending["output"].append(
-                            block, message.get("mergeText") is True, stdout=message.get("stdout") is True
-                        )
+                        # This stream is only an interruption fallback. It may merge receipts
+                        # with extra newlines where the final reply interleaves observations.
+                        # Keep a bounded prefix and continue receiving receipts and the reply.
+                        if not pending.get("streamLimit"):
+                            pending["streamLimit"] = pending["output"].append_if_fits(
+                                block, message.get("mergeText") is True, stdout=message.get("stdout") is True
+                            )
                 else:
+                    execution_id = message.pop("executionId", None)
+                    if self._pending is None or execution_id != self._pending["id"]:
+                        continue
                     if not isinstance(message.get("content"), list) or any(
                         not is_output(block) for block in message["content"]
                     ):
                         raise ValueError("Execution process returned invalid output.")
+                    if (draining := self._pending.get("draining")) is not None:
+                        # Reset owns this reply. Acknowledge the terminal state but
+                        # never publish observations into the next worker generation.
+                        draining.set_result(message)
+                        return
                     self._finish(message)
         except Exception as failure:
             error = failure
@@ -618,6 +723,41 @@ class ExecutionSession:
         if worker.started:
             self.reset(reason)
 
+    @staticmethod
+    def _stopped_output(result, streamed, meta, *, message=USER_STOP_NOTICE):
+        """Keep Esc visible without exceeding the same budget as other diagnostics."""
+        if receipts := meta.get("stopReceipts"):
+            message += "\n" + receipts
+        notice = {"type": "text", "text": message}
+        if OutputBuffer().admits(notice, *result["content"]):
+            result["content"].insert(0, notice)
+            for key in ("observationBlocks", "observationContext"):
+                if key in meta:
+                    meta[key] = [{**mark, "index": mark["index"] + 1} for mark in meta[key]]
+            return
+        # Only the matching stream has trustworthy stdout spans. Reordering
+        # or superseding observations can change the worker's final layout.
+        output = streamed
+        if result["content"] != output.content:
+            output = OutputBuffer()
+            for block in result["content"]:
+                output.append(block)
+        marks = meta.get("observationBlocks", ())
+        original = {mark["index"]: result["content"][mark["index"]]["text"] for mark in marks}
+        if output.append_terminal_diagnostic(message):
+            meta["terminalSuffixChars"] = len(message)
+        else:
+            output.reclaim_stdout_for_diagnostic(message)
+            previous = meta.get("terminalDiagnostic")
+            meta["terminalDiagnostic"] = f"{message}\n{previous}" if previous else message
+        result["content"] = output.content.copy()
+        meta["observationBlocks"] = [
+            mark for mark in marks if output.content[mark["index"]]["text"] == original[mark["index"]]
+        ]
+        if "observationContext" in meta:
+            retained = {mark["index"] for mark in meta["observationBlocks"]}
+            meta["observationContext"] = [row for row in meta["observationContext"] if row["index"] in retained]
+
     def _finish(self, result, *, interrupted=False):
         pending, self._pending = self._pending, None
         if pending is None:
@@ -641,6 +781,21 @@ class ExecutionSession:
             if not pending["future"].done():
                 pending["future"].set_result(result)
             return
+        worker_meta = result.get("_meta", {}).get("computer-use", {})
+        if interrupted:
+            # Streamed text was never acknowledged as an observation. A
+            # tree-like print must not fall through to legacy history trimming.
+            worker_meta["observationBlocks"] = []
+            worker_meta.pop("observationContext", None)
+        elif pending["userStopped"]:
+            # Esc may rewrite the final block and its diagnostic.
+            worker_meta.pop("terminalSuffixChars", None)
+            worker_meta.pop("captureNotices", None)
+            self._stopped_output(
+                result, pending["output"], worker_meta,
+                message=cooperative_stop_notice(pending["evidence"].snapshot()),
+            )
+            result["isError"] = True
         duration = (asyncio.get_running_loop().time() - pending["startedAt"]) * 1000
         self._journal.record(
             dict(
@@ -656,22 +811,20 @@ class ExecutionSession:
                 ],
             )
         )
-        worker_meta = result.get("_meta", {}).get("computer-use", {})
         completion = "finished"
+        terminal = result
         if interrupted:
-            completion = "unknown" if pending["sent"] else "not_started"
-        self._last_progress = {
-            "executionId": pending["id"],
-            "completion": completion,
-            "receipts": list(pending["receipts"]),
-        }
-        if result.get("isError"):
-            self._last_progress["isError"] = True
-        if "failure" in worker_meta:
-            failure = worker_meta["failure"]
-            self._last_progress["failure"] = {
-                key: failure[key] for key in ("code", "target", "effect", "receipt", "scope_cleanup") if key in failure
-            }
+            draining = pending.get("draining")
+            if draining is not None and draining.done():
+                terminal = draining.result()
+            else:
+                completion = "unknown" if pending["sent"] else "not_started"
+        else:
+            pending["evidence"].link_delivered(result["content"], worker_meta.get("observationBlocks", ()))
+        progress = self._history.finish(
+            completion, stopped=pending["userStopped"], interrupted=interrupted,
+            failed=terminal.get("isError"), failure=terminal.get("_meta", {}).get("computer-use", {}).get("failure"),
+        )
         calls = [
             {**call, "status": "unknown"} if call["status"] == "running" else call
             for call in pending["experienceCalls"].values()
@@ -683,55 +836,88 @@ class ExecutionSession:
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
                 **{
                     key: worker_meta[key]
-                    for key in ("receipts", "failure", "dragResults", "verification", "terminalDiagnostic")
+                    for key in (
+                        "receipts", "failure", "dragResults", "verification", "terminalDiagnostic",
+                        "terminalSuffixChars", "captureNotices", "captureFloor", "observationBlocks", "observationContext",
+                    )
                     if key in worker_meta
                 },
                 **({"experienceCalls": calls} if calls else {}),
                 "executionId": pending["id"],
                 "durationMs": duration,
-                "progress": self._last_progress,
+                "progress": progress,
                 **({"title": pending["title"]} if pending["title"] else {}),
             },
         }
+        # A later script error leaves earlier captures in this worker.
+        # Interrupted streams and Esc can instead replace or reorder blocks.
+        if not interrupted and not pending["userStopped"] and (omitted := worker_meta.get("omittedObservationBlocks")):
+            result["_meta"]["computer-use"]["omittedObservationBlocks"] = omitted
         pending["cleanup"]()
         if not pending["future"].done():
             pending["future"].set_result(result)
 
-    def reset(self, reason="Execution reset requested."):
-        if self._resetting is not None:
-            return asyncio.shield(self._resetting)
-        # Once code was sent, resetting Python state cannot prove how far that
-        # code ran. Keep that execution fact alongside any streamed receipts.
-        pending = self._pending
-        dispatch = (
-            "Code dispatch: sent. Completion: unknown."
-            if pending is not None and pending["sent"]
-            else "Code dispatch: not sent."
-            if pending is not None
-            else None
-        )
-        self._select_preview(None)
-        self._generation += 1
-        worker, self._worker = self._worker, None
-        if worker is not None:
-            worker.stop_startup()
-        starting = self._start_task
+    def _cancel_write(self, pending):
+        """Give an active SDK write a bounded chance to release its input and report it."""
+        if (
+            pending is None or not pending["sent"]
+            or pending["evidence"] is None or not pending["evidence"].writing
+            or self._writer is None or self._child is None or self._child.returncode is not None
+        ):
+            return None
+        # Esc already sent the stop. A concurrent RPC cancellation still
+        # needs the same write's release and terminal evidence.
+        if not pending["userStopped"]:
+            try:
+                write_message(self._writer, {"cancelExecutionId": pending["id"]})
+            except (OSError, RuntimeError):
+                return None
+        pending["draining"] = asyncio.get_running_loop().create_future()
+        return pending["draining"]
+
+    def _terminate_worker(self):
         child, self._child = self._child, None
         if child is not None and child.returncode is None:
             try:
                 child.kill()
             except ProcessLookupError:
                 _LOG.debug("Worker cleanup or notification did not complete.", exc_info=True)
-        earlier = self._retiring if self._retiring is not None else self._exited
-        self._exited = None
         if self._writer is not None:
             self._writer.close()
             self._writer = None
         self._reader = None
-        if self._pending is not None:
-            self._pending["cleanup"]()
+
+    def reset(self, reason="Execution reset requested.", *, recover_request=None, cancel_running=False):
+        # A late automatic reset must not discard a different script's state.
+        if recover_request is not None and (not self._request or self._request[0] != recover_request):
+            return completed({"content": []})
+        if self._resetting is not None:
+            return asyncio.shield(self._resetting)
+        # Once code was sent, resetting Python state cannot prove how far that
+        # code ran. Keep that execution fact alongside any streamed receipts.
+        pending = self._pending
+        draining = self._cancel_write(pending) if cancel_running or recover_request is not None else None
+        self._select_preview(None)
+        if pending is None and self._history.current is not None:
+            # Startup was reserved, but no bytes of this request reached the worker.
+            self._history.finish("not_started", failed=True)
+        self._generation += 1
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.stop_startup()
+        starting = self._start_task
+        if draining is None:
+            self._terminate_worker()
+        earlier = self._retiring if self._retiring is not None else self._exited
+        self._exited = None
+        if pending is not None:
+            pending["cleanup"]()
 
         async def retire():
+            if draining is not None:
+                # This wait uses part of the existing reset timeout. Preserve
+                # the normal hard retirement barrier for an unresponsive task.
+                await asyncio.wait((draining,), timeout=min(0.75, CLEANUP_TIMEOUT_SECONDS / 2))
             if starting is not None:
                 try:
                     await asyncio.shield(starting)
@@ -742,18 +928,10 @@ class ExecutionSession:
                     self._starting = False
             # Process creation yields in Python. A reset during that yield must
             # retire the newly created worker before admitting any later call.
-            late, self._child = self._child, None
             late_worker, self._worker = self._worker, None
             if late_worker is not None:
                 late_worker.stop_startup()
-            if late is not None and late.returncode is None:
-                try:
-                    late.kill()
-                except ProcessLookupError:
-                    _LOG.debug("Worker cleanup or notification did not complete.", exc_info=True)
-            if self._writer is not None:
-                self._writer.close()
-                self._writer = None
+            self._terminate_worker()
             exited, self._exited = self._exited, None
             if earlier is not None:
                 await asyncio.shield(earlier)
@@ -786,17 +964,30 @@ class ExecutionSession:
                         self._retiring = None
 
                 retired.add_done_callback(clear)
-            diagnostic = "\n".join(
-                part
-                for part in (reason, dispatch, failure if failure is not None else RESET_NOTICE)
-                if part is not None
+            evidence = pending["evidence"] if pending is not None else None
+            dispatch = None
+            if pending is not None:
+                if draining is not None and draining.done():
+                    dispatch = "Code dispatch: sent. Worker finished. Reply interrupted."
+                elif pending["sent"]:
+                    dispatch = "Code dispatch: sent. Completion: unknown."
+                else:
+                    dispatch = "Code dispatch: not sent."
+            parts = (
+                USER_STOP_NOTICE if pending is not None and pending["userStopped"] else "",
+                reason, dispatch, evidence.pending_notice() if evidence is not None else "",
+                pending.get("receiptNotice") if pending is not None else "",
+                failure if failure is not None else RESET_NOTICE,
             )
-            if self._pending is not None:
+            message = "\n".join(part for part in parts if part)
+            result = execution_error(message)
+            if pending is not None:
+                output = pending["output"]
                 metadata = {}
-                content = self._pending["output"].final_content(diagnostic, metadata=metadata)
-                result = {"content": content, "isError": True, "_meta": {"computer-use": metadata}}
-            else:
-                result = execution_error(diagnostic)
+                result["content"] = output.final_content(message, metadata=metadata)
+                if "terminalDiagnostic" not in metadata:
+                    metadata["terminalSuffixChars"] = len(message)
+                result["_meta"] = {"computer-use": metadata}
             self._journal.record(dict(kind="execution_reset", reason=reason, complete=failure is None))
             self._finish(result, interrupted=True)
             if failure is not None:
@@ -820,7 +1011,17 @@ class ExecutionSession:
                     ]
                 )
             if self._last_progress is not None:
-                reply["_meta"] = {"computer-use": {"progress": self._last_progress}}
+                metadata = self.read_progress()
+                for key in ("progress", "interruptedProgress"):
+                    if key in metadata:
+                        metadata[key] = without_delivery(metadata[key])
+                if self._request:
+                    request_id, session_id, execution_id = self._request
+                    record = metadata["progress"]
+                    if (session_id, execution_id) == (record["sessionId"], record["executionId"]):
+                        metadata["progressRequestId"] = request_id
+                reply["_meta"] = {"computer-use": metadata}
+                reply["content"][0]["text"] += interruption_notice(metadata)
             return reply
 
         task = asyncio.create_task(reset())

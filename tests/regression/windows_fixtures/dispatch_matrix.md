@@ -33,7 +33,7 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | App.begin_drag(start,window,timeout) | point on original window | held directed button | bind prepare send cleanup | app_held_drag |
 | App.type_text(text,window) | window recipient | edit, directed characters | bind prepare send cleanup | windows_bound_dispatch |
 | App.paste(text,window) | window recipient | WM_PASTE, directed chord, restore | bind prepare send cleanup | windows_dispatch_guarantee |
-| App.press_key(key,window) | window recipient | directed key pair and modifiers | bind prepare send cleanup | windows_bound_dispatch |
+| App.press_key(key,window,at) | window recipient | directed key pair and modifiers, positioned keys require native support | bind prepare send cleanup | windows_bound_dispatch |
 | Target.at(point) | delivered image | retain capture and change the image point | bind | compatibility/mcp_image_delivery_coordinates |
 | Target.preview() | retained image point | local preview of the captured pixels | read | compatibility/mcp_image_delivery_coordinates |
 | TouchGesture.finger(index) | touch-only plan | select a contact timeline | prepare | ../unit_tests/mobile_motion |
@@ -47,7 +47,8 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | DragGesture.status() | retained gesture | original owner state | read | app_held_drag |
 | DragGesture.release() | retained gesture | matching release or already ended | send cleanup | app_held_drag |
 | Element.target() | retained element | object reference | bind | windows_query_root |
-| Element.read(cursor) | retained element | node and page | bind read | windows_query_root |
+| Element.read(cursor,until_text,timeout_ms) | retained element | node, page and bounded text wait | bind read | element_observe_until |
+| Element.state_in(observation) | retained element | lookup in supplied capture | bind read | captured_element_state |
 | Element.read_text(cursor,length) | retained element | text ranges and pagination | bind read | windows_query_root |
 | Element.click(options) | retained element | equivalent object, directed point | bind prepare send cleanup | windows_bound_dispatch |
 | Element.scroll(direction,pages) | retained viewport | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |

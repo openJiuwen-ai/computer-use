@@ -2,7 +2,7 @@
 
 //! Evidence used to advertise UIA and AT-SPI input routes.
 
-use super::{field, Capabilities, Field, Support, Value};
+use super::{disputed, field, Capabilities, Field, Support, Value};
 use crate::facts::provider::reference_scope;
 
 fn role(platform: &str, raw: Field<'_>) -> Option<String> {
@@ -51,8 +51,7 @@ fn role(platform: &str, raw: Field<'_>) -> Option<String> {
 
 fn interfaces(items: Field<'_>) -> &[Value] {
     match items {
-        Field::Value(value) => value.as_seq().filter(|items| items.len() <= 64 &&
-            items.iter().all(|item| item.as_str().is_some_and(|item| !item.is_empty()))).unwrap_or_default(),
+        Field::Value(value) => crate::facts::provider::operation_interfaces(value),
         _ => &[],
     }
 }
@@ -112,7 +111,9 @@ fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
     }
 }
 
-pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], scope: Option<&str>) -> Option<Capabilities> {
+pub(super) fn capabilities(
+    platform: &str, node: &Value, features: &[String], scope: Option<&str>, conflicts: &[Value],
+) -> Option<Capabilities> {
     use Support::{Available, Unavailable, Unknown};
 
     let values = node.get("values")?;
@@ -135,31 +136,34 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
     if scope == Some("applicationContent") || outside {
         return Some(Capabilities::all(Unavailable));
     }
-    if enabled == Some(false) {
+    if enabled == Some(false) && !disputed(conflicts, "states.enabled") {
         let status = if windows { Unknown } else { Unavailable };
         return Some(Capabilities::all(status));
     }
     let role_field = if windows { "ControlType" } else { "role" };
     let name = role(platform, get(role_field));
     let role = name.as_deref();
-    let editable = if windows { None } else { get("editable").flag() };
-    let focusable = get(if windows { "IsKeyboardFocusable" } else { "focusable" }).flag() == Some(true);
-    let read_only = get(if windows { "Value.IsReadOnly" } else { "readOnly" }).flag();
+    let editable = if windows || disputed(conflicts, "states.editable") { None } else { get("editable").flag() };
+    let focusable = !disputed(conflicts, "states.focusable")
+        && get(if windows { "IsKeyboardFocusable" } else { "focusable" }).flag() == Some(true);
+    let read_only = if disputed(conflicts, "control_value.read_only") { None }
+        else { get(if windows { "Value.IsReadOnly" } else { "readOnly" }).flag() };
     let interfaces = interfaces(get(if windows { "SupportedPatterns" } else { "interfaces" }));
-    let uses = |item| interfaces.iter().any(|value| value.as_str() == Some(item));
+    let uses = |item| !disputed(conflicts, item) && interfaces.iter().any(|value| value.as_str() == Some(item));
     let editor = matches!(role, Some("textField" | "textArea" | "document" | "webArea" | "incrementor" | "comboBox" | "unknown"));
     let mut result = Capabilities::all(Unknown);
     if has("nativeActionIntents") && click(platform, role, node.get("actions")?) {
         result.click = Available;
     }
     if windows {
-        let text_read_only = get("Text.IsReadOnly").flag();
+        let text_read_only = if disputed(conflicts, "text.read_only") { None } else { get("Text.IsReadOnly").flag() };
         let can_focus = has("nativeKeyboardIntents") && focusable;
         let editing = editor && read_only != Some(true) && text_read_only != Some(true)
             && (uses("ValuePatternIdentifiers.Pattern") && read_only == Some(false)
                 || uses("TextPatternIdentifiers.Pattern") && text_read_only == Some(false));
         if can_focus { result.focus = Available; }
-        let group = editable_group(values, states);
+        let group = editable_group(values, states) && text_read_only == Some(false)
+            && uses("TextPatternIdentifiers.Pattern");
         if has("nativeTextInput") && focusable && (editing || group) {
             result.type_text = Available;
             let selection = get("Text.SupportedTextSelection");
@@ -186,6 +190,7 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
         let keyboard = has("nativeKeyboardIntents") && component;
         let raw = values.get(role_field).and_then(Value::as_str);
         let editing = editor && editable == Some(true) && read_only != Some(true) && raw != Some("password text")
+            && !(read_only.is_none() && values.get("readOnly").is_some())
             && (uses("EditableText") || component && (uses("Text")
                 || matches!(role, Some("textField" | "textArea" | "webArea" | "document" | "incrementor"))));
         if editing {

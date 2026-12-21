@@ -318,7 +318,7 @@ def test_client_reset_keeps_the_notice_and_receipt_with_full_read_output(tmp_pat
                 for _ in range(200):
                     time.sleep(0.03)
             """))
-            while not task.done() and not (session._pending and session._pending["receipts"]):
+            while not task.done() and not (session._pending and session._pending["evidence"].receipts):
                 await asyncio.sleep(0.01)
             assert session._pending is not None
             await session.reset()

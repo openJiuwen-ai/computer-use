@@ -27,8 +27,21 @@ class ClickOptions(NamedTuple):
     refinable_pointer: bool
 
 
-def preferred_clicks(groups):
+def preferred_clicks(facts, groups):
     """Rank only admitted routes, after permissions and prior attempts have been applied."""
+    if facts.platform == "macos" and facts.native_role == "AXPopUpButton":
+        # A directed down can make the popup's document key without
+        # recording a window loan. A document-bound press prepares and
+        # returns that loan. Only rank admitted actions, so a failed
+        # preparation still leaves the pointer available.
+        ready, background, _ = groups
+        if any(command.primitive.click.delivery == "surface_pointer" for command in ready):
+            presses = [
+                command for command in background
+                if command.primitive.action == "AXPress" and command.primitive.click.equivalence == "elementClick"
+            ]
+            if presses:
+                groups = (presses, *groups)
     primary = [
         [command for command in group if command.primitive.click.equivalence != "fallbackOnly"] for group in groups
     ]
@@ -107,7 +120,7 @@ def click_options(value: CandidateSet) -> ClickOptions:
         exclusions.append(
             ClickSelectionExclusion(offer.route_family, reason, facts.observed, history.failed_steps.get(key))
         )
-    choices = preferred_clicks((ready, background, foreground))
+    choices = preferred_clicks(facts, (ready, background, foreground))
     if click_refresh is not None and not click_refresh.same_candidate:
         # Within this impact tier give each qualified route a first attempt
         # before spending another one's pre-dispatch refresh.

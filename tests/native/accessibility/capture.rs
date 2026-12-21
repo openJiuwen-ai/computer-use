@@ -54,15 +54,16 @@
             snapshot.comparison(vec![Some("surface".into())], display, 0, &mut Default::default()).unwrap()
         };
         let normal = |value: &Arc<ReadCapture>| {
-            CompactSnapshot::prepare(value.prepare(&aliases, options.clone()).unwrap(), None, 0).unwrap()
+            CompactSnapshot::prepare(value.prepare(&aliases, options.clone()).unwrap(), None, 0, None).unwrap()
         };
         let prior = ComparisonDocument { trees: vec![compare(&normal(&before)).comparison] };
         let render_delta = |baseline: &ComparisonDocument, snapshot: &CompactSnapshot, comparison: &CompactSnapshot| {
             let delta = diff::plan_document_diff(
                 Some(baseline), Some(&[compare(comparison)]), &bindings, &bindings, &HashSet::new(),
             ).unwrap();
-            let document = [DocumentPart::Tree { snapshot: 0, indent: 0, details: false }];
-            render::document(&document, &[snapshot.render(&mut Default::default()).unwrap().body], Some(&delta)).unwrap()
+            let body = snapshot.render(&mut Default::default()).unwrap().body;
+            let (output, refreshed) = render::tree_part(&body, 0, false, Some(&delta), 0);
+            (delta.mode, refreshed, output)
         };
 
         // Fail only the second projection after the exact raw capture was admitted.
@@ -73,30 +74,31 @@
         let preparation = after.prepare_projected_checked(
             &aliases, Arc::new(semantic), options.clone(), || Ok::<_, CaptureError>(()),
         ).unwrap();
-        let preparation = CompactSnapshot::prepare(preparation, None, 0).unwrap();
+        let preparation = CompactSnapshot::prepare(preparation, None, 0, None).unwrap();
 
         // Separately fail only that root's terminal formatting after successful preparation.
         let mut terminal = normal(&after);
         let [_, CompactBranch::Projected(related)] = terminal.roots.as_mut_slice() else { panic!("two prepared roots") };
-        related.interface.roots.push(BlockId(usize::MAX));
+        std::sync::Arc::make_mut(&mut related.interface).roots.push(BlockId(usize::MAX));
 
         let recovered = normal(&after);
         for (failed, comparison, preparation_failed) in
             [(&preparation, &preparation, true), (&terminal, &recovered, false)]
         {
             // A terminal renderer fault must not corrupt the original comparison layout.
-            let diff = render_delta(&prior, failed, comparison);
-            assert!(diff.contains("Tree: diff") && diff.contains("Changed") && diff.contains("Related option"), "{diff}");
+            let (mode, _, diff) = render_delta(&prior, failed, comparison);
+            assert_eq!(mode, Mode::Diff);
+            assert!(diff.contains("Changed") && diff.contains("Related option"), "{diff}");
             assert!(diff.contains("Presentation fallback") && !diff.contains("Unchanged control"), "{diff}");
             assert!(!diff.contains("Full tree"), "{diff}");
             let delivered = ComparisonDocument { trees: vec![compare(comparison).comparison] };
             if preparation_failed {
-                let same_fault = render_delta(&delivered, failed, comparison);
-                assert!(same_fault.contains("Tree: unchanged"), "{same_fault}");
+                let (mode, refreshed, same_fault) = render_delta(&delivered, failed, comparison);
+                assert_eq!((mode, refreshed), (Mode::Unchanged, false));
                 assert!(!same_fault.contains("Related option") && !same_fault.contains("Changed"), "{same_fault}");
             }
             // Retry preparation/rendering against the same Arc, retaining native refs and the committed diff baseline.
-            let retry = render_delta(&delivered, &recovered, &recovered);
+            let (_, _, retry) = render_delta(&delivered, &recovered, &recovered);
             assert!(!retry.contains("Full tree") && !retry.contains("Unchanged control"), "{retry}");
             assert!(!retry.contains("Presentation fallback") && !retry.contains("Changed"), "{retry}");
         }

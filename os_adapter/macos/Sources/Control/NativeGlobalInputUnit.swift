@@ -128,26 +128,52 @@ import CoreGraphics
                     request.value!, delivery: .desktop, applicationPID: nil, validate: check,
                     onDispatch: keyboardDispatch, onPosted: posted, onCleanupUnknown: cleanupUnknown)
             } else {
-                let transaction = try PasteboardTransaction()
-                var sent = false
-                do {
-                    try check()
-                    receipt.recordPreparation("temporary clipboard payload")
-                    try transaction.install(request.value!)
-                    try await Input.preparedKey(
-                        "super+v", delivery: .desktop,
-                        validate: { try check(); try transaction.validateOwnership() },
-                        onDispatch: keyboardDispatch, onPosted: { sent = true; posted() },
-                        onCleanupUnknown: cleanupUnknown)
-                } catch {
-                    receipt.recordClipboardRestore(await transaction.finish(sent ? .chordStarted : .unposted))
-                    throw error
-                }
-                receipt.recordClipboardRestore(await transaction.finish(sent ? .chordStarted : .unposted))
+                try await deliverPaste(
+                    request.value!, transaction: PasteboardTransaction(), receipt: receipt, check: check,
+                    recordDispatch: recordDispatch)
             }
         default: throw DriverError("unsupported global input intent", code: .invalidRequest)
         }
         receipt.dispatch = "dispatched"
+    }
+
+    static func deliverPaste(
+        _ text: String, transaction: PasteboardTransaction, receipt: NativeExecutionReceipt,
+        check: @escaping @MainActor () throws -> Void, recordDispatch: @escaping @MainActor () -> Void
+    ) async throws {
+        var handoff: PasteboardTransaction.Handoff = .unposted
+        do {
+            try await Input.preparedKey(
+                "super+v", delivery: .desktop, validate: check,
+                onDispatch: pasteDispatch(transaction, check: check, recordDispatch: recordDispatch),
+                onPosted: { handoff = .modifierOnly; receipt.recordAccepted() },
+                onCleanupUnknown: receipt.recordCleanupUnknown,
+                beforeFirstKeyDown: {
+                    // Layout encoding, posting access and both event pairs
+                    // must be ready before borrowing the shared clipboard.
+                    try await transaction.publishAfterHandoff(
+                        text, handoff: check, didMutate: { receipt.recordPreparation("temporary clipboard payload") })
+                }, onMainKeyPosted: { _ in handoff = .chordStarted })
+        } catch {
+            receipt.recordClipboardRestore(await transaction.finish(handoff), mainKeyPosted: handoff.mainKeyPosted)
+            throw error
+        }
+        receipt.recordClipboardRestore(await transaction.finish(handoff), mainKeyPosted: handoff.mainKeyPosted)
+    }
+
+    static func pasteDispatch(
+        _ transaction: PasteboardTransaction, check: @escaping @MainActor () throws -> Void,
+        recordDispatch: @escaping @MainActor () -> Void
+    ) -> NativeUnitBoundary.Dispatch {
+        { checkEndpoint in
+            try checkEndpoint()
+            try check()
+            // Only a paste owns a temporary board. A user copy during the
+            // desktop input permission check must win before either down.
+            try transaction.validateOwnership()
+            try RequestDiagnostics.checkCancellation()
+            recordDispatch()
+        }
     }
 
     static func deliverPointer(

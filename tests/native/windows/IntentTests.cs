@@ -1534,6 +1534,8 @@ namespace ComputerUse.Windows
             catch (Failure error) { conflict = error.Code == "stale_target"; }
             Require(conflict, "A changed live RuntimeId cannot borrow a new address");
             TargetOrder();
+            ObservationRefreshTests.Run();
+            ObservationFrameTests.Run();
             HeldDragTests.Run();
             AppHeldDragTests.Run();
             GeometryRecoveryTests.Run();

@@ -1,6 +1,52 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #[test]
+fn source_positions_are_local_even_for_reordered_and_sparse_ids() {
+    let root = node("70", "window", vec![
+        node("3", "button", vec![], &[("name", value("First"))]),
+        node("8", "button", vec![], &[("name", value("Last"))]),
+    ], &[]);
+    for ids in [[7, 9, 8], [7, 1, 100_000], [0, 100_000, 1]] {
+        let mut aliases = HashMap::from([
+            ("70".to_owned(), NodeId(ids[0])), ("3".to_owned(), NodeId(ids[1])),
+            ("8".to_owned(), NodeId(ids[2])), ("99".to_owned(), NodeId(2)),
+        ]);
+        let mut projection = Projection::prepare(&root, &aliases, ProjectionOptions::default()).unwrap();
+        assert_eq!(projection.source_order, ids.map(NodeId));
+        assert_eq!(projection.node_mut(NodeId(ids[1])).unwrap().id, NodeId(ids[1]));
+        assert_eq!(projection.by_reference("8").unwrap().id, NodeId(ids[2]));
+        assert!(projection.node(NodeId(2)).is_none());
+        assert!(projection.node(NodeId(usize::MAX)).is_none());
+        aliases.insert("8".to_owned(), NodeId(ids[1]));
+        assert!(matches!(Projection::prepare(&root, &aliases, ProjectionOptions::default()),
+            Err(ProjectionError::DuplicateReference(_))));
+    }
+}
+
+#[test]
+fn sharing_empty_descriptions_is_independent_of_preview_aliases() {
+    for refs in [["0", "1", "2"], ["9999", "10000", "220000"]] {
+        let children = refs[1..].iter().map(|id| node(id, "button", vec![], &[
+            ("name", value("Go")), ("valueDescription", value("")),
+        ])).collect();
+        let root = node(refs[0], "window", children, &[]);
+        let evidence = CompressionEvidence {
+            complete_descriptions: [NodeId(1), NodeId(2)].into_iter().map(|source| FactKey {
+                source, attribute: "valueDescription".to_owned(),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut projection = Projection::prepare(root, &aliases(&refs), ProjectionOptions {
+            compact: true, public_api: true, ..Default::default()
+        }).unwrap();
+        projection.share_empty_descriptions(&evidence).unwrap();
+        let scope = projection.node(NodeId(0)).unwrap();
+        assert_eq!(scope.shared_descriptions.len(), 1, "{refs:?}");
+        assert_eq!(scope.shared_descriptions[0].facts.len(), 2);
+    }
+}
+
+#[test]
 fn owned_multiline_value_preserves_a_published_caption_and_its_source() {
     let body = value("{\"editor.tabSize\":2}\n");
     let references = aliases(&["0", "1", "2"]);
@@ -21,7 +67,7 @@ fn owned_multiline_value_preserves_a_published_caption_and_its_source() {
         let root = node("0", "window", vec![editor], &[]);
         let options = ProjectionOptions { compact: true, public_api: true, ..Default::default() };
         let mut projection = Projection::prepare(&root, &references, options).unwrap();
-        projection.merge_owned_passive_content(&evidence).unwrap();
+        projection.merge_owned_passive_content(&evidence, &Default::default()).unwrap();
         let editor = projection.node(NodeId(1)).unwrap();
         assert_eq!(editor.field("value"), Some(&body));
         assert_eq!(editor.native_children, [NodeId(2)]);
@@ -78,7 +124,8 @@ fn derived_button_caption(values: &[&str], boundary: &str) -> (Projection, Compr
     let aliases = (0..=values.len()).map(|index| (index.to_string(), NodeId(index))).collect();
     let mut projection = Projection::prepare(node("0", "group", children, &fields), &aliases, options).unwrap();
     if boundary == "targeted" {
-        projection.targets.push(("1".into(), vec!["0".into()]));
+        projection.sources.labels.by_target.insert(NodeId(0), vec![NodeId(1)]);
+        projection.sources.labels.by_label.insert(NodeId(1), vec![NodeId(0)]);
     }
     projection.adopt(NodeId(0), &parts, "name", " ", true).unwrap();
     (projection, evidence)

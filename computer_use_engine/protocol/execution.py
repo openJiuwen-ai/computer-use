@@ -341,6 +341,7 @@ _capture_request = obj(
         maxDimension=number(integer=True, min=1, max=4096),
         retainedCaptures=array(identity).optional(),
         visualText=boolean().optional(),
+        visualTextConfidence=boolean().optional(),
         confirmRetainedWindow=boolean().optional(),
     )
 )
@@ -406,15 +407,18 @@ def decode_begin(value):
     if (mode == "read") != (intent["kind"] == "read"):
         raise ValueError("protocol: native intent and operation mode disagree")
     parameters = intent["parameters"]
+    if "windowCaptureCatalogue" in parameters and intent["kind"] != "read":
+        raise ValueError("protocol: a capture catalogue requires a read operation")
     if intent["kind"] == "read" and parameters:
         target = result["target"]
-        visibility_read = set(parameters) == {"windowVisibility"} and parameters["windowVisibility"] is True
         if (
-            not visibility_read
+            set(parameters) - {"windowVisibility", "windowCaptureCatalogue"}
+            or any(value is not True for value in parameters.values())
+            or ("windowCaptureCatalogue" in parameters and target.get("node") is not None)
             or any((target.get(key) is None for key in ("instance", "rootWindow", "surface")))
-            or any((target.get(key) is not None for key in ("node", "capture")))
+            or target.get("capture") is not None
         ):
-            raise ValueError("protocol: window visibility needs an exact window image read")
+            raise ValueError("protocol: window preparation needs an exact window read")
     if intent["kind"] in ("launch", "reopen", "focus") and parameters:
         raise ValueError("protocol: this operation intent has no parameters")
     if ("application" in result["target"]) != (intent["kind"] in ("launch", "reopen")):
@@ -488,6 +492,7 @@ _inspect_queries = {
             "kind": enum("applications"), "path": identity.optional(), "installation": identity.optional(),
             "includeEnded": boolean().optional(), "windowTitle": identity.optional(),
             "windowSummary": boolean().optional(), "launchSelector": identity.optional(),
+            "runningHint": identity.optional(),
         }
     ),
     "windowCatalogue": obj(dict(kind=enum("windowCatalogue"), appName=identity)),
@@ -499,7 +504,9 @@ _inspect_queries = {
             kind=enum("surfaces"),
             application=identity,
             includeAccessibility=boolean().optional(),
-            profile=enum("visual").optional(),
+            settleVisualInput=boolean().optional(),
+            profile=enum("visual", "response").optional(),
+            responseWindow=identity.optional(),
             rootWindow=identity.optional(),
         )
     ),
@@ -534,6 +541,7 @@ _inspect_queries = {
             preserveWindowReadRefresh=boolean().optional(),
             settleResultRowsMs=number(integer=True, min=1, max=1850).optional(),
             shareAttributeCatalogues=enum(True).optional(),
+            observationBase=number(integer=True, min=0, max=(1 << 53) - 1).optional(),
             actionDetail=enum("none", "names", "full").optional(),
             followRelations=array(identity, min=1, max=16).optional(),
             focusedFields=array(enum("Text.CaretRange"), min=1, max=1).optional(),
@@ -581,6 +589,8 @@ def decode_inspect_query(value):
             raise ValueError("protocol: ended lifetimes require a full application query")
     if "windowTitle" in result and any(key in result for key in ("path", "installation", "includeEnded")):
         raise ValueError("protocol: window caption and application scope queries cannot be combined")
+    if "runningHint" in result and (len(result) != 2 or result["runningHint"].startswith("/")):
+        raise ValueError("protocol: running application discovery requires a single non-path selector")
     if "launchSelector" in result and len(result) != 2:
         raise ValueError("protocol: Windows launch lookup requires a single application selector")
     if "profile" in result and "includeAccessibility" in result:

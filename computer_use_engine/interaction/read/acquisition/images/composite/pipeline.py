@@ -21,6 +21,8 @@ from computer_use.interaction.read.presentation.content import DisplayText, join
 from computer_use.interaction.read.presentation.headers import ImageHeader, image_state_notes
 from computer_use.interaction.records import window_anchor
 from computer_use.protocol.captures import capture_metadata, decode_capture
+from computer_use.session.capture_options import remember_visual_overflow
+from computer_use.session.images import register_image_delivery
 from computer_use.session.interface_images import (
     ImagePiece,
     InterfaceImage,
@@ -77,7 +79,8 @@ class InterfaceImagePipeline:
         members = dict(allowed(ui))
         # UIHandle exposes the separate instance catalogue to internal pipelines.
         # pylint: disable-next=protected-access
-        source_directories = [ui._instance.directory]
+        current_directory = ui._instance.directory
+        source_directories = [current_directory]
         confirmed, aliases = {}, {}
         requested, parent_bound = set(), set()
         images = []
@@ -95,17 +98,14 @@ class InterfaceImagePipeline:
             source = part.source
             # A parent-anchored capture supplies the member's pixels. The
             # existing coordinate contract requires the member's own binding.
-            current_capture = current_matches and (source is None or source.scope_confirmed)
-            image = part.image
-            if current_matches and image is not None and image.rechecked_scope is not None:
-                # A later tree collection may replace the source observation
-                # without replacing this capture or its exact member proof.
-                current_capture = (
-                    image.target.root_window == key
-                    # UIHandle exposes the separate instance catalogue to internal pipelines.
-                    # pylint: disable-next=protected-access
-                    and image.rechecked_scope == image.member_scope(ui._instance.directory)
-                )
+            current_capture = current_matches and part.confirms_image(current_directory)
+            # A timed-out catalogue does not erase the native address of
+            # this image. Keep its own pixels only. Input still validates
+            # the retained capture, live geometry and modal state.
+            if current_matches and not current_capture and part.image is not None:
+                image = part.image
+                if image.retained_scope is not None and part.image_confirmed is not False:
+                    current_capture = image.retained_scope == image.member_scope(current_directory)
             if current_capture and part.target.root_window != key:
                 parent_bound.add(identity)
             confirmed[identity] = current_capture and identity not in parent_bound
@@ -262,6 +262,8 @@ class InterfaceImagePipeline:
                     "window",
                     scope,
                 )
+                if visual.overflow:
+                    remember_visual_overflow(png, visual.overflow)
                 canvas = InterfaceImage(
                     png, tuple(pieces), signature(members), (left, top), scale,
                     content_hosts=content_signature(members),
@@ -272,7 +274,7 @@ class InterfaceImagePipeline:
             kind = "partial" if missing else "single" if len(images) == 1 else "composite"
             notes = list(capture_notes)
             if separate_views:
-                layout_notes = (text(
+                layout_notes = (template(
                     "Screenshot: separate captured window states; arrangement is not a live window layout."
                     if separate_states else
                     "Screenshot: separate captured views; panel positions do not represent desktop positions."
@@ -328,8 +330,8 @@ class InterfaceImagePipeline:
                     f"Image composition failed; Window {ref}'s original image is retained. {error}",
                 ))
         historical = tuple(template(
-            "Window {} image: historical capture ({}–{} native ns); current scope unconfirmed; "
-            "coordinate mapping unavailable for this window.",
+            "Window {} image: historical capture ({}–{} native ms); current scope unconfirmed; "
+            "coordinate mapping unavailable for this window. Read the current window again for a new image.",
             aliases[key] if aliases[key] is not None else key.window,
             capture_metadata(image.image)["startedAt"], capture_metadata(image.image)["completedAt"],
         ) for key, image in collected if key in displayed and not confirmed[key] and key not in parent_bound)
@@ -422,16 +424,17 @@ class InterfaceImagePipeline:
         previous = (
             self.controller.interfaces.windows.delivered_image(state, ui) if fixed_window else state.delivered_image
         )
-        # A derived view inherits its capture's generation even when its pixels
-        # have a different origin from the composite.
-        if not canvas.generation:
+        # Delivery views inherit acquisition order even when they display
+        # independent window pixels rather than a shared composite.
+        if canvas.generation == 0:
             state.image_generation += 1
             canvas.generation = state.image_generation
         generation = canvas.generation
-        for piece in canvas.pieces:
-            if not piece.scope_confirmed:
-                continue
-            identity = WindowIdentity(piece.window, piece.image.target.surface, piece.image.target.instance)
+        mapped = frozenset(
+            WindowIdentity(piece.window, piece.image.target.surface, piece.image.target.instance)
+            for piece in canvas.pieces if piece.scope_confirmed
+        )
+        for identity in mapped:
             state.sampled_window_images[identity] = canvas
         self.controller.port.capture_references = self.controller.interfaces.windows.capture_references()
 
@@ -531,11 +534,22 @@ class InterfaceImagePipeline:
                 None,
             )
         )
-        application_target = "computer.app(" + repr(str(state.selector)) + ")"
+        # Keep one spelling through caption creation and delivery checks. A later
+        # observation can publish a number while this image is still pending.
+        ref = self.controller.interfaces.references.running_reference(session, state.selector)
+        selector = ref if ref is not None else str(state.selector)
+        application_target = f"computer.app({selector!r})"
         regions = ()
         if len(canvas.pieces) > 1 and not historical:
             boxes = {piece.window: piece.box for piece in canvas.pieces if piece.scope_confirmed}
             regions = tuple((ref, boxes[key]) for ref, key in state.windows.items() if key in boxes)
+
+        def members_current(state) -> bool:
+            # A late composite can still be delivered for individual peers,
+            # but must not revive an older map through the full App canvas.
+            return all(
+                generation >= state.window_image_generations.get(identity, -1) for identity in mapped
+            )
 
         def coordinate_target() -> str | None:
             # An older popup/composite can still be valid for one Window even
@@ -545,14 +559,16 @@ class InterfaceImagePipeline:
                 return None
             if fixed_window:
                 return (application_target + f" (window={fixed_ref})") if fixed_ref in coordinate_windows() else None
-            return application_target if generation >= state.delivered_image_generation else None
+            if generation >= state.delivered_image_generation and members_current(state):
+                return application_target
+            return None
 
         def delivered(coordinates: ImageCoordinates | None = None) -> None:
             if current():
                 image, state, native = value(), application(), controller()
                 image.delivered = adapters.image_delivery_epoch()
                 image.delivered_coordinates = coordinates
-                if retained_ref is None and generation > state.delivered_image_generation:
+                if retained_ref is None and generation > state.delivered_image_generation and members_current(state):
                     state.delivered_image = image
                     state.delivered_image_generation = generation
                 native.interfaces.windows.retain_image(state, image, generation=generation)
@@ -565,9 +581,8 @@ class InterfaceImagePipeline:
                 windows=summary.windows,
                 windowStateNotes=image_state_notes(summary),
                 mappingAvailable=not canvas.unavailable_mapping and has_confirmed_pixels,
-                historical=bool(historical),
-                # pylint: disable-next=protected-access
-                selector=str(ui._instance.selector),
+                historical=(weakref.ref(summary), historical) if historical else None,
+                selector=selector,
                 coordinateOwner=application,
                 coordinateImage=weakref.ref(canvas),
                 coordinateController=controller,
@@ -596,3 +611,24 @@ class InterfaceImagePipeline:
                 ) if canvas.pieces else None,
             ),
         )
+
+        if historical:
+            # Only actual delivery, never sampling or output omission, can
+            # displace the old default. Keep the callback independent of PNG
+            # and canvas lifetimes, just like the coverage acknowledgement.
+            unmapped = frozenset(
+                WindowIdentity(piece.window, piece.image.target.surface, piece.image.target.instance)
+                for piece in canvas.pieces
+                if not piece.scope_confirmed and piece.image.target.session == session
+                and piece.image.target.root_window == piece.window
+            )
+            if not unmapped:
+                return
+
+            def historical_delivered() -> None:
+                native, state = controller(), application()
+                if native is not None and state is not None and native.transport.session == session == state.session:
+                    native.interfaces.windows.displace_image(state, unmapped, generation)
+                    native.port.capture_references = native.interfaces.windows.capture_references()
+
+            register_image_delivery(canvas.png, historical_delivered)

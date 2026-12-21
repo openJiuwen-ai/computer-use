@@ -121,6 +121,18 @@ fn reported_owner<'a>(node: &'a Value, issues: &[Issue<'_>], kind: &str) -> Opti
         .then(|| target.as_str()).flatten()
 }
 
+fn static_title(node: &Value) -> bool {
+    text(node, "role") == Some("static_text") && !empty(node.get("name"))
+        && ["role_detail", "help", "url", "identifier", "placeholder", "structure", "control_value", "numeric_value"]
+            .iter().all(|key| empty(node.get(key)))
+        && node.get("actions").and_then(Value::as_seq).is_some_and(|actions| actions.iter().all(|action| {
+            !present(action.get("key")) && action.get("available").and_then(Value::as_bool) == Some(false)
+        }))
+        && rows(node.get("relations")).iter().all(|(_, relation)| {
+            matches!(text(relation, "kind"), Some("parent" | "children" | "window")) || targets(relation).is_empty()
+        })
+}
+
 fn provider_wrapper(node: &Value, issues: &[Issue<'_>], diagnostics: &[Value]) -> bool {
     if text(node, "role") != Some("group") || present(node.get("role_detail"))
         || ["name", "description", "help", "identifier", "placeholder", "url", "control_value", "numeric_value",
@@ -198,9 +210,16 @@ fn nonzero(value: Option<&Value>) -> bool {
 }
 
 fn semantic_region(node: &Value) -> bool {
+    node.get("structure").is_some_and(|structure| {
+        ["row_index", "column_index", "row_span", "column_span"].iter().any(|name| present(structure.get(name)))
+    }) || contextual_region(node, true)
+}
+
+fn contextual_region(node: &Value, include_index: bool) -> bool {
     if let Some(structure) = node.get("structure") {
-        if ["heading_level", "landmark", "landmark_description", "index", "set_size", "selected_count", "row_count",
-            "column_count", "row_index", "column_index", "row_span", "column_span", "collection_mode"]
+        if include_index && present(structure.get("index"))
+            || ["heading_level", "landmark", "landmark_description", "set_size", "selected_count", "row_count",
+            "column_count", "collection_mode"]
             .iter().any(|name| present(structure.get(name)))
             || nonzero(structure.get("level"))
             || ["can_select_multiple", "selection_required"].iter()
@@ -251,7 +270,7 @@ fn value_line(node: &Value, fact: &Value, source: &Value, issues: &[Issue<'_>]) 
 
 fn source_conflicts(
     evidence: &mut CompressionEvidence, native: &Value, semantic: &Value, aliases: &Aliases<'_>,
-    ids: &HashMap<String, NodeId>, issue_rows: &Issues<'_>, refs: &NodeRows<'_>,
+    ids: &HashMap<String, NodeId>, issue_rows: &Issues<'_>, refs: &NodeRows<'_>, facts: &NodeRows<'_>,
 ) -> Result<()> {
     let mut scopes = HashMap::new();
     let mut pending: Vec<_> = seq(semantic.get("roots")).iter().map(|root| (root, None)).collect();
@@ -279,6 +298,11 @@ fn source_conflicts(
         if let Some(window) = reported_owner(node, issues, "window") {
             declared_window.insert(id, window);
         }
+        if matches!(text(node, "role"), Some("tree_item" | "radio_button")) {
+            if let Some(owner) = reported_owner(node, issues, "selection_container").and_then(|token| aliases.get(token)) {
+                evidence.selection_containers.insert(id, *owner);
+            }
+        }
         for (_, relation) in relations(node, "children").filter(|(_, relation)| text(relation, "evidence") != Some("candidate")) {
             for child in targets(relation).iter().filter_map(Value::as_str).filter_map(|token| aliases.get(token)) {
                 incoming.entry(*child).or_default().insert(id);
@@ -297,9 +321,15 @@ fn source_conflicts(
     for (&parent, children) in &evidence.complete_children {
         for &child in children {
             let window = window_conflict(child);
-            let ownership = incoming.get(&child).is_some_and(|parents| parents.len() > 1)
-                || declared_parent.get(&child).is_some_and(|declared| Some(declared) != tokens.get(&parent));
-            if ownership || window {
+            let other = declared_parent.get(&child).filter(|declared| Some(*declared) != tokens.get(&parent));
+            if other.and_then(|token| facts.get(token)).and_then(|fact| fact.get("observed"))
+                .and_then(Value::as_bool) == Some(false)
+            {
+                // A complete enumeration can still locate a direct field for
+                // display. It cannot establish ownership for node folding.
+                evidence.unobserved_parents.insert(child);
+            }
+            if other.is_some() || window || incoming.get(&child).is_some_and(|parents| parents.len() > 1) {
                 evidence.contested_sources.extend([parent, child]);
             }
             if window {
@@ -318,6 +348,22 @@ fn source_conflicts(
 }
 
 impl CompressionEvidence {
+    /// Coordinates alone prevent folding a cell. They need not force its
+    /// empty value to remain inline if the cell itself is still numbered.
+    pub(crate) fn needs_local_value(&self, id: NodeId, source: &Value) -> bool {
+        self.semantic_regions.contains(&id) && (text(source, "role") != Some("cell") || contextual_region(source, true))
+    }
+
+    /// A position within a list is relevant, but does not make the row
+    /// scalar a selection, heading or input. Only called for a verified
+    /// matching caption; other consumers keep the full region boundary.
+    pub(crate) fn only_row_index(source: &Value) -> bool {
+        text(source, "role") == Some("row") && source.get("structure").is_some_and(|s| {
+            present(s.get("index")) && ["row_index", "column_index", "row_span", "column_span"]
+                .iter().all(|key| !present(s.get(key)))
+        }) && !contextual_region(source, false)
+    }
+
     pub(crate) fn capture(snapshot: &FactSnapshot, semantic: &Value, ids: &HashMap<String, NodeId>) -> Result<Self> {
         let mut evidence = Self::default();
         let native = &snapshot.observation;
@@ -335,16 +381,20 @@ impl CompressionEvidence {
         }
         let mut aliases = HashMap::new();
         let mut related = HashSet::new();
+        let mut relation_owners = HashSet::new();
         let mut label_targets = HashSet::new();
         let mut parent_count = HashMap::new();
-        for (_, node) in rows(native.get("nodes")) {
+        for (origin, node) in rows(native.get("nodes")) {
             for (_, relation) in rows(node.get("relations")) {
                 let kind = text(relation, "kind");
                 for token in targets(relation).iter().filter_map(Value::as_str) {
                     match kind {
                         Some("children") => { *parent_count.entry(token).or_insert(0) += 1; }
                         Some("parent" | "window") => {}
-                        _ => { related.insert(token); }
+                        _ => {
+                            related.insert(token);
+                            relation_owners.insert(origin.as_str());
+                        }
                     }
                     if matches!(kind, Some("labelled_by" | "labels")) {
                         label_targets.insert(token);
@@ -359,10 +409,14 @@ impl CompressionEvidence {
                 aliases.insert(token, id);
             }
             let Some(&node) = native_nodes.get(token) else { continue };
+            if related.contains(token) || relation_owners.contains(token) {
+                evidence.independent_endpoints.insert(id);
+            }
             let issues = issue_rows.get(token).map(Vec::as_slice).unwrap_or(&[]);
             let diagnostics = seq(diagnostics_by_token.get(token).copied());
-            if !related.contains(token) && parent_count.get(token).copied().unwrap_or(0) <= 1 && provider_wrapper(node, issues, diagnostics) {
-                evidence.provider_wrappers.insert(id);
+            if !related.contains(token) && parent_count.get(token).copied().unwrap_or(0) <= 1 {
+                if provider_wrapper(node, issues, diagnostics) { evidence.provider_wrappers.insert(id); }
+                if static_title(node) { evidence.static_titles.insert(id); }
             }
             if !label_targets.contains(token) && unlabelled_group(node, issues) {
                 evidence.unlabelled_groups.insert(id);
@@ -413,23 +467,42 @@ impl CompressionEvidence {
             {
                 evidence.control_value_lines.insert(id);
             }
-            let group = match field {
-                "valueDescription" => "control_value",
-                "rangeDescription" => "numeric_value",
+            let (path, complete) = match field {
+                "valueDescription" => (["control_value", "description"], &mut evidence.complete_descriptions),
+                "rangeDescription" => (["numeric_value", "description"], &mut evidence.complete_descriptions),
+                "selectedText" if key == "text.selected_text" => (["text", "selected_text"], &mut evidence.complete_text),
                 _ => continue,
             };
-            let path = [group, "description"];
-            if node.get(group).and_then(|group| text(group, "description")) == Some("")
-                && eq_path(seq(source.get("path")), &path) && value == Some("")
+            // A selection can be echoed by several objects, each with a
+            // different range. Only the complete source string may be shared.
+            // Only a complete literal on the very same receiver can be
+            // covered by its primary value. Separate range values and
+            // nontrivial bounds make a range description independent.
+            let literal = field != "selectedText" && !global_gap && value.is_some_and(|s| !s.is_empty())
+                && value_fields.get(reference).and_then(|field| field.as_str()) == Some("control_value.value")
+                && node.get("control_value").and_then(|control| text(control, "value")) == value
+                && (field != "rangeDescription" || node.get("numeric_value").is_some_and(|range| {
+                    range.get("value").is_none() && range.get("minimum") == range.get("maximum")
+                        && range.get("allowed_values").is_none()
+                }))
+                && !issues.iter().any(|issue| overlaps(issue.local, &["control_value", "value"]));
+            if value.is_some_and(|value| field == "selectedText" || value.is_empty() || literal)
+                && node.get(path[0]).and_then(|group| text(group, path[1])) == value
+                && eq_path(seq(source.get("path")), &path)
                 && !rows(statuses).iter().any(|(status, _)| status == key
                     || status.strip_prefix(key).is_some_and(|suffix| suffix.starts_with('.'))
                     || key.strip_prefix(status).is_some_and(|suffix| suffix.starts_with('.')))
                 && !issues.iter().any(|issue| overlaps(issue.local, &path))
             {
-                evidence.complete_descriptions.insert(FactKey { source: id, attribute: field.to_owned() });
+                if literal {
+                    let key = if field == "rangeDescription" { "rangeDescription" } else { "valueDescription" };
+                    evidence.literal_descriptions.push((id, key));
+                } else {
+                    complete.insert(FactKey { source: id, attribute: field.to_owned() });
+                }
             }
         }
-        source_conflicts(&mut evidence, native, semantic, &aliases, ids, &issue_rows, &reference_tokens)?;
+        source_conflicts(&mut evidence, native, semantic, &aliases, ids, &issue_rows, &reference_tokens, &by_token)?;
         if !global_gap {
             evidence.caption_sources = native_captions::capture(native, semantic, &aliases, &issue_rows, &native_nodes, &value_fields);
         }

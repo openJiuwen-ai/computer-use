@@ -12,10 +12,15 @@ is the hard cap that does not depend on either.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from mcp.types import CallToolResult, ImageContent
 from openjiuwen.core.foundation.llm.schema.message import ToolMessage, UserMessage
+from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+from openjiuwen.core.single_agent.rail.base import ToolCallInputs
 
-from computer_use_agent.history import MAX_IMAGES, trim_screenshots
+from computer_use_agent import AgentConfig, ComputerUseToolkit
+from computer_use_agent.history import MAX_IMAGES, ScopedImage, trim_screenshots
 from computer_use_agent.rails import ComputerUseRail
 
 
@@ -132,7 +137,7 @@ def test_repeated_scope_keeps_its_latest_image_across_model_calls():
                 ),
             ]
         )
-        rail._image_scopes[label] = (scope, url)
+        rail._image_scopes[label] = ScopedImage(scope, url)
         await rail.before_model_call(SimpleNamespace(context=context))
         assert messages[0].content == [reference]
         assert len(_images(messages)) <= MAX_IMAGES + 1
@@ -161,5 +166,47 @@ def test_repeated_scope_keeps_its_latest_image_across_model_calls():
             await capture(f"new-{number}", len(scopes) + number)
         assert all(block["image_url"]["url"] != "data:image/png;base64,A" for block in _images(messages))
         assert len(_images(messages)) == MAX_IMAGES + 1
+
+    asyncio.run(run())
+
+
+def test_superseded_reprints_share_history_but_cannot_evict_the_only_active_picture(tmp_path):
+    def image(index, *, current=False, after=False):
+        meta = {"imageId": f"1.{index}", "observationScope": "window A"}
+        if not current:
+            meta["superseded"] = True
+        if after:
+            meta["capturedAfterAction"] = 1
+        return ImageContent(
+            type="image", data=f"{index:04}", mimeType="image/png", _meta={"computer-use": meta},
+        )
+
+    original = [image(0, current=True)] + [image(i) for i in range(1, MAX_IMAGES + 1)]
+    progress = {"executionId": 2, "receipts": [{"status": "dispatched"}]}
+    replies = [
+        CallToolResult(content=original),
+        CallToolResult(content=[image(0, current=True, after=True)], _meta={"computer-use": {"progress": progress}}),
+    ]
+    messages = []
+    context = SimpleNamespace(
+        get_messages=lambda: messages,
+        set_messages=lambda updated: messages.__setitem__(slice(None), updated),
+    )
+
+    async def run():
+        async with ComputerUseToolkit(AgentConfig(workspace=str(tmp_path))) as toolkit:
+            toolkit.connection.call = AsyncMock(side_effect=replies)
+            rail = ComputerUseRail(toolkit)
+            for call in (1, 2):
+                output = await toolkit.call("computer_use", {"code": "inspect"})
+                message = ToolMessage(content=output.data["content"], tool_call_id=str(call))
+                inputs = ToolCallInputs(tool_name="computer_use", tool_result=output, tool_msg=message)
+                await rail.after_tool_call(SimpleNamespace(inputs=inputs))
+                messages.extend([message, ReActAgent._build_multimodal_tool_results_message([output])])
+                await rail.before_model_call(SimpleNamespace(context=context))
+                retained = _images(messages)
+                assert len(retained) == (MAX_IMAGES if call == 1 else 1)
+                assert retained[0]["image_url"]["url"].endswith(",0000")
+            assert "Still frame:" in message.content
 
     asyncio.run(run())

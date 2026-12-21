@@ -1,9 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! UIA and AT-SPI declarations for the shared capture builder.
+//! Provider declarations for the shared capture builder.
 
 mod linux;
+pub(super) mod mobile;
 mod windows;
+mod commands;
+pub(crate) use commands::CommandContext;
 
 use super::{any, integer, is_bool, is_text, macos, map, nonnegative, number, path, set, text, Builder, Value};
 
@@ -52,6 +55,8 @@ fn rules(backend: &str) -> &'static Provider {
     match backend {
         "windows" => &WINDOWS,
         "linux" => &LINUX,
+        "android" => &mobile::ANDROID,
+        "ios" => &mobile::IOS,
         _ => unreachable!("portable provider"),
     }
 }
@@ -71,6 +76,8 @@ fn role(backend: &str, raw: &str) -> String {
     if backend == "windows" {
         let name = raw.strip_prefix("ControlType.").unwrap_or(raw);
         macos::lookup(WINDOWS.roles, name).map_or_else(|| macos::standard_role(name), str::to_owned)
+    } else if matches!(backend, "android" | "ios") {
+        macos::lookup(rules(backend).roles, raw).unwrap_or("unknown").to_owned()
     } else {
         macos::lookup(LINUX.roles, &raw.to_lowercase()).unwrap_or("unknown").to_owned()
     }
@@ -92,7 +99,7 @@ fn role_fields(node: &mut Builder<'_>, provider: &Provider) {
                 ("linux", "file chooser") => "file_chooser",
                 ("linux", "font chooser") => "font_chooser",
                 ("linux", "color chooser") => "color_chooser",
-                ("linux", "password text") => {
+                ("linux", "password text") | ("ios", "secureTextField") => {
                     node.put(provider.role, &["states", "protected"], Value::Bool(true), is_bool);
                     "password"
                 }
@@ -131,12 +138,29 @@ fn destination(name: &str) -> super::Path {
     }
 }
 
+// A second plain UIA property is retained under its own ordinal. A
+// parameterized call or an incomplete prefix cannot contradict the label.
+fn item_status_disagrees(node: &Builder<'_>, value: &Value) -> bool {
+    let Some(first) = value.as_str() else { return false };
+    let disagreement = node.properties.iter().any(|(_, report)| {
+        report.key_namespace == "windows.uia" && report.key.as_str() == Some("ItemStatus")
+            && report.arguments.is_empty() && report.value.as_str().is_some_and(|other| other != first)
+            && super::query::field_status(report.state, &report.read, "windows.uia", "ItemStatus").is_none()
+    });
+    disagreement && node.row.get("fieldStatus").and_then(|fields| fields.get("ItemStatus")).is_none()
+}
+
 pub(super) fn fields(node: &mut Builder<'_>) {
     let provider = rules(node.backend);
     role_fields(node, provider);
+    let extra_protection = node.mobile.is_some() && mobile::additional_protection(node);
+    if extra_protection {
+        let name = if node.backend == "android" { "isPassword" } else { "elementType" };
+        node.put(name, &["states", "protected"], Value::Bool(true), is_bool);
+    }
     let requested = node.row.get("requestedFields").and_then(Value::as_seq).unwrap_or_default();
     for name in requested.iter().filter_map(Value::as_str) {
-        if node.has_method(name) || provider.discarded.contains(&name) {
+        if node.has_method(name) || provider.discarded.contains(&name) || extra_protection && name == "isPassword" {
             continue;
         }
         if name == provider.role {
@@ -144,6 +168,13 @@ pub(super) fn fields(node: &mut Builder<'_>) {
             continue;
         }
         let value = node.values.get(name);
+        if node.backend == "android" && name == "contentDescription"
+            && value.and_then(Value::as_str).is_none_or(str::is_empty)
+            && node.values.get("text").and_then(Value::as_str).is_some()
+        {
+            node.paths.insert(name.to_owned(), path(&["name"]));
+            continue;
+        }
         if let Some(field) = macos::lookup(provider.text, name) {
             put_field(node, name, &[field], value, is_text);
         } else if let Some(field) = macos::lookup(provider.states, name) {
@@ -182,6 +213,9 @@ pub(super) fn fields(node: &mut Builder<'_>) {
                 {
                     node.gap(&[text("supplements"), Value::Int(node.supplements.len() as i64), text("value")],
                         "error", Some("Provider declaration is not a boolean."));
+                } else if key == "item_status" && item_status_disagrees(node, value) {
+                    node.gap(&[text("supplements"), Value::Int(node.supplements.len() as i64), text("value")],
+                        "conflict", Some("Provider declarations disagree."));
                 }
                 node.supplement(name, value, Some(key), false);
             }
@@ -193,7 +227,14 @@ pub(super) fn fields(node: &mut Builder<'_>) {
     }
     for (name, _) in node.row.get("fieldStatus").and_then(Value::as_map).into_iter().flatten() {
         if !provider.discarded.contains(&name.as_str()) {
-            node.paths.entry(name.clone()).or_insert_with(|| destination(name));
+            // An explicitly incomplete negative mixed flag cannot exclude the higher-priority
+            // mixed state. A positive mixed flag remains independent of a partial checked bit.
+            let affects_check = node.backend == "linux" && name == "indeterminate"
+                && node.values.get(name) == Some(&Value::Bool(false))
+                && node.field_sources.get("states.checked").and_then(Value::as_str) == Some("checked");
+            node.paths.entry(name.clone()).or_insert_with(|| {
+                if affects_check { path(&["states", "checked"]) } else { destination(name) }
+            });
         }
     }
 }
@@ -219,12 +260,21 @@ pub(crate) fn reference_scope(value: &Value) -> bool {
 }
 
 fn special(node: &mut Builder<'_>, name: &str, value: &Value) -> bool {
+    if matches!(node.backend, "android" | "ios") {
+        return mobile::field(node, name, value);
+    }
     match name {
         "UIA.ReferenceScopeEvidence" if node.backend == "windows" && reference_scope(value)
             && node.row.get("fieldStatus").and_then(|status| status.get(name)).is_none() =>
             node.supplement(name, value, Some("observation_scope"), false),
         "Value.Value" => {
             let keys = ["control_value", "value"];
+            // A reported null still identifies the requested field. Preserve
+            // its status on that field even though there is no scalar to put.
+            if matches!(value, Value::Null) {
+                node.put(name, &keys, Value::Null, any);
+                return true;
+            }
             if let Some(extra) = node.extra(value, &path(&keys)) {
                 if extra.scalar() {
                     let typed = extra.typed_diagnostic_value();
@@ -385,10 +435,13 @@ fn cell(node: &mut Builder<'_>, name: &str, value: &Value) {
     for ((_, field, _), value) in fields.into_iter().zip(numbers) {
         node.put(name, &["structure", field], Value::Int(value), nonnegative);
     }
-    if !["visible", "showing"].iter().all(|key| node.values.get(key) == Some(&Value::Bool(true))
-        && node.row.get("fieldStatus").and_then(|status| status.get(key)).is_none())
-    {
-        node.gap(&path(&["structure"]), "partial", Some("Cell viewport visibility: unknown."));
+    // Visibility and grid coordinates are separate observations. An unknown
+    // clip does not invalidate the four exact positions above, and a negative
+    // showing state is a reported fact, not a failed position query.
+    for flag in ["visible", "showing"] {
+        if node.values.get(flag).is_none() && node.row.get("fieldStatus").and_then(|s| s.get(flag)).is_none() {
+            node.gap(&path(&["states", flag]), "partial", Some("Cell viewport visibility: unknown."));
+        }
     }
 }
 
@@ -470,7 +523,37 @@ pub(super) fn actions(node: &mut Builder<'_>) {
     match node.backend {
         "windows" => windows_actions(node),
         "linux" => linux_actions(node),
+        "android" | "ios" => (),
         _ => unreachable!("portable provider"),
+    }
+}
+
+
+pub(crate) fn operation_interfaces(raw: &Value) -> &[Value] {
+    raw.as_seq().filter(|items| items.len() <= 64 &&
+        items.iter().all(|item| item.as_str().is_some_and(|item| !item.is_empty()))).unwrap_or_default()
+}
+
+fn pattern_name(item: &str) -> &str {
+    item.split_once("Pattern").map_or(item, |(name, _)| name)
+}
+
+// Inventory order, or a change to some other interface, is not evidence
+// against a capability reported by both catalogues.
+pub(super) fn interface_disputes(backend: &str, first: &Value, later: &Value, disputed: &mut Vec<Value>) {
+    let keys = if backend == "windows" {
+        let selectable = |v: &Value| v.as_seq().into_iter().flatten().filter_map(Value::as_str)
+            .any(|name| pattern_name(name) == "SelectionItem");
+        if selectable(first) != selectable(later) { disputed.push(text("states.selectable")); }
+        &["ValuePatternIdentifiers.Pattern", "TextPatternIdentifiers.Pattern"][..]
+    } else {
+        &["Component", "EditableText", "Text"][..]
+    };
+    let a = operation_interfaces(first);
+    let b = operation_interfaces(later);
+    for &key in keys {
+        let has = |items: &[Value]| items.iter().any(|item| item.as_str() == Some(key));
+        if has(a) != has(b) { disputed.push(text(key)); }
     }
 }
 
@@ -480,8 +563,7 @@ fn windows_actions(node: &mut Builder<'_>) {
     if let Some(patterns) = patterns.filter(|value| value.as_seq().is_none() || items.iter().any(|item| !is_text(item))) {
         node.supplement("SupportedPatterns", patterns, None, false);
     }
-    let name = |item: &str| item.find("Pattern").unwrap_or(item.len());
-    let has = |key| items.iter().filter_map(Value::as_str).any(|item| &item[..name(item)] == key);
+    let has = |key| items.iter().filter_map(Value::as_str).any(|item| pattern_name(item) == key);
     for (pattern, target, readonly) in [
         ("Value", ["control_value", "value"], "Value.IsReadOnly"),
         ("RangeValue", ["numeric_value", "value"], "RangeValue.IsReadOnly"),
@@ -498,7 +580,7 @@ fn windows_actions(node: &mut Builder<'_>) {
     let known = ["Invoke", "Toggle", "SelectionItem", "ExpandCollapse", "ScrollItem", "Window", "Value",
         "RangeValue", "Scroll", "Text", "Text2", "TextChild", "Grid", "GridItem", "Table", "TableItem",
         "Selection", "Selection2", "ItemContainer", "VirtualizedItem"];
-    let unknown: Vec<_> = items.iter().filter_map(Value::as_str).filter(|item| !known.contains(&&item[..name(item)]))
+    let unknown: Vec<_> = items.iter().filter_map(Value::as_str).filter(|item| !known.contains(&pattern_name(item)))
         .map(text).collect();
     if !unknown.is_empty() {
         node.supplement("SupportedPatterns", &Value::Seq(unknown), Some("provider.windows.patterns"), false);

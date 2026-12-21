@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from compat_application_fixtures import directory, ref, setup, surface
-from compat_read_fixtures import snapshot
+from compat_read_fixtures import element, snapshot
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.scope import window_scope
@@ -664,6 +664,52 @@ def test_fresh_failure_over_expanded_scopes_invalidates_earlier_smaller_scope_pr
     fixture.live["a"] = current
     assert fixture.find("Save", app=fixed)["binding"] == current["binding"]
     assert len(fixture.calls) == 4
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize(
+    "scalar, linked, expected",
+    [
+        (0, False, "cell"),
+        (False, False, "cell"),
+        (0.5, False, "cell"),
+        ("C10", False, "ambiguous_target"),
+        ("C10", True, "ambiguous_target"),
+        (0, True, "observation_incomplete"),
+        (None, False, "observation_incomplete"),
+        (["opaque"], False, "observation_incomplete"),
+    ],
+)
+def test_self_labelled_state_is_distinct_from_missing_label_text(retained, scalar, linked, expected):
+    root = element("root", "AXWindow", "Form")
+    root["properties"].append(relation("AXChildren", ["group", "cell"]))
+    group = element("group", "AXGroup", "")
+    cell = element("cell", "AXTextField", "C10")
+    label = element("label", "AXStaticText", "") if linked else group
+    nodes = [root, group, cell] + ([label] if linked else [])
+    for node in nodes[1:]:
+        node["properties"].append(relation("AXChildren", []))
+    group["properties"].extend((
+        {"key": ["macos.ax", "AXDescription"], "value": value("")},
+        relation("AXTitleUIElement", [label["id"]]),
+    ))
+    fact = {"key": ["macos.ax", "AXValue"], "value": value(scalar)}
+    if scalar is None:
+        fact.update(state="error", value=None)
+    label["properties"].append(fact)
+    target = Binding("session", "instance", "window", "surface", "root")
+    tree = snapshot(target, nodes=nodes)
+    if retained:
+        binding = ("session", "instance", "window", "surface", "root")
+        _, result, _ = tree.capture.resolve_observed(binding, [{"name": "C10"}], [], lambda: 1000)
+    else:
+        facts = tree.capture.lookup_evidence(["AXRole", "AXTitle", "AXDescription", "AXValue"])
+        port = SimpleNamespace(platform="macos", capabilities=(), query_nodes=AsyncMock(return_value=facts))
+        try:
+            result = asyncio.run(TargetQuery(port, "lease", target, lambda: 1000).resolve(["C10"])).node
+        except ComputerUseError as error:
+            result = error.code
+    assert result == expected
 
 
 def platform_facts(platform, *, labelled=False, actionable_wrapper=False):

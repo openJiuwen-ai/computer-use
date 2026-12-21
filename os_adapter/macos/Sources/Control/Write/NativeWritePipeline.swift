@@ -18,7 +18,8 @@ import ApplicationServices
         let payload = try JSONSerialization.data(
             withJSONObject: decoded.value, options: [.sortedKeys, .withoutEscapingSlashes])
         return try await op.execute(step: request.step, payload: payload) {
-            let receipt = NativeExecutionReceipt(target: decoded.target, onEffect: access.recordEffect)
+            let receipt = NativeExecutionReceipt(
+                target: decoded.target, receiverFocus: op.receiverFocus, onEffect: access.recordEffect)
             let activity = NativeInputActivity(
                 operation: op.token, step: request.step, command: kind, intent: op.request.kind, target: decoded.target,
                 globalInputAllowed: NativeInputAuthorization.globalInputAllowed)
@@ -84,7 +85,7 @@ import ApplicationServices
                                         }) {
                                             if !foreground {
                                                 switch resolved.contract.unit {
-                                                case .presentedMenuKey, .menuAction: break
+                                                case .presentedMenuKey, .menuAction, .documentText, .windowPointKey: break
                                                 case .keyboard where op.preparationConfirmed(id), .pointer where op.preparationConfirmed(id):
                                                     break // This selected receiver already owns its window preparation.
                                                 default:
@@ -93,7 +94,8 @@ import ApplicationServices
                                                 }
                                             }
                                             _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
-                                            NativeForegroundRestorationScope.current?.willDispatchInput()
+                                            NativeForegroundRestorationScope.current?.willDispatchInput(
+                                                directed: foreground ? nil : .write)
                                             try await NativeDispatchPipeline.run(body, receipt: receipt)
                                         }
                                 } else { try await NativeDispatchPipeline.run(body, receipt: receipt) }

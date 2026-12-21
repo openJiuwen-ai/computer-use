@@ -313,7 +313,7 @@ pub(crate) fn compare_projection(
     let metadata = match observation.get("has_collection").and_then(Value::as_bool) {
         Some(true) => Value::Map(vec![(
             "surface".into(),
-            surface.map_or(Value::Null, Value::Text),
+            surface.map_or(Value::Null, Value::text),
         )]),
         Some(false) => Value::Null,
         None => return Err(PublicationError::Invalid("comparison collection")),

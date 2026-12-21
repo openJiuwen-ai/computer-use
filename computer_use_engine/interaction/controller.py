@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, overload
 
 from computer_use.diagnostics import diagnostic, local_failure
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.pipeline import SessionPipeline
 from computer_use.interaction.read.acquisition.images.desktop.service import NativeDesktopReader
 from computer_use.interaction.read.acquisition.reader import (
@@ -173,10 +176,12 @@ class SessionController:
                 )
             result = None
             error = None
+            observations = current_observations(self)
             try:
                 control = Control(remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id)
-                result = await self.pipeline.arun(request, control)
-                return result
+                async with observations.step(request) if observations is not None else nullcontext():
+                    result = await self.pipeline.arun(request, control)
+                    return result
             except BaseException as caught:
                 error = caught
                 raise
@@ -186,6 +191,15 @@ class SessionController:
                     # dispatch/receipt capture must not turn it into no input.
                     try:
                         completion = _observation_completion(result, error)
+                        if isinstance(error, ComputerUseError):
+                            # A script may catch this error and move on before
+                            # its caller learns that the input was dispatched.
+                            failure = {"code": error.code, "effect": error.effect, "target": error.target[:256]}
+                            if error.action_receipt is not None:
+                                failure["receipt"] = error.action_receipt
+                            if error.scope_cleanup is not None:
+                                failure["scope_cleanup"] = error.scope_cleanup
+                            completion["failure"] = failure
                     except Exception as summary_error:  # noqa: BLE001 - diagnostics cannot replace captured effects
                         completion = {"observationDiagnosticError": type(summary_error).__name__}
                     diagnostic(

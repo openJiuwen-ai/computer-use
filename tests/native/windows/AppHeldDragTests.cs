@@ -532,7 +532,13 @@ namespace ComputerUse.Windows
                 endpoints.Covered = false;
                 var intent = Wire.Obj("kind", "drag_begin", "parameters", P(id));
                 bool observed = false;
+                int visualInputs = 0;
                 var runtime = new NativeRuntime(session, null, writer, null, heldDrag: proxy,
+                    noteVisualInput: (scope, intentKind) => {
+                        Check(NativeWriteOperation.Same(scope, target) && intentKind == "drag_begin",
+                              "Record the delivered target and its original operation.");
+                        visualInputs++;
+                    },
                     observeOwner: scope => { observed = NativeWriteOperation.Same(scope, target); return () => true; });
                 var begun = Wire.Object(runtime.Perform("begin", Wire.Obj("mode", "write", "target", target, "intent", intent), R()));
                 Check(observed, "a directed drag must observe ownership before resolution without keyboard negotiation");
@@ -542,6 +548,7 @@ namespace ComputerUse.Windows
                 runtime.Perform("execute", command, R());
                 runtime.Perform("finish", Wire.Obj("operation", begun["operation"]), R());
                 Check((string)result["dispatch"] == "dispatched" && input.Events.Count == 1, "real private app bridge failed");
+                Check(visualInputs == 1, "A remote dispatch must start one rendering interval in the reader, even on journal replay.");
                 Send(proxy, "drag_end", Wire.Obj("gestureId", id), target);
                 Check(input.Events.Last().Flags == 4, "private bridge release failed");
             }

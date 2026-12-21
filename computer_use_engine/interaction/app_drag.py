@@ -7,7 +7,7 @@ import asyncio
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
-from computer_use.interaction.global_input import primitive_impact
+from computer_use.interaction.global_input import primitive_failure, primitive_impact
 from computer_use.interaction.requests import AppDragInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
@@ -71,18 +71,12 @@ class AppDragInputPipeline(Node):
                 )
                 input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
                 if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
-                    raise failure(
-                        step.error_code or "execution_unknown",
-                        "App.begin_drag",
-                        step.detail,
-                        step.dispatch,
-                        step.preparation,
-                    )
+                    raise primitive_failure(intent.kind, "App.begin_drag", step)
                 detail = step.detail
                 if intent.kind == "drag_begin":
                     detail += (
-                        " Window-directed events do not set session-wide pressed-button state;"
-                        " some WebViews may report buttons=0. Check the actual control response."
+                        " Directed events do not set session-wide pressed-button state."
+                        " Native drag tracking may end before release. Verify the drop target."
                     )
                 receipt = {
                     "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",

@@ -28,7 +28,7 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 **Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS and Windows, App / Element operations prefer background or directed input to reduce foreground interference.
 
-**Check.** Keep the action receipt, then read the interface again. Input being dispatched and a task being complete are different things.
+**Check.** Check the receipt and resulting observation. Read again if you need more evidence to verify the task.
 
 ## Get started
 
@@ -130,6 +130,178 @@ with Computer() as computer:
 For screenshots, use `app.read(view="both")`. MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
 
 </details>
+
+## Interactive examples
+
+[Pick a note to inspect its accessibility tree](#how-the-agent-reads-a-window) · [Follow one Python program through three runs](#programmatic-computer-use)
+
+To edit a note and watch the tree update, or change the Python and run it, download the demo and open it in a browser. Select **English** in the header. No SDK installation is needed. [Interactive demo (single HTML file)](docs/demos/computer-use.html) · [Offline ZIP](docs/demos/computer-use.zip)
+
+### How the agent reads a window
+
+`app.read(view="both")` returns a screenshot and an accessibility tree together. The tree supplies control roles, names and values. The engine uses control bounds, containment and alignment to compact the tree. It can also use OCR to locate text in the screenshot.
+
+**Pick a note** to see the title and body the agent reads from that window.
+
+<details>
+<summary>Morning handover</summary>
+
+```text
+31 text field Note title, Value: Morning handover
+32 text area Note body, Value: "The picking list is by the printer.\nCheck the carton count before handover."
+```
+
+The handover has two lines. The tree preserves the line break as `\n`.
+
+</details>
+
+<details>
+<summary>Supplies to pick up</summary>
+
+```text
+31 text field Note title, Value: Supplies to pick up
+32 text area Note body, Value: "Coffee beans, sticky notes and spare batteries."
+```
+
+After adding a black pen, the same editor still has reference `32`. The next observation reads back the new text.
+
+```text
+32 text area Note body, Value: "Coffee beans, sticky notes, spare batteries and a black pen."
+```
+
+<p><picture>
+  <source media="(max-width: 650px)" srcset="docs/assets/readme/notes-en-mobile.webp">
+  <img src="docs/assets/readme/notes-en.webp" alt="The notebook’s folders, note list and editor alongside its accessibility tree. The note body and tree entry 32 are highlighted together.">
+</picture></p>
+
+</details>
+
+### How the agent acts on a window
+
+**Which target do you want to click?** Pick one to see how the SDK locates it.
+
+<details>
+<summary>The Export button in the toolbar</summary>
+
+The button has a name in the accessibility tree, so the agent can use it directly.
+
+```python
+app.element("Export").click()
+```
+
+</details>
+
+<details>
+<summary>Mounting hole H2 on the four-key keyboard PCB</summary>
+
+When the board editor exposes the drawing as a single canvas, the agent can locate a hole in the window screenshot. In this 840 × 410 pixel illustration, H2 is in the lower right, centered at `(694, 300)`.
+
+<img src="docs/assets/readme/macropad-h2.webp" width="630" alt="Four-key keyboard board with horizontal and vertical guides intersecting at mounting hole H2 in the lower right.">
+
+```python
+app.read(window=window_ref, view="both")
+point = app.point((694, 300), window=window_ref)
+app.click(at=point)
+```
+
+Here `app` and `window_ref` identify the selected app and window. Coordinates start at the top left of **that screenshot**. The SDK maps the point back to the window. The click receipt reports input dispatch. A fresh observation lets the agent check which item was selected. [Window targeting and input](docs/mcp.en.md#python-sdk)
+
+</details>
+
+<p><picture>
+  <source media="(max-width: 540px)" srcset="docs/assets/readme/desktop-actions-mobile.webp">
+  <img src="docs/assets/readme/desktop-actions.webp" alt="Exploded view of a folded cursor, a glass window and a coordinate plate. The SDK reads the window, maps a point from its screenshot, then clicks.">
+</picture></p>
+
+### Programmatic computer use
+
+One `computer_use` MCP call runs the whole Python program. This loop syncs export settings, skips matching values with `continue` and reads back the window. Here `app` is bound to Export settings, and the field references come from that window’s observation.
+
+```python
+target = {531: "release", 532: "png", 533: 1440}
+
+for ref, value in target.items():
+    field = app.element(ref)
+    text = str(value)
+    if field.read_text().text == text:
+        continue
+    field.type_text(text, replace=True)
+
+print(app.read(view="tree").text)
+```
+
+The fields start at `draft / png / 1080`. **How many fields will the program write?** Pick a run to see its trace.
+
+<details>
+<summary>Sync the settings for the first time</summary>
+
+**4 reads, 2 writes.** The filename prefix `531` changes from `draft` to `release`, and the long edge `533` changes from `1080` to `1440`. Format `532` is already `png`, so the loop skips it. The fourth read inspects the whole window.
+
+</details>
+
+<details>
+<summary>Run again with the same targets</summary>
+
+**4 reads, 0 writes.** All three fields take the `continue` branch. The program still prints the window after the loop.
+
+```text
+0 window Export settings
+	531 text field Filename prefix, Value: release
+	532 text field Format, Value: png
+	533 text field Long edge (px), Value: 1440
+```
+
+</details>
+
+<details>
+<summary>Now change the target long edge to 1080 × 2</summary>
+
+**4 reads, 1 write.** Change `533: 1440` in the code to `533: 1080 * 2`. Python evaluates it to `2160`. Only the long edge needs updating, as the final observation shows.
+
+```text
+533 text field Long edge (px), Value: 2160
+```
+
+</details>
+
+[Watch the first two runs step by step (GIF)](docs/assets/readme/program-en.gif) · [Download the editable Python demo (HTML)](docs/demos/computer-use.html)
+
+In a tool script, write known steps in order. Each input runs immediately and returns a receipt. The SDK automatically shares the final observation across compatible writes.
+
+```python
+app.element(531).type_text("release", replace=True)
+last = app.element(532).type_text("png", replace=True)
+print(last.status)
+```
+
+Read `last.observation` when a decision depends on the UI. A matching `app.read()` also supplies the pending observation.
+A later failure leaves earlier inputs in place. Check the original target before retrying. See [multi-step scripts](docs/mcp.en.md).
+
+Use `control.state_in(observation)` to inspect a captured checkbox without another query.
+When the app supplies a unique completion message, `status.read(until_text=expected, timeout_ms=1800)`
+checks the same control and returns the last observation. If the app replaces its message
+after each save, bind the stable status region containing it. Check the returned contents even after the wait.
+[Multiple actions and delayed results](docs/mcp.en.md#multiple-actions-and-delayed-results)
+
+### The morning warehouse picking list
+
+Each morning a warehouse opens its desktop inventory app, filters orders awaiting shipment, sorts by bin and checks stock before printing. Tomorrow’s orders will be different. The filtering steps can be reused, while an order with a shortage needs a decision of its own.
+
+<details>
+<summary>Tomorrow’s orders arrive and the filtering rules are the same</summary>
+
+With **Compile**, save the verified filtering and sorting steps as a parameterized method. The next shift can pass in a new date and process the batch with fewer planning steps and model calls. In the source SDK, `computer.document("compile")` explains how to write and verify these methods. [Workflow compilation design](https://gitcode.com/openJiuwen/computer-use/issues/4)
+
+</details>
+
+<details>
+<summary>One of three order lines is short on stock</summary>
+
+The slide demo flags that line for review and lets the other two proceed. The **Decisions** proposal describes how to delegate this one judgment to a model and continue processing the batch. [Task delegation design](https://gitcode.com/openJiuwen/computer-use/issues/5)
+
+</details>
+
+**Desktop recording** · Video coming soon.
 
 ## Inside Computer Use
 
@@ -316,6 +488,10 @@ OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross
 | **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
 In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
+
+### OSWorld v1.0 · OSWorld-Verified
+
+The paper reports **93.5%** for the full agent system built with **openJiuwen agent-core and Claude Opus 5**. It ran 361 tasks on Ubuntu with a limit of 100 GUI actions per task. The evaluator awards partial credit, giving a total of **337.71 out of 361 points**. [Experimental setup and results](https://arxiv.org/html/2611.36988#S5)
 
 ## Contributing
 

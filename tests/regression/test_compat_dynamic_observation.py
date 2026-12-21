@@ -737,7 +737,6 @@ def test_output_limit_acknowledges_only_observation_components_actually_emitted(
     assert not any(block["type"] == "image" for block in result["content"])
     assert ("Parent content" in original) == (failed_component == "image")
 
-
 @pytest.mark.parametrize("root_available,tree_success", [(True, True), (False, False), (True, False)])
 def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
     monkeypatch, root_available, tree_success
@@ -874,3 +873,30 @@ def test_failed_refresh_preserves_the_tree_and_source_from_a_successful_root_upg
     assert part.tree_directory == rooted
     assert part.target.node == form["node"]
     assert any("refresh failed" in gap.detail for gap in part.gaps)
+
+
+def test_postwrite_reports_unexpanded_app_windows_once_and_keeps_each_address(monkeypatch):
+    members = [window(str(i), title=f"Cargo {i:03d}") for i in range(1, 33)]
+    initial = directory(*members, focused="1")
+    controller, app, state = setup(initial)
+    controller.reader.read = AsyncMock(return_value=parent_result(state, members[0], initial, initial))
+    related = RelatedRead(member_target(state, members[0]), tuple(map(WindowIdentity.of, members)))
+    pipeline = InterfaceReadPipeline(controller)
+    monkeypatch.setattr(images, "_delivery_required", True)
+    events = []
+    set_observation_handler(events.append)
+    try:
+        observed = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, initial, None, None, related))
+    finally:
+        set_observation_handler(None)
+
+    reply = deliver_through_runtime([event["observation"] for event in events])
+    assert not reply.get("isError")
+    assert reply["content"] == [{"type": "text", "text": observed.text}]
+    text = reply["content"][0]["text"]
+    assert text.count("not expanded") == 1 and "Windows in read scope, not expanded (31)" in text
+    assert [line for line in text.splitlines() if line.startswith("\twindow=")] == [
+        f'\twindow={i} "Cargo {i+1:03d}"' for i in range(1, 32)
+    ]
+    assert "Window 0: (current, reports input); window=0" in text and "Parent content" in text
+    assert "After action: no newly observed window entries; catalogue complete." in text

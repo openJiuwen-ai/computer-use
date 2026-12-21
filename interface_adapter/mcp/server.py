@@ -26,7 +26,7 @@ from .instructions import CODE_DESCRIPTION, DESCRIPTION, EXPERIENCE_HINT, RESET_
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
-from .session import ExecutionSession
+from .session import ExecutionSession, unsent_script
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -63,7 +63,13 @@ class ComputerUseServer:
         self._closing = None
         self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
         experiences = ExperienceLibrary() if os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1" else None
-        register_preview(self.server, self.preview, experiences=experiences)
+
+        def read_progress(**identity):
+            if self.session is None or self._closing is not None:
+                return {"progress": None}
+            return self.session.read_progress(**identity)
+
+        register_preview(self.server, self.preview, experiences=experiences, progress=read_progress)
 
         @self.server.list_tools()
         async def list_tools():
@@ -116,8 +122,14 @@ class ComputerUseServer:
         async def call_tool(name, arguments):
             if name == "computer_use_reset":
                 _empty.parse(arguments)
+                recovery = None
+                if self.session is not None:
+                    meta = self.server.request_context.meta
+                    recovery = meta.model_dump().get("computer-use-recover-request") if meta else None
+                    if recovery is not None and type(recovery) is not int:
+                        raise ValueError("Invalid interrupted request ID")
                 result = (
-                    await self.session.reset()
+                    await self.session.reset(recover_request=recovery)
                     if self.session is not None
                     else dict(
                         content=[
@@ -149,10 +161,13 @@ class ComputerUseServer:
             arguments = dict(arguments)
             if isinstance(arguments.get("title"), str):
                 arguments["title"] = trim(arguments["title"])
-            args = _input.parse(arguments)
-            if not trim(args["code"]):
-                raise ValueError("code must not be blank")
-            session = self._execution_session(context)
+            try:
+                args = _input.parse(arguments)
+                if not trim(args["code"]):
+                    raise ValueError("code must not be blank")
+                session = self._execution_session(context)
+            except ValueError as error:
+                return types.CallToolResult.model_validate(unsent_script(str(error)))
             progress_token = metadata.get("progressToken")
             progress = 0
 
@@ -169,6 +184,7 @@ class ComputerUseServer:
             result = await session.execute(
                 args["code"],
                 title=args.get("title"),
+                request_id=context.request_id,
                 **({"activity_scope": scope} if scope is not None else {}),
                 on_progress=report_progress if progress_token is not None else None,
             )

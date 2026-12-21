@@ -73,6 +73,8 @@ class ReadRequest:
     scope_managed: bool = False
     include_menus: bool = True
     source_applications: DirectoryFacts | None = None
+    feedback_window: Binding | None = None
+    feedback_child: Binding | None = None
 
     @property
     def directory_profile(self) -> SurfaceReadProfile:

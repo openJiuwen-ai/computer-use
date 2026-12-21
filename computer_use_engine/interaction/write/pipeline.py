@@ -165,6 +165,9 @@ class WritePipeline:
                 receipt["appChangeBaseline"] = self.app_change_baseline
             if self.app_change_input_baseline is not None:
                 receipt["appChangeInputBaseline"] = self.app_change_input_baseline
+            if intent.kind == "paste" and receipt.get("observeWindowLayout") and self.state.steps:
+                # Charge only the dispatched command, not earlier receiver preparation.
+                receipt["pasteStarted"] = self.state.steps[-1].started
             return receipt
         except BaseException as caught:
             if isinstance(caught, asyncio.CancelledError):

@@ -404,6 +404,16 @@ namespace ComputerUse.Windows
             return b.ToString();
         }
 
+        const string RendererHost = "Chrome_RenderWidgetHostHWND", DocumentFrame = "Chrome_WidgetWin_1";
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+        internal static bool DetachedDocumentFrame(IntPtr handle)
+        {
+            return GetForegroundWindow() != handle && Class(handle) == DocumentFrame && !IsIconic(handle) &&
+                   FindWindowEx(handle, IntPtr.Zero, RendererHost, null) == IntPtr.Zero;
+        }
+
         // These HWNDs can be inactive proxies for a separate document.
         // The outer frame can acknowledge a character without forwarding
         // it and can activate on a raw DOWN after a foreground click.
@@ -411,7 +421,7 @@ namespace ComputerUse.Windows
         {
             if (GetAncestor(handle, 2) == GetForegroundWindow()) return false;
             var name = Class(handle);
-            return name == "Chrome_RenderWidgetHostHWND" || name == "Chrome_WidgetWin_1";
+            return name == RendererHost || name == DocumentFrame;
         }
 
         internal static bool WpfSource(IntPtr handle)

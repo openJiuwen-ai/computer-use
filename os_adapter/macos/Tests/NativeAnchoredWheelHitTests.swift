@@ -8,6 +8,65 @@ import XCTest
 final class NativeAnchoredWheelHitTests: XCTestCase {
     private let bounds = CGRect(x: 140, y: 100, width: 180, height: 125)
 
+    @MainActor func testOnlyARelocatedLocalScrollAreaCanRefreshItsOwnDirectHitAfterHover() async throws {
+        enum Case: CaseIterable { case moved, relaid, resized, member, anchor, frozen, host, cursor, parent, window, process }
+        let window = AXUIElementCreateApplication(41), area = AXUIElementCreateApplication(42)
+        let frame = CGRect(x: 100, y: 30, width: 640, height: 500)
+        for mode in Case.allCases {
+            func item(_ moved: Bool) -> NativeElementPointerUnit.Geometry {
+                var windowFrame = frame
+                if moved, mode != .relaid { windowFrame.origin.x += 96 }
+                if moved, mode == .resized { windowFrame.size.width += 40 }
+                let mapping = WindowGeometry.WindowMapping(
+                    id: moved && mode == .window ? 8 : 7, pid: moved && mode == .process ? 99 : 41,
+                    frame: windowFrame, title: nil, width: Int(windowFrame.width), height: 500)
+                let box = CGRect(x: moved ? 246 : 150, y: 90, width: 76, height: moved && mode == .resized ? 80 : 96)
+                return .init(mapping: mapping, frame: box, visible: box,
+                    candidate: .init(point: CGPoint(x: box.midX, y: box.midY), source: .center), wheelPageSize: box.size)
+            }
+            let original = item(false), relocated = item(true)
+            var unit = NativeElementPointerUnit(
+                application: .current, window: window, element: area,
+                member: mode == .member ? AXUIElementCreateApplication(43) : area, kind: .scroll)
+            unit.scrollAnchorRequired = mode == .anchor
+            if mode == .frozen { unit.frozenGeometry = original }
+            if mode == .host { unit.logicalWindow = AXUIElementCreateApplication(44) }
+            unit.readsSystemCursor = mode == .cursor
+            let request = try NativePointerIntent(
+                unit: "pointer_sequence", kind: "scroll",
+                parameters: ["x": 1, "y": 2, "direction": "down", "pages": 0.75], foreground: false)
+            let sequence = try NativePointerEvents(
+                request: request, from: original.point, to: nil, viewport: original.visible.size,
+                source: Input.source(), windowID: original.mapping.id)
+            var positions = [CGPoint](), page = original, deltas = [Int64]()
+            do {
+                try await sequence.deliver(check: { _, _ in
+                    if positions.isEmpty { return }
+                    let sameArea = unit.confirmsOriginalPointScope(
+                        original, mapping: relocated.mapping, hasParentPath: mode != .parent)
+                    page = try original.positionedPoint(canRefresh: sameArea, verify: {
+                        if $0.same(as: original) { throw NativeClickPointUnavailable.frozenPointChanged }
+                        return $0
+                    }, resample: { relocated })
+                }, post: { event, _ in
+                    positions.append(page.point)
+                    if event.type == .scrollWheel {
+                        deltas.append(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+                    }
+                }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                   willPostPointerPreparation: { _ in },
+                   liveWheelGeometry: { ("down", 0.75, page.visible.size) }, sleep: { _ in })
+            } catch NativeClickPointUnavailable.frozenPointChanged {}
+            if [.moved, .relaid, .resized].contains(mode) {
+                XCTAssertEqual(positions, [original.point, relocated.point])
+                XCTAssertEqual(deltas, [mode == .resized ? -60 : -72])
+            } else {
+                XCTAssertEqual(positions, [original.point])
+                XCTAssertTrue(deltas.isEmpty)
+            }
+        }
+    }
+
     func testCoarseViewportHitCanFindAndThenRecheckTheOriginalWheelMember() {
         let center = NativeElementHitSelection.Candidate(point: .init(x: bounds.midX, y: bounds.midY), source: .center)
         let coarse = NativeElementHitSelection.Selection(candidate: center, observation: .init(
