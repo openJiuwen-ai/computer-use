@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import wave
@@ -13,6 +14,7 @@ from time import monotonic
 
 from computer_use_agent.realtime import DashScopeRealtime, run_response
 from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL
+from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.vision import FrameSampler, WindowSource, encode_jpeg
 
 
@@ -37,6 +39,7 @@ def parse_args(argv):
     )
     parser.add_argument("--allow-global-input", action="store_true")
     parser.add_argument("--max-calls", type=int, default=40)
+    parser.add_argument("--metrics", action="store_true", help="Emit timing and token counts as JSON on stderr")
     args = parser.parse_args(argv)
     if (args.app is None) != (args.window is None):
         parser.error("Specify --app and --window together")
@@ -62,21 +65,27 @@ def _audio(path):
         yield lambda: source.readframes(1600)
 
 
-async def _stream(session, read, *, image, sampler, paced):
+async def _stream(session, read, *, image, sampler, paced, metrics):
     """The SDK captures on demand. Never enqueue a backlog of old window images."""
     started = monotonic()
     total = 0
-    while chunk := await asyncio.to_thread(read):
+    while True:
+        chunk = await asyncio.to_thread(read)
+        if not chunk:
+            break
         if paced:
             await asyncio.sleep(max(0, started + total / 32000 - monotonic()))
         await session.push_audio(chunk)
         if image and not total:
             await session.push_frame(image)
+            metrics.frame_sent()
         if sampler:
             frame = await sampler.sample(force=not total)
             if frame:
                 await session.push_frame(frame.jpeg)
+                metrics.frame_sent(frame.captured_at)
         total += len(chunk)
+    metrics.commit_started()
     await session.commit()
 
 
@@ -93,6 +102,17 @@ def _desktop(allow_global):
 
 
 async def _run(args):
+    metrics = RealtimeMetrics()
+    completed = False
+    try:
+        await _turn(args, metrics)
+        completed = True
+    finally:
+        if args.metrics:
+            sys.stderr.write(json.dumps(metrics.summary(completed=completed)) + "\n")
+
+
+async def _turn(args, metrics):
     async with AsyncExitStack() as stack:
         read = stack.enter_context(_audio(args.audio))
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
@@ -109,7 +129,9 @@ async def _run(args):
 
             toolkit = await stack.enter_async_context(_desktop(args.allow_global_input))
             turn = await stack.enter_async_context(toolkit.connection.activity_turn())
-            executor = DesktopExecutor(toolkit, check_target=source.check_target if source else None)
+            executor = DesktopExecutor(
+                toolkit, on_dispatch=metrics.tool_started, check_target=source.check_target if source else None
+            )
             instructions = (
                 f"{toolkit.system_prompt}\n"
                 "Input images are scaled references. Resolve targets in the tool session before acting. "
@@ -127,9 +149,15 @@ async def _run(args):
             )
         )
         try:
-            await _stream(session, read, image=image, sampler=sampler, paced=bool(source and args.audio != "-"))
+            await _stream(
+                session, read, metrics=metrics, image=image, sampler=sampler, paced=bool(source and args.audio != "-")
+            )
             response = run_response(
-                session, on_text=_write, execute=executor.execute if executor else None, max_calls=args.max_calls
+                session,
+                on_text=_write,
+                on_response=metrics.record,
+                execute=executor.execute if executor else None,
+                max_calls=args.max_calls,
             )
             if turn:
                 await turn.run(response)
@@ -152,7 +180,8 @@ def cli(argv=None):
     except Exception as error:  # noqa: BLE001 - CLI boundary must redact provider and tool errors
         message = str(error)
         for key in ("DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"):
-            if value := os.environ.get(key):
+            value = os.environ.get(key)
+            if value:
                 message = message.replace(value, "***")
         sys.stderr.write(f"Realtime failed ({type(error).__name__}): {message}\n")
         return 1

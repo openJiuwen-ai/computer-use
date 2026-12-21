@@ -37,6 +37,7 @@ class DesktopExecutor:
         self,
         toolkit: "ComputerUseToolkit",
         *,
+        on_dispatch: Callable[[], None] | None = None,
         check_target: Callable[[], Awaitable[bool | None]] | None = None,
     ):
         self.tools: tuple[ToolSpec, ...] = tuple(
@@ -46,6 +47,7 @@ class DesktopExecutor:
         )
         self._toolkit = toolkit
         self._check_target = check_target
+        self._on_dispatch = on_dispatch
         self._seen: set[str] = set()
         self._lock = asyncio.Lock()
 
@@ -65,6 +67,8 @@ class DesktopExecutor:
         async with self._lock:
             if self._check_target is not None and await self._check_target() is False:
                 raise RuntimeError("Realtime desktop target changed")
+            if self._on_dispatch is not None:
+                self._on_dispatch()
             result = await self._toolkit.call(call.name, inputs)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.

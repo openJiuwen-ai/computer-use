@@ -55,6 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
+| Streaming audio and images | **Qwen Omni Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
 

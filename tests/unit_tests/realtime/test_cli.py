@@ -4,6 +4,7 @@
 
 import asyncio
 import io
+import json
 import wave
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -81,11 +82,13 @@ def test_observe_only_image_and_wav(audio, sessions, tmp_path, capsys):
     assert sessions[0].events == [3200, "JPEG", 200, "commit", "close"]
 
 
-def test_window_sample_and_tool_scope(audio, monkeypatch, sessions):
+def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys):
     import computer_use
 
     source = SimpleNamespace(check_target=AsyncMock())
-    sampler = SimpleNamespace(sample=AsyncMock(side_effect=[SimpleNamespace(jpeg=b"jpeg"), None]))
+    sampler = SimpleNamespace(
+        sample=AsyncMock(side_effect=[SimpleNamespace(jpeg=b"jpeg", captured_at=realtime.monotonic()), None])
+    )
     monkeypatch.setattr(computer_use, "Computer", MagicMock())
     monkeypatch.setattr(realtime, "WindowSource", lambda *_args: source)
     monkeypatch.setattr(realtime, "FrameSampler", lambda src, rate: sampler)
@@ -115,7 +118,12 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, sessions):
         )
 
     monkeypatch.setattr(realtime, "_desktop", desktop)
-    assert realtime.cli(["--audio", audio, "--app", "App", "--window", "Title", "--mode", "execute"]) == 0
+    assert realtime.cli(["--audio", audio, "--app", "App", "--window", "Title", "--mode", "execute", "--metrics"]) == 0
+    stats = json.loads(capsys.readouterr().err)
+    assert stats["completed"] and stats["responses"] == 2
+    assert stats["tool_calls"] == stats["frames_sent"] == 1
+    assert stats["first_tool_ms"] >= 0 and stats["frame_ages_ms"][0] >= 0
+    assert stats["input_tokens"] is None
     Session.push_frame.assert_awaited_once_with(b"jpeg")
     assert sessions[0].events == [3200, 200, "commit", ("id",), "close"]
 
