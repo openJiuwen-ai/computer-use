@@ -49,6 +49,7 @@ build = [
 dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "build" }]
 
 [project.scripts]
+computer-use-realtime = "computer_use_agent.cli.realtime:cli"
 computer-use-mcp = "computer_use_mcp.server:cli"
 computer-use-isolated = "computer_use_mcp.isolated:cli"
 computer-use-build = "computer_use_native_tools.native:build_cli"

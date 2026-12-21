@@ -198,3 +198,57 @@ def test_handshake_timeout_closes_connection(socket):
 def test_workspace_cannot_redirect_credentials():
     with pytest.raises(ValueError):
         DashScopeRealtime(workspace_id="host.invalid/", api_key="key")
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_no_action_from_superseded_or_discarded_arguments(socket, replace):
+    socket.events.extend(
+        [
+            ACK,
+            event("response.created", response={"id": "a"}),
+            event("response.function_call_arguments.done", response_id="a", **CALL),
+        ]
+    )
+    if replace:
+        socket.events.append(event("response.created", response={"id": "b"}))
+    socket.events.extend(
+        [event("response.done", response={"id": "b" if replace else "a", "status": "completed", "output": []}), DONE]
+    )
+    execute = AsyncMock(return_value="unreachable")
+
+    async def run():
+        async with client() as session:
+            await session.push_audio(b"ab")
+            await session.commit()
+            await run_response(session, on_text=str, execute=execute)
+
+    with pytest.raises(RuntimeError, match="Inconsistent|Unrelated"):
+        asyncio.run(run())
+    execute.assert_not_called()
+
+
+def test_cannot_replay_call_id_in_next_turn(socket):
+    for resp in ("a", "b"):
+        socket.events.extend(
+            [
+                ACK,
+                event("response.created", response={"id": resp}),
+                event(
+                    "response.done",
+                    response={"id": resp, "status": "completed", "output": [{"type": "function_call", **CALL}]},
+                ),
+                DONE,
+            ]
+        )
+    execute = AsyncMock(return_value="ok")
+
+    async def run():
+        async with client() as session:
+            for _ in range(2):
+                await session.push_audio(b"ab")
+                await session.commit()
+                await run_response(session, on_text=str, execute=execute)
+
+    with pytest.raises(RuntimeError, match="repeated"):
+        asyncio.run(run())
+    execute.assert_awaited_once()

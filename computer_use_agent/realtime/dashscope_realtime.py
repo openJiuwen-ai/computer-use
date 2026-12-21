@@ -48,10 +48,11 @@ def _completed(response, arguments):
             calls.append(_function(item))
     # arguments.done and the final snapshot can both describe the same call.
     # Never run partial argument deltas or silently accept inconsistent snapshots.
-    if calls and arguments and {call.call_id: call for call in calls} != arguments:
+    snapshot = {call.call_id: call for call in calls}
+    if any(snapshot.get(key) != value for key, value in arguments.items()):
         raise RuntimeError("Inconsistent realtime function calls")
     usage = response.get("usage") or {}
-    return Response(tuple(calls or arguments.values()), usage.get("input_tokens"), usage.get("output_tokens"))
+    return Response(tuple(calls), usage.get("input_tokens"), usage.get("output_tokens"))
 
 
 class DashScopeRealtime:
@@ -89,6 +90,7 @@ class DashScopeRealtime:
         self._state = "new"
         self._has_audio = False
         self._pending = ()
+        self._seen: set[str] = set()
         self._cancelled = False
 
     def _require(self, state):
@@ -195,18 +197,22 @@ class DashScopeRealtime:
             async with asyncio.timeout(self._timeout):
                 event = await self._receive()
             kind = event["type"]
-            if kind == "response.created":
-                response_id = event["response"]["id"]
-            if response_id and event.get("response_id", response_id) != response_id:
-                raise RuntimeError("Unrelated realtime response")
+            current_id = event.get("response_id")
+            if kind in ("response.created", "response.done"):
+                current_id = event["response"].get("id")
+            if current_id is not None:
+                if response_id is not None and current_id != response_id:
+                    raise RuntimeError("Unrelated realtime response")
+                response_id = current_id
             if kind == "response.done":
                 if self._cancelled:
                     raise RuntimeError("Realtime response cancelled")
                 final = event["response"]
-                if response_id and final["id"] != response_id:
-                    raise RuntimeError("Unrelated realtime completion")
                 reply = _completed(final, arguments)
                 self._pending = tuple(c.call_id for c in reply.calls)
+                if len(set(self._pending)) != len(self._pending) or not self._seen.isdisjoint(self._pending):
+                    raise RuntimeError("Missing or repeated tool call ID")
+                self._seen.update(self._pending)
                 self._state = "tools" if self._pending else "input"
                 yield reply
                 return
