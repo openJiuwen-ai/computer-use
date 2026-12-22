@@ -289,11 +289,11 @@ class ComputerUseToolkit:
                     success=False, data={"content": "仅接受 clicks 数组。"}, error="invalid window action"
                 )
             try:
-                clicks = inputs["clicks"]
+                clicks = inputs.get("clicks")
                 code = await self.window_scope.script(clicks)
             except ValueError as exc:
                 return ToolOutput(success=False, data={"content": str(exc)}, error=str(exc))
-            inputs = {"code": code, "title": "操作目标窗口" if inputs["clicks"] else "读取目标窗口"}
+            inputs = {"code": code, "title": "操作目标窗口" if clicks else "读取目标窗口"}
             result = await self.execute(name, inputs)
             self.window_scope.reconcile(clicks, result.data.get("mcp_result"))
             if result.success:

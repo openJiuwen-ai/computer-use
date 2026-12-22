@@ -86,3 +86,13 @@ def test_panel_reports_recovery_instead_of_provider_error():
         assert not busy and "重复" in result and "private" not in result
 
     asyncio.run(exercise())
+
+
+def test_live_cli_preserves_answer_and_error_channels(monkeypatch, capsys):
+    monkeypatch.setattr(live, "settings_for", lambda _: {})
+    monkeypatch.setattr(live, "launch", AsyncMock(side_effect=["进度 100%\n完成", ModuleNotFoundError("secret")]))
+    assert live.main(["--text", "测试"]) == 0
+    assert capsys.readouterr() == ("进度 100%\n完成\n", "")
+    assert live.main(["--text", "测试"]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "uv sync --extra agent" in err and "secret" not in err

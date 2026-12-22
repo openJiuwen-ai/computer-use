@@ -154,3 +154,29 @@ def test_scoped_tool_cannot_run_model_code_even_with_desktop_syntax(tmp_path):
         toolkit.connection.call.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_scoped_tool_reuses_validated_clicks_after_async_refresh(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from computer_use_agent import ComputerUseToolkit
+    from computer_use_agent.live.scope import WindowScope
+
+    async def run():
+        config = AgentConfig(allow_global_input=False, workspace=str(tmp_path))
+        async with ComputerUseToolkit(config, window_scope=WindowScope("Editor", "Document")) as toolkit:
+            inputs = {"clicks": ["打开"]}
+
+            async def refresh(clicks):
+                assert clicks == ["打开"]
+                await asyncio.sleep(0)
+                inputs.clear()
+                return "read()"
+
+            toolkit.window_scope.script = refresh
+            result = SimpleNamespace(success=True, data={"mcp_result": {"content": []}})
+            toolkit.execute = AsyncMock(return_value=result)
+            await toolkit.call("computer_use", inputs)
+            toolkit.execute.assert_awaited_once_with("computer_use", {"code": "read()", "title": "操作目标窗口"})
+
+    asyncio.run(run())

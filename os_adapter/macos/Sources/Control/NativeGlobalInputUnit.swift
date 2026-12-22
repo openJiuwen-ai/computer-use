@@ -39,8 +39,11 @@ import CoreGraphics
             return
         }
         try check()
-        switch operation.request.kind {
-        case "showWindow":
+        guard let input = NativeGlobalInputKind(rawValue: operation.request.kind) else {
+            throw DriverError("unsupported global input intent", code: .invalidRequest)
+        }
+        switch input {
+        case .showWindow:
             let request = try NativeTarget(operation.request.parameters["window"])
             guard request.instance != nil, request.rootWindow != nil, request.surface != nil,
                 request.node == nil, request.capture == nil,
@@ -48,7 +51,7 @@ import CoreGraphics
             else { throw DriverError("the observed window is unavailable for activation", code: .inputUnavailable) }
             try await original.show(receipt: receipt, check: check, dispatch: recordDispatch)
             return
-        case "drag_begin":
+        case .dragBegin:
             try await drags.begin(
                 parameters: operation.request.parameters, source: Input.source(),
                 takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
@@ -64,10 +67,10 @@ import CoreGraphics
                     pointer?.move(to: point, window: nil, dragging: false)
                 },
                 onPosted: posted)
-        case "drag_move":
+        case .dragMove:
             try await drags.move(
                 parameters: operation.request.parameters, check: check, onDispatch: dispatched, onPosted: posted)
-        case "drag_end":
+        case .dragEnd:
             let sent = try await drags.end(
                 parameters: operation.request.parameters, onDispatch: check, onPosted: posted,
                 onRelease: recordDispatch)
@@ -76,7 +79,7 @@ import CoreGraphics
                 receipt.confirmation = "confirmed"
                 return
             }
-        case "click", "scroll", "drag":
+        case .click, .scroll, .drag:
             var parameters = operation.request.parameters
             var window: NativeGlobalClickTarget?
             if let locator = parameters.removeValue(forKey: "windowPoint") {
@@ -120,7 +123,7 @@ import CoreGraphics
                 event.post(tap: .cghidEventTap)
                 effect?.returned()
             }
-        case "key", "insert", "paste":
+        case .key, .insert, .paste:
             let keyboardDispatch: NativeUnitBoundary.Dispatch = { checkEndpoint in
                 try checkEndpoint()
                 try dispatched()
@@ -155,7 +158,6 @@ import CoreGraphics
                 }
                 receipt.recordClipboardRestore(await transaction.finish(sent ? .chordStarted : .unposted))
             }
-        default: throw DriverError("unsupported global input intent", code: .invalidRequest)
         }
         receipt.dispatch = "dispatched"
     }

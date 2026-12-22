@@ -171,9 +171,6 @@ import CoreGraphics
                                 "nativeVisualText",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
-                                "nativeGlobalInput:showWindow", "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
-                                "nativeGlobalInput:key", "nativeGlobalInput:insert", "nativeGlobalInput:paste",
-                                "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
                                 "nativeHeldDragStateV1",
                                 "nativeAppHeldDragV1", "nativeAppInput:drag_begin", "nativeAppInput:drag_move", "nativeAppInput:drag_end",
                                 "nativeWindowReadVisibility", "nativeBackgroundApplicationReopen",
@@ -194,7 +191,8 @@ import CoreGraphics
                                 "nativeControlParts", "nativeTableFacts", "nativeBusyFacts", "nativeVirtualFocus",
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
-                            ] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
+                            ] + NativeGlobalInputKind.capabilities
+                                + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
                         ]
                     ])
                 return

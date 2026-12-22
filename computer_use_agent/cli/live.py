@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
@@ -161,7 +162,7 @@ class Session:
 
 
 async def read_commands(reader, session):
-    while line := await reader.readline():
+    async for line in reader:
         if len(line) > 65536 or not line.endswith(b"\n"):
             return
         with suppress(ValueError):
@@ -197,7 +198,10 @@ async def _panel_channel():
         updates = asyncio.Queue()
 
         async def send_updates():
-            while data := await updates.get():
+            while True:
+                data = await updates.get()
+                if not data:
+                    return
                 await asyncio.to_thread(output.write, data)
 
         child = await asyncio.create_subprocess_exec(
@@ -277,6 +281,13 @@ async def launch(args, settings):
     return None
 
 
+def _terminal_message(message, *, error=False):
+    """Keep CLI output separate from framework logs, even across repeated invocations."""
+    logger = logging.Logger("jiuwen-cua.cli")
+    logger.addHandler(logging.StreamHandler(sys.stderr if error else sys.stdout))
+    logger.log(logging.ERROR if error else logging.INFO, "%s", message)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Jiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。"
@@ -300,14 +311,14 @@ def main(argv=None):
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = asyncio.run(launch(args, settings))
         if result:
-            sys.stdout.write(result + "\n")
+            _terminal_message(result)
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        sys.stderr.write("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。\n")
+        _terminal_message("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", error=True)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
-        sys.stderr.write(error + "\n")
+        _terminal_message(error, error=True)
         return 1
     return 0
 

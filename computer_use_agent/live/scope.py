@@ -16,6 +16,7 @@ _CONTROL = re.compile(
     r"(\d+) (?:\[([ x])\] )?(?:toggle button|button|开关按钮|按钮) "
     r"(?:\((?:collapsed(?:, reports focus)?|reports focus)\) )?([^,\n|]+)"
 )
+_IMAGE = re.compile(r"\d+ (?:image|图片|图像) (?:\([^)]+\) )?Description: (.+?)(?:, Value:|, Actions:|$)")
 _TEXT = re.compile(r"\d+ (?:text|文本) (?:\(collapsed\) )?(.+?)(?:, Actions:|, Labels for:|$)")
 
 
@@ -45,18 +46,21 @@ def catalogue(raw):
             descriptions.clear()
             ambiguous.clear()
         for line in re.split(r"\n| \| ", block["text"]):
-            match = _CONTROL.fullmatch(line.strip().split(", Actions:")[0].split(", Minimum:")[0].split(", Value:")[0])
+            line = line.strip()
+            match = _CONTROL.fullmatch(line.split(", Actions:")[0].split(", Minimum:")[0].split(", Value:")[0])
             if match:
                 ref, checked, name = match.groups()
                 name = name.strip()
                 if name in controls:
                     ambiguous.add(name)
                 controls[name] = (int(ref), None if checked is None else checked == "x")
-            elif image := re.match(
-                r"\d+ (?:image|图片|图像) (?:\([^)]+\) )?Description: (.+?)(?:, Value:|, Actions:|$)", line.strip()
-            ):
+                continue
+            image = _IMAGE.match(line)
+            if image:
                 descriptions.append(image[1])
-            elif text := _TEXT.match(line.strip()):
+                continue
+            text = _TEXT.match(line)
+            if text:
                 labels.append(text[1])
     for name in ambiguous:
         controls.pop(name)
