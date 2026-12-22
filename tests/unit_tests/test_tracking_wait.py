@@ -1,0 +1,139 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""The model gets only the final tree, with the original capture and references."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from computer_use.session import events
+from computer_use.visual.tracking import Target, wait_for
+from computer_use.visual.tracking import wait as waiting
+
+
+def _tree(frame, *, enabled, scope="jobs", duplicated=False):
+    # Native readers may report an empty candidate rows relation on an ordinary leaf.
+    button = {"role": "button", "name": "Preview", "states": {"enabled": enabled}}
+    label = {
+        "role": "static_text",
+        "control_value": {"value": "A12"},
+        "relations": {"rows": {"targets": [], "evidence": "candidate"}},
+    }
+    other = {"role": "group", "children": [dict(label) if duplicated else {"name": "A13"}, dict(button)]}
+    nodes = {
+        "jobs": {"role": "window", "children": [other, "row"]},
+        "row": {"role": "group", "children": [label, button]},
+    }
+    capture = SimpleNamespace(id=frame, roots=("jobs",), node_view=nodes.get, collection_issues=list)
+    snapshot = SimpleNamespace(capture=capture, source_tokens=tuple(nodes))
+    part = SimpleNamespace(prepared=SimpleNamespace(snapshot=snapshot), scope=(scope, 1))
+    return SimpleNamespace(parts=[part], screenshot=None)
+
+
+def _exercise(monkeypatch, frames, delivered):
+    monkeypatch.setattr(waiting, "observation_document", lambda value: value)
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+    ticks = iter(range(0, 50000, 120))
+    monkeypatch.setattr(waiting, "_now_ms", lambda: next(ticks))
+    source = iter(frames)
+
+    async def read():
+        frame = next(source)
+        events.explicit_observation_completed({"state": frame, "view": "window"})
+        return frame
+
+    target = Target(labels=("A12",), child=("button", "Preview"))
+    return asyncio.run(waiting._observe(read, target, 4500))
+
+
+def test_one_delivery_for_many_reads(monkeypatch):
+    frames = [_tree("1", enabled=False), _tree("2", enabled=True), _tree("3", enabled=True)]
+    delivered = []
+    assert _exercise(monkeypatch, frames, delivered) is frames[-1]
+    assert [event["observation"]["state"] for event in delivered] == [frames[-1]]
+    assert delivered[0]["observation"]["explicitRead"] is True
+
+
+@pytest.mark.parametrize("reason", ["ambiguous", "window_changed"])
+def test_invalidated_wait_leaks_no_refs_and_restores_normal_reads(monkeypatch, reason):
+    delivered = []
+    bad = (
+        _tree("2", enabled=True, scope="changed")
+        if reason == "window_changed"
+        else _tree("2", enabled=True, duplicated=True)
+    )
+    with pytest.raises(ValueError, match=reason):
+        _exercise(monkeypatch, [_tree("1", enabled=True), bad], delivered)
+    events.explicit_observation_completed({"state": "independent", "view": "window"})
+    assert [event["observation"]["state"] for event in delivered] == ["independent"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "button", "timeout"),
+    [
+        ("A12", "Preview", 20),
+        ([], "Preview", 10),
+        ([""], "Preview", 10),
+        (["A12"], "", 10),
+        (["A12"], "Preview", 0),
+        (["A12"], "Preview", float("nan")),
+    ],
+)
+def test_invalid_wait_arguments_never_read(labels, button, timeout):
+    with pytest.raises(ValueError):
+        wait_for(None, labels=labels, button=button, timeout=timeout)
+
+
+def test_timeout_discards_pending_delivery(monkeypatch):
+    delivered = []
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+    monkeypatch.setattr(waiting, "observation_document", lambda state: state)
+    ticks = iter([0, 0, 30])
+    monkeypatch.setattr(waiting, "_now_ms", lambda: next(ticks))
+
+    async def slow_read():
+        state = _tree("late", enabled=True)
+        events.explicit_observation_completed({"state": state, "view": "window"})
+        return state
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(waiting._observe(slow_read, Target(labels=("A12",), child=("button", "Preview")), 25))
+    assert not delivered
+
+
+def test_cancellation_preserves_unrelated_read_and_display_order(monkeypatch):
+    delivered = []
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+
+    picture = SimpleNamespace(screenshot=b"image")
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def pending():
+            with events.final_tree_delivery():
+                events.explicit_observation_completed({"state": SimpleNamespace(screenshot=None), "view": "window"})
+                events.explicit_observation_completed({"state": picture, "view": "window"})
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(pending())
+        await entered.wait()
+        events.explicit_observation_completed({"state": "sibling", "view": "window"})
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert [event["observation"]["state"] for event in delivered] == [picture, "sibling"]
+
+
+def test_tree_with_unconfirmed_button_cannot_become_ready(monkeypatch):
+    monkeypatch.setattr(waiting, "observation_document", lambda value: value)
+    unavailable = _tree("disabled", enabled=None)
+    view = waiting._view(unavailable, ("button", "Preview"))
+    assert view.candidates[1].enabled is None
+    capture = unavailable.parts[0].prepared.snapshot.capture
+    capture.collection_issues = lambda: [("nodes", "partial")]
+    with pytest.raises(ValueError, match="incomplete"):
+        waiting._view(unavailable, ("button", "Preview"))

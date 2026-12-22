@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 "Host delivery callbacks; these records do not execute computer operations."
@@ -9,6 +8,7 @@ from contextvars import ContextVar
 from computer_use.identity import WeakIdentityMap
 
 _observation_deliveries = WeakIdentityMap()
+_tree_delivery = ContextVar("computer_use_tree_delivery", default=None)
 _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
 
@@ -137,10 +137,35 @@ def observation_completed(observation):
         present_sdk_screenshot(observation["state"])
 
 
+@contextmanager
+def final_tree_delivery():
+    """Deliver only the successful final tree of one composed read.
+
+    Intermediate samples never commit input references. Cancellation, timeout and
+    ambiguity discard the pending delivery. Other tasks and non-tree events keep
+    their ordinary handlers.
+    """
+    slot = []
+    token = _tree_delivery.set(slot)
+    try:
+        yield
+    finally:
+        _tree_delivery.reset(token)
+    if slot:
+        observation_completed(slot[0])
+
+
 def explicit_observation_completed(observation):
     """Preserve the capture position requested by one explicit read."""
     read_completed("ui.read")
-    observation_completed({**observation, "explicitRead": True})
+    event = {**observation, "explicitRead": True}
+    slot = _tree_delivery.get()
+    # The native publisher identifies the receiver ("window"), not the
+    # requested App.read mode ("tree"). Never defer a delivered image.
+    if slot is not None and observation["view"] == "window" and observation["state"].screenshot is None:
+        slot[:] = [event]
+    else:
+        observation_completed(event)
 
 
 def action_observation_completed(result):

@@ -37,6 +37,16 @@ Use the application list when you need to discover app names or IDs.
 computer.list_apps()
 ```
 
+To wait for a desktop row's button to become enabled, prefer wait_for over sleep or repeated
+reads. Use exact, stable cell texts from one row or group, including its ID when available.
+The SDK checks fresh trees and shows the final tree once. Do not print it again. Check that
+tree before acting. On timeout or ambiguity, inspect the current state. It never clicks.
+
+```python
+from computer_use.visual.tracking import wait_for
+wait_for(app, labels=["A12", "Print job"], button="Preview", window=window_ref, timeout=20)
+```
+
 On desktop, for precise alignment before releasing, retain an App and read its window, then use
 App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
 The tool automatically presents the move, image and sampled native state even when the result

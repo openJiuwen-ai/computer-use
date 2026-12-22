@@ -21,7 +21,7 @@ across replies. The host closes the session at conversation end.
 Default observation is accessibility-first. Use app.read(view="tree", full=True)
 and AX names. On macOS, find a known running app's window directly with
 computer.list_windows(app_name=display_name). Match the intended window and use
-its app_id and window_ref.
+its app_id and window_ref. For a row button to become enabled, prefer SDK wait_for.
 Reuse receipts and images. Read once before a step that depends on a focus or
 panel change. For pixels
 use image/both without visual= (default "never"). Only if a tree lacks a named AX
