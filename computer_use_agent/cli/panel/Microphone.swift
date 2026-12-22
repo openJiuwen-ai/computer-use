@@ -143,8 +143,24 @@ final class MicrophonePCM {
 /// Owns one permission request or recording. No access is requested at panel launch.
 @MainActor final class Microphone {
     private let requestAccess: (@escaping @Sendable (Bool) -> Void) -> Void
-    private var request: UUID?
-    private var recording: Capture?
+    private var recording: Recording?
+
+    // One user gesture can outlive several short-lived hardware configurations.
+    @MainActor private final class Recording {
+        let onChunk: (Data, Float) -> Void
+        let onError: (String) -> Void
+        var onReady: (() -> Void)?
+        var capture: Capture?
+        var retries = 0
+
+        init(
+            onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void
+        ) {
+            self.onChunk = onChunk
+            self.onError = onError
+            self.onReady = onReady
+        }
+    }
 
     init(
         requestAccess: @escaping (@escaping @Sendable (Bool) -> Void) -> Void = {
@@ -155,100 +171,140 @@ final class MicrophonePCM {
     func start(
         onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void
     ) {
-        guard request == nil, recording == nil else { return }
-        let id = UUID()
-        request = id
-        requestAccess { [weak self] granted in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.request == id else { return }
-                self.request = nil
+        guard recording == nil else { return }
+        let session = Recording(onChunk: onChunk, onError: onError, onReady: onReady)
+        recording = session
+        requestAccess { [weak self, weak session] granted in
+            DispatchQueue.main.async { [weak self, weak session] in
+                guard let self, let session, self.recording === session else { return }
                 guard granted else {
-                    onError("未获麦克风权限，请在系统设置的“隐私与安全性”中允许访问麦克风。")
+                    self.fail("未获麦克风权限，请在系统设置的“隐私与安全性”中允许访问麦克风。")
                     return
                 }
-                guard let capture = Capture(onChunk: onChunk, onError: onError) else {
-                    onError("没有可用的麦克风，请检查声音输入设备。")
-                    return
-                }
-                self.recording = capture
-                do {
-                    try capture.start { [weak self, weak capture] failure in
-                        guard let self, let capture, self.recording === capture else { return }
-                        if let failure { self.fail(failure) } else { self.drain(capture) }
-                    }
-                    onReady()
-                } catch { self.fail("无法启动麦克风，请检查声音输入设备。") }
+                self.open(session)
             }
         }
     }
 
+    private func open(_ session: Recording) {
+        guard let capture = Capture() else {
+            retry(session, failure: "没有可用的麦克风，请检查声音输入设备。")
+            return
+        }
+        session.capture = capture
+        do {
+            try capture.start { [weak self, weak capture] event in
+                guard let self, let capture, let current = self.recording, current.capture === capture else { return }
+                switch event {
+                case .configurationChanged:
+                    self.retry(current, failure: "录音设备已变化，请重新开始录音。")
+                case .audio:
+                    // Engine startup can succeed just before Bluetooth switches to hands-free audio.
+                    // Wait for actual samples before opening a speech recognition task.
+                    guard capture.isRunning else { return }
+                    let ready = current.onReady
+                    current.onReady = nil
+                    ready?()
+                    self.drain(capture, into: current)
+                }
+            }
+        } catch {
+            retry(session, failure: "无法启动麦克风，请检查声音输入设备。")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak capture] in
+            guard let self, let capture, let current = self.recording, current.capture === capture,
+                current.onReady != nil else { return }
+            self.retry(current, failure: "未收到麦克风音频，请检查声音输入设备。")
+        }
+    }
+
+    private func retry(_ session: Recording, failure: String) {
+        // Only recover during startup. Never splice a new input into a phrase already being transcribed.
+        guard session.onReady != nil, session.retries < 3 else { return fail(failure) }
+        session.capture?.stop()
+        session.capture = nil
+        session.retries += 1
+        let delay = DispatchTimeInterval.milliseconds(100 * session.retries)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak session] in
+            guard let self, let session, self.recording === session else { return }
+            self.open(session)
+        }
+    }
+
     func flushAvailable() {
-        guard let capture = recording else { return }
+        guard let session = recording, let capture = session.capture else { return }
         do {
             try capture.pcm.flushAvailable { data, level in
-                guard recording === capture else { return }
-                capture.onChunk(data, level)
+                guard recording === session else { return }
+                session.onChunk(data, level)
             }
         } catch { fail("无法处理麦克风音频。") }
     }
 
     func stop() {
-        request = nil
-        guard let capture = recording else { return }
+        let session = recording
         recording = nil
+        guard let session, let capture = session.capture else { return }
         capture.stop()
+        guard session.onReady == nil else { return }
         do {
             try capture.pcm.finish()
-            while recording == nil, request == nil, let (data, level) = try capture.pcm.pop() {
-                capture.onChunk(data, level)
+            while recording == nil, let (data, level) = try capture.pcm.pop() {
+                session.onChunk(data, level)
             }
-        } catch { capture.onError("无法处理麦克风音频。") }
+        } catch { session.onError("无法处理麦克风音频。") }
     }
 
-    private func drain(_ capture: Capture) {
+    private func drain(_ capture: Capture, into session: Recording) {
         do {
-            while recording === capture, let (data, level) = try capture.pcm.pop() { capture.onChunk(data, level) }
+            while recording === session, let (data, level) = try capture.pcm.pop() { session.onChunk(data, level) }
         } catch { fail("无法处理麦克风音频。") }
     }
 
     private func fail(_ message: String) {
-        guard let capture = recording else { return }
+        guard let session = recording else { return }
         recording = nil
-        capture.stop()
-        capture.onError(message)
+        session.capture?.stop()
+        session.onError(message)
     }
 
     private final class Capture {
-        let onChunk: (Data, Float) -> Void
-        let onError: (String) -> Void
+        enum Event { case audio, configurationChanged }
         let pcm: MicrophonePCM
+        var isRunning: Bool { engine.isRunning }
+        private let format: AVAudioFormat
         private let engine = AVAudioEngine()
         private var observer: NSObjectProtocol?
 
-        init?(onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void) {
+        init?() {
             let input = engine.inputNode
             let hardware = input.inputFormat(forBus: 0)
+            format = input.outputFormat(forBus: 0)
             guard hardware.channelCount > 0, hardware.sampleRate > 0,
-                let pcm = MicrophonePCM(input.outputFormat(forBus: 0))
+                let pcm = MicrophonePCM(format)
             else { return nil }
             self.pcm = pcm
-            self.onChunk = onChunk
-            self.onError = onError
         }
 
-        func start(signal: @escaping @MainActor (String?) -> Void) throws {
+        func start(signal: @escaping @MainActor (Event) -> Void) throws {
             let node = engine.inputNode
-            let format = node.outputFormat(forBus: 0)
             let frames = AVAudioFrameCount(format.sampleRate / 10)
-            node.installTap(onBus: 0, bufferSize: frames, format: format) { [pcm] buffer, _ in
+            // Let the input node supply its native format even if the route changed since initialization.
+            node.installTap(onBus: 0, bufferSize: frames, format: nil) { [pcm, format] buffer, _ in
+                guard buffer.frameLength > 0 else { return }
+                guard buffer.format == format else {
+                    DispatchQueue.main.async { signal(.configurationChanged) }
+                    return
+                }
                 pcm.append(buffer)
-                DispatchQueue.main.async { signal(nil) }
+                DispatchQueue.main.async { signal(.audio) }
             }
             observer = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
             ) { _ in
                 // AVAudioEngine must not be stopped on its configuration notification thread.
-                DispatchQueue.main.async { signal("录音设备已变化，请重新开始录音。") }
+                DispatchQueue.main.async { signal(.configurationChanged) }
             }
             try engine.start()
         }

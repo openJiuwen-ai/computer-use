@@ -6,8 +6,9 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import aclosing, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -160,33 +161,86 @@ async def read_commands(reader, session):
                 session.submit(text.strip())
 
 
-async def panel(agent, case):
-    child = await asyncio.create_subprocess_exec(
-        str(panel_executable()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=child_environment()
-    )
+@asynccontextmanager
+async def _panel_channel():
+    # Launch the bundle via Launch Services so macOS checks the panel's own
+    # speech and microphone descriptions, even when our CLI runs inside an IDE.
+    bundle = panel_executable().parents[2]
+    loop = asyncio.get_running_loop()
+    with TemporaryDirectory(prefix="jiuwen-cua-") as folder, ExitStack() as stack:
+        status, events = Path(folder) / "status", Path(folder) / "events"
+        for pipe in (status, events):
+            os.mkfifo(pipe, 0o600)
 
-    def publish(text, busy):
-        if not child.stdin.is_closing():
-            data = json.dumps({"type": "status", "busy": busy, "text": text}, ensure_ascii=False)
-            child.stdin.write(data.encode("utf-8") + b"\n")
+        # Keep both ends open while Launch Services connects the app by path.
+        ready = stack.enter_context(status.open("r+b", buffering=0))
+        stack.enter_context(events.open("r+b", buffering=0))
+        reader = asyncio.StreamReader()
+        incoming, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), events.open("rb"))
+        stack.callback(incoming.close)
+        # Status messages may exceed the FIFO buffer. Keep blocking writes off the event loop.
+        output = stack.enter_context(status.open("wb", buffering=0))
+        updates = asyncio.Queue()
 
-    session = Session(agent, publish)
-    previous = agent.toolkit.on_event
-    agent.toolkit.on_event = session.event
-    try:
-        publish("试着说「" + EXAMPLES[case] + "」" if case else "桌面任务 · 请输入或听写指令", False)
-        await read_commands(child.stdout, session)
-    finally:
-        agent.toolkit.on_event = previous
-        await session.close()
-        child.stdin.close()
+        async def send_updates():
+            while data := await updates.get():
+                await asyncio.to_thread(output.write, data)
+
+        child = await asyncio.create_subprocess_exec(
+            "/usr/bin/open",
+            "-n",
+            "-W",
+            "-g",
+            "--stdin",
+            str(status),
+            "--stdout",
+            str(events),
+            str(bundle),
+            env=child_environment(),
+        )
+
+        async def watch():
+            try:
+                return await child.wait()
+            finally:
+                incoming.close()
+                reader.feed_eof()
+
+        exited = asyncio.create_task(watch())
+        sender = asyncio.create_task(send_updates())
         try:
-            await asyncio.wait_for(child.wait(), 4)
-        except TimeoutError:
-            child.kill()
-            await child.wait()
-    if child.returncode:
-        raise RuntimeError("悬浮窗已退出")
+            yield reader, updates.put_nowait
+        finally:
+            sender.cancel()
+            with suppress(asyncio.CancelledError, BrokenPipeError):
+                await sender
+            output.close()
+            ready.close()
+            try:
+                await asyncio.wait_for(asyncio.shield(exited), 4)
+            except TimeoutError:
+                child.kill()
+                await exited
+        if child.returncode:
+            raise RuntimeError("悬浮窗已退出")
+
+
+async def panel(agent, case):
+    async with _panel_channel() as (reader, write):
+
+        def publish(text, busy):
+            data = json.dumps({"type": "status", "busy": busy, "text": text}, ensure_ascii=False)
+            write(data.encode("utf-8") + b"\n")
+
+        session = Session(agent, publish)
+        previous = agent.toolkit.on_event
+        agent.toolkit.on_event = session.event
+        try:
+            publish("试着说「" + EXAMPLES[case] + "」" if case else "桌面任务 · 请输入或听写指令", False)
+            await read_commands(reader, session)
+        finally:
+            agent.toolkit.on_event = previous
+            await session.close()
 
 
 async def launch(args, settings):
