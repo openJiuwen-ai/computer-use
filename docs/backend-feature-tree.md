@@ -1,6 +1,6 @@
 # CUA 特性树与三端能力总表
 
-CUA 共 **6 大类、16 项能力**。先查[能力总表](#能力总表)了解三端支持情况，再按编号查找[对应接口](#特性树与对应接口)和[月报示例](#使用示例与说明)。
+CUA 共 **8 大类、24 项能力**。先查[能力总表](#能力总表)了解三端支持情况，再按编号查找[对应接口](#特性树与对应接口)和[月报示例](#使用示例与说明)。
 
 ## 能力总表
 
@@ -117,12 +117,50 @@ CUA 共 **6 大类、16 项能力**。先查[能力总表](#能力总表)了解�
       <td>✓ 支持 Windows child session，可在独立交互会话中执行并预览。</td>
       <td>— 没有对应入口；Linux 会话 launcher 不等于创建独立桌面。</td>
     </tr>
+    <tr>
+      <td rowspan="5" align="center" valign="middle">任务决策与模型交互</td>
+      <td>DEC-01 决策与执行循环</td>
+      <td colspan="3">✓ 模型选择下一步，Agent 调用工具并把结果交回模型。可限制循环次数。</td>
+    </tr>
+    <tr>
+      <td>DEC-02 模型交互与上下文</td>
+      <td colspan="3">✓ Agent 合并重复的无障碍树，优先保留近期截图。同一会话中可以接着提问。</td>
+    </tr>
+    <tr>
+      <td>DEC-03 结果核对与反馈调整</td>
+      <td colspan="3">✓ 操作效果不明时，Agent 会提示模型先核对界面。多次尝试无进展时，会提示换一种做法。</td>
+    </tr>
+    <tr>
+      <td>DEC-04 多路径选择</td>
+      <td colspan="3">✓ 路由器参考成功率、耗时和成本，在已登记的命令行、API、SDK 路径与界面操作之间选择。</td>
+    </tr>
+    <tr>
+      <td>DEC-05 用户介入与任务停止</td>
+      <td>✓ 可通过 Core Graphics 检测用户输入并暂停。</td>
+      <td>✓ 可通过 <code>GetLastInputInfo</code> 检测用户输入并暂停。</td>
+      <td>✓ 可在 X11 下检测用户输入并暂停。Wayland 不支持自动暂停。</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">编译与经验复用</td>
+      <td>CMP-01 编写与绑定应用方法</td>
+      <td colspan="3">✓ 将跑通的操作写成 Python <code>App</code> 子类的方法，把文件名等可变信息作为参数传入。</td>
+    </tr>
+    <tr>
+      <td>CMP-02 验证、发布与回退</td>
+      <td colspan="3">✓ 用检查函数核对实际结果。验证通过后可发布方法，也可恢复到此前发布的版本。</td>
+    </tr>
+    <tr>
+      <td>CMP-03 发现与复用已发布方法</td>
+      <td colspan="3">✓ 按操作系统和应用标识查找已发布的方法，在新会话里传入新参数调用。</td>
+    </tr>
   </tbody>
 </table>
 
 ## 特性树与对应接口
 
 `Computer` 代表桌面，`App` 代表选定的应用，`Element` 代表控件。`gesture` 是 `begin_drag()` 返回的拖动对象。
+
+任务决策以仓库提供的 [DeepAgent](deepagent.md) 为例。编译命令中的 `APP` 是应用标识，`REVISION` 是验证通过的源码版本标识。
 
 ```text
 CUA
@@ -185,10 +223,41 @@ CUA
 │  │  ├─ 接入已有 Agent → ComputerUseToolkit
 │  │  └─ 单次命令或交互对话 → computer-use-agent [task]
 │  └─ RUN-04 插件（Plugin）〔尚未交付独立宿主插件包〕
-└─ 独立桌面（Isolated desktop）〔仅 Windows〕
-   └─ DESK-01 独立桌面会话（Windows child session）
-      ├─ 启动独立执行与预览 → computer-use-mcp --desktop isolated
-      └─ 配置与管理 → computer-use-isolated setup / enroll / status / clean
+├─ 独立桌面（Isolated desktop）〔仅 Windows〕
+│  └─ DESK-01 独立桌面会话（Windows child session）
+│     ├─ 启动独立执行与预览 → computer-use-mcp --desktop isolated
+│     └─ 配置与管理 → computer-use-isolated setup / enroll / status / clean
+├─ 任务决策与模型交互（Agent decisions and model interaction）
+│  ├─ DEC-01 决策与执行循环
+│  │  ├─ 提交任务、获取最终结果或流式输出 → ComputerUseAgent.invoke() / stream()
+│  │  └─ 调用工具、限制迭代次数 → ComputerUseToolkit.call() / AgentConfig.max_iterations
+│  ├─ DEC-02 模型交互与上下文
+│  │  ├─ 接入模型 → create_agent(model)
+│  │  ├─ 整理无障碍树、截图和工具输出 → ComputerUseRail.before_model_call()
+│  │  ├─ 继续同一会话 → conversation_id
+│  │  └─ 压缩对话历史 → ComputerUseAgent.compact() 或命令行中的 /compact
+│  ├─ DEC-03 结果核对与反馈调整
+│  │  ├─ 区分操作是否发出、效果是否确定 → outcome.annotate_result()
+│  │  └─ 提示模型检查界面或调整做法 → ComputerUseRail.after_tool_call()
+│  ├─ DEC-04 多路径选择
+│  │  ├─ 配置路由、登记执行路径 → RoutingConfig / PathRegistry.register() / import_openapi()
+│  │  ├─ 为任务或子任务选择路径 → ComputerUseToolkit.route_task() / Router.route()
+│  │  └─ 核对结果、记录成功率与耗时 → VerifySpec / PathMetricsStore.record()
+│  └─ DEC-05 用户介入与任务停止
+│     ├─ 用户操作时暂停 → AgentConfig(pause_on_user_input=True) / computer-use-agent --pause-on-user-input
+│     └─ 中断任务并退出命令行 → Ctrl+C
+└─ 编译与经验复用（Compile and reuse app methods）
+   ├─ CMP-01 编写与绑定应用方法
+   │  ├─ 查看编写指南、定位源文件 → Computer.document("compile") / python -m computer_use.compile path APP
+   │  └─ 指定应用子类、沿用已选应用 → Computer.app(..., app_class=...) / Subclass.from_app(app)
+   ├─ CMP-02 验证、发布与回退
+   │  ├─ 试跑并检查结果 → python -m computer_use.compile verify APP METHOD --check FILE [--args JSON] [--output FILE]
+   │  ├─ 发布验证通过的版本 → python -m computer_use.compile publish APP REVISION
+   │  └─ 恢复已发布的旧版本 → python -m computer_use.compile rollback APP REVISION
+   └─ CMP-03 发现与复用已发布方法
+      ├─ 查找应用和方法签名 → ExperienceLibrary.mentioned() / computer-use://experience/catalog{?text}
+      ├─ 读取已发布的应用类 → library = ExperienceLibrary() → library(app_id)
+      └─ 为 SDK 接入经验库 → Computer(app_provider=library)
 ```
 
 ## 使用示例与说明
@@ -232,3 +301,21 @@ CUA
 ### 独立桌面
 
 - **DESK-01 独立桌面会话**　Windows 上可让 Agent 在[独立桌面](mcp.md#5-独立桌面模式windows)编辑月报，用户留在主桌面继续工作。
+
+### 任务决策与模型交互
+
+- **DEC-01 决策与执行循环**　模型先让 Agent 找到本月月报，再根据图表和表格的位置决定移动距离。拖动后再读一次界面，模型据此判断是否还要调整。
+- **DEC-02 模型交互与上下文**　模型从无障碍树读取窗口标题。支持图片输入的模型还能对照截图查看图表和表格是否对齐。沿用 `conversation_id`，可以接着问“刚才导出的 PDF 放在哪儿了？”
+- **DEC-03 结果核对与反馈调整**　点击“导出”后，回执可能只表明点击已发出。此时先看是否弹出了保存对话框，或检查桌面上是否已有 PDF，避免重复导出。
+- **DEC-04 多路径选择**　登记编辑器的 PDF 导出命令后，路由器可以直接选用该命令。如果选择走界面，模型还需调用桌面工具，打开菜单并完成导出。
+- **DEC-05 用户介入与任务停止**　启用 `--pause-on-user-input` 后，Agent 会在调用桌面工具前检查用户输入。如果用户刚切换窗口，Agent 检测到近期输入就会跳过本次调用。桌面空闲后，Agent 会提示模型重新查看界面，确认选中的是本月月报。在命令行按 `Ctrl+C` 可中断任务并退出。
+
+### 编译与经验复用
+
+导出成功后，用户又提出一个要求。
+
+> 把导出步骤存下来，下个月还要用。
+
+- **CMP-01 编写与绑定应用方法**　这里的[编译](../computer_use_engine/skills/compile-app/SKILL.md)是把已跑通的步骤写成 `App` 子类的方法。例如，把导出过程写成 `export_pdf(path)`，再用 `app_class` 将这个子类绑定到编辑器。
+- **CMP-02 验证、发布与回退**　用 `verify` 试跑方法，通过 `--output` 指定 PDF 路径，让检查函数读取文件内容，核对月报标题。验证通过后用 `publish` 发布。`rollback` 只回退方法版本，已导出的文件不受影响。
+- **CMP-03 发现与复用已发布方法**　下个月在 MCP 会话中，用 `app = computer.app(app_id)` 按编辑器的应用标识加载已发布的方法。确认选中的是新月报后，调用 `app.export_pdf(path)`，传入新的保存路径。

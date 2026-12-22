@@ -156,7 +156,7 @@ MCP 默认返回文字差异，减少重复上下文。在会话中调用 `compu
 
 ## 特性树
 
-特性树按任务分为 **6 大类、16 项能力**。主要包括应用与窗口管理、界面观察、输入操作、执行可视化、运行与接入、独立桌面。查看[能力总表](#能力总表)对比三端支持情况。
+特性树按任务分为 **8 大类、24 项能力**。主要包括应用与窗口管理、界面观察、输入操作、执行可视化、运行与接入、独立桌面、任务决策与模型交互、编译与经验复用。查看[能力总表](#能力总表)对比三端支持情况。
 
 [查看完整特性树](docs/backend-feature-tree.md)
 
@@ -182,8 +182,18 @@ CUA
 │  ├─ RUN-02 MCP → computer_use / computer_use_reset
 │  ├─ RUN-03 DeepAgent → computer-use-agent / ComputerUseToolkit
 │  └─ RUN-04 插件 → 尚未提供独立插件包
-└─ 独立桌面（仅 Windows）
-   └─ DESK-01 独立桌面会话 → computer-use-mcp --desktop isolated
+├─ 独立桌面（仅 Windows）
+│  └─ DESK-01 独立桌面会话 → computer-use-mcp --desktop isolated
+├─ 任务决策与模型交互
+│  ├─ DEC-01 决策与执行循环 → ComputerUseAgent.invoke() / stream()
+│  ├─ DEC-02 模型交互与上下文 → conversation_id / compact()
+│  ├─ DEC-03 结果核对与反馈调整 → ComputerUseRail.after_tool_call()
+│  ├─ DEC-04 多路径选择 → PathRegistry / route_task()
+│  └─ DEC-05 用户介入与任务停止 → --pause-on-user-input / Ctrl+C
+└─ 编译与经验复用
+   ├─ CMP-01 编写与绑定应用方法 → Computer.document("compile") / app_class
+   ├─ CMP-02 验证、发布与回退 → verify / publish / rollback
+   └─ CMP-03 发现与复用已发布方法 → ExperienceLibrary / Computer(app_provider=...)
 ```
 
 ### 能力总表
@@ -294,6 +304,42 @@ CUA
       <td>— 暂不支持</td>
       <td>✓ 在 Windows 子会话中执行并预览</td>
       <td>— 暂不支持</td>
+    </tr>
+    <tr>
+      <td rowspan="5" align="center" valign="middle">任务决策与模型交互</td>
+      <td>DEC-01 决策与执行循环</td>
+      <td colspan="3">✓ 模型选择下一步，Agent 调用工具并把结果交回模型。可限制循环次数。</td>
+    </tr>
+    <tr>
+      <td>DEC-02 模型交互与上下文</td>
+      <td colspan="3">✓ Agent 合并重复的无障碍树，优先保留近期截图。同一会话中可以接着提问。</td>
+    </tr>
+    <tr>
+      <td>DEC-03 结果核对与反馈调整</td>
+      <td colspan="3">✓ 操作效果不明时，Agent 会提示模型先核对界面。多次尝试无进展时，会提示换一种做法。</td>
+    </tr>
+    <tr>
+      <td>DEC-04 多路径选择</td>
+      <td colspan="3">✓ 路由器参考成功率、耗时和成本，在已登记的命令行、API、SDK 路径与界面操作之间选择。</td>
+    </tr>
+    <tr>
+      <td>DEC-05 用户介入与任务停止</td>
+      <td>✓ 可通过 Core Graphics 检测用户输入并暂停。</td>
+      <td>✓ 可通过 <code>GetLastInputInfo</code> 检测用户输入并暂停。</td>
+      <td>✓ 可在 X11 下检测用户输入并暂停。Wayland 不支持自动暂停。</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">编译与经验复用</td>
+      <td>CMP-01 编写与绑定应用方法</td>
+      <td colspan="3">✓ 将跑通的操作写成 Python <code>App</code> 子类的方法，把文件名等可变信息作为参数传入。</td>
+    </tr>
+    <tr>
+      <td>CMP-02 验证、发布与回退</td>
+      <td colspan="3">✓ 用检查函数核对实际结果。验证通过后可发布方法，也可恢复到此前发布的版本。</td>
+    </tr>
+    <tr>
+      <td>CMP-03 发现与复用已发布方法</td>
+      <td colspan="3">✓ 按操作系统和应用标识查找已发布的方法，在新会话里传入新参数调用。</td>
     </tr>
   </tbody>
 </table>
