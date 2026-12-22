@@ -44,7 +44,9 @@ def read_value_text(value):
 
 
 def _observation_text(observation):
-    text = observation.text
+    from computer_use.interaction.read.delivery import repeat
+
+    text = repeat.summary_for(observation) or observation.text
     if observation.screenshot is not None:
         text += f"\nScreenshot: PNG ({len(observation.screenshot)} bytes)"
     return text

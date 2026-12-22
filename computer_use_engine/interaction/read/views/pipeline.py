@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import resolve
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
+from computer_use.interaction.read.delivery import repeat as delivery_gate
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
 from computer_use.native.scopes import FixedWindowUnconfirmed
@@ -154,21 +156,32 @@ class InterfaceReadPipeline:
         )
         if published is not None:
             return published
-        with window_family_pixel_time() if directory["platform"] == "macos" and view != "tree" else nullcontext():
-            batch = await collect_window_batch(
-                self.windows, ui, request, directory, first, source, started=collected_started
+        # Publish the app generation observed by this read's directory collection. The fact
+        # stage may then replay a retained tree batch instead of walking the whole window
+        # again while no AX notification has advanced the application epoch.
+        release = tree_cache.publish(directory.get("appChange") if isinstance(directory, dict) else None)
+        try:
+            with window_family_pixel_time() if directory["platform"] == "macos" and view != "tree" else nullcontext():
+                batch = await collect_window_batch(
+                    self.windows, ui, request, directory, first, source, started=collected_started
+                )
+                notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
+                if terminal is not None:
+                    return terminal
+                displayed = displayed_members(batch)
+                pixels = await window_images(controller, ui, request, batch, source, displayed)
+            document = render_members(
+                controller, ui, request, batch, displayed, pixels, source.launch_receipt(first),
+                self.preparation, presentation_control,
             )
-            notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
-            if terminal is not None:
-                return terminal
-            displayed = displayed_members(batch)
-            pixels = await window_images(controller, ui, request, batch, source, displayed)
-        document = render_members(
-            controller, ui, request, batch, displayed, pixels, source.launch_receipt(first),
-            self.preparation, presentation_control,
-        )
-        # Keep the optional application root behind usable member content in the same budget.
-        application = await application_content(
-            controller, ui, request, batch.scope.directory, self.preparation, presentation_control,
-        )
-        return deliver_windows(controller, ui, request, batch, displayed, pixels, document, application, notes)
+            # Keep the optional application root behind usable member content in the same budget.
+            application = await application_content(
+                controller, ui, request, batch.scope.directory, self.preparation, presentation_control,
+            )
+            observation = deliver_windows(
+                controller, ui, request, batch, displayed, pixels, document, application, notes
+            )
+            # Decide what the caller's text delivery prints; the observation keeps its identity.
+            return delivery_gate.note(controller, instance, view, observation, full=full)
+        finally:
+            tree_cache.release(release)

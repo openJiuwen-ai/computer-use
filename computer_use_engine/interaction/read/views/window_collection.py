@@ -19,6 +19,7 @@ from computer_use.interaction.read.acquisition.components.support import (
     expired_image_trees,
     retain_expired_image_trees,
 )
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
@@ -117,6 +118,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 # A visual catalogue may omit AX. Enrichment and the exact
                 # child's probe consume one allowance, not two fresh budgets.
                 directory = await refresh(controller, ui, accessibility=True)
+                tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                 ensure_current_session()
                 permitted = scoped_members(ui, request.related, directory)
                 plan.update(directory, permitted)
@@ -233,6 +235,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         if confirmed_directory is not None:
                             adopt(controller, ui, confirmed_directory)
                             directory = confirmed_directory
+                            # The close transition moved this read onto a newer generation
+                            # than the one the batch started with.
+                            tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                             permitted = scoped_members(ui, related, directory)
                             plan.update(directory, permitted)
                             continue
@@ -257,6 +262,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         )
                         if changed:
                             directory = await refresh(controller, ui, accessibility=True)
+                            # The change woke a newer generation; collect the re-read member
+                            # against it instead of the batch's opening token.
+                            tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                             permitted = scoped_members(ui, related, directory)
                             plan.update(directory, permitted)
                             if not related.new_windows(directory) and original is not None:
@@ -292,6 +300,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                 reconciled_captures = capture_changes
             try:
                 directory = await refresh(controller, ui, accessibility=related is not None or view != "image")
+                tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                 permitted = scoped_members(ui, related, directory)
                 plan.update(directory, permitted)
             except Exception as error:  # noqa: BLE001 - optional recheck cannot erase captured content
@@ -376,16 +385,21 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             generation = controller.port.connection.session_identity if optional_pixels else None
             try:
                 with controller.port.calls.limit(600) if optional_pixels else nullcontext():
-                    part = await reader.member(
-                        ui,
-                        item,
-                        member_view,
-                        max_nodes=DEFAULT_WINDOW_MAX_NODES
-                        if not parts or recollecting or identity == plan.menu_origin
-                        else 200,
-                        component_budget_ms=2000 if related is not None else None,
-                        **source.member_options(controller, ui, request, item, member_view, recollecting),
-                    )
+                    # A component that was explicitly invalidated (a host whose menu closed,
+                    # a window whose scope changed) is collected again on purpose: its retained
+                    # batch describes the state before that evidence arrived.
+                    capture = tree_cache.forced() if recollecting else nullcontext()
+                    with capture:
+                        part = await reader.member(
+                            ui,
+                            item,
+                            member_view,
+                            max_nodes=DEFAULT_WINDOW_MAX_NODES
+                            if not parts or recollecting or identity == plan.menu_origin
+                            else 200,
+                            component_budget_ms=2000 if related is not None else None,
+                            **source.member_options(controller, ui, request, item, member_view, recollecting),
+                        )
             except (ComputerUseError, TimeoutError) as error:
                 if not optional_pixels:
                     if expired_image_trees(error) is not None:
