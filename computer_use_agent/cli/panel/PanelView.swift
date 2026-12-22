@@ -41,7 +41,14 @@ struct PanelView: View {
                         colors: [violet.opacity(0.22), .clear], center: .bottomTrailing, startRadius: 0, endRadius: 228)
                 )
             }.overlay { edge.strokeBorder(spectrum.opacity(0.52)) }
-        }.foregroundStyle(.white).buttonStyle(.plain).tint(accent).environment(\.colorScheme, .dark)
+        }.foregroundStyle(.white).buttonStyle(.plain).tint(accent).environment(\.colorScheme, .dark).alert(
+            "允许模型操作电脑？", isPresented: $state.confirm
+        ) {
+            Button("取消", role: .cancel) {}
+            Button("允许操作") { state.execute = true }
+        } message: {
+            Text("模型可通过本机工具运行代码、操作其他应用。所选窗口只限制画面共享范围。请仅在可信环境使用。")
+        }
     }
 
     private var phaseLabel: String {
@@ -67,6 +74,13 @@ struct PanelView: View {
                     .white.opacity(0.055), in: Capsule())
                 Spacer(minLength: 0)
             }.overlay(DragArea())
+            if state.realtime {
+                Button {
+                    state.settings.toggle()
+                } label: {
+                    icon("gearshape")
+                }.help("实时模式设置").popover(isPresented: $state.settings) { preferences }
+            }
             Button(action: close) { icon("xmark") }.help("关闭悬浮窗并停止任务").accessibilityLabel("关闭悬浮窗并停止任务")
         }
     }
@@ -80,8 +94,8 @@ struct PanelView: View {
     private var result: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text(state.question).font(.system(size: 12, weight: .medium)).foregroundStyle(muted).lineLimit(1)
-                    .truncationMode(.tail)
+                Text(state.summary.isEmpty ? state.question : state.summary).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(muted).lineLimit(1).truncationMode(.tail)
                 Spacer()
                 if state.canManageResult {
                     if !state.reply.isEmpty {
@@ -107,12 +121,11 @@ struct PanelView: View {
                         }
                         if !state.notice.isEmpty { Text(state.notice).foregroundStyle(.orange).textSelection(.enabled) }
                         if !state.canManageResult && state.reply.isEmpty {
-                            Text(state.remotePhase.rawValue + "…").foregroundStyle(muted)
+                            Text(phaseLabel + "…").foregroundStyle(muted)
                         }
                         Color.clear.frame(height: 1).id("end")
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.onChange(of: [state.reply, state.notice]) { _ in proxy.scrollTo("end", anchor: .bottom)
-                }
+                }.onChange(of: [state.reply, state.notice]) { _ in proxy.scrollTo("end", anchor: .bottom) }
             }
         }.padding(.horizontal, 3).frame(height: state.resultHeight)
     }
@@ -120,7 +133,7 @@ struct PanelView: View {
     private var composer: some View {
         VStack(spacing: 10) {
             inputField.frame(height: 56, alignment: .topLeading)
-            controls
+            if state.realtime { mediaControls } else { controls }
         }.padding(13).background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(
@@ -129,11 +142,11 @@ struct PanelView: View {
     }
 
     private var inputField: some View {
-        let listening = state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
+        let listening = state.realtime ? "正在传输语音，按 ↑ 结束并发送…" : state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
         let prompt = state.phase == .listening ? listening : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
         return TextField(
-            "", text: Binding(get: { state.draft }, set: state.editDraft),
-            prompt: Text(prompt).foregroundColor(muted), axis: .vertical
+            "", text: Binding(get: { state.draft }, set: state.editDraft), prompt: Text(prompt).foregroundColor(muted),
+            axis: .vertical
         ).textFieldStyle(.plain).font(.system(size: 15)).lineLimit(1...3).focused($focus).accessibilityLabel("任务或纠正指令")
             .simultaneousGesture(TapGesture().onEnded { state.interrupt() }).onSubmit { submit() }
     }
@@ -178,6 +191,10 @@ struct PanelView: View {
     }
 
     private func submit() {
+        if state.realtime && state.phase == .listening {
+            state.finishVoice()
+            return
+        }
         if state.phase == .listening {
             focus = false
             releaseFocus()
@@ -210,7 +227,11 @@ struct PanelView: View {
 
     private var hint: some View {
         HStack(spacing: 6) {
-            if state.dictating {
+            if state.realtime {
+                Label(state.configured ? "实时模式 · 录音时原始语音发给模型" : "请在设置中查看实时模式配置", systemImage: "waveform")
+                Spacer()
+                Text(state.target == nil ? "未共享画面" : "共享 " + (state.target?.app ?? "")).lineLimit(1)
+            } else if state.dictating {
                 Label(state.automatic ? "本机转写 · 发送后继续听" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
                 Spacer()
                 Text(state.automatic ? "✓ 关麦留稿    ↑ 立即发送" : "✓ 停止录音并编辑    ↑ 结束并发送")
@@ -221,5 +242,120 @@ struct PanelView: View {
             }
         }.font(.system(size: 11)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(
             .horizontal, 3)
+    }
+
+    private var mediaControls: some View {
+        HStack(spacing: 8) {
+            Button {
+                if state.execute {
+                    state.execute = false
+                    state.globalInput = false
+                } else {
+                    state.confirm = true
+                }
+            } label: {
+                chip(
+                    state.execute ? "cursorarrow.click" : "eye",
+                    state.execute ? (state.globalInput ? "全局操作" : "操作桌面") : "只观察", selected: state.execute)
+            }.disabled(state.busy).help("切换只观察或允许桌面操作")
+            Button {
+                state.list()
+                state.picker = true
+            } label: {
+                chip("macwindow", state.target?.title ?? "共享窗口", selected: state.target != nil)
+            }.help(state.target.map { $0.app + " · " + $0.title } ?? "只共享一个选定窗口").disabled(state.busy).popover(
+                isPresented: $state.picker
+            ) { windowPicker }
+            Spacer(minLength: 1)
+
+            if state.busy {
+                circle("stop.fill", "停止并接管", enabled: state.phase != .stopping) { state.cancel() }.keyboardShortcut(
+                    .escape, modifiers: [])
+                if state.phase == .listening {
+                    circle("arrow.up", "结束录音并发送", enabled: true, action: submit).keyboardShortcut(
+                        .return, modifiers: [.command])
+                }
+            } else {
+                circle("mic.fill", "实时发送原始语音", enabled: state.canStart) {
+                    focus = false
+                    releaseFocus()
+                    state.startDictation()
+                }
+                circle("arrow.up", "发送指令", enabled: state.canStart && state.hasText, action: submit).keyboardShortcut(
+                    .return, modifiers: [.command])
+            }
+        }
+    }
+
+    private func chip(_ symbol: String, _ title: String, selected: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+            Text(verbatim: title).lineLimit(1).truncationMode(.middle)
+        }.padding(.horizontal, 9).frame(height: 30).font(.system(size: 12, weight: .medium)).foregroundStyle(
+            selected ? accent : Color.white.opacity(0.87)
+        ).background(selected ? accent.opacity(0.12) : .white.opacity(0.08), in: Capsule())
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("语音和桌面操作").font(.headline)
+            Toggle("停顿后自动结束录音并请求回复", isOn: $state.automatic)
+            Toggle("允许全局键鼠输入", isOn: $state.globalInput).disabled(!state.execute)
+            Text("全局输入作用于当前焦点。共享窗口只限制采样范围。")
+            Divider()
+            Text("每次任务开启独立会话。录音时语音实时上传至百炼，文字、所选画面和工具结果也会发给 Qwen Omni，可能产生费用。")
+            if !state.configured {
+                Text("请设置 DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE_ID，然后重新启动。").textSelection(.enabled)
+            }
+        }.toggleStyle(.switch).controlSize(.small).disabled(state.busy).frame(width: 274, alignment: .leading).padding(
+            18)
+    }
+
+    private var windowPicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if !state.catalogApp.isEmpty {
+                    Button {
+                        state.list()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }.help("返回应用列表")
+                }
+                Text(state.catalogApp.isEmpty ? "选择应用" : state.catalogApp).font(.headline).lineLimit(1)
+                Spacer()
+                Button("取消共享") {
+                    state.target = nil
+                    state.picker = false
+                }
+            }
+            Divider()
+            if state.loading {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            } else if state.choices.isEmpty {
+                Text(state.catalogError.isEmpty ? "没有标题唯一的可共享窗口。" : state.catalogError)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(state.choices, id: \.self) { item in
+                            Button {
+                                if state.catalogApp.isEmpty {
+                                    state.list(item)
+                                } else {
+                                    state.target = SharedWindow(app: state.catalogApp, title: item)
+                                    state.picker = false
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: state.catalogApp.isEmpty ? "app" : "macwindow")
+                                    Text(verbatim: item).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    if state.catalogApp.isEmpty { Image(systemName: "chevron.right").font(.caption) }
+                                }.padding(.vertical, 6).contentShape(Rectangle())
+                            }.help(item)
+                        }
+                    }
+                }.frame(height: 200)
+            }
+        }.frame(width: 300, alignment: .leading).padding(16)
     }
 }

@@ -28,7 +28,7 @@ _INFO = plistlib.dumps(
         "CFBundleShortVersionString": "1.0",
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,
-        "NSMicrophoneUsageDescription": "使用麦克风在本机听写普通话。发送时仅将转写文字和任务画面提供给模型。",
+        "NSMicrophoneUsageDescription": "普通模式使用麦克风在本机听写。实时模式录音时将原始语音发送给模型。",
         "NSSpeechRecognitionUsageDescription": "在本机将普通话语音转成可编辑的指令，转写过程不会上传音频。",
     }
 )

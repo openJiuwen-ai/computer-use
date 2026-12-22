@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """DeepAgent assembly using the standard openJiuwen tools and context engine."""
@@ -36,6 +35,7 @@ class ComputerUseAgent(DeepAgent):
         rails=None,
         on_event=None,
         window_scope=None,
+        tool_adapter=None,
         stderr=None,
         **kwargs,
     ):
@@ -57,9 +57,12 @@ class ComputerUseAgent(DeepAgent):
                 )
             ],
         )
+        desktop_tools = self.toolkit.tools
+        if tool_adapter is not None:
+            desktop_tools = [tool_adapter(tool) for tool in desktop_tools]
         options = {
             "card": card,
-            "tools": [*self.toolkit.tools, *(kwargs.pop("tools", None) or [])],
+            "tools": [*desktop_tools, *(kwargs.pop("tools", None) or [])],
             "system_prompt": self.toolkit.system_prompt,
             "rails": [context, ComputerUseRail(self.toolkit), *(rails or [])],
             "workspace": config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),

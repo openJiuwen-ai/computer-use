@@ -715,6 +715,11 @@ class ExecutionSession:
                     for key in ("receipts", "failure", "dragResults", "verification", "terminalDiagnostic")
                     if key in worker_meta
                 },
+                **(
+                    {"readback": worker_meta["readback"]}
+                    if not result.get("isError") and not interrupted and worker_meta.get("readback")
+                    else {}
+                ),
                 **({"experienceCalls": calls} if calls else {}),
                 "executionId": pending["id"],
                 "durationMs": duration,

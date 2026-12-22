@@ -55,6 +55,8 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
+| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#jiuwen-cua-悬浮窗macos-13) |
+| 文字任务与实时音视频输入 | **Qwen Omni Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
 
@@ -163,7 +165,18 @@ uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 - `--text` 只执行一次，无需打开悬浮窗。也可通过 `./"Jiuwen CUA Live.command" --desktop` 启动。通用命令行 `computer-use-agent` 仍适用于 Windows 和 Linux。
 - 通过 `--config` 指定与命令行相同的 JSON。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
-原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
+普通模式的原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
+
+#### 可选的实时音视频模式
+
+需要让模型直接理解语音时，设置同一业务空间的 `DASHSCOPE_WORKSPACE_ID` 和 `DASHSCOPE_API_KEY`。在上面同一个悬浮窗中启用实时模式，无需修改普通模式的配置。
+
+```sh
+uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv run --no-sync jiuwen-cua --realtime
+```
+
+默认只观察、未共享窗口。点击麦克风并授权后，原始语音会实时发送给模型。共享窗口后，任务期间还会发送所选画面。启用桌面操作后，仍由 ComputerUseAgent 和 Harness 调度本地工具，窗口选择仅限制画面共享范围。按 Esc 可停止本次任务。[实时模式配置和验证](docs/realtime.md)
 
 ## 源码导览
 

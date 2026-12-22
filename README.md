@@ -55,6 +55,8 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
+| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#jiuwen-cua-floating-panel-macos-13) |
+| Text tasks, streaming audio and images | **Qwen Omni Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
 
@@ -163,7 +165,18 @@ The panel builds and signs locally on first use. Grant Accessibility and Screen 
 - `--text` runs one task without opening the panel. You can also run `./"Jiuwen CUA Live.command" --desktop`. Use `computer-use-agent` for the general Windows and Linux CLI.
 - Pass `--config` to reuse the CLI JSON. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
-Raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
+In the default mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
+
+#### Optional realtime audio and video
+
+To send speech directly to the model, set `DASHSCOPE_WORKSPACE_ID` and `DASHSCOPE_API_KEY` for the same workspace. Use the existing panel without changing your ordinary Agent configuration.
+
+```sh
+uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv run --no-sync jiuwen-cua --realtime
+```
+
+Realtime starts in observe-only mode with no window shared. Once you click the microphone and grant permission, raw audio streams to the model. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only. Press Esc to stop. [Setup and tests (中文)](docs/realtime.md)
 
 ## Inside Computer Use
 

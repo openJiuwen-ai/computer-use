@@ -268,7 +268,8 @@ class Runtime:
             reserved.bytes += cost.bytes
             reserved.text += cost.text
             reserved.blocks += cost.blocks
-        for entry in entries:
+        for index, entry in enumerate(entries):
+            readback = index >= run["readbackStart"]
             try:
                 if entry["kind"] == "block":
                     cost = costs[id(entry)]
@@ -277,7 +278,9 @@ class Runtime:
                     reserved.blocks -= cost.blocks
                     run["output"].append(dict(entry["block"]), entry["merge"], stdout=entry["stdout"])
                 elif entry["kind"] == "read":
-                    run["output"].append_read(entry["block"]["text"])
+                    preview = run["output"].append_read(entry["block"]["text"])
+                    if preview is None or preview[1] is not entry["block"]["text"]:
+                        continue
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"], reserved=reserved)
                 else:
@@ -291,7 +294,9 @@ class Runtime:
                         if run["output"].admits(block, reserved=reserved):
                             self.emit(block)
                     elif not entry["superseded"]:
-                        self.publish_observation(run, entry["observation"], reserved)
+                        self.publish_observation(run, entry["observation"], reserved, readback=readback)
+                if readback and entry.get("readback"):
+                    run["output"].mark_readback(entry["block"]["text"])
             except Exception as error:  # noqa: BLE001 - retain later receipts, then rethrow the rendering failure
                 # Rendering an earlier capture must not erase receipts for
                 # later inputs which already completed in the script.
@@ -318,7 +323,7 @@ class Runtime:
             f"\nContinue with {name}.read_details(cursor=page.next) when page.next is set."
         )
 
-    def publish_observation(self, run, observation, reserved):
+    def publish_observation(self, run, observation, reserved, *, readback):
         gap = observation.get("presentationGap")
         text = gap or self.presenter.text(observation)
         delivery = observation.get("imageDelivery")
@@ -342,6 +347,8 @@ class Runtime:
         if fits:
             self.emit(block)
             if not gap and not deferred:
+                if readback and observation["view"] != "image":
+                    run["output"].mark_readback(text)
                 self.presenter.delivered(observation)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
         if delivery is not None and caption_bytes <= available:
@@ -363,6 +370,7 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
+        run["readbackStart"] = len(run["outputEntries"])
         with run["actions"].render_for_output(receipt) as (number, text):
             write = run["lastWrite"]
             if write is not None:
@@ -382,6 +390,7 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
+        run["textPage"] = page
 
     def read_result(self, value):
         # Observation and drag events already carry their images and delivery context.
@@ -402,7 +411,9 @@ class Runtime:
         if preview is None:
             return
         index, shown = preview
-        entry = {"kind": "read", "block": {"type": "text", "text": shown}}
+        # Guides and pages of a retained observation are not fresh desktop reads.
+        fresh = not isinstance(value, str) and (not is_text_page(value) or value is run.get("textPage"))
+        entry = {"kind": "read", "block": {"type": "text", "text": shown}, "readback": fresh and shown is text}
         run["outputEntries"].append(entry)
         self.send({"output": entry["block"], "readResult": True, "executionId": run["id"]})
         if shown is text:
@@ -439,6 +450,7 @@ class Runtime:
             return
         if event["kind"] == "before-write":
             self.flush_observations(run)
+            run["readbackStart"] = len(run["outputEntries"])
             run["lastWrite"] = {"source": event["source"], "dispatched": False}
             return
         if event["kind"] == "action-observation":
@@ -1239,6 +1251,7 @@ class Runtime:
             output=OutputBuffer(),
             experienceCount=0,
             outputEntries=[],
+            readbackStart=0,
             observationEntries=[],
             lastWrite=None,
             publishing=False,

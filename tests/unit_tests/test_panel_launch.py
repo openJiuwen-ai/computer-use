@@ -17,11 +17,14 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="macOS panel uses POS
 
 
 @pytest.mark.parametrize("launch_failed", [False, True])
-def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_failed):
+@pytest.mark.parametrize("realtime", [True, False])
+def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_failed, realtime):
     bundle = tmp_path / "Jiuwen CUA.app"
     executable = bundle / "Contents/MacOS/JiuwenCUA"
     monkeypatch.setattr(live, "panel_executable", lambda: executable)
     monkeypatch.setenv("API_KEY", "private")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "private")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "workspace")
     original = Mock()
     agent = SimpleNamespace(toolkit=SimpleNamespace(on_event=original))
     commands = []
@@ -30,7 +33,10 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
     async def launch(*argv, **options):
         assert argv[0] == "/usr/bin/open" and str(bundle) in argv
         assert "-n" in argv and "-W" in argv and str(executable) not in argv
-        assert "API_KEY" not in options["env"]
+        assert not {"API_KEY", "DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(options["env"])
+        assert ("--realtime" in argv) == realtime
+        if realtime:
+            assert argv[-2:] == ("--args", "--realtime")
         incoming, outgoing = (Path(argv[argv.index(flag) + 1]) for flag in ("--stdin", "--stdout"))
         assert incoming.parent == outgoing.parent
         folders.append(incoming.parent)
@@ -43,6 +49,9 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
             if launch_failed:
                 return 1
             with incoming.open("rb", buffering=0) as status, outgoing.open("wb", buffering=0) as events:
+                if realtime:
+                    commands.append(json.loads(status.readline()))
+                    return 0
                 commands.append(json.loads(status.readline())["busy"])
                 events.write(b'{"type":"text","text":"hello"}\n')
                 commands.append(json.loads(status.readline())["busy"])
@@ -66,12 +75,12 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     agent.stream = stream
-    run = asyncio.wait_for(live.panel(agent, None), timeout=4)
+    run = asyncio.wait_for(live._serve_media() if realtime else live.panel(agent, None), timeout=4)
     if launch_failed:
         with pytest.raises(RuntimeError, match="悬浮窗"):
             asyncio.run(run)
     else:
         asyncio.run(run)
-        assert commands == [False, True, "received"]
+        assert commands == ([{"type": "config", "configured": True}] if realtime else [False, True, "received"])
     assert agent.toolkit.on_event is original
     assert not folders[0].exists()

@@ -177,7 +177,7 @@ async def read_commands(reader, session):
 
 
 @asynccontextmanager
-async def _panel_channel():
+async def _panel_channel(*, realtime=False):
     # Launch the bundle via Launch Services so macOS checks the panel's own
     # speech and microphone descriptions, even when our CLI runs inside an IDE.
     bundle = panel_executable().parents[2]
@@ -214,6 +214,7 @@ async def _panel_channel():
             "--stdout",
             str(events),
             str(bundle),
+            *(["--args", "--realtime"] if realtime else []),
             env=child_environment(),
         )
 
@@ -281,11 +282,31 @@ async def launch(args, settings):
     return None
 
 
-def _terminal_message(message, *, error=False):
-    """Keep CLI output separate from framework logs, even across repeated invocations."""
-    logger = logging.Logger("jiuwen-cua.cli")
-    logger.addHandler(logging.StreamHandler(sys.stderr if error else sys.stdout))
-    logger.log(logging.ERROR if error else logging.INFO, "%s", message)
+def terminal_message(message, *, error=False, output=None, end="\n"):
+    """Write to the caller's stream without propagating task data to framework loggers."""
+    handler = logging.StreamHandler(output if output is not None else sys.stderr if error else sys.stdout)
+    handler.terminator = end
+    level = logging.ERROR if error else logging.INFO
+    handler.handle(logging.LogRecord("jiuwen-cua.cli", level, __file__, 0, message, (), None))
+
+
+async def _serve_media():
+    from .realtime_ui import serve
+
+    async with _panel_channel(realtime=True) as (reader, write):
+        await serve(reader, write)
+
+
+def _realtime_panel():
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            asyncio.run(_serve_media())
+    except KeyboardInterrupt:
+        return 130
+    except (ImportError, OSError, RuntimeError):
+        terminal_message("实时悬浮窗启动失败，请检查 macOS 工具链以及 realtime 和 agent 组件。", error=True)
+        return 1
+    return 0
 
 
 def main(argv=None):
@@ -294,6 +315,9 @@ def main(argv=None):
     )
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--case", choices=EXAMPLES, default="cars", help="仅操作演示窗口，默认车谱")
+    target.add_argument(
+        "--realtime", action="store_true", help="实时音视频悬浮窗，录音时原始语音发送给模型，默认只观察"
+    )
     target.add_argument("--desktop", action="store_true", help="使用普通 Agent 的桌面工具与配置权限")
     target.add_argument(
         "--window", nargs=2, metavar=("APP", "TITLE"), help="只允许点击指定应用窗口中已观察到的唯一按钮"
@@ -301,6 +325,10 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")
     parser.add_argument("--text", help="执行一条指令后退出，不打开悬浮窗")
     args = parser.parse_args(argv)
+    if args.realtime:
+        if args.text is not None or args.config is not None:
+            parser.error("实时悬浮窗不接受普通模式的 --config 或 --text。单次实时任务请用 computer-use-realtime。")
+        return _realtime_panel()
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
@@ -311,14 +339,14 @@ def main(argv=None):
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = asyncio.run(launch(args, settings))
         if result:
-            _terminal_message(result)
+            terminal_message(result)
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        _terminal_message("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", error=True)
+        terminal_message("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", error=True)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
-        _terminal_message(error, error=True)
+        terminal_message(error, error=True)
         return 1
     return 0
 
