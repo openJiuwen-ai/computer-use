@@ -3,6 +3,7 @@
 """MCP output geometry and subsequent input share the actual delivered PNG space."""
 
 import base64
+import os
 import random
 import unittest
 from io import BytesIO, StringIO
@@ -48,7 +49,7 @@ from computer_use.session.observation import (
 from computer_use.visual.model import VisualIndex
 from computer_use.visual.point_preview import render_point_preview
 from computer_use.visual.rulers import render_screenshot
-from computer_use_mcp.image_delivery import prepare_image, project_document
+from computer_use_mcp.image_delivery import DEFAULT_IMAGE_BYTE_LIMIT, IMAGE_BYTE_LIMIT_ENV, prepare_image, project_document
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
 
@@ -461,7 +462,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_delivery(result)
                 self.assertEqual(self.deliveries, [state])
 
-    async def test_high_detail_screenshot_fits_the_wire_budget_and_maps_the_delivered_pixels(self):
+    async def test_high_detail_screenshot_fits_the_image_byte_limit_and_maps_the_delivered_pixels(self):
         size = (1440, 1440)
         with patch(__name__ + ".encoded_image", return_value=encoded_image(size, noise_seed=42)):
             self.capture(size)
@@ -469,19 +470,26 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         images = [block for block in result["content"] if block["type"] == "image"]
         self.assertEqual(len(images), 1, [b["text"] for b in result["content"] if b["type"] == "text"])
         self.assertFalse(result.get("isError"))
-        self.assertLess(len(images[0]["data"]), 8 * 1024 * 1024)
+        self.assertLessEqual(len(images[0]["data"]), DEFAULT_IMAGE_BYTE_LIMIT)
         with Image.open(BytesIO(base64.b64decode(images[0]["data"]))) as shown:
             width, height = shown.size
+        self.assertLess(width - 64, size[0])
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertIn(f"Screenshot: desktop {width}x{height}", text)
-        actual = self.store.map_parameters("click", {"x": 735, "y": 602})
-        self.assertAlmostEqual(actual["x"], 735 * size[0] / (width - 64))
-        self.assertAlmostEqual(actual["y"], 602 * size[1] / (height - 38))
+        point = {"x": (width - 64) // 2, "y": (height - 38) // 2}
+        actual = self.store.map_parameters("click", point)
+        self.assertAlmostEqual(actual["x"], point["x"] * size[0] / (width - 64))
+        self.assertAlmostEqual(actual["y"], point["y"] * size[1] / (height - 38))
         with self.assertRaisesRegex(ComputerUseError, "ruler margin"):
-            self.store.map_parameters("click", {"x": width - 1, "y": 602})
+            self.store.map_parameters("click", {"x": width - 1, "y": point["y"]})
 
     async def test_redelivered_observation_text_matches_the_actual_png(self):
         size = (1000, 1000)
+        # Two frames share the call budget here. Keep the per-image byte limit above
+        # them, so the first frame is delivered at full size and the budget reduces the next.
+        limit = patch.dict(os.environ, {IMAGE_BYTE_LIMIT_ENV: str(8 * 1024 * 1024)})
+        limit.start()
+        self.addCleanup(limit.stop)
         with patch(__name__ + ".encoded_image", return_value=encoded_image(size, noise_seed=0)):
             _, _, state = self.capture(size)
         first = await self.execute("original = read()")

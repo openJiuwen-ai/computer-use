@@ -112,9 +112,9 @@ def test_the_call_budget_still_bounds_an_image_below_a_larger_cap():
 
 def test_image_that_cannot_fit_the_cap_raises_a_readable_error():
     cap = 64  # Smaller than the smallest encodable PNG, so no reduction can fit.
-    with patch.dict(os.environ, {IMAGE_BYTE_LIMIT_ENV: str(cap)}):
-        with pytest.raises(RuntimeError, match=rf"Output limit reached \({cap} Base64 bytes for one image\)"):
-            prepare_image(noise_png())
+    limit = rf"Output limit reached \({cap} Base64 bytes for one image\)"
+    with patch.dict(os.environ, {IMAGE_BYTE_LIMIT_ENV: str(cap)}), pytest.raises(RuntimeError, match=limit):
+        prepare_image(noise_png())
 
 
 class RuntimeDeliveryTests(unittest.IsolatedAsyncioTestCase):
