@@ -284,7 +284,7 @@ unit_contracts = {
 
 held_drag_intents = ("drag_begin", "drag_move", "drag_end")
 _intent = obj(dict(
-    kind=enum("read", "reopen", *intent_kinds, *held_drag_intents),
+    kind=enum("read", "reopen", "showWindow", *intent_kinds, *held_drag_intents),
     parameters=unknown(), globalInput=boolean().optional(),
 ))
 _begin = obj(
@@ -344,7 +344,9 @@ def decode_begin(value):
         )
         if (
             not explicit_global_write
-            or intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
+            or intent["kind"] not in (
+                "click", "scroll", "drag", "insert", "paste", "key", "showWindow", *held_drag_intents
+            )
             or "clickContract" in result
         ):
             raise ValueError("protocol: global scope requires an explicit primitive input")
@@ -377,6 +379,8 @@ def decode_begin(value):
     if (mode == "read") != (intent["kind"] == "read"):
         raise ValueError("protocol: native intent and operation mode disagree")
     parameters = intent["parameters"]
+    if intent["kind"] == "showWindow" and (intent.get("globalInput") is not True or set(parameters) != {"window"}):
+        raise ValueError("protocol: showing a window requires an explicit global window request")
     if intent["kind"] == "read" and parameters:
         target = result["target"]
         visibility_read = set(parameters) == {"windowVisibility"} and parameters["windowVisibility"] is True

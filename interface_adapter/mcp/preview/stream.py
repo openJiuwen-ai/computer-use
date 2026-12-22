@@ -122,7 +122,7 @@ class PreviewStream:
             disconnected.cancel()
             await asyncio.gather(sending, disconnected, return_exceptions=True)
 
-    async def snapshot(self, after=None):
+    async def snapshot(self, after=None, *, current=False):
         async with self.lock:
             # Frame reads report availability. An explicit local_url() still
             # reports the underlying bind error to its caller.
@@ -135,6 +135,8 @@ class PreviewStream:
                 self.timer = asyncio.get_running_loop().call_later(self._lease_seconds, self._idle)
                 if was_idle:
                     self._arm()
+        if current and self.image_generation != self.generation:
+            return dict(generation=self.generation, sequence=self.sequence, name="", available=False, image=None)
         return {
             "generation": self.image_generation if self.image is not None else self.generation,
             "sequence": self.sequence,

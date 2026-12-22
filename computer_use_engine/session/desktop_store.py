@@ -97,7 +97,8 @@ class DesktopStore:
         state = self._view
         if state is None:
             raise local_failure(
-                "desktop observation is missing or expired",
+                "desktop observation is missing or expired. For a window image use app.point((x, y), window=ref). "
+                "Only use computer.point with pixels from computer.read(view='image').",
                 "stale_target",
                 "Desktop",
             )

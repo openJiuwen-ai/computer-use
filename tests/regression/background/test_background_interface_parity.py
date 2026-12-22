@@ -166,7 +166,7 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     pointer = {"click", "scroll", "drag", "gesture"}
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
-        "Computer": {"document", "list_apps", "list_windows", "app", "read", "point", "begin_drag"}
+        "Computer": {"document", "list_apps", "list_windows", "show_window", "app", "read", "point", "begin_drag"}
         | pointer
         | keyboard,
         "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,

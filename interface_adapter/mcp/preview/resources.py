@@ -59,9 +59,11 @@ def register(server, stream, *, experiences=None):
         parsed = urlsplit(address)
         if address.partition("?")[0] != FRAME_URI or parsed.fragment:
             raise ValueError("Unknown preview resource")
-        after = parsed.query.removeprefix("after=")
+        current = parsed.query.startswith("current=1&")
+        after = parsed.query.removeprefix("current=1&").removeprefix("after=")
         sequence = int(after) if after.isascii() and after.isdigit() and len(after) < 20 else None
-        return [ReadResourceContents(json.dumps(await stream.snapshot(sequence)), "application/json")]
+        frame = await stream.snapshot(sequence, current=True) if current else await stream.snapshot(sequence)
+        return [ReadResourceContents(json.dumps(frame), "application/json")]
 
     if experiences is not None:
         @server.list_resource_templates()
