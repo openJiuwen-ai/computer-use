@@ -15,15 +15,6 @@ _OMITTED_IMAGE = (
     "[Screenshot dropped from history: only the most recent captures are kept in "
     "context. Capture the surface again if this one matters.]"
 )
-_OMITTED_TRANSIENT_IMAGE = (
-    "[Screenshot omitted from history: this frame was a tooltip, preview, stale "
-    "mapping, or a window the same app no longer shows.]"
-)
-_WINDOW_IMAGE = re.compile(r"Image: window (\d+)x(\d+) px")
-_WINDOW_REF = re.compile(r"Window reference: (\d+)")
-_APP_ID = re.compile(r"application:([0-9a-f]+)")
-_WINDOW_MENTION = re.compile(r"(?:Window(?: references?)?:?\s+|window=)(\d+)\b")
-_OBSERVATION = re.compile(r'(?:^Window \d+:)|(?:^App: ")', re.MULTILINE)
 _OMITTED_TEXT = (
     "[... {size} characters of this earlier observation were dropped from the model's "
     "history. Read the window again if you still need it.]"
@@ -42,57 +33,14 @@ TOOL_TEXT_HEAD = 800
 # independent of any scope evidence, so it still applies when the engine sends
 # none.
 MAX_IMAGES = 8
-_WINDOW_SCOPE = re.compile(r'^Window \d+[:,].*App: "', re.MULTILINE)
-_APP_SCOPE = re.compile(r'^App: "', re.MULTILINE)
+_APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
 _ELEMENT_HEADER = re.compile(r"^Element \d+:\nTree: ")
 _TREE = re.compile(r"^Tree: ", re.MULTILINE)
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
-_OMITTED_SUPERSEDED = (
-    "[An earlier observation of this window is omitted: a newer capture of the same "
-    "window is retained later in history.]"
-)
-_SUMMARY_KEYS = (
-    "Document text",
-    "selected",
-    "个项目",
-    "个字符",
-    "Foreground:",
-    "Item status",
-    "Display is",
-    "显示为",
-)
 
 
 def _digest(text):
     return sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-
-
-def _observation_spans(body, terminal=False):
-    """Find window trees inside a delivered block, including printed prefixes.
-
-    Live replies often start with an outcome marker, a receipt, or whatever the
-    model printed before the tree. Registration has to follow the window header
-    inside that text; otherwise later compaction never sees the observation.
-    Element fallbacks stay start-anchored so a business print cannot become a
-    trimmable tree.
-    """
-    region = body.partition("\n\n")[0] if terminal else body
-    if _ELEMENT_HEADER.match(region):
-        return [(0, len(region), None)]
-    starts = [match.start() for match in _WINDOW_SCOPE.finditer(region)]
-    starts.extend(match.start() for match in _APP_SCOPE.finditer(region))
-    starts = sorted(set(starts))
-    spans = []
-    for index, start in enumerate(starts):
-        end = starts[index + 1] if index + 1 < len(starts) else len(region)
-        tree = region[start:end]
-        if not _TREE.search(tree):
-            continue
-        # Exact-tree folding needs a native block that is only this tree.
-        # A printed or annotated reply can still be summarized by window.
-        full = start == 0 and tree == body and bool(_FULL_TREE.search(tree))
-        spans.append((start, end, _digest(tree) if full else None))
-    return spans
 
 
 def remember_observations(message, result):
@@ -117,8 +65,13 @@ def remember_observations(message, result):
             # the last tree. Only the text before the first separator is safe
             # to trim. A prefix cannot replace a full baseline.
             terminal = result.get("isError") and block is blocks[-1]
-            for start, end, digest in _observation_spans(body, terminal):
-                observations.append((offset + start, offset + end, digest))
+            tree = body.partition("\n\n")[0] if terminal else body
+            scoped_tree = _APP_HEADER.match(tree) and _TREE.search(tree)
+            if scoped_tree or _ELEMENT_HEADER.match(tree):
+                # Element headers lack window/session identity. Like diffs,
+                # they can be trimmed but never deduplicated across replies.
+                full = scoped_tree and tree == body and _FULL_TREE.search(tree)
+                observations.append((offset, offset + len(tree), _digest(tree) if full else None))
             offset += len(body) + 2
     # A matched MCP reply with no trees still has known evidence boundaries.
     # Its receipts/errors must not fall back to whole-message truncation.
@@ -132,17 +85,14 @@ def _observation_history(message):
     return None
 
 
-def _replace_observations(message, replacements, retain_replaced=False):
+def _replace_observations(message, replacements):
     """Replace known tree spans and retain the surrounding evidence boundary."""
     content = message.content
     by_start = {start: replacement for start, _, replacement in replacements}
     retained, shift = [], 0
     for start, end, digest in message.metadata[_HISTORY]["observations"]:
         if start in by_start:
-            replacement = by_start[start]
-            if retain_replaced:
-                retained.append((start + shift, start + shift + len(replacement), None))
-            shift += len(replacement) - (end - start)
+            shift += len(by_start[start]) - (end - start)
         else:
             retained.append((start + shift, end + shift, digest))
     for start, end, replacement in reversed(replacements):
@@ -177,83 +127,6 @@ def compact_observations(messages):
         if replacements:
             messages[index] = _replace_observations(message, replacements)
             changed = True
-    return changed
-
-
-def _summarize_tree(tree):
-    lines = tree.splitlines()
-    kept = lines[:8]
-    for line in lines[8:]:
-        if any(key in line for key in _SUMMARY_KEYS):
-            kept.append(line[:240])
-        if sum(len(item) + 1 for item in kept) >= 800:
-            break
-    kept.append(_OMITTED_SUPERSEDED)
-    summary = "\n".join(kept)
-    return summary if len(summary) < len(tree) else tree
-
-
-def compact_superseded_observations(messages):
-    """Keep the current baseline of each window and summarize older captures.
-
-    Cross-application tasks revisit Explorer, dialogs and editors. Exact-tree
-    dedup leaves every changed directory listing in history. App name plus
-    window number identifies the surface even after the caption changes.
-    The latest reply and the latest full-tree baseline stay whole so the
-    model can still read current element IDs and interpret a following diff.
-    Earlier captures of that window shrink to headers and key facts. A
-    dialog or other window that a later read of the same app no longer
-    lists is summarized even if it was that window's last full tree.
-    """
-    from .state import window_identity
-
-    found = []
-    latest_message = {}
-    latest_full = {}
-    latest_app_message = {}
-    app_mentions = {}
-    for index, message in enumerate(messages):
-        history = _observation_history(message)
-        if history is None:
-            continue
-        for start, end, _digest in history["observations"]:
-            span = message.content[start:end]
-            identity = window_identity(span)
-            if identity is None:
-                continue
-            is_full = bool(_FULL_TREE.search(span))
-            found.append((index, start, end, identity, is_full))
-            latest_message[identity] = index
-            if is_full:
-                latest_full[identity] = index
-            app = identity[0]
-            latest_app_message[app] = index
-            app_mentions.setdefault(app, []).append((index, span))
-    changed = False
-    by_message = {}
-    for index, start, end, identity, is_full in found:
-        app, window = identity
-        closed = False
-        if window.startswith("#") and latest_app_message.get(app, index) > index:
-            number = window[1:]
-            closed = not any(
-                later > index and re.search(rf"Window {number}\b", text)
-                for later, text in app_mentions.get(app, ())
-            )
-        # A single reply can carry more than one tree of the same window.
-        # Those trees stay until a later reply captures that window again.
-        if latest_message.get(identity) == index and not closed:
-            continue
-        # Keep the newest full tree: later diffs are written against it.
-        if is_full and latest_full.get(identity) == index and not closed:
-            continue
-        summary = _summarize_tree(messages[index].content[start:end])
-        if summary == messages[index].content[start:end]:
-            continue
-        by_message.setdefault(index, []).append((start, end, summary))
-    for index, replacements in by_message.items():
-        messages[index] = _replace_observations(messages[index], replacements, retain_replaced=True)
-        changed = True
     return changed
 
 
@@ -313,102 +186,6 @@ def _tool_produced_image(messages, index) -> bool:
     if role != "user" or index == 0:
         return False
     return getattr(messages[index - 1], "role", "") == "tool"
-
-
-def _image_label(message, position):
-    if position <= 0 or not isinstance(message.content, list):
-        return ""
-    previous = message.content[position - 1]
-    if isinstance(previous, dict) and previous.get("type") == "text":
-        return previous.get("text") or ""
-    return ""
-
-
-def _message_text(message):
-    content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            block.get("text") or ""
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-    return ""
-
-
-def _tooltip_frame(label):
-    size = _WINDOW_IMAGE.search(label)
-    if size is None:
-        return False
-    width, height = int(size.group(1)), int(size.group(2))
-    # Notepad hover tips arrive as wide, short window captures such as 331x120.
-    return width >= 200 and height <= 200 and width >= 2 * height
-
-
-def _transient_image(label):
-    return "Coordinate mapping: stale" in label or "Point preview" in label or _tooltip_frame(label)
-
-
-def compact_transient_screenshots(messages):
-    """Drop leftover tooltip, preview and closed-window frames from history.
-
-    Live Notepad steps often attach a 331x120 tooltip beside the document
-    capture. Those frames, point previews and stale mappings stay useful only
-    for the reply that just delivered them. A later read of the same app also
-    retires screenshots of windows that read no longer lists.
-    """
-    captures = []
-    latest_batch = None
-    observations = []
-    for index, message in enumerate(messages):
-        if getattr(message, "role", "") == "tool":
-            text = _message_text(message)
-            if _OBSERVATION.search(text):
-                observations.append((index, set(_APP_ID.findall(text)), set(_WINDOW_MENTION.findall(text))))
-        if not isinstance(message.content, list) or not _tool_produced_image(messages, index):
-            continue
-        for position, block in enumerate(message.content):
-            if not isinstance(block, dict) or block.get("type") != "image_url":
-                continue
-            label = _image_label(message, position)
-            window = _WINDOW_REF.search(label)
-            app = _APP_ID.search(label)
-            captures.append(
-                {
-                    "index": index,
-                    "position": position,
-                    "label": label,
-                    "window": window.group(1) if window else None,
-                    "app": app.group(1) if app else None,
-                }
-            )
-            latest_batch = index
-    if latest_batch is None:
-        return False
-    changes = defaultdict(list)
-    for capture in captures:
-        if capture["index"] == latest_batch:
-            continue
-        drop = _transient_image(capture["label"])
-        if not drop and capture["app"] and capture["window"]:
-            later = [
-                windows
-                for index, apps, windows in observations
-                if index > capture["index"] and capture["app"] in apps
-            ]
-            drop = bool(later) and capture["window"] not in later[-1]
-        if drop:
-            changes[capture["index"]].append(capture["position"])
-    if not changes:
-        return False
-    for index, positions in changes.items():
-        message = messages[index]
-        content = list(message.content)
-        for position in positions:
-            content[position] = {"type": "text", "text": _OMITTED_TRANSIENT_IMAGE}
-        messages[index] = message.model_copy(update={"content": content})
-    return True
 
 
 def trim_screenshots(messages, keep=MAX_IMAGES):

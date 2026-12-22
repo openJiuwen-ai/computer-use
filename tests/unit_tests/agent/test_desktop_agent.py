@@ -65,8 +65,6 @@ capture(None, 'black')
     assert "tree baseline" in final_request and "tree diff" in final_request
     assert "Screenshot omitted from history" in final_request
     latest = server.requests[3]["messages"]
-    if latest and isinstance(latest[-1].get("content"), str) and latest[-1]["content"].startswith("[computer-use task state]"):
-        latest = latest[:-1]
     assert _images(server.requests[3]) == second
     # Identical pixels stay at the latest capture so later history caps use
     # their current age, instead of evicting an older referenced bitmap.

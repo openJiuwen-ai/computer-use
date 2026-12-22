@@ -115,15 +115,8 @@ uv run --python 3.12 --no-sync computer-use-agent "Open the meeting scheduling f
 Run `uv run --python 3.12 --no-sync computer-use-agent --help` for CLI options.
 
 The model's history retains screenshots by observation scope. An identical screenshot reuses the existing image for
-that scope, preserving its pixels and coordinates. The latest batch of screenshots stays whole. Older tooltip,
-point-preview, stale-mapping and closed-window frames are omitted from history
-after a later read of the same app no longer lists that window. Text history folds identical full trees. After a later
-capture of the same application window, earlier full trees and diffs keep their header and key facts. The
-latest reply and the latest full tree stay whole. If a later read of the same app no longer lists a dialog
-or older window, that leftover tree is also reduced to its header and key facts. Windows are identified by application name and window number, so a save or
-rename that changes the caption still counts as the same window. A printed or annotated reply that places the tree after a receipt is still registered and compacted from the window header inside that text. Before each model call the Agent also attaches a task-state board with the task text, named
-paths and files, progress on those items, document text and selection, recent action receipts, and the latest
-title and document text of each window.
+that scope, preserving its pixels and coordinates. Text history folds identical full trees and retains distinct
+baselines, diffs, and action receipts.
 
 The Agent discovers applications on demand. Pass `--desktop-check` or set `AgentConfig(check_desktop=True)` for an
 additional catalogue diagnostic before the first model request. Failures are reported and the Agent can continue.

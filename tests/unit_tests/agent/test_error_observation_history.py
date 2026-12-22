@@ -167,8 +167,8 @@ def test_default_text_budget_keeps_diff_only_failure_evidence_in_model_request(m
     replies = [message["content"] for message in server.requests[-1]["messages"] if message["role"] == "tool"]
     assert len(replies) == 2
     assert len(replies[0]) < len(delta)
+    assert "dropped from the model's history" in replies[0]
     assert "Tree: diff" in replies[0]
-    assert "An earlier observation of this window is omitted" in replies[0]
     for evidence in (receipt, error, "OUTCOME: unconfirmed", "Observe the affected state before retrying"):
         assert evidence in replies[0]
     assert replies[1] == latest

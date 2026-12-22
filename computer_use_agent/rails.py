@@ -13,13 +13,10 @@ from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 from .history import (
     compact_observations,
     compact_screenshots,
-    compact_superseded_observations,
-    compact_transient_screenshots,
     remember_observations,
     trim_screenshots,
     trim_tool_text,
 )
-from .state import TaskState, publish_state
 
 _ADVISE_AFTER = 3
 # Identical captures establish a visual fact, not the outcome of an input.
@@ -89,16 +86,12 @@ class ComputerUseRail(AgentRail):
         self._still_streak = {}
         self._pending_window = None
         self._model_calls = 0
-        self._state = TaskState()
 
     async def before_invoke(self, ctx):
         self._no_effect_failures.clear()
         self._frame_digests.clear()
         self._still_streak.clear()
         self._pending_window = None
-        query = getattr(ctx.inputs, "query", None)
-        if isinstance(query, str):
-            self._state.set_task(query)
         await self._toolkit.check_desktop()
 
     async def after_tool_call(self, ctx):
@@ -131,9 +124,6 @@ class ComputerUseRail(AgentRail):
             inputs.tool_msg.content += "\n\n" + still
         if isinstance(raw, dict):
             remember_observations(inputs.tool_msg, raw)
-        content = inputs.tool_msg.content if inputs.tool_msg is not None else ""
-        receipts = metadata.get("receipts") if isinstance(metadata, dict) else ()
-        self._state.observe_tool(content if isinstance(content, str) else "", receipts)
 
     def _frame_advisory(self, data):
         """Report unchanged pixels without contradicting the action receipt.
@@ -235,17 +225,7 @@ class ComputerUseRail(AgentRail):
         if ctx.context is None:
             return
         messages = list(ctx.context.get_messages())
-        if not self._state.task:
-            for message in messages:
-                content = getattr(message, "content", None)
-                if getattr(message, "role", "") == "user" and isinstance(content, str) and content.strip():
-                    self._state.set_task(content)
-                    break
         changed = compact_observations(messages)
-        changed |= compact_superseded_observations(messages)
-        # Drop leftover tooltips and closed-window frames before the hard cap,
-        # so those transients cannot evict the current document or folder view.
-        changed |= compact_transient_screenshots(messages)
         # Cap tool screenshots before scope dedup so "unchanged from" notes
         # cannot point at frames the hard cap is about to drop.
         changed |= trim_screenshots(messages)
@@ -255,7 +235,6 @@ class ComputerUseRail(AgentRail):
         # The same unbounded growth applies to text: a tree-heavy run carried
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)
-        changed |= publish_state(messages, self._state)
         if changed:
             ctx.context.set_messages(messages)
         self._model_calls += 1
