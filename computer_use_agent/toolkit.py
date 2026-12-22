@@ -348,6 +348,7 @@ class ComputerUseToolkit:
         self.config = config or AgentConfig()
         self.connection = McpConnection(self.config.mcp_config(), stderr=stderr)
         self.on_event = on_event
+        self.realtime = None
         self._closing = None
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
@@ -501,6 +502,12 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
+        if self.realtime is not None:
+            return await self.realtime.call(self._call, name, inputs)
+        return await self._call(name, inputs)
+
+    async def _call(self, name, inputs, *, before_dispatch=None):
+        options = {"before_dispatch": before_dispatch} if before_dispatch else {}
         if self.window_scope is not None and name != "computer_use_reset":
             if name != "computer_use" or not isinstance(inputs, dict) or set(inputs) != {"clicks"}:
                 return ToolOutput(
@@ -512,15 +519,15 @@ class ComputerUseToolkit:
             except ValueError as exc:
                 return ToolOutput(success=False, data={"content": str(exc)}, error=str(exc))
             inputs = {"code": code, "title": "操作目标窗口" if clicks else "读取目标窗口"}
-            result = await self.execute(name, inputs)
+            result = await self.execute(name, inputs, **options)
             self.window_scope.reconcile(clicks, result.data.get("mcp_result"))
             if result.success:
                 self.window_scope.controls, summary = catalogue(result.data["mcp_result"])
                 result.data["content"] = summary
             return result
-        return await self.execute(name, inputs)
+        return await self.execute(name, inputs, **options)
 
-    async def execute(self, name, inputs):
+    async def execute(self, name, inputs, *, before_dispatch=None):
         code = inputs.get("code") if isinstance(inputs, dict) else None
         watch = name == "computer_use" and self.window_scope is None and isinstance(code, str)
         if not watch:
@@ -532,6 +539,10 @@ class ComputerUseToolkit:
                 return ToolOutput(success=False, data={"content": message}, error=message)
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
+            if before_dispatch is not None and not before_dispatch():
+                error = "Realtime request superseded. Route not dispatched."
+                self.emit("tool_result", {"name": name, "result": {"success": False, "error": error}})
+                return ToolOutput(success=False, data={"content": error}, error=error)
             output = await self.route_task(inputs)
             self.emit(
                 "tool_result",
@@ -573,7 +584,8 @@ class ComputerUseToolkit:
                 return ToolOutput(success=False, data={"content": advisory, "script_dispatched": False}, error=advisory)
         started = time.monotonic()
         try:
-            result = await self.connection.call(name, inputs)
+            options = {"before_dispatch": before_dispatch} if before_dispatch else {}
+            result = await self.connection.call(name, inputs, **options)
         except asyncio.CancelledError:
             self.emit("tool_cancelled", {"name": name, "effect": "possible"})
             self._record_gui_sample(sample_gui, inputs, started, None)
@@ -770,7 +782,8 @@ class ComputerUseToolkit:
         )
 
     async def reset(self):
-        return await self.call("computer_use_reset", {})
+        # Host cleanup is independent of a model decision, including after a stop or a closed session.
+        return await self._call("computer_use_reset", {})
 
     async def close(self):
         if self._closing is None:

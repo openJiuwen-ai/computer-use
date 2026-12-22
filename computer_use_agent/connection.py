@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """One stdio MCP session, owned and closed by the same asyncio task."""
@@ -295,7 +294,7 @@ class McpConnection:
         finally:
             self.session = self._requests = self._interrupted = self._recovered = self._reported_recovery = None
 
-    async def call(self, name, arguments):
+    async def call(self, name, arguments, *, before_dispatch=None):
         turn = self._turn.get()
         async with self._lock:
             if turn is not None and turn.inactive:
@@ -324,7 +323,7 @@ class McpConnection:
                 if recovery is None or recovery is not self._reported_recovery:
                     self._remember_recovery(reset, recovery)
                 self._reported_recovery = None
-            result = await self._invoke(name, arguments, turn=turn)
+            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch)
             return self._deliver_reset(result, recovery) if explicit and recovery else self._deliver(result)
 
     def _deliver_reset(self, reset, recovery):
@@ -363,7 +362,7 @@ class McpConnection:
             owner.stopped = True
         return True
 
-    async def _invoke(self, name, arguments, *, turn=None, scope=None, recovery=None):
+    async def _invoke(self, name, arguments, *, turn=None, scope=None, recovery=None, before_dispatch=None):
         script = name == "computer_use" and "code" in arguments
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
@@ -373,7 +372,6 @@ class McpConnection:
                 return turn.rejected_call(stopped=True)
             capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
             if name == "computer_use" and capabilities.get("computer-use-activity-scope") == {"version": 1}:
-                turn.session = self.session
                 scope = {"id": turn.id}
         metadata = {"meta": {"computer-use-activity-scope": scope}} if scope is not None else {}
         if recovery is not None:
@@ -382,6 +380,16 @@ class McpConnection:
         requests = self._requests if script else None
 
         async def send():
+            # A lock, startup, recovery reset or task switch can outlive the model decision.
+            if turn is not None and turn.inactive:
+                return turn.rejected_call()
+            if before_dispatch is not None and not before_dispatch():
+                return CallToolResult(
+                    isError=True,
+                    content=[TextContent(type="text", text="Realtime request superseded. No tool input dispatched.")],
+                )
+            if turn is not None and scope is not None:
+                turn.session = session
             # An eager task can reach the wire before create_task returns.
             if requests is not None:
                 requests.task = asyncio.current_task()

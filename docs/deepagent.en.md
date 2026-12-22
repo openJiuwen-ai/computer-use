@@ -1,6 +1,6 @@
 # DeepAgent: build, install and integrate from source
 
-[Back to README](../README.md) | [简体中文](deepagent.md) | [MCP integration](mcp.en.md)
+[Back to README](../README.md) | [简体中文](deepagent.md) | [MCP integration](mcp.en.md) | [Experimental realtime context (Chinese)](realtime-context.md)
 
 Integrate Computer Use DeepAgent into an application, or add its desktop tools to an existing openJiuwen DeepAgent.
 
