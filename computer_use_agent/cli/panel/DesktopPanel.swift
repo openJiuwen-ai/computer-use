@@ -24,15 +24,32 @@ private final class FloatingPanel: NSPanel {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
-        let state = PanelState(microphone: Microphone()) { event in
+        let microphone = Microphone()
+        func send(_ event: [String: Any]) {
             guard var data = try? JSONSerialization.data(withJSONObject: event) else { return }
             data.append(10)
             do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
         }
+        let state: PanelState
+        if CommandLine.arguments.contains("--realtime") {
+            state = PanelState(microphone: microphone, send: send)
+        } else {
+            state = PanelState(dictation: LocalDictation(microphone: microphone)) { send($0) }
+        }
         self.state = state
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
         if let logo { NSApp.applicationIconImage = logo }
-        let view = NSHostingView(rootView: PanelView(state: state, logo: logo) { NSApp.terminate(nil) })
+        let view = NSHostingView(
+            rootView: PanelView(
+                state: state, logo: logo,
+                releaseFocus: { [weak self] in
+                    // Return keyboard focus without activating another app or hiding the controller.
+                    guard let panel = self?.panel, panel.isKeyWindow else { return }
+                    panel.makeFirstResponder(nil)
+                    panel.orderOut(nil)
+                    panel.orderFrontRegardless()
+                }
+            ) { NSApp.terminate(nil) })
         view.sizingOptions = []
         let window = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 424, height: PanelState.panelHeight(0)),
@@ -52,16 +69,15 @@ private final class FloatingPanel: NSPanel {
             window.center()
         }
         self.panel = window
-        resize = state.$question.combineLatest(state.$reply, state.$phase).map { PanelState.resultHeight($0, $1, $2) }
-            .removeDuplicates().sink { [weak window] height in
-                guard let window else { return }
-                var rect = window.frame
-                let top = rect.maxY
-                rect.size.height = PanelState.panelHeight(height)
-                rect.origin.y = top - rect.height
-                if let screen = window.screen?.visibleFrame { rect.origin.y = max(rect.minY, screen.minY) }
-                window.setFrame(rect, display: true)
-            }
+        resize = state.$question.map(PanelState.resultHeight).removeDuplicates().sink { [weak window] height in
+            guard let window else { return }
+            var rect = window.frame
+            let top = rect.maxY
+            rect.size.height = PanelState.panelHeight(height)
+            rect.origin.y = top - rect.height
+            if let screen = window.screen?.visibleFrame { rect.origin.y = max(rect.minY, screen.minY) }
+            window.setFrame(rect, display: true)
+        }
         window.orderFrontRegardless()
         DispatchQueue.global(qos: .userInitiated).async {
             while let line = readLine() {

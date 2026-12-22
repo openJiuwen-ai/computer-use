@@ -19,3 +19,4 @@ recursive-include computer_use_engine/interaction/read/accessibility/src *.rs
 recursive-include interface_adapter/mcp/preview *.js package.json
 recursive-include computer_use_agent/cli/panel *.swift
 include computer_use_agent/cli/panel/JiuwenCUA.png
+recursive-include computer_use_agent/live *.swift *.html

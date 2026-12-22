@@ -4,9 +4,9 @@ import Foundation
 
 @main struct PanelTests {
     @MainActor static func main() {
-        var pause = SpeechPause()
-        func feed(_ n: Int, _ rms: Float, automatic: Bool = true) -> SpeechPause.Decision {
-            var result = SpeechPause.Decision.listen
+        var pause = RealtimePause()
+        func feed(_ n: Int, _ rms: Float, automatic: Bool = true) -> RealtimePause.Decision {
+            var result = RealtimePause.Decision.listen
             for _ in 0..<n { result = pause.accept(samples: 1600, rms: rms, automatic: automatic) }
             return result
         }
@@ -15,9 +15,9 @@ import Foundation
         precondition(feed(2, 0.08) == .listen)
         precondition(feed(11, 0.002) == .listen)
         precondition(feed(1, 0.002) == .submit)
-        pause = SpeechPause()
+        pause = RealtimePause()
         precondition(feed(120, 0) == .discard)
-        pause = SpeechPause()
+        pause = RealtimePause()
         precondition(feed(599, 0.05, automatic: false) == .listen)
         precondition(feed(1, 0.01, automatic: false) == .submit)
 
@@ -25,15 +25,15 @@ import Foundation
         var requests = 0
         let mic = Microphone { _ in requests += 1 }
         let panel = PanelState(microphone: mic) { events.append($0) }
-        panel.draft = "观察窗口"
+        panel.editDraft("观察窗口")
         panel.start(voice: false)
         precondition(events.isEmpty)
         panel.receive(["type": "config", "configured": true])
         let longTask = String(repeating: "文", count: 90000)
-        panel.draft = longTask
+        panel.editDraft(longTask)
         panel.start(voice: false)
         precondition(events.isEmpty && !panel.busy && panel.draft == longTask && !panel.notice.isEmpty)
-        panel.draft = "观察窗口"
+        panel.editDraft("观察窗口")
         panel.start(voice: false)
         panel.start(voice: true)
         precondition(events.count == 1 && events[0]["execute"] as? Bool == false)
@@ -59,7 +59,7 @@ import Foundation
     @MainActor static func checkOutcomes(_ panel: PanelState, currentID: () -> String) {
         panel.execute = true
         func begin() -> String {
-            panel.draft = "打开应用并预约会议"
+            panel.editDraft("打开应用并预约会议")
             panel.start(voice: false)
             let id = currentID()
             panel.receive(["type": "text", "id": id, "text": "我来打开它。"])

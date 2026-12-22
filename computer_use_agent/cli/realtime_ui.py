@@ -2,12 +2,10 @@
 
 """Launch the macOS panel. Only this process connects to the model or runs desktop tools."""
 
-import argparse
 import asyncio
 import base64
 import json
 import os
-import sys
 from collections import Counter
 from contextlib import suppress
 
@@ -162,55 +160,21 @@ class Panel:
             await self._cancel()
 
 
-async def serve(executable):
-    env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR", "LANG", "PATH") if k in os.environ}
-    child = await asyncio.create_subprocess_exec(
-        str(executable),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        env=env,
-        limit=262144,
-    )
+async def serve(reader, write):
+    """Use the same private panel pipes and Launch Services bundle as local dictation."""
 
     def send(event):
-        if not child.stdin.is_closing():
-            child.stdin.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+        write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
     bridge = Panel(send)
     configured = all(os.environ.get(k, "").strip() for k in ("DASHSCOPE_WORKSPACE_ID", "DASHSCOPE_API_KEY"))
     send({"type": "config", "configured": configured})
     try:
-        while True:
-            line = await child.stdout.readline()
-            if not line:
+        async for line in reader:
+            if not line.endswith(b"\n"):
                 break
-            await bridge.receive(json.loads(line))
+            event = json.loads(line)
+            if configured and isinstance(event, dict) and "action" in event:
+                await bridge.receive(event)
     finally:
-        child.stdin.close()
         await bridge.close()
-        try:
-            returncode = await asyncio.wait_for(child.wait(), timeout=5)
-        except TimeoutError:
-            child.terminate()
-            returncode = await child.wait()
-    return returncode
-
-
-def cli(argv=None):
-    from .panel_build import panel_executable
-
-    parser = argparse.ArgumentParser(
-        description="启动 Jiuwen CUA 的 macOS 文字与语音悬浮窗。发送任务需要百炼环境变量并可能计费。"
-    )
-    parser.parse_args(argv)
-    try:
-        return asyncio.run(serve(panel_executable()))
-    except KeyboardInterrupt:
-        return 130
-    except (OSError, RuntimeError) as error:
-        sys.stderr.write(f"无法启动悬浮窗。{error}\n")
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(cli())

@@ -3,8 +3,22 @@
 import Foundation
 import Combine
 
+enum DictationEvent {
+    case ready
+    case finishing
+    case transcript(String, final: Bool)
+    case skipped(String)
+    case failure(String)
+}
+
+@MainActor protocol PanelDictation {
+    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void)
+    func finish()
+    func cancel()
+}
+
 /// Use the PCM clock, independent of window reads and UI animation.
-struct SpeechPause {
+struct RealtimePause {
     enum Decision { case listen, submit, discard }
     private var voiced = 0
     private var quiet = 0
@@ -36,79 +50,251 @@ struct SharedWindow {
     enum Phase: String {
         case idle = "就绪"
         case connecting = "连接中"
-        case permission = "正在打开麦克风"
-        case listening = "正在听"
-        case submitting = "正在发送"
+        case sending = "正在发送"
         case thinking = "思考中"
-        case executing = "操作中"
         case checking = "核对中"
         case responding = "回复中"
+        case permission = "正在打开麦克风"
+        case listening = "正在听"
+        case submitting = "转写中"
+        case executing = "操作中"
         case stopping = "停止中"
     }
+
+    @Published private(set) var phase = Phase.idle
+    @Published private(set) var draft = ""
+    @Published private(set) var question = ""
+    @Published private(set) var reply = ""
+    @Published private(set) var notice = ""
 
     @Published var settings = false
     @Published var picker = false
     @Published var confirm = false
-    @Published var configured = false
-    @Published var phase = Phase.idle
-    @Published var draft = ""
-    @Published var question = ""
-    @Published var reply = ""
-    @Published var notice = ""
-    @Published var summary = ""
+    @Published private(set) var configured = false
+    @Published private(set) var summary = ""
     @Published var target: SharedWindow?
     @Published var execute = false
     @Published var globalInput = false
-    @Published var automatic = true
-    @Published var choices: [String] = []
-    @Published var catalogApp = ""
-    @Published var loading = false
-    @Published var catalogError = ""
-    @Published var levels = Array(repeating: Float(0), count: 32)
-    @Published var seconds = 0
-
+    @Published private(set) var choices: [String] = []
+    @Published private(set) var catalogApp = ""
+    @Published private(set) var loading = false
+    @Published private(set) var catalogError = ""
     private var token = ""
     private var voice = false
-    private var pause = SpeechPause()
-    private let microphone: Microphone
-    private let send: ([String: Any]) -> Void
+    private var pause = RealtimePause()
+    private var microphone: Microphone?
+    private var sendMedia: (([String: Any]) -> Void)?
+    var realtime: Bool { sendMedia != nil }
 
-    init(microphone: Microphone, send: @escaping ([String: Any]) -> Void) {
-        self.microphone = microphone
+    private let send: ([String: String]) -> Void
+    private let dictation: PanelDictation
+    @Published var automatic = true
+    @Published private(set) var remotePhase = Phase.idle
+    private var session: UUID?
+    private var prefix = ""
+    private var sendAfterDictation = false
+    private var continuous = false
+
+    init(dictation: PanelDictation, send: @escaping ([String: String]) -> Void) {
+        self.dictation = dictation
         self.send = send
     }
 
-    static func resultHeight(_ question: String, _ reply: String, _ phase: Phase) -> CGFloat {
-        if question.isEmpty { return 0 }
-        return reply.isEmpty && phase != .idle ? 64 : 132
+    convenience init(microphone: Microphone, send: @escaping ([String: Any]) -> Void) {
+        self.init(dictation: LocalDictation(microphone: microphone)) { send($0) }
+        self.microphone = microphone
+        self.sendMedia = send
     }
 
+    static func resultHeight(_ question: String) -> CGFloat { question.isEmpty ? 0 : 84 }
     static func panelHeight(_ result: CGFloat) -> CGFloat { 238 + (result > 0 ? result + 13 : 0) }
-
-    var resultHeight: CGFloat { Self.resultHeight(question, reply, phase) }
+    var resultHeight: CGFloat { Self.resultHeight(question) }
     var busy: Bool { phase != .idle }
-    var canStart: Bool { configured && !busy && !loading }
+    var dictating: Bool { session != nil }
+    var canManageResult: Bool { realtime ? !busy : remotePhase == .idle }
+    var canStart: Bool { realtime ? configured && !busy && !loading : !dictating }
     var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    func clearResult() {
+        guard canManageResult else { return }
+        summary = ""
+        question = ""
+        reply = ""
+        notice = ""
+    }
+
+    func receive(_ event: [String: Any]) {
+        if realtime {
+            receiveMedia(event)
+            return
+        }
+        guard event["type"] as? String == "status", let running = event["busy"] as? Bool,
+            let text = event["text"] as? String
+        else { return }
+        if question.isEmpty { question = "实时桌面" }
+        reply = text
+        if remotePhase == .stopping && running { return }
+        remotePhase = running ? .executing : .idle
+        if !dictating { phase = remotePhase }
+    }
+
+    func cancel() {
+        if realtime {
+            cancelMedia()
+            return
+        }
+        interrupt()
+        if dictating {
+            endDictation()
+            draft = prefix
+        }
+    }
+}
+
+// The controller owns the desktop job. A status update must never finish local
+// dictation, nor should a late recognition result replace a new correction.
+extension PanelState {
+    func interrupt() {
+        if realtime {
+            cancelMedia()
+            return
+        }
+        guard remotePhase == .executing else { return }
+        remotePhase = .stopping
+        if !dictating { phase = .stopping }
+        send(["type": "stop"])
+    }
+
+    func editDraft(_ text: String) {
+        guard text != draft else { return }
+        interrupt()
+        if dictating { endDictation() }
+        notice = ""
+        draft = text
+    }
+
+    func submit() {
+        guard canStart && hasText else { return }
+        if realtime {
+            start(voice: false)
+            return
+        }
+        sendDraft()
+    }
+
+    private func sendDraft() {
+        let event = ["type": "text", "text": draft]
+        guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count < 65536 else {
+            if question.isEmpty { question = "未发送" }
+            notice = "内容过长，请缩短任务后重试。"
+            if dictating { endDictation() }
+            return
+        }
+        question = draft
+        draft = ""
+        prefix = ""
+        reply = ""
+        notice = ""
+        remotePhase = .executing
+        if !dictating { phase = .executing }
+        send(event)
+    }
+
+    func startDictation() {
+        if realtime {
+            start(voice: true)
+            return
+        }
+        guard canStart else { return }
+        continuous = automatic
+        if !continuous { interrupt() }
+        notice = ""
+        prefix = draft
+        sendAfterDictation = continuous
+        let id = UUID()
+        session = id
+        phase = .permission
+        dictation.begin(continuous: continuous) { [weak self] event in
+            guard let self, self.session == id else { return }
+            self.acceptDictation(event)
+        }
+    }
+
+    func finishDictation(sendText: Bool) {
+        guard dictating else { return }
+        if continuous && !sendText {
+            // Closing the mic preserves visible text and leaves any desktop job alone.
+            endDictation()
+            return
+        }
+        guard phase == .listening else { return }
+        sendAfterDictation = sendText
+        phase = .submitting
+        dictation.finish()
+    }
+
+    private func endDictation() {
+        session = nil
+        phase = remotePhase
+        dictation.cancel()
+    }
+
+    private func acceptDictation(_ event: DictationEvent) {
+        switch event {
+        case .ready: phase = .listening
+        case .finishing: phase = .submitting
+        case .transcript(let text, let final):
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !words.isEmpty {
+                // Waiting for speech must never interrupt the running desktop job.
+                if continuous && !final && draft == prefix { interrupt() }
+                draft = prefix + (prefix.isEmpty ? "" : " ") + words
+            }
+            if final { completeDictation(hasWords: !words.isEmpty) }
+        case .skipped(let message):
+            draft = prefix
+            phase = .listening
+            showVoiceError(message)
+        case .failure(let message):
+            endDictation()
+            showVoiceError(message)
+        }
+    }
+
+    private func completeDictation(hasWords: Bool) {
+        if continuous {
+            phase = .listening
+            if !hasWords {
+                if draft != prefix { showVoiceError("未识别到完整指令，本句未发送。请再说一次。") }
+                draft = prefix
+                return
+            }
+        } else {
+            endDictation()
+            guard sendAfterDictation else { return }
+        }
+        if hasWords { sendDraft() } else { showVoiceError("未识别到完整指令，请检查文字后再发送。") }
+    }
+
+    private func showVoiceError(_ message: String) {
+        if question.isEmpty { question = "语音输入" }
+        notice = message
+    }
+}
+
+// Realtime is selected at launch. Only this mode accepts audio and window-sharing events.
+extension PanelState {
     func list(_ app: String = "") {
-        guard !busy else { return }
+        guard realtime && !busy else { return }
         catalogApp = app
         choices = []
         catalogError = ""
         loading = true
-        send(["action": "list", "app": app])
-    }
-
-    func clearResult() {
-        guard !busy else { return }
-        question = ""
-        reply = ""
-        summary = ""
-        notice = ""
+        sendMedia?(["action": "list", "app": app])
     }
 
     func start(voice: Bool) {
-        guard canStart && (voice || hasText) else { return }
+        guard realtime && canStart && (voice || hasText) else { return }
         let id = UUID().uuidString
         let event: [String: Any] = [
             "action": "start", "id": id, "kind": voice ? "voice" : "text", "text": voice ? "" : draft,
@@ -117,7 +303,7 @@ struct SharedWindow {
         ]
         clearResult()
         // Bound the actual UTF-8 frame (including JSON escapes) to the Python reader limit.
-        guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count <= 262144 else {
+        guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count <= 65535 else {
             question = "未发送"
             notice = "内容过长，请缩短任务后重试。"
             return
@@ -127,38 +313,33 @@ struct SharedWindow {
         phase = .connecting
         question = voice ? "语音任务" : draft
         if !voice { draft = "" }
-        pause = SpeechPause()
-        seconds = 0
-        levels = Array(repeating: 0, count: levels.count)
-        send(event)
+        pause = RealtimePause()
+        sendMedia?(event)
     }
 
-    func cancel(_ message: String = "") {
+    func cancelMedia(_ message: String = "") {
         guard busy && phase != .stopping else { return }
         phase = .stopping
         notice = message
-        microphone.stop()
-        send(["action": "cancel", "id": token])
+        microphone?.stop()
+        sendMedia?(["action": "cancel", "id": token])
     }
 
     func finishVoice() {
         guard phase == .listening else { return }
-        phase = .submitting
-        microphone.stop()  // Flush the last short chunk before the end marker.
-        guard phase == .submitting else { return }
-        send(["action": "finish", "id": token])
+        phase = .sending
+        microphone?.stop()  // Flush the last short chunk before the end marker.
+        guard phase == .sending else { return }
+        sendMedia?(["action": "finish", "id": token])
     }
 
     private func accept(_ data: Data, _ level: Float) {
-        guard phase == .listening || phase == .submitting else { return }
-        send(["action": "audio", "id": token, "pcm": data.base64EncodedString()])
+        guard phase == .listening || phase == .sending else { return }
+        sendMedia?(["action": "audio", "id": token, "pcm": data.base64EncodedString()])
         guard phase == .listening else { return }
-        levels.removeFirst()
-        levels.append(min(1, sqrt(level * 7)))
         let action = pause.accept(samples: data.count / 2, rms: level, automatic: automatic)
-        seconds = pause.samples / 16000
         switch action {
-        case .discard: cancel("未检测到说话声，已停止录音。")
+        case .discard: cancelMedia("未检测到说话声，已停止录音。")
         case .submit: finishVoice()
         case .listen: break
         }
@@ -166,8 +347,8 @@ struct SharedWindow {
 
     private func beginRecording() {
         phase = .permission
-        microphone.start(
-            onChunk: { [weak self] in self?.accept($0, $1) }, onError: { [weak self] in self?.cancel($0) },
+        microphone?.start(
+            onChunk: { [weak self] in self?.accept($0, $1) }, onError: { [weak self] in self?.cancelMedia($0) },
             onReady: { [weak self] in self?.phase = .listening })
     }
 
@@ -189,7 +370,7 @@ struct SharedWindow {
         if reply.isEmpty && notice.isEmpty { notice = "会话结束，模型没有返回文字。" }
     }
 
-    func receive(_ event: [String: Any]) {
+    private func receiveMedia(_ event: [String: Any]) {
         guard let kind = event["type"] as? String else { return }
         let text = event["text"] as? String ?? ""
         if kind == "config" {
@@ -208,7 +389,7 @@ struct SharedWindow {
             let calls = event["calls"] as? Int ?? 0
             let frames = event["frames"] as? Int ?? 0
             phase = .idle
-            microphone.stop()
+            microphone?.stop()
             if kind != "done" && execute { reply = "" }
             if kind == "error" { notice = text }
             if kind == "cancelled" && notice.isEmpty { notice = "已停止。" }
@@ -222,7 +403,7 @@ struct SharedWindow {
         switch kind {
         case "ready":
             guard phase == .connecting else { return }
-            if voice { beginRecording() } else { phase = .submitting }
+            if voice { beginRecording() } else { phase = .sending }
         case "thinking": phase = .thinking
         case "executing": phase = .executing
         case "checking": phase = .checking

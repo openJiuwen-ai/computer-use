@@ -84,18 +84,16 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
         + "\n}\n"
     )
     sources = [
-        native / name
-        for name in [
-            "Runtime/Failure.swift",
-            "Runtime/Protocol.swift",
-            "Runtime/RequestLedger.swift",
-            "Runtime/RequestLifetime.swift",
-            "Runtime/NativeMetrics.swift",
-            "Runtime/ObservationBudget.swift",
-            "Runtime/Driver.swift",
-            "Control/NativeDragPair.swift",
-            "Control/NativeDragSession.swift",
-        ]
+        native / "Runtime/Failure.swift",
+        native / "Runtime/Protocol.swift",
+        native / "Runtime/RequestLedger.swift",
+        native / "Runtime/RequestLifetime.swift",
+        native / "Runtime/NativeMetrics.swift",
+        native / "Runtime/ObservationBudget.swift",
+        native / "Runtime/Driver.swift",
+        native / "Contracts/NativeGlobalInputKind.swift",
+        native / "Control/NativeDragPair.swift",
+        native / "Control/NativeDragSession.swift",
     ]
     sources.extend([root / "tests/native/NativeDriverTimeoutTest.swift", methods])
     executable = tmp_path / "native-driver-timeout-test"
@@ -118,6 +116,12 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
         "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
     }
     assert hellos and all(expected <= set(reply["result"]["capabilities"]) for reply in hellos)
+    operations = {
+        "showWindow", "click", "scroll", "drag", "key", "insert", "paste", "drag_begin", "drag_move", "drag_end",
+    }
+    for reply in hellos:
+        advertised = [cap for cap in reply["result"]["capabilities"] if cap.startswith("nativeGlobalInput:")]
+        assert sorted(advertised) == sorted("nativeGlobalInput:" + name for name in operations)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native operation seal")
@@ -142,11 +146,16 @@ def test_app_drag_release_matches_actual_dispatch_and_operation_seal(tmp_path):
         + "receipt: FixtureReceipt, access: FixtureAccess, scope: NativeDragSession.Scope) async throws {\n"
         + 'let kind = "drag_end"\n' + release + "\n}\n}\n"
     )
-    sources = [native / name for name in [
-        "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLedger.swift",
-        "Runtime/RequestLifetime.swift", "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift",
-        "Control/NativeDragPair.swift", "Control/NativeDragSession.swift",
-    ]]
+    sources = [
+        native / "Runtime/Failure.swift",
+        native / "Runtime/Protocol.swift",
+        native / "Runtime/RequestLedger.swift",
+        native / "Runtime/RequestLifetime.swift",
+        native / "Runtime/NativeMetrics.swift",
+        native / "Runtime/ObservationBudget.swift",
+        native / "Control/NativeDragPair.swift",
+        native / "Control/NativeDragSession.swift",
+    ]
     sources += [root / "tests/native/NativeAppDragReleaseReceiptTest.swift", generated]
     executable = tmp_path / "native-app-drag-release-receipt"
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()

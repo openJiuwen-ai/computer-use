@@ -6,7 +6,6 @@ import asyncio
 import io
 import json
 import wave
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -89,6 +88,7 @@ def test_observe_only_image_and_wav(audio, sessions, tmp_path, capsys):
 
 @pytest.mark.parametrize("typed", [False, True])
 def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys, typed):
+    pytest.importorskip("openjiuwen")
     import computer_use
 
     source = SimpleNamespace(check_target=AsyncMock())
@@ -107,31 +107,15 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys, type
     monkeypatch.setattr(realtime, "WindowSource", lambda *_args: source)
     monkeypatch.setattr(realtime, "FrameSampler", lambda src, rate: sampler)
     monkeypatch.setattr(Session, "push_frame", AsyncMock())
-    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="test", input_params={}))
-    inside = []
+    from computer_use_agent import ComputerUseToolkit
 
-    @asynccontextmanager
-    async def scope():
-        async def run(response):
-            inside.append(True)
-            await response
-            inside.pop()
-
-        yield SimpleNamespace(run=run)
-
-    async def call(*_args):
-        assert inside
+    async def call(self, name, inputs):
+        assert not self.config.allow_global_input
+        assert self.connection._turn.get() is not None
         source.check_target.assert_awaited_once_with(initial)
         return SimpleNamespace(data={"content": "done"}, success=True, error=None)
 
-    @asynccontextmanager
-    async def desktop(global_input):
-        assert not global_input
-        yield SimpleNamespace(
-            tools=[tool], system_prompt="prompt", call=call, connection=SimpleNamespace(activity_turn=scope)
-        )
-
-    monkeypatch.setattr(realtime, "_desktop", desktop)
+    monkeypatch.setattr(ComputerUseToolkit, "call", call)
     task = ["--task", "test task"] if typed else ["--audio", audio]
     assert realtime.cli([*task, "--app", "App", "--window", "Title", "--mode", "execute", "--metrics"]) == 0
     stats = json.loads(capsys.readouterr().err)
@@ -271,23 +255,11 @@ def test_panel_cancellation_while_uploading_releases_the_audio_source(monkeypatc
 
 
 def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, sessions, capsys):
+    pytest.importorskip("openjiuwen")
     events = []
     call = AsyncMock(return_value=SimpleNamespace(data={"content": "done"}, success=True, error=None))
 
-    @asynccontextmanager
-    async def scope():
-        async def run(response):
-            await response
-
-        yield SimpleNamespace(run=run)
-
-    @asynccontextmanager
-    async def desktop(allow_global):
-        assert not allow_global
-        tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="test", input_params={}))
-        yield SimpleNamespace(
-            tools=[tool], system_prompt="test", call=call, connection=SimpleNamespace(activity_turn=scope)
-        )
+    from computer_use_agent import ComputerUseToolkit
 
     async def response(session):
         if not session.continued:
@@ -298,7 +270,7 @@ def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, s
             fields = {"status": "needs_input", "message": "Which item?"}
             yield Response((FunctionCall("end", "finish_task", fields),))
 
-    monkeypatch.setattr(realtime, "_desktop", desktop)
+    monkeypatch.setattr(ComputerUseToolkit, "call", call)
     monkeypatch.setattr(Session, "response", response)
     args = realtime.parse_args(["--task", "test", "--mode", "execute"])
     metrics = realtime.RealtimeMetrics()

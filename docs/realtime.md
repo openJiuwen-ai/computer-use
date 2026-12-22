@@ -4,15 +4,17 @@
 
 ## Jiuwen CUA 悬浮窗
 
-在 macOS 上，可以直接用键盘或麦克风给 **Jiuwen CUA** 交代任务。文字和原始语音都发给百炼 Qwen Omni Realtime，模型回复以文字逐步显示。每次发送开启一次独立会话。
+普通模式使用本机听写，原始音频留在本机。显式使用 `--realtime` 后，可以直接用键盘或麦克风给 **Jiuwen CUA** 交代任务。文字和原始语音都发给百炼 Qwen Omni Realtime，模型回复以文字逐步显示。每次发送开启一次独立会话。
 
 按[在 macOS 上构建](build-from-source/macos.md)准备工具链。先在终端通过密钥管理工具设置北京业务空间的 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_WORKSPACE_ID`，再从源码根目录启动。
 
 ```sh
 uv sync --python 3.12 --no-dev --extra realtime --extra agent
 uv run --no-sync computer-use-build
-uv run --no-sync jiuwen-cua
+uv run --no-sync jiuwen-cua --realtime
 ```
+
+实时模式单独使用上述环境变量，不读取普通模式的模型配置，不与 `--config`、`--text`、`--desktop`、`--case` 或 `--window` 混用。单次实时任务请使用下方 `computer-use-realtime` 命令。
 
 首次启动会用本机 Swift 工具链构建并签名悬浮窗，后续复用缓存。从终端启动可以让 Python 进程负责会话和工具，悬浮窗进程只负责交互和收音。未配置百炼时可打开面板查看配置提示。
 
@@ -68,7 +70,11 @@ uv run --no-sync computer-use-realtime --task "用计算器计算 37 乘 8，核
 
 画面中的像素位置和窗口引用属于采样会话，工具仍须在自己的会话内重新定位。取消或连接中断时不会自动重放，已派发动作可能产生了效果，重试前应先检查目标状态。
 
-## 多步任务如何结束
+## 调度与结果核验
+
+文字、WAV、麦克风和窗口画面使用同一实时会话协议。只观察时不会注册桌面工具。启用操作后，实时客户端将已确认的工具调用交给 `ComputerUseAgent.stream` 和 openJiuwen Harness，复用本地 Toolkit、MCP 和原生驱动。工具结果按调用 ID 逐个匹配，整批完成后回传结果和变化帧。模型服务维护本次请求的媒体历史，客户端不会把整段录音或旧画面重复发送。传输中断时不自动重放工具调用。
+
+### 多步任务如何结束
 
 悬浮窗的“操作桌面”和命令行的 `--mode execute` 使用同一套规则。语音和文字任务都适用。即使没有共享窗口，模型也能通过 SDK 读取应用内容并继续操作。“只观察”保持单轮回答。
 
@@ -129,9 +135,9 @@ uv run --no-sync python tests/manual/qwen_realtime.py --help
 ```sh
 work=$(mktemp -d)
 panel=computer_use_agent/cli/panel
-xcrun swiftc -swift-version 5 "$panel/Microphone.swift" tests/native/realtime/MicrophoneTests.swift -o "$work/mic"
+xcrun swiftc -swift-version 5 "$panel/Microphone.swift" tests/native/live/MicrophoneTests.swift -o "$work/mic"
 "$work/mic"
-xcrun swiftc -swift-version 5 "$panel/Microphone.swift" "$panel/PanelState.swift" tests/native/realtime/PanelTests.swift -o "$work/panel"
+xcrun swiftc -swift-version 5 "$panel/Microphone.swift" "$panel/PanelState.swift" "$panel/LocalDictation.swift" tests/native/realtime/PanelTests.swift -o "$work/panel"
 "$work/panel"
 ```
 

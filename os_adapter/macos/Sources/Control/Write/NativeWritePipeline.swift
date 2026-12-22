@@ -35,7 +35,8 @@ import ApplicationServices
                         do {
                             try await NativeGlobalInputUnit.run(
                                 op, receipt: receipt, drags: access.drags,
-                                resolveWindow: access.scopes.globalClickTarget, onEffect: access.recordEffect)
+                                resolveWindow: access.scopes.globalClickTarget,
+                                resolvePresentation: access.scopes.fixedInputWindow, onEffect: access.recordEffect)
                         }
                         catch { receipt.recordFailure(error) }
                         AgentPointer.current?.recordOutcome(success: receipt.succeeded)

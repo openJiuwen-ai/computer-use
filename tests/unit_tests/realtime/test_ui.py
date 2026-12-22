@@ -178,21 +178,46 @@ def test_audio_backpressure_cancels_instead_of_dropping_chunks(monkeypatch):
 
 def test_native_process_isolated_from_provider_credentials(monkeypatch):
     import json
-    from unittest.mock import AsyncMock
 
-    child = MagicMock()
-    child.stdin.is_closing.return_value = False
-    child.stdout.readline = AsyncMock(return_value=b"")
-    child.wait = AsyncMock(return_value=0)
-    launch = AsyncMock(return_value=child)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    from computer_use_agent.live.lab import child_environment
+
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "test-workspace")
-    assert asyncio.run(ui.serve("panel")) == 0
-    assert launch.call_args.args == ("panel",)
-    assert not {"DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(launch.call_args.kwargs["env"])
-    assert json.loads(child.stdin.write.call_args.args[0]) == {"type": "config", "configured": True}
-    child.stdin.close.assert_called_once()
+    assert not {"DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(child_environment())
+    events = []
+
+    async def incoming():
+        yield b'{"type":"text","text":"ordinary mode"}\n'
+        yield b'{"action":"start"}'
+
+    asyncio.run(ui.serve(incoming(), events.append))
+    assert [json.loads(e) for e in events] == [{"type": "config", "configured": True}]
+
+
+def test_explicit_realtime_mode_shares_the_launcher_but_never_loads_normal_settings(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from computer_use_agent.cli import live
+
+    calls = []
+
+    @asynccontextmanager
+    async def channel(*, realtime):
+        calls.append(realtime)
+
+        async def incoming():
+            if False:
+                yield
+
+        yield incoming(), calls.append
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    monkeypatch.setattr(live, "settings_for", MagicMock(side_effect=AssertionError))
+    assert live.main(["--realtime"]) == 0
+    assert calls[0] is True and b'"config"' in calls[1]
+    for opt in (["--desktop"], ["--window", "X", "Y"], ["--case", "cars"], ["--text", "x"], ["--config", "other"]):
+        with pytest.raises(SystemExit):
+            live.main(["--realtime", *opt])
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -70,20 +69,11 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
     events = []
     session.call = AsyncMock(side_effect=outputs)
 
-    @asynccontextmanager
-    async def scope():
-        async def run(response):
-            return await response
+    pytest.importorskip("openjiuwen")
+    from computer_use_agent import ComputerUseToolkit
 
-        yield SimpleNamespace(run=run)
-
-    @asynccontextmanager
-    async def tools(allow_global):
-        assert not allow_global
-        tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="test", input_params={}))
-        yield SimpleNamespace(
-            tools=[tool], system_prompt="original", call=session.call, connection=SimpleNamespace(activity_turn=scope)
-        )
+    monkeypatch.setattr(ComputerUseToolkit, "call", session.call)
+    monkeypatch.setattr(ComputerUseToolkit, "system_prompt", "original")
 
     def connect(**options):
         session.options = options
@@ -105,7 +95,6 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
             await bridge.receive({"action": "finish", "id": "test"})
         await bridge.job
 
-    monkeypatch.setattr(realtime, "_desktop", tools)
     monkeypatch.setattr(realtime, "DashScopeRealtime", connect)
     asyncio.run(run())
     assert session.closed

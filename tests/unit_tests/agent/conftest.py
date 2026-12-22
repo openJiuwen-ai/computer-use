@@ -77,6 +77,9 @@ class ModelServer:
                     ]
                     for chunk in chunks:
                         self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                        self.wfile.flush()
+                        if chunk is chunks[0] and getattr(owner, "on_delta", None):
+                            owner.on_delta(delta)
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.send_header("Content-Type", "application/json")

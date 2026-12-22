@@ -13,7 +13,7 @@ from computer_use.identity import freeze_result
 from computer_use.interaction.requests import ComputerInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
-from computer_use.native.contracts import Cleanup, Confirmation, Dispatch, GlobalTarget, Intent
+from computer_use.native.contracts import Binding, Cleanup, Confirmation, Dispatch, GlobalTarget, Intent
 from computer_use.native.transport import encode_target
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
@@ -35,6 +35,13 @@ def point_locator(target):
 def uses_global_primitive(port, request):
     """Choose the native transport while the caller's destination is still intact."""
     kind = request.intent.kind
+    if kind == "showWindow" and (port.platform != "macos" or "nativeGlobalInput:showWindow" not in port.capabilities):
+        raise local_failure(
+            "This driver cannot show a window separately. For an intended foreground click, "
+            "use computer.click(target=app.point((x, y), window=ref)).",
+            "unsupported_operation",
+            "Computer",
+        )
     held_intents = ("drag_begin", "drag_move", "drag_end")
     required = held_intents if kind == "drag_begin" else (kind,)
     if kind in held_intents and (
@@ -149,8 +156,15 @@ class GlobalInput(Node):
 
     async def _primitive(self, request, scope, remaining):
         port = self.controller.port
-        parameters = await global_parameters(port, request, remaining)
-        window_click = "windowPoint" in parameters
+        if request.intent.kind == "showWindow":
+            ref = request.intent.parameters["window"]
+            entry = self.controller.interfaces.windows.resolve(ref, scope.session)
+            window = entry.identity
+            binding = Binding(entry.session, window.instance, window.window, window.surface)
+            parameters = {"window": encode_target(binding)}
+        else:
+            parameters = await global_parameters(port, request, remaining)
+        window_click = "windowPoint" in parameters or request.intent.kind == "showWindow"
         intent = Intent(request.intent.kind, parameters, global_input=True)
         step, entered = None, False
         receipt = None
@@ -164,7 +178,7 @@ class GlobalInput(Node):
                     and step.dispatch == Dispatch.NOT_DISPATCHED
                     and step.confirmation == Confirmation.CONFIRMED
                 ) or (
-                    intent.kind == "drag_end"
+                    intent.kind in ("drag_end", "showWindow")
                     and step.dispatch == Dispatch.NOT_DISPATCHED
                     and step.confirmation == Confirmation.CONFIRMED
                 )

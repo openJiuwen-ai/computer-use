@@ -32,32 +32,6 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 ## 开始使用
 
-### 启动 Jiuwen CUA 悬浮窗
-
-**首次安装**　按 [macOS 构建指南](docs/build-from-source/macos.md)准备工具链，在仓库根目录运行以下命令。
-
-```sh
-uv sync --python 3.12 --no-dev --extra realtime --extra agent
-uv run --python 3.12 --no-sync computer-use-build
-```
-
-**配置百炼**　使用同一个北京业务空间的 ID 和 API Key。若当前终端尚未设置这两个环境变量，可在 macOS 默认的 zsh 中按提示输入。密钥不会回显。
-
-```zsh
-read -r 'DASHSCOPE_WORKSPACE_ID?业务空间 ID > '
-read -rs 'DASHSCOPE_API_KEY?API Key > '
-echo
-export DASHSCOPE_WORKSPACE_ID DASHSCOPE_API_KEY
-```
-
-**日常启动**　在已配置环境变量的终端中，从仓库根目录运行这一行。
-
-```sh
-uv run --python 3.12 --no-sync jiuwen-cua
-```
-
-首次启动会自动编译悬浮窗。输入文字后按 `⌘ Return` 发送，或点麦克风并允许录音。显示“正在听”时，原始语音会实时上传至百炼 Qwen Omni，可能产生费用。默认只观察、未共享画面。[共享窗口与启用桌面操作](docs/realtime.md#jiuwen-cua-悬浮窗)
-
 ### 交给 Agent
 
 将对应文案发送给能修改项目代码、执行命令的编程 Agent：
@@ -81,7 +55,7 @@ uv run --python 3.12 --no-sync jiuwen-cua
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#启动-jiuwen-cua-悬浮窗) |
+| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#jiuwen-cua-悬浮窗macos-13) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -158,6 +132,51 @@ with Computer() as computer:
 需要截图时使用 `app.read(view="both")`；MCP 会把文字、图片和动作回执交给 Agent。游戏与自绘画布可结合[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
 
 </details>
+
+### Jiuwen CUA 悬浮窗（macOS 13+）
+
+悬浮窗、单条文字任务和 `computer-use-agent` 共用 ComputerUseAgent、openJiuwen Harness、模型配置和 MCP 工具。悬浮窗支持键盘输入与本机普通话听写。使用 Python 3.11～3.13，安装 Xcode 命令行工具后在仓库根目录运行下列命令。已有 Agent 配置时跳过初始化，直接使用原来的配置文件。
+
+```zsh
+uv sync --python 3.12 --no-dev --extra agent
+uv run --no-sync computer-use-build
+uv run --no-sync computer-use-agent --init-config
+```
+
+填写 `~/.computer-use/agent/config.json` 中的模型设置，然后任选一个入口。
+
+```zsh
+uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+```
+
+首次启动会编译并签名悬浮窗。按系统提示为驱动授予辅助功能和屏幕录制权限，听写还需要麦克风和语音识别权限。离线听写不可用时仍可打字。
+
+**连续语音** 默认开启，点击麦克风才开始录音。用普通话说出指令，停顿约 1.2 秒后自动发送本机识别的最终文字，麦克风继续收听。静音等待时任务照常执行，识别到下一句有效文字时会请求停止旧任务。周围人的讲话也可能触发操作，用完请关麦。
+
+- 点 ↑ 或按 `⌘ Return` 立即结束本句并发送。点 ✓ 关麦并保留当前草稿。关闭“连续语音”后再点麦克风可逐句听写，点 ✓ 核对文字或点 ↑ 发送，发送后关麦。
+- 按 Esc 或点停止按钮可停止录音并请求取消当前任务。编辑输入框也会结束听写并请求取消。已派发的动作可能生效，纠正前请核对目标窗口。
+- 识别失败的句子不会自动发送。单句达到 60 秒上限时停止录音，保留已显示的文字供核对。
+
+**运行选项**
+
+- `--desktop` 使用原有的桌面工具、脚本能力与输入权限，可跨应用执行。仅连接可信的模型服务。需要限制全局输入时在配置中设置 `"allow_global_input": false`。
+- `--case studio` 打开海报工坊。省略模式时默认打开车谱，首次使用获取并校验 [Vega 车辆数据](https://github.com/vega/vega-datasets/blob/main/data/cars.json)。`--window 应用名 窗口标题` 绑定单一可见窗口。以上受限模式只允许按名称点击已观察到的唯一按钮，使用本地 MCP，禁用全局输入。
+- `--text` 只执行一次，无需打开悬浮窗。也可通过 `./"Jiuwen CUA Live.command" --desktop` 启动。通用命令行 `computer-use-agent` 仍适用于 Windows 和 Linux。
+- 通过 `--config` 指定与命令行相同的 JSON。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
+
+普通模式的原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
+
+#### 可选的实时音视频模式
+
+需要让模型直接理解语音时，设置同一业务空间的 `DASHSCOPE_WORKSPACE_ID` 和 `DASHSCOPE_API_KEY`。在上面同一个悬浮窗中启用实时模式，无需修改普通模式的配置。
+
+```sh
+uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv run --no-sync jiuwen-cua --realtime
+```
+
+默认只观察、未共享窗口。点击麦克风并授权后，原始语音会实时发送给模型。共享窗口后，任务期间还会发送所选画面。启用桌面操作后，仍由 ComputerUseAgent 和 Harness 调度本地工具，窗口选择仅限制画面共享范围。按 Esc 可停止本次任务。[实时模式配置和验证](docs/realtime.md)
 
 ## 源码导览
 

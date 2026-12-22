@@ -9,10 +9,11 @@ import os
 import sys
 import wave
 from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from time import monotonic
 
+from computer_use_agent.cli.live import terminal_message
 from computer_use_agent.realtime import DashScopeRealtime, run_response
 from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL, SILENT_CHUNK
 from computer_use_agent.realtime.executor import UserStopped
@@ -113,28 +114,37 @@ async def _stream(session, chunks, *, image, vision, metrics):
         raise ValueError("No audio received")
 
 
-def _write(text):
-    sys.stdout.write(text)
-    sys.stdout.flush()
-
-
-def _desktop(allow_global):
-    from computer_use_agent import AgentConfig, ComputerUseToolkit, RoutingConfig
-
-    config = AgentConfig(allow_global_input=allow_global, routing=RoutingConfig(enabled=False))
-    return ComputerUseToolkit(config)
+@contextmanager
+def _diagnostic_sink():
+    # The CLI owns these channels. Agent logging must not corrupt the JSON metrics.
+    with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        yield
 
 
 async def _run(args):
     metrics = RealtimeMetrics()
     completed = False
     try:
-        await run_turn(args, metrics)
+        # Keep Harness diagnostics separate from answers and the machine-readable metrics channel.
+        output = sys.stdout
+
+        def stream(delta):
+            terminal_message(delta, output=output, end="")
+
+        with _diagnostic_sink():
+            final = await run_turn(args, metrics, on_text=stream)
+        if metrics.outcome:
+            stream("\n" + (final or "结果未核实，请检查桌面后再决定是否重试。"))
+        stream("\n")
         completed = True
-        return metrics.outcome
+    except Exception:
+        if metrics.actions:
+            terminal_message("Previously dispatched actions may have taken effect. Check before retrying.", error=True)
+        raise
     finally:
         if args.metrics:
-            sys.stderr.write(json.dumps(metrics.summary(completed=completed)) + "\n")
+            terminal_message(json.dumps(metrics.summary(completed=completed)), error=True)
+    return metrics.outcome
 
 
 async def run_turn(
@@ -169,9 +179,7 @@ async def run_turn(
         if not responding and delta:
             status("responding")
             responding = True
-        if on_text is None:
-            _write(delta)
-        else:
+        if on_text is not None:
             on_text(delta)
 
     async with AsyncExitStack() as stack:
@@ -199,13 +207,13 @@ async def run_turn(
                 await source.check_target(vision.reference)
 
         if args.mode == "execute":
-            from computer_use_agent.realtime.executor import DesktopExecutor
-            from computer_use_agent.realtime.task import FINISH, INSTRUCTIONS, DesktopTask
+            from computer_use_agent.realtime.harness import RealtimeTurn
+            from computer_use_agent.realtime.task import FINISH, INSTRUCTIONS
 
-            toolkit = await stack.enter_async_context(_desktop(args.allow_global_input))
-            turn = await stack.enter_async_context(toolkit.connection.activity_turn())
-            executor = DesktopExecutor(toolkit, task=args.task, on_dispatch=tool_started, check_target=check_target)
-            task = DesktopTask(executor, checking)
+            turn = RealtimeTurn(args, metrics, vision, check_target, tool_started, checking, text)
+            await stack.enter_async_context(turn.agent)
+            toolkit = turn.agent.toolkit
+            executor, task = turn.executor, turn.task
             feedback = (
                 "Window changes captured during tools follow the tool results in order. "
                 "A single action can produce multiple images. Check the latest one against the tool result. "
@@ -234,30 +242,13 @@ async def run_turn(
             status("thinking")
             metrics.commit_started()
             await session.commit()
-            response = run_response(
-                session,
-                on_text=text,
-                on_response=metrics.record,
-                task=task,
-                execute=executor.execute if executor else None,
-                max_calls=args.max_calls,
-                vision=vision,
-            )
             if turn:
-                await turn.run(response)
+                await turn.run(session, args.task)
             else:
-                await response
+                await run_response(session, on_text=text, on_response=metrics.record)
             if task is not None:
                 metrics.outcome = task.outcome
-                if on_text is None:
-                    _write("\n" + (task.message or "结果未核实，请检查桌面后再决定是否重试。") + "\n")
                 return task.message
-            if on_text is None:
-                _write("\n")
-        except Exception:
-            if metrics.actions:
-                sys.stderr.write("Previously dispatched actions may have taken effect. Check before retrying.\n")
-            raise
         except asyncio.CancelledError:
             with suppress(Exception):
                 await session.interrupt()
@@ -271,7 +262,7 @@ def cli(argv=None):
         if outcome in ("blocked", "unverified", "needs_input"):
             return 3
     except (KeyboardInterrupt, UserStopped):
-        sys.stderr.write("Interrupted. Previously dispatched actions may have taken effect.\n")
+        terminal_message("Interrupted. Previously dispatched actions may have taken effect.", error=True)
         return 130
     except Exception as error:  # noqa: BLE001 - CLI boundary must redact provider and tool errors
         message = str(error)
@@ -279,7 +270,7 @@ def cli(argv=None):
             value = os.environ.get(key)
             if value:
                 message = message.replace(value, "***")
-        sys.stderr.write(f"Realtime failed ({type(error).__name__}): {message}\n")
+        terminal_message(f"Realtime failed ({type(error).__name__}): {message}", error=True)
         return 1
     return 0
 

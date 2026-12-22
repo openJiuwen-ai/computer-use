@@ -32,32 +32,6 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 ## Get started
 
-### Start the Jiuwen CUA panel
-
-**First-time setup** — Follow the [macOS build guide](docs/build-from-source/macos.en.md) to install the toolchain. Run these commands from the repository root.
-
-```sh
-uv sync --python 3.12 --no-dev --extra realtime --extra agent
-uv run --python 3.12 --no-sync computer-use-build
-```
-
-**Configure Alibaba Cloud Model Studio** — Use the ID and API key from the same Beijing workspace. If the variables are unset in your terminal, enter them at the prompts in zsh, the default macOS shell. The key stays hidden as you type.
-
-```zsh
-read -r 'DASHSCOPE_WORKSPACE_ID?Workspace ID > '
-read -rs 'DASHSCOPE_API_KEY?API key > '
-echo
-export DASHSCOPE_WORKSPACE_ID DASHSCOPE_API_KEY
-```
-
-**Launch** — With both variables set, run this command from the repository root each time you want to open the panel.
-
-```sh
-uv run --python 3.12 --no-sync jiuwen-cua
-```
-
-The first launch compiles the panel automatically. Type a task and press `⌘ Return`, or click the microphone and grant access. While the panel shows “正在听” (Listening), it streams raw audio to Qwen Omni on Model Studio. Charges may apply. The panel starts in observe-only mode with no window shared. [Window sharing and desktop controls (中文)](docs/realtime.md#jiuwen-cua-悬浮窗)
-
 ### For your agent
 
 Send the appropriate prompt to a coding agent that can edit your project and run commands:
@@ -81,7 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#start-the-jiuwen-cua-panel) |
+| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#jiuwen-cua-floating-panel-macos-13) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -158,6 +132,51 @@ with Computer() as computer:
 For screenshots, use `app.read(view="both")`. MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
 
 </details>
+
+### Jiuwen CUA floating panel (macOS 13+)
+
+The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.
+
+```zsh
+uv sync --python 3.12 --no-dev --extra agent
+uv run --no-sync computer-use-build
+uv run --no-sync computer-use-agent --init-config
+```
+
+Configure the model in `~/.computer-use/agent/config.json` and choose one entry point.
+
+```zsh
+uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+```
+
+The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
+
+**Continuous voice** (连续语音) is enabled by default. Recording starts only when you click the microphone. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
+
+- Click ↑ or press `⌘ Return` to finish and send the current phrase immediately. Click ✓ to turn off the microphone and keep the draft. For one-shot dictation, disable 连续语音 before clicking the microphone. Click ✓ to review or ↑ to send and stop recording.
+- Esc, the stop button and editing the input stop dictation and request cancellation. Check the window before correcting a task because dispatched actions can take effect.
+- Failed recognition does not send a command. At the 60-second limit for one utterance, recording stops and visible text remains available for review.
+
+**Launch options**
+
+- `--desktop` uses the standard cross-application desktop tools, script execution and configured permissions. Use a trusted model service. Set `"allow_global_input": false` to disable global input.
+- `--case studio` opens the poster demo. The default car catalogue downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. `--window APP TITLE` binds one visible window. Both restricted modes use local MCP with global input disabled and accept only unique, observed button names.
+- `--text` runs one task without opening the panel. You can also run `./"Jiuwen CUA Live.command" --desktop`. Use `computer-use-agent` for the general Windows and Linux CLI.
+- Pass `--config` to reuse the CLI JSON. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+
+In the default mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
+
+#### Optional realtime audio and video
+
+To send speech directly to the model, set `DASHSCOPE_WORKSPACE_ID` and `DASHSCOPE_API_KEY` for the same workspace. Use the existing panel without changing your ordinary Agent configuration.
+
+```sh
+uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv run --no-sync jiuwen-cua --realtime
+```
+
+Realtime starts in observe-only mode with no window shared. Once you click the microphone and grant permission, raw audio streams to the model. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only. Press Esc to stop. [Setup and tests (中文)](docs/realtime.md)
 
 ## Inside Computer Use
 
