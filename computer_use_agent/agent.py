@@ -3,6 +3,7 @@
 
 """DeepAgent assembly using the standard openJiuwen tools and context engine."""
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import DialogueCompressorConfig
@@ -14,6 +15,7 @@ from openjiuwen.harness.factory import apply_deep_agent_parts, resolve_deep_agen
 from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
 
 from .config import AgentConfig
+from .live.observation import observe
 from .rails import ComputerUseRail
 from .toolkit import ComputerUseToolkit
 
@@ -33,6 +35,7 @@ class ComputerUseAgent(DeepAgent):
         card: AgentCard | None = None,
         rails=None,
         on_event=None,
+        window_scope=None,
         stderr=None,
         **kwargs,
     ):
@@ -41,7 +44,7 @@ class ComputerUseAgent(DeepAgent):
             name="computer_use_agent", description="Operate desktop applications using UI observations."
         )
         super().__init__(card)
-        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr)
+        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr, window_scope=window_scope)
         context = ContextProcessorRail(
             preset=True,
             processors=[
@@ -73,13 +76,28 @@ class ComputerUseAgent(DeepAgent):
         }
         apply_deep_agent_parts(self, resolve_deep_agent_parts(model, **options))
 
+    @asynccontextmanager
+    async def _observe(self):
+        toolkit = self.toolkit
+        enabled = toolkit.config.continuous_observation and toolkit.config.mcp is None
+        async with observe(toolkit.connection if enabled else None, toolkit.emit):
+            try:
+                yield
+            finally:
+                if toolkit.window_scope is not None:
+                    await toolkit.window_scope.finish()
+
     async def invoke(self, inputs, session=None):
-        async with self.toolkit.connection.activity_turn() as turn:
+        async with self.toolkit.connection.activity_turn() as turn, self._observe():
+            if self.toolkit.window_scope is not None:
+                inputs = await turn.run(self.toolkit.window_scope.start(self.toolkit, inputs))
             return await turn.run(super().invoke(inputs, session))
 
     async def stream(self, inputs, session=None, stream_modes=None):
         exhausted = object()
-        async with self.toolkit.connection.activity_turn() as turn:
+        async with self.toolkit.connection.activity_turn() as turn, self._observe():
+            if self.toolkit.window_scope is not None:
+                inputs = await turn.run(self.toolkit.window_scope.start(self.toolkit, inputs))
             chunks = super().stream(inputs, session, stream_modes)
             try:
                 while True:

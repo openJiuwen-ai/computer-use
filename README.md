@@ -133,25 +133,29 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 ### Jiuwen CUA floating panel (macOS 13+)
 
-Type or dictate a Mandarin instruction to control a poster editor (`studio`) or a car catalogue (`cars`). The panel can click identified buttons in its own demo window only. The existing `computer-use-agent` command is unchanged.
-
-Install Xcode Command Line Tools and run these commands from the checkout in zsh. Replace the port with your local service or forwarded port. The endpoint must use `127.0.0.1` or `[::1]` and expose `/health`, `/v1/models`, and `/v1/chat/completions` with image input and streaming for `qwen4-35b-a3b`.
+The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra live
+uv sync --python 3.12 --no-dev --extra agent
 uv run --no-sync computer-use-build
-export QWEN_BASE_URL=http://127.0.0.1:18082/v1
-read -rs 'QWEN_API_KEY?Qwen API key: ' && export QWEN_API_KEY
-uv run --no-sync jiuwen-cua --case studio
+uv run --no-sync computer-use-agent --init-config
 ```
 
-On first launch, the apps are compiled and signed locally. Allow Accessibility and Screen Recording for the driver when prompted. Dictation also needs Microphone and Speech Recognition permissions. Typing works even if on-device Mandarin recognition is unavailable.
+Configure the model in `~/.computer-use/agent/config.json` and choose one entry point.
 
-- Try “Center the title, make it bold and preview the poster.” During dictation, click ✓ to edit or ↑ to send the final transcript. Click the input field or microphone to interrupt and correct a task. Esc stops the task. Check the window for clicks that may already have taken effect.
-- Run one text instruction with `uv run --no-sync jiuwen-cua --case studio --text 'Preview the poster'`.
-- Omitting `--case` opens the car catalogue, which downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. You can also run `./"Jiuwen CUA Live.command"` from a terminal with the variables above set.
+```zsh
+uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+```
 
-The app observes the demo window continuously on your Mac. Each model request includes the instruction, recent instructions, the current window image, control names and a history of clicks in the current task. Raw audio stays on the Mac.
+The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Use ✓ to edit a transcript and ↑ to send it. Typing also works without offline dictation. Editing, starting dictation or pressing Esc during execution requests cancellation. Check the window before correcting the task because dispatched actions can take effect.
+
+- `--desktop` uses the standard cross-application desktop tools, script execution and configured permissions. Use a trusted model service. Set `"allow_global_input": false` to disable global input.
+- `--case studio` opens the poster demo. The default car catalogue downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. `--window APP TITLE` binds one visible window. Both restricted modes use local MCP with global input disabled and accept only unique, observed button names.
+- `--text` runs one task without opening the panel. You can also run `./"Jiuwen CUA Live.command" --desktop`. Use `computer-use-agent` for the general Windows and Linux CLI.
+- Pass `--config` to reuse the CLI JSON. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+
+Raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
 
 ## Inside Computer Use
 

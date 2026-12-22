@@ -1,22 +1,18 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Real local WebKit session, a read-only pixel stream, and a separate SDK driver."""
+"""Launch an isolated WebKit window. All observations and actions go through the Agent."""
 
 import hashlib
 import os
 import platform
 import plistlib
+import selectors
 import subprocess
-import time
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from computer_use import Computer
-from computer_use.session.results import display_read_results
-
-from computer_use_agent.live.frames import Frames
-from computer_use_agent.live.window import Window
+from computer_use_agent.live.scope import WindowScope
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home() / "Library" / "Caches" / "com.openjiuwen.cua.live"
@@ -80,50 +76,21 @@ def prepare(case):
     return path
 
 
-def _receive(pipe):
-    header = pipe.readline()
-    if not header:
-        raise EOFError("WebKit closed")
-    ts, size = map(int, header.split())
-    if not 1 <= size <= 8_000_000:
-        raise ValueError("Invalid frame size")
-    data = pipe.read(size)
-    if len(data) != size:
-        raise EOFError("Truncated frame")
-    return ts / 1e9, data
-
-
 @contextmanager
 def browser(case):
     source = prepare(case)
     with subprocess.Popen(
         [_executable(), source], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=child_environment()
     ) as proc:
-        frames = Frames(lambda: _receive(proc.stdout))
         try:
-            proc.stdin.write(b"frames\n")
-            proc.stdin.flush()
-            frames.thread.start()
-            frames.current(timeout=8)
-            with display_read_results(lambda _: None), Computer(allow_global_input=False) as computer:
-                deadline = time.monotonic() + 8
-                while True:
-                    options = [
-                        w for w in computer.list_windows(app_name="JiuwenLab").windows if w.title == "Jiuwen Lab"
-                    ]
-                    if len(options) == 1:
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("无法唯一定位独立 WebKit 窗口")
-                    time.sleep(0.15)
-                win = Window(computer.app(options[0].app_id), frames)
-                win.ref = options[0].window_ref
-                win.refresh()
-                yield win
+            with selectors.DefaultSelector() as events:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                if not events.select(10) or proc.stdout.readline(16) != b"ready\n":
+                    raise RuntimeError("演示窗口未就绪")
+            yield WindowScope("JiuwenLab", "Jiuwen Lab")
         finally:
             proc.stdin.close()
             try:
                 proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
                 proc.terminate()
-            frames.thread.join(timeout=2)

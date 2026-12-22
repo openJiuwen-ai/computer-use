@@ -1055,8 +1055,12 @@ class Element:
         return operation(lambda: self._controller.run(ObserveText(self._owner, self._snapshot, cursor, length)))
 
     @synchronous
-    def click(self, options=None):
-        return self._act("click", parameters.click(options))
+    def click(self, options=None, *, observe=True):
+        """Click this element. Set observe=False only when verifying the outcome separately."""
+        if observe is not True and observe is not False:
+            raise local_failure("observe must be a boolean")
+        request = ActOnElement(self._owner, self._snapshot, "click", parameters.click(options), observe=observe)
+        return operation(lambda: self._controller.run(request))
 
     @synchronous
     def scroll(self, direction, *, pages=1):

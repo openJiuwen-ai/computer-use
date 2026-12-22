@@ -92,3 +92,19 @@ def test_element_target_uses_app_option_without_changing_element_click(editor):
     controller.interfaces.read.assert_not_awaited()
     assert element.click().observation_status == "available"
     controller.interfaces.read.assert_awaited_once()
+
+
+def test_element_batch_can_verify_once_without_losing_failure_observations(editor):
+    controller, app, binding = editor
+    element = Element(controller, app, {"binding": replace(binding, node="node:a", capture=None)}, _internal=True)
+    with pytest.raises(ComputerUseError, match="observe must be a boolean"):
+        element.click(observe=0)
+    controller.engine.execute.assert_not_awaited()
+    assert element.click(observe=False).observation_status == "not_requested"
+    controller.interfaces.read.assert_not_awaited()
+    error = ComputerUseError({"code": "execution_unknown", "target": "editor", "detail": "lost", "effect": "possible"})
+    controller.engine.execute.side_effect = error
+    with pytest.raises(ComputerUseError) as caught:
+        element.click(observe=False)
+    assert caught.value is error and error.observation_status == "available"
+    controller.interfaces.read.assert_awaited_once()

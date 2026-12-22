@@ -31,6 +31,10 @@ _DESKTOP_ENV = (
 )
 
 
+# Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
+interruption = ContextVar("computer_use_interruption", default=None)
+
+
 class HostActivityTurn:
     def __init__(self, binding):
         self.binding = binding
@@ -38,6 +42,11 @@ class HostActivityTurn:
         self.session = None
         self.cleanup = None
         self.ended = False
+        self.interruption = interruption.get()
+
+    @property
+    def inactive(self):
+        return self.ended or (self.interruption is not None and self.interruption.is_set())
 
     @staticmethod
     def rejected_call():
@@ -171,7 +180,7 @@ class McpConnection:
     async def call(self, name, arguments):
         turn = self._turn.get()
         async with self._lock:
-            if turn is not None and turn.ended:
+            if turn is not None and turn.inactive:
                 return turn.rejected_call()
             await self.start()
             if self._needs_reset and name != "computer_use_reset":
@@ -183,7 +192,7 @@ class McpConnection:
     async def _invoke(self, name, arguments, *, turn=None, scope=None):
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
-            if turn.ended:
+            if turn.inactive:
                 return turn.rejected_call()
             capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
             if name == "computer_use" and capabilities.get("computer-use-activity-scope") == {"version": 1}:

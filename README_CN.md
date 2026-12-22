@@ -133,25 +133,29 @@ with Computer() as computer:
 
 ### Jiuwen CUA 悬浮窗（macOS 13+）
 
-在独立演示窗口里用文字或本机普通话听写下达指令。当前提供海报工坊（`studio`）和车谱（`cars`），只能点击演示窗口内已定位的按钮。原有 `computer-use-agent` 入口保持不变。
-
-安装 Xcode 命令行工具，在仓库根目录用 zsh 运行下列命令。将示例端口替换为本机服务或已建立的本地转发端口。服务需提供 `/health`、`/v1/models` 和支持图片与流式输出的 `/v1/chat/completions`，模型名为 `qwen4-35b-a3b`。入口只接受回环地址 `127.0.0.1` 或 `[::1]`。
+悬浮窗、单条文字任务和 `computer-use-agent` 共用 ComputerUseAgent、openJiuwen Harness、模型配置和 MCP 工具。悬浮窗支持键盘输入与本机普通话听写。使用 Python 3.11～3.13，安装 Xcode 命令行工具后在仓库根目录运行下列命令。已有 Agent 配置时跳过初始化，直接使用原来的配置文件。
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra live
+uv sync --python 3.12 --no-dev --extra agent
 uv run --no-sync computer-use-build
-export QWEN_BASE_URL=http://127.0.0.1:18082/v1
-read -rs 'QWEN_API_KEY?Qwen API key: ' && export QWEN_API_KEY
-uv run --no-sync jiuwen-cua --case studio
+uv run --no-sync computer-use-agent --init-config
 ```
 
-首次启动时会编译并在本机签名。按系统提示授予驱动辅助功能和屏幕录制权限。点麦克风时还需要允许麦克风和语音识别。若系统不支持离线普通话识别，可直接输入文字。
+填写 `~/.computer-use/agent/config.json` 中的模型设置，然后任选一个入口。
 
-- 在悬浮窗中输入“标题居中加粗，配色用午夜蓝，再预览作品”。听写时点 ✓ 可先编辑，点 ↑ 发送最终文字。执行中点输入框或麦克风可打断并纠正，按 Esc 停止。已派发的点击可能已生效，请核对窗口。
-- 仅执行一条文字指令可运行 `uv run --no-sync jiuwen-cua --case studio --text '预览作品'`。
-- 省略 `--case` 默认打开车谱。首次使用需联网获取并校验 [Vega 车辆数据](https://github.com/vega/vega-datasets/blob/main/data/cars.json)。也可在已设置上述环境变量的终端运行 `./"Jiuwen CUA Live.command"`。
+```zsh
+uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+```
 
-本机持续观察演示窗口。每次推理会向配置的模型服务发送指令、最近的指令上下文、当前窗口画面、控件名称及本次点击记录。原始音频留在本机。
+首次启动会编译并签名悬浮窗。按系统提示为驱动授予辅助功能和屏幕录制权限，听写还需要麦克风和语音识别权限。听写时点 ✓ 可以先编辑，点 ↑ 发送最终文字。离线听写不可用时可打字。执行时编辑输入、打开麦克风或按 Esc 会请求停止。已经派发的动作可能已生效，纠正前请核对目标窗口。
+
+- `--desktop` 使用原有的桌面工具、脚本能力与输入权限，可跨应用执行。仅连接可信的模型服务。需要限制全局输入时在配置中设置 `"allow_global_input": false`。
+- `--case studio` 打开海报工坊。省略模式时默认打开车谱，首次使用获取并校验 [Vega 车辆数据](https://github.com/vega/vega-datasets/blob/main/data/cars.json)。`--window 应用名 窗口标题` 绑定单一可见窗口。以上受限模式只允许按名称点击已观察到的唯一按钮，使用本地 MCP，禁用全局输入。
+- `--text` 只执行一次，无需打开悬浮窗。也可通过 `./"Jiuwen CUA Live.command" --desktop` 启动。通用命令行 `computer-use-agent` 仍适用于 Windows 和 Linux。
+- 通过 `--config` 指定与命令行相同的 JSON。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
+
+原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
 
 ## 源码导览
 
