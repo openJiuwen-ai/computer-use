@@ -48,7 +48,10 @@ def window_identity(text):
         return (app.group(1), f"#{numbered.group(1)}")
     match = _WINDOW.search(header)
     if match:
-        title, named_app = (match.group(1), match.group(2)) if match.group(1) is not None else (match.group(4), match.group(3))
+        if match.group(1) is not None:
+            title, named_app = match.group(1), match.group(2)
+        else:
+            title, named_app = match.group(4), match.group(3)
         if named_app and title:
             return (named_app, title)
     title = _TITLE.search(header)
@@ -130,7 +133,11 @@ class TaskState:
         lines = [
             STATE_MARK,
             "Use this board for task progress, named artifacts and document text after switching apps.",
-            "Latest window trees stay in history for element references. Re-read a window when the next decision needs fresh element IDs or a fact this board and the latest tree do not contain.",
+            (
+                "Latest window trees stay in history for element references. "
+                "Re-read a window when the next decision needs fresh element IDs "
+                "or a fact this board and the latest tree do not contain."
+            ),
         ]
         if self.task:
             lines.append(f"Task: {self.task}")
@@ -143,13 +150,13 @@ class TaskState:
                 lines.append(f"- {goal}: {'; '.join(notes)}")
         if self.facts:
             lines.append("Observed facts:")
-            lines.extend(f"- {fact}" for fact in self.facts[-_MAX_FACTS :])
+            lines.extend(f"- {fact}" for fact in self.facts[-_MAX_FACTS:])
         if self.receipts:
             lines.append("Recent actions:")
-            lines.extend(f"- {receipt}" for receipt in self.receipts[-_MAX_RECEIPTS :])
+            lines.extend(f"- {receipt}" for receipt in self.receipts[-_MAX_RECEIPTS:])
         if self.order:
             lines.append("Latest surfaces:")
-            for identity in self.order[-_MAX_SURFACES :]:
+            for identity in self.order[-_MAX_SURFACES:]:
                 surface = self.surfaces[identity]
                 detail = f"- {surface['app']} / {surface['title'] or identity[1]}"
                 if surface.get("document"):
@@ -168,13 +175,13 @@ class TaskState:
     def _add_receipt(self, line):
         if line and (not self.receipts or self.receipts[-1] != line):
             self.receipts.append(line)
-            self.receipts = self.receipts[-_MAX_RECEIPTS :]
+            self.receipts = self.receipts[-_MAX_RECEIPTS:]
 
     def _add_fact(self, line):
         value = " ".join(line.split())
         if value and value not in self.facts:
             self.facts.append(value[:200])
-            self.facts = self.facts[-_MAX_FACTS :]
+            self.facts = self.facts[-_MAX_FACTS:]
 
     def _note_progress(self, goal, note):
         if goal not in self.progress:
@@ -213,9 +220,9 @@ class TaskState:
                 self._note_progress(goal, "open in a window title")
             if any(name in document for document in documents for name in names):
                 self._note_progress(goal, "present in document text")
-            if any(name in text for name in names) and (
-                "文件资源管理器" in text or "explorer" in text.lower() or "列表项目" in text
-            ):
+            named_in_text = any(name in text for name in names)
+            folder_view = "文件资源管理器" in text or "explorer" in text.lower() or "列表项目" in text
+            if named_in_text and folder_view:
                 self._note_progress(goal, "listed in a folder view")
 
     def _observe_surfaces(self, text):
