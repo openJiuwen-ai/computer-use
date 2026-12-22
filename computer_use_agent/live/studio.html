@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>纸野 · 活动海报工坊</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 342px;
+  grid-template-rows: 64px 1fr 96px;
+  height: 100vh;
+  background: #fffefb;
+  color: #202d2a;
+  font: 15px -apple-system, "PingFang SC", sans-serif;
+}
+header {
+  grid-area: 1 / 1 / 2 / -1;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 0 28px;
+  border-bottom: 1px solid #dbdfd9;
+}
+header strong { font-size: 23px; letter-spacing: .09em; }
+header small { font: 700 12px "Avenir Next", sans-serif; letter-spacing: .17em; margin-left: 8px; }
+h1 { margin: 0; border-left: 1px solid #ced6d0; padding-left: 18px; font-size: 15px; font-weight: 500; }
+#summary { display: none; font-size: 15px; font-weight: 500; }
+main {
+  grid-area: 2 / 1 / -1 / 2;
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  background: radial-gradient(circle, #cbd1c8 .85px, transparent 1px) 0 0 / 16px 16px, #edf0ea;
+  border-right: 1px solid #dbdfd9;
+}
+figure { margin: 0; width: min(calc(100% - 66px), calc((100vh - 148px) * 1.2)); }
+figcaption {
+  margin-top: 16px;
+  display: flex;
+  justify-content: space-between;
+  color: #5a685f;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .05em;
+}
+svg {
+  display: block;
+  width: 100%;
+  aspect-ratio: 6 / 5;
+  box-shadow: 0 13px 28px #252e2f24, 0 2px 5px #1926221a;
+  --sky: #e1eee4; --mist: #ffe9be; --ink: #123a38; --sun: #f87744; --glow: #ffba68;
+  --far: #a4c6b3; --middle: #609f95; --shore: #287c79; --near: #125754; --deep: #093e42;
+  --water: #a3d6c6; --wake: #429d97; --light: #fff3cb;
+}
+svg[data-theme="orange"] {
+  --sky: #ffebc6; --mist: #f29967; --ink: #502d39; --sun: #fff5b3; --glow: #ffe295;
+  --far: #e58a61; --middle: #c6604c; --shore: #974850; --near: #6a3745; --deep: #3e2439;
+  --water: #ffce8c; --wake: #d16c53; --light: #fff4c8;
+}
+svg[data-theme="blue"] {
+  --sky: #111c42; --mist: #758bc4; --ink: #fff3d8; --sun: #fff8d9; --glow: #f7c881;
+  --far: #6176ac; --middle: #435489; --shore: #2a3a6c; --near: #192959; --deep: #101a3c;
+  --water: #9daacd; --wake: #435ca3; --light: #ffe7ae;
+}
+#birds, #stars, #clouds { display: none; }
+svg[data-sky="birds"] #birds, svg[data-sky="stars"] #stars, svg[data-sky="clouds"] #clouds { display: inline; }
+aside {
+  grid-area: 2 / 2;
+  padding: 24px 24px 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+h2 { margin: 0 0 9px; font-size: 14px; line-height: 20px; font-weight: 600; }
+.choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+button {
+  appearance: none;
+  cursor: pointer;
+  padding: 0;
+  height: 40px;
+  background: #fffefb;
+  border: 1px solid #d5dad5;
+  border-radius: 8px;
+  color: #31433d;
+  font: 500 15px -apple-system, "PingFang SC", sans-serif;
+}
+button[aria-pressed="true"] { background: #15594d; color: #fff; border-color: #15594d; }
+button:focus-visible { outline: 2px solid #b65b2f; outline-offset: 2px; }
+#preview {
+  grid-area: 3 / 2;
+  margin: 0 24px;
+  align-self: center;
+  height: 48px;
+  background: #1e2d29;
+  border: none;
+  color: white;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: .1em;
+}
+.preview aside, .preview figcaption, .preview h1 { display: none; }
+.preview #summary { display: block; padding-left: 20px; border-left: 1px solid #ced6d0; }
+.preview main { grid-column-end: -1; background: #232b2b; border: none; }
+.preview figure { width: min(calc(100% - 48px), calc((100vh - 104px) * 1.2)); }
+.preview #preview { grid-row: 1; justify-self: end; width: 112px; height: 38px; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>纸野<small>PAPERFIELD</small></strong>
+  <h1>活动海报工坊</h1>
+  <div id="summary"></div>
+</header>
+<main>
+  <figure>
+    <svg id="poster" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1000" role="img"
+         aria-labelledby="headline" data-theme="jade" data-sky="birds">
+      <defs>
+        <linearGradient id="sky" x2="0" y2="1">
+          <stop stop-color="var(--sky)"/><stop offset="1" stop-color="var(--mist)"/>
+        </linearGradient>
+        <linearGradient id="disc" x2="0" y2="1">
+          <stop stop-color="var(--sun)"/><stop offset="1" stop-color="var(--glow)"/>
+        </linearGradient>
+        <linearGradient id="lake" x2="0" y2="1">
+          <stop stop-color="var(--water)"/><stop offset="1" stop-color="var(--wake)"/>
+        </linearGradient>
+        <pattern id="paper" width="9" height="9" patternUnits="userSpaceOnUse">
+          <path d="M1 2h2m3 4h1" stroke="#231920" stroke-width="1.7"/>
+        </pattern>
+        <path id="spark" d="M0-28Q2-3 19 0Q2 3 0 28Q-2 3-19 0Q-2-3 0-28Z"/>
+      </defs>
+      <path fill="url(#sky)" d="M0 0H1200V650H0Z"/>
+      <g fill="var(--ink)">
+        <text id="headline" x="74" y="178" font-size="116" letter-spacing="9">山谷回声</text>
+        <text id="subtitle" x="80" y="238" font-family="Avenir Next, sans-serif" font-weight="600"
+              font-size="27" letter-spacing="7">ECHOES IN THE VALLEY</text>
+      </g>
+      <g fill="none" stroke="var(--ink)" stroke-width="1.5" opacity=".31">
+        <circle cx="877" cy="441" r="169"/><circle cx="877" cy="441" r="182"/>
+      </g>
+      <circle cx="877" cy="441" r="143" fill="url(#disc)"/>
+      <g id="birds" stroke="var(--ink)" fill="none" stroke-width="6" stroke-linecap="round">
+        <path d="M429 308q25-8 40 15q5-24 27-32M329 347q19 0 25 17q6-16 24-19M499 366q16-6 26 10q5-18 21-21"/>
+      </g>
+      <g id="stars" fill="var(--ink)">
+        <use href="#spark" transform="translate(113 307) scale(.85)"/>
+        <use href="#spark" transform="translate(326 354) scale(1.24)"/>
+        <use href="#spark" transform="translate(459 290) scale(.48)"/>
+        <use href="#spark" transform="translate(592 380) scale(.9)"/>
+        <use href="#spark" transform="translate(676 318) scale(.49)"/>
+        <use href="#spark" transform="translate(1095 319) scale(1.35)"/>
+        <path d="M368 329l13-22m-23 8 31 9M1138 376l12-14m-14 3 17 10" stroke="var(--ink)" stroke-width="4"/>
+      </g>
+      <g id="clouds" fill="var(--light)">
+        <path d="M56 331q61-9 107-5q27-24 81-7q81-14 158 13ZM391 379q39-11 73-7q36-23 116-1q73-6 109 8Z"/>
+        <path d="M731 390q101-19 160-8q87-26 119-3q89-3 190 12Z" opacity=".75"/>
+      </g>
+      <path fill="var(--far)" d="M0 349L92 370L177 414L218 404L302 441L340 439L428 481L566 417L626 446L681 443L758 493L835 474L911 490L997 439L1102 466L1200 435V640H0Z"/>
+      <path fill="var(--middle)" d="M0 369L84 397L143 388L215 443L284 464L345 501L436 518L574 573L694 543L743 505L798 512L876 485L961 449L1001 453L1119 389L1200 351V620H0Z"/>
+      <path fill="var(--shore)" d="M0 440L54 419L163 466L208 476L312 534L389 556L521 581L650 597H1200V649H0Z"/>
+      <path fill="var(--near)" d="M1200 408L1091 450L989 507L915 527L828 560L776 566L691 589L532 606H1200Z"/>
+      <path fill="url(#lake)" d="M0 602H1200V889H0Z"/>
+      <path fill="var(--shore)" opacity=".52" d="M0 602H501L335 618L362 625L110 640L0 637ZM1200 604H600L766 619L735 627L1060 652L1200 641Z"/>
+      <path fill="var(--light)" d="M812 610h129l-40 6h-66ZM776 626h192l-39 6H811ZM841 644h91l-71 6ZM755 658h161l-52 7ZM820 682h106l-65 6ZM758 709h134l-70 6ZM805 740h62l-26 5Z"/>
+      <g stroke="var(--light)" stroke-width="3" opacity=".8">
+        <path d="M61 652h258m30 0h90m221 1h62m-464 35h125m219-9h54m260 22h177m-62-29h121M316 743h143m142-12h88m-262 36h164m101 14h129"/>
+      </g>
+      <g transform="translate(530 723)">
+        <path d="M0 0L1-98L-59-2Z" fill="#fff6d8"/>
+        <path d="M7-76L47-3L7-1Z" fill="#fc8255"/>
+        <path d="M-73 5H59L44 20H-47Z" fill="var(--deep)"/>
+        <path d="M-42 27H43M-24 34H19M-58 43H7" stroke="var(--deep)" opacity=".38" stroke-width="4"/>
+      </g>
+      <path fill="var(--near)" d="M0 557L109 591L214 609L278 654L370 684L0 697ZM1200 567L1115 601L1053 611L950 667L1200 678Z"/>
+      <path fill="var(--deep)" d="M0 642L102 668L156 708L264 738L329 778L481 815L695 804L842 775L910 774L1028 731L1122 718L1200 684V1000H0Z"/>
+      <path fill="url(#paper)" opacity=".12" d="M0 0H1200V1000H0Z"/>
+      <path stroke="var(--light)" stroke-width="2" opacity=".57" d="M76 859H1124"/>
+      <g fill="var(--light)">
+        <text id="date" x="76" y="941" font-family="Avenir Next, sans-serif" font-weight="600"
+              font-size="52" letter-spacing="3">08.16　19:30</text>
+        <text id="venue" x="1124" y="936" text-anchor="end" font-size="32" letter-spacing="4">湖畔舞台　夏日音乐会</text>
+      </g>
+    </svg>
+    <figcaption><span>横版海报</span><span>1 200 × 1 000 px</span></figcaption>
+  </figure>
+</main>
+<aside aria-label="排版选项">
+  <section>
+    <h2>活动类型</h2>
+    <div class="choices" data-field="event">
+      <button aria-pressed="true" value="music">音乐会</button>
+      <button aria-pressed="false" value="cinema">露天影展</button>
+      <button aria-pressed="false" value="poems">读诗会</button>
+    </div>
+  </section>
+  <section>
+    <h2>配色主题</h2>
+    <div class="choices" data-field="theme">
+      <button aria-pressed="true" value="jade">湖光青</button>
+      <button aria-pressed="false" value="orange">落日橙</button>
+      <button aria-pressed="false" value="blue">午夜蓝</button>
+    </div>
+  </section>
+  <section>
+    <h2>标题位置</h2>
+    <div class="choices" data-field="align">
+      <button aria-pressed="true" value="start">左对齐</button>
+      <button aria-pressed="false" value="middle">居中</button>
+      <button aria-pressed="false" value="end">右对齐</button>
+    </div>
+  </section>
+  <section>
+    <h2>标题字重</h2>
+    <div class="choices" data-field="weight">
+      <button aria-pressed="false" value="200">细体</button>
+      <button aria-pressed="true" value="400">常规</button>
+      <button aria-pressed="false" value="700">粗体</button>
+    </div>
+  </section>
+  <section>
+    <h2>天空装饰</h2>
+    <div class="choices" data-field="sky">
+      <button aria-pressed="true" value="birds">飞鸟</button>
+      <button aria-pressed="false" value="stars">星芒</button>
+      <button aria-pressed="false" value="clouds">云带</button>
+    </div>
+  </section>
+</aside>
+<button id="preview" type="button">预览作品</button>
+<script>
+const programs = {
+  music: ["山谷回声", "ECHOES IN THE VALLEY", "08.16　19:30", "湖畔舞台　夏日音乐会"],
+  cinema: ["湖畔光影", "CINEMA BY THE LAKE", "08.22　20:00", "南岸草坪　露天电影展映"],
+  poems: ["山水诗行", "POETRY OF THE HILLS", "08.29　17:00", "林间书屋　诗歌朗读会"]
+};
+const byId = id => document.getElementById(id);
+const groups = [...document.querySelectorAll(".choices")];
+const poster = byId("poster");
+const preview = byId("preview");
+
+function compose() {
+  const selections = groups.map(group => group.querySelector('[aria-pressed="true"]'));
+  const values = Object.fromEntries(selections.map(item => [item.parentElement.dataset.field, item.value]));
+  ["headline", "subtitle", "date", "venue"].forEach((id, index) => {
+    byId(id).textContent = programs[values.event][index];
+  });
+  poster.dataset.theme = values.theme;
+  poster.dataset.sky = values.sky;
+  const position = { start: 76, middle: 600, end: 1124 }[values.align];
+  for (const id of ["headline", "subtitle"]) {
+    byId(id).setAttribute("text-anchor", values.align);
+    byId(id).setAttribute("x", position);
+  }
+  byId("headline").setAttribute("font-weight", values.weight);
+  byId("summary").textContent = selections.map(button => button.textContent).join(" · ");
+}
+
+for (const group of groups) {
+  for (const choice of group.children) {
+    choice.addEventListener("click", () => {
+      for (const peer of group.children) peer.setAttribute("aria-pressed", String(peer === choice));
+      compose();
+    });
+  }
+}
+preview.addEventListener("click", () => {
+  const showing = document.body.classList.toggle("preview");
+  preview.textContent = showing ? "退出预览" : "预览作品";
+});
+compose();
+</script>
+</body>
+</html>

@@ -131,6 +131,28 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
+### Jiuwen CUA floating panel (macOS 13+)
+
+Type or dictate a Mandarin instruction to control a poster editor (`studio`) or a car catalogue (`cars`). The panel can click identified buttons in its own demo window only. The existing `computer-use-agent` command is unchanged.
+
+Install Xcode Command Line Tools and run these commands from the checkout in zsh. Replace the port with your local service or forwarded port. The endpoint must use `127.0.0.1` or `[::1]` and expose `/health`, `/v1/models`, and `/v1/chat/completions` with image input and streaming for `qwen4-35b-a3b`.
+
+```zsh
+uv sync --python 3.12 --no-dev --extra live
+uv run --no-sync computer-use-build
+export QWEN_BASE_URL=http://127.0.0.1:18082/v1
+read -rs 'QWEN_API_KEY?Qwen API key: ' && export QWEN_API_KEY
+uv run --no-sync jiuwen-cua --case studio
+```
+
+On first launch, the apps are compiled and signed locally. Allow Accessibility and Screen Recording for the driver when prompted. Dictation also needs Microphone and Speech Recognition permissions. Typing works even if on-device Mandarin recognition is unavailable.
+
+- Try “Center the title, make it bold and preview the poster.” During dictation, click ✓ to edit or ↑ to send the final transcript. Click the input field or microphone to interrupt and correct a task. Esc stops the task. Check the window for clicks that may already have taken effect.
+- Run one text instruction with `uv run --no-sync jiuwen-cua --case studio --text 'Preview the poster'`.
+- Omitting `--case` opens the car catalogue, which downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. You can also run `./"Jiuwen CUA Live.command"` from a terminal with the variables above set.
+
+The app observes the demo window continuously on your Mac. Each model request includes the instruction, recent instructions, the current window image, control names and a history of clicks in the current task. Raw audio stays on the Mac.
+
 ## Inside Computer Use
 
 MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it directly. Native drivers carry the operation into macOS, Windows, and Linux.

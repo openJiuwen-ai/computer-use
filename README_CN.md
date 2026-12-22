@@ -131,6 +131,28 @@ with Computer() as computer:
 
 </details>
 
+### Jiuwen CUA 悬浮窗（macOS 13+）
+
+在独立演示窗口里用文字或本机普通话听写下达指令。当前提供海报工坊（`studio`）和车谱（`cars`），只能点击演示窗口内已定位的按钮。原有 `computer-use-agent` 入口保持不变。
+
+安装 Xcode 命令行工具，在仓库根目录用 zsh 运行下列命令。将示例端口替换为本机服务或已建立的本地转发端口。服务需提供 `/health`、`/v1/models` 和支持图片与流式输出的 `/v1/chat/completions`，模型名为 `qwen4-35b-a3b`。入口只接受回环地址 `127.0.0.1` 或 `[::1]`。
+
+```zsh
+uv sync --python 3.12 --no-dev --extra live
+uv run --no-sync computer-use-build
+export QWEN_BASE_URL=http://127.0.0.1:18082/v1
+read -rs 'QWEN_API_KEY?Qwen API key: ' && export QWEN_API_KEY
+uv run --no-sync jiuwen-cua --case studio
+```
+
+首次启动时会编译并在本机签名。按系统提示授予驱动辅助功能和屏幕录制权限。点麦克风时还需要允许麦克风和语音识别。若系统不支持离线普通话识别，可直接输入文字。
+
+- 在悬浮窗中输入“标题居中加粗，配色用午夜蓝，再预览作品”。听写时点 ✓ 可先编辑，点 ↑ 发送最终文字。执行中点输入框或麦克风可打断并纠正，按 Esc 停止。已派发的点击可能已生效，请核对窗口。
+- 仅执行一条文字指令可运行 `uv run --no-sync jiuwen-cua --case studio --text '预览作品'`。
+- 省略 `--case` 默认打开车谱。首次使用需联网获取并校验 [Vega 车辆数据](https://github.com/vega/vega-datasets/blob/main/data/cars.json)。也可在已设置上述环境变量的终端运行 `./"Jiuwen CUA Live.command"`。
+
+本机持续观察演示窗口。每次推理会向配置的模型服务发送指令、最近的指令上下文、当前窗口画面、控件名称及本次点击记录。原始音频留在本机。
+
 ## 源码导览
 
 MCP 和 DeepAgent 把 Agent 接到 ComputerUseEngine，Python 可以直接调用。原生驱动将操作送入 macOS、Windows 和 Linux。
