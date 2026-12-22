@@ -6,7 +6,7 @@ import Foundation
 /// step selects a native contract; it cannot replace the payload or the intent.
 /// Unit-specific parameter validation still runs before any preparation/input.
 struct NativeIntent {
-    static let globalInputKinds = ["click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
+    static let globalInputKinds = ["showWindow", "click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
@@ -33,8 +33,9 @@ struct NativeIntent {
                 || (mode == "write"
                     && [
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
-                        "launch", "reopen", "drag_begin", "drag_move", "drag_end"
+                        "launch", "reopen", "showWindow", "drag_begin", "drag_move", "drag_end"
                     ].contains(kind)),
+            kind != "showWindow" || globalInput && Set(parameters.keys) == ["window"],
             !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
         if kind == "read", !parameters.isEmpty {

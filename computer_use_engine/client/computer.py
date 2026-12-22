@@ -232,6 +232,12 @@ class Computer:
         return operation(lambda: self._controller.run(ObserveDesktop(view, full)))
 
     @synchronous
+    def show_window(self, *, window):
+        """Bring this session's exact macOS window forward without clicking its contents."""
+        parameters.reference(window, "window reference")
+        return self._global_input("showWindow", {"window": window})
+
+    @synchronous
     def click(self, options=None, *, at=None, target=None):
         """Click a screen point, or on macOS and Windows expose the target window and click its point or element."""
         if (at is None) == (target is None):

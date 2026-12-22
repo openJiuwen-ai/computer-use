@@ -84,12 +84,14 @@ class ComputerUseRail(AgentRail):
         self._no_effect_failures = {}
         self._frame_digests = {}
         self._still_streak = {}
+        self._pending_window = None
         self._model_calls = 0
 
     async def before_invoke(self, ctx):
         self._no_effect_failures.clear()
         self._frame_digests.clear()
         self._still_streak.clear()
+        self._pending_window = None
         await self._toolkit.check_desktop()
 
     async def after_tool_call(self, ctx):
@@ -97,6 +99,7 @@ class ComputerUseRail(AgentRail):
         if not isinstance(inputs, ToolCallInputs):
             return
         if inputs.tool_name != "computer_use":
+            self._pending_window = None
             self._no_effect_failures.clear()
             return
         data = getattr(inputs.tool_result, "data", None)
@@ -115,6 +118,8 @@ class ComputerUseRail(AgentRail):
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + note
         still = self._frame_advisory(data)
+        if still and self._toolkit is not None:
+            self._toolkit.emit("desktop_recovery", {"reason": "still_frame"})
         if still and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + still
         if isinstance(raw, dict):
@@ -136,6 +141,16 @@ class ComputerUseRail(AgentRail):
             for position, item in enumerate(progress.get("receipts") or (), 1)
             if isinstance(item, dict)
         }
+        # A window click can return only a tree. Compare its very next standalone
+        # read against the same capture scope if it names the clicked window.
+        pending = self._pending_window
+        self._pending_window = None
+        if len(receipts) == 1 and not data.get("multimodal") and not progress.get("isError"):
+            single = next(iter(receipts.values()))
+            if single.get("status") == "dispatched" and single.get("intent") == "click":
+                window = re.fullmatch(r"Window (\d+)", str(single.get("target")))
+                if window:
+                    self._pending_window = window.group(1)
         repeated = False
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
@@ -148,12 +163,17 @@ class ComputerUseRail(AgentRail):
             self._frame_digests[scope] = digest
             path = str(item.get("source_path") or "")
             match = _AFTER_ACTION.search(path)
-            if match is None:
+            if before is None:
                 continue
-            action = int(match.group(1))
-            receipt = receipts.get(action)
-            status = str((receipt or {}).get("status") or "")
-            if status not in ("dispatched", "verified") or before is None:
+            if match is None:
+                if pending is None or receipts:
+                    continue
+                if progress.get("completion") != "finished" or progress.get("isError"):
+                    continue
+                refs = re.search(r"^Window references?: (\d+(?:, \d+)*)$", path, re.MULTILINE)
+                if not refs or pending not in refs.group(1).split(", "):
+                    continue
+            elif receipts.get(int(match.group(1)), {}).get("status") not in ("dispatched", "verified"):
                 continue
             if before == digest:
                 streak = self._still_streak.get(scope, 0) + 1

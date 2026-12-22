@@ -8,7 +8,9 @@ import CoreGraphics
 @MainActor enum NativeGlobalInputUnit {
     static func run(
         _ operation: NativeOperation, receipt: NativeExecutionReceipt, drags: NativeDragSession,
-        resolveWindow: ((Any) throws -> NativeGlobalClickTarget)? = nil, onEffect: @escaping () -> Void = {}
+        resolveWindow: ((Any) throws -> NativeGlobalClickTarget)? = nil,
+        resolvePresentation: (([String: Any]) throws -> NativeFixedInputWindow?)? = nil,
+        onEffect: @escaping () -> Void = {}
     ) async throws {
         let check: @MainActor () throws -> Void = {
             try operation.check(write: true)
@@ -38,6 +40,14 @@ import CoreGraphics
         }
         try check()
         switch operation.request.kind {
+        case "showWindow":
+            let request = try NativeTarget(operation.request.parameters["window"])
+            guard request.instance != nil, request.rootWindow != nil, request.surface != nil,
+                request.node == nil, request.capture == nil,
+                let original = try resolvePresentation?(request.wire)
+            else { throw DriverError("the observed window is unavailable for activation", code: .inputUnavailable) }
+            try await original.show(receipt: receipt, check: check, dispatch: recordDispatch)
+            return
         case "drag_begin":
             try await drags.begin(
                 parameters: operation.request.parameters, source: Input.source(),

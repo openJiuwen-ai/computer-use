@@ -79,6 +79,7 @@ class ComputerUseAgent(DeepAgent):
     @asynccontextmanager
     async def _observe(self):
         toolkit = self.toolkit
+        toolkit.recovery.reset()
         enabled = toolkit.config.continuous_observation and toolkit.config.mcp is None
         async with observe(toolkit.connection if enabled else None, toolkit.emit):
             try:

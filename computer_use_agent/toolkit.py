@@ -22,6 +22,7 @@ from .connection import McpConnection
 from .live.scope import WindowActions, catalogue
 from .outcome import annotate_result
 from .prompt import system_prompt
+from .recovery import WindowRecovery
 from .routing import (
     GUI_FALLBACK_ID,
     OutcomeRecord,
@@ -133,6 +134,7 @@ class ComputerUseToolkit:
         self._desktop_check_lock = asyncio.Lock()
         self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
         self._route_depth = 0
+        self.recovery = WindowRecovery(self.config.allow_global_input)
         self.window_scope = WindowActions(window_scope) if window_scope is not None else None
         if window_scope is not None:
             from .live.scope import DESCRIPTION as window_description
@@ -235,6 +237,16 @@ class ComputerUseToolkit:
 
             return PROMPT
         prompt = system_prompt(routing=self.routing is not None)
+        if self.config.allow_global_input:
+            prompt += (
+                "\nOn macOS app.reopen() requests a background window only. To show an observed window to the "
+                "user, use computer.show_window(window=ref) if supported. Check visibility and foreground. "
+                "For an intended foreground click use computer.click(target=app.point((x, y), window=ref)) "
+                "directly, including when onScreen=false. Never use desktop coordinates for a window image. "
+                "On split buttons, distinguish the primary icon from its dropdown label. "
+                "After a dispatched navigation click, check computer.list_windows(app_name=display_name) "
+                "and inspect any new window before deciding on another action."
+            )
         if self.config.continuous_observation:
             prompt += (
                 "\nGroup already determined operations into one computer_use script. Recheck after navigation. "
@@ -291,6 +303,15 @@ class ComputerUseToolkit:
         return await self.execute(name, inputs)
 
     async def execute(self, name, inputs):
+        code = inputs.get("code") if isinstance(inputs, dict) else None
+        watch = name == "computer_use" and self.window_scope is None and isinstance(code, str)
+        if not watch:
+            self.recovery.reset()
+        else:
+            message = self.recovery.before(code)
+            if message:
+                self.emit("desktop_recovery", {"reason": "repeated_cycle"})
+                return ToolOutput(success=False, data={"content": message}, error=message)
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
             output = await self.route_task(inputs)
@@ -369,6 +390,12 @@ class ComputerUseToolkit:
             if pause is not None:
                 pause.record_input(started, completed, progress)
         data, error = annotate_result(data, getattr(converted, "error", None))
+        if watch:
+            advisory = self.recovery.observe(code, data.get("execution_progress"))
+            if advisory:
+                reason, guidance = advisory
+                self.emit("desktop_recovery", {"reason": reason})
+                data["content"] += "\n\n" + guidance
         return ToolOutput(success=not result.isError, data=data, error=error)
 
     def _record_gui_sample(self, name, inputs, started, success, receipts):

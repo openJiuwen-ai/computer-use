@@ -70,3 +70,19 @@ def test_never_forward_legacy_loopback_key_to_remote(monkeypatch, url):
     monkeypatch.setenv("QWEN_API_KEY", "mock")
     with pytest.raises(ValueError):
         live.settings_for(Namespace(config=None, desktop=False))
+
+
+def test_panel_reports_recovery_instead_of_provider_error():
+    async def exercise():
+        async def stream(_):
+            session.event("desktop_recovery", {"reason": "repeated_cycle"})
+            yield SimpleNamespace(type="answer", payload={"result_type": "error", "output": "private"})
+
+        publish = Mock()
+        session = live.Session(SimpleNamespace(stream=stream), publish)
+        session.submit("open")
+        await session.worker
+        result, busy = publish.call_args.args
+        assert not busy and "重复" in result and "private" not in result
+
+    asyncio.run(exercise())

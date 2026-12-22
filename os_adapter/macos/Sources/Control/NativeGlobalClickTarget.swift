@@ -80,6 +80,8 @@ import ApplicationServices
             // Only a positively identified sibling warrants preparing the document's key state.
             let focused = regularWindow ? NativeForegroundWindow.focused(application.processIdentifier)?.id : nil
             if hit != .target || (focused != nil && focused != window), let original = originalWindow(window) {
+                try NativeForegroundWindow(element: original, id: window).restoreIfMinimized(
+                    check: check, onPreparation: receipt.recordPreparation)
                 let siblingIsKey = focused != nil && focused != window
                 let select = siblingIsKey && AXAccess.read(original, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
                 if hit != .target || select {
