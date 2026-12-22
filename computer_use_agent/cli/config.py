@@ -37,7 +37,10 @@ def load(path: Path | None = None, *, overrides=None):
         if content:
             value[key] = content
     value.update({key: content for key, content in (overrides or {}).items() if content is not None})
-    if not str(value.get("model", "")).strip():
+    model = value.get("model")
+    # build() hands the raw value to the model request, and str() used to turn
+    # None, False and [] into the non-empty text "None", "False" and "[]".
+    if not isinstance(model, str) or not model.strip():
         raise ValueError(f"Set model in {selected}, pass --model, or set MODEL_NAME.")
     return value
 
