@@ -141,10 +141,12 @@ uv run --no-sync computer-use-build
 uv run --no-sync computer-use-agent --init-config
 ```
 
-填写 `~/.computer-use/agent/config.json` 中的模型设置，然后任选一个入口。
+悬浮窗和命令行共用 `~/.computer-use/agent/config.yaml`。首次初始化后，填写模型名称和服务地址，建议通过环境变量 `API_KEY` 提供密钥。
+
+如果已有 `config.json`，初始化命令会保留它。两个文件同时存在时优先读取 `config.yaml`，仅当 YAML 文件不存在时才读取 JSON。
 
 ```zsh
-uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --desktop
 uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 ```
 
@@ -158,10 +160,10 @@ uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 
 **运行选项**
 
-- `--desktop` 使用原有的桌面工具、脚本能力与输入权限，可跨应用执行。仅连接可信的模型服务。需要限制全局输入时在配置中设置 `"allow_global_input": false`。
+- `--desktop` 使用原有的桌面工具、脚本能力与输入权限，可跨应用执行。仅连接可信的模型服务。需要限制全局输入时在配置中设置 `allow_global_input: false`。
 - `--case studio` 打开海报工坊。省略模式时默认打开车谱，首次使用获取并校验 [Vega 车辆数据](https://github.com/vega/vega-datasets/blob/main/data/cars.json)。`--window 应用名 窗口标题` 绑定单一可见窗口。以上受限模式只允许按名称点击已观察到的唯一按钮，使用本地 MCP，禁用全局输入。
 - `--text` 只执行一次，无需打开悬浮窗。也可通过 `./"Jiuwen CUA Live.command" --desktop` 启动。通用命令行 `computer-use-agent` 仍适用于 Windows 和 Linux。
-- 通过 `--config` 指定与命令行相同的 JSON。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
+- 两个入口都可通过 `--config` 指定 `.yaml`、`.yml` 或 `.json` 文件。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
 原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
 
