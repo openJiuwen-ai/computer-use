@@ -10,6 +10,7 @@ import math
 import re
 import sys
 import weakref
+from dataclasses import replace as replace_request
 from functools import wraps
 from typing import Literal
 from uuid import uuid4
@@ -869,19 +870,26 @@ class App:
 
     @_on_bound_app
     @synchronous
-    def click(self, options=None, *, at, window=None, force_pointer=False):
-        """Click an image location or retained element; force_pointer requires an image location."""
+    def click(self, options=None, *, at, window=None, force_pointer=False, observe=True):
+        """Click an image location or retained element. force_pointer requires an image location.
+
+        Set observe=False to verify the effect separately. A successful click then
+        reports observation_status="not_requested". Failure observations are unchanged.
+        """
         _window(window)
         if force_pointer is not True and force_pointer is not False:
             raise local_failure("force_pointer must be a boolean")
+        if observe is not True and observe is not False:
+            raise local_failure("observe must be a boolean")
         click = parameters.click(options)
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
             check_previewed_click(at)
-            return self._point_action(at, "click", click, window=window)
+            return self._point_action(at, "click", click, window=window, observe=observe)
         at = parameters.point(at)
-        return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))
+        request = UIPointer(self, "click", (at,), click, window, observe=observe)
+        return operation(lambda: self._controller.run(request))
 
     @_on_bound_app
     @synchronous
@@ -978,7 +986,7 @@ class App:
 
         return operation(retain)
 
-    def _point_action(self, target, intent, args, *, window=None, end=None):
+    def _point_action(self, target, intent, args, *, window=None, end=None, observe=True):
         from computer_use.interaction.agent.scope import request_scope
 
         async def execute():
@@ -997,6 +1005,8 @@ class App:
 
                 first, last = drag_point(first), drag_point(last)
             request = target_request(self._controller, first, intent, args, owner=owner, end=last)
+            if not observe:
+                request = replace_request(request, observe=False)
             return await self._controller.run(request)
 
         return operation(execute)

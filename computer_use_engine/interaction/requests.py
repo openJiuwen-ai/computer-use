@@ -54,6 +54,7 @@ class ExecuteAction:
         snapshot: Original element provenance for write-time scope validation.
         display_window: Captured public image scope for receipt text only; never an input binding.
         on_pre_input_directory: Optional call-local observer of a validated directory.
+        observe: Request the optional read after successful dispatch.
     """
 
     owner: object | None
@@ -66,6 +67,7 @@ class ExecuteAction:
     snapshot: ElementSnapshot | None = None
     display_window: WindowIdentity | None = None
     on_pre_input_directory: Callable[[NativeDirectory], None] | None = None
+    observe: bool = True
 
 
 @dataclass(frozen=True)
