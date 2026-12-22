@@ -194,7 +194,12 @@ def ax_candidates(
             generation=_get(tree, "generation"),
         )
     pattern = re.compile(key_pattern) if key_pattern else None
-    roles, statuses = set(row_roles), set(statuses)
+    statuses = set(statuses)
+    rows = _ax_rows(nodes, roots, capture, set(row_roles), pattern)
+    return tuple(_record(row, cells, child, statuses, pattern, ax=True) for _, (row, *cells) in rows)
+
+
+def _ax_rows(nodes, roots, capture, roles, pattern, *, for_click=False):
     rows, seen = [], {}
     stack = [(item, None, False, False) for item in reversed(tuple(roots))]
     while stack:
@@ -212,18 +217,56 @@ def ax_candidates(
         part = _part(node, item if link else _get(node, "ref"), capture)
         if hidden or disabled:
             part = replace(part, visible=False if hidden else part.visible, enabled=False if disabled else part.enabled)
-        if _get(node, "role") in roles:
+        role = _get(node, "role")
+        if role in roles:
             identifier = _get(node, "identifier")
             if pattern and identifier and pattern.fullmatch(identifier):
                 part = replace(part, labels=(*part.labels, identifier))
             owner = len(rows)
-            rows.append([part])
+            rows.append((role, [part]))
         elif owner is not None:
-            rows[owner].append(part)
+            rows[owner][1].append(part)
+        if for_click and role in _ACTION_ROLES:
+            # Text drawn inside any action is not an independent record field.
+            continue
         stack.extend(
             (entry, owner, part.visible is False, part.enabled is False) for entry in reversed(tuple(_children(node)))
         )
-    return tuple(_record(row, cells, child, statuses, pattern, ax=True) for row, *cells in rows)
+    return rows
+
+
+def click_candidates(nodes, roots, target, row_roles):
+    """Require stronger row evidence for input than for observational tracking."""
+    result = []
+    labels = set(target.labels)
+    for role, (row, *cells) in _ax_rows(nodes, roots, {}, row_roles, None, for_click=True):
+        record = _record(row, cells, target.child, (), None, ax=True)
+        selected = labels.issubset(record.labels) and record.child == target.child
+        if role in ("group", "container") and selected and record.enabled is True:
+            _verify_alignment(cells, labels, record.box)
+        result.append(record)
+    return tuple(result)
+
+
+def _verify_alignment(cells, labels, button):
+    # A flat AX group may describe an entire list with only one enabled button.
+    # The group name alone cannot identify a record. Every requested field must
+    # come from a visible cell sharing a horizontal band with the actual button.
+    boxes = [button]
+    found = set()
+    for cell in cells:
+        if cell.visible is False or (cell.child and cell.child[0] in _ACTION_ROLES):
+            continue
+        matched = labels.intersection(cell.labels)
+        if matched:
+            boxes.append(cell.box)
+            found.update(matched)
+    if found != labels or not all(boxes):
+        raise AmbiguousRows("Cannot confirm the button and fields in a single row")
+    top = max(box.y for box in boxes)
+    bottom = min(box.y + box.height for box in boxes)
+    if (bottom - top) * 2 < min(box.height for box in boxes):
+        raise AmbiguousRows("Button and fields do not share a row")
 
 
 def _overlap(a, b):

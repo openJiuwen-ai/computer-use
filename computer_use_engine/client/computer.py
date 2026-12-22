@@ -875,6 +875,18 @@ class App:
         return count
 
     @_on_bound_app
+    def click_when_ready(self, *, labels, button, window=None, timeout=20):
+        """Wait for and click the enabled button of a uniquely labelled row exactly once.
+
+        Supply persistent, exact cell texts and a button name from the same group.
+        A fresh observation must confirm membership before the normal element click.
+        Timeout (seconds) bounds sampling, not input. Verify the effect from the result.
+        """
+        from computer_use.visual.tracking.wait import click_when_ready
+
+        return click_when_ready(self, labels=labels, button=button, window=window, timeout=timeout)
+
+    @_on_bound_app
     @synchronous
     def click(self, options=None, *, at, window=None, force_pointer=False, observe=True):
         """Click an image location or retained element. force_pointer requires an image location.

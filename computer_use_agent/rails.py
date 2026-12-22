@@ -98,7 +98,7 @@ class ComputerUseRail(AgentRail):
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs):
             return
-        if inputs.tool_name != "computer_use":
+        if inputs.tool_name not in ("computer_use", "click_when_ready"):
             self._pending_window = None
             self._no_effect_failures.clear()
             return
