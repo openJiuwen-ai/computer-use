@@ -287,7 +287,7 @@ def publish_state(messages, state):
     changed = False
     for message in messages:
         content = getattr(message, "content", None)
-        if isinstance(content, str) and content.startswith(STATE_MARK):
+        if getattr(message, "role", "") == "user" and isinstance(content, str) and content.startswith(STATE_MARK):
             changed = True
             continue
         kept.append(message)

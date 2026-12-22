@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from openjiuwen.core.foundation.llm.schema.message import ToolMessage, UserMessage
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, ToolMessage, UserMessage
 
 from computer_use_agent.history import compact_observations, compact_superseded_observations, remember_observations
 from computer_use_agent.rails import ComputerUseRail
@@ -113,6 +113,30 @@ def test_publish_state_replaces_the_previous_card():
     cards = [message for message in messages if isinstance(message.content, str) and message.content.startswith(STATE_MARK)]
     assert len(cards) == 1
     assert "计算器 / 计算器" in cards[0].content
+
+
+def test_publish_state_keeps_assistant_and_tool_messages_that_echo_the_mark():
+    state = TaskState()
+    state.set_task("打开计算器")
+    echoed = STATE_MARK + "\nmodel echoed the board"
+    messages = [
+        UserMessage(content="打开计算器"),
+        UserMessage(content=STATE_MARK + "\nold card"),
+        AssistantMessage(
+            content=echoed,
+            tool_calls=[{"id": "call-1", "type": "function", "name": "computer_use", "arguments": "{}"}],
+        ),
+        ToolMessage(content=echoed, tool_call_id="call-1"),
+    ]
+
+    assert publish_state(messages, state)
+    assert [message.role for message in messages] == ["user", "assistant", "tool", "user"]
+    assert messages[1].content == echoed
+    assert messages[1].tool_calls
+    assert messages[2].content == echoed
+    assert messages[2].tool_call_id == "call-1"
+    assert messages[-1].content.startswith(STATE_MARK)
+    assert messages[-1].content != STATE_MARK + "\nold card"
 
 
 def test_rail_publishes_task_state_before_the_model_call():
