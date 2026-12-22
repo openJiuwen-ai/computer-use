@@ -63,8 +63,15 @@ def build_child(runtime, language, options, existing):
         else "用 cua_repl 完成委派的桌面任务。Python 以宿主用户权限运行。同一对话内可跨任务复用变量和应用对象。"
         "操作后观察结果，向主智能体报告实际进展和未完成的步骤。"
     )
+    card = build_cua_agent_card(language)
+    if runtime.compile_enabled:
+        card.description += (
+            " Delegate requests to save, update or reuse desktop procedures with Compile."
+            if language == "en"
+            else " 使用 Compile 保存、更新或复用用户指定的桌面操作流程。"
+        )
     return SubAgentConfig(
-        agent_card=build_cua_agent_card(language),
+        agent_card=card,
         system_prompt=prompt + "\n\n" + build_cua_app_launch_prompt(language),
         language=language,
         workspace=existing.workspace if existing else None,

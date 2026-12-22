@@ -47,32 +47,65 @@ class Viewer:
         return True
 
 
-async def settings(ui, *, on_disabled):
+async def setting(ui, item, *, checked=None):
     from jiuwenswarm.extensions_v2.webui.models import RenderTarget, UiActionInput
 
     address = RenderTarget(
-        "", "application.settings", PACKAGE, "computer-use.enabled", scope="application", connection_id="isolated"
+        "", "application.settings", PACKAGE, f"computer-use.{item}", scope="application", connection_id="isolated"
     )
-    request = UiActionInput("ui.ready", address)
-    for value in (True, False, True):
-        assert (await ui.dispatch(request)).accepted
-        current = ui.registry.get(address)
-        single = current.root.component == "Switch"
-        switch = current.root if single else current.root.children[0]
-        assert switch.props["checked"] is value
-        if not value:
-            await on_disabled()
-        request = UiActionInput(
-            "ui.change",
-            address,
-            {
-                "node_key": "0" if single else "0.0",
-                "revision": current.revision,
-                "action_id": "toggle",
-                "args": {},
-                "data": {"checked": not value},
-            },
-        )
+    assert (await ui.dispatch(UiActionInput("ui.ready", address))).accepted
+    current = ui.registry.get(address)
+    button = item == "permissions"
+    if checked is None and not button:
+        return current.root.props["checked"]
+    payload = {
+        "node_key": "0",
+        "revision": current.revision,
+        "action_id": "check" if button else "toggle",
+        "args": {},
+        "data": {} if button else {"checked": checked},
+    }
+    response = await ui.dispatch(UiActionInput("ui.click" if button else "ui.change", address, payload))
+    assert response.accepted, response
+    root = ui.registry.get(address).root
+    if button:
+        assert root.children[0].component == "Button"
+        result = root.children[1].props["value"]
+        assert result["en"] and "检查失败" not in result["zh"], result
+        sys.stdout.write(f"Permission check {result['zh']}\n")
+        return None
+    assert root.props["checked"] is checked
+    return checked
+
+
+async def check_compile(ui, turn):
+    # Publish only in the isolated host's temporary library.
+    create = r"""
+import json
+from pathlib import Path
+from computer_use.compile.__main__ import main
+key = "local.jiuwenswarm.test"
+source = Path(main(["path", key]))
+assert source.is_relative_to(Path.home().resolve())
+output = source.with_name("number.txt")
+check = source.with_name("check.py")
+source.write_text("from pathlib import Path\nfrom computer_use import App\nclass Sample(App):\n"
+                  "    def save(self, n):\n"
+                  f"        Path({str(output)!r}).write_text(str(n))\n        return n\n")
+check.write_text("def check(app, result, args, *, output):\n    assert int(output) == result == args['n']\n")
+proof = main(["verify", key, "save", "--args", json.dumps({"n": 42}), "--check", str(check), "--output", str(output)])
+print(main(["publish", key, json.loads(proof)["revision"]]))
+"""
+    result = await turn("chat", create)
+    assert "save(n)" in result, result[-450:]
+    run = 'app=computer.app("local.jiuwenswarm.test")\nprint("SAVED", app.save(73))'
+    assert "SAVED 73" in await turn("chat", None, run)
+    await setting(ui, "compile", checked=False)
+    assert "BOUND False" in await turn(
+        "chat", 'print("BOUND", hasattr(computer.app("local.jiuwenswarm.test"), "save"))'
+    )
+    await setting(ui, "compile", checked=True)
+    assert "SAVED 73" in await turn("chat", run)
 
 
 def parent(*, builtin=True):
@@ -161,7 +194,10 @@ async def check(home, package, title):
         cards = {tool.name: tool for tool in tools}
         if "cua_repl" in cards:
             assert delegated and cards.keys() == desktop_tools, list(cards)
-            assert "class Computer" in cards["cua_repl"].description
+            description = cards["cua_repl"].description
+            assert "class Computer" in description
+            assert ("ExperienceLibrary" in description) == registered[0].runtime.compile_enabled
+            assert "computer-use://experience" not in description
             if not queue:
                 outputs.append(str(messages[-1]))
                 if "data:image/" in outputs[-1]:
@@ -179,6 +215,7 @@ async def check(home, package, title):
                 return {"content": "Done"}
             (child,) = (spec for spec in current.deep_config.subagents if spec.agent_card.name == "cua_agent")
             registered[:] = child.tools
+            assert ("Compile" in child.agent_card.description) == registered[0].runtime.compile_enabled
             delegated = True
             name = "task_tool"
             args = {"subagent_type": "cua_agent", "task_description": "独立桌面任务"}
@@ -252,7 +289,13 @@ async def check(home, package, title):
     try:
         await agent.ensure_initialized()
         await standalone.ensure_initialized()
-        await settings(ui, on_disabled=check_roster)
+        assert await setting(ui, "enabled") and await setting(ui, "compile")
+        await setting(ui, "enabled", checked=False)
+        await check_roster()
+        await setting(ui, "permissions")
+        assert not await setting(ui, "enabled")
+        await setting(ui, "enabled", checked=True)
+        await setting(ui, "permissions")
         stock = agent.deep_config.subagents[0]
         with patch.object(stock, "factory_kwargs", {}):
             await check_roster(custom=True)
@@ -281,6 +324,10 @@ async def check(home, package, title):
                 frames = await asyncio.gather(*viewer.readers)
                 assert sum(1 for f in frames if f and f[0] == "IntentWorkflowProbe" and f[1] > 1000) == 2
             assert "RESET False" in await turn("chat", None, "print('RESET', 'item' in globals())")
+            old = runtimes["chat"]
+            await check_compile(ui, turn)
+            assert old.closing
+            runtimes["chat"] = registered[0].runtime
             assert approvals == ["deny", "chat", "other"]
             assert viewer.clears == len(viewer.readers) > 0
             assert runtimes["deny"].session is None
@@ -318,6 +365,7 @@ def main():
             JIUWENSWARM_HOME=str(home),
             WORKSWARM_HOME=str(home),
             JIUWENSWARM_CONFIG_DIR=str(config),
+            COMPUTER_USE_EXPERIENCE_DIR=str(home / "experiences"),
         )
         title = ""
         fixture = None

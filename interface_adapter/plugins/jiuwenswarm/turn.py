@@ -182,8 +182,14 @@ class TurnBindings:
             stack.callback(_reinsert, agent, existing, index)
         if enabled:
             runtime = self.sessions.get(sid)
+            compile_enabled = options["compile_enabled"] is True
+            # The SDK binds its method library at worker startup. Switch only
+            # between turns so a settings change cannot interrupt a delegation.
+            if runtime is not None and runtime.compile_enabled != compile_enabled:
+                await self._drop(sid)
+                runtime = None
             if runtime is None or runtime.closing:
-                runtime = self.sessions[sid] = ReplRuntime()
+                runtime = self.sessions[sid] = ReplRuntime(compile_enabled=compile_enabled)
                 runtime.preview = ConversationPreview(sid)
             stack.push_async_callback(runtime.finish_turn)
             child = build_child(runtime, language, options, existing)

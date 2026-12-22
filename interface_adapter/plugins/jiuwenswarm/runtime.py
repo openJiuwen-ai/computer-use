@@ -52,7 +52,8 @@ def desktop_lane() -> DesktopLane:
 class ReplRuntime:
     """One persistent engine session per conversation; the engine owns its worker."""
 
-    def __init__(self, *, session=None):
+    def __init__(self, *, session=None, compile_enabled=True):
+        self.compile_enabled = compile_enabled
         self.session = session
         self.scope = None
         self.preview = None
@@ -70,7 +71,9 @@ class ReplRuntime:
                     session = sdk_module("computer_use_mcp.session")
 
                     runtime = await asyncio.to_thread(_runtime_path, ROOT)
-                    environment = await asyncio.to_thread(worker_environment, runtime)
+                    environment = await asyncio.to_thread(
+                        worker_environment, runtime, compile_enabled=self.compile_enabled
+                    )
                     self.session = session.ExecutionSession(
                         worker_env=environment,
                         worker_script=str(runtime / "worker.py") if runtime else None,

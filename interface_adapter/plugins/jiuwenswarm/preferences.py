@@ -22,8 +22,9 @@ def preferences():
     config = get_config_raw()
     settings = {key: value for key, value in _legacy(config).items() if key in _FIELDS}
     settings.update(_stored(config))
-    if settings.get("enabled") is None:
-        settings["enabled"] = True
+    for key in ("enabled", "compile_enabled"):
+        if settings.get(key) is None:
+            settings[key] = True
     return settings
 
 
@@ -39,7 +40,7 @@ def require_enabled() -> None:
 
 def update_preference(key, value):
     """Save one setting atomically, importing legacy preferences on first write."""
-    if key not in _FIELDS:
+    if key not in ("enabled", "compile_enabled"):
         raise ValueError(f"Unknown Computer Use preference: {key}")
 
     def update(config):

@@ -18,6 +18,14 @@ from .sdk import sdk_module
 EXECUTE = "cua_repl"
 RESET = "computer_use_reset"
 
+# This host embeds the SDK directly and has no MCP resource browser.
+_COMPILE_HINT = """Use published methods on computer.app(stable_app_id) with the user's inputs.
+Find published methods by app name or stable ID.
+    from computer_use.compile import ExperienceLibrary
+    print(ExperienceLibrary().mentioned(app_name))
+To save or revise a procedure on request, call computer.document("compile") and follow the guide in cua_repl.
+"""
+
 
 def convert_result(result, name=EXECUTE) -> ToolOutput:
     extracted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
@@ -34,7 +42,7 @@ def _valid_title(title):
     return isinstance(title, str) and 0 < len(title) <= 200 and bool(title.strip())
 
 
-def _card(owner, name):
+def _card(owner, name, *, compile_enabled=True):
     guide = sdk_module("computer_use_mcp.instructions")
     if name == RESET:
         return ToolCard(
@@ -49,7 +57,7 @@ def _card(owner, name):
     return ToolCard(
         id=f"{owner}.{name}",
         name=name,
-        description=guide.DESCRIPTION.replace(guide.EXPERIENCE_HINT, ""),
+        description=guide.DESCRIPTION.replace(guide.EXPERIENCE_HINT, _COMPILE_HINT if compile_enabled else ""),
         input_params={
             "type": "object",
             "properties": {
@@ -82,7 +90,7 @@ class ResetTool(Tool):
 
 class CuaReplTool(Tool):
     def __init__(self, runtime, owner: str, *, pause_on_user_input=False):
-        super().__init__(_card(owner, EXECUTE))
+        super().__init__(_card(owner, EXECUTE, compile_enabled=runtime.compile_enabled))
         self.runtime = runtime
         self.probe = build_default_user_activity_probe() if pause_on_user_input else None
         self.last_input = (0, 0)

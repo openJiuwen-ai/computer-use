@@ -156,9 +156,9 @@ def backend_reason():
         return "backend_invalid"
 
 
-def worker_environment(runtime=None):
+def worker_environment(runtime=None, *, compile_enabled=True):
     """Keep the assembled SDK importable when a fresh desktop worker starts."""
-    result = {"COMPUTER_USE_EXPERIENCE_DISABLED": "1"}
+    result = {"COMPUTER_USE_EXPERIENCE_DISABLED": "0" if compile_enabled else "1"}
     runtime = runtime or _runtime_path(ROOT)
     if runtime is not None:
         result["WORKSWARM_EXTENSION_RUNTIME_PATH"] = str(runtime)
