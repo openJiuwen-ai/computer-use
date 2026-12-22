@@ -41,8 +41,8 @@ On desktop, for precise alignment before releasing, retain an App and read its w
 App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
 The tool automatically presents the move, image and sampled native state even when the result
 is assigned to a variable. End the call so the model can inspect that image before deciding the
-next move or release. A known-endpoint App.drag/Computer.drag remains appropriate;
-App input never silently becomes global input.
+next move or release. A known-endpoint App.drag/Computer.drag remains appropriate.
+App.begin_drag keeps the held gesture window-directed.
 
 """ + EXPERIENCE_HINT + """
 
@@ -100,8 +100,8 @@ class Computer:
     def document(topic: Literal["compile"]) -> str: ...
     # Automatically prints the list of application IDs, names and running states.
     def list_apps(self) -> list[AppInfo]: ...
-    # On macOS, automatically prints visible-window metadata across exact display-name matches
-    # or for a unique declared app alias.
+    # On macOS and Windows, automatically prints visible-window metadata across exact display-name matches.
+    # macOS also accepts a unique declared app alias.
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
 
     # Select by application reference or name/path/bundle selector; first App.read may launch an installed app.
@@ -126,7 +126,8 @@ class Computer:
     def point(self, at: Point) -> Target: ...
 
     # For click/scroll, pass either at or target. An Element supplies its center.
-    # On macOS and Windows, clicking an App image point or Element brings its window forward as needed in the same call.
+    # On macOS and Windows, Computer.click on an App image point or Element brings its window forward
+    # as needed in the same call.
     # A desktop image point clicks what is on screen there. Use point() for screenshot pixels.
     # Current macOS, Windows and X11/XTEST drivers take bare tuples in native screen coordinates.
     def click(
@@ -199,7 +200,7 @@ class App:
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # macOS/Windows: request normal close of this window; does not choose save/discard.
     def close_window(self, window: int) -> ActionResult: ...
-    # On macOS, request a window in the background for a running app that has none.
+    # On macOS request a window. On Windows restore the bound instance's hidden or minimized window.
     def reopen(self) -> ActionResult: ...
 
     # Element refs belong to this App and stay bound across reads.
@@ -225,7 +226,7 @@ class App:
     ) -> Observation: ...
 
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
-    # force_pointer=True requests a window-directed mouse sequence on macOS.
+    # force_pointer=True requests a window-directed mouse sequence on macOS and Windows.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
         window: int | None = None, force_pointer: bool = False
@@ -234,8 +235,10 @@ class App:
         self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None
     ) -> ActionResult: ...
     # Scoped drag endpoints must lie in the same captured member window.
-    # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
-    def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    # macOS and Windows accept Element and image endpoints in either order. Verify the widget moved.
+    def drag(
+        self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
+    ) -> ActionResult: ...
     def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # Capable macOS/Windows/X11 drivers: window-directed held input; never a global fallback.
     # Directed events do not change system-wide pressed-button state.
@@ -400,16 +403,20 @@ Each window/page has its own accessibility coverage. Unknown or incomplete AX do
 not rule out image input, and a failed route does not rule out other methods.
 For "Blocked by: w", use window=w to address the blocking window.
 
-On macOS, App and Element use background input. For foreground mouse input, use
-computer.click(target=p) when the driver supports that point's route. If window-bound
-global clicking is reported unsupported, read the desktop and use computer.point for
-a visible location; do not reinterpret App pixels as native screen coordinates.
-Direct keyboard input goes to the current OS focus. The host controls whether global input is available.
-Windows/Linux ordinary object operations may use global input; App.begin_drag and its
-gesture operations remain window-directed and never fall back to global input.
-On Windows, ordinary clicks prefer eligible foreground mouse input when global input
-is allowed. The SDK can activate the target and scroll an offscreen element into view
-within the same call. Use the returned screenshot to continue.
+On macOS and Windows, App and Element prefer background input. Object clicks, scrolling,
+typing, paste, keys and App drags never automatically switch to global input, including
+during preparation or cleanup. Check the receipt and observed state before deciding
+whether to explicitly call a Computer method. Do not replay possible or partial input.
+computer.click(target=p) accepts a retained element or App image point and may bring
+that window forward. If unsupported, use computer.point on the desktop.
+Do not reinterpret App pixels as native screen coordinates.
+On Windows, App keyboard input uses the selected window's own receiver. An Element
+addresses its bound control. Some shortcuts need the system keyboard. Direct Computer
+keyboard input goes to the current OS focus. Windows App/Element paste temporarily
+publishes text and restores the clipboard only while it still owns the payload.
+Other applications can change focus themselves. Verify effects on the original target.
+Linux object operations may use global input. App.begin_drag and its gesture operations
+stay window-directed. The host controls whether global input is available.
 On all platforms, pass the exact English key shown in Actions or Secondary Actions
 to that element, e.g. element.perform_action("Delete"). For more keys, call
 `observation.read_details(element=n)` to display the captured actions automatically.
@@ -549,9 +556,8 @@ Use `release()` when finished. The driver also releases on the absolute timeout,
 session disconnect; a handle that expired cannot be resumed. Unsupported drivers reject held drags
 before pressing the button. Ordinary `drag(start, end)` remains a complete press/move/release.
 
-The tool result "Execution stopped by the user (Esc)." means that the user
-explicitly asked you to stop operating the computer. End the current desktop
-task. Do not retry or make another desktop call, including to verify progress.
+If the user explicitly asks you to stop operating the computer, end the current
+desktop task. Do not retry or make another desktop call, including to verify progress.
 Do not continue the task through another tool or agent. Report the stop and any
 confirmed progress to the caller. Resume only if the user explicitly asks.
 
@@ -620,19 +626,22 @@ vN; prefer that AX reference.
 
 ## Using the API
 
-Reuse known bindings and stay within the task's read scope. On macOS, choose windows
-by title, or app_is_foreground when requested. stop_reasons marks an incomplete
-catalogue. Missing metadata and unlisted hidden windows do not establish absence. On Windows, a title-bound App
+Reuse known bindings and stay within the task's read scope. On macOS and Windows, resolve an
+unknown named window or same-name instance with list_windows before reading its body.
+Choose by title, or app_is_foreground when requested, then select row.app_id and use
+window=row.window_ref. stop_reasons marks an incomplete catalogue. Missing metadata
+and unlisted hidden windows do not establish absence. On Windows, a title-bound App
 continues to read only its bound window; separate confirmation windows need their own
 task-authorized scope. window_lifecycle="closed" confirms closure.
-On Windows, do not call computer.list_windows: that catalogue API is macOS-only.
-Use the window references in App reads and action feedback; select window=ref
+Older Windows drivers may lack the catalogue. Window references in App reads
+and action feedback also work. Select window=ref
 when the App reports multiple windows without a unique current window.
 
-type_text accepts a single line. Use paste for multiline text, tabs, or literal text
-where paste behavior fits; it inserts at the current selection. Windows Computer.paste
-leaves its clipboard payload in place: confirm the effect before publishing another.
+Windows type_text also accepts line breaks as Return characters. Use paste for literal
+multiline content or tabs where paste behavior fits. It inserts at the current selection.
+Windows Computer.paste leaves its clipboard payload in place. Check the effect before publishing another.
 Keys include 'super+a', 'Return', 'Escape'; modifiers are super, ctrl, alt, shift.
+Windows accepts Enter, Esc, Del, Ins, Win and case-insensitive chords such as Ctrl+Shift+N.
 On macOS, '+' and '?' can be final keys, such as 'super++'. Click toggles only when the
 observed state differs from the requested state. Use app.read(menu_path=['Edit'], window=ref)
 with exact visible menu titles. Choose an enabled item and use

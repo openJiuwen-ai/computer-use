@@ -116,7 +116,7 @@ fn line_ranges(value: &Value) -> bool {
     if !record(value, &["source", "requestedUnit", "unitSupport", "anchor", "ranges", "state",
         "documentEndReached", "detail", "anchorStatus"])
         || !matches!(string(value, "source"), Some("IUIAutomation.TextPattern.TextUnit.Line"
-            | "IUIAutomation.TextChildPattern.TextRange.TextUnit.Line"
+            | "IUIAutomation.TextChildPattern.TextRange.TextUnit.Line" | "Win32.Edit.EM_LINEINDEX"
             | "System.Windows.Automation.TextPattern; exact HWND/runtime read-only supplement.TextUnit.Line"))
         || string(value, "requestedUnit") != Some("Line")
         || string(value, "unitSupport") != Some("unconfirmed")

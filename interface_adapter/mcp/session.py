@@ -15,7 +15,7 @@ from computer_use.native.preview import is_preview_event
 from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
-from .output import USER_STOP_NOTICE, OutputBuffer, is_output
+from .output import OutputBuffer, is_output
 from .worker_lifecycle import EXIT_SETTLE_SECONDS, READY_ENV, WorkerLifecycle, WorkerStartupFailure
 from .worker_transport import (
     FRAMED_PROTOCOL,
@@ -56,7 +56,7 @@ def _exec_timeout_ms() -> int:
 class ExecutionSession:
     def __init__(
         self, timeout_ms=None, on_preview=None, demo_foreground=False, *,
-        allow_global_input=True, banner=None, worker_env=None, worker_script=None
+        allow_global_input=True, worker_env=None, worker_script=None
     ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
@@ -67,7 +67,6 @@ class ExecutionSession:
             raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
         self.demo_foreground = demo_foreground
-        self._banner = banner
         self._worker_env = dict(worker_env or {})
         self._worker_script = worker_script
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
@@ -174,8 +173,6 @@ class ExecutionSession:
             return completed(execution_error("Another call is running. This call's code execution: not started."))
         if signal is not None and signal.is_set():
             return completed(execution_error("Call cancelled before execution."))
-        if self._banner is not None:
-            self._banner.start()
         self._starting = True
         generation = self._generation
         starting = self._track(self._start())
@@ -281,7 +278,6 @@ class ExecutionSession:
             timer=None,
             cancel=None,
             sent=False,
-            userStopped=False,
             waitAllowance=60.0,
             deadline=loop.time() + self.timeout_ms / 1000,
         )
@@ -304,9 +300,8 @@ class ExecutionSession:
 
         def account_wait(seconds):
             nonlocal script_deadline, wait_deadline
-            # One bounded allowance per invocation. A sleep cannot impersonate
-            # command progress or extend cleanup after the user presses Esc.
-            if pending["userStopped"] or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+            # One bounded allowance per invocation. A sleep cannot impersonate command progress.
+            if type(seconds) not in (int, float) or not 0 < seconds <= 60:
                 return
             extra = min(seconds, pending["waitAllowance"])
             if extra:
@@ -317,8 +312,6 @@ class ExecutionSession:
 
         def progress(event=None):
             nonlocal script_deadline
-            if pending["userStopped"]:
-                return
             deadline = loop.time() + self.timeout_ms / 1000
             script_deadline = max(deadline, wait_deadline)
             trace = event.get("traceId") if event is not None else None
@@ -337,8 +330,6 @@ class ExecutionSession:
                 _LOG.debug("Worker cleanup or notification did not complete.", exc_info=True)
 
         def cleanup():
-            if self._banner is not None:
-                self._banner.finish(id_)
             if pending["timer"] is not None:
                 pending["timer"].cancel()
             if pending["cancel"] is not None:
@@ -381,24 +372,6 @@ class ExecutionSession:
             await asyncio.shield(self.reset("Call cancelled."))
             raise
 
-    def _stop_by_user(self, execution_id):
-        pending = self._pending
-        if self._resetting is not None or pending is None:
-            return
-        if pending["id"] != execution_id or pending["userStopped"]:
-            return
-        pending["userStopped"] = True
-        if self._banner is not None:
-            self._banner.reset()
-        pending["timer"].cancel()
-        loop = asyncio.get_running_loop()
-        pending["deadline"] = loop.time() + CLEANUP_TIMEOUT_SECONDS
-        pending["timer"] = loop.call_at(pending["deadline"], self.reset, "Worker did not settle after Esc.")
-        try:
-            write_message(self._writer, {"cancelExecutionId": execution_id})
-        except (OSError, RuntimeError):
-            self.reset("Lost worker connection while stopping execution.")
-
     def configure_preview(self, output):
         if self._writer is not None and not self._writer.is_closing():
             try:
@@ -432,7 +405,11 @@ class ExecutionSession:
             **{READY_ENV: "1", PIPELINE_TAG_ENV: "1"},
         )
         if os.name == "nt":
+            from .windows_input import GUARD_ENV, WorkerGuards
             from .windows_worker import WorkerInterpreterOutsideJob, start_windows_worker
+
+            guards = WorkerGuards()
+            env[GUARD_ENV] = "1"
 
             def spawned(child, job, listener):
                 self._child = child
@@ -444,7 +421,10 @@ class ExecutionSession:
                         await job.wait_empty()
                     finally:
                         job.close()
-                        await listener.wait_closed()
+                        try:
+                            await guards.close()
+                        finally:
+                            await listener.wait_closed()
 
                 self._exited = self._track(exited())
 
@@ -470,7 +450,7 @@ class ExecutionSession:
                 )
                 raise WorkerStartupFailure(worker.failure(detail)) from None
 
-            self._track(self._receive(child, self._reader, worker))
+            self._track(self._receive(child, self._reader, worker, guards))
             await self._wait_ready(worker)
             return
         parent_value, child_socket = socket.socketpair()
@@ -529,7 +509,7 @@ class ExecutionSession:
         if not ready and worker.generation == self._generation:
             raise WorkerStartupFailure(worker.failure())
 
-    async def _receive(self, child, reader, worker):
+    async def _receive(self, child, reader, worker, guards=None):
         pipeline_lines = {}
         error = None
         try:
@@ -551,6 +531,9 @@ class ExecutionSession:
                     raise ValueError("Execution process returned invalid output.")
                 if message.get("ready") is True:
                     worker.mark_ready()
+                elif guards is not None and ("reserveInputGuard" in message or "releaseInputGuard" in message):
+                    writer = self._writer
+                    guards.handle(message, lambda response, stream=writer: write_message(stream, response))
                 elif "previewTarget" in message:
                     target = message["previewTarget"]
                     if target is None or isinstance(target, str):
@@ -575,11 +558,6 @@ class ExecutionSession:
                                 pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":
                                 pending["experienceCalls"][event["index"]] = event["call"]
-                            elif (
-                                kind == "sdk_operation_start" and self._banner is not None
-                                and not pending["userStopped"]
-                            ):
-                                self._banner.show(pending["id"], self._stop_by_user)
                 elif "pinRead" in message:
                     pending = self._pending
                     if pending is not None and message.get("executionId") == pending["id"]:
@@ -668,9 +646,6 @@ class ExecutionSession:
             if not pending["future"].done():
                 pending["future"].set_result(result)
             return
-        if pending["userStopped"]:
-            result["content"].insert(0, {"type": "text", "text": USER_STOP_NOTICE})
-            result["isError"] = True
         duration = (asyncio.get_running_loop().time() - pending["startedAt"]) * 1000
         self._journal.record(
             dict(
@@ -695,8 +670,6 @@ class ExecutionSession:
             "completion": completion,
             "receipts": list(pending["receipts"]),
         }
-        if pending["userStopped"]:
-            self._last_progress["stopReason"] = "user_stopped"
         if result.get("isError"):
             self._last_progress["isError"] = True
         if "failure" in worker_meta:
@@ -732,8 +705,6 @@ class ExecutionSession:
     def reset(self, reason="Execution reset requested."):
         if self._resetting is not None:
             return asyncio.shield(self._resetting)
-        if self._banner is not None:
-            self._banner.reset()
         # Once code was sent, resetting Python state cannot prove how far that
         # code ran. Keep that execution fact alongside any streamed receipts.
         pending = self._pending
@@ -827,9 +798,7 @@ class ExecutionSession:
             )
             if self._pending is not None:
                 metadata = {}
-                content = self._pending["output"].final_content(
-                    diagnostic, metadata=metadata, stopped=self._pending["userStopped"]
-                )
+                content = self._pending["output"].final_content(diagnostic, metadata=metadata)
                 result = {"content": content, "isError": True, "_meta": {"computer-use": metadata}}
             else:
                 result = execution_error(diagnostic)

@@ -10,14 +10,17 @@ namespace ComputerUse.Windows
     {
         internal object Native;
         internal string Role, Label;
-        internal string ClickMetadataUnavailable;
+        internal string ActionUnavailable;
+        internal bool NoMenuSurface;
         internal string TextValue;
         internal bool TextValueKnown;
         internal bool? Enabled, Replaceable;
         internal bool? CollapsedExpansion;
+        internal bool? Expanded;
         internal bool ActionsComplete;
         internal string[] Actions = new string[0];
         internal NativeExactActionEvidence ExactAction;
         internal NativeSelectionInsertOffer SelectionReplacement;
+        internal Action<NativeWriteOperation, Request, Dictionary<string, object>> DispatchMenu;
     }
 }

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import weakref
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -57,7 +56,6 @@ class ReplRuntime:
         self.session = session
         self.scope = None
         self.preview = None
-        self._banner = None
         self.call_lock = asyncio.Lock()
         self.close_task = None
         self.closing = False
@@ -71,13 +69,9 @@ class ReplRuntime:
                 if self.session is None:
                     session = sdk_module("computer_use_mcp.session")
 
-                    if sys.platform == "win32":
-                        banner = sdk_module("computer_use_mcp.windows_banner")
-                        self._banner = banner.WindowsExecutionBanner(banner.DEFAULT_AGENT_DISPLAY_NAME)
                     runtime = await asyncio.to_thread(_runtime_path, ROOT)
                     environment = await asyncio.to_thread(worker_environment, runtime)
                     self.session = session.ExecutionSession(
-                        banner=self._banner,
                         worker_env=environment,
                         worker_script=str(runtime / "worker.py") if runtime else None,
                     )
@@ -107,8 +101,6 @@ class ReplRuntime:
                         _LOG.warning("Application activity cleanup was not confirmed")
             finally:
                 self.scope = None
-                if self._banner is not None:
-                    self._banner.reset()
                 await self._stop_preview()
 
     async def _stop_preview(self):
@@ -144,12 +136,6 @@ class ReplRuntime:
         except Exception as error:
             self.cleanup_error = str(error) or type(error).__name__
             raise RuntimeError("Native cleanup is unconfirmed: " + self.cleanup_error) from error
-        finally:
-            if self._banner is not None:
-                try:
-                    await self._banner.close()
-                except (OSError, RuntimeError, ValueError):
-                    _LOG.exception("Could not close the desktop progress banner")
 
     @staticmethod
     def _observe_cleanup(task):

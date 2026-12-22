@@ -389,6 +389,8 @@ def build_windows(root=None):
         "WPF/WindowsBase.dll",
         "WPF/UIAutomationClient.dll",
         "WPF/UIAutomationTypes.dll",
+        "WPF/UIAutomationProvider.dll",
+        "WPF/UIAutomationClientsideProviders.dll",
     )
     arguments = [
         "/nologo",

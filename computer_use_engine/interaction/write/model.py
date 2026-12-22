@@ -23,6 +23,7 @@ from computer_use.native.contracts import (
 )
 
 if TYPE_CHECKING:
+    import asyncio
     from typing import Any
 
     from computer_use.interaction.records import ElementPath as LookupPath
@@ -162,10 +163,18 @@ class AttemptView:
     click_refresh: ClickRefresh | None = None
     failed_steps: Mapping[RouteKey, int] = field(default_factory=dict)
     preparation_pairs: frozenset[ReceiverPair] = frozenset()
-    refreshed_click_routes: frozenset[RouteKey] = frozenset()
+    refreshed_routes: frozenset[RouteKey] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "failed_steps", MappingProxyType(dict(self.failed_steps)))
+
+
+@dataclass
+class Inspections:
+    """Scopes already queried in this operation, including failed queries."""
+
+    original: bool = False
+    selected: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,6 +190,8 @@ class ResolutionInput:
     bound: BoundWrite
     history: AttemptView
     memory: ResolutionMemory
+    minimum: bool = False
+    inspections: Inspections = field(default_factory=Inspections)
 
 
 @dataclass(frozen=True)
@@ -302,9 +313,11 @@ class AttemptOutcome:
         command: Executed command, absent for immediate completion.
         step: Native dispatch, preparation, confirmation, and cleanup receipt.
         completed: Completed public receipt, used when empty input needs no native unit.
+        interruption: Host cancellation to propagate immediately after recording the terminal step.
     """
 
     resolved: ResolvedWrite
     command: UnitCommand | None = None
     step: StepResult | None = None
     completed: Mapping[str, Any] | None = None
+    interruption: asyncio.CancelledError | None = None

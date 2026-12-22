@@ -24,20 +24,21 @@ def refuse_unavailable_route(options: RouteOptions) -> NoReturn:
     facts, intent = request.facts, request.intent
     candidates = options.eligible.candidates
     if any(
-        stage_admission(primitive).available
+        stage_admission(primitive, facts).available
         and global_input_denied(
             UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver),
-            request.policy,
-            facts.platform,
+            request,
         )
         for primitive in candidates
     ):
-        code, detail = global_input_failure(request.policy, facts.platform)
+        code, detail = global_input_failure(request)
         refuse(code, facts, detail)
     if any(
-        stage_admission(primitive).preparation
+        stage_admission(primitive, facts).preparation
         and not preparation_pair_available(
-            UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver), request.history
+            UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver),
+            request.history,
+            facts,
         )
         for primitive in candidates
     ):
@@ -66,18 +67,10 @@ def refuse_unavailable_route(options: RouteOptions) -> NoReturn:
             facts,
             facts.unavailable_reason,
         )
-    matches_binding = (
-        True
-        if (
-            facts.platform == "windows"
-            and intent.kind == "scroll"
-            and isinstance(facts.binding, Binding)
-            and facts.binding.node is not None
-            and not any(p.unit == "native_scroll" and p.supported == Knowledge.YES for p in facts.primitives)
-        )
-        else False
-    )
-    if matches_binding:
+    element = isinstance(facts.binding, Binding) and facts.binding.node is not None
+    if intent.kind == "scroll" and element and not any(
+        p.unit == "native_scroll" and p.supported == Knowledge.YES for p in facts.primitives
+    ):
         refuse(
             "input_unavailable",
             facts,

@@ -999,6 +999,12 @@ class Runtime:
         run["phase"] = "draining"
         if run["cancellation"].cancelled.is_set():
             await self.executor.drain(run["cancellation"])
+            cancellation = run["cancellation"]
+            interrupted, cancellation.interrupted_input = cancellation.interrupted_input, None
+            if interrupted is not None and (
+                error is None or isinstance(error, (_ExecutionCancelled, asyncio.CancelledError))
+            ):
+                error = interrupted
         if run["pending"]:
             if error is None:
                 error: BaseException | None = RuntimeError(
@@ -1072,9 +1078,7 @@ class Runtime:
                     reason = "no next item."
                 message = (type(error).__name__ + ": " + reason)[:limit] + hints
             result["isError"] = True
-        result["content"] = output.final_content(
-            message, metadata=result["_meta"]["computer-use"], stopped=run["cancellation"].cancelled.is_set()
-        )
+        result["content"] = output.final_content(message, metadata=result["_meta"]["computer-use"])
         if error is None and not result["content"]:
             result["content"].append({"type": "text", "text": "Completed (no output)."})
         completed = self.executor.take_activity_reports()
@@ -1343,6 +1347,12 @@ async def main(argv=None):
     reader, writer = await worker_connection()
 
     messages = WorkerMessageWriter(writer, protocol=protocol, canonical_pipeline=canonical_pipeline)
+    guard_client = None
+    if os.name == "nt":
+        from .windows_input import GUARD_ENV, GuardClient
+
+        if os.environ.pop(GUARD_ENV, None) == "1":
+            guard_client = GuardClient(messages.send)
     if not args.allow_global_input:
         disable_global_input_for_process()
     runtime = Runtime(
@@ -1366,12 +1376,15 @@ async def main(argv=None):
         loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(stop()))
     except RuntimeError:
         pass
-    current = execution_id = cancellation = None
+    current = None
     try:
         while True:
             message = await read_message(reader, protocol=protocol)
             if message is None:
                 break
+            if guard_client is not None and "inputGuard" in message:
+                guard_client.receive(message)
+                continue
             if "previewOutput" in message:
                 if runtime.executor.preview_targets is not None:
                     try:
@@ -1379,15 +1392,15 @@ async def main(argv=None):
                     except Exception:  # noqa: BLE001 - the preview producer cannot cancel the active script
                         _LOG.debug("Window preview producer configuration failed.", exc_info=True)
                 continue
-            if "cancelExecutionId" in message:
-                if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
-                    cancellation.cancel()
-                continue
             if current is not None and not current.done():
                 raise RuntimeError("Worker received concurrent executions")
-            execution_id = message["executionId"]
-            cancellation = ExecutionCancellation()
-            current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
+            if guard_client is None:
+                current = asyncio.create_task(runtime.execute(message))
+            else:
+                from computer_use.windows_guard import _supervised_drivers
+
+                with _supervised_drivers(guard_client.reserve):
+                    current = asyncio.create_task(runtime.execute(message))
         if current is not None and not current.done():
             current.cancel()
     finally:

@@ -77,6 +77,7 @@ namespace ComputerUse.Windows
             else
             {
                 var current = (UIA.IUIAutomationScrollPattern)raw;
+                state.HasPattern = true;
                 bool horizontal = direction == "left" || direction == "right";
                 NativeScrollPatternObservation.Read(
                     state, needsPosition,

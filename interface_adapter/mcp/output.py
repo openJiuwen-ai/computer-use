@@ -30,8 +30,6 @@ from computer_use.session.observation_data import observation_data
 
 from .baseline_store import DeliveredBaselineStore
 
-USER_STOP_NOTICE = "Execution stopped by the user (Esc)."
-
 
 @dataclass
 class OutputReservation:
@@ -134,11 +132,9 @@ class OutputBuffer:
     def reclaim_stdout_for_diagnostic(self, message, reserved):
         """Make room on failure by shortening printed text, without changing receipts or images."""
         tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
-        if not self._stdout or tail is None:
+        if not self._stdout or tail is None or message is None:
             return
-        suffix = "\n\n[Printed text shortened to show the stop notice.]"
-        if message is not None:
-            suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
+        suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
         text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
         bytes_short = self._bytes + self.encoded_size(suffix) - 2 + reserved.bytes - self.BYTE_LIMIT
         cuts = {}
@@ -239,10 +235,9 @@ class OutputBuffer:
             raise RuntimeError(self.LIMIT_ERROR)
         return output.content
 
-    def final_content(self, diagnostic=None, *, metadata=None, stopped=False):
+    def final_content(self, diagnostic=None, *, metadata=None):
         """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
-        # The supervisor prepends this notice even when every read was explicitly printed.
-        reserved = self.cost({"type": "text", "text": USER_STOP_NOTICE}) if stopped else OutputReservation()
+        reserved = OutputReservation()
         if self._slots is not None:
             content = self._fit_reads(diagnostic, reserved)
             if content is not None:

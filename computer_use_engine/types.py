@@ -196,12 +196,34 @@ class ActualInputImpact(Protocol):
     coverage: Literal["complete", "partial"]
     effects: tuple[InputEffect, ...]
     foreground_changed: ImpactKnowledge
+    desktop_changes: Mapping[str, ImpactKnowledge] | None
     clipboard_restoration: Literal["notUsed", "restored", "ownershipLost", "failed", "unknown"]
     # unavailable includes platforms which do not report this mechanism yet.
     foreground_restoration: Literal[
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Optional on older drivers. Windows dispatch evidence lists only
+    # state and timing facts, never text or clipboard contents.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
+
+
+class InputProgress(Protocol):
+    """Transport lower bounds. Acknowledgement alone does not verify an edit."""
+
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: Literal[
+        "userTakeover", "recipientChanged", "cancelled", "deadline",
+        "transport", "observation", "unavailable", "cleanup",
+    ] | None
+    held: tuple[Literal["key"], ...]
 
 
 class InputAttempt(Protocol):
@@ -214,11 +236,15 @@ class InputAttempt(Protocol):
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
+    mechanism_family: str | None
+    input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 
 class ActionImpact(Protocol):
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 
 class TextPage(Protocol):

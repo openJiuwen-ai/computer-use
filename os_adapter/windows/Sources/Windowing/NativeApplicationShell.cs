@@ -289,7 +289,9 @@ namespace ComputerUse.Windows
                 view = ((dynamic)desktop).Document;
                 broker = ((dynamic)view).Application;
                 sending();
-                ((dynamic)broker).ShellExecute(target, "", "", "open", 1);
+                // The target may ignore SW_SHOWNOACTIVATE. Record actual
+                // foreground changes separately from the Shell request.
+                ((dynamic)broker).ShellExecute(target, "", "", "open", 4);
             }
             finally
             {

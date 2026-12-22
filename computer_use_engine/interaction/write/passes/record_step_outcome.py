@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from computer_use.interaction.write.model import AttemptOutcome
-from computer_use.interaction.write.progress import failure
+from computer_use.interaction.write.progress import accepted_prefix, failure
 from computer_use.native.contracts import Cleanup, Dispatch
 from computer_use.pipeline import Contract, Effect, Pass
 
@@ -72,6 +72,22 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
         control.with_branch(cast("UnitCommand", outcome.command).primitive.unit).emit(
             "native_receipt", frozenset({Effect.RESOURCE}), cleanup=step.cleanup.value, dispatch=step.dispatch.value
         )
+        minimum_effect = (
+            "partial" if accepted_prefix(step) else "possible" if state.native_mutation_possible else "none"
+        )
+        if outcome.interruption is not None:
+            if step.cleanup != Cleanup.COMPLETE or step.dispatch == Dispatch.UNKNOWN:
+                native.calls.retired = True
+            outcome.interruption.input_failure = failure(
+                "cancelled",
+                outcome.resolved.target.facts.target_label,
+                "Preparation interrupted before input." if outcome.command.prepare else
+                "Input interrupted. Check the target before sending more input.",
+                state.dispatched,
+                state.preparation,
+                minimum_effect=minimum_effect,
+            )
+            raise outcome.interruption
         if step.cleanup != Cleanup.COMPLETE:
             native.calls.retired = True
             detail = step.detail if step.error_code is not None else ""
@@ -81,7 +97,7 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
                 detail or "Native input cleanup was not confirmed",
                 state.dispatched,
                 state.preparation,
-                minimum_effect="possible" if state.native_mutation_possible else "none",
+                minimum_effect=minimum_effect,
             )
         return outcome
 

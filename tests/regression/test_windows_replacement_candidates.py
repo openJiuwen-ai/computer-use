@@ -26,7 +26,8 @@ from computer_use.native.contracts import (
     StepResult,
     UnitCommand,
 )
-from .test_text_input_routes import KEYS, TARGET, RecordingPort, observed
+from .test_text_input_routes import KEYS as KEY_SEQUENCE
+from .test_text_input_routes import TARGET, RecordingPort, observed
 
 
 @pytest.fixture
@@ -35,9 +36,11 @@ def anyio_backend():
 
 
 SHAPES = ("owned-combo", "date-spinner")
-# Keep the unit currently emitted by the Windows ValuePattern adapter. The
-# regression is public preference/history handling, not setter reclassification.
-VALUE = Primitive("value", "native_text_edit", Channel.OBJECT, Knowledge.YES, Knowledge.YES)
+# Older Windows drivers labeled ValuePattern setters as native text edits.
+# Preserve selection and recovery for their existing contracts.
+VALUE = Primitive("value", "native_text_edit", Channel.OBJECT, Knowledge.YES, Knowledge.YES,
+                  global_input=Knowledge.NO)
+KEYS = replace(KEY_SEQUENCE, global_input=Knowledge.NO)
 COLD_KEYS = replace(KEYS, readiness=Knowledge.NO, pending=("receiver",))
 
 
@@ -91,20 +94,19 @@ def test_contextual_preference_does_not_remove_declared_setter_candidates(shape)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("shape", SHAPES)
-async def test_unused_setter_survives_both_keyboard_preparation_refusals(shape):
+async def test_unused_setter_survives_background_keyboard_preparation_refusal(shape):
     cold = contextual(shape, VALUE, COLD_KEYS)
     port = RecordingPort(
-        [cold, cold, cold],
+        [cold, cold],
         [
             unavailable_preparation("background preparation unavailable"),
-            unavailable_preparation("foreground preparation unavailable"),
             sent(),
         ],
     )
 
     assert (await run(port, shape))["status"] == "dispatched"
-    assert signature(port, shape) == [("keys", True, False), ("keys", True, True), ("value", False, False)]
-    assert port.inspections == 3
+    assert signature(port, shape) == [("keys", True, False), ("value", False, False)]
+    assert port.inspections == 2
 
 
 @pytest.mark.anyio
@@ -141,7 +143,7 @@ async def test_undispatched_keyboard_route_refusal_keeps_unused_setter(shape):
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-@pytest.mark.parametrize("reason", ("route-unavailable", "geometry", "unsupported", "preparation-budget"))
+@pytest.mark.parametrize("reason", ("route-unavailable", "geometry", "unsupported", "prepared"))
 def test_ineligible_keyboard_cannot_erase_independent_setter(shape, reason):
     keys = COLD_KEYS
     attempts = Attempts()
@@ -152,10 +154,23 @@ def test_ineligible_keyboard_cannot_erase_independent_setter(shape, reason):
     elif reason == "unsupported":
         keys = replace(keys, supported=Knowledge.NO)
     else:
-        attempts.preparation_pairs.update(((Actuator("editor-a"), None), (Actuator("editor-b"), None)))
+        attempts.prepared.add((route_key(UnitCommand(keys, TARGET, intent(shape))), False))
 
     command = choose(contextual(shape, VALUE, keys), intent(shape), HostPolicy(), attempts)
     assert command.primitive == VALUE and not command.prepare and not command.foreground
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unrelated_preparation_history_does_not_retire_the_original_windows_editor(shape):
+    attempts = Attempts()
+    attempts.preparation_pairs.update(((Actuator("editor-a"), None), (Actuator("editor-b"), None)))
+    available = contextual(shape, VALUE, COLD_KEYS)
+    requested = intent(shape)
+    first = choose(available, requested, HostPolicy(), attempts)
+    assert first.primitive.id == "keys" and first.prepare and not first.foreground
+    attempts.prepared.add((route_key(first), False))
+    remaining = choose(available, requested, HostPolicy(), attempts)
+    assert remaining.primitive == VALUE and not remaining.prepare and not remaining.foreground
 
 
 @pytest.mark.parametrize(

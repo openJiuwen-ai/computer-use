@@ -195,6 +195,16 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
         path.write_bytes(b"test binary")
     archive = tmp_path / (artifacts.artifact_name(checkout, target) + ".zip")
     artifacts.write_archive(checkout, target, files, archive, source_commit="test-commit")
+    cloud = runpy.run_path(str(ROOT / "scripts/cloud_build/backend_artifact.py"))
+    receipt = artifacts.inspect_archive(archive, root=checkout, target=target)
+    cloud["_payload_files"](receipt, target)
+    del receipt["files"]["os_adapter/windows/.build/Interop.NativeUIA.dll"]
+    with pytest.raises(ValueError, match="Unexpected backend files"):
+        cloud["_payload_files"](receipt, target)
+    incomplete = tmp_path / "missing-interop.zip"
+    with pytest.raises(ValueError, match="UIA interop"):
+        artifacts.write_archive(checkout, target, files[:-1], incomplete, source_commit="test")
+        artifacts.inspect_archive(incomplete, root=checkout, target=target)
     engine_archive(checkout, tmp_path, target, "cp311")
     stages = []
 

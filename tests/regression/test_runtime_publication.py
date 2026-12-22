@@ -99,6 +99,30 @@ def test_windows_installed_driver_prefers_verified_bundle(
     assert materialized.exists() is not use_bundle
 
 
+def test_windows_bundled_driver_checks_compatibility_and_payload(tmp_path, runtime, monkeypatch):
+    assets = tmp_path / "installed/computer_use/_resources"
+    build = Path("os_adapter/windows/.build")
+    (assets / build).mkdir(parents=True)
+    monkeypatch.setattr(paths, "sys", SimpleNamespace(platform="win32"))
+    files = {}
+    for name in paths._WINDOWS_FILES:
+        data = name.encode()
+        (assets / build / name).write_bytes(data)
+        files[(build / name).as_posix()] = {"sha256": hashlib.sha256(data).hexdigest(), "mode": 0o644}
+    metadata = {"format": 1, "target": "windows-x86_64", "protocol": NATIVE_PROTOCOL_VERSION, "files": files}
+    manifest = assets / "backend.json"
+    manifest.write_text(json.dumps(metadata))
+    root = assets.resolve()
+    driver = root / build / paths._WINDOWS_DRIVER
+    assert paths._windows_bundled_driver(assets) == driver
+    for incompatible in ({"format": 9}, {"protocol": "future"}, {"target": "windows-aarch64"}):
+        manifest.write_text(json.dumps({**metadata, **incompatible}))
+        assert paths._windows_bundled_driver(assets) is None
+    files[(build / "unrecognized.dll").as_posix()] = {}
+    manifest.write_text(json.dumps(metadata))
+    assert paths._windows_bundled_driver(assets) is None
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="NTFS directory publication with an open child")
 def test_publishes_same_stage_after_open_driver_is_released(runtime, monkeypatch):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)

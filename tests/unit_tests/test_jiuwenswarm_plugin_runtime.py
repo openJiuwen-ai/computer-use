@@ -13,16 +13,14 @@ import pytest
 from interface_adapter.plugins.jiuwenswarm.runtime import ReplRuntime, desktop_lane
 
 
-def test_banner_failure_does_not_block_the_desktop():
+def test_shutdown_reuses_one_cleanup_task():
     async def check():
         session = SimpleNamespace(close=AsyncMock(return_value={}))
         runtime = ReplRuntime(session=session)
-        runtime._banner = SimpleNamespace(close=AsyncMock(side_effect=OSError("banner unavailable")))
         task = runtime.start_close()
         assert task is runtime.start_close()
         await runtime.close()
         session.close.assert_awaited_once()
-        runtime._banner.close.assert_awaited_once()
         assert runtime.cleanup_error is None
         assert desktop_lane().blocker is None
 
@@ -33,11 +31,26 @@ def test_cleanup_failure_is_reported_without_permanently_disabling_other_convers
     async def check():
         session = SimpleNamespace(close=AsyncMock(side_effect=OSError("unconfirmed session cleanup")))
         runtime = ReplRuntime(session=session)
-        runtime._banner = SimpleNamespace(close=AsyncMock(side_effect=OSError("banner unavailable")))
         with pytest.raises(RuntimeError, match="unconfirmed session cleanup"):
             await runtime.close()
         assert runtime.cleanup_error == "unconfirmed session cleanup"
         assert desktop_lane().blocker is None
+
+    asyncio.run(check())
+
+
+def test_plugin_starts_the_sdk_worker_without_a_legacy_banner(monkeypatch):
+    from interface_adapter.plugins.jiuwenswarm import runtime as plugin
+
+    monkeypatch.setattr(plugin, "_runtime_path", lambda root: None)
+
+    async def check():
+        runtime = ReplRuntime()
+        try:
+            result = await runtime.execute("print(6 * 7)")
+            assert not result.isError and "42" in result.content[0].text
+        finally:
+            await runtime.close()
 
     asyncio.run(check())
 

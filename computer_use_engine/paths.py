@@ -162,6 +162,21 @@ def _windows_executables_fit(directory):
     return True
 
 
+def _windows_file_manifest(root):
+    from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
+
+    path = root / "backend.json"
+    if path.resolve(strict=True) != path:
+        return None
+    metadata = json.loads(path.read_bytes())
+    if not isinstance(metadata, dict) or (
+        metadata.get("format"), metadata.get("target"), metadata.get("protocol")
+    ) != (1, "windows-x86_64", NATIVE_PROTOCOL_VERSION):
+        return None
+    files = metadata.get("files")
+    return files if isinstance(files, dict) else None
+
+
 def _windows_bundled_driver(assets, *, app_directory=None):
     """Resolve a co-located driver in a frozen app or a verified wheel."""
     try:
@@ -180,18 +195,8 @@ def _windows_bundled_driver(assets, *, app_directory=None):
             # Installer signing can change the PE hashes recorded by the SDK wheel.
             return directory / _WINDOWS_DRIVER
 
-        from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
-
-        manifest_path = root / "backend.json"
-        if manifest_path.resolve(strict=True) != manifest_path:
-            return None
-        manifest = json.loads(manifest_path.read_bytes())
-        if not isinstance(manifest, dict) or (
-            manifest.get("format"), manifest.get("target"), manifest.get("protocol")
-        ) != (1, "windows-x86_64", NATIVE_PROTOCOL_VERSION):
-            return None
-        files = manifest.get("files")
-        if not isinstance(files, dict) or files.keys() != expected.keys():
+        files = _windows_file_manifest(root)
+        if files is None or files.keys() != expected.keys():
             return None
         for name, path in expected.items():
             with path.open("rb") as stream:
