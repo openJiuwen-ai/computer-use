@@ -27,20 +27,24 @@ def frame_controller(controller):
         _controller.reset(token)
 
 
+def _valid_region(region):
+    if not isinstance(region, tuple) or len(region) != 4:
+        return False
+    if any(type(value) is not int for value in region):
+        return False
+    if any(value < -2147483648 or value > 2147483647 for value in region):
+        return False
+    width, height = region[2], region[3]
+    if width < 1 or height < 1:
+        return False
+    return width <= 32768 and height <= 32768
+
+
 async def watch(controller, *, kind, selector=None, title=None, region=None, fps=60):
     if type(fps) is not int or not 1 <= fps <= 60:
         raise local_failure("fps must be an integer from 1 to 60")
     if region is not None:
-        if (
-            not isinstance(region, tuple)
-            or len(region) != 4
-            or any(type(value) is not int for value in region)
-            or any(value < -2147483648 or value > 2147483647 for value in region)
-            or region[2] < 1
-            or region[3] < 1
-            or region[2] > 32768
-            or region[3] > 32768
-        ):
+        if not _valid_region(region):
             raise local_failure("region must be (x, y, width, height) in pixels")
         kind = "region"
     transport = controller.transport
@@ -59,35 +63,43 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
         params["title"] = title
     if region is not None:
         params["region"] = {"x": region[0], "y": region[1], "width": region[2], "height": region[3]}
+    ring = None
+    stream = None
     try:
         await transport.request("frameStream", params, {"timeoutMs": 15000})
         ring = FrameRing.open(name)
+
+        def stop():
+            current = _active.get(id(controller))
+            if current is not None and current["stream"] is stream:
+                _active.pop(id(controller), None)
+            _stop_native(controller)
+
+        stream = FrameStream(ring, stop)
+        ring = None
+        _active[id(controller)] = {
+            "stream": stream,
+            "kind": kind,
+            "selector": selector,
+            "title": title,
+            "region": region,
+        }
+        return stream
     except Exception:
+        if stream is not None:
+            stream.mark_closed()
+            stream.close_ring()
+        elif ring is not None:
+            ring.close()
         try:
             await transport.request("frameStream", {"action": "stop"}, {"timeoutMs": 5000})
         except Exception:
             logging.getLogger(__name__).debug("frame stream stop after a failed start did not complete", exc_info=True)
         raise
 
-    def stop():
-        current = _active.get(id(controller))
-        if current is not None and current["stream"] is stream:
-            _active.pop(id(controller), None)
-        _stop_native(controller)
-
-    stream = FrameStream(ring, stop)
-    _active[id(controller)] = {
-        "stream": stream,
-        "kind": kind,
-        "selector": selector,
-        "title": title,
-        "region": region,
-    }
-    return stream
-
 
 async def _close_stream(controller, stream):
-    stream._closed = True
+    stream.mark_closed()
     current = _active.get(id(controller))
     if current is not None and current["stream"] is stream:
         _active.pop(id(controller), None)
@@ -96,7 +108,7 @@ async def _close_stream(controller, stream):
     except Exception:
         logging.getLogger(__name__).debug("frame stream stop did not complete", exc_info=True)
     finally:
-        stream._ring.close()
+        stream.close_ring()
 
 
 def _stop_native(controller):
@@ -107,7 +119,9 @@ def _stop_native(controller):
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    executor = controller._executor
+    from computer_use.client.computer import executor_for_controller
+
+    executor = executor_for_controller(controller)
     if loop is not None and getattr(executor, "loop", None) is loop:
         loop.create_task(_halt_native(halt))
         return

@@ -7,11 +7,28 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import dataclass
 
 from computer_use.frames.ring import FrameRing
 
 from computer_use_linux.contracts.protocol import Failure
 from computer_use_linux.system.x11 import X11
+
+
+@dataclass(frozen=True)
+class _CaptureLoop:
+    stop: threading.Event
+    ring: FrameRing
+    desktop: X11
+    kind: str
+    selector: str
+    title: str
+    region: dict | None
+    fps: int
+    size: tuple[int, int]
+    origin: tuple[int, int]
+    window_id: int
+    pid: int
 
 
 class FrameStreamHost:
@@ -64,11 +81,10 @@ class FrameStreamHost:
             origin=origin,
         )
         ring.publish(pixels)
-        thread = threading.Thread(
-            target=self._loop,
-            args=(stop, ring, desktop, kind, selector, title, region, fps, image.size, origin, window_id, pid),
-            daemon=True,
+        capture = _CaptureLoop(
+            stop, ring, desktop, kind, selector, title, region, fps, image.size, origin, window_id, pid
         )
+        thread = threading.Thread(target=self._loop, args=(capture,), daemon=True)
         self.stop = stop
         self.desktop = desktop
         self.ring = ring
@@ -107,30 +123,30 @@ class FrameStreamHost:
             except Exception:
                 logging.getLogger(__name__).debug("frame stream display close failed", exc_info=True)
 
-    def _loop(self, stop, ring, desktop, kind, selector, title, region, fps, size, origin, window_id, pid):
+    def _loop(self, capture):
         previous = None
-        interval = 1 / fps
-        while not stop.wait(interval):
+        interval = 1 / capture.fps
+        while not capture.stop.wait(interval):
             try:
-                image, next_origin, next_window, next_pid = self._grab(desktop, kind, selector, title, region)
+                grabbed = self._grab(capture.desktop, capture.kind, capture.selector, capture.title, capture.region)
+                image, next_origin, next_window, next_pid = grabbed
             except Exception:
                 logging.getLogger(__name__).debug("frame stream capture stopped", exc_info=True)
-                ring.mark_ended(geometry=True)
+                capture.ring.mark_ended(geometry=True)
                 return
-            if (
-                image.size != size
-                or next_origin != origin
-                or next_window != window_id
-                or next_pid != pid
-            ):
-                ring.mark_ended(geometry=True)
+            moved = image.size != capture.size or next_origin != capture.origin
+            rebound = next_window != capture.window_id or next_pid != capture.pid
+            if moved or rebound:
+                capture.ring.mark_ended(geometry=True)
                 return
             pixels = image.convert("RGBA").tobytes("raw", "BGRA")
-            ring.publish(pixels, previous=previous)
+            capture.ring.publish(pixels, previous=previous)
             previous = pixels
 
     def _grab(self, desktop, kind, selector, title, region):
-        if kind in ("window", "app") or (kind == "region" and (selector or title)):
+        window_kind = kind in ("window", "app")
+        region_window = kind == "region" and (selector or title)
+        if window_kind or region_window:
             window = self._window(desktop, selector, title)
             image = desktop.read_pixels(window["drawable"], window["width"], window["height"])
             origin = (window["x"], window["y"])
@@ -146,7 +162,8 @@ class FrameStreamHost:
             origin = (origin[0] + x, origin[1] + y)
         return image, origin, window_id, pid
 
-    def _window(self, desktop, selector, title):
+    @staticmethod
+    def _window(desktop, selector, title):
         best = None
         for window in desktop.windows():
             name = window.title or ""

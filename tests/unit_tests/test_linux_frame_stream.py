@@ -136,6 +136,45 @@ def test_linux_frame_stream_ends_when_the_window_moves(monkeypatch):
         host.close()
 
 
+def test_linux_frame_stream_picks_the_largest_matching_window():
+    host = frame_stream.FrameStreamHost(SimpleNamespace(desktop=SimpleNamespace(can_capture=True)))
+    windows = [
+        SimpleNamespace(
+            title="Calculator",
+            app="calc",
+            wm_class=("calc",),
+            mapped=True,
+            rect=(0, 0, 10, 10),
+            key=1,
+            pid=11,
+        ),
+        SimpleNamespace(
+            title="Calculator Pro",
+            app="calc",
+            wm_class=("calc",),
+            mapped=True,
+            rect=(4, 8, 40, 30),
+            key=2,
+            pid=22,
+        ),
+        SimpleNamespace(
+            title="Notes",
+            app="notes",
+            wm_class=("notes",),
+            mapped=True,
+            rect=(0, 0, 80, 80),
+            key=3,
+            pid=33,
+        ),
+    ]
+    desktop = SimpleNamespace(windows=lambda: windows, native=lambda key: f"drawable:{key}")
+    chosen = host._window(desktop, "calc", "calc")
+    assert chosen["id"] == 2
+    assert chosen["width"] == 40
+    assert chosen["height"] == 30
+    assert chosen["drawable"] == "drawable:2"
+
+
 def test_linux_frame_stream_restart_uses_a_fresh_stop_event(monkeypatch):
     host = frame_stream.FrameStreamHost(SimpleNamespace(desktop=SimpleNamespace(can_capture=True)))
     desktops = []

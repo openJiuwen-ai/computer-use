@@ -74,6 +74,17 @@ class FrameStream:
                 raise local_failure("no frame arrived", "observation_unavailable")
             time.sleep(0.005)
 
+    def mark_closed(self):
+        """Stop serving frames. Native capture is stopped by the session."""
+        self._closed = True
+
+    def close_ring(self):
+        """Release the local mapping after native capture has stopped."""
+        if self._ring is None:
+            return
+        self._ring.close()
+        self._ring = None
+
     def close(self):
         if self._closed:
             return
@@ -81,7 +92,7 @@ class FrameStream:
         try:
             self._stop()
         finally:
-            self._ring.close()
+            self.close_ring()
 
     def __enter__(self):
         return self

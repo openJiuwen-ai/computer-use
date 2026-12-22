@@ -75,7 +75,9 @@ def read_header(buf):
     pid, flags = struct.unpack_from("<II", buf, 72)
     origin_x, origin_y, scale_x, scale_y = struct.unpack_from("<4d", buf, 80)
     slot_size, pixel_offset = struct.unpack_from("<II", buf, 112)
-    if pixel_format != FORMAT_BGRA or kind not in KIND_NAME or slots < 2 or width < 1 or height < 1:
+    if pixel_format != FORMAT_BGRA or kind not in KIND_NAME:
+        raise ValueError("frame ring header is incomplete")
+    if slots < 2 or width < 1 or height < 1:
         raise ValueError("frame ring header is incomplete")
     if stride < width * 4 or pixel_offset != SLOT_META or slot_size != slot_bytes(stride, height):
         raise ValueError("frame ring slot layout does not match the header")
@@ -113,7 +115,7 @@ def read_slot(buf, header, seq):
     for index in range(dirty_count):
         dirty.append(struct.unpack_from("<4i", buf, offset + 32 + index * 16))
     start = offset + header["pixel_offset"]
-    pixels = bytes(buf[start : start + header["stride"] * header["height"]])
+    pixels = bytes(buf[start:start + header["stride"] * header["height"]])
     gen_after, seq_after = struct.unpack_from("<QQ", buf, offset)
     if gen_after != gen or seq_after != seq or gen_after & 1:
         return None
@@ -140,7 +142,8 @@ def dirty_regions(previous, current, width, height, stride, tile=64):
             changed = False
             for row in range(top, bottom):
                 start = row * stride + left * 4
-                if previous[start : start + (right - left) * 4] != current[start : start + (right - left) * 4]:
+                span = (right - left) * 4
+                if previous[start:start + span] != current[start:start + span]:
                     changed = True
                     break
             if changed:

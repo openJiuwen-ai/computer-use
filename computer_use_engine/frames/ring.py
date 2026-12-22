@@ -120,7 +120,7 @@ class FrameRing:
         for index, rect in enumerate(dirty):
             struct.pack_into("<4i", self._mapping, offset + 32 + index * 16, *rect)
         start = offset + header["pixel_offset"]
-        self._mapping[start : start + expected] = pixels
+        self._mapping[start:start + expected] = pixels
         struct.pack_into("<Q", self._mapping, offset, 2)
         struct.pack_into("<Q", self._mapping, 56, header["frames_seen"] + 1)
         struct.pack_into("<Q", self._mapping, 40, seq)

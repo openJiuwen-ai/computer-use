@@ -348,6 +348,73 @@ def test_watch_rejects_an_out_of_range_frame_rate():
         asyncio.run(watch(Controller(), kind="desktop", fps=0))
 
 
+def test_incomplete_frame_header_is_rejected():
+    from computer_use.frames.layout import pack_header, read_header
+
+    header = pack_header(width=2, height=2, stride=8, slots=3, kind="desktop")
+    header[20:24] = (1).to_bytes(4, "little")
+    with pytest.raises(ValueError, match="incomplete"):
+        read_header(header)
+
+
+def test_watch_closes_the_ring_when_stream_setup_fails(monkeypatch):
+    import asyncio
+
+    from computer_use.client import watch as watch_module
+    from computer_use.client.watch import watch
+
+    closed = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+            self.actions = []
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            self.actions.append(params.get("action"))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Controller:
+        transport = Transport()
+        _executor = None
+
+    original_open = FrameRing.open
+
+    def open_and_track(name):
+        ring = original_open(name)
+        original_close = ring.close
+
+        def close():
+            closed.append(name)
+            original_close()
+
+        ring.close = close
+        return ring
+
+    def fail_stream(_ring, _stop):
+        raise RuntimeError("stream setup failed")
+
+    monkeypatch.setattr(watch_module.FrameRing, "open", open_and_track)
+    monkeypatch.setattr(watch_module, "FrameStream", fail_stream)
+    controller = Controller()
+    try:
+        with pytest.raises(RuntimeError, match="stream setup failed"):
+            asyncio.run(watch(controller, kind="desktop"))
+        assert closed
+        assert controller.transport.actions == ["start", "stop"]
+    finally:
+        for ring in rings:
+            ring.unlink()
+
+
 def test_watch_rejects_an_out_of_range_region():
     import asyncio
 
@@ -401,9 +468,14 @@ def test_replacing_a_live_stream_stops_the_previous_native_stream():
         return first, second
 
     try:
-        asyncio.run(run())
+        first, second = asyncio.run(run())
         actions = [params.get("action") for method, params in calls if method == "frameStream"]
         assert actions == ["start", "stop", "start"]
+        from computer_use.errors import ComputerUseError
+
+        with pytest.raises(ComputerUseError):
+            first.latest()
+        assert second.latest().pixels == _pixels(2, 2, 4)
     finally:
         stop_watch(controller)
         for ring in rings:
