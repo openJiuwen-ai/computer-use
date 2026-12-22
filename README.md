@@ -131,6 +131,40 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
+### Jiuwen CUA floating panel (macOS 13+)
+
+The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.
+
+```zsh
+uv sync --python 3.12 --no-dev --extra agent
+uv run --no-sync computer-use-build
+uv run --no-sync computer-use-agent --init-config
+```
+
+Configure the model in `~/.computer-use/agent/config.json` and choose one entry point.
+
+```zsh
+uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
+uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+```
+
+The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
+
+**Continuous voice** (连续语音) is enabled by default. Recording starts only when you click the microphone. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
+
+- Click ↑ or press `⌘ Return` to finish and send the current phrase immediately. Click ✓ to turn off the microphone and keep the draft. For one-shot dictation, disable 连续语音 before clicking the microphone. Click ✓ to review or ↑ to send and stop recording.
+- Esc, the stop button and editing the input stop dictation and request cancellation. Check the window before correcting a task because dispatched actions can take effect.
+- Failed recognition does not send a command. At the 60-second limit for one utterance, recording stops and visible text remains available for review.
+
+**Launch options**
+
+- `--desktop` uses the standard cross-application desktop tools, script execution and configured permissions. Use a trusted model service. Set `"allow_global_input": false` to disable global input.
+- `--case studio` opens the poster demo. The default car catalogue downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. `--window APP TITLE` binds one visible window. Both restricted modes use local MCP with global input disabled and accept only unique, observed button names.
+- `--text` runs one task without opening the panel. You can also run `./"Jiuwen CUA Live.command" --desktop`. Use `computer-use-agent` for the general Windows and Linux CLI.
+- Pass `--config` to reuse the CLI JSON. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+
+Raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
+
 ## Inside Computer Use
 
 MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it directly. Native drivers carry the operation into macOS, Windows, and Linux.

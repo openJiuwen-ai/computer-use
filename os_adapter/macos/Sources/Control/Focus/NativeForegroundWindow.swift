@@ -51,3 +51,64 @@ import ApplicationServices
         return invoked
     }
 }
+
+extension NativeForegroundWindow {
+    /// Invoked only during explicit foreground operations, never as a side effect of observation.
+    func restoreIfMinimized(check: () throws -> Void, onPreparation: (String) -> Void) throws {
+        guard AXAccess.read(element, kAXMinimizedAttribute).value as? Bool == true else { return }
+        try check()
+        try NativeInputActivity.$stage.withValue(.preparation) {
+            _ = try AXMessaging.setAttributeValue(element, kAXMinimizedAttribute as CFString, kCFBooleanFalse,
+                                                  window: id, timeout: 0.15) {
+                try check()
+                onPreparation("restore minimized target window")
+            }
+        }
+    }
+}
+
+extension NativeFixedInputWindow {
+    /// The outcome is sampled on the original process and AX window. Merely accepting an
+    /// activation request does not establish that the document is visible.
+    @MainActor func show(receipt: NativeExecutionReceipt, check: @escaping @MainActor () throws -> Void,
+                         dispatch: @MainActor () -> Void) async throws {
+        let target = BackgroundTarget(application)
+        let original = NativeForegroundWindow(element: window, id: BackgroundEvents.nativeWindowID(window))
+        func confirmed() -> Bool {
+            guard target.isForeground, !application.isHidden,
+                  original.matches(.focused(application.processIdentifier)) else { return false }
+            if let id = original.id { return WindowServerInfo.onScreenWindows()?.contains(id) == true }
+            return AXAccess.read(window, kAXMinimizedAttribute).value as? Bool == false
+        }
+        try check()
+        try target.validate(input: true)
+        if !confirmed() {
+            if !target.isForeground || application.isHidden {
+                let activation = try await ForegroundActivation.request(
+                    target, check: check, onCleanupUnknown: receipt.recordCleanupUnknown, stage: .preparation)
+                if activation.invoked { receipt.recordPreparation("request target application foreground") }
+            }
+            try check()
+            try target.validate(input: true)
+            try original.restoreIfMinimized(check: check, onPreparation: receipt.recordPreparation)
+            if !confirmed() {
+                try check()
+                _ = AXMessaging.performAction(window, kAXRaiseAction as CFString, window: original.id, timeout: 0.15) {
+                    dispatch()
+                }
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.9
+            while !confirmed() {
+                try check()
+                try target.validate(input: true)
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw DriverError("target window foreground could not be confirmed", code: .inputUnavailable)
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        if receipt.dispatch == "unknown" { receipt.dispatch = "dispatched" }
+        receipt.confirmation = "confirmed"
+        receipt.detail = "The original window is visible in the foreground."
+    }
+}

@@ -104,6 +104,7 @@ def build(value, *, workspace):
     config = AgentConfig(
         allow_global_input=value.get("allow_global_input", True),
         check_desktop=value.get("check_desktop", False),
+        continuous_observation=value.get("continuous_observation", False),
         pause_on_user_input=value.get("pause_on_user_input", False),
         max_iterations=value.get("max_iterations", 40),
         context_window=value.get("context_window", 1_000_000),

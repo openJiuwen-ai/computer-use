@@ -103,6 +103,9 @@ class Computer:
     # On macOS, automatically prints visible-window metadata across exact display-name matches
     # or for a unique declared app alias.
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
+    # macOS with global input: show an observed window by reference, without clicking its contents.
+    # For an intended foreground click, use the bound point directly instead of a separate show.
+    def show_window(self, *, window: int) -> ActionResult: ...
 
     # Select by application reference or name/path/bundle selector; first App.read may launch an installed app.
     # Windows: list_apps covers running windows. A first App.read can look up and open a named
@@ -228,7 +231,7 @@ class App:
     # force_pointer=True requests a window-directed mouse sequence on macOS.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
-        window: int | None = None, force_pointer: bool = False
+        window: int | None = None, force_pointer: bool = False, observe: bool = True
     ) -> ActionResult: ...
     def scroll(
         self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None
@@ -257,7 +260,8 @@ class Element:
     def read(self, *, cursor: str | None = None) -> Observation: ...
     # Automatically prints up to length characters (1..16384) and the next cursor when present.
     def read_text(self, *, cursor: str | None = None, length: int = 4096) -> TextPage: ...
-    def click(self, options: ClickOption | None = None) -> ActionResult: ...
+    # For independent actions verified with a separate final read, observe=False skips success observations.
+    def click(self, options: ClickOption | None = None, *, observe: bool = True) -> ActionResult: ...
     def scroll(self, direction: Direction, *, pages: float = 1) -> ActionResult: ...
 
     # Type into this control; replace=True replaces its whole text.
