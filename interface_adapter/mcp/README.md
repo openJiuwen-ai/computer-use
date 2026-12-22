@@ -63,6 +63,7 @@ App 定向事件不会设置系统全局鼠标按键位，轮询该状态的控�
 | 执行生命周期 | `session.py` | 服务进程监督 worker；持有在途执行、45 秒无进展看门狗、reset/退出屏障与 Journal。 |
 | 执行生命周期 | `runtime.py` | worker 入口；持有 Python 命名空间、Computer 实例、执行守卫与输出回调；调用 SDK，不直接实现桌面动作。 |
 | 内容交付 | `output.py` | OutputBuffer 限额与合并；ObservationOutput 暂存与去重；ObservationPresenter 保存差分基线。服务和 worker 各有独立输出缓冲，观察基线只在 worker。 |
+| 内容交付 | `image_delivery.py` | 单张图片的尺寸与编码后字节上限（`COMPUTER_USE_IMAGE_MAX_BYTES`，默认 1 MiB Base64）；超限时从原图降低分辨率重新渲染。编码时取单张上限与 OutputBuffer 留给单张图片空间中较小的值，交付时再受本次调用剩余预算约束。 |
 | 内容交付 | `baseline_store.py` | 已交付基线的内存与临时文件存储；容量决定存放位置，失效与生命周期决定何时清除。 |
 | 通信与平台适配 | `worker_transport.py` | worker 私有通道连接、Windows 客户端认证、帧编解码、兼容旧 JSONL、诊断批量发送；不管理进程或重试。 |
 | 通信与平台适配 | `windows_worker.py` | Windows 端创建 worker、Job Object 绑定、认证监听与后代退出屏障；保持平台机制独立。 |
