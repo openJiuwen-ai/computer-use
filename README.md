@@ -148,7 +148,15 @@ uv run --no-sync jiuwen-cua --desktop --config ~/.computer-use/agent/config.json
 uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 ```
 
-The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Use ✓ to edit a transcript and ↑ to send it. Typing also works without offline dictation. Editing, starting dictation or pressing Esc during execution requests cancellation. Check the window before correcting the task because dispatched actions can take effect.
+The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
+
+**Continuous voice** (连续语音) is enabled by default. Recording starts only when you click the microphone. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
+
+- Click ↑ or press `⌘ Return` to finish and send the current phrase immediately. Click ✓ to turn off the microphone and keep the draft. For one-shot dictation, disable 连续语音 before clicking the microphone. Click ✓ to review or ↑ to send and stop recording.
+- Esc, the stop button and editing the input stop dictation and request cancellation. Check the window before correcting a task because dispatched actions can take effect.
+- Failed recognition does not send a command. At the 60-second limit for one utterance, recording stops and visible text remains available for review.
+
+**Launch options**
 
 - `--desktop` uses the standard cross-application desktop tools, script execution and configured permissions. Use a trusted model service. Set `"allow_global_input": false` to disable global input.
 - `--case studio` opens the poster demo. The default car catalogue downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. `--window APP TITLE` binds one visible window. Both restricted modes use local MCP with global input disabled and accept only unique, observed button names.

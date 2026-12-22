@@ -12,6 +12,7 @@ final class MicrophonePCM {
     private var finished = false
     private var failed = false
     private static let chunkFrames = 1600
+    private static let chunkBytes = chunkFrames * MemoryLayout<Int16>.size
     static let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
 
     enum Failure: Error { case conversion }
@@ -46,23 +47,47 @@ final class MicrophonePCM {
         }
     }
 
+    // Overfeeding a converter request can leave the rest of the tap buffered
+    // until the next tap, even after the converter reports inputRanDry.
+    private static func portion(_ input: AVAudioPCMBuffer, offset: AVAudioFrameCount, count: AVAudioFrameCount)
+        -> AVAudioPCMBuffer?
+    {
+        if count == input.frameLength { return input }
+        guard let part = AVAudioPCMBuffer(pcmFormat: input.format, frameCapacity: count) else { return nil }
+        let stride = Int(input.format.streamDescription.pointee.mBytesPerFrame)
+        let source = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+        let target = UnsafeMutableAudioBufferListPointer(part.mutableAudioBufferList)
+        for (src, dst) in zip(source, target) {
+            guard let from = src.mData, let to = dst.mData else { return nil }
+            to.copyMemory(from: from.advanced(by: Int(offset) * stride), byteCount: Int(count) * stride)
+        }
+        part.frameLength = count
+        return part
+    }
+
     private func convert(_ input: AVAudioPCMBuffer?) {
-        var supplied = false
+        var offset: AVAudioFrameCount = 0
         while true {
             var error: NSError?
             output.frameLength = 0
-            let result = converter.convert(to: output, error: &error) { _, status in
+            let result = converter.convert(to: output, error: &error) { requested, status in
                 guard let input else {
                     status.pointee = .endOfStream
                     return nil
                 }
-                guard !supplied else {
+                guard offset < input.frameLength else {
                     status.pointee = .noDataNow
                     return nil
                 }
-                supplied = true
+                let count = min(requested, input.frameLength - offset)
+                guard let part = Self.portion(input, offset: offset, count: count) else {
+                    self.failed = true
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                offset += count
                 status.pointee = .haveData
-                return input
+                return part
             }
             guard result != .error, let samples = output.int16ChannelData else {
                 failed = true
@@ -73,23 +98,45 @@ final class MicrophonePCM {
         }
     }
 
+    func flushAvailable(_ deliver: (Data, Float) -> Void) throws {
+        // Detach only the converted bytes at this boundary. The tap can keep
+        // filling the next phrase while the main actor delivers this one.
+        var available = try lock.withLock {
+            if failed { throw Failure.conversion }
+            let bytes = pending
+            pending = Data()
+            return bytes
+        }
+        while !available.isEmpty {
+            let chunk = Self.takeChunk(&available)
+            deliver(chunk, Self.level(chunk))
+        }
+    }
+
     func pop() throws -> (Data, Float)? {
         let chunk: Data? = try lock.withLock {
             if failed { throw Failure.conversion }
-            let bytes = Self.chunkFrames * MemoryLayout<Int16>.size
-            guard !pending.isEmpty, finished || pending.count >= bytes else { return nil }
-            let data = Data(pending.prefix(bytes))
-            pending.removeFirst(data.count)
-            return data
+            guard !pending.isEmpty, finished || pending.count >= Self.chunkBytes else { return nil }
+            return Self.takeChunk(&pending)
         }
         guard let chunk else { return nil }
+        return (chunk, Self.level(chunk))
+    }
+
+    private static func takeChunk(_ data: inout Data) -> Data {
+        let chunk = Data(data.prefix(chunkBytes))
+        data.removeFirst(chunk.count)
+        return chunk
+    }
+
+    private static func level(_ chunk: Data) -> Float {
         let power = chunk.withUnsafeBytes { bytes in
             bytes.bindMemory(to: Int16.self).reduce(0.0) { sum, sample in
                 let amplitude = Double(sample) / 32768
                 return sum + amplitude * amplitude
             }
         }
-        return (chunk, Float(sqrt(power / Double(chunk.count / 2))))
+        return Float(sqrt(power / Double(chunk.count / MemoryLayout<Int16>.size)))
     }
 }
 
@@ -133,6 +180,16 @@ final class MicrophonePCM {
                 } catch { self.fail("无法启动麦克风，请检查声音输入设备。") }
             }
         }
+    }
+
+    func flushAvailable() {
+        guard let capture = recording else { return }
+        do {
+            try capture.pcm.flushAvailable { data, level in
+                guard recording === capture else { return }
+                capture.onChunk(data, level)
+            }
+        } catch { fail("无法处理麦克风音频。") }
     }
 
     func stop() {

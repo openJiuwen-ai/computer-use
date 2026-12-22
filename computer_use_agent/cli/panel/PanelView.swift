@@ -44,6 +44,11 @@ struct PanelView: View {
         }.foregroundStyle(.white).buttonStyle(.plain).tint(accent).environment(\.colorScheme, .dark)
     }
 
+    private var phaseLabel: String {
+        if state.phase == .listening && state.remotePhase == .executing { return "操作中 · 正在听" }
+        return state.phase.rawValue
+    }
+
     private var header: some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -57,7 +62,7 @@ struct PanelView: View {
                 HStack(spacing: 6) {
                     let status = state.busy ? Color.orange : accent
                     Circle().fill(status).frame(width: 6, height: 6).shadow(color: status.opacity(0.85), radius: 4)
-                    Text(state.phase.rawValue).font(.system(size: 11, weight: .medium))
+                    Text(phaseLabel).font(.system(size: 11, weight: .medium))
                 }.foregroundStyle(muted).padding(.horizontal, 9).padding(.vertical, 4).background(
                     .white.opacity(0.055), in: Capsule())
                 Spacer(minLength: 0)
@@ -78,7 +83,7 @@ struct PanelView: View {
                 Text(state.question).font(.system(size: 12, weight: .medium)).foregroundStyle(muted).lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
-                if !state.busy {
+                if state.canManageResult {
                     if !state.reply.isEmpty {
                         Button {
                             NSPasteboard.general.clearContents()
@@ -101,7 +106,9 @@ struct PanelView: View {
                             Text(verbatim: state.reply).font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
                         }
                         if !state.notice.isEmpty { Text(state.notice).foregroundStyle(.orange).textSelection(.enabled) }
-                        if state.busy && state.reply.isEmpty { Text(state.phase.rawValue + "…").foregroundStyle(muted) }
+                        if !state.canManageResult && state.reply.isEmpty {
+                            Text(state.remotePhase.rawValue + "…").foregroundStyle(muted)
+                        }
                         Color.clear.frame(height: 1).id("end")
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.onChange(of: [state.reply, state.notice]) { _ in proxy.scrollTo("end", anchor: .bottom)
@@ -122,7 +129,8 @@ struct PanelView: View {
     }
 
     private var inputField: some View {
-        let prompt = state.phase == .listening ? "请说普通话…" : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
+        let listening = state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
+        let prompt = state.phase == .listening ? listening : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
         return TextField(
             "", text: Binding(get: { state.draft }, set: state.editDraft),
             prompt: Text(prompt).foregroundColor(muted), axis: .vertical
@@ -132,27 +140,35 @@ struct PanelView: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            Label("实时桌面", systemImage: "macwindow").font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
+            if state.dictating {
+                Label(state.automatic ? "连续语音" : "单次听写", systemImage: "waveform").font(
+                    .system(size: 12, weight: .medium)
+                ).foregroundStyle(accent)
+            } else {
+                Toggle("连续语音", isOn: $state.automatic).toggleStyle(.switch).controlSize(.small).help(
+                    "开启后，点麦克风开始本机听写，停顿后自动发送文字并继续听下一句。")
+            }
             Spacer()
             Button {
                 state.cancel()
                 focus = false
                 releaseFocus()
             } label: {
-                Label(state.dictating ? "取消语音" : "停止并接管", systemImage: "stop.fill").font(
+                Label(state.dictating && state.remotePhase == .idle ? "取消语音" : "停止并接管", systemImage: "stop.fill").font(
                     .system(size: 13, weight: .medium)
                 ).foregroundStyle(.red).padding(.horizontal, 10).frame(height: 34).background(
                     .red.opacity(0.10), in: Capsule())
             }.keyboardShortcut(.escape, modifiers: []).disabled(!state.busy).fixedSize()
             if state.dictating {
-                circle("checkmark", "结束录音，保留文字供编辑", enabled: state.phase == .listening) {
+                circle("checkmark", "关闭麦克风并保留文字，继续当前任务", enabled: state.automatic || state.phase == .listening) {
                     state.finishDictation(sendText: false)
                 }
-                circle("arrow.up", "结束录音并发送最终转写", enabled: state.phase == .listening, action: submit).keyboardShortcut(
+                circle("arrow.up", "立即发送本句的最终转写", enabled: state.phase == .listening, action: submit).keyboardShortcut(
                     .return, modifiers: [.command])
             } else {
-                circle("mic.fill", "打断当前任务并在本机转写普通话", enabled: true) {
+                circle("mic.fill", state.automatic ? "开始连续语音，停顿后自动发送文字" : "打断当前任务并在本机转写普通话", enabled: true) {
                     focus = false
+                    releaseFocus()
                     state.startDictation()
                 }
                 circle("arrow.up", "发送指令", enabled: state.hasText, action: submit).keyboardShortcut(
@@ -195,11 +211,11 @@ struct PanelView: View {
     private var hint: some View {
         HStack(spacing: 6) {
             if state.dictating {
-                Label("本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
+                Label(state.automatic ? "本机转写 · 发送后继续听" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
                 Spacer()
-                Text("✓ 停止录音并编辑    ↑ 结束并发送")
+                Text(state.automatic ? "✓ 关麦留稿    ↑ 立即发送" : "✓ 停止录音并编辑    ↑ 结束并发送")
             } else {
-                Label(state.busy ? "点输入框或麦克风可打断" : "指令与任务画面将发送给模型", systemImage: "display")
+                Label(state.busy ? "输入新指令可打断" : "指令与任务画面将发送给模型", systemImage: "display")
                 Spacer()
                 Text("⌘ ↩ 发送")
             }
