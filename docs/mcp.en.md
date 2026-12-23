@@ -55,9 +55,10 @@ On Windows, use `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp
 `PYTHONSAFEPATH=1` prevents same-named directories in the host's working directory
 from shadowing the SDK package.
 
-On Windows, the MCP server leaves the top of the screen clear and does not intercept Esc globally.
-To stop the current call, cancel it in the client or use `computer_use_reset` to reset the session.
-A reset clears Python variables and object handles. Completed actions persist.
+On Windows, once a script starts using the desktop, the banner at the top of the screen shows the current step title and step number.
+If the call has no title, the banner still says the agent is using the computer.
+To use your own display name, set `args` to `["--agent-display-name", "My Assistant"]` in the MCP launch configuration.
+Press Esc to stop the current tool call. The call returns a user stop notice and the output collected so far, with `stopReason` set to `user_stopped` in its progress metadata.
 
 For a connector form, such as WorkSwarm's, select **stdio**, name it `computer-use`,
 set the command to the executable path above, add optional arguments as needed,

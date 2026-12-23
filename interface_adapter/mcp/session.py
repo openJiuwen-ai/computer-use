@@ -81,7 +81,8 @@ def _exec_timeout_ms() -> int:
 
 class ExecutionSession:
     def __init__(
-        self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True, input_mode="default"
+        self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True, input_mode="default",
+        banner=None,
     ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
@@ -108,6 +109,8 @@ class ExecutionSession:
         self._next_id = 1
         self._history = ProgressHistory()
         self._request = None
+        self._banner = banner
+        self._step = 0
         self._journal = Journal(allow_global_input=allow_global_input)
         self._tasks = set()
 
@@ -217,6 +220,8 @@ class ExecutionSession:
             return completed(reject("Another call is running. This call's code execution: not started."))
         if signal is not None and signal.is_set():
             return completed(reject("Call cancelled before execution."))
+        if self._banner is not None:
+            self._banner.start()
         self._starting = True
         generation = self._generation
         starting = self._track(self._start())
@@ -326,6 +331,7 @@ class ExecutionSession:
         if signal is not None and signal.is_set():
             return not_started("Call cancelled before execution.")
         if code is not None:
+            self._step += 1
             self._journal.record(dict(kind="execution_start", executionId=id_, title=title, code=code))
         loop = asyncio.get_running_loop()
         future = loop.create_future()
@@ -335,6 +341,7 @@ class ExecutionSession:
             activityScope=activity_scope,
             workerGeneration=generation,
             title=title,
+            step=self._step if code is not None else 0,
             startedAt=loop.time(),
             output=OutputBuffer(),
             evidence=self._history.current,
@@ -398,6 +405,8 @@ class ExecutionSession:
                 _LOG.debug("Worker cleanup or notification did not complete.", exc_info=True)
 
         def cleanup():
+            if self._banner is not None:
+                self._banner.finish(id_)
             if pending["timer"] is not None:
                 pending["timer"].cancel()
             if pending["cancel"] is not None:
@@ -442,6 +451,16 @@ class ExecutionSession:
             if self._pending is pending:
                 await asyncio.shield(self.reset("Call cancelled.", cancel_running=True))
             raise
+
+    def _announce_operation(self, pending):
+        if self._banner is None or pending["userStopped"]:
+            return
+        self._banner.show(
+            pending["id"],
+            self._stop_by_user,
+            title=pending.get("title"),
+            step=pending.get("step"),
+        )
 
     def _stop_by_user(self, execution_id):
         pending = self._pending
@@ -650,6 +669,8 @@ class ExecutionSession:
                                 pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":
                                 pending["experienceCalls"][event["index"]] = event["call"]
+                            elif kind == "sdk_operation_start":
+                                self._announce_operation(pending)
                 elif "pinRead" in message:
                     pending = self._pending
                     if pending is not None and message.get("executionId") == pending["id"]:
@@ -904,6 +925,9 @@ class ExecutionSession:
             return completed({"content": []})
         if self._resetting is not None:
             return asyncio.shield(self._resetting)
+        if self._banner is not None:
+            self._banner.reset()
+        self._step = 0
         # Once code was sent, resetting Python state cannot prove how far that
         # code ran. Keep that execution fact alongside any streamed receipts.
         pending = self._pending
