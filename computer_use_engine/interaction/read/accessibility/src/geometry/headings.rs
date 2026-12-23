@@ -10,7 +10,7 @@ pub(crate) struct MeasuredRow<'a> {
     pub cells: Vec<Option<&'a Box>>,
 }
 
-fn same_band(a: &Box, b: &Box) -> bool {
+pub(crate) fn same_band(a: &Box, b: &Box) -> bool {
     a.comparable(b)
         && a.vertical_overlap(b) >= 0.5
         && (a.center().1 - b.center().1).abs() <= 0.25 * a.height.min(b.height)

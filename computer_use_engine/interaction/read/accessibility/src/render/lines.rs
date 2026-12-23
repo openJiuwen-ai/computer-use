@@ -38,7 +38,7 @@ pub(super) const CONVENTIONAL: [&str; 13] = [
     "comboBox",
 ];
 pub(super) const TEXT_ROLES: [&str; 3] = ["textField", "textArea", "comboBox"];
-pub(super) const BINARY_ROLES: [&str; 3] = ["checkBox", "switch", "radioButton"];
+const BINARY_ROLES: [&str; 3] = ["checkBox", "switch", "radioButton"];
 const CONTAINER_ROLES: [&str; 16] = [
     "application",
     "window",
@@ -175,26 +175,25 @@ pub(super) fn role(node: &impl Fields) -> &str {
 
 /// Some providers expose a switch through a conventional button or checkbox.
 pub(crate) fn value_role(node: &ProjectionNode) -> &str {
-    match (role(node), node.text("subrole")) {
-        ("button" | "checkBox", Some("switch")) => "switch",
-        (role, _) => role,
+    match role(node) {
+        "button" | "checkBox" if node.text("subrole") == Some("switch") => "switch",
+        role => role,
     }
 }
 
-pub(super) fn binary_value(node: &ProjectionNode, value: Option<&str>) -> Option<&'static str> {
-    if !BINARY_ROLES.contains(&value_role(node)) { return None; }
-    match value? {
-        "false" => Some("off"),
-        "true" => Some("on"),
-        "0" if node.flag("valueIsNumber") => Some("off"),
-        "1" if node.flag("valueIsNumber") => Some("on"),
-        "2" if value_role(node) == "checkBox" && node.text("toggleState") == Some("mixed") => Some("mixed"),
+pub(crate) fn binary_value(node: &ProjectionNode) -> Option<&'static str> {
+    let role = value_role(node);
+    if !BINARY_ROLES.contains(&role) || !node.flag("_toggleValue") { return None; }
+    match (node.text("toggleState")?, node.text("value")?) {
+        ("off", "false" | "0") => Some("off"),
+        ("on", "true" | "1") => Some("on"),
+        ("mixed", "2") if role == "checkBox" => Some("mixed"),
         _ => None,
     }
 }
 
 fn dialog(node: &impl Fields) -> bool {
-    role(node) == "sheet" || matches!(node.text("subrole"), Some("dialog" | "systemDialog"))
+    role(node) == "sheet" || matches!(node.text("subrole"), Some("dialog" | "systemDialog" | "alert"))
 }
 
 fn hidden(node: &impl Fields) -> bool {
@@ -204,6 +203,9 @@ fn hidden(node: &impl Fields) -> bool {
 pub(super) fn role_selection(node: &ProjectionNode) -> (String, bool, &'static [&'static str]) {
     let role = role(node);
     let description = node.text("roleDescription").filter(|value| !value.is_empty());
+    if node.text("subrole") == Some("alert") {
+        return ("alert".to_owned(), false, &["role", "subrole"]);
+    }
     if dialog(node) && role != "sheet" {
         return ("dialog".to_owned(), false, &["role", "subrole"]);
     }
@@ -213,11 +215,22 @@ pub(super) fn role_selection(node: &ProjectionNode) -> (String, bool, &'static [
     if role == "row" && matches!(description, None | Some("row" | "outline row" | "外框行")) {
         return ("row".to_owned(), false, &["role", "roleDescription"]);
     }
+    if role == "group" && node.text("subrole") == Some("status") {
+        // An explicit live region remains addressable across localized
+        // providers. Keep any additional description on the same heading.
+        if let Some(label) = description.filter(|value| *value != "status") {
+            return (format!("status ({})", field(label)), false, &["role", "subrole", "roleDescription"]);
+        }
+        return ("status".to_owned(), false, &["role", "subrole"]);
+    }
     if role == "group" && matches!(description, None | Some("group" | "组")) {
         return ("container".to_owned(), false, &["role", "roleDescription"]);
     }
     if let Some(description) = description {
         return (description.to_owned(), true, &["roleDescription"]);
+    }
+    if role == "button" && node.text("subrole") == Some("sort") {
+        return ("sort button".to_owned(), false, &["role", "subrole"]);
     }
     if value_role(node) == "switch" && role != "switch" {
         return ("switch".to_owned(), false, &["role", "subrole"]);
@@ -236,9 +249,17 @@ pub(super) fn role_selection(node: &ProjectionNode) -> (String, bool, &'static [
     (label, false, &["role"])
 }
 
+// A literal role precedes the title. A trailing colon can acquire the
+// separating space from that title, just like a field written in the role.
+pub(super) fn role_has_field(label: &str) -> bool {
+    label.ends_with(':') || label.contains(": ")
+}
+
 fn role_label(node: &ProjectionNode) -> String {
     let (label, source_description, _) = role_selection(node);
-    if source_description {
+    if source_description && role_has_field(&label) {
+        quoted(&label)
+    } else if source_description {
         field(&label)
     } else {
         label
@@ -275,11 +296,17 @@ fn span(node: &impl Fields, key: &str) -> Result<(i64, i64)> {
 pub(super) fn carries_value(node: &impl Fields) -> bool {
     node.flag("valueExpected")
         || TEXT_ROLES.contains(&role(node))
-        || matches!(
-            role(node),
-            "slider" | "checkBox" | "switch" | "radioButton" | "progressIndicator" | "incrementor"
-        )
+        || matches!(role(node), "slider" | "progressIndicator" | "incrementor")
+        // Toggle state can be the complete report. Do not manufacture a
+        // failed second read, or lose a distinct value or an uncertain state.
+        || matches!(role(node), "checkBox" | "switch" | "radioButton")
+            && (node.value("value").is_some() || node.value("toggleReport").is_some()
+                || !matches!(node.text("toggleState"), Some("on" | "off" | "mixed")))
         || role(node) == "cell" && node.text("name").is_some_and(|name| !name.is_empty())
+        // A reported static value can appear or disappear while its name stays the same.
+        || role(node) == "staticText" && node.text("name").is_some_and(|name| {
+            !name.is_empty() && node.text("value") == Some(name)
+        })
 }
 
 pub(super) fn has_display_value(node: &impl Fields) -> bool {
@@ -299,14 +326,85 @@ pub(super) fn capabilities(node: &impl Fields) -> Option<&Value> {
     node.value("capabilities").filter(|value| **value != Value::Null)
 }
 
+pub(super) fn observation_only(node: &impl Fields) -> bool {
+    capabilities(node).is_some_and(|caps| caps.flag("observationOnly"))
+}
+
+pub(super) fn catalogue_notice(node: &ProjectionNode) -> bool {
+    node.flag("actionsUnavailable") && !node.flag("_catalogueNotRequested")
+}
+
 pub(super) fn click_deferred(node: &ProjectionNode) -> bool {
-    node.false_flag("enabled")
+    let reported_click = node.value("enabledReport").is_some_and(|report| {
+        // A separate menu or field action need not serve an ordinary click.
+        report.flag("click") || node.seq("actions").iter().any(|action| {
+            action.text("kind") == Some("invoke") && !action.false_flag("available") && action.seq("target").is_empty()
+        })
+    });
+    // An unknown capability does not imply a click on every passive
+    // text wrapper. Preserve its reported state in the compact view.
+    // This presentation choice leaves native input eligibility unchanged.
+    let passive = || matches!(role(node), "group" | "staticText")
+        && !node.flag("focusable") && !node.flag("editable") && !node.flag("selectable")
+        && node.seq("actions").iter().all(|a| a.text("kind") == Some("scroll_into_view"));
+    (node.false_flag("enabled") && !passive() || reported_click)
         && capabilities(node).is_some_and(|caps| caps.text("click").unwrap_or("unknown") == "unknown")
         && node.seq("blockedBy").is_empty()
 }
 
+/// A complete catalogue is still inspectable when activation is disabled.
+/// Snapshot comparison must use the same predicate as compact rendering.
+pub(crate) fn disabled_catalogue(node: &ProjectionNode) -> bool {
+    node.false_flag("enabled") && !observation_only(node) && !click_deferred(node)
+}
+
+pub(crate) fn suppressed_self_command(action: &Value) -> bool {
+    action.seq("target").is_empty() && !action.false_flag("available")
+}
+
+pub(super) fn deferred_operations(node: &ProjectionNode) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let report = node.value("enabledReport").filter(|_| node.seq("blockedBy").is_empty());
+    let hinted = |op| report.is_some_and(|value| value.flag(op));
+    let input = hinted("typeText");
+    [
+        ("clickState", "Click", click_deferred(node)),
+        ("inputState", "Input", input),
+        ("replaceState", "Replace", !input && hinted("replaceText")),
+        ("focusState", "Focus", hinted("focus") && !hinted("focusable")),
+    ].into_iter().filter_map(|(key, label, show)| show.then_some((key, label)))
+}
+
 pub(super) fn standard_click(node: &ProjectionNode) -> bool {
     CONVENTIONAL.contains(&role(node)) || matches!(role(node), "menuItem" | "menuBarItem")
+}
+
+pub(super) const MISSING_ENABLEMENT: &str = "Enabled: ?";
+pub(crate) const TEXT_REPLACEMENT: &str = "supports text replacement";
+pub(crate) const TYPING_UNAVAILABLE: &str = "typing unavailable";
+
+// Conventional controls normally leave positive enablement implicit.
+// A missing report is not evidence of either a restriction or a capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Enablement {
+    #[default]
+    Other,
+    Implicit,
+    Missing,
+    Explicit,
+}
+
+pub(super) fn enablement(node: &ProjectionNode) -> Enablement {
+    if !node.flag("_factBacked") || !standard_click(node) {
+        return Enablement::Other;
+    }
+    if node.value("enabledReport").is_some() {
+        return Enablement::Explicit;
+    }
+    match node.field("enabled").and_then(Value::as_bool) {
+        Some(true) => Enablement::Implicit,
+        None => Enablement::Missing,
+        Some(false) => Enablement::Explicit,
+    }
 }
 
 pub(super) fn has_selection(node: &ProjectionNode) -> bool {
@@ -333,16 +431,53 @@ pub(super) fn text_selection_descendants(projection: &Projection, node: &Project
     Ok(result)
 }
 
+fn unknown_state(name: &str, report: &Value) -> String {
+    let reason = report.text("reason").unwrap_or("unconfirmed");
+    let detail = match report.value("reported") {
+        Some(Value::Text(state)) if reason == "disagree" => format!("flag reports {state}"),
+        _ if reason == "disagree" => "conflicting disclosure reports".to_owned(),
+        Some(Value::Text(state)) if state == "partial" && reason == "partial" =>
+            "incomplete read, reported partially expanded".to_owned(),
+        _ if reason == "conflicting" => "conflicting reports".to_owned(),
+        Some(Value::Bool(value)) if report.flag("collection") => format!("direct {reason}, collection reports {value}"),
+        Some(Value::Bool(value)) => format!("{reason} report {value}"),
+        Some(Value::Text(value)) => format!("{reason} report {value}"),
+        _ => reason.to_owned(),
+    };
+    if let Some(disclosure) = report.text("disclosure") {
+        return format!("{name} unknown [{detail}, disclosure reports {disclosure}]");
+    }
+    if report.flag("disputedDisclosure") && report.text("reported").is_some() {
+        return format!("{name} unknown [{detail}, conflicting disclosure reports]");
+    }
+    format!("{name} unknown [{detail}]")
+}
+
 pub(super) fn state_labels(
     node: &ProjectionNode,
     compact: bool,
     focused: bool,
     selected_descendants: bool,
-    value: Option<&str>,
+    toggle_value: bool,
     show_value: bool,
 ) -> Result<Vec<String>> {
     let mut states = Vec::new();
-    if node.false_flag("enabled") {
+    if let Some(report) = node.value("enabledReport") {
+        states.push(unknown_state("enabled", report));
+        let allowed = |operation| capabilities(node).is_none_or(|caps| caps.text(operation) != Some("unavailable"));
+        if report.flag("editable") && !report.flag("typeText") && !report.flag("replaceText")
+            && !node.flag("readOnly") && !node.flag("textReadOnly")
+            && (allowed("typeText") || allowed("replaceText"))
+        {
+            states.push("reported editable".to_owned());
+        }
+        if report.flag("selectable") && allowed("click") {
+            states.push("reported selectable".to_owned());
+        }
+        if report.flag("focusable") && allowed("focus") {
+            states.push("reported focusable".to_owned());
+        }
+    } else if node.false_flag("enabled") {
         states.push(
             if click_deferred(node) {
                 "reported disabled"
@@ -355,13 +490,22 @@ pub(super) fn state_labels(
     if node.flag("selected") {
         states.push("selected".to_owned());
     }
-    if let Some(toggle) = node
+    if let Some(report) = node.value("toggleReport") {
+        states.push(unknown_state("checked", report));
+    } else if let Some(toggle) = node
         .text("toggleState")
         .filter(|value| matches!(*value, "on" | "off" | "mixed"))
     {
-        if !(compact && BINARY_ROLES.contains(&value_role(node)) && show_value && value == Some(toggle)) {
+        if !(compact && show_value && toggle_value) {
             states.push(toggle.to_owned());
         }
+    } else if show_value && matches!(value_role(node), "checkBox" | "switch") && node.text("value") == Some("") {
+        // A reported empty string is not evidence for either toggle state.
+        // Keep the literal value too, so a subsequent typed report replaces it.
+        states.push("checked unknown".to_owned());
+    }
+    if let Some(report) = node.value("busyReport") {
+        states.push(unknown_state("busy", report));
     }
     for state in ["busy", "unsaved", "invalid"] {
         if node.flag(state) {
@@ -395,14 +539,16 @@ pub(super) fn state_labels(
     }
     let ordinary = CONVENTIONAL.contains(&role(node));
     let selectable = node.flag("selectable");
-    let enabled = !node.false_flag("enabled");
-    let show_focusable = !ordinary && !selectable && (!compact || !matches!(role(node), "group" | "webArea"));
+    let enabled = !node.false_flag("enabled") && node.value("enabledReport").is_none();
+    let lone_input = enabled && !selectable && role(node) == "group"
+        && node.input_only_content().map_err(|_| TextError::Invalid("input group evidence"))?;
+    let show_focusable = !ordinary && !selectable && (!compact || !matches!(role(node), "group" | "webArea") || lone_input);
     if let Some(caps) = capabilities(node) {
         if enabled && caps.text("click") == Some("available") && !selectable && (!compact || !standard_click(node)) {
             states.push("clickable".to_owned());
         }
         if selectable
-            && !node.false_flag("enabled")
+            && enabled
             && !node.flag("selected")
             && caps.text("click") != Some("unavailable")
         {
@@ -411,16 +557,25 @@ pub(super) fn state_labels(
         if enabled && caps.text("typeText") == Some("available") {
             states.push("text-input".to_owned());
         } else if enabled && caps.text("replaceText") == Some("available") {
-            states.push("replace-only".to_owned());
+            // A value setter does not settle whether keyboard input, selection
+            // or invocation would work. Report only the observed distinction.
+            states.push(TEXT_REPLACEMENT.to_owned());
+            if caps.text("typeText") == Some("unavailable") {
+                states.push(TYPING_UNAVAILABLE.to_owned());
+            }
         }
         if caps.text("replaceText") == Some("unavailable") && caps.text("typeText") != Some("unavailable") {
             states.push("replace unavailable".to_owned());
         }
         if enabled && caps.text("focus") == Some("available") && caps.text("typeText") != Some("available") && show_focusable {
             states.push("focusable".to_owned());
+        } else if (lone_input || enabled && (role(node) == "staticText" || node.flag("offscreen")) && show_focusable)
+            && node.flag("focusable") && caps.text("focus") == Some("unknown")
+        {
+            states.push("reported focusable".to_owned());
         }
     } else {
-        if selectable && !node.flag("selected") && !node.false_flag("enabled") {
+        if selectable && !node.flag("selected") && enabled {
             states.push("selectable".to_owned());
         } else if enabled && !selectable && node.flag("pressable") && !ordinary {
             states.push("clickable".to_owned());
@@ -428,6 +583,13 @@ pub(super) fn state_labels(
         if enabled && node.flag("focusable") && show_focusable {
             states.push("focusable".to_owned());
         }
+    }
+    // A selection capability says nothing about the observed selection.
+    // In particular a partial collection cannot rule out unreported members.
+    if let Some(report) = node.value("selectionReport") {
+        states.push(unknown_state("selection", report));
+    } else if selectable && !node.flag("selected") && !node.false_flag("selected") {
+        states.push("selection unknown".to_owned());
     }
     if enabled && node.flag("editable") && !node.flag("textReadOnly") && !node.flag("readOnly")
         && !TEXT_ROLES.contains(&role(node)) && capabilities(node).is_none_or(|caps| {
@@ -438,15 +600,27 @@ pub(super) fn state_labels(
     if node.flag("submenu") {
         states.push("submenu".to_owned());
     }
+    if let Some(report) = node.value("expansionReport") {
+        states.push(unknown_state("expansion", report));
+    }
     if let Some(label) = node.disclosure_state() {
         states.push(label.to_owned());
     } else if enabled && node.flag("expandable") {
         states.push("expandable".to_owned());
     }
+    if let Some(report) = node.value("focusReport") {
+        states.push(unknown_state("focus flag", report));
+    }
     if focused {
         states.push("focused".to_owned());
     } else if node.flag("focused") {
         states.push("reports focus".to_owned());
+    }
+    if node.flag("accessibilityFocused") {
+        states.push("accessibility focus".to_owned());
+    }
+    if node.flag("virtualized") {
+        states.push("virtualized".to_owned());
     }
     if node.flag("modal") {
         states.push("modal".to_owned());
@@ -518,6 +692,12 @@ fn contains_text(projection: &Projection, node: &ProjectionNode) -> Result<bool>
         pending.extend(&child.children);
     }
     Ok(false)
+}
+
+// A static control's own value can change independently of its searchable title.
+// Leave captions composed from other objects in their existing spelling.
+pub(super) fn owns_text_value(node: &ProjectionNode) -> bool {
+    node.flag("_factBacked") && node.native_fields.text("value").is_some_and(|text| node.text("value") == Some(text))
 }
 
 pub(super) fn value_label(projection: &Projection, node: &ProjectionNode) -> Result<&'static str> {
@@ -645,15 +825,22 @@ fn ordinary_control(node: &ProjectionNode) -> bool {
         || node.flag("_factBacked") && capabilities(node).is_some_and(|caps| caps.text("click") == Some("available"))
 }
 
-pub(super) fn secondary_actions(node: &ProjectionNode) -> Vec<&Value> {
+// The provider can expose column ordering through a button carrying only
+// the column title. Advertise the actual command, never infer a direction
+// or an invocation from the title or the subrole alone.
+pub(crate) fn sort_command(node: &ProjectionNode, action: &Value) -> bool {
+    role(node) == "button" && node.text("subrole") == Some("sort")
+        && action.text("kind") == Some("invoke") && action.text("name") == Some("AXPress")
+}
+
+pub(super) fn secondary_actions<'a>(
+    node: &'a ProjectionNode, commands: &crate::facts::provider::CommandContext<'_>,
+) -> Vec<&'a Value> {
     let actions = node.seq("actions");
     let cap = capabilities(node);
     let selected = node.flag("selectable");
     let role = role(node);
     let menu_item = matches!(role, "menuItem" | "menuBarItem");
-    let has_invoke = actions
-        .iter()
-        .any(|action| action.text("kind").or_else(|| action.text("name")) == Some("invoke"));
     actions
         .iter()
         .filter(|action| {
@@ -664,17 +851,11 @@ pub(super) fn secondary_actions(node: &ProjectionNode) -> Vec<&Value> {
                 return true;
             }
             match kind {
+                Some("invoke") if sort_command(node, action) || commands.separate_invoke(action) => true,
                 Some("invoke") if !selected => !cap.map_or(ordinary_control(node) || menu_item, |cap| {
                     cap.text("click") == Some("available")
                 }),
                 Some("select") if !selected && cap.is_none() && menu_item => false,
-                Some("show_menu")
-                    if !selected
-                        && node.flag("pressable")
-                        && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
-                {
-                    has_invoke || cap.is_some_and(|cap| cap.text("click") != Some("available"))
-                }
                 Some("expand" | "collapse") if node.flag("expandable") && cap.is_none() => false,
                 _ => true,
             }
@@ -695,8 +876,11 @@ pub(crate) fn actions(
     let mut labels = Vec::new();
     let mut native = Vec::new();
     let mut pairs = Vec::new();
-    let keys = crate::action_keys::aliases(node.seq("actions"));
-    for action in secondary_actions(node) {
+    let actions = node.seq("actions");
+    let commands = crate::facts::provider::CommandContext::new(actions);
+    let keys = crate::action_keys::aliases(actions);
+    let mut seen = HashSet::new();
+    for action in secondary_actions(node, &commands) {
         native.push(action.clone());
         let name = action.text("name").ok_or(TextError::Invalid("action name"))?;
         if options.compact
@@ -707,9 +891,22 @@ pub(crate) fn actions(
         {
             continue;
         }
-        let label = super::atoms::action_caption(keys.get(name).map(String::as_str).unwrap_or(name), action);
+        let label = action
+            .text("description")
+            .filter(|label| !label.is_empty())
+            .unwrap_or(name);
+        let ambiguous = commands.ambiguous(name, label) || label != name && commands.conflicting_descriptions(action);
+        let label = if let Some(key) = keys.get(name) {
+            crate::action_keys::explanation(action, key).map_or_else(
+                || field(key), |description| format!("{} [name: {}]", field(description), quoted(key)))
+        } else if ambiguous {
+            format!("{} [name: {}]", field(label), quoted(name))
+        } else {
+            field(label)
+        };
         pairs.push((name.to_owned(), label.clone()));
-        if !labels.contains(&label) {
+        let unique = if actions.len() <= 8 { !labels.contains(&label) } else { seen.insert(label.clone()) };
+        if unique {
             labels.push(label);
         }
     }
@@ -862,7 +1059,9 @@ fn child_hints(
                 format!(", offset {start}")
             };
             let mut description = format!("{read}/{total} read{offset}");
-            if let Some(next) = next {
+            if observation_only(node) && (next.is_some() || end != total) {
+                description.push_str("; partial");
+            } else if let Some(next) = next {
                 if options.public_api {
                     description.push_str("; partial; cursor below");
                 } else {
@@ -955,12 +1154,11 @@ fn capture_caption(
     complete_emission: bool, options: &LineOptions<'_>,
 ) {
     let Some(evidence) = options.compression_evidence else { return; };
-    let facts: Vec<_> = node.provenance.iter().filter(|(field, _)| field == attribute)
-        .flat_map(|(_, value)| value.parts.iter().flat_map(|part| part.facts.iter().cloned()))
-        .collect();
+    let mut facts = node.provenance.iter().filter(|(field, _)| field == attribute)
+        .flat_map(|(_, value)| value.parts.iter().flat_map(|part| &part.facts)).peekable();
     let complete = complete_emission && node.text(attribute).is_some_and(|value| !value.is_empty())
-        && !facts.is_empty() && facts.iter().all(|fact| evidence.complete_text.contains(fact));
-    captions.push(UrlCaption { field: attribute.to_owned(), text: rendered.to_owned(), facts, complete });
+        && facts.peek().is_some() && facts.all(|fact| evidence.complete_text.contains(fact));
+    captions.push(UrlCaption { text: rendered.into(), complete });
 }
 
 #[derive(Default)]
@@ -1051,27 +1249,36 @@ fn node_line(
             && node.value("value") != node.value("name")
             && node.value("value") != node.value("description");
     let raw_value = node.text("value");
-    let value = binary_value(node, raw_value).or(raw_value);
+    let toggle_value = binary_value(node);
+    let value = toggle_value.or(raw_value);
     let states = state_labels(
         node,
         options.compact,
         focused,
         !selected_descendants.is_empty(),
-        value,
+        toggle_value.is_some(),
         show_value,
     )?;
     for (flag, active) in [
         ("enabled", node.false_flag("enabled")), ("selected", node.flag("selected")),
+        ("selectionReport", node.value("selectionReport").is_some()),
+        ("enabledReport", node.value("enabledReport").is_some()),
+        ("toggleReport", node.value("toggleReport").is_some()),
+        ("busyReport", node.value("busyReport").is_some()),
+        ("focusReport", node.value("focusReport").is_some()),
+        ("expansionReport", node.value("expansionReport").is_some()),
         ("busy", node.flag("busy")), ("headingLevel", node.value("headingLevel").is_some_and(|value| value.as_i64() != Some(0))),
         ("landmarkType", node.text("landmarkType").is_some_and(|value| !value.is_empty())),
         ("focused", !focused && node.flag("focused")),
+        ("accessibilityFocused", node.flag("accessibilityFocused")),
+        ("virtualized", node.flag("virtualized")),
         ("modal", node.flag("modal") || node.false_flag("modal") && dialog(node)),
         ("visible", hidden(node)), ("showing", hidden(node)),
     ] {
         if active { claims.display(node, flag); }
     }
-    if let Some(toggle) = node.text("toggleState").filter(|value| matches!(*value, "on" | "off" | "mixed")) {
-        let kind = if options.compact && BINARY_ROLES.contains(&value_role(node)) && show_value && value == Some(toggle) {
+    if matches!(node.text("toggleState"), Some("on" | "off" | "mixed")) {
+        let kind = if options.compact && show_value && toggle_value.is_some() {
             ClaimKind::Equivalent
         } else { ClaimKind::Display };
         claims.record(node, "toggleState", node.id, kind);
@@ -1141,8 +1348,8 @@ fn node_line(
         let label = if share_index_basis { "Index" } else { "Index (0-based)" };
         fields.push(format!("{label}: {}", scalar_number(value)?));
     }
-    if click_deferred(node) {
-        fields.push("Click: deferred".to_owned());
+    for (_, label) in deferred_operations(node) {
+        fields.push(format!("{label}: deferred"));
     }
     if let Some(owner) = node.text("editorOwnerRef").filter(|owner| !owner.is_empty()) {
         fields.push(format!("Editor for: {owner}"));
@@ -1163,18 +1370,8 @@ fn node_line(
     if let Some(value) = node.text("placeholder").filter(|value| !value.is_empty()) {
         fields.push(format!("Placeholder: {}", claims.caption(node, "placeholder", value, options.compact)));
     }
-    if let (Some(expanded), Some(disclosing)) = (node.value("expanded"), node.value("disclosing")) {
-        if expanded != disclosing {
-            claims.display(node, "disclosing");
-            let state = if disclosing.as_bool() == Some(true) {
-                "expanded"
-            } else {
-                "collapsed"
-            };
-            fields.push(format!("Disclosure state: {state} (native reports disagree)"));
-        }
-    }
-    if let Some(caps) = capabilities(node).filter(|_| !node.false_flag("enabled") && node.seq("blockedBy").is_empty()) {
+    if let Some(caps) = capabilities(node).filter(|caps| !caps.flag("observationOnly")
+        && !node.false_flag("enabled") && node.seq("blockedBy").is_empty()) {
         let standard = if options.compact {
             standard_click(node)
         } else {
@@ -1200,7 +1397,8 @@ fn node_line(
         capture_caption(&mut captions, node, "description", &rendered, full, options);
         fields.push(format!("Description: {rendered}"));
     }
-    let mut decision_value = None;
+    // Limits, visibility and item status have their own provenance. They
+    // cannot supply the scalar value, even when that read is unavailable.
     for (attribute, label) in [
         ("rangeMinimum", "Minimum"),
         ("rangeMaximum", "Maximum"),
@@ -1222,7 +1420,6 @@ fn node_line(
                 json(value, JsonFormat::Literal)?
             };
             fields.push(format!("{label}: {value}"));
-            decision_value = Some(value);
         }
     }
     for (attribute, label, allow_empty) in [
@@ -1250,9 +1447,6 @@ fn node_line(
         }
     }
     let value_parts = shortened(raw_value.unwrap_or_default(), VALUE_LIMIT)?;
-    // The existing diagnostic formatter reuses the last decision's display
-    // value for the following scalar line. Keep that legacy presentation here.
-    let value = decision_value.as_deref().or(value);
     let value_label = value_label(projection, node)?;
     let embedded = if options.compact {
         value.and_then(compact_embedded)
@@ -1265,8 +1459,8 @@ fn node_line(
         && (raw_value.is_some_and(|value| value.contains(['\n', '\r'])) || value_parts.omitted != 0);
     if show_value && !block {
         if embedded.is_none() { claims.display(node, "value"); }
-        let natural =
-            options.compact && role == "staticText" && name.is_none() && description.is_none() && value.is_some();
+        let natural = options.compact && role == "staticText" && name.is_none()
+            && description.is_none() && value.is_some() && !owns_text_value(node);
         let value = embedded
             .clone()
             .or_else(|| value.map(field))
@@ -1329,8 +1523,8 @@ fn node_line(
         fields.push(format!("Selected text: {}", field(value)));
     }
     fields.extend(action_fields(projection, node, options)?);
-    if node.flag("actionsUnavailable") {
-        fields.push("Secondary Actions: <unavailable>".to_owned());
+    if catalogue_notice(node) {
+        fields.push("Action list: incomplete".to_owned());
     }
     let help = node.text("help");
     if let Some(value) =
@@ -1357,6 +1551,10 @@ fn node_line(
                 claims.record(child, "help", node.id, ClaimKind::Equivalent);
             }
         }
+    }
+    let enabled = enablement(node);
+    if enabled == Enablement::Missing {
+        fields.push(MISSING_ENABLEMENT.to_owned());
     }
     let mut url_index = None;
     if let Some(value) = node
@@ -1568,6 +1766,9 @@ fn node_line(
             related: Vec::new(),
             partial: partial.is_some() && deferred_menu.is_none(),
             layout,
+            omitted_action_keys: None,
+            enablement: enabled,
+            implicit_invocation: false,
         },
         lines,
         summary,
@@ -1905,6 +2106,9 @@ impl<'a> Visitor<'a> {
             self.share_index_basis,
             LineClaims(self.options.record_fields.then_some(&mut self.claims)),
         )?;
+        if node.value("itemStatus").is_some() {
+            self.seed.section.local_status.push(node.reference.clone());
+        }
         if let Some(fields) = line.empty_value_slots {
             self.seed.empty_value_slots.insert(node.reference.clone(), fields);
         }

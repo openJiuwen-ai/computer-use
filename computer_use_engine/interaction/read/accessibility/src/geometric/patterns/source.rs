@@ -100,11 +100,9 @@ pub(super) fn inline_chain(
         {
             return None;
         }
-        if let Some(atoms) = context.atoms {
+        if let Some(atoms) = context.shapes {
             let atom = atoms.get(&reference)?;
-            if atom.partial || atom.slots.iter().any(|slot| {
-                slot.block || slot.value.as_str().is_some_and(|value| value.contains(['\r', '\n']))
-            }) {
+            if atom.partial || atom.multiline {
                 return None;
             }
         }
@@ -159,7 +157,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        geometric::{AtomLayoutEvidence, AtomSlot},
+        geometric::{LayoutShape},
         geometry::Geometry,
         projection::{Projection, ProjectionOptions},
     };
@@ -167,8 +165,8 @@ mod tests {
     fn node(reference: &str, role: &str, children: Vec<Value>, fields: Vec<(&str, Value)>) -> Value {
         Value::Map(
             [
-                ("ref", Value::Text(reference.to_owned())),
-                ("role", Value::Text(role.to_owned())),
+                ("ref", Value::text(reference.to_owned())),
+                ("role", Value::text(role.to_owned())),
                 ("children", Value::Seq(children)),
             ]
             .into_iter()
@@ -187,27 +185,8 @@ mod tests {
         Projection::prepare(root, &aliases, ProjectionOptions::default()).unwrap()
     }
 
-    fn atom(value: &str) -> AtomLayoutEvidence {
-        AtomLayoutEvidence {
-            role_label: String::new(),
-            source_description: None,
-            state_labels: Vec::new(),
-            has_actions: false,
-            actions_unavailable: false,
-            declarations: false,
-            partial: false,
-            focused: false,
-            slots: vec![AtomSlot {
-                key: "name".to_owned(),
-                format: "text".to_owned(),
-                value: Value::Text(value.to_owned()),
-                block: false,
-                caption: false,
-                protected: false,
-                preview: false,
-                label: None,
-            }],
-        }
+    fn atom(value: &str) -> LayoutShape {
+        LayoutShape::sample(Some(value))
     }
 
     #[test]
@@ -216,7 +195,7 @@ mod tests {
         let projection = projection(node("1", "group", vec![text], vec![]), &["1", "2"]);
         let bounds = Box { space: "window".to_owned(), x: 10.0, y: 20.0, width: 30.0, height: 40.0 };
         let geometry = Geometry::from([(NodeId(0), bounds)]);
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let root = plan.source_block(NodeId(0)).unwrap();
         let leaf = plan.source_block(NodeId(1)).unwrap();
@@ -227,7 +206,7 @@ mod tests {
         assert!(item_box(&plan, &context, leaf).is_none());
 
         let atoms = HashMap::from([(NodeId(0), atom("container")), (NodeId(1), atom("two\rlines"))]);
-        let atom_context = GeometricContext { atoms: Some(&atoms), ..context };
+        let atom_context = GeometricContext { shapes: Some(&atoms), ..context };
         assert_eq!(inline_chain(&plan, &atom_context, root), None);
 
         plan.projected_parents.remove(&NodeId(1));
@@ -251,7 +230,7 @@ mod tests {
         let row = node("1", "row", vec![cell("2", "columnHeader", 0), cell("3", "cell", 2)], vec![]);
         let projection = projection(row, &["1", "2", "3"]);
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let root = plan.source_block(NodeId(0)).unwrap();
         let children = plan.block(root).unwrap().children.clone();

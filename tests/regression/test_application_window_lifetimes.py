@@ -34,11 +34,17 @@ def test_application_reference_returns_latest_entry_identity_and_never_reuses_a_
     current = ApplicationEntry("first-session", "instance:1", "Current", True)
     replacement = ApplicationEntry("next-session", "instance:1", "Replacement", True)
 
+    assert references.running_reference("first-session", original.selector) is None
     assert references.publish(original) == 0
+    assert references.running_reference("first-session", original.selector) is None
     assert references.resolve(0, original.session) is original
     assert references.publish(current) == 0
+    assert references.running_reference("first-session", current.selector) == 0
+    assert references.running_reference("next-session", current.selector) is None
     assert references.resolve(0.0, current.session) is current
     assert references.publish(replacement) == 1
+    assert references.running_reference("next-session", replacement.selector) == 1
+    assert references.running_reference("first-session", current.selector) == 0
     assert references.resolve(1, replacement.session) is replacement
     with pytest.raises(ComputerUseError) as stale:
         references.resolve(0, replacement.session)
@@ -407,6 +413,38 @@ def test_hidden_window_modal_observation_does_not_grant_receiver_and_ack_is_per_
         assert controller.interfaces.keyboard_context(app).root_window == "b"
     finally:
         set_observation_handler(None)
+
+
+@pytest.mark.parametrize("scope", ["original", "explicit", "unconfirmed", "replaced", "app"])
+def test_refresh_that_confirms_sheet_closure_preserves_only_the_pinned_root(scope):
+    child = {**surface("sheet", parent="a"), "modal": True}
+    controller, app = setup(surface("a"), surface("b"), child)
+    app._instance.observed.update(("a", "b", "sheet"))
+    window = window_scope(controller, app, ref(app, "a"))
+    owner = app if scope == "app" else window
+    owner._context = "sheet"
+    publish(controller, owner, "attached sheet", None, directory=app._instance.directory)
+    selected = controller.interfaces.keyboard_context(owner)
+    assert selected.root_window == "sheet"
+    original = window._window_identity
+    root = surface("a", scope="replacement" if scope == "replaced" else "a")
+    ended = () if scope == "unconfirmed" else (child,)
+    current = directory(surface("b"), root, focus="b", ended=ended, partial=not ended)
+    controller.reader.directory._query = AsyncMock(return_value=current)
+    dispatch = AsyncMock()
+    controller.interfaces.write = SimpleNamespace(arun=dispatch)
+    key = controller.interfaces.keyboard(
+        owner, "press_key", {"key": "a"}, None, target=selected if scope == "explicit" else None,
+    )
+    if scope == "original":
+        asyncio.run(key)
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[0].target == original
+    else:
+        with pytest.raises(ComputerUseError):
+            asyncio.run(key)
+        dispatch.assert_not_awaited()
+    controller.reader.directory._query.assert_awaited_once()
 
 
 def test_modal_receiver_relationship_is_rechecked_after_target_pin():

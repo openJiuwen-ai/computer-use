@@ -13,16 +13,32 @@ import ApplicationServices
     private let reader: NativeApplicationReader
     private let control: NativeElementControl
     private let facts: NativeFactCollector
-    init(windowQuery: NativeWindowQueryAPI? = nil) {
-        let registry = ApplicationElements()
+    init(windowQuery: NativeWindowQueryAPI? = nil, registry: ApplicationElements = ApplicationElements()) {
         let inspection = NativeElementInspection(registry: registry)
         self.registry = registry
         self.reader = NativeApplicationReader(registry: registry, inspection: inspection, query: windowQuery)
         self.control = NativeElementControl(registry: registry, inspection: inspection)
-        self.facts = NativeFactCollector(registry: registry, inspection: inspection)
+        self.facts = NativeFactCollector(registry: registry, inspection: inspection, peerQuery: AXPeerRead.read)
     }
 
     func retainNode(_ ref: String) -> (() -> Void)? { registry.retain(ref) }
+
+    /// Only an existing window boundary may constrain a movement. A sheet,
+    /// a web document, or a now-readable attribute cannot create one.
+    func observedWindowDocument(_ ref: String, matching window: AXUIElement) -> String? {
+        guard let target = registry.target(ref) else { return nil }
+        return Self.windowDocument(of: target, matching: window)
+    }
+
+    static func windowDocument(of target: ApplicationElements.Target, matching window: AXUIElement) -> String? {
+        if target.role == kAXWindowRole, CFEqual(target.element, window) {
+            return target.identity.attributes[kAXDocumentAttribute]
+        }
+        return target.context.last {
+            $0.identity.attributes[kAXRoleAttribute] == kAXWindowRole
+                && $0.native.element.map { CFEqual($0, window) } == true
+        }?.identity.attributes[kAXDocumentAttribute]
+    }
 
     /// Consume a directory's positive end-of-lifetime evidence, never a missing
     /// node in a partial content observation or a cache capacity decision.
@@ -70,12 +86,17 @@ import ApplicationServices
         preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil,
         observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
     ) async throws -> NativeCollectedObservation {
+        var prepared: NativeFactCollector.ReadStart?
+        if fullWindowRead, childrenPage == nil, relationPage == nil {
+            prepared = try await facts.startWindowRead(
+                ref, updates: chromiumWindowReads, preserveRefresh: preserveWindowReadRefresh)
+        }
         let collection = try facts.collect(
             ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: childrenPage,
             relationPage: relationPage, advertisedFields: advertisedFields, followRelations: followRelations,
             textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement,
-            windowRead: fullWindowRead ? chromiumWindowReads : nil, preserveWindowReadRefresh: preserveWindowReadRefresh,
-            resultRows: resultRows, observedInputWindows: observedInputWindows)
+            windowRead: fullWindowRead ? chromiumWindowReads : nil, prepared: prepared,
+            resultRows: resultRows, observedInputWindows: observedInputWindows, leafHints: reader.leafHints)
         if let resultRows { return try await resultRows.settle(original: collection) }
         return collection
     }
@@ -116,11 +137,12 @@ import ApplicationServices
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose = .observation, profile: NativeInspectQuery.SurfaceProfile = .accessibility,
         modalHints: [NativeApplicationReader.ModalHint] = [],
+        response: NativeResponseEvidence.Request? = nil,
         reportIssue: ((NativeApplicationReader.WindowIssue) -> Void)? = nil
     ) throws -> [Window] {
         return try reader.windows(
             app, nativeWindows: nativeWindows, contentRoot: contentRoot, purpose: purpose, profile: profile,
-            modalHints: modalHints, reportIssue: reportIssue)
+            modalHints: modalHints, response: response, reportIssue: reportIssue)
     }
 
     func inputBoundary(
@@ -130,6 +152,10 @@ import ApplicationServices
     ) throws -> NativeApplicationReader.InputBoundary {
         try reader.inputBoundary(app, nativeWindows: nativeWindows, contentRoot: contentRoot, required: required,
                                  modalHints: modalHints, expandMissingRequired: expandMissingRequired)
+    }
+
+    func confirmsDeclaredRoot(_ window: AXUIElement, native: NativeWindows.Window, ref: String) throws -> Bool {
+        try reader.confirmsDeclaredRoot(window, native: native, ref: ref)
     }
 
     func knownWindowReference(_ element: AXUIElement, app: NSRunningApplication, process: NativeProcessIdentity)

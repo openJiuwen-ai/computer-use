@@ -39,11 +39,12 @@ def test_offer_pending_row_guidance_without_selecting_a_button():
     assert not guidance("2 text X | 3 button (disabled) Open")
 
 
-def test_toolkit_adds_guidance_to_returned_content_and_keeps_raw_receipt(monkeypatch):
+@pytest.mark.parametrize("input_mode", ["default", "foreground"])
+def test_toolkit_adds_guidance_to_returned_content_and_keeps_raw_receipt(monkeypatch, input_mode):
     from mcp.types import CallToolResult, TextContent
 
     emitted = []
-    toolkit = ComputerUseToolkit(on_event=lambda kind, data: emitted.append(kind))
+    toolkit = ComputerUseToolkit(AgentConfig(input_mode=input_mode), on_event=lambda kind, data: emitted.append(kind))
     tree = "AX: collected\n2 text A | 3 button (disabled) View"
     answer = CallToolResult(content=[TextContent(type="text", text=tree)])
     transport = AsyncMock(return_value=answer)
@@ -94,10 +95,30 @@ def test_hint_recognizes_repeated_row_controls_without_copying_screen_text():
     )
     hint = guidance(header + rows)
     assert "app_id" not in hint and "Open" not in hint
-    assert "app.click_when_ready(window=window_ref, labels=[field_text], button=caption)" in hint
+    assert "result = app.click_when_ready(window=window_ref, labels=[field_text], button=caption)" in hint
+    assert "result.status and result.observation" in hint
     assert "app.click_when_ready(app_id" not in hint
     assert not guidance(rows)
     assert not guidance(header + rows.replace("6 button", "3 button"))
     assert not guidance(header + rows.replace("Open, Actions", "Save, Actions"))
     assert not guidance(header + "1 button Open\n2 button Open")
     assert guidance(header + "2 text A | 3 button (disabled, collapsed) Open")
+
+
+def test_compact_row_hint_pairs_only_direct_cell_text_with_its_own_button():
+    from computer_use_agent.conditional_click import guidance
+
+    tree = (
+        "AX: collected\n1 text Orders\n"
+        "2 Row: 1 | 3 cell Column: 1 | 5 cell Column: 2\n"
+        " Within cell 3:\n 4 text First\n Within cell 5:\n 6 button Stop\n"
+        "7 Row: 2 | 8 cell Column: 1 | 10 cell Column: 2\n"
+        " Within cell 8:\n 9 text Second\n Within cell 10:\n 11 button Stop\n"
+        "12 text Outside\n 13 button Stop"
+    )
+    hint = guidance(tree)
+    assert "4 -> 6" in hint and "9 -> 11" in hint
+    assert "1 ->" not in hint and "12 ->" not in hint
+    assert all(word not in hint for word in ("Orders", "First", "Second", "Stop", "Outside"))
+    assert "4 ->" not in guidance(tree.replace("Within cell 3:", "Within cell 99:"))
+    assert "4 ->" not in guidance(tree.replace(" 6 button Stop", "6 button Stop"))

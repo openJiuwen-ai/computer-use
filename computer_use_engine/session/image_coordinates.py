@@ -78,9 +78,21 @@ class ImageCoordinates:
         """Express a retained source-image point in the delivered image's pixels."""
         if any(not math.isfinite(value) or not 0 <= value <= bound for value, bound in zip(point, self.source_size)):
             raise local_failure("coordinates are outside the captured image")
-        width, height = self.content_extent
-        x, y = point
-        return x * width / self.source_size[0], y * height / self.source_size[1]
+
+        def project(value: float, source: int, delivered: float) -> float:
+            position = value * delivered / source
+            # A round trip can move a visual center across a pixel edge
+            # and hit the transparent side of an overlaid window. Adjust
+            # only this projection, never a caller's raw image coordinates.
+            restored = position * source / delivered
+            if math.floor(restored) != math.floor(value):
+                return math.nextafter(position, math.inf if restored < value else -math.inf)
+            return position
+
+        return (
+            project(point[0], self.source_size[0], self.content_extent[0]),
+            project(point[1], self.source_size[1], self.content_extent[1]),
+        )
 
     def source_parameters(self, operation: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
         """Convert pointer positions once; retain every non-coordinate parameter."""

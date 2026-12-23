@@ -36,6 +36,8 @@ def plan(value: ApplicationSelection, control: Control) -> ReadPlan:
         request.directory_profile,
         scope_managed=request.scope_managed,
         include_menus=request.include_menus,
+        feedback_window=request.feedback_window,
+        feedback_child=request.feedback_child,
     )
 
 

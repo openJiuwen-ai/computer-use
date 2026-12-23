@@ -204,6 +204,8 @@ def test_global_cancellation_preserves_only_a_returned_step(monkeypatch, cancel_
         assert "Action already dispatched: Original wheel dispatched." in caught.value.__notes__
         assert ("Action receipt could not be published." in caught.value.__notes__) is host_failure
         assert len(published) == 1
+        assert published[0] is caught.value.action_receipt
+        assert published[0]["scope_cleanup"] == "unknown"
 
 
 @pytest.mark.parametrize("cancel_at", ["execute", "finish"])
@@ -225,7 +227,8 @@ def test_mcp_global_cancellation_displays_only_a_returned_step(monkeypatch, canc
             calls.append(sequence)
             return computer
 
-        host = runtime.Runtime(lambda _message: None, computer_factory=factory)
+        messages = []
+        host = runtime.Runtime(messages.append, computer_factory=factory)
         try:
             message = {"code": "computer.scroll('right', at=(-124, 50), pages=.25)", "executionId": "global-cancel"}
             result = await host.execute(message, cancellation=cancellation)
@@ -235,13 +238,18 @@ def test_mcp_global_cancellation_displays_only_a_returned_step(monkeypatch, canc
         assert result["isError"] is True
         assert calls == [["begin", "execute", "finish"]]
         receipts = result["_meta"]["computer-use"]["receipts"]
+        streamed = [message["receipt"] for message in messages if "receipt" in message]
         if cancel_at == "execute":
-            assert receipts == [] and result["content"] == []
+            assert receipts == streamed == [] and result["content"] == []
         else:
             receipt, = receipts
             assert receipt["status"] == "dispatched" and receipt["detail"] == "Original wheel dispatched."
             assert receipt["impact"]["attempts"][0]["cleanup"] == "complete"
-            assert "scope_cleanup" not in receipt
+            # The returned input unit completed its own cleanup. Cancellation
+            # interrupted the later finish request for the enclosing scope.
+            (prefix,) = streamed
+            assert prefix["status"] == receipt["status"] and prefix["number"] == 1
+            assert prefix["scope_cleanup"] == receipt["scope_cleanup"] == "unknown"
             text, = result["content"]
             assert text["text"].count("Action [dispatched]") == 1
             assert "Scope cleanup: unknown." in text["text"]

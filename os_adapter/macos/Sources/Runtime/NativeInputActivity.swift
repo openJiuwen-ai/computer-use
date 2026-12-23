@@ -67,6 +67,10 @@ import Darwin
         value.timeZone = TimeZone(secondsFromGMT: 0)
         return value
     }()
+    // A modifier down on an ordinary key request establishes a real prefix.
+    // Its paired release also uses flagsChanged and cannot advance this state.
+    enum ShortcutMain { case notPosted, possible, posted }
+    private(set) var shortcutMain: ShortcutMain?
     private var sequence = 0
     private var effects = 0
     private var pending = [Int: PendingEffect]()
@@ -139,6 +143,14 @@ import Darwin
         event: CGEvent? = nil, windowOrderScope: WindowOrderScope = .addressedWindow
     ) -> Effect? {
         guard !ended else { return nil }
+        let modifierRelease = device == .keyboard && eventType == Int(CGEventType.flagsChanged.rawValue)
+            ? PairedRelease.current : nil
+        let stage = modifierRelease == .cleanup ? Stage.cleanup : stage
+        if shortcutMain == .notPosted, device == .keyboard, stage == .input,
+            eventType == Int(CGEventType.keyDown.rawValue)
+        {
+            shortcutMain = .possible
+        }
         effects += 1
         let before = snapshot()
         observeForeground(before)
@@ -161,7 +173,8 @@ import Darwin
             "window": window as Any? ?? NSNull(), "presenterPID": presenter as Any? ?? NSNull(),
             "eventType": eventType as Any? ?? NSNull(),
             "eventRole": eventType.map { type in
-                [CGEventType.leftMouseUp, .rightMouseUp, .otherMouseUp, .keyUp].contains { Int($0.rawValue) == type }
+                modifierRelease != nil
+                    || [CGEventType.leftMouseUp, .rightMouseUp, .otherMouseUp, .keyUp].contains { Int($0.rawValue) == type }
                     ? "release" : "event"
             } as Any? ?? NSNull(), "point": point.map { ["x": $0.x, "y": $0.y] } as Any? ?? NSNull(),
             "sharedResources": resources, "foregroundReceiver": receiver
@@ -230,6 +243,15 @@ import Darwin
         var summary = pendingEffect.effect
         summary.state = nativeInvoked == true ? "invoked" : nativeInvoked == false ? "notInvoked" : "possible"
         completedEffects.insert(summary)
+        if summary.device == .keyboard, summary.stage == .input, metadata["intent"] as? String == "key",
+            effect.fields["eventRole"] as? String == "event", let type = effect.fields["eventType"] as? Int
+        {
+            if type == Int(CGEventType.flagsChanged.rawValue), nativeInvoked == true, shortcutMain == nil {
+                shortcutMain = .notPosted
+            } else if type == Int(CGEventType.keyDown.rawValue), shortcutMain != nil {
+                shortcutMain = nativeInvoked.map { $0 ? .posted : .notPosted } ?? .possible
+            }
+        }
         let after = snapshot()
         observeForeground(after)
         observeWindowOrder()
@@ -256,6 +278,11 @@ import Darwin
         observeForeground(final)
         observeWindowOrder()
         possible.formUnion(pending.values.flatMap { $0.resources })
+        // Ownership can change during the first snapshot, before any
+        // clipboard mutation is actually invoked.
+        if clipboardRestoration == "unknown", !shared.contains("clipboard"), !possible.contains("clipboard") {
+            clipboardRestoration = "notUsed"
+        }
         completedEffects.formUnion(pending.values.map { $0.effect })
         var summaries = completedEffects
         if summaries.count > 128 {
@@ -326,10 +353,27 @@ import Darwin
         windowOrder?.observe(windows)
     }
 
+    /// Record the time between the owner's mutations as an upper bound.
+    /// A later copy may have shortened exposure. No clipboard bytes or types
+    /// are retained and neither a post nor a timeout proves consumption.
+    func recordClipboardHandoff(
+        _ handoff: PasteboardTransaction.Handoff, original: Int, temporary: Int, lastObserved: Int,
+        ownershipIntervalMs: Double, handoffIntervalMs: Double, restoration: PasteboardTransaction.RestoreResult,
+        editObserved: Bool
+    ) {
+        guard !ended else { return }
+        record("clipboardHandoff", [
+            "originalGeneration": original, "temporaryGeneration": temporary, "lastObservedGeneration": lastObserved,
+            "handoff": handoff.rawValue, "ownershipIntervalMs": ownershipIntervalMs, "handoffIntervalMs": handoffIntervalMs,
+            "restoration": String(describing: restoration), "editObserved": editObserved,
+            "consumption": handoff.mainKeyPosted ? "unknown" : "notSent"
+        ])
+    }
+
     func recordClipboardRestoration(_ result: PasteboardTransaction.RestoreResult) {
         guard !ended, clipboardRestoration != "notUsed" else { return }
         switch result {
-        case .notUsed: break
+        case .notUsed, .unchanged: break
         case .restored: clipboardRestoration = "restored"
         case .ownershipLost: clipboardRestoration = "ownershipLost"
         case .failed: clipboardRestoration = "failed"

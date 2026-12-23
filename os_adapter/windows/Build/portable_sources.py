@@ -20,11 +20,13 @@ EXPANSIONS = {
         "Runtime/Resources",
         "Runtime/NativeWriteOperation.cs",
     ),
+    "NativeWindowKeyboard.cs": ("Control/VirtualInput",),
     "NativeExecution.cs": (
         "Contracts",
         "Control/Object",
         "Control/Click",
         "Control/SelectionInsert",
+        "Control/VirtualInput/InputProgress.cs",
         "Runtime/NativeWriteOperation.cs",
     ),
     "NativeKeyboard.cs": (
@@ -35,6 +37,7 @@ EXPANSIONS = {
     ),
     "NativePointer.cs": (
         "Control/NativeGlobalPointer.cs",
+        "Control/NativeForegroundInput.cs",
         "Control/NativeElementHit.cs",
         "Control/NativeCapturedPointerFrame.cs",
         "Control/NativePointerClickAdmission.cs",

@@ -16,6 +16,53 @@ from computer_use.errors import ComputerUseError
 SESSION = "00000000-0000-0000-0000-000000000001"
 
 
+@pytest.mark.parametrize("exit_first", [False, True])
+def test_startup_exit_preserves_the_owning_childs_terminal_diagnostic(exit_first):
+    """An exit notification or stdout EOF can be queued before the stderr pipe."""
+    from types import SimpleNamespace
+
+    from computer_use.native.connection import Connection
+
+    async def run():
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        drained = asyncio.Event()
+
+        async def wait():
+            if not exit_first:
+                await drained.wait()
+            return 1
+
+        child = SimpleNamespace(
+            pid=1, returncode=1, wait=wait, stdout=stdout, stderr=stderr,
+            stdin=SimpleNamespace(write=lambda _: None, is_closing=lambda: False, close=lambda: None),
+        )
+        connection = Connection(lambda: None)
+
+        async def connect(_deadline):
+            connection._child = child
+            connection._track_child(child, "failed-exec", {})
+
+        connection._connect = connect
+
+        async def deliver():
+            await asyncio.sleep(0)
+            stdout.feed_eof()
+            await asyncio.sleep(0)
+            stderr.feed_data(b"exec failed at startup\n")
+            stderr.feed_eof()
+            drained.set()
+
+        delivery = asyncio.create_task(deliver())
+        with pytest.raises(ComputerUseError) as failure:
+            await connection.request("finish", {"operation": "startup-fixture"}, {"timeoutMs": 5000})
+        await delivery
+        await connection.wait_closed()
+        assert failure.value.target == "hello" and failure.value.effect == "none"
+        assert "driver disconnected: exec failed at startup" in failure.value.detail
+
+    asyncio.run(run())
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS startup child and diagnostic pipe")
 @pytest.mark.parametrize("override", [False, True])
 def test_invalid_driver_exec_reports_the_child_hello_failure(tmp_path, monkeypatch, override):
@@ -302,7 +349,10 @@ def test_native_launch_preserves_driver_override_and_platform_transport(
     monkeypatch.setattr(native, "startup_provenance", lambda _command: provenance)
     monkeypatch.setattr(native, "get_preview_handler", preview)
     monkeypatch.setattr(native.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(native.asyncio, "create_subprocess_exec", spawn)
+    if platform == "win32":
+        monkeypatch.setattr(native, "start_windows_driver", spawn)
+    else:
+        monkeypatch.setattr(native.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setenv("COMPUTER_USE_PREVIEW_FD", "3")
     monkeypatch.setenv("COMPUTER_USE_LIFETIME_FD", "4")
 

@@ -9,7 +9,7 @@ import Darwin
 /// process name alone never establishes ownership of another process's window.
 @MainActor enum NativeWindows {
     private static let ownership = NativeProcessOwnership()
-    struct Window {
+    struct Window: Equatable {
         let application: NSRunningApplication
         let process: NativeProcessIdentity
         let mapping: WindowGeometry.WindowMapping

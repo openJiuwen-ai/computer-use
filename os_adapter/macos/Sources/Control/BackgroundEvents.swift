@@ -143,14 +143,9 @@ import ApplicationServices
         try NativeKeyboardRecipient.resolve(window)
     }
 
-    @MainActor static func postKey(_ event: CGEvent, to recipient: KeyboardRecipient) {
+    static func addressKey(_ event: CGEvent, to recipient: KeyboardRecipient) {
         setField!(event, 40, Int64(recipient.pid))
         setField!(event, 51, Int64(recipient.window ?? 0))
-        let activity = NativeInputActivity.begin(
-            device: .keyboard, transport: .process, mechanism: "CGEvent.postToPid", pid: recipient.pid,
-            window: recipient.window, event: event, presenterPID: recipient.presenter)
-        event.postToPid(recipient.pid)
-        activity?.returned()
     }
 
     static func requireKeyboardRoute() throws {

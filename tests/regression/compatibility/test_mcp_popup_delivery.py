@@ -308,6 +308,17 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
         result, text = await call(f"port.trace.clear()\nclicked = app.element({match[1]}).click()")
         assert text.count("Action [dispatched]") == 1, text
         assert "ADD_DISPATCHED_ONCE" in text
+        meta = result.meta["computer-use"]
+        step, = meta["progress"]["steps"]
+        receipt, = meta["progress"]["receipts"]
+        assert receipt["step"] == step["number"] and receipt["target"] == f"Window 0 / Element {match[1]}"
+        assert step["outcome"] == "dispatched" and step["observationStatus"] == "partial"
+        assert any(
+            item.get("capturedAfterAction") == receipt["number"]
+            and item["index"] in receipt["deliveredBlocks"]
+            and "Open application" in result.content[item["index"]].text
+            for item in meta["observationBlocks"]
+        )
         assert "Open application" in text
         assert "Unchanged parent control" not in text  # The parent retains its delivered diff baseline.
         assert "unrelated AXError -25202" in text
@@ -346,7 +357,7 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
 
 
 def test_scope_managed_read_defers_display_without_duplicate_parent_projection(monkeypatch):
-    """Keep numbering's preview, but defer final display work until popup acquisition."""
+    """Preview the new popup, then prepare both current trees after acquisition."""
     from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
     from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 
@@ -372,15 +383,20 @@ def test_scope_managed_read_defers_display_without_duplicate_parent_projection(m
     assert "Search applications" in clicked.observation.text
     assert "Unchanged parent control" in clicked.observation.text
     trace = fixture.port.trace
-    # Rust numbering has its own preview path. Each window still needs just
-    # one numbering preview and one final, public projection.
+    # The parent has no new objects. The popup still needs visible-first
+    # allocation, and both current captures need their own public projection.
+    assert ("preview", "node:A") not in trace, trace
+    assert trace.count(("preview", "node:Sheet")) == 1, trace
     for root in ("node:A", "node:Sheet"):
-        assert trace.count(("preview", root)) == 1, trace
         assert trace.count(("prepare", root, True)) == 1, trace
         assert ("prepare", root, False) not in trace, trace
     last_capture = max(index for index, entry in enumerate(trace) if entry[0] in ("tree", "image"))
     first_projection = next(index for index, entry in enumerate(trace) if entry[0] == "prepare" and entry[2])
     assert first_projection > last_capture, trace
+    popup_ref = re.search(r"(\d+) [^\n]*Search applications", clicked.observation.text)
+    assert popup_ref is not None
+    search = fixture.app.element(int(popup_ref[1]))
+    assert (search._snapshot["binding"].root_window, search._snapshot["binding"].node) == ("Sheet", "search")
 
 
 @pytest.mark.anyio
@@ -388,6 +404,7 @@ def test_scope_managed_read_defers_display_without_duplicate_parent_projection(m
     "case",
     [
         "dismissed",
+        "consumed",
         "partial",
         "printed",
         "image",
@@ -434,10 +451,13 @@ async def test_same_call_transient_window_delivery(tmp_path, case):
             "reappeared": "button.click()",
             "replaced": "port.version = 2\nbutton.click()",
         }.get(case, "")
+        select_popup = "" if case == "dismissed" else (
+            "popup = next(info.id for info in opened.choices if info.title == 'Open application')\n"
+        )
         reply, text = await call(
             f"button = app.element({add[1]})\n"
             "opened = button.click()\n"
-            "popup = next(ref for ref, key in app._instance.windows.items() if key == 'Sheet')\n"
+            f"{select_popup}"
             f"{before_close}\n"
             "closed = button.click()\n"
             f"{after_close}"
@@ -445,6 +465,14 @@ async def test_same_call_transient_window_delivery(tmp_path, case):
         images = [block for block in reply.content if block.type == "image"]
         assert text.index("POPUP_OPEN_DISPATCHED") < text.index("POPUP_DISMISS_DISPATCHED")
         if case == "dismissed":
+            assert "Search applications" not in text and not images
+            assert "absent from the latest complete application observation" not in text
+            await call(
+                "assert opened.observation is None and opened.observation_status == 'not_requested'\n"
+                "assert ('tree', 'Sheet') not in port.trace, port.trace\n"
+                "assert closed.observation is not None"
+            )
+        elif case == "consumed":
             assert not images, text
             assert "Search applications" not in text
             note = "absent from the latest complete application observation"
@@ -536,3 +564,180 @@ def test_local_image_failure_keeps_the_delivered_element_binding(native_read):
     assert ref is not None
     fixture.app.element(int(ref[1])).click()
     assert ("write", "A", "add") in fixture.port.trace
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("view", ["tree", "both"])
+def test_one_collection_satisfies_explicit_read_and_still_discovers_popup(late, fixed, view):
+    from computer_use.client.execution import execution_scope
+
+    fixture = popup_fixture(transient=not late, capture_parent=view == "both")
+    app, port = fixture.app, fixture.port
+    initial = app.read()
+    add = re.search(r"(\d+) button Add application", initial.text)
+    assert add is not None
+    parent = next(ref for ref, key in app._instance.windows.items() if key == "A")
+    port.trace.clear()
+    with execution_scope(app._executor):
+        action = app.element(int(add[1])).click()
+        requested = app.read(view=view, full=True, window=parent if fixed else None)
+    assert port.trace.count(("write", "A", "add")) == 1, port.trace
+    assert port.trace.count(("tree", "Sheet")) == 1, port.trace
+    assert port.trace.count(("tree", "A")) <= 1, port.trace
+    assert "Search applications" in action.observation.text
+    assert any(item.title == "Open application" for item in action.choices)
+    if fixed and not late:
+        assert "Unchanged parent control" in requested.text
+        assert "Search applications" not in requested.text
+        assert "Unchanged parent control" not in action.observation.text
+    if view == "both":
+        assert requested.screenshot
+    assert port.opened == port.finished
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_image_only_read_and_automatic_text_keep_their_own_components(fixed, monkeypatch):
+    from computer_use.client.execution import execution_scope
+    from computer_use.native.queries import reading_write_result
+
+    fixture = popup_fixture(capture_parent=True, image_action_chain=True)
+    app, port = fixture.app, fixture.port
+    initial = app.read()
+    add = int(re.search(r"(\d+) button Add application", initial.text)[1])
+    port.trace.clear()
+    original = port.nodes
+    profile = []
+
+    async def nodes(*args, **kwargs):
+        profile.append(reading_write_result.get())
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(port, "nodes", nodes)
+    with execution_scope(app._executor):
+        step = app.element(add).click()
+        explicit = app.read(view="image", window=0 if fixed else None)
+    assert port.trace.count(("image", "A")) == 1, port.trace
+    assert port.trace.count(("tree", "A")) == 1, port.trace
+    assert profile == [True]
+    assert explicit.screenshot and "Unchanged parent control" not in explicit.text
+    assert "Unchanged parent control" in step.observation.text
+    assert not step.observation.screenshot
+    assert port.opened == port.finished
+
+
+def test_retained_points_do_not_require_images_between_clicks(native_read):
+    from computer_use.client.execution import execution_scope
+
+    fixture = popup_fixture(capture_parent=True, image_action_chain=True)
+    app, port = fixture.app, fixture.port
+    app.read(view="both")
+    point = app.point((4, 4), window=0)
+    port.trace.clear()
+    with execution_scope(app._executor):
+        first = app.click(at=point, window=0)
+        second = app.click(at=point, window=0)
+        final = app.read(window=0, view="both")
+    assert first.observation is None and first.observation_status == "not_requested"
+    assert second.observation is final
+    assert port.writes == 2
+    assert port.trace.count(("image", "A")) == 1
+    assert port.trace.count(("tree", "A")) == 1, port.trace
+    assert port.opened == port.finished
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("window", [None, 0])
+async def test_mcp_modal_receiver_can_take_the_next_key_before_the_script_returns(tmp_path, window):
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "computer_use_mcp"],
+        cwd=Path(__file__).resolve().parents[3],
+        env={**os.environ, "COMPUTER_USE_LOG_DIR": str(tmp_path)},
+    )
+    async with (
+        stdio_client(params) as (read, write),
+        ClientSession(read, write, read_timeout_seconds=timedelta(seconds=20)) as client,
+    ):
+        await client.initialize()
+        setup = inspect.getsource(popup_fixture) + """
+globals().update(vars(popup_fixture()))
+app.read()
+"""
+        initial = await client.call_tool("computer_use", {"code": setup})
+        text = "\n".join(x.text for x in initial.content if x.type == "text")
+        number = re.search(r"(\d+) button Add application", text)[1]
+        script = f"""
+actual = controller.engine.execute
+async def accept(intent, target, *args, **kwargs):
+    if intent.kind == 'click':
+        result = await actual(intent, target, *args, **kwargs)
+        port.popup_visible = True
+        return result
+    print('key target', target.root_window)
+    return dict(target='key', status='dispatched', detail='KEY_DISPATCHED_ONCE')
+controller.engine.execute = controller.engine.execute_in_call = accept
+app.element({number}).click()
+app.press_key("Escape", window={window!r})
+"""
+        result = await client.call_tool("computer_use", {"code": script})
+        text = "\n".join(x.text for x in result.content if x.type == "text")
+        assert not result.isError, text
+        assert "key target Sheet" in text, text
+        assert result.meta["computer-use"]["progress"]["receiptCount"] == 2
+
+
+def test_optional_automatic_projection_cannot_cancel_the_requested_image(monkeypatch):
+    from computer_use.client.execution import execution_scope
+    from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+
+    fixture = popup_fixture(capture_parent=True, image_action_chain=True)
+    app, port = fixture.app, fixture.port
+    add = int(re.search(r"(\d+) button Add application", app.read().text)[1])
+    present = InterfaceReadPipeline.present
+
+    async def render(self, owner, request, *args):
+        if request.view == "tree":
+            raise TimeoutError("Automatic text unavailable")
+        return await present(self, owner, request, *args)
+
+    monkeypatch.setattr(InterfaceReadPipeline, "present", render)
+    port.trace.clear()
+    with execution_scope(app._executor):
+        step = app.element(add).click()
+        image = app.read(window=0, view="image")
+    assert image.screenshot
+    assert step.status == "dispatched"
+    assert step.observation_status == "unavailable"
+    assert step.observation_error.code == "observation_timeout"
+    assert "Automatic text unavailable" in step.observation_error.detail
+    assert port.trace.count(("image", "A")) == port.trace.count(("tree", "A")) == 1
+    assert port.opened == port.finished
+
+
+@pytest.mark.parametrize("view", ["tree", "both", "image"])
+def test_explicit_parent_does_not_upgrade_automatic_only_popup_to_selected_text_or_pixels(view, monkeypatch):
+    from computer_use.client.execution import execution_scope
+    from computer_use.native.queries import reading_write_result
+
+    fixture = popup_fixture(capture_parent=True, transient=True)
+    app, port = fixture.app, fixture.port
+    add = int(re.search(r"(\d+) button Add application", app.read().text)[1])
+    original = port.nodes
+    profiles = []
+
+    async def nodes(token, target, *args, **kwargs):
+        profiles.append((target.root_window, reading_write_result.get()))
+        return await original(token, target, *args, **kwargs)
+
+    monkeypatch.setattr(port, "nodes", nodes)
+    port.trace.clear()
+    with execution_scope(app._executor):
+        opened = app.element(add).click()
+        principal = app.read(view=view, full=True, window=0)
+    assert bool(principal.screenshot) == (view != "tree")
+    assert "Search applications" not in principal.text
+    assert "Search applications" in opened.observation.text
+    assert ("Sheet", True) in profiles and ("Sheet", False) not in profiles
+    assert ("A", view == "image") in profiles
+    assert ("image", "Sheet") not in port.trace
+    assert port.opened == port.finished

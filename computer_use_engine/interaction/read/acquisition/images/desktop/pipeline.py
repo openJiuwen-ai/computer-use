@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.control import NativeScopeBody
+from computer_use.interaction.read.acquisition.components.support import require_observation_session
 from computer_use.interaction.read.acquisition.images.desktop.model import DesktopLease
 from computer_use.interaction.read.acquisition.images.desktop.passes.collect_desktop_pixels import (
     stage as collect_desktop_pixels,
@@ -56,7 +57,9 @@ class DesktopReadPipeline(Pipeline["DesktopReadRequest", "Record"]):
         @asynccontextmanager
         async def lease(request: DesktopReadRequest, control: Control) -> AsyncIterator[DesktopLease]:
             async with port.calls.open(None, request.timeout_ms) as read:
+                generation = port.connection.session_identity
                 yield DesktopLease(request, read)
+            require_observation_session(port, read.target.session, generation)
 
         return Sequence(
             name="DesktopReadPipeline",

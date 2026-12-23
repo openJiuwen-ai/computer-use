@@ -42,15 +42,18 @@ enum AXIdentity {
         return .value(facts)
     }
 
+    typealias PositionRequest = (keys: [String], absent: Set<String>)
+
     /// AppKit may answer unadvertised range getters with default zero ranges.
     /// An absent declaration and a failed attribute-name query are different:
     /// only the former contradicts an earlier explicitly advertised position.
-    static func positionRequest(_ keys: [String], status: AXError, names: CFArray?) -> (
-        keys: [String], absent: Set<String>
-    ) {
+    static func positionRequest<Names: Collection>(
+        _ keys: [String], declared: Names?
+    ) -> PositionRequest where Names.Element == String {
         let positions = Set(keys).intersection(ElementIdentity.positionKeys)
-        let declared = status == .success ? names as? [String] : nil
-        let absent = declared.map { positions.subtracting($0) } ?? []
+        // An empty name makes the catalogue incomplete. A listed position
+        // is still worth reading, but an omission cannot retire the cell.
+        let absent = declared.flatMap { $0.contains("") ? nil : positions.subtracting($0) } ?? []
         return (keys.filter { !positions.contains($0) || declared?.contains($0) == true }, absent)
     }
 
@@ -64,7 +67,7 @@ enum AXIdentity {
                 AXUIElementCopyAttributeNames(element, &names)
             }
             if status == .invalidUIElement { return .invalid }
-            (requested, absent) = positionRequest(keys, status: status, names: names)
+            (requested, absent) = positionRequest(keys, declared: status == .success ? names as? [String] : nil)
         }
         var raw: CFArray?
         let status =
@@ -85,11 +88,10 @@ enum AXIdentity {
     /// getter. Only an intact native batch qualifies; malformed/failed batches
     /// leave the caller's existing identity-read fallback available.
     static func fromObservationBatch(
-        status: AXError, raw: CFArray?, fields: [String], catalogueStatus: AXError, catalogue: CFArray?
+        status: AXError, raw: CFArray?, fields: [String], catalogueStatus: AXError, requested: PositionRequest
     ) -> AXRead<ElementIdentity.Facts>? {
         if catalogueStatus == .invalidUIElement || status == .invalidUIElement { return .invalid }
         guard status == .success, let values = raw as? [Any], values.count == fields.count else { return nil }
-        let requested = positionRequest(ElementIdentity.keys, status: catalogueStatus, names: catalogue)
         let indices = Dictionary(uniqueKeysWithValues: fields.enumerated().map { ($0.element, $0.offset) })
         guard requested.keys.allSatisfy({ indices[$0] != nil }) else { return nil }
         let selected = requested.keys.map { values[indices[$0]!] }

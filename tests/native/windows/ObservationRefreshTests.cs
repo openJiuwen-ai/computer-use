@@ -1,0 +1,244 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+using System;
+using System.Collections.Generic;
+using System.Web.Script.Serialization;
+
+namespace ComputerUse.Windows
+{
+    internal static class ObservationRefreshTests
+    {
+        internal static void Run()
+        {
+            RepeatEvidence();
+            CurrentProjections();
+            OwnershipPath();
+            DocumentStart();
+            DocumentResponse();
+            CaptureFallback();
+            int probes = 0, batches = 0, failures = 0;
+            var current = new object();
+            object[] children = { current };
+            Func<object> first = () => { probes++; return current; };
+            Func<object[]> batch = () => { batches++; return children; };
+            Action<Exception> failed = error => { failures++; };
+
+            var next = NativeReadChildRoutes.Inspect(first, batch, failed, failed, preferSnapshot: true);
+            if (!next.UseSnapshot || next.Cached[0] != current || probes != 0 || batches != 1)
+                throw new Exception("A known branch needs only its fresh batch when the batch has members.");
+
+            children = new object[0];
+            next = NativeReadChildRoutes.Inspect(first, batch, failed, failed, preferSnapshot: true);
+            if (next.UseSnapshot || next.First != current || !next.ConflictingEmptyCache ||
+                NativeReadChildRoutes.Complete(true, next.ConflictingEmptyCache))
+                throw new Exception("A contradictory empty batch must retain the live members as partial.");
+
+            next = NativeReadChildRoutes.Inspect(first, () => { throw new InvalidOperationException(); },
+                                                 failed, failed, preferSnapshot: true);
+            if (next.UseSnapshot || next.First != current || failures != 1 || next.ConflictingEmptyCache)
+                throw new Exception("A failed child batch must still use the live walker.");
+
+            current = null;
+            next = NativeReadChildRoutes.Inspect(first, batch, failed, failed, preferSnapshot: true);
+            if (next.First != null || next.UseSnapshot || next.ConflictingEmptyCache || probes != 3 || batches != 3)
+                throw new Exception("A branch can turn into a leaf without an event.");
+            next = NativeReadChildRoutes.Inspect(first, batch, failed, failed);
+            if (next.First != null || next.UseSnapshot || probes != 4 || batches != 3)
+                throw new Exception("Do not batch a live leaf.");
+            current = new object();
+            children = new[] { current };
+            next = NativeReadChildRoutes.Inspect(first, batch, failed, failed);
+            if (!next.UseSnapshot || next.Cached[0] != current || probes != 5 || batches != 4)
+                throw new Exception("A previous leaf can gain children without an event.");
+        }
+
+        sealed class Ancestry : INativeObservationAncestry
+        {
+            internal int?[] Path;
+            internal int Calls;
+            public string Identity(object element) { return element.ToString(); }
+            public IntPtr Handle(object element)
+            {
+                Calls++;
+                return new IntPtr(Path[(int)element].Value);
+            }
+            public bool Inside(IntPtr handle) { return handle == new IntPtr(53); }
+            public object Parent(object element)
+            {
+                int next = (int)element + 1;
+                return next < Path.Length ? (object)next : null;
+            }
+            public bool Desktop(object element) { return false; }
+        }
+
+        static void OwnershipPath()
+        {
+            var request = new Request(System.Threading.CancellationToken.None, 5000);
+            var tree = new Ancestry { Path = new int?[] { 0, 0, 53 } };
+            IntPtr nearest = IntPtr.Zero;
+            var result = NativeObservationOwnership.Read(0, tree, request, handle => nearest = handle);
+            if (!result.Confirmed || nearest != new IntPtr(53) || tree.Calls != 3)
+                throw new Exception("Live ownership already visited the nearest host.");
+            var deep = new int?[65];
+            for (int i = 0; i < 64; i++) deep[i] = 0;
+            deep[64] = 53;
+            foreach (var path in new[] { new int?[] { 72, 53 }, new int?[] { null, 53 }, deep })
+            {
+                tree.Path = path;
+                nearest = IntPtr.Zero;
+                result = NativeObservationOwnership.Read(0, tree, request, handle => nearest = handle);
+                if (!result.Confirmed || nearest != IntPtr.Zero)
+                    throw new Exception("A hosted, incomplete or deeper path needs the independent host query.");
+            }
+            tree.Path = new int?[] { 0 };
+            result = NativeObservationOwnership.Read(0, tree, request, handle => nearest = handle);
+            if (result.Confirmed || nearest != IntPtr.Zero)
+                throw new Exception("Previous ownership must never authorize a later input.");
+        }
+
+        static void DocumentStart()
+        {
+            int probes = 0;
+            Func<bool> detached = () => { probes++; return true; };
+            if (NativeDocumentStart.Next(10, 500, 2000, 10000, detached) <= 0 ||
+                NativeDocumentStart.Next(10, 500, 4499, 10000, detached) != 1 ||
+                NativeDocumentStart.Next(10, 500, 4500, 10000, detached) != 0)
+                throw new Exception("A detached new document needs the remaining startup interval only once.");
+            if (NativeDocumentStart.Next(10, 5000, 5020, 10000, detached) != 0 ||
+                NativeDocumentStart.Next(10, 500, 2000, 2500, detached) != 0 ||
+                NativeDocumentStart.Next(10, 500, 2000, 10000, () => false) != 0 || probes != 2)
+                throw new Exception("Do not delay old processes, attached views or a short dispatch budget.");
+        }
+
+        static void DocumentResponse()
+        {
+            Func<bool> hidden = () => true;
+            if (NativeDocumentStart.Response(100, 600, 5000, hidden) != 40 ||
+                NativeDocumentStart.Response(100, 1599, 5000, hidden) != 1 ||
+                NativeDocumentStart.Response(100, 1600, 5000, hidden) != 0)
+                throw new Exception("A detached click gets one throttled timer interval on its original clock.");
+            if (NativeDocumentStart.Response(100, 600, 5000, () => false) != 0 ||
+                NativeDocumentStart.Response(100, 600, 1600, hidden) != 0 ||
+                NativeDocumentStart.Response(0, 600, 5000, hidden) != 0)
+                throw new Exception("An attached page, tight budget or missing write cannot start an extra delay.");
+        }
+
+        sealed class CaptureProcess : INativeWorkerProcess
+        {
+            internal bool Stopped, Reject, WrongId, Fatal;
+            long id;
+            public bool ExitConfirmed { get { return Stopped; } }
+            public void Send(object value) { id = (long)Wire.Object(value)["id"]; }
+            public string Poll(int ms)
+            {
+                var response = Wire.Obj("id", WrongId ? id + 1 : id);
+                if (Reject || Fatal) response["error"] = "window unavailable";
+                if (Reject) response["noCaptureItem"] = true;
+                return Wire.Json(response);
+            }
+            public bool Stop(int grace = 0) { return Stopped = true; }
+            public void Dispose() { }
+        }
+
+        static void CaptureFallback()
+        {
+            int starts = 0;
+            var request = new Request(System.Threading.CancellationToken.None, 5000);
+            var process = new CaptureProcess { Reject = true };
+            using (var helper = new NativeCaptureWorker(() => { starts++; return process; }))
+            {
+                Action<string> expectFailure = route => {
+                    try { helper.Exchange(Wire.Obj("route", route), request, 100); }
+                    catch (Failure error) { if (error.Code == "observation_unavailable") return; throw; }
+                    throw new Exception("An unavailable window must still report the route failure.");
+                };
+                expectFailure("wgc");
+                if (process.Stopped) throw new Exception("A rejected window created no capture item or session.");
+                process.Reject = false;
+                helper.Exchange(Wire.Obj("route", "print"), request, 100);
+                if (starts != 1) throw new Exception("PrintWindow should reuse the same healthy worker.");
+                process.Fatal = true;
+                expectFailure("wgc");
+                if (!process.Stopped) throw new Exception("An unclassified worker error requires cleanup.");
+                process = new CaptureProcess { Reject = true, WrongId = true };
+                expectFailure("wgc");
+                if (!process.Stopped) throw new Exception("Do not reuse a helper after a response mismatch.");
+                process = new CaptureProcess { Reject = true };
+                expectFailure("print");
+                if (!process.Stopped) throw new Exception("The exemption belongs to WGC item creation only.");
+            }
+        }
+
+        static void CurrentProjections()
+        {
+            var fields = new[] { "checked", "unavailable", "title", "typed", "detail", "payload" };
+            var rows = new List<object>();
+            var edges = new List<object>();
+            var exact = new Dictionary<string, Dictionary<string, object>>();
+            foreach (string id in new[] { "a", "b", "c" })
+            {
+                var values = Wire.Obj("checked", id != "c", "title", id, "typed", "same");
+                if (id == "c") values["payload"] = null;
+                var statuses = Wire.Obj("unavailable", Wire.Obj("state", "unsupported", "detail", ""),
+                                        "detail", Wire.Obj("state", "error", "detail", id));
+                rows.Add(Wire.Obj("node", id, "requestedFields", fields, "values", values, "fieldStatus", statuses,
+                                  "actions", Wire.Obj("items", new string[0], "state", "complete")));
+                exact[id] = Wire.Obj("typed", new NativeObservationValue("native." + id, "same"));
+                edges.Add(Wire.Obj("source", id, "targets", id == "c" ? new[] { "child" } : new string[0],
+                                   "property", "RawViewChildren", "state", "complete", "certainty", "confirmed",
+                                   "total", id == "c" ? 1 : 0));
+            }
+            var graph = NativeObservationGraph.Encode(
+                "s", "window", Wire.Obj("id", "read", "startedAt", 1, "completedAt", 2), new[] { "a" },
+                rows, edges, new string[0], new string[0], new[] { "RawViewChildren" }, nativeValues: exact);
+            var data = new Dictionary<string, object[]>();
+            foreach (var raw in Wire.Array(graph.Graph["nodes"]))
+            {
+                var row = Wire.Object(raw);
+                data[(string)row["id"]] = row["properties"] == null ? null : Wire.Array(row["properties"]);
+            }
+            if (data["child"] != null || !Wire.Json(data["c"][7]).Contains("child"))
+                throw new Exception("A newly exposed child must keep its exact reference and declaration.");
+            foreach (int i in new[] { 0, 1, 7 })
+                if (!ReferenceEquals(data["a"][i], data["b"][i]))
+                    throw new Exception("Equal field or empty relation rebuilt its evidence.");
+            foreach (int i in new[] { 0, 2, 3, 4, 5, 7 })
+                if (Wire.Json(data["b"][i]) == Wire.Json(data["c"][i]))
+                    throw new Exception("A changed value, annotation, issue or relation reused old evidence: " + i);
+        }
+
+        static void RepeatEvidence()
+        {
+            var graph = Wire.Obj();
+            var rows = new List<Dictionary<string, object>>();
+            for (int i = 0; i < 64; i++)
+            {
+                var repeated = Wire.Obj("api", "IUIAutomation.RawView", "complete", false, "issues",
+                                        new[] { Wire.Obj("reason", "unsupported", "detail", "no provider") });
+                var property = Wire.Obj("read", repeated, "key", new[] { "windows.uia", "Label" });
+                var local = Wire.Obj("read", Wire.Obj("detail", i, "complete", true));
+                var foreign = Wire.Obj("read", Wire.Obj("complete", true, "api", "IUIAutomation.RawView",
+                                                        "nested", new[] { Wire.Obj("ref", "associated") }));
+                rows.Add(Wire.Obj("properties", new object[] { property, local, foreign }));
+            }
+            JavaScriptSerializer.Serializations = 0;
+            NativeObservationGraph.CompactReadMetadata(graph, rows);
+            if (JavaScriptSerializer.Serializations > 1)
+                throw new Exception("Only repeated, shareable read evidence needs a wire size.");
+            if (Wire.Array(graph["readMetadata"]).Length != 1)
+                throw new Exception("Only the common read should be pooled.");
+            NativeObservationGraph.CompactProperties(graph, rows);
+            var pool = Wire.Array(graph["propertyPool"]);
+            if (pool.Length != 1) throw new Exception("Reference-bearing properties must stay inline.");
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var properties = Wire.Array(rows[i]["properties"]);
+                var common = NativeObservationGraph.PropertyRecord(properties[0], pool);
+                if ((int)Wire.Object(common["read"])["metadataRead"] != 0 ||
+                    (int)Wire.Object(Wire.Object(properties[1])["read"])["detail"] != i ||
+                    !Wire.Object(Wire.Object(properties[2])["read"]).ContainsKey("nested"))
+                    throw new Exception("Pooling lost a local fact or a resource dependency.");
+            }
+        }
+    }
+}

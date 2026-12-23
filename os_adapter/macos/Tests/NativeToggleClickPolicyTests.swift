@@ -30,6 +30,32 @@ import XCTest
         XCTAssertTrue(checkbox.fallbackOnly)
     }
 
+    func testPlainBackgroundToggleWithASeparateMenuDoesNotRequireMouseActivation() {
+        func prefersPress(
+            _ role: String, foreground: Bool = false, plain: Bool = true, enabled: Bool? = true,
+            actions: [String] = [kAXPressAction, kAXShowMenuAction]
+        ) -> Bool {
+            NativeToggleClickPolicy.prefersBackgroundPress(
+                .init(role: role, actions: actions.map { .init(name: $0, description: nil) },
+                      enabled: enabled, applicationMenuContext: false, foreground: foreground),
+                plainClick: plain)
+        }
+        for role in [kAXRadioButtonRole, kAXCheckBoxRole] {
+            let preferred = prefersPress(role)
+            XCTAssertTrue(preferred)
+            let result = NativeToggleClickPolicy.actionOffer(
+                offer, action: kAXPressAction, role: role, supportsFallback: true, backgroundToggle: preferred)
+            XCTAssertEqual(result.admission, .ready)
+            XCTAssertFalse(result.fallbackOnly)
+            XCTAssertFalse(prefersPress(role, foreground: true))
+            XCTAssertFalse(prefersPress(role, plain: false))
+            XCTAssertFalse(prefersPress(role, enabled: nil))
+            XCTAssertFalse(prefersPress(role, actions: [kAXPressAction]))
+            XCTAssertFalse(prefersPress(role, actions: [kAXPressAction, kAXShowMenuAction, "AXOpen"]))
+        }
+        XCTAssertFalse(prefersPress(kAXMenuItemRole))
+    }
+
     func testUnavailableAndUnrelatedPressOffersKeepTheirExistingAdmission() {
         let disabled = NativeClickContract(
             routeFamily: "macos.axAction.AXPress", delivery: .objectAction, admission: .unavailable,

@@ -1,3 +1,4 @@
+# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 "Host delivery callbacks; these records do not execute computer operations."
@@ -5,12 +6,21 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from computer_use.identity import WeakIdentityMap
+from computer_use.identity import FrozenRecord, WeakIdentityMap
 
 _observation_deliveries = WeakIdentityMap()
+_after_receipt = ContextVar("computer_use_after_receipt", default=None)
 _tree_delivery = ContextVar("computer_use_tree_delivery", default=None)
 _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
+
+
+def input_dispatched(receipt) -> bool:
+    """A verified value can follow a real edit or an already satisfied request."""
+    if receipt["status"] == "dispatched":
+        return True
+    attempts = (receipt.get("impact") or {}).get("attempts", ())
+    return any(step.get("dispatch") == "dispatched" and not step.get("preparation_only") for step in attempts)
 
 
 @contextmanager
@@ -82,12 +92,14 @@ def action_completed(receipt):
 
 def publish_cancelled_action(error, receipt):
     """Deliver the accepted step when cancellation interrupted native scope cleanup."""
+    if receipt.get("scope_cleanup") != "unknown":
+        receipt = FrozenRecord({**receipt, "scope_cleanup": "unknown"})
     error.action_receipt = receipt
     error.scope_cleanup = "unknown"
     error.add_note(f"Action already {receipt['status']}: {receipt['detail']}")
     error.add_note("Scope cleanup: unknown.")
     try:
-        action_completed({**receipt, "scope_cleanup": "unknown"})
+        action_completed(receipt)
     except BaseException:  # noqa: BLE001 - a host callback must preserve the original cancellation
         error.add_note("Action receipt could not be published.")
 
@@ -127,8 +139,23 @@ def set_observation_handler(handler):
     _observation_handler = handler
 
 
+@contextmanager
+def observation_after_receipt(receipt, *, shared=False):
+    """Carry the exact original action identity across a deferred read boundary."""
+    token = _after_receipt.set((receipt, shared))
+    try:
+        yield
+    finally:
+        _after_receipt.reset(token)
+
+
 def observation_completed(observation):
     if _observation_handler:
+        origin = _after_receipt.get()
+        if origin is not None:
+            receipt, shared = origin
+            if not observation.get("explicitRead") or shared:
+                observation = dict(observation, afterReceipt=receipt, sharedRead=shared)
         _observation_handler(dict(kind="observed", observation=observation))
     else:
         from computer_use.interaction.read.delivery.screenshot import present_sdk_screenshot
@@ -142,8 +169,8 @@ def final_tree_delivery():
     """Deliver only the successful final tree of one composed read.
 
     Intermediate samples never commit input references. Cancellation, timeout and
-    ambiguity discard the pending delivery. Other tasks and non-tree events keep
-    their ordinary handlers.
+    ambiguity discard the pending delivery. Other tasks, non-tree events and
+    reads shared with a previous input retain their ordinary handlers.
     """
     slot = []
     token = _tree_delivery.set(slot)
@@ -160,9 +187,14 @@ def explicit_observation_completed(observation):
     read_completed("ui.read")
     event = {**observation, "explicitRead": True}
     slot = _tree_delivery.get()
+    # A previous write can own this explicit read too. Deliver inside its
+    # receipt context before a later sample can replace the evidence.
+    if slot is None or _after_receipt.get() is not None:
+        observation_completed(event)
+        return
     # The native publisher identifies the receiver ("window"), not the
     # requested App.read mode ("tree"). Never defer a delivered image.
-    if slot is not None and observation["view"] == "window" and observation["state"].screenshot is None:
+    if observation["view"] == "window" and observation["state"].screenshot is None:
         slot[:] = [event]
     else:
         observation_completed(event)
@@ -188,6 +220,12 @@ def action_observation_completed(result):
                 detail="The original action outcome and related observation error remain available to the caller.",
             )
         )
+
+
+def retired_read(state):
+    """Retain text from a failed read without announcing a usable observation."""
+    if _observation_handler:
+        _observation_handler({"kind": "retired-read", "state": state})
 
 
 def observations_invalidated(source):

@@ -233,10 +233,13 @@ class DefaultDiffDeliveryTests(unittest.IsolatedAsyncioTestCase):
             first = await call(setup + "observe('Initial', view='menu')")
             self.assertIn("Unchanged unrelated control", first)
             changed = await call("observe('Changed', view='menu')")
-            self.assertIn("Tree: diff", changed)
+            self.assertTrue(changed.startswith("Tree: diff\n"), changed)
             self.assertNotIn("Unchanged unrelated control", changed)
             unchanged = await call("observe('Changed', view='menu')")
-            self.assertIn("Tree: unchanged", unchanged)
+            self.assertEqual("Tree: unchanged", unchanged)
+            notice = "UI preface\nTree: release notes\nKeep this"
+            with_note = await call(f"observe('Changed', view='menu', notice={notice!r})")
+            self.assertIn(f"Tree: unchanged\n{notice}", with_note)
             full = await call("observe('Changed', view='menu', full=True)")
             self.assertIn("Unchanged unrelated control", full)
         finally:

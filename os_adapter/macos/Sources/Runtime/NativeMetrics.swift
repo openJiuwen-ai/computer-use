@@ -11,7 +11,7 @@ import Foundation
 
     enum Phase: String {
         case windowPreparation, keyboardPreparation, focusPreparation, editorResolution
-        case targetValidation, documentValidation, recipientValidation, focusValidation, pointerValidation
+        case targetValidation, documentValidation, recipientValidation, focusValidation, receiverProbe, pointerValidation
         case preparedInputValidation, pointerFocusValidation, windowMembership, windowValidation, keyboardIntentCapture
         case observationWait, accessibilityRead, windowCapture, overviewCapture, capabilityEvaluation
         case captureEnumeration, captureSharing, capturePixels, capturePNGEncoding, captureIdentityValidation
@@ -19,18 +19,22 @@ import Foundation
         case appObserverRegistration, appObserverWait
         case clickPlan, clickPreparation, clickTargetValidation, clickViewportSampling, clickDispatch, clickRelease
         case readPublication, observationLineEncoding, observationFallbackReply
-        case captureJoin
+        case captureJoin, captureOCR, captureOCRPrepare, captureOCRQueue, captureOCRVision
         case capturePermissionPreflight, captureStartupScope, captureTargetResolution, captureDocumentIdentity
         case captureWindowHint, captureRetryScope
         case readCatalogue, readAttributes, readIdentityFallback, readSubtreePrefetch, readRelations, readActions
+        case readPeerQueries
         case inputQueryResolution, inputRouteSampling, inputContractRegistration, inputContextEncoding
     }
     enum Counter: String {
         case alreadyForeground, cachedWindowPreparation, nativeWindowSelection, activationNotification
-        case observationRetry
+        case observationRetry, receiverFocusReused
         case sharingStreamReuse
+        case ocrRecognition, ocrTimeout, ocrJoined, ocrReuse, ocrBudgetExhausted
+        case ocrInitialRecognition, ocrVisionStarted, ocrQueueTimeout
         case editorForwardOnlyLink, editorHandoff, collectionEditorHandoff, capabilityQuery
-        case readPrefetchedRow, readBatchedSingleRelations
+        case readPrefetchedRow, readBatchedSingleRelations, readBatchedEmptyChildren
+        case readVerifiedFieldRow, readPartialFieldRow, readMaterializedFieldRow, readPeerBatch
         case hostedPointerSearch, hostedPointerRead
     }
     struct Interval {
@@ -80,9 +84,11 @@ import Foundation
     }
 
     func count(_ counter: Counter) { if !closed { counters[counter, default: 0] += 1 } }
-    private func record(_ phase: Phase, since start: TimeInterval) {
+    /// A worker can return measured uptime bounds without charging the time
+    /// spent waiting for the main actor to accept the diagnostic.
+    func record(_ phase: Phase, since start: TimeInterval, until end: TimeInterval? = nil) {
         guard !closed else { return }
-        let ended = clock()
+        let ended = end ?? clock()
         var value = phases[phase] ?? (0, 0)
         value.count += 1
         value.durationMs += max(0, ended - start) * 1000

@@ -55,9 +55,9 @@ On Windows, use `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp
 `PYTHONSAFEPATH=1` prevents same-named directories in the host's working directory
 from shadowing the SDK package.
 
-On Windows, the banner at the top of the screen shows `Jiuwen` once a script starts using the desktop.
-To use your own display name, set `args` to `["--agent-display-name", "My Assistant"]` in the MCP launch configuration.
-Press Esc to stop the current tool call. The call returns a user stop notice and the output collected so far, with `stopReason` set to `user_stopped` in its progress metadata.
+On Windows, the MCP server leaves the top of the screen clear and does not intercept Esc globally.
+To stop the current call, cancel it in the client or use `computer_use_reset` to reset the session.
+A reset clears Python variables and object handles. Completed actions persist.
 
 For a connector form, such as WorkSwarm's, select **stdio**, name it `computer-use`,
 set the command to the executable path above, add optional arguments as needed,
@@ -97,8 +97,7 @@ execution session.
 
 **3. Reload after source changes.** Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver, then restart the MCP connection.
 
-On macOS, App and Element operations use object or directed input. Call a direct Computer method for global
-input. Add `--no-allow-global-input` to the connector's `args` to restrict global input. The target computer
+Add `--no-allow-global-input` to the connector's `args` to restrict global input. The target computer
 still requires system permissions.
 
 ## 4. Interface reference
@@ -118,6 +117,127 @@ These fields identify the control in the observation used for that action.
 Distinct popups and explicit reads remain separate. Object writes can include related text in
 `result.observation`, with `observation_status` and `observation_error`. An observation error leaves the action
 receipt available. Request screenshots explicitly and use the UI to judge the application outcome.
+
+### Experimental foreground input
+
+On macOS and Windows, enable system mouse and keyboard input for App, Element and visual targets when creating a session.
+
+```python
+from computer_use import Computer
+
+with Computer(input_mode="foreground") as computer:
+    app = computer.app("Example App")
+    app.read()
+    app.element("Search").type_text("example", replace=True)
+    app.press_key("Return")
+```
+
+- Pass `--input-mode foreground` to the MCP server or DeepAgent CLI. DeepAgent also accepts `"input_mode": "foreground"` in its configuration. For a custom MCP process, pass the flag to that server.
+- `app.read()` activates the app and brings its selected window forward before collecting the tree or screenshot. If several windows have no current selection, activation uses the first ordinary top-level window in the catalogue. Use `app.read(window=ref)` to choose a specific window. Check the returned `preparation` for the outcome. Listing apps or windows and reading the desktop leave the foreground unchanged.
+- Input brings the original window back to the front as needed, then resolves elements and image points using current geometry. Clicks, scrolling and drags move the system pointer. The session leaves focus and the pointer in place after input.
+- `replace=True` selects all before typing. An empty replacement clears the field. On Windows, foreground paste leaves the text on the system clipboard like `computer.paste()`. Focus, menu opening and named native actions run after foreground preparation.
+- `allow_global_input=False` still blocks foreground input. An unsupported driver or failed activation returns an error. Check the target after partial dispatch before deciding whether to continue.
+
+The directed input descriptions below apply to `input_mode="default"`.
+
+### Background input and receipts
+
+On macOS and Windows, App and Element prefer background execution by default. Clicks, scrolling, keys, text, paste and App drags stay on directed routes through preparation and cleanup. Supported controls can work behind another window. An application may still bring itself forward.
+
+- Windows `app.type_text` and `app.press_key` use the selected window’s local receiver. The driver checks current focus, the internal editor and receivers retained in this session. If the destination is unclear, address a control through `app.element(...)`. Use `element.type_text(text, replace=True)` for full replacement.
+- Use an app screenshot point for `app.scroll`. Element scrolling prefers the control or its containing viewport. Check the resulting offset, especially for partial pages.
+- Windows App and Element paste temporarily publish text after saving restorable clipboard data. The worker and the independent input process keep in-memory copies of the original formats. They restore only the temporary version they own. A concurrent copy takes precedence. Document paste also supports a populated clipboard with restorable formats. An application may read it late. Check the inserted text when consumption is uncertain. If a standard edit control only removes the selected text, the driver reports an uncertain outcome and does not repeat the paste. Explicit `computer.paste` targets the current system focus and leaves text on the clipboard.
+- On supported WPF windows the driver can ask the original window to restore its local receiver. The original window can receive App keys. Element input stays bound to its control. The application handles Tab navigation. The next input checks the new receiver. Holding Shift, Ctrl, Alt or Win in the foreground can change the meaning of queued keys such as Tab and Left. The driver skips that route for plain keys while those modifiers are held. Text input and independent editing commands remain available. A plain click can invoke a verified button. When local capture can be established and verified on an inactive queue, the driver can deliver raw presses, right clicks, drags and horizontal or vertical wheel events behind another window. It approaches from an adjacent pixel on the same receiving surface, which may trigger hover behavior. The requested point stays unchanged.
+- Windows can temporarily set synchronous key state on an inactive input queue. For example, a native edit can extend a selection with Shift and a navigation key. Cursor position, system hit testing and asynchronous key state still reflect the real desktop. Some browser surfaces activate on a raw press. A plain click can use a verified default action on a button or empty editor. Raw clicks go to the requested client point. The driver balances local focus changes on an initially idle queue unless the user takes over. An App can send characters to a locally focused document window. Missing edit metadata or an unchanged length prompts a target check before continuing. Verify the effect in the application.
+- Background drags display a handoff notice over the target client area, behind any covering apps. Move the pointer into the notice to end the gesture. The first press can be consumed by handoff. Wait for the notice to disappear before continuing. The receipt records `dragHandoff` and adds `localMouseEntry` only when capture and a local approach move are used. If a launcher terminates a client’s whole process tree, it can keep an [independent input owner](windows-directed-input.md#客户端可能整组退出时) alive for cleanup. An interrupted gesture reports `endReason="user_takeover"` when handoff is confirmed.
+- Supported WPF text boxes can select all or move to either document boundary using text ranges. Scintilla editors can use their own navigation, selection and undo commands. Plain Left and Right can move the caret directly when the editor lacks queue focus or a foreground modifier is held. Other unmodified requests that need the Scintilla queue are skipped while a modifier is held. Undo granularity depends on the editor's history. Custom shortcuts may have different bindings.
+- If an inactive window has no known keyboard receiver when a session starts, the driver can ask the window to restore local focus. For directly hosted Scintilla editors, it proceeds only when the window selects the original view, the editor confirms focus and the document still matches. Some hosts cannot restore focus. Even a failed preparation may change focus inside the application.
+- A Scintilla view can switch documents. The driver checks the document identity reported by the editor. You can edit a stable tab even when several are open. A changed identity stops further input without replaying the prefix. There is still a gap between a cross-process check and dispatch.
+- For native Windows menus, use `item.open_menu()` or an ordinary `item.click()`. The SDK can navigate the original window’s menu loop by owner, menu handle and item position, including menus opened by a shortcut. It skips only the system proxy that could generate desktop keys. Forced pointer clicks, right clicks and double clicks retain their gesture. If global input is needed, check the receipt and the current menu state before explicitly calling `computer.click(target=item)`.
+- On Windows, `app.press_key("ctrl+n")` and `element.press_key("ctrl+n")` work without a published accelerator. If no matching command is available, the driver can send the primary key synchronously with its modifiers on a separate background queue. With no known focused child, an App can also send plain keys and shortcuts to the original window. An Element stays bound to its control. After a `dispatched` receipt, read the window to check the effect. To ask the desktop to handle a shortcut such as Alt+Tab, explicitly call `computer.press_key`.
+- If no route can complete the operation, inspect the error, preparation effects and actual state before choosing a `computer` method. Explicit `computer.click(target=p)` accepts the same element or app image point. Check partial or uncertain effects before repeating any input.
+
+On Windows, inspect `result.impact["attempts"][i]["actual"]` for each attempt.
+`foreground_changed` includes switches even when the original window was restored.
+When present, `desktop_changes` reports observed changes to `keyboard_focus`, `cursor`, `target_order` and
+`clipboard`. Windows compares the nearest visible window above the target. It skips hidden windows,
+windows entirely outside all displays and recognized SDK pointer and drag handoff windows. A partial intersection
+with any display counts even without overlap with the target. A broken observation chain yields unknown order. A neighbor can
+also change this order. Brief changes between samples can go undetected.
+`input_activity` includes user activity. `global_input` tracks global input sent by the driver.
+The values are `yes`, `no` and `unknown`. Missing or unknown evidence cannot establish that nothing changed.
+The optional `capture` field reports observed changes in mouse capture.
+
+For Windows directed keys and text, each entry in `impact["attempts"]` on a result or `ComputerUseError` may include the following evidence.
+
+- A `mechanism_family` of `virtualRuntime` identifies local receiver restoration. Preparation can change local focus. The `dispatch` field describes the requested key or text separately. A `documentCommand` uses an editor or text range command.
+- In `input_progress`, `unit` distinguishes UTF-16 code units, key events and an entire command. Compare `planned` with the lower bounds for transport acceptance (`accepted_at_least`) and confirmed effects (`confirmed_at_least`). Applications can filter accepted characters. Missing progress cannot establish zero delivery.
+- Check `stop_reason` and any outstanding keys in `held`. If dispatch is partial or unknown, or `more_may_have_run` is true, read the original target first. Avoid resuming at a code unit offset, replaying the request or sending global input automatically.
+- Character delivery normally yields to takeover or cancellation at a Unicode grapheme boundary. A receiver change, timeout or disconnect can interrupt it sooner. Cancellation progress and operation cleanup are reported separately.
+
+### Multiple actions and delayed results
+
+Run known steps in order in one synchronous tool script. You can bind controls in advance
+or use a previously delivered number such as `app.element(21, window=win).click()`.
+Inputs run immediately. The SDK automatically shares the final observation across compatible
+edits, keys and clicks. It refreshes window and receiver information as needed.
+
+This example assumes that editing the destination cannot change the express option and that
+the user wants express delivery and one submission. `first` is the observation that supplied the numbers.
+
+```python
+dest, express, save = (app.element(i, window=win) for i in (12, 17, 21))
+toggle = express.state_in(first).toggle
+if toggle in ("on", "off"):
+    dest.type_text("Lake", replace=True)
+    if toggle == "off":
+        express.click()
+    result = save.click()
+    print(result.status)
+else:
+    print("Check the express option before editing")
+```
+
+`state_in` uses the original captured object. It makes no live query. An unreported or
+contradictory field is `None`. A mixed checkbox has `toggle="mixed"`. Selecting a different
+window or using a stale control cannot substitute another object's state. If an earlier step
+may affect the decision, use a fresh `express.read()` at that point.
+
+Use `result.status` for the receipt. For a decision that depends on a change, inspect
+`result.observation` before the next write, or request a fresh `app.read(window=win, view="both")`.
+The explicit read also supplies a compatible pending observation. A read after inspecting
+a result still refreshes the UI. Check a transient menu or dialog while it is open.
+
+Accessing `observation`, `observation_status`, `observation_error`, `window_lifecycle` or `choices`
+resolves a pending observation once. Earlier steps superseded before inspection retain their
+receipts with `observation=None` and `observation_status="not_requested"`.
+An error before the next input preserves the preceding action. A cancellation starts no new read.
+
+The SDK completes pending observations before the script ends or its Computer closes.
+Key release and foreground restoration stay within the original action. Independent scripts
+have separate observation scopes. Standalone Python SDK calls complete their observations
+synchronously before returning.
+
+For a delayed status, compare the previous value with a unique new fact. A stable status
+element can wait for a case-sensitive literal with
+`status.read(until_text=expected, timeout_ms=1800)`. A wait shares one budget across
+samples (default 2000 ms, valid range 1 to 30000 ms). Omit the cursor. Only the last
+observation is published. It can still show the old value. Check the returned text,
+including the source and meaning of the match. For example, `Saved #1` also matches
+an old `Saved #19`. If the status always ends with a period, include it in `Saved #1.`
+and verify that the match belongs to the current order's status. A failed read or
+cancellation can still raise. Keep the original receipt and avoid repeating an uncertain submission.
+Long text may appear as excerpts. To check a missing match, inspect the captured facts with
+`observation.read_details(element=ref)`. To read current text, start with `element.read_text()`
+and continue with `element.read_text(cursor=page.next)` when the page has a next cursor.
+While waiting, the SDK tries to keep an excerpt containing the literal in the requested subtree.
+Separate related branches may appear in the observation without ending the wait. Verify the control
+number, field and complete message. Generated roles, labels and excerpt markers also appear in
+displayed text and cannot prove task completion on their own. Uncollected text remains unknown.
+If the app replaces the message on every save, bind the stable status region that
+contains it and read that subtree. If the region itself disappears, recheck the
+original window. A previous reference still identifies the original object.
+See [execution progress](design/execution-progress.md) for recovery after an interruption.
 
 ### Python SDK
 
@@ -141,11 +261,17 @@ run blocking SDK calls in a worker thread.
 Existing Elements and image points retain their bindings. Name and path lookups can reuse the latest delivered
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
-On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
-same-name instances. If a display name has no match, an exact bundle name can identify a single running app, such as
+On macOS and Windows drivers with catalogue support, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
+same-name instances. On macOS, if a display name has no match, an exact bundle name can identify a single running app, such as
 `TextEdit` when its display name is localized. Select a row from `catalogue.windows` and call
 `computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.
+Windows `app.reopen()` can restore a hidden or minimized window of the bound instance.
+Windows accepts spellings such as `Enter`, `Esc` and `Ctrl+Shift+N`. Each line break in `type_text`
+sends one Return character. Use `paste` for literal multiline text or tabs. Check the original
+target after dispatch before choosing another action.
+For a new application, the first explicit read requests a nonactivating launch with `SW_SHOWNOACTIVATE` and checks
+for a matching window. The startup summary reports observed foreground changes. An application can ignore the request.
 On macOS and Windows, `app.close_window(ref)` requests normal window closure. The caller handles save prompts.
 
 **Screenshot coordinates.** Use pixels in the actual displayed image, with the origin at the top left.
@@ -175,8 +301,8 @@ below the content and the vertical ruler to its right. The full screenshot has t
 every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
 To correct the aim, use `p = p.at((x, y))` and call `p.preview()` again. The corrected point stays on the original
 screenshot even after a new read of the same window.
-Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
-the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+To inspect the preview before deciding, end the call and use `app.click(at=p)` in the next one.
+A click issued in the same script runs before you see the preview. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
 In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
 
 ![Queue screenshot with full-canvas rulers](assets/screenshot-point-rulers.png)
@@ -189,14 +315,14 @@ selects from the newly delivered image.
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 
-**Foreground and global input.** On macOS, `app.read()` observes a running application in place. The
+**Foreground and global input.** By default, macOS `app.read()` observes a running application in place. The
 `allow_foreground=True` read option is deprecated on this platform. When the app is running without a window,
 use `app.reopen()` to request a window in the background. Its receipt distinguishes dispatch from confirmed window state.
 On Windows, `app.read(window=ref, allow_foreground=True)` allows observation preparation and returns a `preparation` record.
 Explicit `computer.click(at=(x, y))` takes platform screen coordinates. Current macOS, Windows and X11 drivers with XTEST
 accept them without a screenshot. macOS uses screen points and supports negative coordinates on secondary displays.
 For a point taken from a delivered screenshot, use `app.point()` or `computer.point()` to retain the image-to-screen mapping.
-On macOS, `computer.click(target=p)` accepts an app image point or element and brings its window forward as needed in the same click. A desktop image point clicks the current screen location.
+On macOS and Windows, `computer.click(target=p)` accepts an app image point or element and brings its window forward as needed in the same click. A desktop image point clicks the current screen location.
 Global keystrokes go to the current system keyboard focus. On Linux, global input depends on the desktop's capabilities.
 Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_input=False)` to restrict the session's global input.
 
@@ -273,7 +399,9 @@ An observation without an image returns `observation_error`; check what already 
 Older drivers without the state capability fail explicitly instead of synthesizing state from a local timer.
 Ordinary `begin_drag()`, `status()` and `release()` calls do not add screenshots; release receipts are delivered as usual.
 
-`app.drag(start, end, window=ref)` remains a window-directed, one-shot drag. On macOS, controls that poll the system's
+A Windows App drag follows mouse capture within the original window. When the user switches to the target or moves the real pointer into its exposed area, the driver stops the gesture. A result with `endReason="user_takeover"` and `releaseDispatch="notDispatched"` indicates cancellation without sending an up event that could trigger a click. Stop the task until the user returns control.
+
+`app.drag(start, end, window=ref)` is a window-directed, one-shot drag. On macOS and Windows, either endpoint can be an element or a point from the same window. Controls that poll the system's
 pressed-button state may receive directed drag events while still reading the left button as up, even in a foreground window.
 `App.begin_drag()` has the same compatibility boundary. Verify the control's actual position or value, and choose global input
 explicitly when the task permits it; App dragging never switches routes automatically.
@@ -392,4 +520,3 @@ sessions; use one virtual machine per parallel task.
   the preview.
 - On failure, check `computer-use-isolated status`, then
   `~/.computer-use/isolated/session-*/creator.log` and `bridge.log`.
-

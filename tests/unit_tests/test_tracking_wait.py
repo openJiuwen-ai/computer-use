@@ -102,6 +102,21 @@ def test_one_delivery_for_many_reads(monkeypatch):
     assert delivered[0]["observation"]["explicitRead"] is True
 
 
+def test_shared_first_read_keeps_its_previous_action_receipt(monkeypatch):
+    delivered = []
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+    receipt = object()
+    first, middle, last = (_tree(str(i), enabled=True) for i in range(3))
+    with events.final_tree_delivery():
+        with events.observation_after_receipt(receipt, shared=True):
+            events.explicit_observation_completed({"state": first, "view": "window"})
+        events.explicit_observation_completed({"state": middle, "view": "window"})
+        events.explicit_observation_completed({"state": last, "view": "window"})
+    shared, final = (event["observation"] for event in delivered)
+    assert shared["state"] is first and shared["afterReceipt"] is receipt and shared["sharedRead"]
+    assert final["state"] is last and "afterReceipt" not in final
+
+
 @pytest.mark.parametrize("reason", ["ambiguous", "window_changed"])
 def test_invalidated_wait_leaks_no_refs_and_restores_normal_reads(monkeypatch, reason):
     delivered = []

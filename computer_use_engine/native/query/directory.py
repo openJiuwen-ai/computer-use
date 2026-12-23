@@ -136,22 +136,21 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
                     "detail": "Application discovery is partial; the Windows selector requires a targeted lookup.",
                 }
             )
-        native_processes = directory.get("nativeProcessNames")
-        exact_windows_process = (
-            directory.get("platform") == "windows"
-            and directory.get("scope") == "runningWindows"
-            and len(matches) == 1
-            and matches[0]["isRunning"]
-            and [
-                row["application"] for row in native_processes or () if row["name"].casefold() == name
-            ] == [matches[0]["id"]]
-        )
-        # An exact ID observed by Win32 stands independently of desktop UIA enrichment.
-        exact_id = len(matches) == 1 and matches[0]["identifier"] == selector
-        complete_win32_lookup = allow_catalogue_lookup and exact_id and any(
-            row["application"] == matches[0]["id"] for row in native_processes or ()
-        )
-        if not (exact_windows_process or complete_win32_lookup):
+        # Only a conflicting observation can undo a live Windows match.
+        # UIA may omit another subtree or even the whole name supplement.
+        # Preserve the running instance token, never manufacture a launch
+        # entry or select an inaccessible process from its name alone.
+        running_windows = directory.get("platform") == "windows" and directory.get("scope") == "runningWindows"
+        if running_windows and len(active) == 1:
+            selected = active[0]
+            conflicts = any(
+                row["name"].casefold() == name and row["application"] != selected["id"]
+                for row in directory.get("nativeProcessNames", ())
+            )
+            if selected["identifier"] == selector or not conflicts:
+                return dict(selected)
+        # Multiple actual matches go through normal disambiguation below.
+        if not running_windows or len(active) < 2:
             _refuse(
                 "observation_incomplete",
                 "Application discovery is partial; application identity is unresolved.",
@@ -179,13 +178,17 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
 
 
 def applications_query(selector=None, *, installation=None, capabilities=()):
-    """Resolve exact paths or retained installations on the driver host."""
+    """Pass exact paths, retained installations or a running identity hint after negotiation."""
     query = dict(kind="applications")
     if installation is not None:
         if "nativeApplicationPath" in capabilities or WINDOWS_APPLICATION_LOOKUP in capabilities:
             query["installation"] = installation
-    elif "nativeApplicationPath" in capabilities and selector is not None and selector.startswith("/"):
-        query["path"] = selector
+    elif selector is not None:
+        if selector.startswith("/"):
+            if "nativeApplicationPath" in capabilities:
+                query["path"] = selector
+        elif "nativeRunningApplicationHint" in capabilities:
+            query["runningHint"] = selector
     return query
 
 
@@ -256,6 +259,7 @@ class SurfaceReadProfile(Enum):
 
     ACCESSIBILITY = "accessibility"
     VISUAL = "visual"
+    RESPONSE = "response"
 
 
 def surfaces_query(application, *, profile=SurfaceReadProfile.ACCESSIBILITY, capabilities=(), root_window=None):
@@ -263,6 +267,12 @@ def surfaces_query(application, *, profile=SurfaceReadProfile.ACCESSIBILITY, cap
     if not isinstance(profile, SurfaceReadProfile):
         raise ValueError("A typed surface read profile is required")
     query = dict(kind="surfaces", application=application)
+    if profile is SurfaceReadProfile.RESPONSE:
+        if root_window is not None and "nativeResponseCatalogueV1" in capabilities:
+            # This window limits only the optional comparison. A strict
+            # catalogue root would hide new independent windows.
+            query.update(profile="response", responseWindow=root_window)
+        return query
     if root_window is not None:
         query["rootWindow"] = root_window
     if profile is SurfaceReadProfile.VISUAL:

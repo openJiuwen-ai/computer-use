@@ -31,7 +31,6 @@ namespace ComputerUse.Windows
         // NaturalActivation is an admitted inactive single-click route, not
         // evidence that Windows has activated the target.
         internal bool PhysicalReady, NaturalActivation;
-        internal NativeClickOcclusion Occlusion;
         // Read-only geometry for a candidate capture projection. Only the
         // selected execution freezes it; these facts grant no later authority.
         internal NativeCapturedWindowFrame CurrentWindowBounds;
@@ -101,11 +100,22 @@ namespace ComputerUse.Windows
         internal NativePointerPoint[] Points;
         internal string Kind;
         internal uint Down, Up, Wheel;
-        internal int Count, Amount;
+        internal int Count, WheelSign;
+        internal double Pages;
+        internal static int WheelDelta(double page, int sign)
+        {
+            // Match the directed wheel convention of three detents per page.
+            return sign * Math.Max(1, (int)Math.Round(page * 360));
+        }
+        internal IEnumerable<NativePointerEvent> WheelEvents()
+        {
+            // Keep each signed wheel delta representable. The sender checks the
+            // request deadline and records actual input progress at every step.
+            for (double remaining = Pages; remaining > 0; remaining -= 1)
+                yield return new NativePointerEvent(Wheel, data: WheelDelta(Math.Min(1, remaining), WheelSign));
+        }
         internal object DispatchRecipient;
         internal bool NaturalActivation;
-        internal Action<Request> CheckScrollViewport;
-        internal NativeClickOcclusion Occlusion;
         internal int PointCount { get { return CapturedFrame == null ? Points.Length : CapturedFrame.Count; } }
         internal NativePointerPoint Point(int index)
         {
@@ -208,7 +218,7 @@ namespace ComputerUse.Windows
                 Wire.Keys(p, "x,y,direction,pages");
                 if (!new[] { "up", "down", "left", "right" }.Contains(Wire.Str(p, "direction")))
                     throw new Failure("invalid_request", "invalid scroll direction");
-                Wire.Num(p, "pages", 0.00001, 100);
+                Wire.Num(p, "pages", double.Epsilon, 9007199254740991d);
             }
             else if (kind == "drag")
                 Wire.Keys(p, "fromX,fromY,toX,toY");
@@ -260,9 +270,8 @@ namespace ComputerUse.Windows
             {
                 string direction = (string)p["direction"];
                 plan.Wheel = direction == "left" || direction == "right" ? 0x1000u : 0x800u;
-                // Keep the existing Windows API's approximate three-detent page.
-                plan.Amount = (int)Math.Round(120 * Math.Max(1, Convert.ToDouble(p["pages"]) * 3)) *
-                              (direction == "up" || direction == "right" ? 1 : -1);
+                plan.Pages = Convert.ToDouble(p["pages"]);
+                plan.WheelSign = direction == "up" || direction == "right" ? 1 : -1;
             }
 
             return plan;
@@ -270,6 +279,17 @@ namespace ComputerUse.Windows
 
         internal object Inspect(NativeWriteOperation operation, Dictionary<string, object> target, string[] within,
                                 Request r)
+        {
+            if (target["surface"] != null)
+            {
+                Validate(operation.Intent, target);
+                return NativeWindowPoint.Inspect(provider as INativeWindowPointProvider, operation, target, within, r);
+            }
+            return InspectPhysical(operation, target, within, r);
+        }
+
+        internal object InspectPhysical(NativeWriteOperation operation, Dictionary<string, object> target, string[] within,
+                                        Request r)
         {
             NativePointerPlan plan;
             NativePointerState state;
@@ -299,7 +319,6 @@ namespace ComputerUse.Windows
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "pointer_sequence",         Supported = true,
                 Target = new Dictionary<string, object>(target),  Within = (string[])within.Clone(), Pointer = plan
             };
-            plan.Occlusion = state.Occlusion;
             bool canPrepare =
                 !state.CaptureBlocked && !state.ForegroundReady && target["surface"] != null;
             if (operation.ClickV1)
@@ -560,7 +579,7 @@ namespace ComputerUse.Windows
                         firstDown = started;
                     try
                     {
-                        sent = provider.Send(events);
+                        sent = r.SystemInput.Send("input", events.Length, () => provider.Send(events));
                     }
                     catch
                     {
@@ -601,7 +620,8 @@ namespace ComputerUse.Windows
                 {
                     try
                     {
-                        if (provider.Send(new[] { new NativePointerEvent(plan.Up) }) != 1)
+                        if (r.SystemInput.Send("cleanup", 1,
+                            () => provider.Send(new[] { new NativePointerEvent(plan.Up) })) != 1)
                             operation.Cleanup = "failed";
                     }
                     catch
@@ -677,7 +697,7 @@ namespace ComputerUse.Windows
                                       "mechanism", "SendInput", "state", "possible");
                 if (effects != null) effects.Add(effect);
                 r.Effect = true;
-                int accepted = provider.Send(move);
+                int accepted = r.SystemInput.Send("preparation", move.Length, () => provider.Send(move));
                 if (accepted == 0)
                 {
                     r.Effect = priorEffect;
@@ -690,7 +710,6 @@ namespace ComputerUse.Windows
                 while (!provider.CursorAt(point) && Wire.Now < until) r.Wait(5);
                 if (pace != null && provider.CursorAt(point)) pace(r);
             }
-            if (plan.CheckScrollViewport != null) plan.CheckScrollViewport(r);
             if (contract != null && !Guard(contract, 0, false, r).Ready)
                 throw new Failure("input_unavailable", "the original scroll target is no longer reachable");
             if (!provider.CursorAt(point))
@@ -710,9 +729,18 @@ namespace ComputerUse.Windows
             try
             {
                 if (!operation.Contracts.TryGetValue((string)command["primitiveId"], out contract) ||
-                    contract.Unit != "pointer_sequence" || contract.Pointer == null || !contract.Supported ||
+                    contract.Unit != "pointer_sequence" || !contract.Supported ||
                     !NativeWriteOperation.Same(target, contract.Target))
                     throw new Failure("stale_target", "the pointer contract expired or belongs to another image");
+                if (target["surface"] != null)
+                {
+                    if ((string)command["kind"] != "pointer_sequence" || (bool)command["foreground"] ||
+                        contract.WindowPoint == null || !Equals(operation.Intent["kind"], "scroll"))
+                        throw new Failure("invalid_request", "an object wheel requires its addressed contract");
+                    NativeWindowWheel.Execute(operation, contract, r, result);
+                    return result;
+                }
+                NativeGlobalInput.Require(r.GlobalInputAllowed);
                 bool preparing = (string)command["kind"] == "prepare_receiver";
                 if (!preparing && ((string)command["kind"] != "pointer_sequence" || (bool)command["foreground"]))
                     throw new Failure("invalid_request", "pointer dispatch cannot activate a window");
@@ -725,27 +753,8 @@ namespace ComputerUse.Windows
                         throw new Failure(
                             "input_unavailable",
                             "another native window owns mouse capture; no activation or requested click was sent");
-                    if (!state.Ready && !state.ForegroundReady && (bool)command["foreground"] &&
-                        target["surface"] != null)
-                    {
-                        provider.RequireIdle(r);
-                        state = Guard(contract, 0, false, r);
-                        if (state.CaptureBlocked)
-                            throw new Failure(
-                                "input_unavailable",
-                                "another native window acquired mouse capture; no activation or requested click was sent");
-                        if (!state.Ready && !state.ForegroundReady)
-                        {
-                            r.Check();
-                            preparation.Add("foreground");
-                            r.Effect = true;
-                            provider.Activate(state, r);
-                            double until = Math.Min(r.Deadline, Wire.Now + 400);
-                            while (!(state = Guard(contract, 0, false, r)).Ready && Wire.Now < until)
-                                r.Wait(20);
-                        }
-                    }
-
+                    // Explicit window clicks own activation in PrepareClick.
+                    // A desktop point only needs to remain reachable.
                     if (!state.Ready)
                         throw new Failure(
                             "input_unavailable",
@@ -796,7 +805,8 @@ namespace ComputerUse.Windows
                     {
                         operation.Indicate(plan.Point(0));
                         PrepareWheelPoint(plan, preparation, r, contract);
-                        Send(operation, plan, new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result, ref down);
+                        foreach (var wheel in plan.WheelEvents())
+                            Send(operation, plan, new[] { wheel }, r, result, ref down);
                     }
                     else
                     {
@@ -846,7 +856,7 @@ namespace ComputerUse.Windows
                                                              : "input_unavailable";
                 result["detail"] =
                     String.IsNullOrWhiteSpace(error.Message) ? "Native pointer operation failed." : error.Message;
-                if (!operation.Dispatched && (string)result["errorCode"] == "input_unavailable")
+                if (operation.RouteUnavailable(error, (string)result["errorCode"]))
                     result["retryReason"] =
                         (string)command["kind"] == "prepare_receiver" ? "preparationUnavailable" : "routeUnavailable";
             }

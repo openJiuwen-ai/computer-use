@@ -9,7 +9,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ActOnElement, UIPointer
 from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction
-from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image
+from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image, validate_image_delivery
 from computer_use.native.contracts import Binding, Intent
 from computer_use.visual.index import visual_frame_id
 
@@ -34,6 +34,7 @@ class Target:
     _point: tuple | None = field(default=None, repr=False)
     _image: object = field(default=None, repr=False)
     _preview: PointPreview | None = field(default=None, repr=False)
+    _visual_center: tuple | None = field(default=None, repr=False)
     _desktop_displays: tuple = field(default=(), repr=False)
     _internal: InitVar[bool] = False
 
@@ -50,13 +51,13 @@ class Target:
         """Return a 3x crop with a crosshair at this screenshot point. MCP displays the PNG automatically."""
         if self._preview is None:
             raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
-        return self._preview.draw(self._executor.point_preview_output)
+        return self._preview.draw(getattr(self._executor, "point_preview_output", None))
 
     @property
     def _executor(self):
         # Public handles share their originating controller's session executor.
         # pylint: disable-next=protected-access
-        return self._controller._executor
+        return getattr(self._controller, "_executor", None)
 
     @on_session
     def at(self, point):
@@ -68,7 +69,7 @@ class Target:
             return self
         preview = replace(self._preview, point=point)
         if self._image is not None:
-            return _window_point(self._controller, self._owner, point, self._image, preview)
+            return _window_target(self._controller, self._owner, self._image, point, preview=preview)
         mapped = self._controller.desktop.map_point(self._desktop_displays, preview.coordinates, *point)
         target = replace(self, _point=mapped, _preview=preview, _internal=True)
         self._controller.interfaces.windows.retain_target_capture(target, self._binding.capture)
@@ -123,7 +124,8 @@ class Target:
         if intent == "drag" and self._point is None:
             raise local_failure("drag requires two image point targets")
         if self._point is not None:
-            if intent not in ("click", "scroll", "drag"):
+            positioned_key = intent == "key" and owner is not None and not global_input
+            if intent not in ("click", "scroll", "drag") and not positioned_key:
                 raise local_failure("an image point accepts pointer input; use App or Element for keyboard input")
             points = (self._point,)
             if end is not None:
@@ -147,14 +149,6 @@ class Target:
             if instance_state(owner) is not instance_state(self._owner):
                 raise local_failure("element target belongs to another App", "stale_target")
         return ActOnElement(scope, self._snapshot, intent, parameters, global_input)
-
-
-def check_previewed_click(target: Target) -> None:
-    # Keep the retained preview private to its Target, just like the capture binding.
-    # pylint: disable-next=protected-access
-    preview = target._preview
-    if preview is not None:
-        preview.check_click()
 
 
 def _is_element_target(value):
@@ -189,35 +183,50 @@ def image_target(controller, owner, point):
         )
         controller.interfaces.windows.retain_target_capture(target, ref)
         return target
-    image = replace(input_image(controller, owner, current=False))
+    return _window_target(controller, owner, input_image(controller, owner, current=False), point)
+
+
+def visual_target(controller, owner, element, index):
+    """Project only through the exact canvas which provided this OCR region."""
+    from computer_use.session.visual_continuation import visual_frame
+
+    frame = visual_frame(index)
+    binding = getattr(owner, "_window_identity", None)
+    window = binding.root_window if binding is not None else None
+    if frame is not None:
+        image = frame.canvas(instance_state(owner), window, controller.adapters.image_delivery_epoch())
+    else:
+        image = input_image(controller, owner, current=False)
+    # An alias or another fixed-window read can replace the delivered image
+    # without changing the visual table stored on this particular App handle.
+    if visual_frame_id(image.png) != element.frame_id:
+        raise local_failure("visual reference belongs to a different delivered frame; read again", "stale_frame")
+    coordinates = image.delivered_coordinates
+    point = coordinates.delivered_point(element.center) if coordinates is not None else element.center
+    return _window_target(controller, owner, image, point, visual=True, frame=frame)
+
+
+def _window_target(controller, owner, image, point, *, visual=False, frame=None, preview=None):
+    if frame is None or not frame.pending:
+        image = replace(image)
     try:
-        return _window_point(controller, owner, point, image)
+        source, mappings = image.point_mappings(point)
     except ComputerUseError as error:
         if error.code == "invalid_request":
             note_pending_point_image(controller, owner, error, after=image.generation)
         raise
-
-
-def visual_target(controller, owner, element):
-    """Project one OCR center through the exact delivered canvas that supplied it."""
-    image = input_image(controller, owner, current=False)
-    # A different App handle can advance the window's delivery independently
-    # of this handle's visual index, including while a new read is pending.
-    if visual_frame_id(image.png) != element.frame_id:
-        raise local_failure(
-            "The visual reference does not match the delivered image. Use the matching frame in a later call.",
-            "stale_frame",
-        )
-    point = element.center
-    if image.delivered_coordinates is not None:
-        point = image.delivered_coordinates.delivered_point(point)
-    return _window_point(controller, owner, point, replace(image))
-
-
-def _window_point(controller, owner, point, image, preview=None):
-    _, mappings = image.point_mappings(point)
+    # The front rectangle may be a transparent child. A visual reference
+    # belongs to the member drawing this pixel, as in actual dispatch.
+    piece, center = mappings[0], None
+    if visual:
+        if len(mappings) > 1:
+            piece, center = image.hit(point)
+        else:
+            center = piece.native_point(source)
+    if frame is not None and frame.pending:
+        frame.register(image)
     target = Target(
-        controller, owner, mappings[0].image.target, _point=point, _image=image,
+        controller, owner, piece.image.target, _point=point, _image=image, _visual_center=center,
         _preview=preview or PointPreview.from_image(image.png, point, image.delivered_coordinates), _internal=True,
     )
     controller.interfaces.windows.retain_target_capture(target, *(piece.image.target.capture for piece in mappings))
@@ -235,9 +244,13 @@ def as_target(controller, value):
     if not isinstance(value, Target):
         raise local_failure("target expects an Element or retained Target")
     # This module owns Target creation and validates its retained session identity.
-    # pylint: disable-next=protected-access
+    # pylint: disable=protected-access
     if value._controller is not controller:
         raise local_failure("target belongs to another Computer session", "stale_target")
+    # Explicit global input and drag endpoints can bypass the UI image pipeline.
+    # Check only structured visual centers, never ordinary retained coordinates.
+    if value._visual_center is not None:
+        validate_image_delivery(controller.adapters, value._image)
     return value
 
 

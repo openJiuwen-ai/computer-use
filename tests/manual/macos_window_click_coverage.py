@@ -191,13 +191,16 @@ def _withdrawn_window(path, bundle, case, evidence):
                 (path / "withdraw-on-down").touch()
                 call = click(app, app.point(xy, window=ref))
                 assert call["status"] in ("dispatched", "verified")
-                assert [(p["stage"], p["eventType"]) for p in call["packets"]] == [("input", 1), ("cleanup", 2)]
+                packets = [(p["stage"], p["eventType"]) for p in call["packets"]]
+                pair = [("input", 1), ("cleanup", 2)]
+                assert packets in (pair, [("preparation", 5), *pair]), call
                 expected += 1
                 state = read_state(path, lambda s: s["edits"]["target"] == expected and len(s["withdrawals"]) == 2)
                 transition = state["withdrawals"][-1]
                 down, up = state["windowEvents"]["target"][-2:]
                 assert transition["siblingBecameKey"] and transition["targetWasKey"]
                 assert down["type"] == "down" and down["key"] and up["type"] == "up" and not up["visible"]
+                assert down["active"] and up["active"], (down, up)
                 assert down["ns"] <= transition["ns"] <= up["ns"] and not up["key"]
         closed_at = read_state(path, lambda _: True)["inputOrder"]["samples"]
         after = read_state(path, lambda s: s["inputOrder"]["samples"] > closed_at)
@@ -344,11 +347,17 @@ def switch_windows(directory, evidence):
                     assert all(e["onButton"] and e["trusted"] for e in after["documentEvents"][owner])
                 assert receipt.status in ("dispatched", "verified") and attempts
                 assert all(not a.foreground_requested and a.actual.foreground_changed == "no" for a in attempts)
+                pair = after["windowEvents"][name][-2:]
+                assert [e["type"] for e in pair] == ["down", "up"] and all(e["active"] for e in pair), pair
                 assert not (after["frontChanged"] or after["order"]["raised"])
                 assert after["order"]["unknown"] == initial["order"]["unknown"]
         preparations = [call["preparations"] for call in calls]
         assert preparations[0].count("process-local application activation notification") == 1
-        assert preparations[1:3] == [["window-directed passive title press"]] * 2 and preparations[3] == []
+        # Hover is a pointer preparation. Only window changes need a title
+        # press, and none of these warm calls should activate the app again.
+        for actual, switched in zip(preparations[1:], (True, True, False), strict=True):
+            required = ["window-directed passive title press"] if switched else []
+            assert actual in (required, [*required, "window-directed hover"]), actual
     finally:
         (directory / "stop").touch()
         set_diagnostic_handler(None)

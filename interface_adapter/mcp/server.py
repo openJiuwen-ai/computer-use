@@ -22,12 +22,11 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
-from .instructions import CODE_DESCRIPTION, DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .instructions import CODE_DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
-from .session import ExecutionSession
-from .windows_banner import DEFAULT_AGENT_DISPLAY_NAME, WindowsExecutionBanner
+from .session import ExecutionSession, unsent_script
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -55,17 +54,24 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
+    def __init__(self, *, allow_global_input=True, input_mode="default"):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
-        self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
+        self.input_mode = input_mode
+        description = input_description(input_mode)
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
         self._closing = None
         self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
         experiences = ExperienceLibrary() if os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1" else None
-        register_preview(self.server, self.preview, experiences=experiences)
+
+        def read_progress(**identity):
+            if self.session is None or self._closing is not None:
+                return {"progress": None}
+            return self.session.read_progress(**identity)
+
+        register_preview(self.server, self.preview, experiences=experiences, progress=read_progress)
 
         @self.server.list_tools()
         async def list_tools():
@@ -80,7 +86,7 @@ class ComputerUseServer:
                 types.Tool(
                     name="computer_use",
                     _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
-                    description=DESCRIPTION if experiences is not None else DESCRIPTION.replace(EXPERIENCE_HINT, ""),
+                    description=description if experiences is not None else description.replace(EXPERIENCE_HINT, ""),
                     inputSchema=dict(
                         type="object",
                         properties=dict(
@@ -118,8 +124,14 @@ class ComputerUseServer:
         async def call_tool(name, arguments):
             if name == "computer_use_reset":
                 _empty.parse(arguments)
+                recovery = None
+                if self.session is not None:
+                    meta = self.server.request_context.meta
+                    recovery = meta.model_dump().get("computer-use-recover-request") if meta else None
+                    if recovery is not None and type(recovery) is not int:
+                        raise ValueError("Invalid interrupted request ID")
                 result = (
-                    await self.session.reset()
+                    await self.session.reset(recover_request=recovery)
                     if self.session is not None
                     else dict(
                         content=[
@@ -151,10 +163,13 @@ class ComputerUseServer:
             arguments = dict(arguments)
             if isinstance(arguments.get("title"), str):
                 arguments["title"] = trim(arguments["title"])
-            args = _input.parse(arguments)
-            if not trim(args["code"]):
-                raise ValueError("code must not be blank")
-            session = self._execution_session(context)
+            try:
+                args = _input.parse(arguments)
+                if not trim(args["code"]):
+                    raise ValueError("code must not be blank")
+                session = self._execution_session(context)
+            except ValueError as error:
+                return types.CallToolResult.model_validate(unsent_script(str(error)))
             progress_token = metadata.get("progressToken")
             progress = 0
 
@@ -171,6 +186,7 @@ class ComputerUseServer:
             result = await session.execute(
                 args["code"],
                 title=args.get("title"),
+                request_id=context.request_id,
                 **({"activity_scope": scope} if scope is not None else {}),
                 on_progress=report_progress if progress_token is not None else None,
             )
@@ -194,8 +210,7 @@ class ComputerUseServer:
                 latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
-                allow_global_input=self.allow_global_input,
-                banner=self._banner,
+                allow_global_input=self.allow_global_input, input_mode=self.input_mode,
             )
             self.session.preview_stream = self.preview
         return self.session
@@ -210,11 +225,7 @@ class ComputerUseServer:
             if self.session is not None:
                 await self.session.close()
         finally:
-            try:
-                await self.preview.close()
-            finally:
-                if self._banner is not None:
-                    await self._banner.close()
+            await self.preview.close()
 
     async def run(self):
         try:
@@ -230,8 +241,8 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
-    host = ComputerUseServer(allow_global_input=allow_global_input, agent_display_name=agent_display_name)
+async def main(*, allow_global_input=True, input_mode="default"):
+    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -253,11 +264,10 @@ def cli(argv=None):
         default=True,
         help="Allow global mouse and keyboard input (default: enabled); qualified low-impact routes remain preferred",
     )
-    display = parser.add_argument_group("optional display settings")
-    display.add_argument(
-        "--agent-display-name", default=DEFAULT_AGENT_DISPLAY_NAME,
-        help="Name shown in the Windows activity banner (default: %(default)s)",
-    )
+    parser.add_argument("--input-mode", choices=("default", "foreground"), default="default",
+                        help="Use the foreground mouse and keyboard for macOS and Windows app input.")
+    # Existing MCP launch configurations may still pass the retired display name.
+    parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
     isolated = parser.add_argument_group("isolated desktop")
     isolated.add_argument(
         "--desktop", choices=("main", "isolated"), default="main",
@@ -297,23 +307,21 @@ def cli(argv=None):
             size = (width, height)
         if args.isolated_timeout < 10:
             parser.error("--isolated-timeout must be at least 10 seconds")
-        worker_args = [
-            "--allow-global-input" if args.allow_global_input else "--no-allow-global-input",
-            "--agent-display-name",
-            args.agent_display_name,
-        ]
         try:
             run_isolated(
                 preview=args.isolated_preview == "visible",
                 size=size,
                 topmost=args.isolated_topmost,
-                worker_args=tuple(worker_args),
+                worker_args=(
+                    "--allow-global-input" if args.allow_global_input else "--no-allow-global-input",
+                    *(("--input-mode", args.input_mode) if args.input_mode != "default" else ()),
+                ),
                 timeout=args.isolated_timeout,
             )
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name))
+    asyncio.run(main(allow_global_input=args.allow_global_input, input_mode=args.input_mode))
 
 
 if __name__ == "__main__":

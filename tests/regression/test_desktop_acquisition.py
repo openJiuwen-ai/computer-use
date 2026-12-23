@@ -69,7 +69,11 @@ def test_desktop_acquisition_preserves_scope_order_and_capture_identity(outcome)
                 raise denied if outcome == "denied" else cancelled
             return native
 
-        port = SimpleNamespace(calls=SimpleNamespace(open=open_scope), capture=capture)
+        port = SimpleNamespace(
+            calls=SimpleNamespace(open=open_scope),
+            capture=capture,
+            connection=SimpleNamespace(session_identity=(1, target.session)),
+        )
         request = DesktopReadRequest(max_dimension=True if outcome == "bad_dimension" else 1024, timeout_ms=850)
         return await DesktopReadPipeline(port).arun(request, Control(diagnostic=events.append, call_id="original"))
 

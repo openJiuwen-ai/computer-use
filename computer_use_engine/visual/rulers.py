@@ -2,6 +2,7 @@
 
 """Frame displayed screenshots with absolute pixel rulers below and to the right."""
 
+from contextlib import closing
 from functools import cache
 from io import BytesIO
 
@@ -72,10 +73,11 @@ def render_screenshot(png, coordinates):
     """Render the source using the same content size and margins that map its points."""
     if coordinates.source_size == coordinates.delivered_size and coordinates.margins == (0, 0):
         return memoryview(png).tobytes()
-    with Image.open(BytesIO(png)) as opened:
+    with closing(Image.open(BytesIO(png))) as opened:
         image = opened.convert("RGBA")
     if image.size != coordinates.content_size:
         image = image.resize(coordinates.content_size, Image.Resampling.LANCZOS)
+        image.info.clear()
     if coordinates.margins != (0, 0):
         image = frame_screenshot(image, coordinates.margins)
     buffer = BytesIO()

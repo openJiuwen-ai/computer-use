@@ -115,11 +115,17 @@ def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("API_BASE", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    assert asyncio.run(main(["--config", str(path), "--no-desktop-check", "Run the CLI test"])) == 0
-    assert "CLI task complete" in capsys.readouterr().out
+    assert asyncio.run(main([
+        "--config", str(path), "--no-desktop-check", "--input-mode", "foreground", "Run the CLI test",
+    ])) == 0
+    output = capsys.readouterr().out
+    assert "CLI task complete" in output
+    assert "foreground" in output
     records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
     assert len(records) == 1
     assert "cli evidence" in records[0].read_text()
+    start = json.loads(records[0].read_text().splitlines()[0])["data"]
+    assert start["input_mode"] == "foreground" and start["pause_on_user_input"] is False
 
 
 def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server, tmp_path, monkeypatch, capsys):

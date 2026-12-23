@@ -308,14 +308,14 @@ mod tests {
 
     fn node(reference: usize, role: &str, children: Vec<Value>, fields: &[(&str, &str)]) -> Value {
         let mut node = vec![
-            ("ref".to_owned(), Value::Text(reference.to_string())),
-            ("role".to_owned(), Value::Text(role.to_owned())),
+            ("ref".to_owned(), Value::text(reference.to_string())),
+            ("role".to_owned(), Value::text(role.to_owned())),
             ("children".to_owned(), Value::Seq(children)),
         ];
         node.extend(
             fields
                 .iter()
-                .map(|(name, value)| (name.to_string(), Value::Text(value.to_string()))),
+                .map(|(name, value)| (name.to_string(), Value::text(value.to_string()))),
         );
         Value::Map(node)
     }

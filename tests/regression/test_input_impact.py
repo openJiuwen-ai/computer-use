@@ -209,4 +209,5 @@ async def test_directed_drag_receipt_reports_session_button_state_only_for_recor
     result = action_result(await Engine(port).execute(Intent(kind), TARGET))
     assert result.status == "dispatched"
     assert ("session-wide button state" in result.detail) is expected
+    assert ("tracking may end before release" in result.detail) is expected
     assert len(port.commands) == 1

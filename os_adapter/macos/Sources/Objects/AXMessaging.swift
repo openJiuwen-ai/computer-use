@@ -13,6 +13,23 @@ enum AXMessaging {
         AXUIElementSetMessagingTimeout(element, timeout)
     }
 
+    /// Bound a group of optional AX reads together. Running out of time
+    /// withdraws only the optimization, never the underlying input.
+    @MainActor static func sample<T>(
+        for interval: TimeInterval, by deadline: TimeInterval = .infinity, _ inspect: () throws -> T?
+    ) rethrows -> T? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let limit = min(
+            now + interval, deadline, RequestDiagnostics.deadline ?? .infinity,
+            RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
+        guard !Task.isCancelled, now < limit else { return nil }
+        let budget = ObservationBudget(deadline: limit, startedAt: now, boundsAXReads: true)
+        return try RequestDiagnostics.$observationBudget.withValue(budget) {
+            let result = try inspect()
+            return budget.canCollect() ? result : nil
+        }
+    }
+
     /// Only an explicitly optional read opts in. Root identity and directory
     /// getters precede tree collection, so they must share the same allowance.
     /// Expiry is missing evidence, never cancellation of the owning operation.
@@ -125,8 +142,9 @@ enum AXMessaging {
         let status = configure(element, timeout: timeout)
         guard status == .success else { return status }
         try onCall()
-        let focus = [kAXFocusedAttribute, kAXFocusedWindowAttribute, kAXMainAttribute, kAXMainWindowAttribute].contains(
-            attribute as String)
+        let focus = [
+            kAXFocusedAttribute, kAXFocusedWindowAttribute, kAXMainAttribute, kAXMainWindowAttribute, kAXFrontmostAttribute
+        ].contains(attribute as String)
         return NativeInputActivity.accessibility(element, mechanism: attribute as String, focus: focus, window: window) {
             AXUIElementSetAttributeValue(element, attribute, value)
         }

@@ -18,7 +18,7 @@ internal sealed class AppHeldDragForms : Form
     readonly Timer timer = new Timer { Interval = 40 };
     Pad pad;
     bool closed;
-    string moved;
+    int moved;
     internal AppHeldDragForms(string title, string folder)
     {
         this.folder = folder; Text = title; ClientSize = new Size(600, 270);
@@ -26,30 +26,38 @@ internal sealed class AppHeldDragForms : Form
         pad = new Pad(this); Controls.Add(pad);
         Shown += (sender, e) =>
         {
-            var sentinel = new Form { Text = "CUA foreground sentinel", Size = new Size(350, 160),
-                StartPosition = FormStartPosition.Manual, Location = new Point(720, 80) };
+            var sentinel = new Form { Text = "CUA foreground sentinel", Bounds = Bounds,
+                StartPosition = FormStartPosition.Manual };
             sentinel.Show(); sentinel.Activate();
             timer.Tick += (s, a) =>
             {
                 if (!File.Exists(Path.Combine(folder, "ready")))
-                    File.WriteAllText(Path.Combine(folder, "ready"), Handle.ToInt64().ToString());
-                string moveFile = Path.Combine(folder, "move-receiver");
-                if (File.Exists(moveFile) && File.ReadAllText(moveFile) != moved)
+                    Publish("ready", Handle);
+                // File.ReadAllText denies sharing with a writer. A timer racing
+                // the test's command could open a WinForms error dialog and
+                // take the foreground, invalidating an otherwise healthy drag.
+                if (File.Exists(Path.Combine(folder, "move-receiver-" + (moved + 1))))
                 {
-                    moved = File.ReadAllText(moveFile);
+                    moved++;
                     pad.Left += 12; pad.Top += 7;
-                    File.WriteAllText(Path.Combine(folder, "receiver-moved"), moved);
+                    File.WriteAllText(Path.Combine(folder, "receiver-moved-" + moved), "");
                 }
                 if (!closed && File.Exists(Path.Combine(folder, "close-receiver")))
                 {
                     closed = true; pad.Dispose();
                     pad = new Pad(this); Controls.Add(pad);
-                    File.WriteAllText(Path.Combine(folder, "receiver-replaced"), pad.Handle.ToInt64().ToString());
+                    Publish("receiver-replaced", pad.Handle);
                 }
             };
             timer.Start();
             FormClosed += (s, a) => { timer.Stop(); sentinel.Close(); };
         };
+    }
+    void Publish(string name, IntPtr window)
+    {
+        string path = Path.Combine(folder, name);
+        File.WriteAllText(path + ".tmp", window.ToInt64().ToString());
+        File.Move(path + ".tmp", path);
     }
     void Record(string kind, Message message, int x, int y)
     {

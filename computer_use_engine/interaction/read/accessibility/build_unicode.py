@@ -107,11 +107,26 @@ def character_tables(python_data, east_asian_width, regex_data):
                 _set_range(wide, int(start, 16), int(end or start, 16) + 1)
 
     letters_or_numbers = bytearray(_CODEPOINT_COUNT)
-    for start, stop, category, _, _ in _character_records(regex_data):
+    # Only use byte equality as evidence of command identity for sequences
+    # of assigned, non-decomposing starters. Avoid locale-specific rules
+    # and the build host's (potentially different) Unicode database.
+    alias_starters = bytearray(_CODEPOINT_COUNT)
+    for start, stop, category, combining, _ in _character_records(regex_data):
         if category[0] in "LN":
             _set_range(letters_or_numbers, start, stop)
+        if category[0] not in "CMZ" and combining == "0":
+            _set_range(alias_starters, start, stop)
+    for row in regex_data.splitlines():
+        code, _, _, _, _, *fields = row.split(";")
+        if fields and fields[0] and not fields[0].startswith("<"):
+            alias_starters[int(code, 16)] = False
+    # Hangul decomposition is algorithmic. Excluding the composing Jamo
+    # still allows precomposed syllables, in a single unambiguous spelling.
+    _set_range(alias_starters, 0x1100, 0x1200, False)
+    alias_starters[ord(" ")] = True
 
     return {
+        "ALIAS_STARTERS": list(_intervals(alias_starters)),
         "NON_PRINTABLE": list(_intervals(non_printable)),
         "RTL_RANGES": list(_intervals(rtl)),
         "CATEGORY_C": list(_intervals(other)),

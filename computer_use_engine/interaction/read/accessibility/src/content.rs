@@ -15,6 +15,10 @@ use super::{
 
 pub(crate) mod readable;
 pub(crate) mod record;
+mod captions;
+pub(crate) mod layers;
+mod zones;
+mod context;
 
 const REQUIRED_CAPABILITIES: [&str; 4] = ["click", "typeText", "replaceText", "focus"];
 const INDEPENDENT: [&str; 8] = [
@@ -43,6 +47,181 @@ pub(crate) enum MemberMode {
     ActionSource,
     Composed,
     CaptionReference,
+    DisplayText,
+    Decoration,
+    RepeatedCaption,
+    EmptyOffscreen,
+    Template,
+    ContextTitle,
+}
+
+/// Only proven, local, non-interactive leaves can be rendered by an owner.
+/// Keep the complete layout membership for comparison, coverage and details.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineSource {
+    pub(crate) owner: NodeId,
+    pub(crate) mode: MemberMode,
+}
+
+/// A shared field never implies a shared action. The two active receivers
+/// in a compound control need an explicit link even after the title moves.
+#[derive(Clone, Copy)]
+pub(crate) enum Fitted {
+    RowTitle(NodeId),
+    ToolbarHelp(NodeId),
+    UnnamedToolbar(NodeId),
+    CompoundTitle(NodeId),
+}
+
+impl Fitted {
+    pub(crate) fn shared_field(&self) -> Option<(&'static str, NodeId)> {
+        match *self {
+            Self::RowTitle(id) | Self::CompoundTitle(id) => Some(("name", id)),
+            Self::ToolbarHelp(id) => Some(("help", id)),
+            Self::UnnamedToolbar(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DisplayDemand {
+    pub(crate) audit: usize,
+    pub(crate) inline: HashMap<NodeId, InlineSource>,
+    pub(crate) recovery_records: bool,
+    pub(crate) labelled_in_context: HashSet<NodeId>,
+    pub(crate) collection_details: HashSet<(NodeId, &'static str)>,
+    pub(crate) described_commands: HashSet<NodeId>,
+    pub(crate) distinguish_invoke: HashSet<NodeId>,
+    pub(crate) zones: HashMap<NodeId, &'static str>,
+    pub(crate) part_content: HashMap<NodeId, MemberMode>,
+    pub(crate) fitted: HashMap<NodeId, Fitted>,
+    /// Control -> first peer in the same uninterrupted run. All targets
+    /// keep their original parents, regions and independent action sets.
+    pub(crate) toolbar_strips: HashMap<NodeId, NodeId>,
+    pub(crate) incidental_empty_values: HashSet<NodeId>,
+    pub(crate) split_captions: HashSet<NodeId>,
+    pub(crate) passive_frames: HashSet<NodeId>,
+    pub(crate) literal_descriptions: HashSet<(NodeId, &'static str)>,
+    pub(crate) radio_choices: HashSet<NodeId>,
+    pub(crate) contrast_enabled: HashSet<NodeId>,
+    pub(crate) cell_shapes: HashMap<NodeId, &'static str>,
+    pub(crate) offscreen_parts: HashSet<NodeId>,
+    pub(crate) fixed_ranges: HashSet<NodeId>,
+}
+
+impl DisplayDemand {
+    pub(crate) fn select(
+        projection: &Projection, interface: &GeometricPlan, evidence: &CompressionEvidence, recovery_records: bool,
+    ) -> Result<Self> {
+        let mut result = Self { recovery_records, ..Self::default() };
+        for &id in &interface.target_refs {
+            if evidence.reports.get(id.0).is_some_and(|s| s.described_commands) {
+                result.described_commands.insert(id);
+            }
+            if evidence.spatial.get(id.0).is_some_and(|s| s.visibility == crate::geometry::Visibility::Offscreen) {
+                context::offscreen_part(projection, evidence, id, &mut result);
+            }
+            use crate::geometry::Shape;
+            let shape = match evidence.spatial.get(id.0).map(|s| s.shape) {
+                Some(Shape::ZeroWidth) => "zero width",
+                Some(Shape::ZeroHeight) => "zero height",
+                Some(Shape::Point) => "zero area",
+                _ => continue,
+            };
+            if role(node(projection, id)?) == "cell" { result.cell_shapes.insert(id, shape); }
+        }
+        let interactive = |id: NodeId| evidence.reports.get(id.0).is_some_and(|report| report.interaction);
+        let contextual = interface.enabled && projection.options.compact && projection.options.public_api
+            && projection.options.share_descriptions && projection.options.subtree.is_none();
+        for unit in &interface.footprints.enclosures {
+            if unit.layers.iter().copied().any(interactive) {
+                // Click is usually implicit on an ordinary control. In a
+                // co-located set it distinguishes the actual invoke receiver.
+                result.distinguish_invoke.insert(unit.owner);
+                result.distinguish_invoke.extend(unit.layers.iter().copied());
+            }
+        }
+        for key in interface.active_ids() {
+            let field = block(interface, key)?;
+            let Some(owner) = field.field_target_ref else { continue };
+            // A compound control also has layers *above* its button. The
+            // geometric planner already verified containment and every
+            // native edge. A caption is not required for distinct receivers.
+            if field.layout == "compound-control"
+                && field.member_roles.iter().any(|&(id, _)| id != owner && interactive(id))
+            {
+                result.distinguish_invoke.extend(field.member_roles.iter().map(|&(id, _)| id));
+                if contextual && field.member_roles.len() == 2 && field.label_ref.is_none() {
+                    context::compound_caption(projection, interface, evidence, owner, &mut result);
+                }
+            }
+            let Some(label) = field.label_ref else { continue };
+            if !field.member_roles.contains(&(label, "label")) { continue; }
+            let target = node(projection, owner)?;
+            if !captions::owned_control(target, field, evidence) { continue; }
+            for &(source, _) in &field.member_roles {
+                if source == owner { continue; }
+                let Some(mode) = captions::select(
+                    target, node(projection, source)?, field, interface, projection.options.focused, evidence,
+                ) else { continue };
+                result.inline.insert(source, InlineSource { owner, mode });
+            }
+        }
+        if contextual {
+            zones::select(projection, interface, evidence, &mut result);
+            context::select(projection, interface, evidence, &mut result);
+            result.select_label_context(projection, interface)?;
+        }
+        projection.work.count(projection.root, "inline_sources", result.inline.len());
+        projection.work.count(projection.root, "recovery_atoms", if recovery_records { result.inline.len() } else { 0 });
+        Ok(result)
+    }
+
+    /// Resolve the visual label against the enclosing field while the path
+    /// is active. A label in another window or sibling field remains explicit.
+    /// Do not allocate a label list for every ancestor or a throwaway slot.
+    fn select_label_context(&mut self, projection: &Projection, interface: &GeometricPlan) -> Result<()> {
+        enum Step { Enter(BlockId, Option<BlockId>), Restore(NodeId, Option<Option<BlockId>>) }
+        let mut labels = HashMap::new();
+        let mut pending: Vec<_> = interface.roots.iter().rev().map(|&id| Step::Enter(id, None)).collect();
+        while let Some(step) = pending.pop() {
+            let (id, mut window) = match step {
+                Step::Enter(id, window) => (id, window),
+                Step::Restore(label, old) => {
+                    if let Some(old) = old { labels.insert(label, old); } else { labels.remove(&label); }
+                    continue;
+                }
+            };
+            let current = block(interface, id)?;
+            if current.kind == "window" { window = Some(id); }
+            if let Some(label) = current.label_ref.filter(|id| {
+                current.kind == "field" && interface.ref_locations.contains_key(id)
+                    && (self.full(*id) || self.inline.get(id)
+                        .is_some_and(|source| Some(source.owner) == current.field_target_ref))
+            }) {
+                pending.push(Step::Restore(label, labels.insert(label, window)));
+            }
+            if !labels.is_empty() {
+                for &source in &current.source_refs {
+                    let member = node(projection, source)?;
+                    if let Some(label) = member.field("visualLabelRef").and_then(Value::as_str)
+                        .and_then(|reference| projection.by_reference(reference))
+                    {
+                        if label.id != source && label.scope == member.scope && labels.get(&label.id) == Some(&window) {
+                            self.labelled_in_context.insert(source);
+                        }
+                    }
+                }
+            }
+            pending.extend(current.children.iter().rev().map(|&child| Step::Enter(child, window)));
+        }
+        projection.work.count(projection.root, "contextual_labels", self.labelled_in_context.len());
+        Ok(())
+    }
+
+    pub(crate) fn full(&self, id: NodeId) -> bool {
+        self.recovery_records || !self.inline.contains_key(&id)
+    }
 }
 
 #[derive(Debug)]
@@ -74,6 +253,7 @@ pub(crate) struct FieldPresentation {
 #[derive(Debug, Default)]
 pub(crate) struct FieldContentPlan {
     pub(crate) fields: Vec<FieldPresentation>,
+    pub(crate) layers: HashMap<BlockId, layers::LayerGroup>,
     index: HashMap<BlockId, usize>,
 }
 
@@ -85,7 +265,8 @@ impl FieldContentPlan {
     pub(crate) fn excluded_sources(&self) -> HashSet<NodeId> {
         self.fields.iter().flat_map(|field|
             std::iter::once(field.target).chain(field.members.iter().map(|member| member.source))
-        ).collect()
+        ).chain(self.layers.values().filter(|group| !group.record)
+            .flat_map(|group| group.members.iter().copied())).collect()
     }
 }
 
@@ -102,7 +283,7 @@ fn block(interface: &GeometricPlan, id: BlockId) -> Result<&Block> {
 }
 
 fn require_source(projection: &Projection, interface: &GeometricPlan, atoms: &AtomPlan) -> Result<()> {
-    if atoms.order != interface.target_refs { return Err(ContentError::MismatchedSource); }
+    if !atoms.covers(&interface.target_refs) { return Err(ContentError::MismatchedSource); }
     for id in &atoms.order {
         if atom(atoms, *id)?.reference != node(projection, *id)?.reference {
             return Err(ContentError::MismatchedSource);
@@ -259,6 +440,13 @@ pub(crate) fn plan_fields(
 ) -> Result<FieldContentPlan> {
     require_source(projection, interface, atoms)?;
     let mut output = FieldContentPlan::default();
+    if let Some(evidence) = evidence.filter(|_| captured_details) {
+        for unit in &interface.footprints.enclosures {
+            if let Some(group) = layers::select(projection, unit, atoms, evidence) {
+                output.layers.insert(unit.block, group);
+            }
+        }
+    }
     for block_id in interface.active_ids() {
         let field = block(interface, block_id)?;
         if field.layout == "compound-control" { continue; }
@@ -272,9 +460,16 @@ pub(crate) fn plan_fields(
         let roles: HashMap<_, _> = field.member_roles.iter().copied().collect();
         for source in members(interface, field)? {
             if source == target_id { continue; }
-            let member = atom(atoms, source)?;
             let member_node = node(projection, source)?;
             let relation = roles.get(&source).copied();
+            if let Some(display) = atoms.demand.inline.get(&source) {
+                if display.owner != target_id || !matches!(relation, Some("label" | "content")) {
+                    return Err(ContentError::MismatchedSource);
+                }
+                captions::contribute(&mut plan, projection, member_node, display.mode, atoms.demand.audit)?;
+                continue;
+            }
+            let member = atom(atoms, source)?;
             let duplicate = if captured_details && relation == Some("label") {
                 duplicate_caption(member, member_node, target, target_node, field, interface, atoms.focused, evidence)
             } else { &[] };
@@ -323,6 +518,27 @@ pub(crate) fn plan_fields(
         output.index.insert(block_id, output.fields.len());
         output.fields.push(plan);
     }
+    // A native inner holder can prevent a button from becoming a direct
+    // control-unit. Use the same field writer for a proven enclosed branch,
+    // without changing the original tree or creating display-only targets.
+    if !atoms.demand.part_content.is_empty() {
+        let existing: HashSet<_> = output.fields.iter().map(|field| field.target).collect();
+        for unit in &interface.footprints.enclosures {
+            let owner = unit.owner;
+            if !atoms.demand.part_content.contains_key(&owner) || existing.contains(&owner) { continue; }
+            let mut plan = FieldPresentation {
+                block: unit.block, target: owner, slots: atom(atoms, owner)?.slots.clone(), members: Vec::new(),
+                contributions: Vec::new(), dispositions: Vec::new(), claims: Vec::new(), heading: None,
+            };
+            for &member in &unit.layers {
+                let inline = atoms.demand.inline.get(&member).filter(|s| s.owner == owner)
+                    .ok_or(ContentError::MismatchedSource)?;
+                captions::contribute(&mut plan, projection, node(projection, member)?, inline.mode, atoms.demand.audit)?;
+            }
+            output.index.insert(unit.block, output.fields.len());
+            output.fields.push(plan);
+        }
+    }
     Ok(output)
 }
 
@@ -345,7 +561,7 @@ mod tests {
             let aliases = (0..3).map(|id| (id.to_string(), NodeId(id))).collect();
             let projection = Projection::prepare(decode_json(fixture.as_bytes()).unwrap(), &aliases, Default::default()).unwrap();
             let atoms = plan_atoms(&projection, &Default::default()).unwrap();
-            let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, atoms: None };
+            let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None };
             let mut interface = GeometricPlan::seed(&context, true).unwrap();
             let label = interface.source_block(NodeId(1)).unwrap();
             let target = interface.source_block(NodeId(2)).unwrap();

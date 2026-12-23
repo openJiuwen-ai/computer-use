@@ -5,7 +5,12 @@
 /// ordinary observation retains declaration -> hints -> input-window order.
 enum NativeWindowQueryPurpose: Equatable {
     case observation
+    /// Re-resolve the original binding. Its window graph needs roles,
+    /// identity, modality and attachment, without a rendered directory.
     case inputValidation
+    /// The application-menu route also proves the other roots are attached
+    /// dialogs, using subroles and the observed document evidence.
+    case menuInputValidation
 }
 
 enum NativeWindowCandidateQuery {
@@ -26,7 +31,7 @@ enum NativeWindowCandidateQuery {
             let roots = try declared()
             let offered = try hints()
             return Sources(declared: roots, hints: offered, inputWindow: inputWindow())
-        case .inputValidation:
+        case .inputValidation, .menuInputValidation:
             let offered = try hints()
             let input = inputWindow()
             return try Sources(declared: latestDeclared() ?? declared(), hints: offered, inputWindow: input)

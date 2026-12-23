@@ -9,7 +9,7 @@ use super::{
     geometric::{role, GeometricPlan},
     geometry::Geometry,
     line_layout::{
-        capture_row_collections, capture_table_grids, NativeTableGrid, TableRowCollection,
+        capture_row_collections, capture_table_grids, NativeTableGrid, SourceIssues, TableRowCollection,
     },
     numbering::NodeId,
     projection::{Projection, ProjectionNode},
@@ -17,6 +17,7 @@ use super::{
     value::Value,
 };
 
+mod bands;
 mod presentation;
 mod representation;
 pub(crate) use representation::prioritize_visible_records;
@@ -48,6 +49,9 @@ pub(crate) struct TableRowPlan {
     pub(crate) index: Option<usize>,
     pub(crate) outline_level: Option<usize>,
     pub(crate) cells: Vec<TableCellPlan>,
+    // Other direct children and their descendants retain their depth below the
+    // original row, without acquiring a column or becoming part of a cell.
+    pub(crate) extra_members: Vec<(NodeId, usize)>,
     pub(crate) action_refs: Vec<NodeId>,
     pub(crate) partial: bool,
     pub(crate) viewport_group: Option<representation::RecordVisibility>,
@@ -55,11 +59,38 @@ pub(crate) struct TableRowPlan {
     pub(crate) represented_cell: Option<OutlineCellPresentation>,
 }
 
+impl TableRowPlan {
+    /// A record can repeat a coordinate reported by all its cells even when
+    /// its container does not publish an independent native row index.
+    pub(crate) fn displayed_index(&self) -> Option<usize> {
+        self.index.or_else(|| {
+            let first = self.cells.first()?;
+            (self.cells.len() >= 2 && self.cells.iter().all(|cell| {
+                cell.row == first.row && cell.row_span == 1
+            })).then_some(first.row)
+        })
+    }
+
+    fn column(&self, index: usize) -> Option<&TableCellPlan> {
+        let position = self.cells.binary_search_by_key(&index, |cell| cell.column).ok()?;
+        self.cells.get(position)
+    }
+
+    fn members(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::once(self.reference)
+            .chain(self.cells.iter().flat_map(|cell| {
+                std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
+            }))
+            .chain(self.extra_members.iter().map(|&(id, _)| id))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct OutlineCellPresentation {
     pub(crate) reference: NodeId,
     pub(crate) folded_wrappers: Vec<NodeId>,
     pub(crate) fields: Vec<Slot>,
+    pub(crate) label_value: Option<NodeId>,
 }
 
 #[derive(Debug)]
@@ -92,7 +123,7 @@ pub(crate) struct CollectionPrefixPlan {
 #[derive(Debug)]
 pub(crate) struct CollectionDetailField {
     pub(crate) reference: NodeId,
-    pub(crate) slot: Slot,
+    pub(crate) key: &'static str,
 }
 
 #[derive(Debug)]
@@ -123,12 +154,21 @@ impl TableHeading {
 }
 
 #[derive(Debug)]
+pub(crate) struct ReportedMembers {
+    pub(crate) kind: &'static str,
+    pub(crate) members: Vec<NodeId>,
+    pub(crate) partial: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct TablePlan {
     pub(crate) reference: NodeId,
     pub(crate) kind: &'static str,
     pub(crate) scope: [String; 3],
     pub(crate) rows: Vec<TableRowPlan>,
     pub(crate) columns: Vec<TableColumnPlan>,
+    // Raw spanning rows before an independently aligned outline run.
+    pub(crate) leading_refs: Vec<NodeId>,
     pub(crate) remaining_refs: Vec<NodeId>,
     pub(crate) unread_row_indices: HashMap<NodeId, (u64, u64, &'static str)>,
     pub(crate) consumed_refs: Vec<NodeId>,
@@ -140,6 +180,7 @@ pub(crate) struct TablePlan {
     pub(crate) column_indices: Vec<usize>,
     pub(crate) column_labels: Vec<Option<String>>,
     pub(crate) headings: Vec<Option<TableHeading>>,
+    pub(crate) visible: Vec<ReportedMembers>,
     pub(crate) row_prefix: Option<CollectionPrefixPlan>,
     pub(crate) column_prefixes: Vec<Option<CollectionPrefixPlan>>,
     pub(crate) detail_fields: Vec<CollectionDetailField>,
@@ -147,6 +188,24 @@ pub(crate) struct TablePlan {
 }
 
 impl TablePlan {
+    // In the expanded layout each original cell is rendered with its own
+    // explicit, verified extent. A complete rectangle with no native titles
+    // needs no second, generated list of the same column numbers. Keep the
+    // guide for positional records, gaps, spans and independent headers.
+    pub(crate) fn columns_described_locally(&self) -> bool {
+        self.layout == "rows"
+            && !self.partial && self.columns.is_empty()
+            && self.headings.iter().all(Option::is_none)
+            && self.column_labels.iter().all(Option::is_none)
+            && self.column_count == Some(self.column_indices.len())
+            && !self.column_indices.is_empty()
+            && self.rows.iter().all(|row| {
+                row.cells.len() == self.column_indices.len() && row.cells.iter().enumerate().all(|(index, cell)| {
+                    cell.column == index && cell.column_span == 1 && cell.row_span == 1 && !cell.partial
+                })
+            })
+    }
+
     // When the provider did not finish the table, only use the implicit row
     // coordinates of a complete, contiguous prefix of single-cell records.
     fn has_complete_outline_records(&self) -> bool {
@@ -163,19 +222,43 @@ pub(crate) struct CollectionRejection {
     pub(crate) reason: &'static str,
 }
 
+/// Flat collections provide cell identities but no row controls. Keep their
+/// logical-records pattern in charge of extent conflicts and sparse placement.
+#[derive(Debug)]
+pub(crate) struct FlatRecords {
+    pub(crate) owner: NodeId,
+    pub(crate) headings: Vec<Option<TableHeading>>,
+    pub(crate) visible: Vec<ReportedMembers>,
+    pub(crate) row_count: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeaderCoverage {
+    Columns,
+    ColumnsAndCells,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CollectionDocument {
+    pub(crate) flat: HashMap<String, FlatRecords>,
+    pub(crate) column_header_groups: HashMap<NodeId, HeaderCoverage>,
     pub(crate) tables: HashMap<NodeId, TablePlan>,
     pub(crate) order: Vec<NodeId>,
     pub(crate) rejected: Vec<CollectionRejection>,
 }
 
 impl CollectionDocument {
-    pub(crate) fn folded_outline_members(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.tables.values().flat_map(|table| {
-            table.rows.iter().filter_map(|row| row.represented_cell.as_ref())
-                .flat_map(|cell| std::iter::once(cell.reference).chain(cell.folded_wrappers.iter().copied()))
+    pub(crate) fn outline_representatives(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.tables.values().flat_map(|table| &table.rows).flat_map(|row| {
+            row.represented_cell.iter().flat_map(move |cell| {
+                std::iter::once(cell.reference).chain(cell.folded_wrappers.iter().copied())
+                    .map(move |member| (member, row.reference))
+            })
         })
+    }
+
+    pub(crate) fn folded_outline_members(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.outline_representatives().map(|(member, _)| member)
     }
 
     pub(crate) fn retain_unclaimed_representatives(&mut self, claimed: impl Fn(NodeId) -> bool) {
@@ -230,22 +313,24 @@ fn path_prefix(left: &[Value], right: &[&str]) -> bool {
 struct Source<'a> {
     interface: &'a GeometricPlan,
     projection: &'a Projection,
-    atoms: &'a AtomPlan,
+    inline: HashSet<NodeId>,
     native: &'a Value,
     nodes: &'a [(String, Value)],
     aliases: HashMap<&'a str, NodeId>,
     original_tokens: HashMap<NodeId, &'a str>,
-    global_issues: Vec<&'a Value>,
-    issues_by_node: HashMap<&'a str, Vec<&'a Value>>,
+    issues: SourceIssues<'a>,
+    facts: &'a [Value],
+    unread_parents: std::cell::OnceCell<HashSet<NodeId>>,
 }
 
 impl<'a> Source<'a> {
     fn new(
         interface: &'a GeometricPlan,
         projection: &'a Projection,
-        atoms: &'a AtomPlan,
+        demand: &crate::content::DisplayDemand,
         native: &'a FactSnapshot,
     ) -> Self {
+        let facts = items(native.facts.get("nodes"));
         let native = &native.observation;
         let nodes = native
             .get("nodes")
@@ -253,42 +338,23 @@ impl<'a> Source<'a> {
             .unwrap_or_default();
         let mut aliases = HashMap::new();
         let mut original_tokens = HashMap::new();
-        for (&id, reference) in &atoms.source_references {
-            if !projection
-                .by_reference(reference)
-                .is_some_and(|node| node.id == id)
-            {
-                continue;
-            }
+        for &id in &projection.source_order {
             if let Some((token, _)) = nodes.get(id.0) {
                 aliases.insert(token.as_str(), id);
                 original_tokens.insert(id, token.as_str());
             }
         }
-        let mut global_issues = Vec::new();
-        let mut issues_by_node: HashMap<&str, Vec<&Value>> = HashMap::new();
-        for issue in items(native.get("issues")) {
-            match items(issue.get("path")) {
-                [] => global_issues.push(issue),
-                [node] if node.as_str() == Some("nodes") => global_issues.push(issue),
-                [node, token, ..] if node.as_str() == Some("nodes") => {
-                    if let Some(token) = token.as_str() {
-                        issues_by_node.entry(token).or_default().push(issue);
-                    }
-                }
-                _ => {}
-            }
-        }
         Self {
             interface,
             projection,
-            atoms,
+            inline: demand.inline.keys().copied().filter(|&id| !demand.full(id)).collect(),
             native,
             nodes,
             aliases,
             original_tokens,
-            global_issues,
-            issues_by_node,
+            issues: SourceIssues::new(native),
+            facts,
+            unread_parents: std::cell::OnceCell::new(),
         }
     }
 
@@ -296,13 +362,19 @@ impl<'a> Source<'a> {
         self.projection.node(reference)
     }
 
-    fn atom(&self, reference: NodeId) -> Option<&'a Atom> {
-        self.atoms.atoms.get(&reference)
+    fn projected(&self, id: NodeId) -> Option<&'a ProjectionNode> {
+        if self.inline.contains(&id) || self.interface.source_block(id).is_none() { return None; }
+        self.node(id)
     }
 
     fn native_node(&self, reference: NodeId) -> Option<&'a Value> {
         let (token, node) = self.nodes.get(reference.0)?;
         (self.aliases.get(token.as_str()) == Some(&reference)).then_some(node)
+    }
+
+    fn original_node(&self, token: &str) -> Option<&'a Value> {
+        if let Some(&id) = self.aliases.get(token) { return self.native_node(id); }
+        self.native.get("nodes")?.get(token)
     }
 
     fn scope(&self, reference: NodeId) -> Option<NodeId> {
@@ -320,18 +392,10 @@ impl<'a> Source<'a> {
     }
 
     fn overlapping_token(&self, token: &str, field: &[&str], allow_prefix: bool) -> bool {
+        if self.issues.global.is_empty() && !self.issues.by_node.contains_key(token) { return false; }
         let mut path = vec!["nodes", token];
         path.extend_from_slice(field);
-        self.global_issues
-            .iter()
-            .copied()
-            .chain(
-                self.issues_by_node
-                    .get(token)
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            )
+        self.issues.candidates(token, true)
             .any(|issue| {
                 let issue_path = items(issue.get("path"));
                 let partial = text(issue, "state") == Some("partial");
@@ -346,17 +410,46 @@ impl<'a> Source<'a> {
         !self.overlapping(reference, field, false)
     }
 
+    // A provider can have separate table and cell header queries normalized
+    // to the same kind. An unsupported query is not a second declaration.
+    fn unavailable_header_query(&self, reference: NodeId, key: &str, edge: &Value) -> bool {
+        if text(edge, "evidence") != Some("candidate") || !items(edge.get("targets")).is_empty() {
+            return false;
+        }
+        let Some(token) = self.original_tokens.get(&reference) else { return false };
+        let mut unknown = false;
+        for issue in self.issues.by_node.get(token).into_iter().flatten() {
+            if path_equal(items(issue.get("path")), &["nodes", token, "relations", key]) {
+                if !matches!(text(issue, "state"), Some("unsupported" | "absent")) {
+                    return false;
+                }
+                unknown = true;
+            }
+        }
+        unknown
+    }
+
     fn relation_targets(&self, reference: NodeId, kind: &str, allow_prefix: bool) -> Option<&'a [Value]> {
         let native = self.native_node(reference)?;
         let mut matches = native
             .get("relations")?
             .as_map()?
             .iter()
-            .filter(|(_, relation)| text(relation, "kind") == Some(kind));
+            .filter(|(key, edge)| text(edge, "kind") == Some(kind)
+                && !(kind == "column_headers" && self.unavailable_header_query(reference, key, edge)));
         let (key, edge) = matches.next()?;
         let targets = edge.get("targets")?.as_seq()?;
         let total = nonnegative(edge.get("total"))?;
-        let positions = edge.get("positions")?.as_seq()?;
+        // A dense, complete enumeration has implicit zero-based positions.
+        // Explicit or paged positions must still prove the original order.
+        let ordered = match edge.get("positions") {
+            Some(list) => list.as_seq().is_some_and(|positions| positions.len() == targets.len()
+                && positions.iter().enumerate().all(|(index, item)| number_equal(Some(item), index))),
+            None => total == targets.len()
+                && matches!(text(edge, "evidence"), Some("reported" | "verified"))
+                && text(edge, "enumeration") == Some("enumerated")
+                && !self.overlapping(reference, &["relations", key], false),
+        };
         if matches.next().is_some()
             || self.overlapping(reference, &["relations", key], allow_prefix)
             || !matches!(
@@ -372,11 +465,9 @@ impl<'a> Source<'a> {
             } else {
                 total != targets.len()
             }
-            || positions.len() != targets.len()
-            || !positions
-                .iter()
-                .enumerate()
-                .all(|(index, item)| number_equal(Some(item), index))
+            || !ordered
+            || !items(edge.get("unavailable_positions")).is_empty()
+            || edge.get("inspected_count").is_some_and(|v| !number_equal(Some(v), targets.len()))
         {
             return None;
         }
@@ -421,58 +512,115 @@ impl<'a> Source<'a> {
             })
     }
 
+    // A confirmed child edge can supply grouping when a reverse query
+    // returned an unread object. Never alias it to the displayed parent or
+    // absorb a conflict with another observed owner.
+    fn with_unread_reverse_link(&self) -> HashSet<NodeId> {
+        let mut forward = HashSet::new();
+        let mut unread = HashSet::new();
+        let mut other = HashSet::new();
+        for edge in self.interface.native.relations.iter().filter(|edge| edge.confirmed) {
+            match edge.kind.as_str() {
+                "children" => {
+                    for &id in &edge.targets {
+                        if self.interface.projected_parents.get(&id) == Some(&edge.source) {
+                            forward.insert(id);
+                        } else {
+                            other.insert(id);
+                        }
+                    }
+                }
+                "parent" => match edge.targets.as_slice() {
+                    [parent] if self.interface.projected_parents.get(&edge.source) == Some(parent) => {}
+                    [parent] if self.facts.get(parent.0).is_some_and(|fact| {
+                        text(fact, "node") == self.nodes.get(parent.0).map(|(token, _)| token.as_str())
+                            && fact.get("observed") == Some(&Value::Bool(false))
+                    }) => { unread.insert(edge.source); }
+                    _ => { other.insert(edge.source); }
+                },
+                _ => {}
+            }
+        }
+        unread.retain(|id| forward.contains(id) && !other.contains(id));
+        unread
+    }
+
+    fn member(&self, child: NodeId, parent: NodeId) -> bool {
+        use crate::geometric::ParentReport;
+        if self.scope(child) != self.scope(parent)
+            || self.projected(child).is_none_or(|node| node.parent != Some(parent))
+        {
+            return false;
+        }
+        match self.interface.native.parent_reports.get(&child) {
+            Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) => *id == parent,
+            Some(ParentReport::Root | ParentReport::Semantic(None)) => false,
+            Some(ParentReport::Conflict) => self.unread_parents
+                .get_or_init(|| self.with_unread_reverse_link()).contains(&child),
+            _ => true,
+        }
+    }
+
+    fn table_owner(&self, id: NodeId, table: NodeId) -> Option<bool> {
+        let targets = self.relation_targets(id, "table", false)?;
+        let token = *self.original_tokens.get(&table)?;
+        Some(matches!(targets, [target] if target.as_str() == Some(token)))
+    }
+
+    fn count(&self, id: NodeId, field: &str) -> Option<usize> {
+        if !self.clean(id, &["structure", field]) { return None; }
+        nonnegative(self.native_node(id)?.get("structure")?.get(field))
+    }
+
     fn actions(&self, references: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
         let mut seen = HashSet::new();
         references
             .into_iter()
-            .filter_map(|id| self.atom(id))
-            .flat_map(|atom| atom.actions.iter().map(|action| action.source))
+            .filter(|&id| self.projected(id).is_some_and(|node| {
+                items(node.field("actions")).iter().any(|action| {
+                    action.get("available") != Some(&Value::Bool(false))
+                        && text(action, "kind") != Some("scroll_into_view")
+                })
+            }))
             .filter(|reference| seen.insert(*reference))
             .collect()
     }
 
-    fn descendants(&self, reference: NodeId) -> Option<Vec<NodeId>> {
-        let mut result = Vec::new();
+    fn descendants(&self, reference: NodeId, mut visit: impl FnMut(NodeId, usize)) -> Option<()> {
+        let children = &self.node(reference)?.children;
+        if children.is_empty() { return Some(()); }
         let mut seen = HashSet::from([reference]);
-        let mut pending: Vec<_> = self
-            .node(reference)?
-            .children
-            .iter()
+        let mut pending: Vec<_> = children.iter()
             .rev()
-            .map(|&child| (child, reference))
+            .map(|&child| (child, reference, 1))
             .collect();
-        while let Some((child, parent)) = pending.pop() {
+        while let Some((child, parent, depth)) = pending.pop() {
             if !seen.insert(child)
-                || self.atom(child)?.parent != Some(parent)
+                || self.projected(child)?.parent != Some(parent)
                 || self.scope(child) != self.scope(reference)
                 || self.interface.projected_parents.get(&child) != Some(&parent)
             {
                 return None;
             }
-            result.push(child);
+            visit(child, depth);
             pending.extend(
                 self.node(child)?
                     .children
                     .iter()
                     .rev()
-                    .map(|&member| (member, child)),
+                    .map(|&member| (member, child, depth + 1)),
             );
         }
-        Some(result)
+        Some(())
     }
 
     fn unread_index(&self, id: NodeId) -> Option<(u64, u64, &'static str)> {
-        let node = self.node(id)?;
-        let atom = self.atom(id)?;
-        let [slot] = atom.slots.as_slice() else { return None };
-        if role(node) != "row" || !node.children.is_empty() || slot.key != "index"
-            || !atom.states.is_empty() || !atom.actions.is_empty() || atom.actions_unavailable
-            || atom.coverage.partial() || atom.coverage.unexpanded_menu || !atom.declarations.is_empty()
-        {
+        let node = self.projected(id)?;
+        if role(node) != "row" || !node.children.is_empty() || node.partial_children() {
             return None;
         }
         let token = self.original_tokens.get(&id)?;
-        let mut failures = self.issues_by_node.get(token)?.iter().filter(|issue| {
+        let mut failures = self.issues.by_node.get(token)?.iter().filter(|issue| {
             path_equal(items(issue.get("path")), &["nodes", token, "relations", "children"])
         });
         let reason = match text(failures.next()?, "state")? {
@@ -481,14 +629,14 @@ impl<'a> Source<'a> {
             _ => return None,
         };
         if failures.next().is_some() { return None; }
-        Some((atom.reference.parse().ok()?, u64::try_from(slot.value.as_i128()?).ok()?, reason))
+        Some((node.reference.parse().ok()?, u64::try_from(node.field("index")?.as_i128()?).ok()?, reason))
     }
 
     fn unread_structure(&self, reference: NodeId) -> bool {
         let mut pending = vec![reference];
         let mut seen = HashSet::new();
         while let Some(current) = pending.pop() {
-            if !seen.insert(current) || self.atom(current).is_none() {
+            if !seen.insert(current) || self.projected(current).is_none() {
                 continue;
             }
             if let Some(node) = self.node(current) {
@@ -497,7 +645,7 @@ impl<'a> Source<'a> {
             let Some(token) = self.original_tokens.get(&current) else {
                 continue;
             };
-            if self.issues_by_node.get(token).is_some_and(|issues| {
+            if self.issues.by_node.get(token).is_some_and(|issues| {
                 issues.iter().any(|issue| {
                     matches!(text(issue, "state"), Some("timeout" | "not_read"))
                         && match items(issue.get("path")) {
@@ -516,19 +664,28 @@ impl<'a> Source<'a> {
     }
 }
 
-fn cell(source: &Source<'_>, reference: NodeId, row_ref: NodeId) -> Option<TableCellPlan> {
+const EXTENTS: [&str; 4] = ["row_index", "column_index", "row_span", "column_span"];
+
+fn has_extent(node: &Value) -> bool {
+    node.get("structure").is_some_and(|structure| EXTENTS.iter().any(|field| structure.get(field).is_some()))
+}
+
+struct CellExtent {
+    row: usize,
+    column: usize,
+    row_span: usize,
+    column_span: usize,
+}
+
+fn cell_extent(source: &Source<'_>, reference: NodeId, table: NodeId) -> Option<CellExtent> {
     let native = source.native_node(reference)?;
-    if !matches!(text(native, "role"), Some("cell" | "column_header"))
-        || !source.clean(reference, &["role"])
-    {
-        return None;
-    }
+    // For custom controls the provider's GridItem ownership and both exact
+    // ranges establish cell membership independently of the role label.
+    let native_cell = matches!(text(native, "role"), Some("cell" | "column_header"))
+        && source.clean(reference, &["role"]);
+    if !source.table_owner(reference, table).unwrap_or(native_cell) { return None; }
     let structure = native.get("structure")?;
-    let atom = source.atom(reference)?;
-    if atom.parent != Some(row_ref) || source.scope(reference) != source.scope(row_ref) {
-        return None;
-    }
-    if ["row_index", "column_index", "row_span", "column_span"]
+    if EXTENTS
         .into_iter()
         .any(|field| !source.clean(reference, &["structure", field]))
     {
@@ -550,12 +707,24 @@ fn cell(source: &Source<'_>, reference: NodeId, row_ref: NodeId) -> Option<Table
             return None;
         }
     }
-    let descendants = source.descendants(reference)?;
+    Some(CellExtent { row, column, row_span, column_span })
+}
+
+fn cell(
+    source: &Source<'_>, reference: NodeId, row_ref: NodeId,
+    CellExtent { row, column, row_span, column_span }: CellExtent,
+) -> Option<TableCellPlan> {
+    if source.projected(reference)?.parent != Some(row_ref) || source.scope(reference) != source.scope(row_ref) {
+        return None;
+    }
+    let node = source.node(reference)?;
+    let mut descendants = Vec::new();
+    source.descendants(reference, |id, _| descendants.push(id))?;
     let members = std::iter::once(reference).chain(descendants.iter().copied());
     let action_refs = source.actions(members.clone());
     let partial = members
-        .filter_map(|id| source.atom(id))
-        .any(|atom| atom.coverage.partial());
+        .filter_map(|id| source.projected(id))
+        .any(ProjectionNode::partial_children);
     let inline_chain = presentation::passive_cell_chain(source, reference, &descendants);
     Some(TableCellPlan {
         reference,
@@ -571,43 +740,67 @@ fn cell(source: &Source<'_>, reference: NodeId, row_ref: NodeId) -> Option<Table
     })
 }
 
-fn row(source: &Source<'_>, reference: NodeId, table: NodeId) -> Option<TableRowPlan> {
+fn row(source: &Source<'_>, reference: NodeId, table: NodeId, indexed: bool) -> Option<TableRowPlan> {
     let native = source.native_node(reference)?;
-    if text(native, "role") != Some("row") || !source.clean(reference, &["role"]) {
+    let data_row = text(native, "role") == Some("row") && source.clean(reference, &["role"]);
+    let indexed_item = indexed && text(native, "role") == Some("list_item") && source.clean(reference, &["role"]);
+    if !data_row && !indexed_item && !(indexed && matches!(text(native, "role"), None | Some("unknown" | "group"))) {
         return None;
     }
-    let atom = source.atom(reference)?;
-    if atom.parent != Some(table)
+    let member = source.projected(reference)?;
+    if indexed && !source.member(reference, table)
+        || member.parent != Some(table)
         || source.scope(reference) != source.scope(table)
         || !source.children_match(reference, false)
     {
         return None;
     }
-    let children = &source.node(reference)?.children;
-    let cells = children
-        .iter()
-        .map(|&child| cell(source, child, reference))
-        .collect::<Option<Vec<_>>>()?;
+    let allow_extra = indexed || text(source.native_node(table)?, "role") == Some("table");
+    let mut cells = Vec::new();
+    let mut extra_members = Vec::new();
+    for &child in &source.node(reference)?.children {
+        let item = source.native_node(child)?;
+        if indexed && !source.member(child, reference) { return None; }
+        if has_extent(item) || matches!(text(item, "role"), Some("cell" | "column_header"))
+            || indexed && source.relation_targets(child, "table", false).is_some_and(|targets| !targets.is_empty())
+        {
+            cells.push(cell(source, child, reference, cell_extent(source, child, table)?)?);
+        } else if allow_extra && source.member(child, reference) {
+            extra_members.push((child, 1));
+            source.descendants(child, |id, depth| extra_members.push((id, depth + 1)))?;
+        } else {
+            return None;
+        }
+    }
+    if !data_row && (cells.len() < 2 || cells.iter().any(|cell| source.table_owner(cell.reference, table) != Some(true))) {
+        return None;
+    }
+    record(source, reference, cells, extra_members)
+}
+
+fn record(
+    source: &Source<'_>,
+    reference: NodeId,
+    cells: Vec<TableCellPlan>,
+    extra_members: Vec<(NodeId, usize)>,
+) -> Option<TableRowPlan> {
+    let member = source.projected(reference)?;
     let first = cells.first()?;
     if cells.iter().any(|cell| cell.row != first.row)
         || cells.windows(2).any(|pair| pair[0].column > pair[1].column)
     {
         return None;
     }
-    let position = |field| {
-        source
-            .clean(reference, &["structure", field])
-            .then(|| native.get("structure")?.get(field))
-            .flatten()
-            .and_then(|value| nonnegative(Some(value)))
-    };
-    let partial = atom.coverage.partial() || cells.iter().any(|cell| cell.partial);
+    let position = |field| source.count(reference, field);
+    let partial = member.partial_children() || cells.iter().any(|cell| cell.partial)
+        || extra_members.iter().filter_map(|(id, _)| source.projected(*id)).any(ProjectionNode::partial_children);
     Some(TableRowPlan {
         reference,
         index: position("index"),
         outline_level: position("level"),
         cells,
-        action_refs: source.actions([reference]),
+        action_refs: source.actions(std::iter::once(reference).chain(extra_members.iter().map(|&(id, _)| id))),
+        extra_members,
         partial,
         viewport_group: None,
         record_caption: None,
@@ -640,18 +833,21 @@ fn compact_cells(source: &Source<'_>, rows: &[TableRowPlan]) -> bool {
             for reference in
                 std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
             {
-                let Some(atom) = source.atom(reference) else {
-                    return false;
-                };
-                for slot in &atom.slots {
-                    if let Some(value) = slot.value.as_str() {
-                        if value.contains(['\r', '\n']) {
-                            return false;
-                        }
-                        size += value.chars().count();
+                let Some(node) = source.projected(reference) else { return false };
+                // A bounded source estimate determines suitability for a
+                // compact row. Verbosity, action aliases and later sharing
+                // cannot turn the same native grid into a different layout.
+                for key in ["name", "description", "value", "help", "placeholder", "controlValue",
+                    "documentText", "selectedText", "url", "fullDescription", "valueDescription", "rangeDescription"]
+                {
+                    if let Some(value) = node.field(key).and_then(Value::as_str) {
+                        if value.len() > 1280 || value.contains(['\r', '\n']) { return false; }
+                        size += value.chars().take(321).count();
                     }
                 }
-                size += atom.actions.len() * 24 + atom.states.len() * 12 + 12;
+                let states = ["selected", "focused", "editable", "busy", "invalid", "readOnly", "modal"]
+                    .iter().filter(|key| node.field(key) == Some(&Value::Bool(true))).count();
+                size += items(node.field("actions")).len().min(14) * 24 + states * 12 + 12;
             }
             if size > 320 {
                 return false;
@@ -704,7 +900,7 @@ fn columns(
         .iter()
         .filter_map(|column| {
             let reference = source.projection.by_reference(&column.reference)?.id;
-            source.atom(reference)?;
+            source.projected(reference)?;
             let index = usize::try_from(column.column.checked_sub(1)?).ok()?;
             let cell_refs = column
                 .targets
@@ -721,16 +917,86 @@ fn columns(
         .collect()
 }
 
+// A merged outline heading can be repeated in each of its logical
+// columns. Keep those targets verbatim, outside the record template. Only
+// split along a native row boundary that no reported range crosses.
+fn spanning_prefix(source: &Source<'_>, children: &[NodeId], rows: &[TableRowPlan]) -> usize {
+    let n = rows.iter().take_while(|row| row.cells.iter().any(|cell| cell.column_span > 1)).count();
+    let (leading, records) = rows.split_at(n);
+    let [first, _, ..] = records else { return 0 };
+    // A consistent but truncated suffix is not evidence for a narrower
+    // outline. Every covered column must still have an individual cell.
+    let width = first.cells.len();
+    if n == 0 || rows.iter().any(|row| row.partial)
+        || !children.iter().copied().take(rows.len()).eq(rows.iter().map(|row| row.reference))
+        || !rows.windows(2).all(|pair| pair[0].cells[0].row < pair[1].cells[0].row)
+        || !first.cells.iter().map(|cell| cell.column).eq(0..width)
+        || leading.iter().flat_map(|row| &row.cells).any(|cell| {
+            cell.row_span != 1 || extent(cell.column, cell.column_span) > width as u128
+        })
+        || !compact_cells(source, records)
+    {
+        return 0;
+    }
+    n
+}
+
+fn overlapping_cells(rows: &[TableRowPlan], cells: &[&TableCellPlan]) -> bool {
+    // Row ordinals are unique and columns are already in provider order.
+    // Unit row spans need only adjacent comparisons, even for large grids.
+    if cells.iter().all(|cell| cell.row_span == 1) {
+        return rows.iter().any(|row| row.cells.windows(2).any(|pair| overlaps(&pair[0], &pair[1])));
+    }
+    cells.iter().enumerate().any(|(index, left)| {
+        cells[index + 1..].iter().any(|right| overlaps(left, right))
+    })
+}
+
+/// Keep independently confirmed grid rows even when one template is
+/// incomplete. A merged cell still owns its full range if shown separately.
+fn indexed_rows(
+    source: &Source<'_>, table: NodeId, candidates: &[NodeId],
+    row_count: Option<usize>, column_count: Option<usize>,
+) -> Vec<TableRowPlan> {
+    let mut rows: Vec<_> = candidates.iter().filter_map(|&id| row(source, id, table, true)).collect();
+    let mut seen = HashSet::new();
+    let mut conflicts = HashSet::new();
+    for row in &rows {
+        let index = row.cells[0].row;
+        if !seen.insert(index) { conflicts.insert(index); }
+        for span in row.cells.iter().filter(|cell| cell.row_span > 1) {
+            for other in rows.iter().filter(|other| other.cells.iter().any(|cell| overlaps(cell, span))) {
+                conflicts.insert(other.cells[0].row);
+            }
+        }
+    }
+    rows.retain(|row| {
+        !row.partial && !conflicts.contains(&row.cells[0].row)
+            && compact_cells(source, std::slice::from_ref(row))
+            && row.cells.windows(2).all(|pair| pair[0].column != pair[1].column)
+            && row.cells.iter().all(|cell| {
+                row_count.is_none_or(|total| cell.row < total) && column_count.is_none_or(|total| cell.column < total)
+            })
+    });
+    if let Some(count) = column_count {
+        if rows.iter().filter(|row| row.cells.len() == count).take(2).count() == 2 {
+            rows.retain(|row| row.cells.len() == count);
+        }
+    }
+    rows
+}
+
 fn table(
     source: &Source<'_>,
     reference: NodeId,
     outlines: &HashMap<String, TableRowCollection>,
     grids: &[NativeTableGrid],
+    geometry: &Geometry,
 ) -> Selection<TablePlan> {
     const IDENTITY: &str = "logical table identity or source scope is unavailable";
     let native = source.native_node(reference).ok_or(IDENTITY)?;
     let role_name = text(native, "role")
-        .filter(|role| matches!(*role, "table" | "tree"))
+        .filter(|role| matches!(*role, "table" | "tree" | "grid" | "list"))
         .ok_or(IDENTITY)?;
     let scope = source
         .scope(reference)
@@ -744,12 +1010,41 @@ fn table(
         return Err("captured native children differ from the projected table");
     }
     let children = &node.children;
-    let row_refs: Vec<_> = children
-        .iter()
-        .copied()
-        .filter(|&child| source.node(child).is_some_and(|node| role(node) == "row"))
-        .collect();
-    if row_refs.is_empty() {
+    let row_count = source.count(reference, "row_count");
+    let column_count = source.count(reference, "column_count");
+    let mut row_refs = Vec::new();
+    let mut indexed = role_name == "grid";
+    let mut positioned = false;
+    for &child in children {
+        let Some(node) = source.node(child) else { continue };
+        let mut declared = false;
+        if role_name != "tree" {
+            for &item in &node.children {
+                if source.native_node(item).is_some_and(has_extent) && !source.header(item) {
+                    positioned = true;
+                    declared |= source.table_owner(item, reference) == Some(true);
+                }
+            }
+        }
+        if role(node) == "row" || declared {
+            row_refs.push(child);
+            indexed |= declared;
+        }
+    }
+    // Native ranges take precedence. Measured positions never fill holes
+    // in a partially indexed table.
+    // The list role says nothing about its columns. Only let a list
+    // enter through the indexed route, with actual grid owners. A list
+    // of visually aligned cards is not enough to infer a table.
+    if role_name == "list" && (!indexed || !column_count.is_some_and(|count| count >= 2)) {
+        return Err("a list has no confirmed indexed columns");
+    }
+    let measured = if role_name != "tree" && !positioned {
+        bands::select(source, reference, geometry)
+    } else {
+        None
+    };
+    if row_refs.is_empty() && measured.is_none() {
         return Err("no captured native rows");
     }
     if role_name == "tree" {
@@ -774,19 +1069,27 @@ fn table(
             return Err("outline row membership is unconfirmed");
         }
     }
-    let mut rows: Vec<TableRowPlan> = Vec::new();
-    for &row_ref in &row_refs {
-        let Some(row) = row(source, row_ref, reference) else {
-            if !source.unread_structure(row_ref) {
-                return Err("a captured row has conflicting or unavailable cell structure");
+    let (mut rows, headings) = if let Some(measured) = measured {
+        measured
+    } else if indexed {
+        (indexed_rows(source, reference, &row_refs, row_count, column_count), Vec::new())
+    } else {
+        let mut rows: Vec<TableRowPlan> = Vec::new();
+        for &row_ref in &row_refs {
+            let Some(row) = row(source, row_ref, reference, false) else {
+                if !source.unread_structure(row_ref) {
+                    return Err("a captured row has conflicting or unavailable cell structure");
+                }
+                break;
+            };
+            if row.partial && rows.first().is_some_and(|row| !row.partial) {
+                break;
             }
-            break;
-        };
-        if row.partial && rows.first().is_some_and(|row| !row.partial) {
-            break;
+            rows.push(row);
         }
-        rows.push(row);
-    }
+        (rows, Vec::new())
+    };
+    let spatial = !headings.is_empty();
     if rows.is_empty() {
         return Err("no complete initial row has available cell structure");
     }
@@ -800,48 +1103,43 @@ fn table(
     {
         return Err("multiple original rows claim the same logical row");
     }
-    let consumed: Vec<_> = rows
-        .iter()
-        .flat_map(|row| {
-            std::iter::once(row.reference).chain(row.cells.iter().flat_map(|cell| {
-                std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
-            }))
-        })
-        .collect();
+    let mut consumed: Vec<_> = rows.iter().flat_map(TableRowPlan::members).collect();
     if consumed.iter().collect::<HashSet<_>>().len() != consumed.len() {
         return Err("row content has repeated projected identities");
     }
     let cells: Vec<_> = rows.iter().flat_map(|row| &row.cells).collect();
-    if cells
-        .iter()
-        .enumerate()
-        .any(|(index, left)| cells[index + 1..].iter().any(|right| overlaps(left, right)))
-    {
+    let leading = if role_name == "tree" { spanning_prefix(source, children, &rows) } else { 0 };
+    // The split already requires distinct single-column cells in every
+    // record and unit row spans on both sides of the boundary.
+    if leading == 0 && overlapping_cells(&rows, &cells) {
         return Err("reported logical cell extents overlap");
     }
-    let columns = columns(source, &node.reference, &planned, grids);
-    let count = |field| {
-        source
-            .clean(reference, &["structure", field])
-            .then(|| native.get("structure")?.get(field))
-            .flatten()
-            .and_then(|value| nonnegative(Some(value)))
-    };
-    let row_count = count("row_count");
-    let column_count = count("column_count");
-    if cells.iter().any(|cell| {
+    let columns = if spatial { Vec::new() } else { columns(source, &node.reference, &planned[leading..], grids) };
+    if spatial && (row_count.is_some_and(|count| count < rows.len())
+        || column_count.is_some_and(|count| count < headings.len())) {
+        return Err("more aligned records than reported members");
+    }
+    if !spatial && cells.iter().any(|cell| {
         row_count.is_some_and(|count| extent(cell.row, cell.row_span) > count as u128)
             || column_count
                 .is_some_and(|count| extent(cell.column, cell.column_span) > count as u128)
     }) {
         return Err("cell extents exceed the reported logical table size");
     }
-    let atom = source.atom(reference).ok_or(IDENTITY)?;
-    let partial = atom.coverage.partial()
+    let selected: HashSet<_> = planned.iter().copied().collect();
+    let partial = source.projected(reference).ok_or(IDENTITY)?.partial_children()
+        || spatial && children.len() > selected.len() + 1
         || rows.len() < row_refs.len()
         || rows.iter().any(|row| row.partial)
         || row_count.is_some_and(|count| rows.len() < count);
-    let layout = if !rows.iter().any(|row| row.partial) && compact_cells(source, &rows) {
+    let leading_refs = planned[..leading].to_vec();
+    if leading != 0 {
+        consumed.drain(..rows[..leading].iter().flat_map(TableRowPlan::members).count());
+        rows.drain(..leading);
+    }
+    let layout = if spatial {
+        "aligned-table"
+    } else if leading != 0 || !rows.iter().any(|row| row.partial) && compact_cells(source, &rows) {
         "table"
     } else {
         "rows"
@@ -861,11 +1159,12 @@ fn table(
         ],
         rows,
         columns,
-        unread_row_indices: row_refs.iter().skip(planned.len()).filter_map(|&id| Some((id, source.unread_index(id)?))).collect(),
+        unread_row_indices: row_refs.iter().filter(|id| !selected.contains(id)).filter_map(|&id| Some((id, source.unread_index(id)?))).collect(),
+        leading_refs,
         remaining_refs: children
             .iter()
             .copied()
-            .filter(|id| !planned.contains(id))
+            .filter(|id| !selected.contains(id))
             .collect(),
         consumed_refs: consumed,
         action_refs,
@@ -875,69 +1174,105 @@ fn table(
         layout,
         column_indices: Vec::new(),
         column_labels: Vec::new(),
-        headings: Vec::new(),
+        headings,
+        visible: viewport::reported(source, reference),
         row_prefix: None,
         column_prefixes: Vec::new(),
         detail_fields: Vec::new(),
         outline_level_runs: Vec::new(),
     };
-    presentation::share_prefixes(&mut plan, source);
-    presentation::select_outline_layout(&mut plan, source.atoms);
+    presentation::columns(&mut plan, source);
+    presentation::select_outline_layout(&mut plan, source);
     if plan.layout == "table" {
-        presentation::defer_matching_row_extents(&mut plan, source.atoms);
+        presentation::defer_matching_row_extents(&mut plan, source);
     }
     Ok(plan)
 }
 
-pub(crate) fn prepare(
-    interface: &GeometricPlan,
-    projection: &Projection,
-    atoms: &AtomPlan,
-    native: &FactSnapshot,
-    geometry: &Geometry,
-) -> Result<CollectionDocument> {
-    let source = Source::new(interface, projection, atoms, native);
-    let refs: HashMap<_, _> = source
-        .original_tokens
-        .iter()
-        .filter_map(|(&id, &token)| {
-            projection
-                .node(id)
-                .map(|node| (node.reference.clone(), token.to_owned()))
-        })
-        .collect();
-    let scopes: HashMap<_, _> = projection
-        .source_order
-        .iter()
-        .filter_map(|&id| {
-            let node = projection.node(id)?;
-            let scope = projection.node(node.scope)?;
-            Some((node.reference.clone(), scope.reference.clone()))
-        })
-        .collect();
-    let outlines = capture_row_collections(&native.observation, &refs);
-    let grids = capture_table_grids(&native.observation, &refs, &scopes);
-    let structured: HashSet<_> = interface
-        .geometric_patterns
-        .iter()
-        .filter(|plan| matches!(plan.kind, "grid" | "cards" | "logical-cells"))
-        .map(|plan| plan.owner_ref)
-        .collect();
-    let mut document = CollectionDocument::default();
-    for &reference in &interface.target_refs {
-        if structured.contains(&reference)
-            || source.atom(reference).is_none()
-            || !source
-                .node(reference)
-                .is_some_and(|node| matches!(role(node), "table" | "outline"))
-        {
-            continue;
+/// Native membership and exact detail destinations are fixed before any
+/// display record exists. Keep the source indices for prefix and exception
+/// checks, then release them together.
+pub(crate) struct CollectionSelection<'a> {
+    document: CollectionDocument,
+    source: Option<Source<'a>>,
+}
+
+impl CollectionSelection<'_> {
+    pub(crate) fn finish(mut self, atoms: &AtomPlan, geometry: &Geometry) -> Result<CollectionDocument> {
+        if let Some(source) = &self.source {
+            for plan in self.document.tables.values_mut() {
+                presentation::share_prefixes(plan, atoms);
+                representation::select_row_representatives(plan, atoms, source, geometry);
+            }
         }
-        match viewport::prepare(&source, reference, geometry)
-            .map_or_else(|| table(&source, reference, &outlines, &grids), Ok)
+        validate(&self.document)?;
+        Ok(self.document)
+    }
+}
+
+pub(crate) fn select<'a>(
+    interface: &'a GeometricPlan, projection: &'a Projection, demand: &mut crate::content::DisplayDemand,
+    native: &'a FactSnapshot, geometry: &Geometry,
+) -> CollectionSelection<'a> {
+    let mut document = CollectionDocument::default();
+    let structured: HashSet<_> = interface.geometric_patterns.iter()
+        .filter(|plan| matches!(plan.kind, "grid" | "cards" | "logical-cells"))
+        .map(|plan| plan.owner_ref).collect();
+    let targets: Vec<_> = interface.target_refs.iter().copied().filter(|id| {
+        projection.node(*id).is_some_and(|node| matches!(role(node), "table" | "outline" | "grid")
+            || role(node) == "list" && node.field("columnCount").and_then(Value::as_i64).is_some_and(|n| n > 1))
+            && !structured.contains(id) && demand.full(*id)
+    }).collect();
+    if targets.is_empty() && !interface.geometric_patterns.iter().any(|p| p.kind == "logical-cells") {
+        return CollectionSelection { document, source: None };
+    }
+    let source = Source::new(interface, projection, demand, native);
+    for pattern in interface.geometric_patterns.iter().filter(|p| p.kind == "logical-cells") {
+        if let Some(block) = interface.block(pattern.owner).into_iter()
+            .flat_map(|block| &block.children).filter_map(|&id| interface.block(id))
+            .find(|block| block.layout == "logical-records")
         {
-            Ok(mut plan) => {
-                representation::select_row_representatives(&mut plan, &source, geometry);
+            if let Some(flat) = presentation::flat_records(&source, pattern.owner_ref, block) {
+                document.flat.insert(block.key.clone(), flat);
+            }
+        }
+    }
+    // The native outline and column projections need owned alias maps.
+    // Neither is used by a flat table or by a grid with no column objects.
+    let outlines_needed = targets.iter().any(|&id| {
+        source.native_node(id).and_then(|node| text(node, "role")) == Some("tree")
+    });
+    let columns_needed = targets.iter().any(|&id| {
+        source.node(id).is_some_and(|node| node.children.iter().any(|&child| {
+            source.native_node(child).and_then(|node| text(node, "role")) == Some("column")
+        }))
+    });
+    let (mut outlines, mut grids) = (HashMap::new(), Vec::new());
+    if outlines_needed || columns_needed {
+        let refs: HashMap<_, _> = source.original_tokens.iter().filter_map(|(&id, &token)| {
+            Some((projection.node(id)?.reference.clone(), token.to_owned()))
+        }).collect();
+        if outlines_needed {
+            outlines = capture_row_collections(&native.observation, &refs, &source.issues);
+        }
+        if columns_needed {
+            let scopes: HashMap<_, _> = projection.source_order.iter().filter_map(|&id| {
+                let node = projection.node(id)?;
+                let scope = projection.node(node.scope)?;
+                Some((node.reference.clone(), scope.reference.clone()))
+            }).collect();
+            grids = capture_table_grids(&native.observation, &refs, &scopes, &source.issues);
+        }
+    }
+    for reference in targets {
+        match viewport::prepare(&source, reference, geometry)
+            .map_or_else(|| table(&source, reference, &outlines, &grids, geometry), Ok)
+        {
+            Ok(plan) => {
+                demand.collection_details.extend(plan.detail_fields.iter().map(|field| (field.reference, field.key)));
+                if let Some((group, coverage)) = bands::sort_headers(&source, &plan, geometry) {
+                    document.column_header_groups.insert(group, coverage);
+                }
                 document.order.push(reference);
                 document.tables.insert(reference, plan);
             }
@@ -946,23 +1281,20 @@ pub(crate) fn prepare(
                 .push(CollectionRejection { reference, reason }),
         }
     }
-    validate(&document)?;
-    Ok(document)
+    projection.work.count(projection.root, "collection_detail_fields", demand.collection_details.len());
+    CollectionSelection { document, source: Some(source) }
 }
 
 fn column_refs(plan: &TablePlan, index: usize, single_span: bool) -> Vec<NodeId> {
     plan.rows
         .iter()
-        .flat_map(|row| &row.cells)
-        .filter(|cell| cell.column == index && (!single_span || cell.column_span == 1))
+        .filter_map(|row| row.column(index))
+        .filter(|cell| !single_span || cell.column_span == 1)
         .map(|cell| cell.reference)
         .collect()
 }
 
-fn validate_prefix(prefix: Option<&CollectionPrefixPlan>, references: &[NodeId]) -> Result<()> {
-    let Some(prefix) = prefix else {
-        return Ok(());
-    };
+fn validate_prefix(prefix: &CollectionPrefixPlan, references: &[NodeId]) -> Result<()> {
     if prefix.member_refs != references
         || !prefix
             .members
@@ -1013,7 +1345,7 @@ fn validate(document: &CollectionDocument) -> Result<()> {
                 "A table plan lacks its original identity or rows",
             ));
         }
-        if matches!(plan.layout, "table" | "outline" | "viewport-table") && !aligned(&plan.rows) {
+        if matches!(plan.layout, "table" | "outline" | "viewport-table" | "aligned-table") && !aligned(&plan.rows) {
             return Err(CollectionError(
                 "A compact collection requires aligned unmerged rows",
             ));
@@ -1061,6 +1393,7 @@ fn validate(document: &CollectionDocument) -> Result<()> {
                 }
                 members.extend(original);
             }
+            members.extend(row.extra_members.iter().map(|&(id, _)| id));
         }
         let member_set: HashSet<_> = members.iter().copied().collect();
         if members != plan.consumed_refs || member_set.len() != members.len() {
@@ -1072,6 +1405,7 @@ fn validate(document: &CollectionDocument) -> Result<()> {
             || plan
                 .remaining_refs
                 .iter()
+                .chain(&plan.leading_refs)
                 .any(|reference| member_set.contains(reference))
         {
             return Err(CollectionError(
@@ -1089,7 +1423,7 @@ fn validate(document: &CollectionDocument) -> Result<()> {
             return Err(DETAIL);
         }
         for field in &plan.detail_fields {
-            let key = field.slot.key.as_str();
+            let key = field.key;
             if !seen_details.insert((field.reference, key))
                 || !member_set.contains(&field.reference)
                 || record_extents && key != "rowRange"
@@ -1097,12 +1431,6 @@ fn validate(document: &CollectionDocument) -> Result<()> {
                     key,
                     "index" | "disclosureLevel" | "rowRange" | "columnRange"
                 )
-                || field.slot.facts.is_empty()
-                || field.slot.facts.iter().any(|fact| {
-                    fact.key.source != field.reference
-                        || fact.key.attribute != key
-                        || !presentation::typed_equal(&fact.value, &field.slot.value)
-                })
             {
                 return Err(DETAIL);
             }
@@ -1136,25 +1464,22 @@ fn validate(document: &CollectionDocument) -> Result<()> {
                 "A table has inconsistent column prefix slots",
             ));
         }
-        if (plan.layout == "viewport-table" && plan.headings.len() != plan.column_indices.len())
+        if (!plan.headings.is_empty() && plan.headings.len() != plan.column_indices.len())
             || plan.headings.iter().flatten().any(|heading| {
                 (heading.label.is_empty() && heading.label_source != heading.reference)
                     || member_set.contains(&heading.reference)
                     || member_set.contains(&heading.label_source)
             })
         {
-            return Err(CollectionError("A viewport table lacks its captured heading sources"));
+            return Err(CollectionError("A table lacks its captured heading sources"));
         }
-        validate_prefix(
-            plan.row_prefix.as_ref(),
-            &plan
-                .rows
-                .iter()
-                .map(|row| row.reference)
-                .collect::<Vec<_>>(),
-        )?;
+        if let Some(prefix) = &plan.row_prefix {
+            validate_prefix(prefix, &plan.rows.iter().map(|row| row.reference).collect::<Vec<_>>())?;
+        }
         for (&index, prefix) in plan.column_indices.iter().zip(&plan.column_prefixes) {
-            validate_prefix(prefix.as_ref(), &column_refs(plan, index, false))?;
+            if let Some(prefix) = prefix {
+                validate_prefix(prefix, &column_refs(plan, index, false))?;
+            }
         }
         for column in &plan.columns {
             if column_refs(plan, column.index, true) != column.cell_refs

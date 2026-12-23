@@ -45,7 +45,7 @@
         let account = |claims: &[Claim]| {
             let part = AccountingPart { claims, uncompressed: false, ..AccountingPart::uncompressed(&members) };
             let mut groups = Groups::default();
-            fields(&sources, &part, &mut groups).map(|ledger| (ledger, groups.rows))
+            fields(&sources, &part, &sources.field_values(), &mut groups).map(|ledger| (ledger, groups.rows))
         };
         let (ledger, groups) = account(&claims).unwrap();
         assert!(exact(&ledger, &json(r#"{"values":[
@@ -89,10 +89,10 @@
             map([
                 ("nodes", Value::Seq(rows)),
                 ("relations", Value::Seq(vec![])),
-                ("issues", json(r#"[{"path":["nodes","first"],"state":"partial"}]"#)),
             ])
         };
-        let observation = json(r#"{"backend":"macos","session":"session","id":"capture","issues":[]}"#);
+        let observation = json(r#"{"backend":"macos","session":"session","id":"capture",
+            "issues":[{"path":["nodes","first"],"state":"partial"}]}"#);
         let offset = "9223372036854775807";
         let snapshot = FactSnapshot {
             observation,
@@ -199,7 +199,7 @@
             };
             let output = plan(&request).unwrap();
             assert!(output.compact_notes[0].contains(&format!("2@{start}..{end}")));
-            let visible = model_notes(&snapshot, &semantic, &tokens).unwrap();
+            let visible = ModelSources::new(&snapshot, &semantic, &tokens).unwrap().model_notes().unwrap();
             assert_eq!(visible[0].0, "Embedded objects of 0");
             assert!(visible[0].1.contains(&format!("2@{start}..{end}")));
             assert_eq!(visible.iter().any(|(key, _)| key == "Reading sequence of 0"), preview);
@@ -230,3 +230,29 @@ fn explicit_unfocused_editor_preserves_its_observed_insertion_point() {
         assert_eq!(output.compact_notes.iter().any(|n| n == "Selection [1]: [7,7) UTF-16"), expect_selection);
     }
 }
+
+    #[test]
+    fn concise_document_note_uses_the_original_issue_scope() {
+        let semantic = json(r#"{"refs":{"0":"doc"},"roots":[{"ref":"0","role":"document"}],"fields":[]}"#);
+        let tokens = ["doc".to_owned()];
+        for (path, announced) in [
+            (r#"["nodes","doc","text","content"]"#, true),
+            (r#"["nodes","other","text","content"]"#, false),
+            (r#"["nodes","doc","help"]"#, false),
+            (r#"["nodes"]"#, true),
+        ] {
+            let snapshot = FactSnapshot {
+                observation: json(&format!(r#"{{"backend":"macos","issues":[{{"path":{path},"state":"partial"}}]}}"#)),
+                facts: json(r#"{"nodes":[{"node":"doc","values":{"role":"document"}}],"relations":[]}"#),
+                metadata: Value::Null,
+                query: Value::Null,
+            };
+            let request = AccountingRequest {
+                snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &[],
+                compact: true, public_api: true, share_descriptions: true,
+            };
+            let sources = Sources::new(&request).unwrap();
+            let notes = summaries::read(&sources, &[], true, true).unwrap();
+            assert_eq!(notes.iter().any(|line| line.starts_with("Document text [0]")), announced, "{path}");
+        }
+    }

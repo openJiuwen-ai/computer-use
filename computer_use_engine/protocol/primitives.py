@@ -54,6 +54,12 @@ def utf16_slice(value: str, start: int, end: int | None = None) -> str:
     return data[slice(start * 2, end * 2 if end is not None else None)].decode("utf-16-le", errors="surrogatepass")
 
 
+def is_exact_type(value: Any, expected: type) -> bool:
+    """Require the wire type itself, excluding subclasses such as bool for int."""
+    actual = type(value)
+    return actual is expected
+
+
 def finite(value: Any) -> bool:
     if type(value) not in (int, float):
         return False

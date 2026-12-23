@@ -21,17 +21,20 @@ import AppKit
         let request = try NativePointerIntent(
             unit: "pointer_sequence", kind: "scroll",
             parameters: ["direction": exposure.direction, "pages": exposure.pages], foreground: false, element: true)
+        // An exposure probe has no selected wheel element. Its passive
+        // receiver proof belongs to the boundary on both sides of a query.
+        let check: @MainActor () throws -> Void = {
+            try boundary.checkConditions()
+            if exposure.probe {
+                try NativeWindowScrollExposure.requirePassiveReceiver(
+                    at: exposure.point, application: unit.application, window: unit.window, mapping: exposure.mapping)
+            }
+        }
         let basis = try await dispatchWheel(exposure, sampleViewport: unit.viewport, receipt: receipt, evidence: evidence) {
         geometry, beforeWheel, tracking in
             try await pointer.deliver(
                 request, from: exposure.point, to: nil, viewport: exposure.viewport.size,
-                check: {
-                    try boundary.checkConditions()
-                    if exposure.probe {
-                        try NativeWindowScrollExposure.requirePassiveReceiver(
-                            at: exposure.point, application: unit.application, window: unit.window, mapping: exposure.mapping)
-                    }
-                }, guardOperation: boundary.checkConditions,
+                check: check, guardOperation: check,
                 onDispatch: beforeWheel, onPosted: {}, onCleanupUnknown: receipt.recordCleanupUnknown,
                 delivery: delivery, willPostPointerPreparation: tracking, liveWheelGeometry: geometry)
         }

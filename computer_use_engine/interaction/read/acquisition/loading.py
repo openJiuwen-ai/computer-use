@@ -14,6 +14,11 @@ def window_content_unexposed(snapshot: ReadSnapshot | None) -> bool:
     return snapshot is not None and snapshot.capture.window_content_unexposed()
 
 
+def needs_visual_feedback(snapshot: ReadSnapshot | None) -> bool:
+    """An image-first window needs new pixels when AX offers no useful content."""
+    return snapshot is None or snapshot.capture.needs_visual_feedback()
+
+
 def busy_nodes(snapshot: ReadSnapshot | None) -> tuple[str, ...]:
     return tuple(snapshot.capture.busy_nodes()) if snapshot is not None else ()
 

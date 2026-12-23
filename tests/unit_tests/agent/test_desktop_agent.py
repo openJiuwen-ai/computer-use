@@ -65,6 +65,8 @@ capture(None, 'black')
     assert "tree baseline" in final_request and "tree diff" in final_request
     assert "Screenshot omitted from history" in final_request
     latest = server.requests[3]["messages"]
+    if latest and isinstance(latest[-1].get("content"), str) and latest[-1]["content"].startswith("[computer-use task state]"):
+        latest = latest[:-1]
     assert _images(server.requests[3]) == second
     # Identical pixels stay at the latest capture so later history caps use
     # their current age, instead of evicting an older referenced bitmap.
@@ -216,7 +218,7 @@ def test_agent_keeps_distinct_tree_baselines_and_diffs(model_server, tmp_path):
     after_new_tree, after_duplicate = (json.dumps(request["messages"]) for request in server.requests[3:5])
     assert "Initial title" in after_new_tree and "Other baseline title" in after_new_tree
     assert after_duplicate.count("Initial title") == 1
-    assert "An identical full tree is retained" in after_duplicate
+    assert "An identical full tree appeared" in after_duplicate
     for evidence in ("Other baseline title", "Edited title", "Other window title", "Printed evidence", "Action #1"):
         assert evidence in after_duplicate
     assert next(data for kind, data in events if kind == "tool_result")["result"]["content"][0]["text"] == original

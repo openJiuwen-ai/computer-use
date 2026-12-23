@@ -17,6 +17,7 @@ namespace ComputerUse.Windows
         readonly Action check;
         readonly Action<string> trace;
         readonly Action validate;
+        readonly IntPtr legacyEdit;
         internal readonly string Source;
         internal readonly Dictionary<string, UiaTextRange[]> ObservedRanges = new Dictionary<string, UiaTextRange[]>();
         internal readonly Dictionary<string, object> NativeValues = new Dictionary<string, object>();
@@ -51,28 +52,9 @@ namespace ComputerUse.Windows
                 if (handle == 0)
                     throw new NativeFieldUnavailable("unsupported",
                                                      "UIA does not expose TextPattern or a child text range");
-                var expected = element.GetRuntimeId();
-                var peer = AutomationElement.FromHandle(new IntPtr(handle));
-                check();
-                validate = () =>
-                {
-                    check();
-                    if (expected.Length == 0 || !expected.SequenceEqual(element.GetRuntimeId()) ||
-                        !expected.SequenceEqual(peer.GetRuntimeId()) || peer.Current.NativeWindowHandle != handle ||
-                        element.Current.NativeWindowHandle != handle ||
-                        peer.Current.ProcessId != Native.PID(new IntPtr(handle)))
-                        throw new NativeFieldUnavailable(
-                            "error", "Legacy text proxy identity does not match the native UIA object");
-                    if (peer.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty, true) as bool? != false)
-                        throw new NativeFieldUnavailable("unsupported", "Legacy text protection state is not readable");
-                    check();
-                };
-                validate();
-                if (!peer.TryGetCurrentPattern(TextPattern.Pattern, out raw))
-                    throw new NativeFieldUnavailable("unsupported",
-                                                     "Neither native nor legacy UIA text proxy exposes TextPattern");
-                pattern = new UiaTextPattern((TextPattern)raw);
-                Source = "System.Windows.Automation.TextPattern; exact HWND/runtime read-only supplement";
+                legacyEdit = new IntPtr(handle);
+                pattern = new UiaTextPattern(NativeLegacyTextProvider.Open(element, legacyEdit, check, out validate));
+                Source = "System.Windows.Automation.Provider.ITextProvider; exact HWND/runtime read-only supplement";
             }
 
             check();

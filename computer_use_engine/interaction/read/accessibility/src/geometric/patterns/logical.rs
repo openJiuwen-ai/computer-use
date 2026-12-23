@@ -13,7 +13,7 @@ struct Cell {
     column: usize,
     row_span: usize,
     column_span: usize,
-    atomic: bool,
+    placeable: bool,
 }
 
 fn cell(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: NodeId, key: BlockId) -> Option<Cell> {
@@ -22,14 +22,32 @@ fn cell(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: NodeId, key
     let node = context.projection.node(id)?;
     if role(node) != "cell" || node.scope != context.projection.node(owner)?.scope
         || original_parent(plan, id) != (Some(owner), true)
+        || plan.native.reported_tables.get(&id).is_some_and(|table| *table != Some(owner))
     {
         return None;
     }
     let (row, row_span) = source::cell_extent(node, "rowRange")?;
     let (column, column_span) = source::cell_extent(node, "columnRange")?;
+    // A cell may expose the text and image as independently actionable
+    // child cells. Only group a single level of native leaves reporting
+    // the same unit position, never infer ownership from their bounds.
+    let same_position = |key: &BlockId| {
+        let child = plan.block(*key)?;
+        let source = child.primary_ref?;
+        let item = context.projection.node(source)?;
+        (child.layout == "tree" && child.children.is_empty() && child.source_refs == [source]
+            && role(item) == "cell" && item.scope == node.scope
+            && original_parent(plan, source) == (Some(id), true)
+            && plan.native.reported_tables.get(&source).is_none_or(|table| *table == Some(owner))
+            && source::cell_extent(item, "rowRange") == Some((row, 1))
+            && source::cell_extent(item, "columnRange") == Some((column, 1)))
+            .then_some(())
+    };
     Some(Cell {
         key, row, column, row_span, column_span,
-        atomic: block.children.is_empty() && block.source_refs == [id],
+        placeable: block.source_refs == [id] && (block.children.is_empty()
+            || row_span == 1 && column_span == 1 && block.layout == "tree"
+                && block.children.iter().all(|key| same_position(key).is_some())),
     })
 }
 
@@ -80,7 +98,7 @@ pub(super) fn select(
     }
     by_row.retain(|_, cells| {
         cells.retain(|c| {
-            c.atomic
+            c.placeable
                 && !conflicts.contains(&c.key)
                 && row_limit.is_none_or(|n| c.row as u128 + c.row_span as u128 <= n as u128)
                 && column_limit.is_none_or(|n| c.column as u128 + c.column_span as u128 <= n as u128)

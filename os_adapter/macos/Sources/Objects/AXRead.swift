@@ -87,6 +87,35 @@ enum AXRead<Value> {
         return .result(status, writable.boolValue)
     }
 
+    /// An exact edge can survive unreadable siblings. Never traverse an
+    /// untyped entry, or infer an empty list from unreadable data.
+    nonisolated static func forwardMembers(_ raw: CFTypeRef?) -> [AXUIElement]? {
+        let links = typedElements(raw)
+        return links.complete || !links.elements.isEmpty ? links.elements : nil
+    }
+
+    /// Validate the entire raw array. Swift's conditional CF collection bridge
+    /// alone does not establish every member's native type. Empty is complete.
+    nonisolated static func completeElements(_ raw: CFTypeRef?, count: Int? = nil) -> [AXUIElement]? {
+        let result = typedElements(raw, limit: count ?? .max)
+        guard result.complete, count == nil || result.elements.count == count else { return nil }
+        return result.elements
+    }
+
+    /// Keep verified edges in provider order. Apply the limit before
+    /// filtering so a malformed slot never widens the requested range.
+    nonisolated static func typedElements(
+        _ raw: CFTypeRef?, limit: Int = .max
+    ) -> (elements: [AXUIElement], complete: Bool) {
+        guard limit >= 0, let raw, CFGetTypeID(raw) == CFArrayGetTypeID(), let members = raw as? [AnyObject]
+        else { return ([], false) }
+        var elements = [AXUIElement]()
+        for member in members.prefix(limit) where CFGetTypeID(member) == AXUIElementGetTypeID() {
+            elements.append(unsafeDowncast(member, to: AXUIElement.self))
+        }
+        return (elements, elements.count == members.count)
+    }
+
     /// Complete, bounded relationship lists. Never load a virtual collection's
     /// unbounded Children merely to establish a small control relationship.
     static func elements(_ element: AXUIElement, _ key: String, limit: Int) -> [AXUIElement]? {
@@ -102,9 +131,7 @@ enum AXRead<Value> {
         let status = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
             AXUIElementCopyAttributeValues(element, key as CFString, 0, count, &value)
         }
-        guard status == .success,
-            let elements = value as? [AXUIElement], elements.count == count
-        else { return nil }
-        return elements
+        guard status == .success else { return nil }
+        return completeElements(value, count: count)
     }
 }

@@ -17,6 +17,7 @@ from uuid import uuid4
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Cleanup, OperationTarget
 from computer_use.pipeline import Control, Effect
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.operations import current_operation_budget, env_milliseconds
 
 LeaseTarget = TypeVar("LeaseTarget", bound=OperationTarget)
@@ -60,8 +61,7 @@ class OperationLease(Generic[LeaseTarget]):
             A lease with the same target/token and a narrower budget callback.
         """
         # Exact types preserve scalar validation and identity contracts.
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("Invalid observation component budget")
         deadline = time.monotonic() + timeout_ms / 1000
         budget = current_operation_budget()
@@ -119,14 +119,14 @@ class CallLifecycle:
             self.port.connection.close()
 
     @contextmanager
-    def limit(self, timeout_ms: int) -> Iterator[None]:
+    def limit(self, timeout_ms: int) -> Iterator[Callable[[], int]]:
         """Bound successive claims in an optional observation without cancelling admission.
 
         Each native request receives the remaining deadline through its normal
         claim. Cleanup keeps its existing grace; this scope never restarts input
         or cancels an in-flight begin merely because observation time ran out.
         """
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("Invalid observation time budget")
         owner = asyncio.current_task()
         previous = self._limit
@@ -138,11 +138,28 @@ class CallLifecycle:
             deadline = min(deadline, budget.deadline)
         if previous is not None:
             deadline = min(deadline, previous[1])
+
+        def available() -> int:
+            # Repeated samples and membership refresh share the exact claim
+            # deadline. End a local wait at zero, preserving the last sample.
+            if budget is not None:
+                budget.available_ms()
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
         self._limit = (owner, deadline)
         try:
-            yield
+            yield available
         finally:
             self._limit = previous
+
+    def retained_deadline(self) -> float:
+        """Carry the exact active claim limit through a click's deferred release."""
+        if self._limit is None or self._limit[0] is not asyncio.current_task():
+            raise RuntimeError("A retained click must belong to the active call")
+        budget = current_operation_budget()
+        if budget is not None and budget.deadline is not None:
+            return min(self._limit[1], budget.deadline)
+        return self._limit[1]
 
     def control(self, remaining: Callable[[], int]) -> Control:
         try:
@@ -159,8 +176,7 @@ class CallLifecycle:
 
     @contextmanager
     def claim(self, timeout_ms: int) -> Iterator[Callable[[], int]]:
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 120000:
+        if not is_exact_type(timeout_ms, int) or not 1 <= timeout_ms <= 120000:
             raise ValueError("Invalid native call time budget")
         if self.retired:
             raise RuntimeError("Native session is retired; prior admission or cleanup was unconfirmed")
@@ -241,9 +257,13 @@ class CallLifecycle:
     @asynccontextmanager
     async def open(
         self, target: OperationTarget | None, timeout_ms: int, *, window_visibility: bool = False,
+        window_capture_catalogue: bool = False,
     ) -> AsyncIterator[OperationLease[Any]]:
         with self.claim(timeout_ms) as remaining:
-            async with self.operation(target, remaining, window_visibility=window_visibility) as read:
+            async with self.operation(
+                target, remaining, window_visibility=window_visibility,
+                window_capture_catalogue=window_capture_catalogue,
+            ) as read:
                 yield read
 
     @asynccontextmanager
@@ -254,6 +274,7 @@ class CallLifecycle:
         *,
         intent: Intent | None = None,
         window_visibility: bool = False,
+        window_capture_catalogue: bool = False,
     ) -> AsyncIterator[OperationLease[Any]]:
         """Open and finish a native stage within the active call claim.
 
@@ -261,7 +282,8 @@ class CallLifecycle:
             target: Observed scope, or None to connect before opening a read.
             remaining: Budget callback yielded by this task's active claim.
             intent: Requested write intent; None opens a read operation.
-            window_visibility: Internal preparation for an explicitly requested window image.
+            window_visibility: Internal preparation for an explicitly requested window read.
+            window_capture_catalogue: Request window metadata for this operation's later capture.
 
         Yields:
             The admitted target, native operation token, and shared budget.
@@ -269,8 +291,9 @@ class CallLifecycle:
         self.validate_claim(remaining)
         if intent is not None and target is None:
             raise ValueError("A write operation needs an observed target")
-        if window_visibility and (intent is not None or target is None):
-            raise ValueError("Window visibility preparation requires an exact read target")
+        prepare_window = window_visibility or window_capture_catalogue
+        if prepare_window and (intent is not None or target is None):
+            raise ValueError("Window preparation requires an exact read target")
         self._active = True
         operation = None
         primary_error = None
@@ -291,6 +314,7 @@ class CallLifecycle:
                     if intent is not None
                     else await self.port.begin_read(
                         target, budget, **({"window_visibility": True} if window_visibility else {}),
+                        **({"window_capture_catalogue": True} if window_capture_catalogue else {}),
                     )
                 )
                 operation = opened.token
@@ -344,7 +368,7 @@ class CallLifecycle:
                 self.retired = True
                 if primary_error is None:
                     raise
-                if isinstance(primary_error, ComputerUseError):
+                if isinstance(primary_error, (ComputerUseError, asyncio.CancelledError)):
                     primary_error.scope_cleanup = "unknown"
                 primary_error.add_note("Native operation cleanup unconfirmed: " + str(error))
             finally:

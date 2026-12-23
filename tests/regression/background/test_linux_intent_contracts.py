@@ -421,13 +421,21 @@ def test_focus_and_key_admission_on_x11_without_xtest(runtime, monkeypatch):
         assert receipt["confirmation"] == "confirmed" and receipt["dispatch"] == "notDispatched"
         assert receipt["preparation"] == [] and receipt["errorCode"] is None
         assert (await conn.request("finish", {"operation": focus["operation"]}))["cleanup"] == "complete"
-        with pytest.raises(ComputerUseError, match="nativeKeyboardIntents"):
+        # A bound begin asks the driver for its actual offers. The X11
+        # preflight owns the absence of XTEST and must never dispatch a key.
+        key = await conn.request(
+            "begin", {"mode": "write", "target": target, "intent": {"kind": "key", "parameters": {"key": "Return"}}}
+        )
+        with pytest.raises(ComputerUseError) as unavailable:
             await conn.request(
-                "begin", {"mode": "write", "target": target, "intent": {"kind": "key", "parameters": {"key": "Return"}}}
+                "inspect",
+                {"operation": key["operation"], "target": target, "query": {"kind": "inputContext", "within": []}},
             )
+        assert unavailable.value.code == "unsupported_operation" and unavailable.value.effect == "none"
+        assert (await conn.request("finish", {"operation": key["operation"]}))["cleanup"] == "complete"
 
     asyncio.run(run())
-    assert wire == ["begin", "inspect", "execute", "finish"]
+    assert wire == ["begin", "inspect", "execute", "finish", "begin", "inspect", "finish"]
 
 
 @pytest.mark.parametrize("signed", [False, True])

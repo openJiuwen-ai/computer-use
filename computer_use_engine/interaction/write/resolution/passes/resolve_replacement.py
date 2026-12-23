@@ -11,6 +11,7 @@ from computer_use.interaction.write.model import ResolutionFrame
 from computer_use.interaction.write.resolution.checks import inspect_target, parts, require_actuators
 from computer_use.interaction.write.resolution.receiver import ReceiverQuery
 from computer_use.interaction.write.routes.policy import (
+    has_direct_keyboard_route,
     has_exact_keyboard_edit_route,
     has_independent_text_route,
     has_ready_value_replacement,
@@ -45,6 +46,8 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         ):
             # A candidate's own editing proof never authorizes a sibling keyboard route.
             return replace(frame, needs_editing_evidence=True)
+        if has_direct_keyboard_route(facts, intent, native.policy, frame.request.history):
+            return frame
         if cast("Binding", target).node is None:
             raise ValueError("Full-text replacement requires a specified text control")
         query = ReceiverQuery(native, operation, target, remaining)

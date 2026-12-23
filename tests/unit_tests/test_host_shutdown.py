@@ -49,7 +49,10 @@ def test_close_waits_for_retirement_before_returning(kind):
             owner.executor = executor
             owner.presenter = ObservationPresenter()
             owner.presentation_images = PresentationImages()
-            owner._captured_images = deque()
+            owned, replacement = object(), object()
+            owner.task_namespace = {"frame": owned, "other": replacement}
+            owner._captured_images = deque([(1, "frame", owned, 12), (1, "other", object(), 8)])
+            owner._captured_image_bytes = 20
             for transport in transports:
                 executor.register(SimpleNamespace(transport=transport))
             closing = asyncio.create_task(owner.close())
@@ -60,6 +63,9 @@ def test_close_waits_for_retirement_before_returning(kind):
             release.set()
             await closing
         assert all(t.closed for t in transports)
+        if kind == "mcp_runtime":
+            assert owner.task_namespace == {"other": replacement}
+            assert not owner._captured_images and owner._captured_image_bytes == 0
         for transport in transports:
             assert [event for event, name in order if name == transport.name] == ["close", "wait"]
 

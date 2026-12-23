@@ -11,9 +11,10 @@ import Foundation
         queryRecipient: () throws -> Void, queryReadiness: () throws -> Bool,
         checkPhysicalInput: () throws -> Void, unavailable: () -> Error
     ) throws {
-        // Click queries neither prepare nor dispatch. Their final original
-        // target check remains after those queries; do not repeat it before.
-        if kind == .click { try guardOperation() }
+        // Click and wheel queries neither prepare nor dispatch. Their full
+        // target check belongs after this event's queries. For an element
+        // wheel it also refreshes the selected region and live page size.
+        if kind == .click || kind == .scroll { try guardOperation() }
         else { try checkTarget() }
         try queryRecipient()
         if kind != .click { try checkPhysicalInput() }

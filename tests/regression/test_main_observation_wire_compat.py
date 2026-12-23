@@ -509,6 +509,18 @@ def test_compiled_native_jsonl_diagnostics_match_the_worker_serializer(native_re
     assert frame.diagnostic_bytes() == valid
     assert frame.raw_result() == json.loads(valid)
     assert frame.capture("window", []) is not None
+
+    # A compact result can use the original bytes or repair individual slash
+    # and float spellings. Preserve both original callback views after capture.
+    escaped = expected.replace(b"/", rb"\/").replace(b"1000000000000000.0", b"1E15")
+    for body in (expected, escaped):
+        captured = native_read.open_read_envelope(envelope + body + b"}", _LIMIT)["result"]
+        assert captured.jsonl_diagnostic_bytes() == expected
+        assert captured.capture("window", []) is not None
+        assert captured.jsonl_diagnostic_bytes() == expected
+        assert captured.diagnostic_bytes() == body
+        assert captured.raw_result() == json.loads(body)
+
     overflowing = native_read.open_read_envelope(envelope + overflow + b"}", _LIMIT)["result"]
     with pytest.raises(ValueError, match="special float needs a tag"):
         overflowing.capture("window", [])

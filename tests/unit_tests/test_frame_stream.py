@@ -1,0 +1,530 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Latest-frame ring keeps only the newest published image."""
+
+import pytest
+from computer_use.frames.layout import dirty_regions
+from computer_use.frames.ring import FrameRing, new_ring_name
+from computer_use.frames.stream import FrameStream
+
+
+def _pixels(width, height, value):
+    return bytes([value, 0, 0, 255]) * (width * height)
+
+
+def test_slow_reader_receives_only_the_latest_frame():
+    name = new_ring_name()
+    writer = FrameRing.create(name, width=2, height=2, kind="desktop")
+    reader = FrameRing.open(name)
+    try:
+        first = _pixels(2, 2, 1)
+        second = _pixels(2, 2, 2)
+        third = _pixels(2, 2, 3)
+        writer.publish(first)
+        writer.publish(second, previous=first)
+        writer.publish(third, previous=second)
+        slot = reader.latest()
+        assert slot is not None
+        assert slot["seq"] == 3
+        assert slot["pixels"] == third
+    finally:
+        reader.close()
+        writer.unlink()
+
+
+def test_unchanged_confirmation_keeps_the_original_capture_time():
+    name = new_ring_name()
+    writer = FrameRing.create(name, width=2, height=1, kind="window")
+    reader = FrameRing.open(name)
+    stream = FrameStream(reader, lambda: None)
+    try:
+        pixels = _pixels(2, 1, 7)
+        writer.publish(pixels)
+        first = stream.latest()
+        writer.publish(pixels, previous=pixels)
+        again = stream.latest()
+        assert again.frame_id == first.frame_id
+        assert again.captured_at == first.captured_at
+        assert again.confirmed_at >= first.confirmed_at
+        assert again.changed is False
+    finally:
+        stream.close()
+        writer.unlink()
+
+
+def test_unchanged_pixels_confirm_the_current_frame_without_a_new_sequence():
+    name = new_ring_name()
+    writer = FrameRing.create(name, width=2, height=1, kind="window")
+    reader = FrameRing.open(name)
+    stream = FrameStream(reader, lambda: None)
+    try:
+        pixels = _pixels(2, 1, 7)
+        writer.publish(pixels)
+        first = stream.latest()
+        seq, published = writer.publish(pixels, previous=pixels)
+        again = stream.latest()
+        assert published is False
+        assert seq == 1
+        assert first.changed is True
+        assert again.changed is False
+        assert again.frame_id == first.frame_id
+        assert again.confirmed_at >= first.captured_at
+    finally:
+        stream.close()
+        writer.unlink()
+
+
+def test_dirty_regions_cover_only_the_changed_pixels():
+    width, height, stride = 4, 2, 16
+    previous = _pixels(width, height, 0)
+    current = bytearray(previous)
+    current[0:4] = bytes([9, 0, 0, 255])
+    dirty = dirty_regions(previous, bytes(current), width, height, stride, tile=2)
+    assert dirty
+    left, top, box_width, box_height = dirty[0]
+    assert left == 0 and top == 0
+    assert box_width >= 1 and box_height >= 1
+    assert dirty_regions(previous, previous, width, height, stride) == ()
+
+
+def test_image_observation_reuses_one_live_stream():
+    import asyncio
+
+    from computer_use.client.watch import ensure_observation_frames, stop_watch
+    from computer_use.interaction.agent.requests import ObserveDesktop
+
+    calls = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+
+    controller = Controller()
+
+    async def run():
+        await ensure_observation_frames(controller, ObserveDesktop("tree", False))
+        await ensure_observation_frames(controller, ObserveDesktop("both", False))
+        await ensure_observation_frames(controller, ObserveDesktop("image", False))
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["kind"] == "desktop"
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_window_capture_starts_a_live_stream_for_post_write_reads():
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_capture_frames, frame_controller, stop_watch
+    from computer_use.native.contracts import Binding
+
+    calls = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+        interfaces = SimpleNamespace(
+            windows=SimpleNamespace(
+                _entries={
+                    0: SimpleNamespace(
+                        name="计算器",
+                        application="application:calc",
+                        identity=SimpleNamespace(window="window:calc", instance="instance:calc"),
+                        directory={"surfaces": [{"window": "window:calc", "title": "计算器"}]},
+                    )
+                }
+            )
+        )
+
+    controller = Controller()
+    target = Binding("session", "instance:calc", "window:calc", "surface:calc")
+
+    async def run():
+        await ensure_capture_frames(kind="window", target=target)
+        with frame_controller(controller):
+            await ensure_capture_frames(kind="window", target=target)
+            await ensure_capture_frames(kind="window", target=target)
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["kind"] == "window"
+        assert starts[0]["selector"] == "计算器"
+        assert starts[0]["title"] == "计算器"
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_app_image_read_reuses_the_same_window_stream_as_capture():
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_capture_frames, ensure_observation_frames, frame_controller, stop_watch
+    from computer_use.interaction.agent.requests import ObserveUI
+    from computer_use.native.contracts import Binding
+
+    calls = []
+    rings = []
+    owner = object()
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+        interfaces = SimpleNamespace(
+            windows=SimpleNamespace(
+                _entries={
+                    0: SimpleNamespace(
+                        name="计算器",
+                        application="application:calc",
+                        identity=SimpleNamespace(window="window:calc", instance="instance:calc"),
+                        directory={"surfaces": [{"window": "window:calc", "title": "计算器"}]},
+                    )
+                }
+            )
+        )
+
+        def state(self, request_owner):
+            assert request_owner is owner
+            return SimpleNamespace(
+                name="计算器",
+                selector="计算器",
+                windows={},
+                directory={"surfaces": [{"window": "window:calc", "title": "计算器"}]},
+                selection=SimpleNamespace(root=Binding("session", "instance:calc", "window:calc", "surface:calc")),
+            )
+
+    controller = Controller()
+    target = Binding("session", "instance:calc", "window:calc", "surface:calc")
+
+    async def run():
+        await ensure_observation_frames(controller, ObserveUI(owner, "image", False, None))
+        await ensure_observation_frames(controller, ObserveUI(owner, "image", False, None))
+        with frame_controller(controller):
+            await ensure_capture_frames(kind="window", target=target)
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["kind"] == "window"
+        assert starts[0]["title"] == "计算器"
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_live_observation_can_stay_on_the_original_capture(monkeypatch):
+    import asyncio
+
+    from computer_use.client.watch import ensure_observation_frames
+    from computer_use.interaction.agent.requests import ObserveDesktop
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "0")
+    calls = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            return {"ok": True}
+
+    class Controller:
+        transport = Transport()
+        _executor = None
+
+    asyncio.run(ensure_observation_frames(Controller(), ObserveDesktop("image", False)))
+    assert calls == []
+
+
+def test_failed_live_stream_leaves_the_original_observation():
+    import asyncio
+
+    from computer_use.client.watch import ensure_observation_frames
+    from computer_use.interaction.agent.requests import ObserveDesktop
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            raise RuntimeError("frame stream unavailable")
+
+    class Controller:
+        transport = Transport()
+        _executor = None
+
+    asyncio.run(ensure_observation_frames(Controller(), ObserveDesktop("both", False)))
+
+
+def test_watch_rejects_an_out_of_range_frame_rate():
+    from computer_use.client.watch import watch
+    from computer_use.errors import ComputerUseError
+
+    class Controller:
+        transport = None
+        _executor = None
+
+    with pytest.raises(ComputerUseError):
+        import asyncio
+
+        asyncio.run(watch(Controller(), kind="desktop", fps=0))
+
+
+def test_incomplete_frame_header_is_rejected():
+    from computer_use.frames.layout import pack_header, read_header
+
+    header = pack_header(width=2, height=2, stride=8, slots=3, kind="desktop")
+    header[20:24] = (1).to_bytes(4, "little")
+    with pytest.raises(ValueError, match="incomplete"):
+        read_header(header)
+
+
+def test_watch_closes_the_ring_when_stream_setup_fails(monkeypatch):
+    import asyncio
+
+    from computer_use.client import watch as watch_module
+    from computer_use.client.watch import watch
+
+    closed = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+            self.actions = []
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            self.actions.append(params.get("action"))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Controller:
+        transport = Transport()
+        _executor = None
+
+    original_open = FrameRing.open
+
+    def open_and_track(name):
+        ring = original_open(name)
+        original_close = ring.close
+
+        def close():
+            closed.append(name)
+            original_close()
+
+        ring.close = close
+        return ring
+
+    def fail_stream(_ring, _stop):
+        raise RuntimeError("stream setup failed")
+
+    monkeypatch.setattr(watch_module.FrameRing, "open", open_and_track)
+    monkeypatch.setattr(watch_module, "FrameStream", fail_stream)
+    controller = Controller()
+    try:
+        with pytest.raises(RuntimeError, match="stream setup failed"):
+            asyncio.run(watch(controller, kind="desktop"))
+        assert closed
+        assert controller.transport.actions == ["start", "stop"]
+    finally:
+        for ring in rings:
+            ring.unlink()
+
+
+def test_watch_rejects_an_out_of_range_region():
+    import asyncio
+
+    from computer_use.client.watch import watch
+    from computer_use.errors import ComputerUseError
+
+    class Controller:
+        transport = None
+        _executor = None
+
+    with pytest.raises(ComputerUseError):
+        asyncio.run(watch(Controller(), kind="desktop", region=(0, 0, 40000, 10)))
+
+
+def test_replacing_a_live_stream_stops_the_previous_native_stream():
+    import asyncio
+
+    from computer_use.client.watch import stop_watch, watch
+
+    calls = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            raise RuntimeError("session loop cannot block on stream stop")
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+
+    controller = Controller()
+
+    async def run():
+        first = await watch(controller, kind="desktop")
+        second = await watch(controller, kind="desktop")
+        return first, second
+
+    try:
+        first, second = asyncio.run(run())
+        actions = [params.get("action") for method, params in calls if method == "frameStream"]
+        assert actions == ["start", "stop", "start"]
+        from computer_use.errors import ComputerUseError
+
+        with pytest.raises(ComputerUseError):
+            first.latest()
+        assert second.latest().pixels == _pixels(2, 2, 4)
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_region_stream_is_not_reused_for_desktop_observation():
+    import asyncio
+
+    from computer_use.client.watch import ensure_observation_frames, stop_watch, watch
+    from computer_use.interaction.agent.requests import ObserveDesktop
+
+    calls = []
+    rings = []
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+
+    controller = Controller()
+
+    async def run():
+        await watch(controller, kind="desktop", region=(0, 0, 2, 2))
+        await ensure_observation_frames(controller, ObserveDesktop("image", False))
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert [item["kind"] for item in starts] == ["region", "desktop"]
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()

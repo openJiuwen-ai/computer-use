@@ -1,21 +1,22 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! Atomic source-backed fields selected before geometric layout or text generation.
+//! Build the selected display fields after layout and before text generation.
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::geometric::{AtomLayoutEvidence, AtomSlot as LayoutSlot};
 use super::super::numbering::NodeId;
 use super::super::projection::{FactKey, Projection, ProjectionNode};
 use super::super::value::Value;
 use super::lines::{
-    capabilities, click_deferred, defer_compact_action, embedded, reference_set, role, role_selection,
-    secondary_actions, standard_click, state_labels, text_items, value_label, Fields,
+    capabilities, defer_compact_action, embedded, reference_set, role, role_selection,
+    secondary_actions, state_labels, text_items, Fields,
 };
 use super::text::{json, JsonFormat};
 use super::{field as scalar_field, quoted, RenderedNode, TextError};
 
+mod demand;
 mod finalize;
+pub(crate) use demand::select as select_fields;
 pub(crate) mod policy;
 pub(crate) use finalize::{finalize_atoms, plan_urls, AtomFinalizeOptions, UrlCaption};
 
@@ -72,6 +73,7 @@ pub(crate) struct AtomFact {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Slot {
+    usage: crate::work::Usage,
     pub(crate) key: String,
     pub(crate) label: Option<&'static str>,
     pub(crate) value: Value,
@@ -79,10 +81,18 @@ pub(crate) struct Slot {
     pub(crate) placement: Placement,
     pub(crate) facts: Vec<AtomFact>,
     pub(crate) protection: Option<&'static str>,
+    pub(crate) complete_caption: bool,
     preview: Option<Preview>,
 }
 
 impl Slot {
+    pub(crate) fn display_caption(
+        key: String, value: Value, facts: Vec<AtomFact>, usage: crate::work::Usage,
+    ) -> Self {
+        Self { usage, key, label: None, value, format: Format::Text, placement: Placement::Caption, facts,
+            protection: None, complete_caption: true, preview: None }
+    }
+
     pub(crate) fn has_preview(&self) -> bool {
         self.preview.is_some()
     }
@@ -94,14 +104,17 @@ pub(crate) struct Action {
     pub(crate) reference: String,
     pub(crate) name: String,
     pub(crate) label: String,
+    pub(crate) ambiguous: bool,
     pub(crate) toolbar_invoke: bool,
     pub(crate) item_invoke: bool,
+    pub(crate) description_alias: bool,
     pub(crate) catalogue_index: usize,
     pub(crate) record: Value,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Coverage {
+    pub(crate) observation_only: bool,
     pub(crate) reason: Option<String>,
     pub(crate) read: Option<i64>,
     pub(crate) total: Option<i64>,
@@ -166,6 +179,7 @@ pub(crate) struct Claim {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Atom {
+    usage: crate::work::Usage,
     pub(crate) id: NodeId,
     pub(crate) reference: String,
     pub(crate) parent: Option<NodeId>,
@@ -174,7 +188,11 @@ pub(crate) struct Atom {
     pub(crate) states: Vec<String>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) actions: Vec<Action>,
+    /// Completeness governs grouping. An observation-level warning can
+    /// cover the notice without making the underlying catalogue complete.
     pub(crate) actions_unavailable: bool,
+    pub(super) catalogue_notice: bool,
+    pub(super) enablement: super::lines::Enablement,
     pub(crate) coverage: Coverage,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) dispositions: Vec<Disposition>,
@@ -183,6 +201,7 @@ pub(crate) struct Atom {
 
 #[derive(Default)]
 pub(crate) struct AtomPlan {
+    pub(crate) demand: crate::content::DisplayDemand,
     pub(crate) atoms: HashMap<NodeId, Atom>,
     pub(crate) captured_details: bool,
     pub(crate) roots: Vec<NodeId>,
@@ -190,9 +209,20 @@ pub(crate) struct AtomPlan {
     pub(crate) focused: Option<NodeId>,
     pub(crate) selected: Vec<NodeId>,
     pub(crate) shared_index_basis: bool,
+    repeated_toolbar_press: HashSet<NodeId>,
+    folded_captions: HashMap<NodeId, String>,
     pub(crate) source_references: HashMap<NodeId, String>,
     pub(crate) deferred_native_urls: Vec<Value>,
-    pub(crate) deferred_native_url_peers: Vec<Value>,
+    pub(crate) deferred_native_url_peers: Vec<Vec<NodeId>>,
+}
+
+impl AtomPlan {
+    pub(crate) fn covers(&self, targets: &[NodeId]) -> bool {
+        self.order.len() == self.atoms.len()
+            && targets.iter().all(|id| self.source_references.contains_key(id))
+            && targets.iter().copied().filter(|&id| self.demand.full(id)).eq(self.order.iter().copied())
+            && self.order.iter().all(|id| self.atoms.contains_key(id))
+    }
 }
 
 pub(crate) struct RoleAlias {
@@ -215,51 +245,24 @@ pub(crate) struct AtomOptions<'a> {
 }
 
 fn value_text(text: &str) -> Value {
-    Value::Text(text.to_owned())
+    Value::text(text.to_owned())
 }
 
 fn one_ref(reference: &str) -> Value {
     Value::Seq(vec![value_text(reference)])
 }
 
-fn collection_index(projection: &Projection, node: &ProjectionNode) -> bool {
-    let mut seen = HashSet::new();
-    let mut next = Some(node.id);
-    while let Some(id) = next {
-        let Some(node) = projection.node(id).filter(|_| seen.insert(id)) else {
-            return true;
-        };
-        let native = &node.native_fields;
-        if matches!(
-            role(native),
-            "list" | "outline" | "table" | "row" | "cell" | "column" | "menu" | "menuBar" | "menuItem" | "menuBarItem"
-        ) || [
-            "rowRange",
-            "columnRange",
-            "rowCount",
-            "columnCount",
-            "disclosureLevel",
-            "disclosedBy",
-        ]
-        .into_iter()
-        .any(|key| native.value(key).is_some())
-        {
-            return true;
-        }
-        next = node.parent;
-    }
-    false
-}
-
 struct AtomBuilder<'a> {
+    projection: &'a Projection,
     node: &'a ProjectionNode,
     options: &'a AtomOptions<'a>,
+    demand: &'a crate::content::DisplayDemand,
     slots: Vec<Slot>,
     dispositions: Vec<Disposition>,
     claims: Vec<Claim>,
 }
 
-fn source_facts(node: &ProjectionNode, attribute: &str) -> Vec<AtomFact> {
+pub(crate) fn source_facts(node: &ProjectionNode, attribute: &str) -> Vec<AtomFact> {
     if let Some((_, value)) = node.provenance.iter().find(|(key, _)| key == attribute) {
         return value
             .parts
@@ -371,7 +374,7 @@ impl AtomBuilder<'_> {
 
     fn add(
         &mut self,
-        key: &str,
+        key: &'static str,
         label: Option<&'static str>,
         value: Value,
         format: Format,
@@ -379,7 +382,6 @@ impl AtomBuilder<'_> {
         protection: Option<&'static str>,
         attributes: &[&str],
     ) -> Result<()> {
-        let attributes = if attributes.is_empty() { &[key] } else { attributes };
         let facts: Vec<_> = attributes
             .iter()
             .flat_map(|attribute| source_facts(self.node, attribute))
@@ -430,42 +432,70 @@ impl AtomBuilder<'_> {
             }
         }
         self.slots.push(Slot {
+            usage: self.projection.work.slot(self.demand.audit, self.projection.root, self.node.id, self.node.id, key),
             key: key.to_owned(),
             label,
             value,
             format,
             placement,
             protection,
+            complete_caption: false,
             preview,
             facts,
         });
         Ok(())
     }
 
-    fn ordinary(
-        &mut self,
-        key: &str,
-        label: &'static str,
-        format: Format,
-        protection: Option<&'static str>,
-    ) -> Result<()> {
-        if let Some(value) = self.node.field(key) {
-            self.add(
-                key,
-                Some(label),
-                value.clone(),
-                format,
-                Placement::Inline,
-                protection,
-                &[],
-            )?;
-        }
-        Ok(())
-    }
+    fn materialize(&mut self, choice: demand::Choice, folded: &[NodeId]) -> Result<()> {
+        use demand::{Choice, Field, Payload};
 
-    fn nonempty(&mut self, key: &str, label: &'static str) -> Result<()> {
-        if self.node.text(key).is_some_and(|value| !value.is_empty()) {
-            self.ordinary(key, label, Format::Text, None)?;
+        let node = self.node;
+        match choice {
+            Choice::Show(Field { key, label, format, placement, protection, payload }) => {
+                let value = match payload {
+                    Payload::Native => node.field(key).cloned().unwrap_or(Value::Null),
+                    Payload::Text(text) | Payload::Popup(text) => value_text(text),
+                    Payload::Reference => one_ref(node.text(key).ok_or(TextError::Invalid("selected reference"))?),
+                    Payload::ErrorTargets => Value::Seq(node.seq("errorRelations").iter()
+                        .flat_map(|relation| relation.seq("targets").iter().cloned()).collect()),
+                    Payload::DeferredOperation => value_text("deferred"),
+                    Payload::Capability => value_text("unavailable"),
+                };
+                let enabled = if node.field("enabledReport").is_some() { "enabledReport" } else { "enabled" };
+                let mut popup;
+                let fields: &[&str] = match payload {
+                    Payload::DeferredOperation => &[enabled, "capabilities"],
+                    Payload::Capability => &["capabilities"],
+                    Payload::Popup(state) => {
+                        popup = state_attributes(node, state);
+                        popup.push(key);
+                        &popup
+                    }
+                    _ => &[key],
+                };
+                self.add(key, label, value, format, placement, protection, fields)?;
+            }
+            Choice::Equivalent { key, slot, target } => self.equivalent(key, slot, target),
+            Choice::Details { key, collection } => {
+                self.defer_known(key);
+                if collection { self.claim(node, key, node.id, ClaimKind::Display); }
+            }
+            Choice::SelectionSummary => {
+                self.mark(source_facts(node, "selectionRange"), "selection-summary", node.id, DispositionKind::Equivalent);
+                self.claim(node, "selectionRange", node.id, ClaimKind::TextSelectionSummary);
+            }
+            Choice::SharedStatus => {
+                for &id in folded {
+                    let Some(source) = self.projection.node(id).filter(|source| source.text("itemStatus") == Some("")) else {
+                        continue;
+                    };
+                    let facts = source_facts(source, "itemStatus");
+                    self.mark(facts.iter().cloned(), "itemStatus", node.id, DispositionKind::Equivalent);
+                    self.claim(source, "itemStatus", node.id, ClaimKind::Shared);
+                    self.slots.last_mut().filter(|item| item.key == "itemStatus")
+                        .ok_or(TextError::Invalid("missing selected status"))?.facts.extend(facts);
+                }
+            }
         }
         Ok(())
     }
@@ -473,8 +503,14 @@ impl AtomBuilder<'_> {
 
 fn state_attributes<'a>(node: &'a ProjectionNode, label: &str) -> Vec<&'a str> {
     let attribute = match label {
-        "disabled" | "reported disabled" => "enabled",
+        "enabled" | "disabled" | "reported disabled" => "enabled",
         "selected" => "selected",
+        label if label.starts_with("selection unknown [") => "selectionReport",
+        label if label.starts_with("enabled unknown [") => "enabledReport",
+        label if label.starts_with("checked unknown [") => "toggleReport",
+        label if label.starts_with("busy unknown [") => "busyReport",
+        label if label.starts_with("focus flag unknown [") => "focusReport",
+        label if label.starts_with("expansion unknown [") => "expansionReport",
         "on" | "off" | "mixed" => "toggleState",
         "busy" => "busy",
         "unsaved" => "unsaved",
@@ -502,7 +538,8 @@ fn state_attributes<'a>(node: &'a ProjectionNode, label: &str) -> Vec<&'a str> {
                 vec!["selectable"]
             }
         }
-        "text-input" | "replace-only" | "replace unavailable" => "capabilities",
+        "text-input" | super::lines::TEXT_REPLACEMENT | super::lines::TYPING_UNAVAILABLE
+            | "replace unavailable" => "capabilities",
         "focusable" => {
             if capabilities(node).is_some() {
                 "capabilities"
@@ -510,7 +547,9 @@ fn state_attributes<'a>(node: &'a ProjectionNode, label: &str) -> Vec<&'a str> {
                 "focusable"
             }
         }
-        "editable" => "editable",
+        "editable" | "reported editable" => "editable",
+        "reported selectable" => "selectable",
+        "reported focusable" => "focusable",
         "expandable" => "expandable",
         "submenu" => "submenu",
         "expanded" | "collapsed" | "partially expanded" | "leaf" => {
@@ -523,6 +562,8 @@ fn state_attributes<'a>(node: &'a ProjectionNode, label: &str) -> Vec<&'a str> {
             }
         }
         "reports focus" => "focused",
+        "accessibility focus" => "accessibilityFocused",
+        "virtualized" => "virtualized",
         "modal" | "non-modal" => "modal",
         "hidden" => return vec!["visible", "showing"],
         label if label.starts_with("heading level ") => "headingLevel",
@@ -541,6 +582,7 @@ fn coverage(node: &ProjectionNode) -> Result<Coverage> {
         (role(node) != "application" && total.is_some_and(|total| read < total)).then_some("children not fully read")
     });
     Ok(Coverage {
+        observation_only: super::lines::observation_only(node),
         reason: reason.map(str::to_owned),
         read: Some(read),
         total,
@@ -598,24 +640,29 @@ pub(crate) fn actions(
     node: &ProjectionNode,
     options: &AtomOptions<'_>,
     folded: &[NodeId],
+    distinguish_invoke: &HashSet<NodeId>,
 ) -> Result<Vec<Action>> {
     let mut result = Vec::new();
     for owner in std::iter::once(node.id).chain(folded.iter().copied()) {
         let source = projection.node(owner).ok_or(TextError::Invalid("atom action owner"))?;
         // The disabled state remains next to the ID. Its catalogue stays
         // inspectable, but a self-action is not a current activation route.
-        let disabled = options.compact && options.captured_details
-            && source.false_flag("enabled") && !super::lines::click_deferred(source);
-        let selected = secondary_actions(source);
-        let keys = crate::action_keys::aliases(source.seq("actions"));
-        for (index, action) in source.seq("actions").iter().enumerate() {
-            if disabled && action.seq("target").is_empty() && !action.false_flag("available") {
+        let disabled = options.compact && options.captured_details && super::lines::disabled_catalogue(source);
+        let catalogue = source.seq("actions");
+        let commands = crate::facts::provider::CommandContext::new(catalogue);
+        let keys = crate::action_keys::aliases(catalogue);
+        let mut selected = secondary_actions(source, &commands).into_iter().peekable();
+        for (index, action) in catalogue.iter().enumerate() {
+            // A filtered subsequence in source order. Consume each occurrence
+            // exactly once, including disabled, deferred and identical entries.
+            let secondary = selected.next_if(|entry| std::ptr::eq(*entry, action)).is_some();
+            if disabled && super::lines::suppressed_self_command(action) {
                 continue;
             }
             let named_command = options.compact && toolbar_invoke(projection, source, action);
             let item_invoke = options.compact && item_invoke(projection, source, action);
-            if !named_command && !item_invoke
-                && !selected.iter().any(|selected| std::ptr::eq(*selected, action)) {
+            let separate = action.text("kind") == Some("invoke") && distinguish_invoke.contains(&owner);
+            if !named_command && !item_invoke && !separate && !secondary {
                 continue;
             }
             let name = action.text("name").ok_or(TextError::Invalid("atom action name"))?;
@@ -627,13 +674,25 @@ pub(crate) fn actions(
             {
                 continue;
             }
+            let conflict = commands.conflicting_descriptions(action);
+            let key = keys.get(name).map(String::as_str).unwrap_or(name);
+            let label = if key != name {
+                crate::action_keys::explanation(action, key).unwrap_or(key)
+            } else if !conflict && (named_command || options.compact && super::lines::sort_command(source, action)) {
+                name
+            } else {
+                action.text("description").filter(|label| !label.is_empty()).unwrap_or(name)
+            };
+            let ambiguous = conflict && label != key || commands.ambiguous(name, label);
             result.push(Action {
                 source: owner,
                 reference: source.reference.clone(),
-                name: name.to_owned(),
-                label: keys.get(name).cloned().unwrap_or_else(|| name.to_owned()),
+                name: key.to_owned(),
+                label: label.to_owned(),
+                ambiguous,
                 toolbar_invoke: named_command,
                 item_invoke,
+                description_alias: false,
                 catalogue_index: index,
                 record: action.clone(),
             });
@@ -702,21 +761,21 @@ fn declarations(projection: &Projection, builder: &mut AtomBuilder<'_>) -> Resul
 fn plan_atom(
     projection: &Projection,
     node: &ProjectionNode,
-    parent: Option<&ProjectionNode>,
+    subject: &demand::Subject,
     options: &AtomOptions<'_>,
     folded: &[NodeId],
+    demand: &crate::content::DisplayDemand,
+    choices: &[demand::Choice],
 ) -> Result<Atom> {
-    use super::lines::{
-        carries_value, has_display_value, has_selection, text_selection_descendants, BINARY_ROLES, CONVENTIONAL,
-        TEXT_ROLES,
-    };
-    use DispositionKind::{Details, Inline};
-    use Format::{Literal, Number, References, Selection, Span, Text, Unavailable};
-    use Placement::{Block, Caption, Inline as InLine};
+    use super::lines::{has_selection, text_selection_descendants};
+    use DispositionKind::Inline;
 
+    let usage = projection.work.atom(demand.audit, projection.root, node.id);
     let mut builder = AtomBuilder {
+        projection,
         node,
         options,
+        demand,
         slots: Vec::new(),
         dispositions: Vec::new(),
         claims: Vec::new(),
@@ -745,28 +804,33 @@ fn plan_atom(
     }
 
     let focused = options.focused == Some(node.id);
-    let native = &node.native_fields;
-    let show_value = carries_value(native)
-        || focused && node.field("value").is_some()
-        || has_display_value(native)
-            && node.field("value") != node.field("name")
-            && node.field("value") != node.field("description");
-    let mut value = node.field("value").cloned().unwrap_or(Value::Null);
-    if let Some(state) = super::lines::binary_value(node, value.as_str()) {
-        value = value_text(state);
-    }
+    let show_value = subject.show_value;
+    let toggle = super::lines::binary_value(node);
     let selected_descendants = focused
         && !has_selection(node)
         && !matches!(raw_role, "application" | "window")
         && !text_selection_descendants(projection, node)?.is_empty();
-    let states = state_labels(
+    let mut states = state_labels(
         node,
         options.compact,
         focused,
         selected_descendants,
-        value.as_str(),
+        toggle.is_some(),
         show_value,
     )?;
+    let popup = node.flag("hasPopup") && choices.iter().any(|choice| {
+        matches!(choice, demand::Choice::Show(demand::Field { payload: demand::Payload::Popup(_), .. }))
+    });
+    if popup {
+        states.retain(|state| !matches!(state.as_str(), "expanded" | "collapsed"));
+    }
+    let mut enablement = super::lines::enablement(node);
+    if options.compact && options.captured_details && enablement == super::lines::Enablement::Implicit
+        && demand.contrast_enabled.contains(&node.id)
+    {
+        states.push("enabled".to_owned());
+        enablement = super::lines::Enablement::Explicit;
+    }
     for label in &states {
         let attributes = state_attributes(node, label);
         let facts: Vec<_> = attributes.iter().flat_map(|key| source_facts(node, key)).collect();
@@ -775,411 +839,46 @@ fn plan_atom(
             builder.claim(node, attribute, node.id, ClaimKind::Display);
         }
     }
-    if options.compact
-        && BINARY_ROLES.contains(&super::lines::value_role(node))
-        && show_value
-        && node.text("toggleState") == value.as_str()
-        && matches!(value.as_str(), Some("on" | "off" | "mixed"))
-    {
+    if let Some(position) = demand.zones.get(&node.id) { states.push((*position).to_owned()); }
+    if matches!(demand.part_content.get(&node.id), Some(crate::content::MemberMode::Decoration)) {
+        states.push("icon".to_owned());
+    }
+    if options.compact && show_value && toggle.is_some() {
         builder.equivalent("toggleState", "value", None);
     }
     if node.field("expanded").is_some()
         && node.field("expanded") == node.field("disclosing")
-        && states
-            .iter()
-            .any(|label| matches!(label.as_str(), "expanded" | "collapsed"))
+        && (popup || states.iter().any(|label| matches!(label.as_str(), "expanded" | "collapsed")))
     {
-        builder.equivalent("disclosing", "state:disclosure", None);
+        builder.equivalent("disclosing", if popup { "hasPopup" } else { "state:disclosure" }, None);
     }
 
-    if let Some(name) = node.text("name").filter(|name| !name.is_empty()) {
-        builder.add("name", None, value_text(name), Text, Caption, None, &[])?;
-    }
-    for (key, label) in [
-        ("readOnly", "Value read-only"),
-        ("textReadOnly", "Text read-only"),
-        ("rangeReadOnly", "Range read-only"),
-        ("unsaved", "Unsaved"),
-        ("invalid", "Invalid"),
-    ] {
-        if let Some(value) = node.field(key).filter(|value| **value != Value::Bool(true)) {
-            if *value == Value::Bool(false) && options.captured_details {
-                builder.defer_known(key);
-            } else {
-                builder.ordinary(key, label, Literal, Some("state"))?;
-            }
-        }
-    }
-    if node.field("errorRelations").is_some() {
-        let relations = node.seq("errorRelations");
-        let mut targets = Vec::new();
-        let mut plain = true;
-        for relation in relations {
-            let refs = relation.seq("targets");
-            let positions = relation.seq("positions");
-            plain &= relation.text("state") == Some("complete")
-                && relation.text("certainty") == Some("confirmed")
-                && relation.text("enumeration").unwrap_or("enumerated") == "enumerated"
-                && relation.num("offset").unwrap_or(0) == 0
-                && relation.num("total").unwrap_or(refs.len() as i64) == refs.len() as i64
-                && (relation.value("positions").is_none()
-                    || positions.len() == refs.len()
-                        && positions
-                            .iter()
-                            .enumerate()
-                            .all(|(index, value)| value.as_i64() == Some(index as i64)));
-            targets.extend_from_slice(refs);
-        }
-        if !plain {
-            builder.ordinary("errorRelations", "Error relation (unresolved)", Literal, Some("state"))?;
-        } else if targets.is_empty() && options.captured_details {
-            builder.defer_known("errorRelations");
-        } else {
-            builder.add(
-                "errorRelations",
-                Some("Error"),
-                Value::Seq(targets),
-                References,
-                InLine,
-                Some("state"),
-                &[],
-            )?;
-        }
-    }
-    builder.nonempty("spatialPosition", "Position")?;
-    if let Some(reference) = node.text("visualLabelRef").filter(|value| !value.is_empty()) {
-        builder.add(
-            "visualLabelRef",
-            Some("Visual label"),
-            one_ref(reference),
-            References,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    for (key, label) in [("rowRange", "Row"), ("columnRange", "Column")] {
-        builder.ordinary(key, label, Span, None)?;
-    }
-    for (key, label) in [
-        ("rowCount", "Table rows"),
-        ("columnCount", "Table columns"),
-        ("selectedChildCount", "Selected children"),
-        ("index", "Index (0-based)"),
-    ] {
-        if key == "index"
-            && node.field(key).is_some()
-            && options.compact
-            && options.captured_details
-            && !collection_index(projection, node)
-        {
-            builder.defer_known(key);
-        } else {
-            builder.ordinary(key, label, Number, None)?;
-        }
-    }
-    if click_deferred(node) {
-        builder.add(
-            "clickState",
-            Some("Click"),
-            value_text("deferred"),
-            Text,
-            InLine,
-            None,
-            &["enabled", "capabilities"],
-        )?;
-    }
-    if let Some(reference) = node.text("editorOwnerRef").filter(|value| !value.is_empty()) {
-        builder.add(
-            "editorOwnerRef",
-            Some("Editor for"),
-            one_ref(reference),
-            References,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    if node.field("disclosureLevel") != node.field("outlineDepth") {
-        builder.ordinary("disclosureLevel", "Outline level", Number, None)?;
-    }
-    if let Some(reference) = node.text("disclosedBy").filter(|value| !value.is_empty()) {
-        builder.add(
-            "disclosedBy",
-            Some("Parent row"),
-            one_ref(reference),
-            References,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    if node.flag("incompleteDisclosureRelation") {
-        builder.add(
-            "incompleteDisclosureRelation",
-            Some("Parent row"),
-            value_text("outside this observation or unavailable"),
-            Text,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    builder.nonempty("placeholder", "Placeholder")?;
-    builder.nonempty("windowRelativeBounds", "Window bounds (x, y, w, h in points)")?;
-    if let (Some(expanded), Some(disclosing)) = (node.field("expanded"), node.field("disclosing")) {
-        if expanded != disclosing {
-            let value = if disclosing.as_bool() == Some(true) {
-                "expanded"
-            } else {
-                "collapsed"
-            };
-            builder.add(
-                "disclosing",
-                Some("Disclosure state (native reports disagree)"),
-                value_text(value),
-                Text,
-                InLine,
-                None,
-                &[],
-            )?;
-        }
-    }
-    let caps = capabilities(node);
-    if let Some(caps) = caps.filter(|_| !node.false_flag("enabled") && node.seq("blockedBy").is_empty()) {
-        let standard = if options.compact {
-            standard_click(node)
-        } else {
-            CONVENTIONAL.contains(&raw_role)
-        };
-        if caps.text("click") == Some("unavailable") && (standard || node.flag("selectable")) {
-            builder.add(
-                "clickState",
-                Some("Click"),
-                value_text("unavailable"),
-                Text,
-                InLine,
-                None,
-                &["capabilities"],
-            )?;
-        }
-        if TEXT_ROLES.contains(&raw_role)
-            && caps.text("typeText") == Some("unavailable")
-            && caps.text("replaceText") != Some("available")
-        {
-            builder.add(
-                "inputState",
-                Some("Input"),
-                value_text("unavailable"),
-                Text,
-                InLine,
-                None,
-                &["capabilities"],
-            )?;
-        }
-    }
-    if focused && node.false_flag("focused") {
-        builder.ordinary("focused", "Focus flag", Literal, Some("focus"))?;
-    }
-    if let Some(description) = node.text("description").filter(|value| !value.is_empty()) {
-        if Some(description) == node.text("name") {
-            builder.equivalent("description", "name", None);
-        } else if !builder.defer("description") {
-            builder.nonempty("description", "Description")?;
-        }
-    }
-    for (attribute, label, format) in [
-        ("rangeMinimum", "Minimum", Number),
-        ("rangeMaximum", "Maximum", Number),
-        ("rangeSmallStep", "Small step", Number),
-        ("rangeLargeStep", "Large step", Number),
-        ("rangeAllowedValues", "Allowed values", Literal),
-        ("hasPopup", "Has popup", Literal),
-        ("protected", "Protected", Literal),
-        ("offscreen", "Offscreen", Literal),
-        ("canSelectMultiple", "Multiple selection", Literal),
-        ("selectionRequired", "Selection required", Literal),
-        ("itemStatus", "Item status", Text),
-    ] {
-        if options.windows_compact && matches!(attribute, "protected" | "offscreen")
-            && node.field(attribute) == Some(&Value::Bool(false))
-        {
-            builder.defer_known(attribute);
-        } else {
-            builder.ordinary(attribute, label, format, Some("state"))?;
-        }
-    }
-    builder.nonempty("fullDescription", "Full description")?;
-    for (attribute, label) in [
-        ("valueDescription", "Value description"),
-        ("rangeDescription", "Range description"),
-    ] {
-        if node.field(attribute).is_some()
-            && !node
-                .shared_description_destinations
-                .iter()
-                .any(|(name, _)| name == attribute)
-            && !builder.defer(attribute)
-        {
-            builder.ordinary(attribute, label, Text, None)?;
-        }
-    }
-    builder.nonempty("localizedLandmarkType", "Landmark")?;
-
-    let caption = builder.slots.iter().find_map(|slot| {
-        (matches!(slot.key.as_str(), "name" | "description") && Some(&slot.value) == node.field("value"))
-            .then(|| slot.key.clone())
-    });
-    let mut value_destination = None;
-    let detail_value = builder.defer("value");
-    if !detail_value && (show_value || node.field("value").is_some() && caption.is_none()) {
-        let natural = options.compact
-            && raw_role == "staticText"
-            && node.text("name").is_none_or(str::is_empty)
-            && node.text("description").is_none_or(str::is_empty)
-            && value != Value::Null;
-        let input = TEXT_ROLES.contains(&raw_role)
-            || caps.is_some_and(|caps| {
-                caps.text("typeText") == Some("available") || caps.text("replaceText") == Some("available")
-            });
-        let label = if natural {
-            None
-        } else {
-            Some(value_label(projection, node)?)
-        };
-        let format = if value == Value::Null { Unavailable } else { Text };
-        let placement = if value.as_str().is_some_and(|value| value.contains(['\n', '\r'])) {
-            Block
-        } else {
-            InLine
-        };
-        builder.add("value", label, value, format, placement, input.then_some("input"), &[])?;
-        value_destination = Some("value".to_owned());
-    } else if let Some(caption) = caption.filter(|_| !detail_value) {
-        builder.equivalent("value", &caption, None);
-        value_destination = Some(caption);
-    }
-    if !node.seq("labelTargets").is_empty() {
-        builder.ordinary("labelTargets", "Labels for", References, None)?;
-    }
-    if node.flag("incompleteLabelRelation") {
-        builder.add(
-            "incompleteLabelRelation",
-            Some("Label relation"),
-            value_text("partly outside this observation or unavailable"),
-            Text,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    if let Some(selection) = node.field("selectionRange").filter(|selection| {
-        !options.compact
-            || selection.num("location") != Some(0)
-            || selection.num("length") != Some(0)
-            || TEXT_ROLES.contains(&raw_role)
-            || raw_role == "document"
-            || caps.is_some_and(|caps| {
-                caps.text("typeText") == Some("available") || caps.text("replaceText") == Some("available")
-            })
-    }) {
-        if options.compact && options.summarized_selection.is_some_and(|refs| refs.contains(&node.id)) {
-            builder.mark(
-                source_facts(node, "selectionRange"),
-                "selection-summary",
-                node.id,
-                DispositionKind::Equivalent,
-            );
-            builder.claim(node, "selectionRange", node.id, ClaimKind::TextSelectionSummary);
-        } else {
-            builder.add(
-                "selectionRange",
-                Some("Selection"),
-                selection.clone(),
-                Selection,
-                InLine,
-                Some("selection"),
-                &[],
-            )?;
-        }
-    }
-    builder.ordinary("shortcut", "Shortcut", Text, None)?;
-    if let Some(value) = node.text("menuMark") {
-        builder.add(
-            "menuMark",
-            Some("Mark"),
-            value_text(if value.is_empty() { "<none>" } else { value }),
-            Text,
-            InLine,
-            None,
-            &[],
-        )?;
-    }
-    if node.text("selectedText").is_some() && !builder.defer("selectedText") {
-        builder.ordinary("selectedText", "Selected text", Text, Some("selection"))?;
-    }
-    for (key, label) in [("help", "Help"), ("url", "URL")] {
-        let Some(value) = node.text(key).filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        let same = builder.slots.iter().find_map(|slot| {
-            let legal =
-                matches!(slot.key.as_str(), "name" | "description" | "value") || key == "url" && slot.key == "help";
-            (legal && slot.value.as_str() == Some(value)).then(|| slot.key.clone())
-        });
-        if let Some(slot) = same {
-            builder.equivalent(key, &slot, None);
-        } else {
-            builder.ordinary(key, label, Text, None)?;
-        }
-    }
-    builder.ordinary("documentUrl", "Document", Text, None)?;
-    builder.ordinary("documentReports", "Document reports (unresolved)", Literal, None)?;
-    if node.text("identifier").is_some_and(|value| !value.is_empty()) {
-        if options.compact && options.captured_details {
-            builder.mark(source_facts(node, "identifier"), "identifier", node.id, Details);
-        } else {
-            builder.ordinary("identifier", "ID", Text, None)?;
-        }
-    }
-    if !node.seq("blockedBy").is_empty() {
-        if let Some(parent) = parent.filter(|parent| node.seq("blockedBy") == parent.seq("blockedBy")) {
-            builder.equivalent("blockedBy", "blockedBy", Some(parent.id));
-        } else {
-            builder.ordinary("blockedBy", "Blocked by", References, Some("blocked"))?;
-        }
-    }
-    for (attribute, label) in [
-        ("documentText", "Document text"),
-        ("controlValue", "Control value"),
-        ("rangeValue", "Range value"),
-    ] {
-        if let Some(value) = node.text(attribute) {
-            let numeric = text_items(node.seq("_numericValueAliases"))?.contains(&attribute);
-            let complete = text_items(node.seq("_completeTextValues"))?;
-            if let Some(destination) = value_destination.as_deref().filter(|_| {
-                node.field(attribute) == node.field("value")
-                    && (numeric && show_value || complete.contains(&attribute) && complete.contains(&"value"))
-            }) {
-                builder.equivalent(attribute, destination, None);
-            } else {
-                let placement = if value.contains(['\r', '\n']) { Block } else { InLine };
-                builder.add(attribute, Some(label), value_text(value), Text, placement, None, &[])?;
-            }
-        }
+    for &choice in choices {
+        builder.materialize(choice, folded)?;
     }
     let declarations = declarations(projection, &mut builder)?;
-    let actions = actions(projection, node, options, folded)?;
+    let mut actions = actions(projection, node, options, folded, &demand.distinguish_invoke)?;
+    if options.compact && options.captured_details && demand.described_commands.contains(&node.id) {
+        for action in &mut actions {
+            action.description_alias = action.source == node.id && !action.ambiguous
+                && action.record.text("kind") == Some("custom") && action.record.seq("target").is_empty()
+                && !action.record.false_flag("available") && action.record.text("description") == Some(&action.label)
+                && crate::facts::empty_action_envelope(&action.name, &action.label);
+        }
+    }
     Ok(Atom {
+        usage,
         id: node.id,
         reference: node.reference.clone(),
-        parent: parent.map(|parent| parent.id),
+        parent: subject.parent,
         role: role_label,
         source_description,
         states,
         slots: builder.slots,
         actions,
         actions_unavailable: node.flag("actionsUnavailable"),
+        catalogue_notice: super::lines::catalogue_notice(node),
+        enablement,
         coverage: coverage(node)?,
         declarations,
         dispositions: builder.dispositions,
@@ -1187,10 +886,18 @@ fn plan_atom(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn plan_atoms(projection: &Projection, options: &AtomOptions<'_>) -> Result<AtomPlan> {
-    projection
-        .visible_order()
-        .map_err(|_| TextError::Invalid("atom projection order"))?;
+    let mut budget = Default::default();
+    let selected = demand::select(projection, options, Default::default(), &Default::default(), &mut budget)?;
+    selected_atoms(projection, options, selected, &mut budget)
+}
+
+pub(crate) fn selected_atoms(
+    projection: &Projection, options: &AtomOptions<'_>, selected: demand::Selection,
+    budget: &mut crate::delivery_budget::DeliveryBudget<'_>,
+) -> Result<AtomPlan> {
+    let demand::Selection { subjects, choices, demand, urls } = selected;
     let mut folded = HashMap::<NodeId, Vec<_>>::new();
     for (source, owner) in &projection.folded_into {
         folded.entry(*owner).or_default().push(*source);
@@ -1201,73 +908,87 @@ pub(crate) fn plan_atoms(projection: &Projection, options: &AtomOptions<'_>) -> 
         .filter_map(|id| projection.node(*id).map(|node| (*id, node.reference.clone())))
         .collect();
     let mut atoms = AtomPlan {
+        demand,
+        atoms: HashMap::with_capacity(subjects.len()),
+        order: Vec::with_capacity(subjects.len()),
         captured_details: options.captured_details,
         roots: projection.roots.clone(),
         focused: options.focused,
         source_references,
+        deferred_native_urls: urls.destinations,
+        deferred_native_url_peers: urls.peer_groups,
         ..AtomPlan::default()
     };
-    let mut pending: Vec<_> = projection.roots.iter().rev().map(|root| (*root, None)).collect();
-    while let Some((id, parent)) = pending.pop() {
+    let mut toolbar_examples = HashSet::new();
+    for subject in subjects {
+        budget.step()?;
+        let id = subject.id;
         let node = projection.node(id).ok_or(TextError::Invalid("atom target"))?;
-        let atom = plan_atom(
-            projection,
-            node,
-            parent,
-            options,
-            folded.get(&id).map_or(&[], Vec::as_slice),
+        let mut atom = plan_atom(
+            projection, node, &subject, options, folded.get(&id).map_or(&[], Vec::as_slice),
+            &atoms.demand, &choices[subject.choices.clone()],
         )?;
+        if atoms.demand.passive_frames.contains(&id) {
+            if options.captured_details && atom.role == "container" && !atom.source_description
+                && atom.slots.is_empty() && atom.states.is_empty() && atom.declarations.is_empty()
+                && atom.actions.is_empty() && !atom.actions_unavailable && !atom.coverage.partial()
+                && !atom.coverage.unexpanded_menu && !atom.coverage.observation_only
+                && atom.claims.iter().all(|c| c.fact.source == id && c.fact.attribute == "role")
+                && atom.dispositions.iter().all(|d| d.kind == DispositionKind::Details
+                    || d.fact.key.source == id && d.fact.key.attribute == "role")
+            {
+                for row in &mut atom.dispositions { row.kind = DispositionKind::Details; }
+                atom.claims.clear();
+            } else {
+                atoms.demand.passive_frames.remove(&id);
+            }
+        }
+        // Show the call syntax once per toolbar or aligned strip of single
+        // controls. Each owner retains its command in the body and delta.
+        if options.captured_details && atom.actions.iter().any(|a| {
+            a.toolbar_invoke && a.source == id && !a.ambiguous && !atom.actions_unavailable
+        }) && atoms.demand.toolbar_strips.get(&id).copied().or(node.parent)
+            .is_some_and(|owner| !toolbar_examples.insert(owner)) {
+            atoms.repeated_toolbar_press.insert(id);
+        }
         if node.flag("selected") {
             atoms.selected.push(id);
         }
         atoms.order.push(id);
         atoms.atoms.insert(id, atom);
-        pending.extend(node.children.iter().rev().map(|id| (*id, Some(node))));
     }
     Ok(atoms)
-}
-
-impl AtomPlan {
-    pub(crate) fn layout_evidence(&self) -> HashMap<NodeId, AtomLayoutEvidence> {
-        self.atoms
-            .iter()
-            .map(|(id, atom)| {
-                (
-                    *id,
-                    AtomLayoutEvidence {
-                        role_label: atom.role.clone(),
-                        source_description: atom.source_description.then(|| atom.role.clone()),
-                        state_labels: atom.states.clone(),
-                        has_actions: !atom.actions.is_empty(),
-                        actions_unavailable: atom.actions_unavailable,
-                        declarations: !atom.declarations.is_empty(),
-                        partial: atom.coverage.partial(),
-                        focused: self.focused == Some(*id),
-                        slots: atom
-                            .slots
-                            .iter()
-                            .map(|slot| LayoutSlot {
-                                key: slot.key.clone(),
-                                format: slot.format.name().to_owned(),
-                                value: slot.value.clone(),
-                                block: slot.placement == Placement::Block,
-                                caption: slot.placement == Placement::Caption,
-                                protected: slot.protection.is_some(),
-                                preview: slot.has_preview(),
-                                label: slot.label,
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect()
-    }
 }
 
 /// Only structural descriptions may be read from a shared prefix. A target's
 /// selection, actions, current values and restrictions remain locally visible.
 pub(crate) fn shared_state(label: &str) -> bool {
     label == "reports focus" || label.starts_with("heading level ") || label.ends_with(" landmark")
+}
+
+impl Atom {
+    pub(super) fn contribute_prefix(&self, keys: &[String]) {
+        self.usage.contribute_prefix();
+        for slot in self.slots.iter().filter(|slot| keys.contains(&slot.key)) {
+            slot.usage.contribute_prefix();
+        }
+    }
+
+    pub(super) fn selection_evidence(&self) -> Option<&str> {
+        self.states.iter().find_map(|state| state.strip_prefix("selection unknown [")?.strip_suffix(']'))
+    }
+
+    pub(super) fn rendered_role(&self) -> String {
+        role_field(&self.role, self.source_description)
+    }
+}
+
+pub(super) fn role_field(label: &str, source_description: bool) -> String {
+    if source_description && super::lines::role_has_field(label) {
+        quoted(label)
+    } else {
+        field(label)
+    }
 }
 
 pub(crate) fn field(value: &str) -> String {
@@ -1284,6 +1005,12 @@ pub(crate) fn caption_field(value: &str) -> String {
 }
 
 pub(crate) fn slot_value(slot: &Slot) -> Result<String> {
+    if let Some(reference) = slot.key.strip_prefix("field-display:") {
+        let value = slot.value.as_str().ok_or(TextError::Invalid("display caption"))?;
+        // Keep the address of a distinct inscription on its control.
+        // This is a source reference, never a number parsed from the text.
+        return Ok(format!("[text {reference}: {}]", quoted(value)));
+    }
     if slot.format == Format::Preview {
         let preview = slot
             .preview
@@ -1340,17 +1067,25 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) prefix_member: bool,
     pub(crate) omit_states: bool,
     pub(crate) states_to_remove: &'a [usize],
-    pub(crate) glyph: Option<&'a str>,
+    pub(crate) toggle: Option<crate::content::readable::Toggle>,
     pub(crate) outside_window: bool,
     pub(crate) shared_index_basis: bool,
     pub(crate) slots: Option<&'a [Slot]>,
     pub(crate) omit_slots: &'a [String],
     pub(crate) omit_actions: &'a [usize],
+    pub(crate) action_display: ActionDisplay,
     pub(crate) shared_actions_unavailable: bool,
+    pub(crate) shared_missing_enablement: bool,
+    pub(crate) shared_selection_evidence: bool,
+    pub(crate) shared_replacement: bool,
+    pub(crate) shared_marker_input: bool,
+    pub(crate) column_header_group: bool,
+    pub(crate) role_first: bool,
     pub(crate) note_omit_actions: &'a [usize],
     pub(crate) note_slots: &'a [String],
     pub(crate) note_actions: &'a [usize],
     pub(crate) block_slots: &'a [String],
+    pub(crate) packed_shared_slots: Option<&'a [String]>,
     pub(crate) toggle_slot: Option<&'a str>,
     pub(crate) visual_row: &'a [String],
     pub(crate) value_overrides: Option<&'a HashMap<String, String>>,
@@ -1358,8 +1093,16 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) include_native_notes: bool,
 }
 
-fn standard_ax_command(action: &Value) -> bool {
-    matches!((action.text("name").unwrap_or_default(), action.text("kind")),
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum ActionDisplay {
+    #[default]
+    Summary,
+    SharedDescriptions,
+    LocalException,
+}
+
+pub(crate) fn standard_ax_command(action: &Action) -> bool {
+    matches!((action.name.as_str(), action.record.text("kind")),
         ("AXShowMenu", Some("show_menu")) | ("AXPress", Some("invoke"))
         | ("AXConfirm", Some("confirm")) | ("AXCancel", Some("cancel"))
         | ("AXRaise", Some("raise")) | ("AXIncrement", Some("increment"))
@@ -1367,18 +1110,26 @@ fn standard_ax_command(action: &Value) -> bool {
     )
 }
 
-pub(super) fn action_caption(key: &str, record: &Value) -> String {
-    let label = quoted(key);
-    if standard_ax_command(record) { return label; }
-    let Some(description) = crate::action_keys::explanation(record, key) else { return label };
-    if let Some((end, _)) = description.char_indices().nth(80) {
-        return format!("{label} ({}… see details)", quoted(&description[..end]));
-    }
-    format!("{label} ({})", quoted(description))
+pub(crate) fn direct_action_label<'a>(captured: bool, actions: impl IntoIterator<Item = &'a Action>) -> &'static str {
+    if captured && actions.into_iter().any(standard_ax_command) { "Actions" } else { "Secondary Actions" }
 }
 
-pub(super) fn action_spelling(action: &Action) -> String {
-    let mut text = action_caption(&action.label, &action.record);
+/// A complete local spelling, without paths, ambiguity or per-item qualifiers.
+/// It remains a different command on every numbered receiver.
+pub(crate) fn plain_menu(action: &Action) -> bool {
+    action.record.text("kind") == Some("show_menu")
+        && !action.ambiguous && !action.item_invoke && !action.toolbar_invoke
+        && (standard_ax_command(action) || action.name == action.label)
+        && action.record.get("available").and_then(Value::as_bool) != Some(false)
+        && action.record.get("target").is_none_or(|v| *v == Value::Null || v.as_seq().is_some_and(|s| s.is_empty()))
+}
+
+fn action_spelling(action: &Action, compact: bool, shared_description: bool) -> String {
+    let key_only = shared_description || compact && standard_ax_command(action) && !action.ambiguous;
+    let mut text = field(if key_only { &action.name } else { &action.label });
+    if !key_only && !(compact && action.description_alias) && (action.ambiguous || action.label != action.name) {
+        text.push_str(&format!(" [name: {}]", quoted(&action.name)));
+    }
     if action.record.get("available").and_then(Value::as_bool) == Some(false) {
         text.push_str(" (unavailable)");
     }
@@ -1389,7 +1140,21 @@ pub(super) fn action_spelling(action: &Action) -> String {
     text
 }
 
-fn action_summary(mut group: Vec<&Action>, partial: bool, captured_details: bool) -> String {
+// Native command keys come from the finite provider vocabulary. Keep their
+// exact spellings (including aliases) on the owner even when arbitrary
+// custom keys follow. Targeted actions and extra descriptions keep the
+// ordinary summary budget. action_spelling retains availability notes.
+fn direct_native_key(action: &Action) -> bool {
+    !action.ambiguous && action.record.seq("target").is_empty()
+        && (standard_ax_command(action) || action.name == action.label
+            && matches!(action.record.text("kind"), Some("invoke" | "toggle" | "select" | "add_to_selection"
+                | "remove_from_selection" | "expand" | "collapse" | "close" | "show_menu" | "scroll")))
+}
+
+fn action_summary(
+    mut group: Vec<&Action>, partial: bool, captured_details: bool, display: ActionDisplay,
+    omitted: Option<&mut super::OmittedActionKeys>,
+) -> String {
     // Keep a stable, short list per owner. read_details retains the captured
     // catalogue, including the exact key for every omitted command.
     group.sort_by(|a, b| {
@@ -1399,22 +1164,82 @@ fn action_summary(mut group: Vec<&Action>, partial: bool, captured_details: bool
                 .cmp(b.record.seq("target").iter().filter_map(Value::as_str)))
     });
     group.dedup_by(|later, earlier| later.record == earlier.record);
-    let limit = if captured_details { 2 } else { group.len() };
+    let limit = if !captured_details || display != ActionDisplay::Summary {
+        group.len()
+    } else if group.len() <= 2 {
+        2
+    } else {
+        // The two ordinary entries keep their places. A description earlier
+        // in name order must not hide a later, directly usable native key.
+        // This is also true for keys already seen on a partial page. Its
+        // incomplete notice remains independent of the known commands.
+        // Keep both the displayed and omitted lists in stable order.
+        // Calling out the difference between an invoke and a menu must not
+        // displace an already visible third operation such as window zoom.
+        let competing = group[..2].iter().any(|a| a.record.text("kind") == Some("invoke"))
+            && group.iter().any(|a| a.record.text("kind") == Some("show_menu"));
+        let base = 2 + usize::from(competing);
+        let tail = &mut group[base..];
+        tail.sort_by_key(|action| !direct_native_key(action));
+        base + tail.partition_point(|action| direct_native_key(action))
+    };
     let (shown, rest) = group.split_at(limit.min(group.len()));
-    let mut visible: Vec<_> = shown.iter().map(|a| action_spelling(a)).collect();
+    let mut visible: Vec<_> = shown.iter().map(|a| {
+        action_spelling(a, captured_details, display == ActionDisplay::SharedDescriptions)
+    }).collect();
     if !rest.is_empty() {
         let complete = !partial && rest.iter().all(|a| a.record.get("available").and_then(Value::as_bool) != Some(false));
-        let count = if complete { format!("{} more actions", rest.len()) } else { "more action details".to_owned() };
-        visible.push(format!("{count} (details: element {})", rest[0].reference));
+        let count = match (complete, rest.len()) {
+            (false, _) => "more action details".to_owned(),
+            (true, 1) => "1 more action".to_owned(),
+            (true, n) => format!("{n} more actions"),
+        };
+        let tail = format!("{count} (details: element {})", rest[0].reference);
+        // Every spelling includes its command key. Avoid formatting long
+        // catalogues, then compare the actual names, labels and targets
+        // with the hint they replace. A partial catalogue still needs it.
+        if complete && rest.iter().map(|action| {
+            if action.description_alias { action.label.len() } else { action.name.len() }
+        }).sum::<usize>() < tail.len() {
+            let expanded = rest.iter().map(|action| action_spelling(action, captured_details, false))
+                .collect::<Vec<_>>().join(", ");
+            if expanded.len() < tail.len() {
+                visible.push(expanded);
+                return visible.join(", ");
+            }
+        }
+        // Only a delivered count with an explicit details destination stands
+        // for the remaining keys. Ignore undisplayed descriptions, evidence
+        // and provider order. Never retain the previous command names.
+        if let Some(output) = omitted.filter(|_| complete) {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            for action in rest {
+                digest.update((action.name.len() as u64).to_be_bytes());
+                digest.update(action.name.as_bytes());
+            }
+            *output = Some(Box::new(digest.finalize().into()));
+        }
+        visible.push(tail);
     }
     visible.join(", ")
 }
 
-fn atom_value(slot: &Slot, style: &AtomStyle<'_>) -> Result<(String, bool)> {
+pub(crate) fn action_description_cost(actions: &[Action], display: ActionDisplay) -> usize {
+    action_summary(actions.iter().collect(), false, true, display, None).chars().count()
+}
+
+pub(crate) fn action_descriptions(actions: &[Action]) -> String {
+    actions.iter().filter(|action| action.name != action.label).map(|action| {
+        format!("{} [name: {}]", field(&action.label), quoted(&action.name))
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn atom_value(slot: &Slot, style: &AtomStyle<'_>) -> Result<String> {
     if let Some(value) = style.value_overrides.and_then(|values| values.get(&slot.key)) {
-        return Ok((value.clone(), true));
+        return Ok(value.clone());
     }
-    Ok((slot_value(slot)?, false))
+    slot_value(slot)
 }
 
 pub(crate) fn atom_notes(
@@ -1423,9 +1248,12 @@ pub(crate) fn atom_notes(
     include_owner: bool,
 ) -> Result<Option<String>> {
     let mut fields = Vec::new();
-    for slot in atom.slots.iter().filter(|slot| style.note_slots.contains(&slot.key)) {
+    for slot in atom.slots.iter().filter(|slot| {
+        style.note_slots.contains(&slot.key) && !style.omit_slots.contains(&slot.key)
+    }) {
+        slot.usage.consume();
         let label = slot.label.map_or_else(|| capitalize_key(&slot.key), str::to_owned);
-        fields.push(format!("{label}: {}", atom_value(slot, style)?.0));
+        fields.push(format!("{label}: {}", atom_value(slot, style)?));
     }
     let actions: Vec<_> = atom
         .actions
@@ -1434,7 +1262,7 @@ pub(crate) fn atom_notes(
             style.note_actions.contains(&action.catalogue_index)
                 && !style.note_omit_actions.contains(&action.catalogue_index)
         })
-        .map(|action| action_spelling(action))
+        .map(|action| action_spelling(action, true, false))
         .collect();
     if !actions.is_empty() {
         fields.push(format!("Secondary Actions: {}", actions.join(", ")));
@@ -1443,7 +1271,7 @@ pub(crate) fn atom_notes(
         return Ok(None);
     }
     let prefix = if include_owner {
-        format!("{} {}: ", atom.reference, field(&atom.role))
+        format!("{} {}: ", atom.reference, atom.rendered_role())
     } else {
         String::new()
     };
@@ -1460,21 +1288,54 @@ pub(crate) fn capitalize_key(key: &str) -> String {
         .collect()
 }
 
-pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -> Result<Vec<String>> {
-    let mut prefix = atom.reference.clone();
-    if let Some(glyph) = style.glyph {
-        prefix.push_str(&format!(" {glyph}"));
-    }
-    if !style.short && !style.prefix_member {
-        prefix.push_str(&format!(" {}", field(&atom.role)));
-    }
-    if !style.omit_states {
-        let states: Vec<_> = atom
+fn source_numbers(atoms: &AtomPlan, facts: &[AtomFact]) -> Result<String> {
+    let owners = facts
+        .iter()
+        .map(|fact| {
+            atoms
+                .atoms
+                .get(&fact.key.source)
+                .map(|source| source.reference.as_str())
+                .or_else(|| atoms.source_references.get(&fact.key.source).map(String::as_str))
+                .ok_or(TextError::Invalid("declaration source reference"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    reference_set(owners.into_iter())
+}
+
+pub(super) fn atom_prefix(atom: &Atom, style: &AtomStyle<'_>) -> String {
+    use crate::content::readable::Toggle;
+    let mut prefix = if style.role_first && style.toggle.is_none() {
+        format!("{} [element {}]", atom.rendered_role(), atom.reference)
+    } else {
+        let mut lead = atom.reference.clone();
+        if let Some(Toggle::Glyph(glyph)) = style.toggle { lead.push_str(&format!(" {glyph}")); }
+        if !style.short && !style.prefix_member {
+            lead.push(' ');
+            lead.push_str(&atom.rendered_role());
+        }
+        lead
+    };
+    if style.column_header_group { prefix.push_str(" (column headers)"); }
+    // A verbal toggle represents the original value. It belongs with the
+    // states visually but remains part of a state-free comparison caption.
+    let value = match style.toggle { Some(Toggle::State(s)) => Some(s), _ => None };
+    if !style.omit_states || value.is_some() {
+        let states: Vec<_> = value.into_iter().chain(atom
             .states
             .iter()
             .enumerate()
-            .filter(|(index, label)| !style.states_to_remove.contains(index) && (!style.short || !shared_state(label)))
-            .map(|(_, label)| label.as_str())
+            .filter(|(index, label)| !style.omit_states && !style.states_to_remove.contains(index)
+                && !(style.shared_replacement && label.as_str() == super::lines::TEXT_REPLACEMENT)
+                && !(style.shared_marker_input && matches!(label.as_str(), "clickable" | "focusable"))
+                && (!style.short || !shared_state(label)))
+            .map(|(_, label)| {
+                if style.shared_selection_evidence && label.starts_with("selection unknown [") {
+                    "selection unknown"
+                } else {
+                    label.as_str()
+                }
+            }))
             .collect();
         if !states.is_empty() {
             prefix.push_str(&format!(" ({})", states.join(", ")));
@@ -1483,23 +1344,51 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     if style.outside_window {
         prefix.push_str(" (bounds outside observed window)");
     }
+    prefix
+}
+
+pub(crate) fn atom_lines(
+    atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan, omitted: Option<&mut super::OmittedActionKeys>,
+) -> Result<Vec<String>> {
+    compose_lines(atom, style, atoms, omitted, None)
+}
+
+fn compose_lines(
+    atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan, mut omitted: Option<&mut super::OmittedActionKeys>,
+    content: Option<&mut String>,
+) -> Result<Vec<String>> {
+    atom.usage.consume();
+    let mut prefix = atom_prefix(atom, style);
+    let header = prefix.len();
     let mut captions = Vec::new();
     let mut inline = Vec::new();
     let mut blocks = Vec::new();
-    for slot in style.slots.unwrap_or(&atom.slots) {
-        if style.note_slots.contains(&slot.key)
-            || style.omit_slots.contains(&slot.key)
-            || style.toggle_slot == Some(&slot.key)
+    if let Some(&crate::content::Fitted::CompoundTitle(control)) = atoms.demand.fitted.get(&atom.id) {
+        // A preview or a protected title can veto the proposed sharing.
+        // Only refer to the button after the actual field transfer.
+        if atom.dispositions.iter().any(|field| field.kind == DispositionKind::Equivalent
+            && field.target == control && field.slot == "name")
         {
+            if let Some(reference) = atoms.source_references.get(&control) {
+                captions.push(format!("(same title as button {reference})"));
+            }
+        }
+    }
+    for slot in style.slots.unwrap_or(&atom.slots) {
+        if style.note_slots.contains(&slot.key) || style.omit_slots.contains(&slot.key) {
             continue;
         }
-        let (value, overridden) = atom_value(slot, style)?;
+        slot.usage.consume();
+        if style.toggle_slot == Some(&slot.key) { continue; }
         let mut label = if slot.key == "index" && style.shared_index_basis {
             Some("Index")
         } else {
             slot.label
         }
         .map(str::to_owned);
+        if slot.key == "itemStatus" && slot.facts.len() > 1 {
+            label = Some(format!("Item status [elements {}]", source_numbers(atoms, &slot.facts)?));
+        }
         if slot.key == "description" && !style.visual_row.is_empty() {
             let row = reference_set(style.visual_row.iter().map(String::as_str))?;
             label = Some(format!(
@@ -1511,30 +1400,36 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
         if let Some(replacement) = style.label_overrides.and_then(|labels| labels.get(&slot.key)) {
             label = Some(replacement.clone());
         }
-        let text = label
-            .as_deref()
-            .map_or_else(|| value.clone(), |label| format!("{label}: {value}"));
-        if slot.placement != Placement::Block && style.block_slots.contains(&slot.key) {
-            blocks.push(text);
-        } else {
-            match slot.placement {
-                Placement::Caption => captions.push(text),
-                Placement::Inline => inline.push(text),
-                Placement::Block => {
-                    if let Some(original) = slot.value.as_str().filter(|_| !overridden && slot.preview.is_none()) {
-                        blocks.push(format!("{}:", label.as_deref().unwrap_or("Value")));
-                        blocks.extend(
-                            original
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n")
-                                .split('\n')
-                                .map(|paragraph| format!("| {}", field(paragraph))),
-                        );
-                    } else {
-                        blocks.push(text);
-                    }
-                }
+        // Only headings are joined across cells. A separate detail must keep
+        // the same owner in the row and the independent recovery record.
+        let block = style.block_slots.contains(&slot.key);
+        let owned_block = (block || slot.placement == Placement::Block)
+            && style.packed_shared_slots.is_some_and(|shared| !shared.contains(&slot.key));
+        if owned_block && (slot.key != "description" || style.visual_row.is_empty()) {
+            label = Some(format!("{} {}", atom.reference, label.as_deref().unwrap_or("Value")));
+        }
+        if slot.placement == Placement::Block && slot.preview.is_none()
+            && style.value_overrides.is_none_or(|values| !values.contains_key(&slot.key))
+        {
+            if let Some(original) = slot.value.as_str() {
+                blocks.push(format!("{}:", label.as_deref().unwrap_or("Value")));
+                let indent = if owned_block { "\t" } else { "" };
+                // Keep blank and final paragraphs and normalize CRLF once.
+                let normalized;
+                let body = if original.contains('\r') {
+                    normalized = original.replace("\r\n", "\n").replace('\r', "\n");
+                    normalized.as_str()
+                } else { original };
+                blocks.extend(body.split('\n').map(|paragraph| format!("{indent}| {}", field(paragraph))));
+                continue;
             }
+        }
+        let value = atom_value(slot, style)?;
+        let text = match label { Some(label) => format!("{label}: {value}"), None => value };
+        match slot.placement {
+            Placement::Caption if !block => captions.push(text),
+            Placement::Inline if !block => inline.push(text),
+            _ => blocks.push(text),
         }
     }
     if !captions.is_empty() {
@@ -1548,11 +1443,15 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
             continue;
         }
         if action.toolbar_invoke && action.reference == atom.reference {
-            inline.push(format!("Activate: perform_action({})", super::quoted(&action.label)));
+            inline.push(if atoms.repeated_toolbar_press.contains(&atom.id) {
+                format!("Activate: {}", action.name)
+            } else {
+                format!("Activate: perform_action({})", super::quoted(&action.name))
+            });
             continue;
         }
         if action.item_invoke && action.reference == atom.reference {
-            inline.push(field(&action.label));
+            inline.push(field(&action.name));
             continue;
         }
         if let Some((_, group)) = actions
@@ -1566,38 +1465,44 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     }
     for (owner, actions) in actions {
         let label = if owner == atom.reference {
-            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(&a.record)) {
-                "Actions".to_owned()
+            if atom.coverage.observation_only {
+                "Reported actions".to_owned()
             } else {
-                "Secondary Actions".to_owned()
+                direct_action_label(atoms.captured_details, actions.iter().copied()).to_owned()
             }
         } else {
             format!("Secondary Actions [element {owner}]")
         };
         let partial = atoms.atoms.get(&actions[0].source).is_none_or(|source| source.actions_unavailable);
-        inline.push(format!("{label}: {}", action_summary(actions, partial, atoms.captured_details)));
+        let direct = omitted.as_deref_mut().filter(|_| owner == atom.reference);
+        let summary = action_summary(actions, partial, atoms.captured_details, style.action_display, direct);
+        inline.push(format!("{label}: {summary}"));
     }
-    if atom.actions_unavailable && !style.shared_actions_unavailable {
-        inline.push("Secondary Actions: <unavailable>".to_owned());
+    if atom.catalogue_notice && !style.shared_actions_unavailable {
+        inline.push("Action list: incomplete".to_owned());
+    }
+    if atom.enablement == super::lines::Enablement::Missing && !style.shared_missing_enablement {
+        inline.push(super::lines::MISSING_ENABLEMENT.to_owned());
     }
     if !inline.is_empty() {
         prefix.push_str(if captions.is_empty() { " " } else { ", " });
         prefix.push_str(&inline.join(", "));
     }
+    if let Some(caption) = atoms.folded_captions.get(&atom.id) {
+        prefix.push_str(caption);
+    }
+    // An independent update retains the first line without state labels.
+    // Notes are separate blocks. The entire body after the header is shared.
+    if let Some(content) = content {
+        if style.omit_states || atom.states.is_empty() {
+            content.push_str(&prefix);
+        } else {
+            content.push_str(&atom_prefix(atom, &AtomStyle { omit_states: true, ..*style }));
+            content.push_str(&prefix[header..]);
+        }
+    }
     for declaration in &atom.declarations {
-        let owners = declaration
-            .facts
-            .iter()
-            .map(|fact| {
-                atoms
-                    .atoms
-                    .get(&fact.key.source)
-                    .map(|source| source.reference.as_str())
-                    .or_else(|| atoms.source_references.get(&fact.key.source).map(String::as_str))
-                    .ok_or(TextError::Invalid("declaration source reference"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let owners = reference_set(owners.into_iter())?;
+        let owners = source_numbers(atoms, &declaration.facts)?;
         let label = match declaration.attribute.as_str() {
             "valueDescription" => "Value description",
             "rangeDescription" => "Range description",
@@ -1621,6 +1526,14 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     Ok(lines)
 }
 
+pub(super) fn inspect_subtree(reference: &str) -> String {
+    format!("Inspect subtree: {}", subtree_call(reference))
+}
+
+pub(super) fn subtree_call(reference: &str) -> String {
+    format!("app.element({reference}).read()")
+}
+
 pub(crate) fn coverage_lines(atom: &Atom) -> Vec<String> {
     let coverage = &atom.coverage;
     if coverage.unexpanded_menu {
@@ -1633,7 +1546,9 @@ pub(crate) fn coverage_lines(atom: &Atom) -> Vec<String> {
         if start != 0 {
             count.push_str(&format!(", offset {start}"));
         }
-        if coverage.next.is_some() {
+        if coverage.observation_only && (coverage.next.is_some() || coverage.end != Some(total)) {
+            count.push_str("; partial");
+        } else if coverage.next.is_some() {
             count.push_str("; partial; cursor below");
         } else if coverage.end == Some(total) {
             if coverage.read.is_some_and(|read| read < total - start) {
@@ -1653,12 +1568,12 @@ pub(crate) fn coverage_lines(atom: &Atom) -> Vec<String> {
         if let Some(reason) = &coverage.reason {
             count.push_str(&format!("; partial: {}", field(reason)));
         }
-        if coverage.next.is_some() {
+        if coverage.next.is_some() && !coverage.observation_only {
             count.push_str("; cursor below");
         }
         lines.push(format!("Children: {count}"));
-        if coverage.next.is_none() && !coverage.enumeration_unsupported {
-            lines.push(format!("Inspect subtree: app.element({}).read()", atom.reference));
+        if coverage.next.is_none() && !coverage.enumeration_unsupported && !coverage.observation_only {
+            lines.push(inspect_subtree(&atom.reference));
         }
     }
     lines.extend(
@@ -1678,18 +1593,12 @@ pub(crate) fn remember(
     style: &AtomStyle<'_>,
     related: Vec<String>,
     recovery: &[String],
+    local_summary: bool,
 ) -> Result<RenderedNode> {
     let indent = "\t".repeat(depth);
-    let own = atom_lines(atom, style, atoms)?;
-    let mut no_state = AtomStyle {
-        omit_states: true,
-        ..*style
-    };
-    no_state.include_native_notes = false;
-    let content = atom_lines(atom, &no_state, atoms)?
-        .into_iter()
-        .next()
-        .ok_or(TextError::Invalid("atom content"))?;
+    let mut omitted_action_keys = None;
+    let mut content = indent.clone();
+    let own = compose_lines(atom, style, atoms, local_summary.then_some(&mut omitted_action_keys), Some(&mut content))?;
     let coverage: Vec<_> = coverage_lines(atom)
         .into_iter()
         .map(|line| format!("{indent}\t{line}"))
@@ -1709,10 +1618,17 @@ pub(crate) fn remember(
         parent: atom.parent.and_then(|id| atoms.source_references.get(&id).cloned()),
         depth,
         text,
-        content: format!("{indent}{content}"),
+        content,
         hints,
         related,
         partial: atom.coverage.partial() && !atom.coverage.unexpanded_menu,
         layout: context.to_vec(),
+        omitted_action_keys,
+        enablement: atom.enablement,
+        // A shared declaration counts as explicit too. Its occurrence
+        // remains in the atom even when the per-row style suppresses it.
+        implicit_invocation: !atom.actions.iter().any(|action| {
+            action.source == atom.id && action.record.text("kind") == Some("invoke")
+        }),
     })
 }

@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 def create(*, port: NativePort) -> Callable[[DesktopLease, Control], Awaitable[DesktopLease]]:
     async def capture(value: DesktopLease, control: Control) -> DesktopLease:
         """Capture desktop pixels at the requested size within the remaining query budget."""
+        from computer_use.client.watch import ensure_capture_frames
+
+        await ensure_capture_frames(kind="desktop")
         result = await port.capture(
             value.read.token, value.read.target, value.request.max_dimension, value.read.remaining(), kind="desktop"
         )

@@ -588,6 +588,8 @@ def test_reference_turn_closes_queued_calls_and_finishes_dispatched_work(boundar
         else:
             assert sent == (["reset"] if boundary == "reset" else [])
             assert result.isError and "has ended" in result.content[0].text and old.cleanup is None
+            assert all("reset failed" not in block.text.lower() for block in result.content)
+            assert connection._needs_reset == (boundary != "reset")
         async with connection.activity_turn() as fresh:
             result = await fresh.run(connection.call("computer_use", {"code": "fresh"}))
         assert not result.isError and sent[-2:] == [("fresh", fresh.id), ("end", fresh.id)]

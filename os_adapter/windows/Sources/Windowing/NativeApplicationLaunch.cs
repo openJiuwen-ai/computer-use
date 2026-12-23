@@ -45,6 +45,38 @@ namespace ComputerUse.Windows
             return entry;
         }
 
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool ShowWindowAsync(IntPtr window, int how);
+
+        internal object Reopen(Dictionary<string, object> target, Request r)
+        {
+            var original = store.ReopenTarget(Wire.Str(target, "application"), r);
+            bool show = original != null;
+            if (show)
+            {
+                original.Validate();
+                show = !Native.IsWindowVisible(original.Handle) || Native.IsIconic(original.Handle);
+                if (show)
+                {
+                    r.Sending();
+                    if (!ShowWindowAsync(original.Handle, 4)) // SW_SHOWNOACTIVATE
+                    {
+                        r.Dispatched = r.Effect = false;
+                        throw new Failure("input_unavailable", "ShowWindowAsync failed (Win32 " +
+                                          Marshal.GetLastWin32Error() + ")");
+                    }
+                }
+            }
+            var effects = show ? new object[]
+            {
+                Wire.Obj("stage", "input", "device", "application", "transport", "windowServer",
+                         "mechanism", "ShowWindowAsync", "state", "invoked")
+            } : new object[0];
+            return Wire.Obj("kind", "applicationReopen", "binding", target, "dispatch", show ? "dispatched" : "notDispatched",
+                            "impact", Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",
+                                               "clipboardRestoration", "notUsed"));
+        }
+
         internal object Lookup(Dictionary<string, object> query, Request request)
         {
             double start = Wire.Now;
@@ -144,6 +176,13 @@ namespace ComputerUse.Windows
                 receipt["errorCode"] = Equals(receipt["dispatch"], "unknown") ? "execution_unknown" : "input_unavailable";
                 receipt["detail"] = "Windows desktop Shell startup failed: " + error.Message;
             }
+            bool requested = !Equals(receipt["dispatch"], "notDispatched");
+            var launch = Wire.Obj("stage", "input", "device", "application", "transport", "launch",
+                                  "mechanism", "ShellExecute(SW_SHOWNOACTIVATE)",
+                                  "state", Equals(receipt["dispatch"], "dispatched") ? "invoked" : "possible");
+            receipt["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
+                                         "clipboardRestoration", "notUsed",
+                                         "effects", requested ? new object[] { launch } : new object[0]);
             return receipt;
         }
 
@@ -164,10 +203,10 @@ namespace ComputerUse.Windows
             // windows omit metadata. The normal app read selects its windows.
             if (matches.Length != 0)
                 notes.Clear();
-            else if (verifyAbsence && catalogue.NativeProcessNames == null)
+            else if (verifyAbsence && !catalogue.RetainedAll)
                 throw new Failure("observation_incomplete",
                                   "Windows could not confirm whether the selected application already has a running window.");
-            return NativeReadBackend.ApplicationRows(matches);
+            return NativeReadBackend.ApplicationRows(matches, notes);
         }
 
         static bool Matches(NativeApplicationEntry entry, NativeWindowRecord window, Request request)

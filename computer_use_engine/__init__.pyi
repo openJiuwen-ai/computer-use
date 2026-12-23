@@ -15,6 +15,7 @@ __all__ = [
     "ActionImpact",
     "ActualInputImpact",
     "InputAttempt",
+    "InputProgress",
     "InputEffect",
     "PreparationImpact",
     "App",
@@ -29,9 +30,12 @@ __all__ = [
     "TouchGesture",
     "DragState",
     "Element",
+    "Frame",
+    "FrameStream",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",
+    "ElementState",
     "Observation",
     "ObservationError",
     "Point",
@@ -39,8 +43,11 @@ __all__ = [
     "TextPage",
     "View",
     "VisualElement",
+    "VisualElementInfo",
     "VisualIndex",
     "VisualRef",
+    "WindowCatalogue",
+    "WindowChoice",
     "WindowInfo",
     "__version__",
 ]
@@ -54,6 +61,16 @@ Button = Literal["left", "right", "middle"]
 class ClickOption:
     button: Button = "left"
     count: Literal[1, 2] = 1
+
+@dataclass(frozen=True, kw_only=True)
+class ElementState:
+    toggle: Literal["on", "off", "mixed"] | None
+    selected: bool | None
+    enabled: bool | None
+    focused: bool | None
+    busy: bool | None
+    expansion: Literal["expanded", "collapsed", "partial", "leaf"] | None
+
 
 class ElementMatch(TypedDict, total=False):
     # Canonical role words: 'menuItem' and 'menu item' select the same role.
@@ -71,7 +88,7 @@ class VisualElementInfo:
     label: str
     rect: tuple[float, float, float, float]
     source: str
-    confidence: float
+    confidence: float | None
     frame_id: str
     @property
     def center(self) -> tuple[float, float]: ...
@@ -80,7 +97,7 @@ class VisualIndex:
     frame_id: str
     elements: tuple[VisualElementInfo, ...]
     truncated: bool
-    source: str
+    source: str  # "unavailable" if there was no OCR provider evidence.
     detail: str
     def element(self, ref: int) -> VisualElementInfo | None: ...
 
@@ -92,7 +109,8 @@ class Computer:
     @staticmethod
     def document(topic: Literal["compile"]) -> str: ...
     def __init__(
-        self, *, allow_global_input: bool = True, app_provider: Callable[[str], type[App] | None] | None = None
+        self, *, allow_global_input: bool = True, input_mode: Literal["default", "foreground"] = "default",
+        app_provider: Callable[[str], type[App] | None] | None = None,
     ) -> None: ...
     def close(self) -> None: ...
     def __enter__(self) -> Computer: ...
@@ -148,6 +166,32 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # Computer.paste 支持 macOS/Windows；Linux 使用 App/Element.paste。
     def paste(self, text: str) -> ActionResult: ...
+    # 开始桌面实时帧。region 是屏幕像素 (x, y, width, height)。latest() 只返回最新一帧。
+    def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
+
+class Frame:
+    frame_id: str
+    captured_at: float
+    confirmed_at: float
+    changed: bool
+    kind: str
+    window_id: int
+    pid: int
+    width: int
+    height: int
+    origin: tuple[float, float]
+    scale: tuple[float, float]
+    dirty: tuple[tuple[int, int, int, int], ...]
+    pixels: bytes
+    def screen_point(self, x: float, y: float) -> tuple[float, float]: ...
+
+class FrameStream:
+    def latest(self, timeout: float = 1.0) -> Frame: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None: ...
 
 class TouchGesture:
     # 每个手指使用独立时间轴，duration 单位为秒。perform 一次性派发并自动抬起剩余手指。
@@ -238,7 +282,9 @@ class App:
         window: int | None = None, force_pointer: bool = False, observe: bool = True,
     ) -> ActionResult: ...
     def scroll(self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None) -> ActionResult: ...
-    def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    def drag(
+        self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
+    ) -> ActionResult: ...
     # 触屏设备。构建期间不派发输入。start 相当于手指 0 按下。
     def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # 驱动支持时定向持按；不回退全局输入，不改变系统全局按钮状态。
@@ -251,14 +297,20 @@ class App:
     # 后端准备该目标的接收链，不因执行瞬间焦点变化改选窗口。
     def type_text(self, text: str, *, window: int | None = None) -> ActionResult: ...
     def paste(self, text: str, *, window: int | None = None) -> ActionResult: ...
-    def press_key(self, key: str, *, window: int | None = None) -> ActionResult: ...
+    def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
+    # 开始该应用的实时帧。window 使用已观察窗口的编号；region 相对该窗口或应用画面。
+    def watch(
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+    ) -> FrameStream: ...
 
 class Element:
+    # Frozen provider state from this capture. None means unknown. No new UI query.
+    def state_in(self, observation: Observation) -> ElementState: ...
     @property
     def target(self) -> Target: ...
-    # 自动展示并返回控件子树，可通过游标继续读取。
-    def read(self, *, cursor: str | None = None) -> Observation: ...
-    # 打印并返回捕获的文本页，后续游标随页展示。
+    def read(
+        self, *, cursor: str | None = None, until_text: str | None = None, timeout_ms: int | None = None
+    ) -> Observation: ...
     def read_text(self, *, cursor: str | None = None, length: int = 4096) -> TextPage: ...
 
     # 操作这个控件；不转发给碰巧获得焦点的另一个控件。
@@ -284,7 +336,7 @@ class VisualElement:
     @property
     def rect(self) -> tuple[float, float, float, float]: ...
     @property
-    def confidence(self) -> float: ...
+    def confidence(self) -> float | None: ...
     @property
     def target(self) -> Target: ...
     def click(self, options: ClickOption | None = None) -> ActionResult: ...
@@ -302,6 +354,7 @@ class Observation:
     ) -> TextPage: ...
     text: str
     screenshot: bytearray | None
+    source_screenshot: bytearray | None
     preparation: Mapping[str, object] | None
     visual: VisualIndex | None
 
@@ -359,11 +412,28 @@ class ActualInputImpact:
     coverage: Literal["complete", "partial"]
     effects: tuple[InputEffect, ...]
     foreground_changed: Literal["yes", "no", "unknown"]
+    desktop_changes: Mapping[str, Literal["yes", "no", "unknown"]] | None
     clipboard_restoration: Literal["notUsed", "restored", "ownershipLost", "failed", "unknown"]
     foreground_restoration: Literal[
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Additional observations are present on negotiated Windows receipts.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
+
+class InputProgress:
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: Literal[
+        "userTakeover", "recipientChanged", "cancelled", "deadline", "transport", "observation", "unavailable", "cleanup"
+    ] | None
+    held: tuple[Literal["key"], ...]
 
 class InputAttempt:
     route: str
@@ -375,10 +445,14 @@ class InputAttempt:
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
+    mechanism_family: str | None
+    input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 class ActionImpact:
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 class ObservationError:
     code: str

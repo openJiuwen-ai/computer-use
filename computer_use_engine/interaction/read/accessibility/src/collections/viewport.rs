@@ -5,7 +5,7 @@
 use super::*;
 use crate::geometry::headings::{correspondence, discover, MeasuredRow};
 
-fn header_text(source: &Source<'_>, id: NodeId) -> Option<(NodeId, String)> {
+pub(super) fn header_text(source: &Source<'_>, id: NodeId) -> Option<(NodeId, String)> {
     let single_line = |value: &str| !value.trim().is_empty() && !value.contains(['\r', '\n']);
     let header = source.native_node(id)?;
     if source.clean(id, &["name"]) {
@@ -38,6 +38,40 @@ fn header_text(source: &Source<'_>, id: NodeId) -> Option<(NodeId, String)> {
     });
     let label = labels.next()?;
     labels.next().is_none().then_some(label)
+}
+
+/// The provider's visible set can change on scroll while every row and
+/// selection target stays captured. Report this independently of measured
+/// clipping and never turn a sampled candidate list into a viewport claim.
+pub(super) fn reported(source: &Source<'_>, owner: NodeId) -> Vec<ReportedMembers> {
+    let mut result = Vec::new();
+    for (kind, unit) in [("visible_rows", "rows"), ("visible_columns", "columns"), ("visible_cells", "cells")] {
+        let (targets, mut partial) = if let Some(targets) = source.relation_targets(owner, kind, false) {
+            (targets, false)
+        } else if let Some(targets) = source.relation_targets(owner, kind, true) {
+            (targets, true)
+        } else { continue };
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        for target in targets {
+            let Some(&id) = target.as_str().and_then(|token| source.aliases.get(token)) else {
+                partial = true;
+                continue;
+            };
+            let contained = source.member(id, owner) || unit == "cells"
+                && source.projected(id).and_then(|node| node.parent)
+                    .is_some_and(|row| source.member(id, row) && source.member(row, owner));
+            if contained && seen.insert(id) {
+                members.push(id);
+            } else {
+                partial = true;
+            }
+        }
+        if !members.is_empty() || !partial {
+            result.push(ReportedMembers { kind: unit, members, partial });
+        }
+    }
+    result
 }
 
 pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometry) -> Option<TablePlan> {
@@ -117,7 +151,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             return None;
         }
         if let Some(bounds) = geometry.get(&id).filter(|b| frame.contains(b)) {
-            if let Some(row) = row(source, id, reference).filter(|row| !row.partial) {
+            if let Some(row) = row(source, id, reference, false).filter(|row| !row.partial) {
                 if row
                     .cells
                     .iter()
@@ -154,16 +188,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
     if projected.len() < 2 || !compact_cells(source, &projected) {
         return None;
     }
-    let consumed_refs: Vec<_> = projected
-        .iter()
-        .flat_map(|row| {
-            std::iter::once(row.reference).chain(
-                row.cells
-                    .iter()
-                    .flat_map(|cell| std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())),
-            )
-        })
-        .collect();
+    let consumed_refs: Vec<_> = projected.iter().flat_map(TableRowPlan::members).collect();
     let action_refs = source.actions(std::iter::once(reference).chain(consumed_refs.iter().copied()));
     let headings: Vec<_> = strip
         .into_iter()
@@ -178,7 +203,10 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             })
         })
         .collect();
-    let partial = source.atom(reference)?.coverage.partial() || projected.len() < rows.len();
+    let partial = source.projected(reference)?.partial_children() || projected.len() < rows.len();
+    let mut reports = reported(source, reference);
+    reports.retain(|set| set.kind != "rows" || set.partial
+        || !set.members.iter().copied().eq(projected.iter().map(|row| row.reference)));
     let mut plan = TablePlan {
         reference,
         kind,
@@ -194,6 +222,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             .filter(|id| !selected.contains(id))
             .filter_map(|&id| Some((id, source.unread_index(id)?)))
             .collect(),
+        leading_refs: Vec::new(),
         remaining_refs: node
             .children
             .iter()
@@ -202,19 +231,20 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             .collect(),
         consumed_refs,
         action_refs,
-        row_count: None,
-        column_count: None,
+        row_count: source.count(reference, "row_count"),
+        column_count: source.count(reference, "column_count"),
         partial,
         layout: "viewport-table",
         column_indices: Vec::new(),
         column_labels: Vec::new(),
         headings,
+        visible: reports,
         row_prefix: None,
         column_prefixes: Vec::new(),
         detail_fields: Vec::new(),
         outline_level_runs: Vec::new(),
     };
-    presentation::share_prefixes(&mut plan, source);
-    presentation::defer_matching_row_extents(&mut plan, source.atoms);
+    presentation::columns(&mut plan, source);
+    presentation::defer_matching_row_extents(&mut plan, source);
     Some(plan)
 }

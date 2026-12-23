@@ -77,7 +77,7 @@ fn put(fields: &mut Fields, key: &str, value: Value) {
 }
 
 fn pair(key: &str, value: Value) -> Value {
-    Value::Seq(vec![Value::Text(key.to_owned()), value])
+    Value::Seq(vec![Value::text(key.to_owned()), value])
 }
 
 fn anchored_region(kind: &str, synthetic: bool, position: Option<&str>, labelled: bool) -> bool {
@@ -103,7 +103,7 @@ fn block_signature(block: &Value, pattern: Option<&Value>) -> Result<Value> {
         let value = match key {
             "key" if anchored => Value::Null,
             "children" if !synthetic || anchored || logical_records => Value::Seq(Vec::new()),
-            "visual_unit" if super::truth(block.get(key)) => Value::Text("control".to_owned()),
+            "visual_unit" if super::truth(block.get(key)) => Value::text("control".to_owned()),
             "visual_unit" => Value::Null,
             "record_entry_ref" => block.get(key).cloned().unwrap_or(Value::Null),
             _ => required(block, key)?.clone(),
@@ -186,7 +186,7 @@ fn readable_signatures(plan: &Value, out: &mut HashMap<String, Value>) -> Result
                     caption => tuple(caption, ["key", "value"] )?,
                 };
                 related.push(Value::Seq(vec![
-                    Value::Text(key.clone()), Value::Text(owner.to_owned()), caption, Value::Seq(sources.to_vec()),
+                    Value::text(key.clone()), Value::text(owner.to_owned()), caption, Value::Seq(sources.to_vec()),
                     required(heading, "shared_index")?.clone(), required(heading, "transparent")?.clone(),
                 ]));
             }
@@ -226,7 +226,7 @@ fn field_signatures(plan: &Value, out: &mut HashMap<String, Value>) -> Result<()
         out.insert(target.to_owned(), Value::Seq(slots.collect::<Result<_>>()?));
         for member in rows(field, "members")? {
             out.insert(text(member, "ref")?.to_owned(), Value::Seq(vec![
-                Value::Text(target.to_owned()), required(member, "mode")?.clone(), required(member, "consumed_slots")?.clone(),
+                Value::text(target.to_owned()), required(member, "mode")?.clone(), required(member, "consumed_slots")?.clone(),
             ]));
         }
     }
@@ -314,8 +314,11 @@ fn comparison_fields(
     let mut fields: Fields = node.fields.iter().filter(|(key, _)| !matches!(key.as_str(), "children" | "native"))
         .cloned().collect();
     if let Some(compact) = root.compact.filter(|_| !details) {
-        let atom = compact.atoms.atoms.get(&node.id)
-            .ok_or(InvalidPreparedComparison::Evidence("comparison display atom"))?;
+        let actions = match compact.atoms.atoms.get(&node.id) {
+            Some(atom) => atom.actions.as_slice(),
+            None if !compact.atoms.demand.full(node.id) => &[],
+            None => return Err(InvalidPreparedComparison::Evidence("comparison display atom")),
+        };
         // Control membership guides composition. The resulting caption, editor
         // owner and layout are compared independently of their hidden carriers.
         fields.retain(|(key, _)| key != "control");
@@ -324,10 +327,10 @@ fn comparison_fields(
         if node.field("actions").is_some() {
             put(&mut fields, "actions", Value::Seq(Vec::new()));
         }
-        if !atom.actions.is_empty() {
-            let actions = atom.actions.iter().map(|action| Value::Seq(vec![
-                Value::Text(action.reference.clone()), Value::Text(action.name.clone()),
-                Value::Text(action.label.clone()), Value::Bool(action.item_invoke),
+        if !actions.is_empty() {
+            let actions = actions.iter().map(|action| Value::Seq(vec![
+                Value::text(action.reference.clone()), Value::text(action.name.clone()),
+                Value::text(action.label.clone()), Value::Bool(action.ambiguous), Value::Bool(action.item_invoke),
                 action.record.get("description").cloned().unwrap_or(Value::Null),
             ])).collect();
             put(&mut fields, "_secondaryActions", Value::Seq(actions));
@@ -344,13 +347,13 @@ fn comparison_fields(
         return Ok(fields);
     }
     let projection = root.projection.ok_or(InvalidPreparedComparison::Evidence("comparison source projection"))?;
-    let source_ref = |id| projection.node(id).map(|source| Value::Text(source.reference.clone()))
+    let source_ref = |id| projection.node(id).map(|source| Value::text(source.reference.clone()))
         .ok_or(InvalidPreparedComparison::Evidence("comparison source reference"));
     let source_refs = node.source_refs.iter().copied().map(source_ref).collect::<Result<_>>()?;
     let text_sources = node.text_sources.iter().map(|part| Ok(Value::Map(vec![
         ("sourceRef".to_owned(), source_ref(part.fact.source)?),
-        ("attribute".to_owned(), Value::Text(part.fact.attribute.clone())),
-        ("field".to_owned(), Value::Text(part.field.clone())), ("text".to_owned(), part.text.clone()),
+        ("attribute".to_owned(), Value::text(part.fact.attribute.clone())),
+        ("field".to_owned(), Value::text(part.field.clone())), ("text".to_owned(), part.text.clone()),
     ]))).collect::<Result<_>>()?;
     put(&mut fields, "sourceRefs", Value::Seq(source_refs));
     put(&mut fields, "textSources", Value::Seq(text_sources));
@@ -507,10 +510,13 @@ fn compare_rows(
         nodes.push(ComparisonNode {
             reference: row.reference.clone(), parent: row.parent.clone(), depth: row.depth, signature, content, coverage,
             action_catalogue_complete,
+            receiver_enablement: None,
+            implicit_invocation: None,
         });
     }
     let comparison = ComparisonTree {
-        visible_lines: None, scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
+        visible_lines: None, shared: Vec::new(), local_status: Vec::new(),
+        scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
         layout_orders: evidence.layout_orders,
         viewport_columns: evidence.viewport_columns,
         viewport_notes: evidence.viewport_notes,
@@ -540,7 +546,7 @@ mod tests {
         assert_eq!(signature.as_seq().unwrap()[16], pair("visual_unit", Value::Null));
         let layout = Value::Seq(vec![signature.clone()]);
         let digest = sequence(&[Signatures::default().value(&signature)]);
-        let mut expected = vec![("name".to_owned(), Value::Text("Window".to_owned()))];
+        let mut expected = vec![("name".to_owned(), Value::text("Window".to_owned()))];
         let fields = expected.clone();
         expected.push(("_interfaceLayout".to_owned(), layout));
         assert_eq!(Signatures::default().capture(&expected), Signatures::default().capture_with_layout(&fields, Some(digest)));
@@ -551,7 +557,7 @@ mod tests {
         fn layout(members: &[&str], position: &str) -> HashMap<String, Digest> {
             let block = |key: String, kind: &str, primary: Value, children: Vec<Value>, position: Value| {
                 Value::Map(vec![
-                    ("key".into(), Value::Text(key)),
+                    ("key".into(), Value::text(key)),
                     ("kind".into(), Value::Text(kind.into())),
                     ("layout".into(), Value::Text("tree".into())),
                     ("source_refs".into(), Value::Seq(if primary == Value::Null { vec![] } else { vec![primary.clone()] })),
@@ -577,11 +583,11 @@ mod tests {
             let mut blocks = vec![(key.clone(), block(key.clone(), "region", Value::Null, children, Value::Text(position.into())))];
             blocks.extend(members.iter().map(|id| {
                 let id = (*id).to_owned();
-                (id.clone(), block(id.clone(), "element", Value::Text(id), vec![], Value::Null))
+                (id.clone(), block(id.clone(), "element", Value::text(id), vec![], Value::Null))
             }));
             let interface = Value::Map(vec![
                 ("blocks".into(), Value::Map(blocks)),
-                ("roots".into(), Value::Seq(vec![Value::Text(key)])),
+                ("roots".into(), Value::Seq(vec![Value::text(key)])),
                 ("geometric_patterns".into(), Value::Seq(vec![])),
             ]);
             let mut signatures = HashMap::new();
@@ -603,7 +609,7 @@ mod tests {
                     "shared_prefix_ref":null,"columns":[],"column_prefix_refs":[],"region_role":null,
                     "field_target_ref":null,"member_roles":[],"heading_style":"atom","visual_unit":false,
                     "column_slots":[],"column_alignments":[]}"#).as_map().unwrap().to_vec();
-                let refs = primary.as_str().into_iter().map(|value| Value::Text(value.to_owned())).collect();
+                let refs = primary.as_str().into_iter().map(|value| Value::text(value.to_owned())).collect();
                 block.extend([
                     ("key".into(), Value::Text(key.into())),
                     ("kind".into(), Value::Text(kind.into())),

@@ -48,6 +48,12 @@ def test_cancellation_resets_python_without_replay(tmp_path):
             await asyncio.gather(call, return_exceptions=True)
             result = await toolkit.tools[0].invoke({"code": "print('marker' in globals())"})
             assert "False" in result.data["content"]
+            previous = result.data["interrupted_progress"]
+            assert previous["completion"] == "unknown"
+            assert previous["executionId"] != result.data["execution_progress"]["executionId"]
+            assert "Do not replay" in result.data["content"]
+            later = await toolkit.tools[0].invoke({"code": "print('after')"})
+            assert "interrupted_progress" not in later.data
 
     asyncio.run(run())
     assert sum(kind == "tool_call" and "marker =" in data["arguments"].get("code", "") for kind, data in events) == 1

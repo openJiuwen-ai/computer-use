@@ -47,8 +47,8 @@ import XCTest
             return CFEqual(element, current) ? document : app
         }
         query.nativeID = { element in CFEqual(element, current) ? 811 : nil }
-        query.inputWindow = { _, _, _ in current }
-        query.presentedWindow = { element, _, _ in element }
+        query.inputWindow = { _, _, _, _ in current }
+        query.presentedWindow = { element, _, _, _ in element }
         query.relations.count = { _, _ in (.attributeUnsupported, 0) }
         query.relations.single = { _, _ in (.attributeUnsupported, nil) }
         let access = NativeApplicationAccess(windowQuery: query)
@@ -95,8 +95,8 @@ import XCTest
         }
         query.element = { node, key in CFEqual(node, document) && key == kAXParentAttribute ? app : nil }
         query.pid = { _ in (.success, owner.processIdentifier) }
-        query.inputWindow = { _, _, _ in document }
-        query.presentedWindow = { element, _, _ in element }
+        query.inputWindow = { _, _, _, _ in document }
+        query.presentedWindow = { element, _, _, _ in element }
         query.nativeID = { _ in nil }
         query.relations.count = { _, _ in (.attributeUnsupported, 0) }
         query.relations.single = { _, _ in (.attributeUnsupported, nil) }
@@ -189,7 +189,7 @@ import XCTest
         query.application = { _ in root }
         query.trusted = { true }
         query.read = { _, _ in .unavailable(.cannotComplete) }
-        query.inputWindow = { _, _, _ in nil }
+        query.inputWindow = { _, _, _, _ in nil }
         query.element = { _, _ in nil }
         query.configureMessaging = { element, timeout in
             XCTAssertTrue(CFEqual(element, root))
@@ -248,8 +248,8 @@ import XCTest
             key == kAXParentAttribute && CFEqual(node, popup) ? document : nil
         }
         query.pid = { _ in (.success, owner.processIdentifier) }
-        query.inputWindow = { _, _, _ in nil }
-        query.presentedWindow = { element, _, _ in element }
+        query.inputWindow = { _, _, _, _ in nil }
+        query.presentedWindow = { element, _, _, _ in element }
         query.hint = { _, _ in nil }
         query.nativeID = { _ in nil }
         query.relations.count = { node, key in

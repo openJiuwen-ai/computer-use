@@ -42,10 +42,112 @@ final class NativeScrollProgressTests: XCTestCase {
                                           beforeDispatch: {}, checkHeldCapturedDrag: {})
         // Dispatch routes are selected before the write pipeline can prepare a cold background app.
         XCTAssertThrowsError(try NativeRoutePipeline.select(command, op: op,
-            resolved: .init(contract: contract, binding: (target, [], "area")), boundary: boundary,
+            resolved: .init(contract: contract, binding: .init(wire: target, blocked: [], node: "area")), boundary: boundary,
             receipt: receipt, access: execution.controlAccess)) { XCTAssertTrue($0 is Stop, String(describing: $0)) }
         XCTAssertTrue(receipt.preparation.isEmpty)
         XCTAssertEqual(receipt.acceptedCount, 0)
+    }
+
+    @MainActor func testWheelResamplesTheSelectedPointOnlyOncePerEventAndAfterReceiverQueries() async throws {
+        enum Change { case none, duringHover, duringReadiness }
+        for change in [Change.none, .duringHover, .duringReadiness] {
+            let wheel = try addressedScroll("down")
+            let intent = try NativeIntent(["kind": "scroll", "parameters": ["direction": "down", "pages": 1]], mode: "write")
+            let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                                     release: {}, cancelActive: {})
+            var scopeChecks = 0
+            let scope: @MainActor () throws -> Void = { scopeChecks += 1 }
+            let guardQuery = BuildNativePointerRoutePass.queryGuard(for: .scroll, operation: op, checkTarget: scope)
+            var revision = 0, samples = [Int](), delivered = [CGEventType]()
+            var blocked = false, stopped = false
+            do {
+                try await wheel.deliver(
+                    check: { _, _ in
+                        try ValidateNativePointerEventPass.run(
+                            kind: .scroll, continuingDrag: false,
+                            guardOperation: guardQuery,
+                            checkTarget: {
+                                try scope()
+                                samples.append(revision)
+                                if blocked { throw Stop.receiverChanged }
+                            }, queryRecipient: { revision += 1 },
+                            queryReadiness: {
+                                if change == .duringReadiness, !delivered.isEmpty { blocked = true }
+                                return true
+                            }, checkPhysicalInput: {}, unavailable: { Stop.receiverChanged })
+                    }, post: { event, _ in
+                        delivered.append(event.type)
+                        if change == .duringHover, event.type == .mouseMoved { blocked = true }
+                    }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                    willPostPointerPreparation: { _ in }, sleep: { _ in })
+            } catch Stop.receiverChanged { stopped = true }
+            XCTAssertEqual(scopeChecks, 2)
+            XCTAssertEqual(samples, [1, 2], "\(change)")
+            XCTAssertEqual(delivered, change == .none ? [.mouseMoved, .scrollWheel] : [.mouseMoved])
+            XCTAssertEqual(stopped, change != .none)
+        }
+    }
+
+    @MainActor func testCapturedWheelChecksAfterReadinessAndEachEntryHoverAndWheelQuery() async throws {
+        for modal in [false, true] {
+            let intent = try NativeIntent(["kind": "scroll", "parameters": [
+                "x": 24, "y": 36, "direction": "down", "pages": 0.25,
+            ]], mode: "write")
+            let operation = NativeOperation(timeoutMs: 3000, writable: true, intent: intent,
+                                            target: [:], release: {}, cancelActive: {})
+            var reads = [Int](), generation = 0, blocked = false, stopped = false
+            var posts = [CGEventType]()
+            let scope: @MainActor () throws -> Void = {
+                reads.append(generation)
+                if blocked { throw Stop.receiverChanged }
+            }
+            let check = BuildNativePointerRoutePass.queryGuard(
+                for: .scroll, operation: operation, checkTarget: scope)
+            let wheel = try addressedScroll("down")
+            try check()
+            generation += 1
+            try scope()
+            do {
+                try await wheel.deliver(
+                    entry: trackingEntry(), check: { _, _ in
+                        try ValidateNativePointerEventPass.run(
+                            kind: .scroll, continuingDrag: false, guardOperation: check, checkTarget: scope,
+                            queryRecipient: { generation += 1 }, queryReadiness: { true }, checkPhysicalInput: {},
+                            unavailable: { Stop.receiverChanged })
+                    }, post: { event, _ in
+                        posts.append(event.type)
+                        if modal, event.type == .mouseMoved { blocked = true }
+                    }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                    willPostPointerPreparation: { _ in }, sleep: { _ in })
+            } catch Stop.receiverChanged { stopped = true }
+            XCTAssertEqual(reads, [1, 2, 3, 4])
+            XCTAssertEqual(posts.count, modal ? 2 : 3)
+            XCTAssertEqual(posts.filter { $0 == .scrollWheel }.count, modal ? 0 : 1)
+            XCTAssertEqual(stopped, modal)
+        }
+    }
+
+    @MainActor func testQueryGuardStillChecksCancellationAndOtherGestures() async throws {
+        let intent = try NativeIntent(["kind": "scroll", "parameters": ["direction": "down", "pages": 1]], mode: "write")
+        let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                                 release: {}, cancelActive: {})
+        for kind in [NativePointerIntent.Kind.drag, .click] {
+            let check = BuildNativePointerRoutePass.queryGuard(for: kind, operation: op) {
+                throw Stop.receiverChanged
+            }
+            XCTAssertThrowsError(try check()) { XCTAssertTrue($0 is Stop) }
+        }
+        let check = BuildNativePointerRoutePass.queryGuard(for: .scroll, operation: op) {
+            XCTFail("do not query a cancelled target")
+        }
+        let cancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            try check()
+        }
+        do {
+            try await cancelled.value
+            XCTFail("a cancelled operation must not begin receiver queries")
+        } catch is CancellationError {}
     }
 
     @MainActor func testElementWheelRechecksSelectionAndCancellationAfterEachHover() async throws {

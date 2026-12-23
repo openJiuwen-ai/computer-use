@@ -24,16 +24,24 @@ import XCTest
             focusedWindowRead: .value(sheet), rawFocus: field, rawFocusOwner: sheet)
         var unit = NativeKeyboardUnit(application: app, window: sheet, element: nil, windowCommandScope: true)
         var title = "Select All", section = "Edit", enabled = true, currentMenu = bar
+        var barChildren: [AnyObject] = [edit]
         var menuUnit = NativeApplicationKeyboardUnit(application: app, menu: bar)
         menuUnit.queries.foreground = { _ in true }
         menuUnit.queries.process = { _ in process }
         menuUnit.queries.keyCode = { _ in 0 }
-        menuUnit.queries.owner = { _ in pid }
+        menuUnit.queries.owner = {
+            guard CFGetTypeID($0) == AXUIElementGetTypeID() else {
+                XCTFail("non-element menu member was passed to AX owner lookup")
+                return nil
+            }
+            return pid
+        }
         menuUnit.queries.read = { node, key in
             if key == kAXMenuBarAttribute { return .value(currentMenu) }
             let index = path.firstIndex { CFEqual(node, $0) }!
             switch key {
             case kAXRoleAttribute: return .value([kAXMenuBarRole, kAXMenuBarItemRole, kAXMenuRole, kAXMenuItemRole][index] as CFString)
+            case kAXChildrenAttribute where index == 0: return .value(barChildren as CFArray)
             case kAXChildrenAttribute: return .value(Array(path.dropFirst(index + 1).prefix(1)) as CFArray)
             case kAXTitleAttribute: return .value((index == 1 ? section : title) as CFString)
             case kAXEnabledAttribute: return .value(NSNumber(value: enabled))
@@ -56,6 +64,15 @@ import XCTest
         XCTAssertEqual(proof.recipient.window, 17)
         XCTAssertEqual(proof.recipient.endpointProcess, serviceProcess)
         XCTAssertTrue(CFEqual(try XCTUnwrap(proof.recipient.remoteElement), field))
+        try proof.requireCurrent(state)
+        barChildren = [edit, NSNull()]
+        XCTAssertThrowsError(try menuUnit.command("super+a")) {
+            XCTAssertEqual(($0 as? DriverError)?.code, .observationIncomplete)
+        }
+        try proof.requireCurrent(state)  // The established path is still present in the partial menu.
+        barChildren = [NSNull()]
+        XCTAssertThrowsError(try proof.requireCurrent(state))
+        barChildren = [edit]
         try proof.requireCurrent(state)
         currentMenu = sibling
         XCTAssertThrowsError(try proof.requireCurrent(state), "a retained old menu tree is no longer the host's main menu")

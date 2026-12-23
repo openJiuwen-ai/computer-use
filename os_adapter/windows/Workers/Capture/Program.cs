@@ -124,11 +124,23 @@ namespace ComputerUse.Windows
             return r.Value;
         }
 
+        sealed class NoCaptureItem : Exception
+        {
+            internal NoCaptureItem(ArgumentException error) : base(error.GetType().Name + ": " + error.Message, error) {}
+        }
+
         static GraphicsCaptureItem WindowItem(IntPtr h)
         {
             var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
             var factory = (CaptureInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(GraphicsCaptureItem));
-            IntPtr pointer = factory.CreateForWindow(h, ref iid);
+            IntPtr pointer;
+            try { pointer = factory.CreateForWindow(h, ref iid); }
+            catch (ArgumentException error)
+            {
+                // The compositor declined this HWND before an item, device
+                // or capture session was acquired for the request.
+                throw new NoCaptureItem(error);
+            }
             GraphicsCaptureItem item;
             try
             {
@@ -362,6 +374,8 @@ namespace ComputerUse.Windows
             {
                 if (args.Length == 1 && args[0] == "--window-preview")
                     return StreamPreview();
+                if (args.Length == 1 && args[0] == "--frame-stream")
+                    return StreamFrames();
                 string line;
                 while ((line = Console.ReadLine()) != null)
                 {
@@ -373,6 +387,11 @@ namespace ComputerUse.Windows
                         var output = Wire.Object(Capture(parameters));
                         output["id"] = id;
                         Console.WriteLine(Wire.Json(output));
+                        Console.Out.Flush();
+                    }
+                    catch (NoCaptureItem error)
+                    {
+                        Console.WriteLine(Wire.Json(Wire.Obj("id", id, "error", error.Message, "noCaptureItem", true)));
                         Console.Out.Flush();
                     }
                     catch (Exception error)

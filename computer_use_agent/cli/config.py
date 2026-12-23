@@ -103,6 +103,7 @@ def build(value, *, workspace):
     routing = value.get("routing")
     config = AgentConfig(
         allow_global_input=value.get("allow_global_input", True),
+        input_mode=value.get("input_mode", "default"),
         check_desktop=value.get("check_desktop", False),
         continuous_observation=value.get("continuous_observation", False),
         pause_on_user_input=value.get("pause_on_user_input", False),

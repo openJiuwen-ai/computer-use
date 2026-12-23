@@ -121,6 +121,28 @@ struct NativeChromiumPointDisputed: NativeClickMechanismFailure, CustomStringCon
         return nil
     }
 
+    /// The renderer can initially return the enclosing control, even when a
+    /// retained drag handle owns its center. Refresh that exact point only.
+    /// A settled answer permits a fresh sample, never geometry-only delivery.
+    static func refreshRejectedDrag(
+        _ initial: NativeElementHitSelection.Selection<Node>, target: Node, until deadline: TimeInterval,
+        same: (Node, Node) -> Bool, now: () -> TimeInterval, qualifies: () throws -> Bool,
+        read: (CGPoint) throws -> Node?,
+        confirm: (NativeElementHitSelection.Candidate) throws -> NativeElementHitSelection.Observation<Node>
+    ) rethrows -> NativeElementHitSelection.Selection<Node> {
+        guard initial.basis == .rejected, initial.candidate.source == .center,
+            initial.observation.evidence.relation == .otherControl,
+            let stale = initial.observation.hit, now() < deadline, try qualifies(),
+            let current = try firstPressHit(
+                initial: stale, until: deadline, same: same, now: now, read: { try read(initial.candidate.point) }),
+            same(current, target), now() < deadline
+        else { return initial }
+        let fresh = try confirm(initial.candidate)
+        guard now() < deadline, fresh.evidence.relation == .target, let original = fresh.hit,
+              same(original, target) else { return initial }
+        return .init(candidate: initial.candidate, observation: fresh, basis: .exactHit)
+    }
+
     /// Obtain a point-specific sample before selecting a button press. Conflicting
     /// replies that never settle disqualify this point only. A slow provider with
     /// no contradictory evidence keeps the ordinary synchronous result.

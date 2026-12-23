@@ -24,9 +24,13 @@ ROOT = ("root", "surface", None, "none", False)
 CHILD = ("child", "child-surface", "root", "known", False)
 
 
-def capture(window, width=100, height=80):
+def capture(window, width=100, height=80, *, stripe=None):
     encoded = BytesIO()
-    Image.new("RGBA", (width, height), "white").save(encoded, format="PNG")
+    with Image.new("RGBA", (width, height), "white" if stripe is None else (0, 0, 0, 0)) as layer:
+        if stripe is not None:
+            left, right, alpha = stripe
+            layer.paste((255, 255, 255, alpha), (left, 0, right, height))
+        layer.save(encoded, format="PNG")
     png = decode_capture(
         {
             "id": "capture-" + window,
@@ -46,6 +50,21 @@ def capture(window, width=100, height=80):
         {},
         {"toNative": (1, 0, 0, 1, 0, 0)},
     )
+
+
+@pytest.mark.parametrize(("stripe", "column"), [((1290, 1292, 255), 1230), ((1344, 1348, 1), 1284)])
+def test_hit_uses_the_alpha_actually_drawn_by_the_resized_layer(stripe, column):
+    root = capture("root", 1835, 76)
+    child = capture("child", 1920, 80, stripe=stripe)
+    pieces = (ImagePiece("root", root, (0, 0, 1835, 76)), ImagePiece("child", child, (0, 0, 1835, 76)))
+    canvas = InterfaceImage(root.image, pieces, (ROOT, CHILD))
+    with (
+        Image.open(BytesIO(child.image)) as original,
+        original.convert("RGBA").resize((1835, 76), Image.Resampling.LANCZOS) as fitted,
+    ):
+        for x in range(column - 1, column + 5):
+            expected = "child" if fitted.getpixel((x, 24))[3] else "root"
+            assert canvas.hit((x + 0.25, 24))[0].window == expected
 
 
 def setup_pipeline(monkeypatch, *, target_size=(100, 80), members=(ROOT, CHILD), captured_members=(ROOT, CHILD)):

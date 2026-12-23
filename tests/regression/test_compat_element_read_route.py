@@ -43,10 +43,12 @@ def pipeline(capabilities, *, page=PAGE, mutate=False, confirmed=True):
         effects.append("remember")
         state.refs.update({ref: {"binding": target, "source": {"ref": ref}} for ref in observed.refs})
 
+    connection = SimpleNamespace(capabilities=capabilities, session_identity=(1, TARGET.session))
     controller = SimpleNamespace(
         interfaces=SimpleNamespace(validate_snapshot=validate),
         pages=SimpleNamespace(resolve=resolve),
-        transport=SimpleNamespace(capabilities=capabilities),
+        transport=connection,
+        port=SimpleNamespace(connection=connection),
         reader=SimpleNamespace(reader=SimpleNamespace(read=read), number_snapshots=lambda value: value),
         state=lambda _: state,
         remember_observation=remember,
@@ -100,3 +102,25 @@ def test_explicit_read_requires_fresh_evidence_for_the_numbered_node():
     assert (error.value.code, error.value.effect) == ("observation_incomplete", "none")
     assert [effects[0], effects[1][0]] == ["validate", "read"]
     assert len(effects) == 2 and not state.refs
+
+
+@pytest.mark.parametrize(
+    ("capability", "scope", "cursor", "text_page", "prepare"),
+    [
+        ("nativeElementReadVisibility", "window", None, True, True),
+        ("nativeElementReadVisibility", "window", None, False, True),
+        ("nativeWindowReadVisibility", "window", None, False, False),
+        ("nativeElementReadVisibility", "applicationMenu", None, False, False),
+        ("nativeElementReadVisibility", "applicationContent", None, True, False),
+        ("nativeElementReadVisibility", "window", "p12", False, False),
+    ],
+)
+def test_fresh_reads_keep_node_during_optional_window_visibility(capability, scope, cursor, text_page, prepare):
+    reader, owner, snapshot, _, effects = pipeline((capability, "nativeRelationPages"))
+    snapshot["scope_kind"] = scope
+    _, fresh = asyncio.run(reader.collect(owner, snapshot, cursor, max_nodes=1 if text_page else 3, text_page=text_page))
+    _, target, options = effects[-2]
+    assert fresh["binding"] == target == TARGET
+    assert options.get("window_visibility", False) is prepare
+    assert options["strict_window"] and options["scope_kind"] == scope
+    assert options.get("text_page", False) is text_page

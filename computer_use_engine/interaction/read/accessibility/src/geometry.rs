@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{numbering::NodeId, value::Value};
 
 pub(crate) mod headings;
+pub(crate) mod neighbors;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Box {
@@ -28,6 +29,17 @@ impl Box {
     pub(crate) fn contains(&self, other: &Self) -> bool {
         self.comparable(other) && self.x <= other.x && self.y <= other.y
             && self.right() >= other.right() && self.bottom() >= other.bottom()
+    }
+
+    /// Presentation only. Native text bounds can extend slightly beyond the
+    /// control that owns the title, especially after provider rounding.
+    pub(crate) fn contains_caption(&self, caption: &Self) -> bool {
+        let padding = 0.1 * self.width.min(self.height);
+        self.comparable(caption)
+            && caption.x >= self.x - padding
+            && caption.y >= self.y - padding
+            && caption.right() <= self.right() + padding
+            && caption.bottom() <= self.bottom() + padding
     }
 
     pub(crate) fn intersection_area(&self, other: &Self) -> f64 {
@@ -120,20 +132,87 @@ fn valid_rect([x, y, width, height]: Rect) -> bool {
         && (x + width).is_finite() && (y + height).is_finite() && (width * height).is_finite()
 }
 
-fn bounds(geometry: &Value) -> Option<Rect> {
-    if geometry.get("valid").and_then(Value::as_bool) == Some(false) { return None; }
-    let rect = ["x", "y", "width", "height"].map(|key| geometry.get(key).and_then(number));
-    let [Some(x), Some(y), Some(w), Some(h)] = rect else { return None };
-    valid_rect([x, y, w, h]).then_some([x, y, w, h])
+// A line can retain one spatial relation through an axis transform. It
+// must never become a positive rectangle for layout or hit testing.
+fn valid_extent(rect: Rect, line: bool) -> bool {
+    if !line { return valid_rect(rect); }
+    let [x, y, w, h] = rect;
+    rect.iter().all(|n| n.is_finite()) && (x + w).is_finite() && (y + h).is_finite()
+        && ((w == 0. && y + h > y) || (h == 0. && x + w > x))
 }
 
-fn transformed([x, y, width, height]: Rect, matrix: &Value) -> Option<Rect> {
+/// These dimensions stay independent. A reported zero can describe a caret,
+/// while an absent size gives no evidence of a deliberate placeholder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Missing, Incomplete, NonFinite, Negative, Overflow, Point, ZeroWidth, ZeroHeight, Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Conversion {
+    NoArea, Invalid, Restricted, UnknownSpace, MissingParent, Cycle, Unsupported, Overflow, Direct, Transformed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    Unknown, Visible, Hidden, Offscreen, Conflict,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpatialStatus {
+    pub(crate) shape: Shape,
+    pub(crate) conversion: Conversion,
+    pub(crate) visibility: Visibility,
+    pub(crate) inherited: bool,
+}
+
+impl SpatialStatus {
+    pub(crate) fn excluded(&self) -> bool {
+        self.inherited || matches!(self.visibility, Visibility::Hidden | Visibility::Offscreen | Visibility::Conflict)
+    }
+}
+
+fn shape(bounds: Option<&Value>) -> (Shape, Option<Rect>) {
+    let Some(bounds) = bounds else { return (Shape::Missing, None) };
+    let parts = ["x", "y", "width", "height"].map(|key| bounds.get(key));
+    if parts.iter().any(Option::is_none) { return (Shape::Incomplete, None); }
+    let [Some(x), Some(y), Some(w), Some(h)] = parts.map(|part| part.and_then(number)) else {
+        return (Shape::NonFinite, None);
+    };
+    let shape = if w < 0. || h < 0. { Shape::Negative }
+        else if w == 0. && h == 0. { Shape::Point }
+        else if w == 0. { Shape::ZeroWidth }
+        else if h == 0. { Shape::ZeroHeight }
+        else if !valid_rect([x, y, w, h]) { Shape::Overflow }
+        else { Shape::Positive };
+    (shape, (shape == Shape::Positive).then_some([x, y, w, h]))
+}
+
+fn visibility(node: &Value) -> Visibility {
+    let flags = node.get("states");
+    let flag = |key| flags.and_then(|row| row.get(key)).and_then(Value::as_bool);
+    let hidden = flag("visible") == Some(false) || flag("showing") == Some(false);
+    let offscreen = flag("offscreen") == Some(true);
+    let shown = flag("visible") == Some(true) || flag("showing") == Some(true);
+    if (hidden || offscreen) && shown { Visibility::Conflict }
+    else if hidden { Visibility::Hidden }
+    else if offscreen { Visibility::Offscreen }
+    else if shown || flag("offscreen") == Some(false) { Visibility::Visible }
+    else { Visibility::Unknown }
+}
+
+pub(crate) fn axis_transform(matrix: &Value) -> Option<[f64; 6]> {
     let matrix: &[Value; 6] = matrix.as_seq()?.try_into().ok()?;
     let [Some(a), Some(b), Some(c), Some(d), Some(tx), Some(ty)] = std::array::from_fn(|index| number(&matrix[index]))
         else { return None };
     if !((b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0) || (a == 0.0 && d == 0.0 && b != 0.0 && c != 0.0)) {
         return None;
     }
+    Some([a, b, c, d, tx, ty])
+}
+
+fn transformed([x, y, width, height]: Rect, matrix: &Value, line: bool) -> Option<Rect> {
+    let [a, b, c, d, tx, ty] = axis_transform(matrix)?;
     let points = [(x, y), (x + width, y), (x, y + height), (x + width, y + height)]
         .map(|(px, py)| (a * px + c * py + tx, b * px + d * py + ty));
     let (mut left, mut top) = points[0];
@@ -146,82 +225,137 @@ fn transformed([x, y, width, height]: Rect, matrix: &Value) -> Option<Rect> {
         bottom = bottom.max(py);
     }
     let rect = [left, top, right - left, bottom - top];
-    valid_rect(rect).then_some(rect)
+    valid_extent(rect, line).then_some(rect)
 }
 
-fn usable_space<'a>(id: &str, spaces: &'a Value, issues: &Restrictions<'_>) -> Option<&'a Value> {
-    let space = spaces.get(id)?;
-    (matches!(text(space, "y_direction"), Some("up" | "down"))
-        && !issues.affects_space(id, &["unit", "origin", "owner", "y_direction"])).then_some(space)
-}
-
-fn comparable_box(geometry: &Value, spaces: &Value, issues: &Restrictions<'_>) -> Option<Box> {
-    let mut rect = bounds(geometry)?;
-    let mut id = text(geometry, "space")?;
-    let mut space = usable_space(id, spaces, issues)?;
-    let mut visited = HashSet::from([id]);
+fn convert(
+    mut rect: Rect, geometry: &Value, spaces: &Value, issues: &Restrictions<'_>,
+) -> Result<(Box, Conversion), Conversion> {
+    let mut id = text(geometry, "space").ok_or(Conversion::UnknownSpace)?;
+    // The common screen-space path does not allocate a visited set.
+    let mut visited = HashSet::new();
+    let mut conversion = Conversion::Direct;
+    let line = rect[3] == 0. && rect[2] > 0.;
     loop {
+        let space = spaces.get(id).ok_or(if visited.is_empty() {
+            Conversion::UnknownSpace
+        } else { Conversion::MissingParent })?;
+        if issues.affects_space(id, &["unit", "origin", "owner", "y_direction", "parent", "to_parent"]) {
+            return Err(Conversion::Restricted);
+        }
+        if !matches!(text(space, "y_direction"), Some("up" | "down")) { return Err(Conversion::Unsupported); }
         let parent = text(space, "parent");
         let transform = space.get("to_parent").filter(|value| !matches!(value, Value::Null));
         match (parent, transform) {
-            (None, None) => break,
+            (None, None) => {
+                let [x, mut y, width, height] = rect;
+                if text(space, "y_direction") == Some("up") { y = -(y + height); }
+                if !valid_extent([x, y, width, height], line) { return Err(Conversion::Overflow); }
+                return Ok((Box { space: id.to_owned(), x, y, width, height }, conversion));
+            }
             (Some(parent), Some(matrix)) => {
-                if issues.affects_space(id, &["parent", "to_parent"]) || !visited.insert(parent) { return None; }
-                space = usable_space(parent, spaces, issues)?;
-                rect = transformed(rect, matrix)?;
+                if !visited.insert(id) { return Err(Conversion::Cycle); }
+                rect = transformed(rect, matrix, line).ok_or(Conversion::Unsupported)?;
+                conversion = Conversion::Transformed;
                 id = parent;
             }
-            _ => return None,
+            (None, Some(_)) => return Err(Conversion::MissingParent),
+            (Some(_), None) => return Err(Conversion::Unsupported),
         }
     }
-    let [x, mut y, width, height] = rect;
-    if text(space, "y_direction") == Some("up") { y = -(y + height); }
-    valid_rect([x, y, width, height]).then_some(Box { space: id.to_owned(), x, y, width, height })
+}
+
+#[cfg(test)]
+fn comparable_box(geometry: &Value, spaces: &Value, issues: &Restrictions<'_>) -> Option<Box> {
+    if geometry.get("valid").and_then(Value::as_bool) == Some(false) { return None; }
+    convert(shape(Some(geometry)).1?, geometry, spaces, issues).ok().map(|entry| entry.0)
 }
 
 pub(crate) type Geometry = HashMap<NodeId, Box>;
 
-pub(crate) fn collect_bounds(observation: &Value) -> (Geometry,Geometry) {
-    let Some(nodes) = observation.get("nodes").and_then(Value::as_map) else { return Default::default(); };
-    let Some(spaces) = observation.get("coordinate_spaces") else { return Default::default(); };
-    let issues = Restrictions::collect(observation.get("issues").and_then(Value::as_seq).unwrap_or_default());
-    if issues.all || issues.all_nodes || issues.all_spaces { return Default::default(); }
+/// A sparse, separate index. A segment can support comparison with a
+/// measured row at the edge of its parent, never rectangular placement.
+#[derive(Debug, Default)]
+pub(crate) struct HorizontalSegments(HashMap<NodeId, Box>);
 
-    let ordinals: HashMap<_, _> = nodes.iter().enumerate().map(|(i, (token, _))| (token.as_str(), i)).collect();
-    let mut excluded = vec![false; nodes.len()];
-    let mut pending = Vec::new();
-    for (index, (_, node)) in nodes.iter().enumerate() {
-        let flags = node.get("states");
-        let flag = |key| flags.and_then(|row| row.get(key)).and_then(Value::as_bool);
-        if flag("offscreen") == Some(true) || flag("visible") == Some(false) || flag("showing") == Some(false) {
-            excluded[index] = true;
-            pending.push(index);
+impl HorizontalSegments {
+    pub(crate) fn get(&self, id: NodeId) -> Option<&Box> { self.0.get(&id) }
+
+    fn insert(&mut self, id: NodeId, bounds: &Value, spaces: &Value, issues: &Restrictions<'_>) {
+        let [Some(x), Some(y), Some(w)] = ["x", "y", "width"].map(|key| bounds.get(key).and_then(number))
+            else { return };
+        if let Ok((segment, _)) = convert([x, y, w, 0.], bounds, spaces, issues) {
+            if segment.height == 0. { self.0.insert(id, segment); }
         }
     }
-    while let Some(index) = pending.pop() {
-        let Some(relations) = nodes[index].1.get("relations").and_then(Value::as_map) else { continue };
-        for (_, relation) in relations {
-            if text(relation, "kind") != Some("children") || text(relation, "evidence") == Some("candidate") { continue; }
-            for target in relation.get("targets").and_then(Value::as_seq).unwrap_or_default() {
-                if let Some(&child) = target.as_str().and_then(|token| ordinals.get(token)) {
-                    if !excluded[child] {
-                        excluded[child] = true;
-                        pending.push(child);
+}
+
+#[derive(Default)]
+pub(crate) struct BoundsIndex {
+    pub(crate) layout: std::sync::Arc<Geometry>,
+    pub(crate) excluded: Geometry,
+    pub(crate) status: std::sync::Arc<Vec<SpatialStatus>>,
+    pub(crate) segments: std::sync::Arc<HorizontalSegments>,
+}
+
+pub(crate) fn collect_bounds(observation: &Value) -> BoundsIndex {
+    let Some(nodes) = observation.get("nodes").and_then(Value::as_map) else { return Default::default(); };
+    let spaces = observation.get("coordinate_spaces").unwrap_or(&Value::Null);
+    let issues = Restrictions::collect(observation.get("issues").and_then(Value::as_seq).unwrap_or_default());
+    let mut pending = Vec::new();
+    let mut status: Vec<_> = nodes.iter().enumerate().map(|(index, (_, node))| {
+        let item = SpatialStatus {
+            shape: Shape::Missing, conversion: Conversion::NoArea, visibility: visibility(node), inherited: false,
+        };
+        if item.excluded() { pending.push(index); }
+        item
+    }).collect();
+    // Only direct, non-candidate child edges carry a visibility restriction.
+    // Keep the child's own visibility report even if an ancestor disagrees.
+    if !pending.is_empty() {
+        let ordinals: HashMap<_, _> = nodes.iter().enumerate().map(|(i, (token, _))| (token.as_str(), i)).collect();
+        while let Some(index) = pending.pop() {
+            let Some(relations) = nodes[index].1.get("relations").and_then(Value::as_map) else { continue };
+            for (_, relation) in relations {
+                if text(relation, "kind") != Some("children") || text(relation, "evidence") == Some("candidate") { continue; }
+                for target in relation.get("targets").and_then(Value::as_seq).unwrap_or_default() {
+                    if let Some(&child) = target.as_str().and_then(|token| ordinals.get(token)) {
+                        if !status[child].excluded() { pending.push(child); }
+                        if child != index { status[child].inherited = true; }
                     }
                 }
             }
         }
     }
     let mut layout = Geometry::new();
-    let mut clipped = Geometry::new();
-    for (index,(token,node)) in nodes.iter().enumerate() {
-        if issues.nodes.contains(token.as_str()) { continue; }
-        if let Some(area) = node.get("geometry").and_then(|g| g.get("bounds")).and_then(|b| comparable_box(b, spaces,&issues)) {
-            let target = if excluded[index] { &mut clipped } else { &mut layout };
-            target.insert(NodeId(index),area);
-        }
+    let mut excluded = Geometry::new();
+    let mut segments = HorizontalSegments::default();
+    for (index, (token, node)) in nodes.iter().enumerate() {
+        let item = &mut status[index];
+        let bounds = node.get("geometry").and_then(|g| g.get("bounds"));
+        let (kind, rect) = shape(bounds);
+        item.shape = kind;
+        item.conversion = if issues.all || issues.all_nodes || issues.all_spaces || issues.nodes.contains(token.as_str()) {
+            Conversion::Restricted
+        } else if bounds.and_then(|b| b.get("valid")).and_then(Value::as_bool) == Some(false) {
+            Conversion::Invalid
+        } else if let (Some(rect), Some(bounds)) = (rect, bounds) {
+            match convert(rect, bounds, spaces, &issues) {
+                Ok((area, conversion)) => {
+                    let target = if item.excluded() { &mut excluded } else { &mut layout };
+                    target.insert(NodeId(index), area);
+                    conversion
+                }
+                Err(reason) => reason,
+            }
+        } else {
+            if let Some(bounds) = bounds.filter(|_| kind == Shape::ZeroHeight && !item.excluded()) {
+                segments.insert(NodeId(index), bounds, spaces, &issues);
+            }
+            Conversion::NoArea
+        };
     }
-    (layout,clipped)
+    BoundsIndex { layout: layout.into(), excluded, status: status.into(), segments: segments.into() }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -535,4 +669,4 @@ mod tests {
 }
 
 #[cfg(test)]
-fn collect_geometry(observation: &Value) -> Geometry { collect_bounds(observation).0 }
+fn collect_geometry(observation: &Value) -> Geometry { std::sync::Arc::unwrap_or_clone(collect_bounds(observation).layout) }

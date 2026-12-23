@@ -60,7 +60,7 @@ import ApplicationServices
 
     static func sample(
         element: AXUIElement, window: AXUIElement, mapping: WindowGeometry.WindowMapping,
-        requiresExactElementHit: Bool = false
+        requiresExactElementHit: Bool = false, pixelScroll: (AXUIElement) -> Bool = { _ in false }
     ) throws
         -> NativeElementViewport
     {
@@ -107,7 +107,8 @@ import ApplicationServices
                     $0.intersection($1.bounds)
                 }
                 guard !viewport.isNull, !viewport.isEmpty,
-                    let movement = movement(frame: frame, viewport: viewport)
+                    let movement = movement(frame: frame, viewport: viewport,
+                                            pixelScroll: pixelScroll(region.node))
                 else { continue }
                 exposure = Exposure(
                     mapping: mapping, region: region.node, viewport: viewport, frame: frame,
@@ -171,8 +172,9 @@ import ApplicationServices
     }
 
     /// Pixel geometry only; no item order, labels, time increments or toolkit
-    /// assumptions. Limit one wheel to three viewports and measure progress.
-    nonisolated static func movement(frame: CGRect, viewport: CGRect)
+    /// assumptions. Without a known pixel-scrolling receiver, advance
+    /// at most three viewports at a time. Always measure actual progress.
+    nonisolated static func movement(frame: CGRect, viewport: CGRect, pixelScroll: Bool = false)
         -> (direction: String, pages: Double, distance: Double)?
     {
         guard !frame.isEmpty, !viewport.isEmpty, !frame.intersects(viewport) else { return nil }
@@ -181,8 +183,10 @@ import ApplicationServices
         let vertical = abs(dy) / viewport.height >= abs(dx) / viewport.width
         let delta = vertical ? dy : dx, size = vertical ? viewport.height : viewport.width
         guard delta.isFinite, size.isFinite, size > 0, delta != 0 else { return nil }
+        let pages = max(1, abs(delta)) / size
+        let direct = pixelScroll && vertical && abs(delta) < Double(Int32.max) - 1
         return (
             vertical ? (delta > 0 ? "down" : "up") : (delta > 0 ? "right" : "left"),
-            min(3, max(1 / size, abs(delta) / size)), abs(delta))
+            direct ? pages : min(3, pages), abs(delta))
     }
 }

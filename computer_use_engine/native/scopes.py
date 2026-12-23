@@ -51,9 +51,9 @@ class FixedWindowUnconfirmed(ComputerUseError):
 
 
 class QueryRootUnavailable(ComputerUseError):
-    """The exact AX query proxy failed; this has no Window lifetime authority."""
+    """The exact accessibility query proxy failed; this has no Window lifetime authority."""
 
-    def __init__(self, binding: Binding, *, native_domain: str, native_code: int):
+    def __init__(self, binding: Binding, *, native_domain: str, native_code: int | None):
         self.binding = binding
         self.native_domain, self.native_code = native_domain, native_code
         super().__init__({
@@ -101,6 +101,8 @@ class PendingApplicationLaunch:
     session: str
     installation: str
     selectors: tuple[str, ...]
+    path: str | None = None
+    identifier: str | None = None
 
 
 @dataclass(frozen=True)

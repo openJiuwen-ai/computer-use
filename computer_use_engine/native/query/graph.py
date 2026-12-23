@@ -20,6 +20,7 @@ from computer_use.native.semantics import (
     field_value,
     normalize_control_values,
 )
+from computer_use.protocol.records import relation_end
 
 __all__ = ["UNKNOWN", "NativeGraph", "UnavailableRelationSlots"]
 
@@ -134,7 +135,17 @@ class NativeGraph:
             available = min(2000, self.max_nodes - len(self.nodes))
             if available < 1:
                 self.fail("observation_incomplete", "Query exhausted its native node budget.")
-            batch = await self._collect_nodes(token, available, self.max_depth if depth is None else depth)
+            try:
+                batch = await self._collect_nodes(token, available, self.max_depth if depth is None else depth)
+            except ComputerUseError as error:
+                # An isolated UIA worker can lose its node store while the
+                # original window checkpoint survives. Only a fresh path query
+                # can reacquire that root. Never infer this from error prose.
+                opening_root = self.platform == "windows" and token == self.root.node and not self.nodes
+                expired = error.code == "stale_target" and error.target == "observationNode" and error.effect == "none"
+                if opening_root and expired:
+                    raise QueryRootUnavailable(self.root, native_domain="UIA", native_code=None) from error
+                raise
             self._remember_nodes(batch)
         node = self.nodes[token]
         if self.platform == "macos" and token == self.root.node:
@@ -195,7 +206,13 @@ class NativeGraph:
                 self.edges[key] = relation
                 self.edge_sources[key] = [batch["observed"]["id"]]
 
-    async def _next_relation(self, token, relation_property, cursor, limit):
+    @staticmethod
+    def _page_with_fields(previous):
+        # An unexpanded edge has no consumed identities to compare.
+        return previous.get("cursor") is None
+
+    async def _next_relation(self, token, prior_page, limit):
+        relation_property, cursor = prior_page["property"], prior_page.get("cursor")
         # Native relation pages can collect the original target objects in the
         # same request. One slot is reserved for the already-known source node;
         # new facts still share the graph's total node/deadline budget.
@@ -205,18 +222,19 @@ class NativeGraph:
             # Amortize native prefix validation across a bounded batch. Query
             # fields are narrower than a full observation's field profile.
             limit = min(512, limit, available - 1)
-        if can_batch and cursor is None:
-            # An unexpanded edge has no consumed identities to compare. Read
-            # its first page and target facts together; _relation still checks
-            # the original source, count, offset and completeness.
+        if can_batch and self._page_with_fields(prior_page):
+            if cursor is not None:
+                # A short final page must not fill spare slots from other relations.
+                limit = min(limit, prior_page["total"] - relation_end(prior_page))
             batch = await self._collect_nodes(
-                token, limit + 1, 1, relation_page=dict(property=relation_property, cursor=None, limit=limit)
+                token, limit + 1, 1, relation_page={"property": relation_property, "cursor": cursor, "limit": limit}
             )
             relation = next(
                 (r for r in batch["relations"] if r["source"] == token and r["property"] == relation_property), None
             )
             if relation is None:
-                self.fail("observation_incomplete", "The first relation page was not collected.")
+                kind = "first" if cursor is None else "next"
+                self.fail("observation_incomplete", f"The {kind} relation page was not collected.")
             return dict(
                 kind="relation",
                 session=batch["session"],
@@ -301,6 +319,24 @@ class NativeGraph:
             values["sensitive"] = await self._field(token, "sensitive")
         return normalize_control_values(self.platform, values)
 
+    async def _read_relation(self, token, key):
+        """Acquire the first page on the current operation and bind its actual observation."""
+        cache_key = token, key
+        page = await self.port.query_relation(
+            self.operation, replace(self.root, node=token), key, None, min(2000, self.max_nodes), self.remaining()
+        )
+        relation = page["relation"]
+        current_scope = (
+            page["session"] == self.root.session
+            and page["surface"] == self.root.surface
+            and page["platform"] == self.platform
+        )
+        if not current_scope or relation["source"] != token or relation["property"] != key:
+            raise ValueError("Supplementary native relation changed its source or scope")
+        self.edges[cache_key] = relation
+        self.edge_sources[cache_key] = [page["observed"]["id"]]
+        return relation
+
     async def _relation(self, token, kind, *, read_missing=False, optional=False):
         await self._node(token)
         key = self.relations.get(kind)
@@ -311,25 +347,7 @@ class NativeGraph:
             return self.completed_edges[cache_key]
         relation = self.edges.get(cache_key)
         if relation is None and read_missing:
-            page = await self.port.query_relation(
-                self.operation, replace(self.root, node=token), key, None, min(2000, self.max_nodes), self.remaining()
-            )
-            relation = page["relation"]
-            invalid_token_condition = (
-                True
-                if (
-                    page["session"] != self.root.session
-                    or page["surface"] != self.root.surface
-                    or page["platform"] != self.platform
-                    or relation["source"] != token
-                    or relation["property"] != key
-                )
-                else False
-            )
-            if invalid_token_condition:
-                raise ValueError("Supplementary native relation changed its source or scope")
-            self.edges[cache_key] = relation
-            self.edge_sources[cache_key] = [page["observed"]["id"]]
+            relation = await self._read_relation(token, key)
         if relation is None:
             self.fail("observation_incomplete", "Required native relation was not collected: " + kind)
         # Standard AX optional relationships use unsupported for leaf/absent
@@ -360,7 +378,7 @@ class NativeGraph:
                 if cursor in seen or len(result) >= self.max_nodes:
                     self.fail("observation_incomplete", "Relation continuation exceeded the query budget.")
                 seen.add(cursor)
-                page, batch = await self._next_relation(token, key, cursor, min(2000, self.max_nodes - len(result)))
+                page, batch = await self._next_relation(token, relation, min(2000, self.max_nodes - len(result)))
                 next_relation = page["relation"]
                 matches_token = (
                     True

@@ -3,6 +3,7 @@
 """Preserve native target and reference identity in rendered observations."""
 
 import re
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -12,8 +13,12 @@ from computer_use.interaction.read.app import NativeAppReader
 from computer_use.interaction.read.delivery.coverage import document_coverage
 from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument
 from computer_use.interaction.read.delivery.diff.formatting import plan_document_diff
+from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
+from computer_use.interaction.read.presentation.headers import ImageHeader
 from computer_use.interaction.read.presentation.rendering.document import render_document
+from computer_use.visual.index import build_visual_index
+from PIL import Image
 
 from regression.test_migrated_read_provider_facts import observation, open_capture, property_row, provider_value, value
 
@@ -133,14 +138,14 @@ def test_reader_numbering_is_stable_until_the_driver_session_changes(native_read
     assert first.refs == second.refs == {"0": "root", "1": "visible", "2": "hidden"}
     assert first.capture.source_tokens == second.capture.source_tokens == ["hidden", "root", "visible"]
 
-    previous_owner = reader._element_references
+    previous_owner = reader.reader.element_references
     assert previous_owner.reference(("another surface", "window", "visible")) == "3"
     raw["session"] = "new-driver"
     (restarted,) = reader.number_snapshots((number_capture(native_read, raw),))
     assert restarted.refs == first.refs
     assert restarted.session == "new-driver"
-    assert reader._element_references is not previous_owner
-    assert reader._element_references.reference(("another surface", "window", "visible")) == "3"
+    assert reader.reader.element_references is not previous_owner
+    assert reader.reader.element_references.reference(("another surface", "window", "visible")) == "3"
 
 
 def test_native_projection_keeps_cycle_shared_and_unread_edges_across_renumbering(native_read):
@@ -195,6 +200,20 @@ def test_native_projection_keeps_cycle_shared_and_unread_edges_across_renumberin
         assert f"app.element({root}).read()" in displayed
         assert snapshot.numbered.delivery_coverage() == ([(root, None), (branch, root), (shared, branch)], [branch])
     assert capture.node_view("root")["relations"]["children"]["targets"] == ["branch", "shared", "unread"]
+
+    reordered = open_capture(native_read, {**raw, "nodes": list(reversed(raw["nodes"]))})
+    for current in (capture, reordered):
+        assert current.node_view("shared", ["role", "name"]) == {"role": "button"}
+        assert current.node_view("unread", ["role"]) == {}
+        assert current.node_view("unread") is not None
+        assert current.node_view("branch", []) == {}
+        for key in ("", "missing", "7", "21"):
+            assert current.node_view(key) is None
+            assert current.node_view(key, ["role"]) is None
+
+    empty = open_capture(native_read, {**raw, "roots": [], "nodes": []})
+    assert empty.node_view("root") is None
+    assert empty.node_view("", []) is None
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -385,7 +404,7 @@ def test_empty_value_group_does_not_fold_cell_with_unknown_actions(native_read):
     _, text = render_grid(native_read, raw)
     assert "Empty values" not in text
     detailed = next(line for line in text.splitlines() if line.startswith("\t3 text field"))
-    assert "Secondary Actions: <unavailable>" in detailed
+    assert "Action list: incomplete" in detailed
 
 
 def test_empty_value_group_keeps_partial_cell_subtree_open(native_read):
@@ -555,7 +574,7 @@ def ax_field(key, v):
 
 
 def test_outline_caption_and_nested_button_share_the_delivered_row(native_read):
-    def capture(caption, button, *, shell_action=False):
+    def capture(caption, button, *, shell_action=False, duplicate=False):
         def node(token, role, name, children, y):
             result = macos_node(token, role, name, box=(0, y, 180, 24))
             result["properties"].append(ax_relation("AXChildren", children))
@@ -585,7 +604,13 @@ def test_outline_caption_and_nested_button_share_the_delivered_row(native_read):
                     ax_field("AXDisclosureLevel", 1),
                 )
             )
-            cell = node(cell_id, "AXCell", title, ["shell"] if index == 2 else [], y)
+            children = ["shell"] if index == 2 else []
+            if duplicate and index == 2:
+                children.append("copy")
+                copy = node("copy", "AXStaticText", title, [], y)
+                copy["properties"].append(ax_relation("AXParent", [cell_id]))
+                raw["nodes"].append(copy)
+            cell = node(cell_id, "AXCell", title, children, y)
             cell["properties"].extend(
                 (
                     ax_relation("AXParent", [row_id]),
@@ -643,6 +668,23 @@ def test_outline_caption_and_nested_button_share_the_delivered_row(native_read):
         for line in actionable[0].text.splitlines()
     ), actionable[0].text
     assert "Tree: diff" in difference(changed, actionable)
+
+    # The caption is folded during projection, then the collection represents
+    # the passive cell by its row. Report both the direct and final destination.
+    for active in (False, True):
+        document, refs = capture("Folder", "Edit", duplicate=True, shell_action=active)
+        ids = {token: ref for ref, token in refs.items()}
+        prepared = document.parts[0].prepared
+        (root,) = prepared.handle.presentation_evidence()
+        folds = {item["source"]: item for item in root["elisions"]}
+        assert ids["edit"] in prepared.refs and ids["edit"] not in folds
+        assert folds[ids["copy"]]["destinations"] == [ids["c2"]]
+        assert folds[ids["copy"]]["resolved"] == [ids["r2"]]
+        assert folds[ids["c2"]]["resolved"] == [ids["r2"]]
+        if active:
+            assert ids["shell"] in prepared.refs and ids["shell"] not in folds
+        else:
+            assert ids["shell"] not in prepared.refs and folds[ids["shell"]]["resolved"] == [ids["r2"]]
 
 
 def compound_records(native_read, *, selected=False, checked=False, writable=True, cell_action=None, second=False,
@@ -826,3 +868,268 @@ def test_public_diff_aligns_the_displayed_form_rows(native_read):
     after, current = frame(actions=("Pin", "Inspect"))
     diff = render_document(after, plan_document_diff(before, after, refs, current), public_api=True)
     assert "Inspect" in after.text and "Inspect" in diff and "Option 0" not in diff
+
+
+@pytest.mark.parametrize(("hidden", "expected"), [("4", {"Key-5", "Key-6"}), ("root", set())])
+def test_offscreen_uia_names_cannot_remove_a_visible_ocr_region(native_read, hidden, expected):
+    raw = keypad_observation({})
+    for node in raw["nodes"]:
+        if node["id"] == hidden:
+            node["properties"].append(property_row("windows.uia", "IsOffscreen", value(True)))
+        elif node["id"] == "5" and hidden != "root":
+            node["properties"].append(property_row("windows.uia", "IsOffscreen", value(False)))
+    snapshot = number_capture(native_read, raw)
+    prepared = prepare_snapshot(snapshot, compact=True, public_api=True)
+    # "Key-6" has no visibility flag, while the explicitly hidden branch
+    # remains available as AX evidence but does not explain visible pixels.
+    assert "Key-4" in DisplayDocument.tree(prepared).text
+    assert set(prepared.handle.visual_names(["Key-4", "Key-5", "Key-6"])) == expected
+
+
+@pytest.mark.parametrize("role", ["AXButton", "AXStaticText"])
+@pytest.mark.parametrize("top, covered", [(260, False), (300, True), (360, True), (None, True)])
+def test_scrolled_out_controls_cannot_remove_an_onscreen_visual_label(native_read, role, top, covered):
+    box = (140, top, 180, 70) if top is not None else None
+    leaf = macos_node("leaf", role, "Freight" if role == "AXButton" else "", box=box)
+    if role == "AXStaticText":
+        leaf["properties"].append(property_row("macos.ax", "AXValue", value("Freight")))
+    panel = macos_node("panel", "AXScrollArea", "", box=(130, 350, 220, 90), children=["leaf"])
+    raw = observation("macos")
+    raw["nodes"] = [macos_node("root", "AXWindow", "Operations", children=["panel"]), panel, leaf]
+    prepared = prepare_snapshot(number_capture(native_read, raw))
+    assert "Freight" in DisplayDocument.tree(prepared).text
+    assert prepared.handle.visual_names(["Freight"]) == (["Freight"] if covered else [])
+
+
+def _wrapped_static_document(native_read, frame, variation):
+    role = {"button": "AXButton", "text_area": "AXTextArea"}.get(variation, "AXStaticText")
+    action = {"press": "AXPress", "menu": "AXShowMenu", "scroll": "AXScrollToVisible"}.get(variation)
+    child = macos_node("label", role, "", box=(140, 260, 180, 70), action=action)
+    text = "Monthly freight " + ("update" if variation == "changed" else "summary")
+    child["properties"].append(property_row("macos.ax", "AXValue", value(text)))
+    raw = observation("macos")
+    if variation == "clipped":
+        parent = macos_node("scroll", "AXScrollArea", "", box=(130, 350, 220, 90), children=["label"])
+        raw["nodes"] = [macos_node("root", "AXWindow", "Cargo", children=["scroll"]), parent, child]
+    elif variation == "container":
+        panel = macos_node("panel", "AXGroup", text, box=(140, 260, 180, 70), children=["label"])
+        raw["nodes"] = [
+            macos_node("root", "AXWindow", "Cargo", children=["panel"]), panel, macos_node("label", "AXButton", "Next"),
+        ]
+    else:
+        raw["nodes"] = [macos_node("root", "AXWindow", "Cargo", children=["label"]), child]
+    snapshot = number_capture(native_read, raw)
+    prepared = prepare_snapshot(snapshot)
+    tree = DisplayDocument.tree(prepared)
+    if variation in ("wrapped", "menu", "scroll"):
+        assert text in tree.text
+        assert snapshot.aliases["label"] in prepared.handle.refs()
+    capture = {
+        "displayed": True,
+        "scopeConfirmed": variation != "unconfirmed",
+        "target": {"surface": "surface"},
+        "coordinates": {
+            "nativeSpace": "screen-pixels" if variation == "wrong_units" else "screen-points",
+            "toNative": (0.5, 0, 0, 0.5, 100, 200),
+        },
+        "capture": {"id": "old"} if variation == "other_frame" else frame,
+    }
+    header = ImageHeader("single", (0,), True, (capture,), frame)
+    return DisplayDocument((DisplayText("image_header", (header,)), *tree.parts))
+
+
+@pytest.mark.parametrize(
+    "variation",
+    [
+        "wrapped", "menu", "scroll", "other_frame", "unconfirmed", "wrong_units", "clipped",
+        "outside", "same_row", "changed", "partial", "duplicate", "button", "press", "text_area",
+    ],
+)
+def test_visual_lines_only_cover_a_complete_wrapped_static_value(native_read, variation, monkeypatch):
+    def line(label, x, y):
+        return {"text": label, "rect": {"x": x, "y": y, "width": 80, "height": 30}}
+
+    first = line("Monthly freight", 100, 140)
+    last = line("summary", 450 if variation == "outside" else 100, 140 if variation == "same_row" else 200)
+    lines = [first, line("+", 500, 170), last, line("Lee", 480, 310)]
+    if variation == "partial":
+        lines.remove(last)
+    if variation == "duplicate":
+        lines.append(line("summary", 480, 400))
+    frame = {"id": "new", "scope": "surface", "visualText": {"source": "macOSVision", "lines": lines}}
+    doc = _wrapped_static_document(native_read, frame, variation)
+    output = BytesIO()
+    Image.new("RGB", (640, 480), "white").save(output, format="PNG")
+    with monkeypatch.context() as patch:
+        patch.setattr(DisplayDocument, "text", property(lambda _: pytest.fail("OCR forced a full tree render")))
+        index = build_visual_index(output.getvalue(), document=doc, metadata=frame)
+    expected = ["+", "Lee"] if variation in ("wrapped", "menu", "scroll") else [row["text"] for row in lines]
+    assert [(e.ref, e.label) for e in index.elements] == list(enumerate(expected, 1))
+    icon = next(e for e in index.elements if e.label == "+")
+    assert (icon.frame_id, icon.center) == ("new", (540, 185))
+    if variation == "wrapped":
+        # Reusing the recognition result does not reuse prior AX coverage or numbering.
+        fresh = {**frame, "id": "next"}
+        new_doc = _wrapped_static_document(native_read, fresh, "changed")
+        current = build_visual_index(output.getvalue(), document=new_doc, metadata=fresh)
+        assert [e.label for e in current.elements] == ["Monthly freight", "+", "summary", "Lee"]
+        assert current.elements[1].frame_id == "next" and icon.frame_id == "new"
+
+
+@pytest.mark.parametrize(
+    ("kind", "x", "y", "covered"),
+    [
+        ("wrapped", 100, 140, True), ("wrapped", 410, 140, True),
+        ("wrapped", 450, 140, False), ("wrapped", 100, 310, False),
+        ("wrong_units", 450, 310, True), ("container", 450, 310, True),
+    ],
+)
+def test_visual_label_disjoint_from_same_named_text_retains_its_own_coordinates(native_read, kind, x, y, covered):
+    line = {"text": "Monthly freight summary", "rect": {"x": x, "y": y, "width": 80, "height": 30}}
+    frame = {"id": "new", "scope": "surface", "visualText": {"source": "macOSVision", "lines": [line]}}
+    doc = _wrapped_static_document(native_read, frame, kind)
+    output = BytesIO()
+    Image.new("RGB", (640, 480), "white").save(output, format="PNG")
+    index = build_visual_index(output.getvalue(), document=doc, metadata=frame)
+    if covered:
+        assert index is None
+    else:
+        assert index is not None
+        (item,) = index.elements
+        assert (item.ref, item.label, item.center) == (1, line["text"], (x + 40, y + 15))
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("far", ["Monthly freight summary"]), ("near", []), ("wrapped", []), ("partial", []),
+        ("other", ["Monthly freight summary"]), ("duplicate", ["Monthly freight summary"] * 2),
+        ("changed", ["Monthly freight", "summary"]), ("old_canvas", ["Monthly freight summary"]),
+        ("same_id", ["Monthly freight summary"]), ("uncertain", ["Monthly freight summary"]),
+        ("peer_reused", ["Monthly freight summary"]), ("touching", ["Monthly freight summary"]),
+        ("overlap", []), ("covered_one", ["Monthly freight summary"]),
+    ],
+)
+def test_composite_visuals_use_original_member_coordinates(native_read, case, expected):
+    from computer_use.interaction.read.acquisition.images.composite.visual_text import CanvasText
+
+    # Odd scales and an offset canvas cannot be compared directly to AX screen bounds.
+    def line(name, x, y):
+        return {"text": name, "rect": {"x": x, "y": y, "width": 80, "height": 30}}
+
+    def frame(key, lines):
+        return {
+            "id": key, "scope": key, "width": 640, "height": 480,
+            "visualText": {
+                "source": "macOSVision", "language": "en", "status": "complete", "truncated": False,
+                "lines": lines,
+            },
+        }
+
+    direct = line("Monthly freight summary", 100, 140)
+    lines = [direct]
+    if case == "other":
+        lines = []
+    elif case in {"far", "peer_reused", "covered_one"}:
+        lines = [line(direct["text"], 450, 310)]
+        if case == "covered_one":
+            lines.insert(0, direct)
+    elif case in {"touching", "overlap"}:
+        lines = [line(direct["text"], 440 if case == "touching" else 439.99999, 140)]
+    elif case in {"wrapped", "partial", "changed"}:
+        lines = [line("Monthly freight", 100, 140), line("summary", 100, 200)]
+    primary = frame("surface", lines)
+    peer = frame("neighbor", [direct] if case in {"other", "duplicate"} else [])
+    document = _wrapped_static_document(native_read, primary, "changed" if case == "changed" else "wrapped")
+    capture, = document.parts[0].values[0].captures
+    members = []
+    width = 206 if case in {"touching", "overlap"} else 321
+    pieces = (("B", (0, 0, 280, 200)), ("A", (300, 90, width, 239)))
+    if case == "covered_one":
+        pieces = (pieces[1], ("B", (300, 120, 130, 90)))
+    canvas = CanvasText()
+    for key, box in pieces:
+        source = primary if key == "A" else peer
+        members.append({
+            **capture, "target": {"surface": source["scope"], "capture": source["id"]},
+            "window": key, "capture": source, "scopeConfirmed": case != "uncertain",
+        })
+        with Image.new("RGBA", box[2:], "white") as pixels:
+            canvas.draw(SimpleNamespace(box=box, scope_confirmed=True), source, pixels)
+    metadata = {"id": "joined", "scope": "ui:surface", **canvas.metadata()}
+    kind = "partial" if case == "partial" else "composite"
+    if case == "same_id":
+        pieces = (("A", pieces[0][1]), pieces[1])
+    elif case == "peer_reused":
+        pieces = (*pieces, ("B", (0, 280, 80, 30)))
+    announced = {**metadata, "id": "other"} if case == "old_canvas" else metadata
+    header = ImageHeader(kind, (0, 1), True, tuple(members), announced, pieces)
+    view = DisplayDocument((DisplayText("image_header", (header,)), *document.parts[1:]))
+    output = BytesIO()
+    Image.new("RGB", (621, 329), "white").save(output, format="PNG")
+    index = build_visual_index(output.getvalue(), document=view, metadata=metadata)
+    assert ([element.label for element in index.elements] if index else []) == expected
+    if case == "far":
+        assert index.elements[0].rect == pytest.approx((
+            300 + 450 * 321 / 640, 90 + 310 * 239 / 480, 80 * 321 / 640, 30 * 239 / 480,
+        ))
+
+@pytest.mark.parametrize("variation", ["visible", "changed", "covered", "utf16"])
+def test_composite_ocr_budget_applies_after_covered_ax_labels(native_read, variation):
+    from computer_use.interaction.read.acquisition.images.composite.visual_text import CanvasText
+
+    def line(text, x, y):
+        return {"text": text, "rect": {"x": x, "y": y, "width": 80, "height": 30}, "confidence": 0.9}
+
+    def frame(scope, lines):
+        return {
+            "id": scope, "scope": scope, "width": 640, "height": 480,
+            "visualText": {
+                "source": "macOSVision", "language": "en", "status": "complete", "truncated": False,
+                "lines": lines,
+            },
+        }
+
+    count = 32 if variation == "utf16" else 63
+    block = "🔷" * 127 if variation == "utf16" else "Item"
+    rows = [line(f"{block}{i:02}", 10 + (i % 7) * 86, 10 + (i // 7) * 42) for i in range(count)]
+    if variation == "utf16":
+        rows[0] = rows[1]
+    else:
+        rows.insert(0, line("Monthly freight summary", 100, 140))
+    primary = frame("surface", rows)
+    extra = [line("Apply", 100, 140)]
+    if variation == "utf16":
+        extra.append(line("🔵" * 126, 100, 200))
+    else:
+        extra.append(line("Later", 100, 200))
+    peer = frame("neighbor", extra)
+    document = _wrapped_static_document(native_read, primary, "changed" if variation == "changed" else "wrapped")
+    capture, = document.parts[0].values[0].captures
+    members = []
+    pieces = (("A", (0, 0, 640, 480)), ("B", (660, 0, 640, 480)))
+    canvas = CanvasText()
+    for key, box in pieces:
+        source = primary if key == "A" else peer
+        members.append({
+            **capture, "target": {"surface": source["scope"], "capture": source["id"]},
+            "window": key, "capture": source,
+        })
+        with Image.new("RGBA", box[2:], "white") as pixels:
+            canvas.draw(SimpleNamespace(box=box, scope_confirmed=True), source, pixels)
+    if variation == "covered":
+        with Image.new("RGBA", (640, 480), "white") as pixels:
+            canvas.draw(SimpleNamespace(box=pieces[1][1], scope_confirmed=True), {}, pixels)
+    metadata = {"id": "joined", "scope": "ui:surface", **canvas.metadata()}
+    header = ImageHeader("composite", (0, 1), True, tuple(members), metadata, pieces)
+    view = DisplayDocument((DisplayText("image_header", (header,)), *document.parts[1:]))
+    output = BytesIO()
+    Image.new("RGB", (1300, 480), "white").save(output, format="PNG")
+    index = build_visual_index(output.getvalue(), document=view, metadata=metadata, overflow=canvas.overflow)
+    labels = [entry.label for entry in index.elements]
+    assert ("Apply" in labels) is (variation in {"visible", "utf16"})
+    assert "Later" not in labels and "🔵" * 126 not in labels
+    assert len(index.elements) <= 64
+    assert sum(len(label.encode("utf-16-le")) // 2 for label in labels) <= 8192
+    if "Apply" in labels:
+        assert index.elements[-1].rect == (760, 140, 80, 30)
+        assert index.elements[-1].confidence == 0.9

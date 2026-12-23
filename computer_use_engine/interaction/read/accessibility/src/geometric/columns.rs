@@ -37,8 +37,8 @@ pub(crate) struct ColumnProjection {
     pub(crate) rows: Vec<ColumnRow>,
 }
 
-fn select_anchors(analysis: &Alignment) -> Vec<Anchor> {
-    use super::decision::{frontier, residual, Evidence};
+fn select_anchors(analysis: &Alignment, work: &mut super::decision::ChoiceWork) -> Vec<Anchor> {
+    use super::decision::{residual, Evidence};
     let boxes: HashMap<_, _> = analysis.items.iter().map(|i| (i.key, &i.bounds)).collect();
     let available: HashSet<_> = analysis
         .rows
@@ -92,8 +92,7 @@ fn select_anchors(analysis: &Alignment) -> Vec<Anchor> {
     }
     let mut winners = HashMap::new();
     for (&k, choices) in &proposals {
-        let mut best = frontier(choices, &evidence);
-        if let Some(i) = best.next().filter(|_| best.next().is_none()) {
+        if let Some(i) = work.unique(choices, &evidence) {
             winners.insert(k, i);
         }
     }
@@ -314,11 +313,15 @@ fn infer_spans(rows: &mut [ColumnRow], columns: usize, analysis: &Alignment) {
     }
 }
 
-pub(crate) fn project_columns(analysis: &Alignment) -> Option<ColumnProjection> {
+pub(crate) fn project_columns(
+    analysis: &Alignment, projection: Option<&crate::projection::Projection>,
+) -> Option<ColumnProjection> {
     if analysis.rows.len() < 2 {
         return None;
     }
-    let selected = select_anchors(analysis);
+    let mut work = super::decision::ChoiceWork::default();
+    let selected = select_anchors(analysis, &mut work);
+    if let Some(projection) = projection { work.record(projection); }
     if selected.len() < 2 {
         return None;
     }
@@ -501,7 +504,7 @@ fn project_run(
         })
         .collect();
     let projected = analyze(&items)
-        .and_then(|analysis| project_columns(&analysis))
+        .and_then(|analysis| project_columns(&analysis, Some(context.projection)))
         .filter(|columns| columns.rows.iter().map(|row| &row.members).eq(rows.iter().map(|row| &row.children)))
         .or_else(|| columns_from_positions(&rows, &units));
     let Some(projected) = projected else {
@@ -647,22 +650,19 @@ pub(super) fn plan_columns(plan: &mut GeometricPlan, context: &GeometricContext<
         }
         let mut output = Vec::new();
         let mut run = Vec::new();
+        let mut regions = super::regions::RegionRun::default();
         for &child in &parent.children {
             if column_row(plan.block(child).ok_or(GeometryError::MissingBlock(child))?) {
-                if !run.is_empty()
-                    && !plan.same_region(
-                        &run.iter()
-                            .copied()
-                            .chain(std::iter::once(child))
-                            .flat_map(|id| plan.block_sources(id))
-                            .collect::<Vec<_>>(),
-                    )
-                {
+                let sources = plan.block_sources(child);
+                if !regions.extend(&plan.regions, &sources) && !run.is_empty() {
                     flush(owner, &parent, &mut run, &mut output, plan, context)?;
+                    regions.clear();
+                    regions.extend(&plan.regions, &sources);
                 }
                 run.push(child);
             } else {
                 flush(owner, &parent, &mut run, &mut output, plan, context)?;
+                regions.clear();
                 output.push(child);
             }
         }

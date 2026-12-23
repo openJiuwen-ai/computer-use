@@ -57,6 +57,6 @@ namespace ComputerUse.Windows
     internal interface INativeSelectionInsertProvider
     {
         NativeSelectionInsertOffer OfferSelectionInsert(Dictionary<string, object> target, string[] within,
-                                                        Request request);
+                                                        Request request, out bool inheritedWindow);
     }
 }

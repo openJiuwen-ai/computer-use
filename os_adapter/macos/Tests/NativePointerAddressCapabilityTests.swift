@@ -5,6 +5,79 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class NativePointerAddressCapabilityTests: XCTestCase {
+    func testCapturedWheelSamplesAStableLeafRoleOncePerHitAndRetainsTheMissingValueFallback() throws {
+        let host = WindowGeometry.WindowMapping(id: 11, pid: 101, frame: CGRect(x: 0, y: 0, width: 200, height: 100),
+            title: nil, width: 200, height: 100)
+        let window = AXUIElementCreateApplication(101), leaf = AXUIElementCreateApplication(102)
+        let point = CGPoint(x: 80, y: 30)
+        for missing in [false, true] {
+            var query = NativePointerRecipient.Queries()
+            var positioned = false
+            var roles = [Bool](), paths = [Bool]()
+            query.hit = { _, _ in leaf }
+            query.actualPID = { _ in host.pid }
+            query.serviceReads = { deadline in
+                var reads = NativeHostedPointerContent.Reads(deadline: deadline)
+                reads.timeout = { _, _ in .success }
+                reads.children = { _, _, _ in XCTFail("An ordinary control has no hosted search"); return [] }
+                return reads
+            }
+            query.role = { node in
+                XCTAssertTrue(CFEqual(node, leaf))
+                roles.append(positioned)
+                if missing && !positioned && roles.count == 1 { return nil }
+                return positioned ? kAXStaticTextRole : kAXTextFieldRole
+            }
+            query.belongs = { _, _, _ in paths.append(positioned); return true }
+            let wheel = try NativePointerRecipient.resolve(
+                host, nativeWindow: window, element: nil, at: point, using: query,
+                capturedPositionPhase: .beforePositioning, capturedWheel: true)
+            positioned = true
+            let current = try wheel.recheckCapturedPosition(host: host, nativeWindow: window, point: point, kind: .scroll,
+                windowHit: { XCTFail(); return .init(windowServer: .noWindow, accessibility: nil) }, using: query)
+            XCTAssertEqual(current.eventWindow.id, host.id)
+            XCTAssertEqual(roles, missing ? [false, false, true] : [false, true])
+            XCTAssertEqual(paths, [false], "The post-hover static text must not inherit the earlier control role")
+        }
+    }
+
+    func testCapturedWheelKeepsOneRolePerWindowOrGroupWithoutLosingHostQualification() throws {
+        let host = WindowGeometry.WindowMapping(id: 11, pid: 101, frame: CGRect(x: 0, y: 0, width: 200, height: 100),
+            title: nil, width: 200, height: 100)
+        let window = AXUIElementCreateApplication(101), group = AXUIElementCreateApplication(102)
+        for isWindow in [false, true] {
+            let target = isWindow ? window : group
+            var roles = 0, subroles = 0, paths = 0
+            var query = NativePointerRecipient.Queries()
+            query.hit = { _, _ in target }
+            query.actualPID = { _ in host.pid }
+            query.role = { node in
+                XCTAssertTrue(CFEqual(node, target))
+                roles += 1
+                return isWindow ? kAXWindowRole : kAXGroupRole
+            }
+            let readRole = query.role
+            query.belongs = { _, _, _ in paths += 1; return true }
+            query.serviceReads = { deadline in
+                var reads = NativeHostedPointerContent.Reads(deadline: deadline)
+                reads.timeout = { _, _ in .success }
+                reads.attribute = { node, key in
+                    if key == kAXRoleAttribute { return readRole(node) as CFString? }
+                    if key == kAXSubroleAttribute { subroles += 1; return "AXUnknown" as CFString }
+                    return nil
+                }
+                return reads
+            }
+            let wheel = try NativePointerRecipient.resolve(
+                host, nativeWindow: window, element: nil, at: CGPoint(x: 80, y: 30), using: query,
+                capturedPositionPhase: .beforePositioning, capturedWheel: true)
+            XCTAssertEqual(wheel.eventWindow.id, host.id)
+            XCTAssertEqual(roles, 1)
+            XCTAssertEqual(subroles, isWindow ? 0 : 1)
+            XCTAssertEqual(paths, isWindow ? 0 : 1)
+        }
+    }
+
     func testCapturedWheelFindsTheScrollViewportInsideItsOriginalHostingView() throws {
         let frame = CGRect(x: 0, y: 0, width: 200, height: 100), point = CGPoint(x: 140, y: 50)
         let side = CGRect(x: 0, y: 0, width: 60, height: 100)

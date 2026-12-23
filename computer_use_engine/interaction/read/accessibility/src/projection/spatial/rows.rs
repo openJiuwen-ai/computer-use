@@ -82,39 +82,38 @@ fn repeated_rows(projection: &Projection, children: &[NodeId], geometry: &Geomet
     atomic_rows(projection, children, geometry, 2)
 }
 
+pub(super) fn ordered_groups(
+    projection: &Projection, id: NodeId, children: &[NodeId], geometry: &Geometry,
+) -> Result<Vec<Vec<NodeId>>> {
+    if children.len() < 4 { return Ok(Vec::new()); }
+    let parent = projection.display_node(id)?;
+    if !available_region(parent)? || !visible_source_path(projection, id)?
+        || !projection.anchor(id).is_some_and(|anchor| !anchor.in_structure)
+    { return Ok(Vec::new()); }
+    for &child in children {
+        let child = projection.display_node(child)?;
+        if child.scope != parent.scope || !same_blocking(parent, child)? { return Ok(Vec::new()); }
+    }
+    let groups = repeated_rows(projection, children, geometry)?;
+    for group in &groups {
+        let Some(partition) = projection.source_partition(id, group[0]) else { return Ok(Vec::new()); };
+        if group.iter().any(|&child| projection.source_partition(id, child) != Some(partition)) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(groups)
+}
+
 pub(super) fn group_rows(projection: &mut Projection, geometry: &Geometry) -> Result<()> {
     let mut pending: Vec<_> = projection.roots.iter().rev().copied().collect();
     while let Some(id) = pending.pop() {
-        let parent = projection.display_node(id)?;
-        let mut accepted = available_region(parent)? && visible_source_path(projection, id)?
-            && !native_path_matches(projection, id, logical_structure)?;
-        if accepted {
-            for &child in &parent.children {
-                let child = projection.display_node(child)?;
-                if child.scope != parent.scope || !same_blocking(parent, child)? {
-                    accepted = false;
-                    break;
-                }
-            }
-        }
-        let mut groups = if accepted { repeated_rows(projection, &parent.children, geometry)? } else { Vec::new() };
-        if !groups.is_empty() {
-            let mut partitions = HashMap::new();
-            for &child in &parent.children {
-                partitions.insert(child, source_region(projection, id, child)?);
-            }
-            if partitions.values().any(Option::is_none) || groups.iter().any(|group| {
-                group.iter().any(|child| partitions[child] != partitions[&group[0]])
-            }) {
-                groups.clear();
-            }
-        }
+        let groups = ordered_groups(projection, id, &projection.display_node(id)?.children, geometry)?;
         if !groups.is_empty() {
             let mut layout = Vec::new();
             for group in &groups {
                 let members = group.iter().map(|&member| reference(projection, member)).collect::<Result<Vec<_>>>()?;
                 layout.push(Value::Map(vec![
-                    ("kind".to_owned(), Value::Text("row".to_owned())),
+                    ("kind".to_owned(), Value::text("row".to_owned())),
                     ("members".to_owned(), Value::Seq(members)),
                 ]));
             }
@@ -126,7 +125,7 @@ pub(super) fn group_rows(projection: &mut Projection, geometry: &Geometry) -> Re
                 for &member in &group {
                     let node = projection.display_node(member)?;
                     if matches!(role(&node.fields), "staticText" | "heading") {
-                        captions.push(Value::Text(node.reference.clone()));
+                        captions.push(Value::text(node.reference.clone()));
                     }
                 }
                 for member in group {

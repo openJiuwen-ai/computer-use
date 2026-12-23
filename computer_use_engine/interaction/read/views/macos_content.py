@@ -28,9 +28,9 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.operations import current_operation_budget
 from computer_use.session.surface_content import transient_content
 
+from .preparation import PreparedWindowSource
 from .publication import publish
 from .related import original_lifecycle
-from .source import WindowSource
 from .window_parts import _SELECTED_ITEM_GAP, _gap_line
 
 
@@ -76,15 +76,14 @@ async def capture_selected_item(member, ui, item, target):
     part = await member(
         ui, item, "tree", max_nodes=4, max_depth=1, component_budget_ms=500,
         fields=[
-            "AXRole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXURL", "AXSelected", "AXExpanded",
+            "AXRole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXURL",
+            "AXSelected", "AXExpanded", "AXDisclosing",
         ],
         detail=target,
     )
     if part.tree is None or not part.snapshots_numbered or captured_metadata(part.tree).roots != (target.node,):
         return None
-    node = captured_node(part.tree, target.node, "states")
-    states = field(node, "states")
-    if node is None or field(states, "selected") is not True or field(states, "expanded") == "expanded":
+    if not part.tree.capture.selected_item_only(target.node):
         return None
     part.gaps += (_SELECTED_ITEM_GAP,)
     return part
@@ -256,7 +255,7 @@ async def reconcile_close(controller, related, directory, error):
     )
 
 
-class MacWindowSource(WindowSource):
+class MacWindowSource(PreparedWindowSource):
     foreground_read_warning = "macOS reads stay in the background. Use app.reopen() if the running app needs a window."
     capture_omitted = staticmethod(capture_omitted)
     reconcile_close = staticmethod(reconcile_close)
@@ -296,7 +295,7 @@ class MacWindowSource(WindowSource):
 
     @staticmethod
     def member_options(controller, ui, request, item, member_view, recollecting):
-        if not request.explicit_read or request.related is not None or not item["nativeWindow"]:
+        if not request.explicit_read or not item["nativeWindow"]:
             return {}
         return {
             "settle_result_rows": (
@@ -310,7 +309,16 @@ class MacWindowSource(WindowSource):
             ),
             "window_visibility": (
                 window_anchor(ui) == item["window"]
-                and member_view in ("both", "image")
+                # A covered document may initially publish only its host. The
+                # driver checks the exact window and an existing grant. A tree
+                # request still delivers no image or visual references.
+                and (
+                    member_view in ("both", "image")
+                    or (
+                        member_view == "tree" and request.explicit_window
+                        and item["node"] is not None and not recollecting
+                    )
+                )
                 and "nativeWindowReadVisibility" in controller.port.connection.capabilities
             ),
         }

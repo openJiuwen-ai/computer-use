@@ -16,6 +16,7 @@ fn get<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
 
 fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
     let actions = seq(get(fields, "actions"));
+    let commands = crate::facts::provider::CommandContext::new(actions);
     let role = get(fields, "role").and_then(Value::as_str).unwrap_or_default();
     let selectable = truthy(get(fields, "selectable"));
     let pressable = truthy(get(fields, "pressable"));
@@ -25,15 +26,14 @@ fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
         "popUpButton" | "comboBox" | "textField" | "textArea" | "row") || pressable
         || truthy(get(fields, "_factBacked")) && click;
     let menu = matches!(role, "menuItem" | "menuBarItem");
-    let invoke = actions.iter().any(|item| field(item, "kind").or_else(|| field(item, "name")) == Some("invoke"));
     actions.iter().filter_map(|action| {
         let name = field(action, "name")?;
         let kind = field(action, "kind").unwrap_or(name);
         let primary = match kind {
-            "invoke" if !selectable => if capabilities.is_some() { click } else { ordinary || menu },
+            "invoke" if !selectable && !commands.separate_invoke(action) => {
+                if capabilities.is_some() { click } else { ordinary || menu }
+            }
             "select" if !selectable => capabilities.is_none() && menu,
-            "show_menu" if !selectable && pressable && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
-                (capabilities.is_none() || click) && !invoke,
             "expand" | "collapse" => truthy(get(fields, "expandable")) && capabilities.is_none(),
             _ => false,
         };
@@ -262,12 +262,23 @@ fn details(output: &mut Vec<String>, row: &Declaration) -> Result<()> {
 fn supporting(row: &Declaration) -> Result<String> {
     let action = &row.action;
     let key = field(action, "key");
-    let title = if let Some(key) = key {
-        crate::render::quoted(key)
-    } else {
-        format!("{} (no callable name)", field(action, "kind").unwrap_or_default())
-    };
-    let mut fields = vec![title, availability(action).to_owned()];
+    let description = field(action, "description");
+    let label = field(action, "label");
+    let kind = field(action, "kind").unwrap_or_default();
+    let friendly = match kind { "show_menu" => "Show menu", "scroll_into_view" => "Scroll into view", _ => kind };
+    let title = [description, label, key].into_iter().flatten().find(|item| !item.is_empty()).unwrap_or(friendly);
+    let mut fields = vec![format_field(title)];
+    let mut represented = HashSet::from([title]);
+    if let Some(key) = key {
+        if key != title { fields[0].push_str(&format!(" [name: {}]", plain(&text(key))?)); }
+        represented.insert(key);
+    } else { fields[0].push_str(" (no callable name)"); }
+    for (name, value) in [("Description", description), ("Label", label)] {
+        if let Some(value) = value.filter(|value| represented.insert(value)) {
+            fields.push(format!("{name}: {}", format_field(value)));
+        }
+    }
+    fields.push(availability(action).to_owned());
     details(&mut fields, row)?;
     let references = reference_set(row.refs.iter().map(String::as_str))?;
     Ok(format!("Supporting actions [elements {references}]: {}", fields.join("; ")))
@@ -351,7 +362,7 @@ impl ActionAccounting {
             let catalogue = seq(native.get("actions"));
             let keys = crate::action_keys::aliases(catalogue);
             for (index, action) in catalogue.iter().enumerate() {
-                let key = field(action, "key");
+                let key = field(action, "key").or_else(|| field(action, "reported_key"));
                 let kind = field(action, "kind").unwrap_or_default();
                 let supports = (matches!(kind, "show_menu" | "scroll_into_view") || deferred.contains(&(*id, index)))
                     && key.is_none_or(|key| secondary.contains(&(key, kind)));

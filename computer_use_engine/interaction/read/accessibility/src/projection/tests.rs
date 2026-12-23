@@ -3,7 +3,7 @@
 use super::*;
 
 fn value(text: &str) -> Value {
-    Value::Text(text.to_owned())
+    Value::text(text.to_owned())
 }
 
 fn node(reference: &str, role: &str, children: Vec<Value>, attributes: &[(&str, Value)]) -> Value {
@@ -100,10 +100,50 @@ fn exact_description_promotion_and_transitive_source_destinations() {
     result.finalize_folds().unwrap();
     assert_eq!(result.folded_into, [(NodeId(2), NodeId(0)), (NodeId(1), NodeId(0))]);
     assert_eq!(result.node(NodeId(0)).unwrap().source_refs, [NodeId(0), NodeId(1), NodeId(2)]);
-    assert_eq!(
-        result.resolved_elisions,
-        [(NodeId(1), vec![NodeId(0)]), (NodeId(2), vec![NodeId(0)])]
-    );
+    assert_eq!(result.elisions.len(), 2);
+    assert_eq!(result.resolved_elision(NodeId(1)), Some([NodeId(0)].as_slice()));
+    assert_eq!(result.resolved_elision(NodeId(2)), Some([NodeId(0)].as_slice()));
+    assert_eq!(result.resolved_elision(NodeId(0)), None);
+}
+
+#[test]
+fn adopting_a_single_long_title_keeps_one_utf8_source_for_every_numbering() {
+    let title = "标题🗂\n".repeat(1024);
+    let label = node("1", "staticText", vec![], &[("name", value(&title))]);
+    let root = node("0", "button", vec![label], &[]);
+    let mut p = Projection::prepare(&root, &aliases(&["0", "1"]), ProjectionOptions::default()).unwrap();
+    let source = p.node(NodeId(1)).unwrap();
+    let parts = source.text_sources.clone();
+    assert_eq!(parts.len(), 1);
+    let original = parts[0].text.as_str().unwrap();
+    for _ in 0..2 {
+        p.adopt(NodeId(0), &parts, "name", " ", false).unwrap();
+        let adopted = p.node(NodeId(0)).unwrap().field("name").unwrap().as_str().unwrap();
+        assert_eq!(adopted, title);
+        assert!(std::ptr::eq(original, adopted), "one source must not be joined into a fresh allocation");
+    }
+}
+
+#[test]
+fn elision_index_retains_order_deduplicates_rechecks_and_rejects_cycles() {
+    let children = ["1", "2", "3", "4"].map(|id| node(id, "group", vec![], &[])).to_vec();
+    let root = node("0", "window", children, &[]);
+    let mut p = Projection::prepare(&root, &aliases(&["0", "1", "2", "3", "4"]), ProjectionOptions::default()).unwrap();
+    let splice = |p: &mut Projection, source, targets: &[usize]| {
+        p.elide(NodeId(source), ElisionKind::Splice, targets.iter().copied().map(NodeId).collect(),
+            "test", "layout", None).unwrap();
+    };
+    splice(&mut p, 1, &[2, 3, 4]);
+    splice(&mut p, 2, &[4, 3, 3]);
+    p.finalize_folds().unwrap();
+    assert_eq!(p.resolved_elision(NodeId(1)), Some([NodeId(4), NodeId(3)].as_slice()));
+    splice(&mut p, 2, &[]);
+    p.finalize_folds().unwrap();
+    assert_eq!(p.elisions.len(), 2);
+    assert_eq!(p.resolved_elision(NodeId(1)), Some([NodeId(3), NodeId(4)].as_slice()));
+    assert_eq!(p.resolved_elision(NodeId(2)), Some([].as_slice()));
+    splice(&mut p, 2, &[1]);
+    assert_eq!(p.finalize_folds(), Err(ProjectionError::Invalid("projection elision contains a cycle")));
 }
 
 #[test]
@@ -211,6 +251,8 @@ fn traces_whole_and_node_local_rules_in_first_invocation_order() {
     assert!(active.is_empty());
     assert!(projection.stages.iter().all(|stage| calls[stage.name] == stage.calls));
     assert_eq!(projection.stages[0].name, "share_empty_descriptions");
+    let position = |name| projection.stages.iter().position(|stage| stage.name == name).unwrap();
+    assert!(position("protect_spatial_regions") < position("associate_labels"));
     let promoted = projection.stages.iter().find(|stage| stage.name == "promote_description").unwrap();
     assert_eq!(promoted.calls, 2);
     assert_eq!(promoted.changes, 0);

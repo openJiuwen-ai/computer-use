@@ -18,7 +18,7 @@ import ApplicationServices
     }
 
     static func current(
-        pid: pid_t, localDocument: AXUIElement? = nil,
+        pid: pid_t, localDocument: AXUIElement? = nil, addressedWindow: AXUIElement? = nil,
         rows: () -> [[String: Any]]? = {
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         }, query: NativeMenuSurfaces.Query = .init(),
@@ -32,6 +32,15 @@ import ApplicationServices
             let raw = row[kCGWindowBounds as String] as? NSDictionary,
             let frame = CGRect(dictionaryRepresentation: raw), !frame.isEmpty
         else { return nil }
+
+        // A window-scoped navigation key can address the physical popup
+        // itself. List popups can retain AXFocusedWindow on their opener.
+        // Do not infer an owner or redirect sibling/element commands.
+        if let window = addressedWindow, query.nativeID(window) == id, query.role(window) == kAXWindowRole,
+            let lists = query.children(window)?.filter({ query.role($0) == kAXListRole }),
+            lists.count == 1, let list = lists.first, query.nativeID(list) == id, let process = process(pid) {
+            return Proof(process: process, document: window, menu: list, popup: id)
+        }
 
         let root = query.application(pid)
         query.configure(root)
