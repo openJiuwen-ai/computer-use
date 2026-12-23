@@ -68,7 +68,6 @@ computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use.skills" = ["compile-app/SKILL.md"]
 "computer_use_agent.cli" = ["config.example.yaml", "panel/*.swift", "panel/JiuwenCUA.png"]
-"computer_use_agent.live" = ["Browser.swift", "cars.html", "studio.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

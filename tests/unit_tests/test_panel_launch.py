@@ -4,7 +4,9 @@
 import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +16,18 @@ import pytest
 from computer_use_agent.cli import live
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="macOS panel uses POSIX pipes")
+
+
+@pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="Finder launcher uses zsh")
+def test_double_click_invokes_panel_without_a_task(tmp_path):
+    launcher = Path(__file__).resolve().parents[2] / "Jiuwen CUA Live.command"
+    script = tmp_path / launcher.name
+    shutil.copy(launcher, script)
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to("/bin/echo")
+    result = subprocess.run([script], check=True, capture_output=True, text=True)
+    assert result.stdout.strip() == "-m computer_use_agent.cli.live"
 
 
 @pytest.mark.parametrize("launch_failed", [False, True])
@@ -43,7 +57,6 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
             if launch_failed:
                 return 1
             with incoming.open("rb", buffering=0) as status, outgoing.open("wb", buffering=0) as events:
-                commands.append(json.loads(status.readline())["busy"])
                 events.write(b'{"type":"text","text":"hello"}\n')
                 commands.append(json.loads(status.readline())["busy"])
                 commands.append(json.loads(status.readline())["text"])
@@ -66,12 +79,12 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     agent.stream = stream
-    run = asyncio.wait_for(live.panel(agent, None), timeout=4)
+    run = asyncio.wait_for(live.panel(agent), timeout=4)
     if launch_failed:
         with pytest.raises(RuntimeError, match="悬浮窗"):
             asyncio.run(run)
     else:
         asyncio.run(run)
-        assert commands == [False, True, "received"]
+        assert commands == [True, "received"]
     assert agent.toolkit.on_event is original
     assert not folders[0].exists()

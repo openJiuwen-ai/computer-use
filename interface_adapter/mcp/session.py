@@ -8,6 +8,7 @@ import logging
 import os
 import socket
 import sys
+from contextvars import ContextVar
 from copy import deepcopy
 
 from computer_use.native import driver_exec
@@ -33,6 +34,7 @@ CLEANUP_TIMEOUT_SECONDS = 5
 RESET_NOTICE = "Execution session cleared. Python variables and handles cleared."
 
 _LOG = logging.getLogger(__name__)
+clear_tree_baselines = ContextVar("computer_use_clear_tree_baselines", default=False)
 
 
 def execution_error(message):
@@ -428,6 +430,7 @@ class ExecutionSession:
                     dict(
                         code=code,
                         executionId=id_,
+                        **({"clearBaselines": True} if clear_tree_baselines.get() else {}),
                         **({"activityScope": activity_scope} if activity_scope is not None else {}),
                     ),
                 )

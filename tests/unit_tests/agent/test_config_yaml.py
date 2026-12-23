@@ -37,7 +37,7 @@ def test_both_entries_prefer_yaml_without_shadowing_existing_json(default_file):
     legacy = default_file.with_suffix(".json")
     legacy.parent.mkdir(parents=True)
     legacy.write_text('{"model":"existing"}', encoding="utf-8")
-    args = SimpleNamespace(desktop=True, config=None)
+    args = SimpleNamespace(config=None)
     assert asyncio.run(main(["--init-config"])) == 0
     assert not default_file.exists()
     assert load()["model"] == settings_for(args)["model"] == "existing"

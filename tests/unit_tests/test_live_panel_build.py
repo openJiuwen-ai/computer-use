@@ -129,6 +129,9 @@ def test_panel_entry_and_sources_are_in_packaging_metadata():
     assert "recursive-include computer_use_agent/cli/panel *.swift" in manifest
     assert "include computer_use_agent/cli/panel/JiuwenCUA.png" in manifest
 
-    files = project["tool"]["setuptools"]["package-data"]["computer_use_agent.live"]
-    assert {"Browser.swift", "cars.html", "studio.html"}.issubset(files)
+    assert "computer_use_agent.live" not in project["tool"]["setuptools"]["package-data"]
+    assert "computer_use_agent/live" not in manifest
+    for fixture in ("Browser.swift", "cars.html", "studio.html"):
+        assert (root / "tests/manual/live" / fixture).is_file()
+        assert not (root / "computer_use_agent/live" / fixture).exists()
     assert "live" in project["project"]["optional-dependencies"]

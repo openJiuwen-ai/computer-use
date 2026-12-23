@@ -70,6 +70,7 @@ _SUMMARY_KEYS = (
     "Display is",
     "显示为",
 )
+_BASELINE_TREE = re.compile(r"^Tree: (?:full|diff)\b", re.MULTILINE)
 
 
 def _digest(text):
@@ -131,7 +132,12 @@ def remember_route(message, data):
     content = data.get("content")
     if isinstance(content, str) and message.content == content:
         # Cutting the JSON prefix would drop receipts and any user stop.
-        message.metadata[_HISTORY] = {"digest": _digest(content), "observations": []}
+        selection = route.get("selection") or {}
+        executions = (route.get("outcome") or {}).get("executions") or ()
+        # Keep a write and the following verification on the same baseline.
+        # If the routed reply disappears, the next public read must stand alone.
+        observed = selection.get("kind") == "gui" or any(item.get("observation") for item in executions)
+        message.metadata[_HISTORY] = {"digest": _digest(content), "observations": [], "routed": observed}
 
 
 def _tree_contexts(blocks, metadata, positions):
@@ -164,7 +170,7 @@ def _prefixed_trees(body, terminal):
             yield start, end
 
 
-def remember_observations(message, result, *, stopped=False):
+def remember_observations(message, result, *, stopped=False, display_blocks=None):
     # A later operation can fail after a complete observation was delivered.
     # Register its separate tree blocks without discarding errors or receipts.
     if message is None or not isinstance(message.content, str):
@@ -175,7 +181,10 @@ def remember_observations(message, result, *, stopped=False):
         # Empty and image-only replies, or a reset with an expanded recovery
         # notice, can carry progress without any separable text blocks.
         message.metadata[_HISTORY] = history
-    blocks = result.get("content", ())
+    # Authenticate producer marks on the original content. Record offsets in
+    # the compact text that the model actually saw, with identical block order.
+    original = result.get("content", ())
+    blocks = original if display_blocks is None else display_blocks
     if any(block["type"] not in ("text", "image") for block in blocks):
         return
     text = "\n\n".join(block["text"] for block in blocks if block["type"] == "text")
@@ -186,8 +195,8 @@ def remember_observations(message, result, *, stopped=False):
         return
     observations, offset = history["observations"], len(message.content) - len(content)
     marks = metadata.get("observationBlocks")
-    positions = observation_marks(blocks, marks)
-    contexts = _tree_contexts(blocks, metadata, positions)
+    positions = observation_marks(original, marks)
+    contexts = _tree_contexts(original, metadata, positions)
     for index, block in enumerate(blocks):
         if block["type"] == "text":
             body = block["text"]
@@ -238,6 +247,26 @@ def _observation_history(message):
             history = {**history, "contexts": restored}
         return history
     return None
+
+
+def tree_evidence(messages):
+    """Identify the full trees and changes still present in the model's history."""
+    for message in messages:
+        history = _observation_history(message)
+        if history is None:
+            continue
+        if history.get("routed"):
+            yield message.tool_call_id, history["digest"]
+        for start, end, digest in history["observations"]:
+            context = history.get("contexts", {}).get(start)
+            if context and context["mode"] in ("full", "diff"):
+                yield context["id"]
+            elif digest is not None:
+                # An identical full tree retained in a later reply can replace this one.
+                yield digest
+            elif _BASELINE_TREE.search(message.content, start, end):
+                # The same change can recur in different steps of a sequence.
+                yield message.tool_call_id, _digest(message.content[start:end])
 
 
 def _replace_observations(message, original, by_start, *, gaps=(), retain_replaced=False):

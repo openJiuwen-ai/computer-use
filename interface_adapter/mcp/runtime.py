@@ -1614,6 +1614,8 @@ class Runtime:
             try:
                 if run["cancellation"].cancelled.is_set():
                     raise _ExecutionCancelled()
+                if message.get("clearBaselines") is True:
+                    self.presenter.invalidate()
                 compiled = compile(
                     code + "\n",
                     "computer-use-agent.py",

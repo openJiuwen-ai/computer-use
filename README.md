@@ -146,23 +146,24 @@ The panel and CLI share `~/.computer-use/agent/config.yaml`. Set the model name 
 Initialization preserves an existing `config.json`. Both entry points prefer `config.yaml` and read JSON only when the YAML file is absent.
 
 ```zsh
-uv run --no-sync jiuwen-cua --desktop
-uv run --no-sync jiuwen-cua --case studio --text '预览作品'
+uv run --no-sync jiuwen-cua
 ```
+
+You can also double-click `Jiuwen CUA Live.command` in the checkout. The panel waits for you to type or dictate a task. To run one task directly on your desktop without opening the panel, use `jiuwen-cua --text 'Open Tencent Meeting'`.
 
 The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
 
-**Continuous voice** (连续语音) is enabled by default. Recording starts only when you click the microphone. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
+**Continuous voice** starts when you click the microphone. Opening the panel leaves the microphone off. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
 
-- Click ↑ or press `⌘ Return` to finish and send the current phrase immediately. Click ✓ to turn off the microphone and keep the draft. For one-shot dictation, disable 连续语音 before clicking the microphone. Click ✓ to review or ↑ to send and stop recording.
-- Esc, the stop button and editing the input stop dictation and request cancellation. Check the window before correcting a task because dispatched actions can take effect.
+- The send arrow appears when you type or start dictation. Click ↑ or press `⌘ Return` to finish and send the current phrase. Click 关麦 to turn off the microphone and keep the draft while a task continues. Sending a phrase manually keeps the microphone on.
+- The stop button appears during a task and leaves the microphone state unchanged. Press Esc in the panel to cancel both dictation and the task. Editing the input also stops dictation and requests cancellation. Check the window before correcting a task because dispatched actions can take effect.
+- After a task ends, use the More menu (…) to copy the reply or clear the current display.
 - Failed recognition does not send a command. At the 60-second limit for one utterance, recording stops and visible text remains available for review.
 
 **Launch options**
 
-- `--desktop` uses the standard cross-application desktop tools, script execution and configured permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input.
-- `--case studio` opens the poster demo. The default car catalogue downloads and verifies [Vega vehicle data](https://github.com/vega/vega-datasets/blob/main/data/cars.json) on first use. `--window APP TITLE` binds one visible window. Both restricted modes use local MCP with global input disabled and accept only unique, observed button names.
-- `--text` runs one task without opening the panel. You can also run `./"Jiuwen CUA Live.command" --desktop`. Use `computer-use-agent` for the general Windows and Linux CLI.
+- Both the panel and `--text` can run scripts and work across applications within your Agent configuration and system permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input. SDK calls such as `app.read(window=ref)` can still target a specific window.
+- On Windows and Linux, use the `computer-use-agent` CLI.
 - Use `--config` with either entry point to select a `.yaml`, `.yml`, or `.json` file. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
 Raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
