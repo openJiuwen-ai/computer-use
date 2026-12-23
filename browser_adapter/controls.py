@@ -8,6 +8,7 @@ import asyncio
 from time import monotonic
 
 from .backends.cdp.pixels import click
+from .disclosure import DISCLOSURE, wait_for_disclosure
 from .protocols import Attempt, Rejected
 
 # Use one predicate for reads and writes, whether the model selected a locator
@@ -90,12 +91,14 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
             return {reason:"unsupported_key_entry"};
         if (el.value !== "") return {reason:"input_changed"};
     }
+    const disclosure = kind === "click" ? (inspectDisclosure)(el) : null;
+    if (stage === "readiness") return {disclosure};
     if (stage === "prepare") {
         const before = kind === "click" && el.getBoundingClientRect();
         el.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
         if (!before) return {quantity};
         const after = el.getBoundingClientRect();
-        return {moved: before.top !== after.top || before.left !== after.left};
+        return {disclosure, moved: before.top !== after.top || before.left !== after.left};
     }
     const viewport = window.visualViewport;
     if (!viewport || viewport.scale !== 1 || viewport.offsetLeft || viewport.offsetTop)
@@ -156,8 +159,8 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
         }
         if (el.getRootNode().activeElement !== el) return {reason:"focus_changed"};
     }
-    return {x,y,editor,quantity,focused:document.hasFocus()};
-}""".replace("isProtectedField", IS_PROTECTED_FIELD)
+    return {x,y,editor,quantity,disclosure,focused:document.hasFocus()};
+}""".replace("isProtectedField", IS_PROTECTED_FIELD).replace("inspectDisclosure", DISCLOSURE)
 
 
 async def _inspect(tab, object_id, action, stage, prefix=None):
@@ -311,9 +314,25 @@ async def interact_node(tab, action: dict, attempt: Attempt, backend_node_id: in
             return data
         _check_prepare(attempt)
         prepared = await _inspect(tab, object_id, action, "prepare")
+        initial = prepared.get("disclosure")
+        if initial:
+            key = (frame["loaderId"], backend_node_id)
+
+            async def probe():
+                _check_prepare(attempt)
+                return (await _inspect(tab, object_id, action, "readiness"))["disclosure"]
+
+            await wait_for_disclosure(tab, object_id, key, initial, attempt, probe)
         point = await _input_point(tab, object_id, action, attempt, verify, prepared.get("moved"))
         if kind == "click":
-            await click(tab, point["x"], point["y"], attempt)
+            final = point.get("disclosure")
+            if (initial or {}).get("state") != (final or {}).get("state"):
+                raise Rejected("target_changed")
+            try:
+                await click(tab, point["x"], point["y"], attempt)
+            finally:
+                if initial and attempt.dispatch != "notDispatched":
+                    tab.last_disclosure = (key, initial["state"])
         else:
             if prepared["quantity"] != point["quantity"]:
                 raise Rejected("input_changed")

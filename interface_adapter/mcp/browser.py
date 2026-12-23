@@ -59,7 +59,9 @@ snapshots. "normal" does not establish a light theme. If unsure, report what cha
 [last-canvas-input] helps identify the previously clicked
 canvas on the same document. The within token changes on each snapshot. Check the outputs next to that
 canvas before proceeding. Never try other regions to confirm a completed write.
-On no_progress, stop repeating observations and return verified results and unresolved items to the user.
+On page_not_ready with notDispatched, check a fresh snapshot before requesting the still-needed action.
+A dispatched click is not proof of expansion. Verify the panel contents. Do not click an unchanged control again.
+On no_progress, stop repeating that action and return verified results and unresolved items to the user.
 Check results before proceeding. Never replay possible, partial, unknown or dispatched writes. Stop on cancellation
 or a lost session. Ask the user to handle verification or sign-in in the same window. Do not enter secrets,
 solve challenges, approve permissions, or pay. Require confirmation before irreversible actions."""

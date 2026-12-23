@@ -68,6 +68,7 @@ class BoundPage:
         self.session = session
         self.target_id = target_id
         self.refs = AXRefs()
+        self.last_disclosure = None
 
     @classmethod
     async def bind(cls, page: Page) -> BoundPage:
