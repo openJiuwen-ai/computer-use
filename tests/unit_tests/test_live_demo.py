@@ -39,7 +39,8 @@ def test_panel_only_accepts_complete_commands():
         reader.feed_data(b'null\n{"type":"text","text":" first "}\n{"type":"stop"}\n{"type":"text","text":"last"}')
         reader.feed_eof()
         session = Mock()
-        await live.read_commands(reader, session)
+        async for command in live._commands(reader):
+            await live._normal_command(session, command)
         assert [c.args[0] for c in session.submit.call_args_list] == ["first", None]
 
     asyncio.run(run())

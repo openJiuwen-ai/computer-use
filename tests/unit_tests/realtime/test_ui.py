@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from computer_use_agent.cli import live
 from computer_use_agent.cli import realtime_ui as ui
 
 
@@ -190,14 +191,12 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
         yield b'{"type":"text","text":"ordinary mode"}\n'
         yield b'{"action":"start"}'
 
-    asyncio.run(ui.serve(incoming(), events.append))
+    asyncio.run(live.serve(incoming(), events.append))
     assert [json.loads(e) for e in events] == [{"type": "config", "configured": True}]
 
 
 def test_explicit_realtime_mode_shares_the_launcher_but_never_loads_normal_settings(monkeypatch):
     from contextlib import asynccontextmanager
-
-    from computer_use_agent.cli import live
 
     calls = []
 

@@ -5,6 +5,8 @@ import asyncio
 import json
 import os
 import stat
+from argparse import Namespace
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -75,7 +77,15 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     agent.stream = stream
-    run = asyncio.wait_for(live._serve_media() if realtime else live.panel(agent, None), timeout=4)
+
+    @asynccontextmanager
+    async def create(*args, **kwargs):
+        yield agent
+
+    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
+    args = Namespace(window=None, desktop=True, text=None)
+    run = asyncio.wait_for(live._serve_media() if realtime else live.launch(args, {}), timeout=4)
     if launch_failed:
         with pytest.raises(RuntimeError, match="悬浮窗"):
             asyncio.run(run)

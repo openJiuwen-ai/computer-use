@@ -4,8 +4,6 @@
 
 import asyncio
 import base64
-import json
-import os
 from collections import Counter
 from contextlib import suppress
 
@@ -81,6 +79,10 @@ class Panel:
         self.metrics = None
         self.control = None
 
+    @property
+    def busy(self):
+        return self.job is not None and not self.job.done()
+
     def _finish(self, kind, **fields):
         self.queue = None
         self.send(dict(type=kind, id=self.token, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields))
@@ -144,16 +146,15 @@ class Panel:
 
     async def receive(self, event):
         action = event["action"]
-        busy = self.job is not None and not self.job.done()
         if action == "start":
-            if busy:
+            if self.busy:
                 self.send({"type": "error", "id": event["id"], "text": "请等待上一项任务结束。"})
                 return
             self.token = event["id"]
             self.metrics = RealtimeMetrics()
             self.queue = asyncio.Queue(60) if event["kind"] == "voice" else None
             self.job = asyncio.create_task(self._run(event, self.queue))
-        elif action == "list" and not busy:
+        elif action == "list" and not self.busy:
             app = event.get("app", "")
             try:
                 items = await asyncio.to_thread(catalogue, app)
@@ -161,7 +162,7 @@ class Panel:
                 self.send({"type": "list", "app": app, "items": [], "text": "读取失败，请检查桌面驱动和辅助功能权限。"})
             else:
                 self.send({"type": "list", "app": app, "items": items})
-        elif busy and event.get("id") == self.token:
+        elif self.busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()
             elif action.startswith("speech_") and self.control is not None:
@@ -176,25 +177,5 @@ class Panel:
                     self.queue = None
 
     async def close(self):
-        if self.job is not None and not self.job.done():
+        if self.busy:
             await self._cancel()
-
-
-async def serve(reader, write):
-    """Use the same private panel pipes and Launch Services bundle as local dictation."""
-
-    def send(event):
-        write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
-
-    bridge = Panel(send)
-    configured = all(os.environ.get(k, "").strip() for k in ("DASHSCOPE_WORKSPACE_ID", "DASHSCOPE_API_KEY"))
-    send({"type": "config", "configured": configured})
-    try:
-        async for line in reader:
-            if not line.endswith(b"\n"):
-                break
-            event = json.loads(line)
-            if configured and isinstance(event, dict) and "action" in event:
-                await bridge.receive(event)
-    finally:
-        await bridge.close()

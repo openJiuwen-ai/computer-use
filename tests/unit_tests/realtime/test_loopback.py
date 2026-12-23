@@ -62,7 +62,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
     import pytest
 
     pytest.importorskip("openjiuwen")
-    from computer_use_agent.cli import realtime_ui
+    from computer_use_agent.cli import live
 
     connect = client.connect
     pcm = base64.b64encode(bytes(3200)).decode("ascii")
@@ -126,7 +126,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
                     reader.feed_eof()
 
             send("start", kind="voice", execute=True)
-            await asyncio.wait_for(realtime_ui.serve(reader, receive), 30)
+            await asyncio.wait_for(live.serve(reader, receive), 30)
             assert events[-1].get("outcome") == "needs_input", events
             assert events[-1]["text"] == "Which window?"
             assert events[-1]["calls"] == 1 and len(receipts) == 1
