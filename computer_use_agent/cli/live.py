@@ -4,31 +4,32 @@
 import argparse
 import asyncio
 import json
-import logging
 import os
 import sys
-from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, aclosing, asynccontextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from computer_use_native_tools.console import report
+
 from computer_use_agent.cli.config import build, load
 from computer_use_agent.cli.panel_build import panel_executable
-from computer_use_agent.live.lab import browser, child_environment
-from computer_use_agent.live.scope import WindowScope
 
-EXAMPLES = {
-    "cars": "找出日本产的四缸车，按马力从高到低排序，打开第一辆的详情。",
-    "studio": "改成露天影展，配色用午夜蓝，标题居中加粗，天空选星芒，再预览作品。",
-}
 _RECOVERY = {
+    "stale_view": "原目标已失效，正在核对窗口和控件。",
     "desktop_point": "缺少有效的桌面截图，本次定位未生效。请核对目标窗口。",
     "repeated_cycle": "检测到重复操作，尚未确认页面变化。请核对目标窗口，避免重复提交。",
     "still_frame": "目标窗口画面没有变化，操作结果尚未确认。",
 }
 _STOPPED = "已停止。已派发的操作可能生效，请核对窗口。"
 _UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
+
+
+def child_environment():
+    """Keep model credentials out of the panel launcher."""
+    return {key: os.environ[key] for key in ("HOME", "USER", "TMPDIR", "LANG", "PATH") if key in os.environ}
 
 
 def settings_for(args):
@@ -53,8 +54,6 @@ def settings_for(args):
             "model_request_config": {"temperature": 0, "chat_template_kwargs": {"enable_thinking": False}},
         }
     settings.setdefault("continuous_observation", True)
-    if not args.desktop:
-        settings.update(allow_global_input=False, check_desktop=False, mcp=None, routing={"enabled": False})
     return settings
 
 
@@ -243,7 +242,7 @@ async def _panel_channel():
             raise RuntimeError("悬浮窗已退出")
 
 
-async def panel(agent, case):
+async def panel(agent):
     async with _panel_channel() as (reader, write):
 
         def publish(text, busy):
@@ -254,7 +253,6 @@ async def panel(agent, case):
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
         try:
-            publish("试着说「" + EXAMPLES[case] + "」" if case else "桌面任务 · 请输入或听写指令", False)
             await read_commands(reader, session)
         finally:
             agent.toolkit.on_event = previous
@@ -265,41 +263,20 @@ async def launch(args, settings):
     from computer_use_agent import create_agent
 
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
-    case = None if args.desktop or args.window else args.case
-    scope = WindowScope(*args.window) if args.window else None
-    if case and sys.platform != "darwin":
-        raise RuntimeError("演示窗口需要 macOS")
-    with browser(case) if case else nullcontext(scope) as target:
-        async with create_agent(
-            model, config=config, window_scope=target, completion_timeout=settings.get("model_timeout", 600)
-        ) as agent:
-            if args.text is None:
-                await panel(agent, case)
-            else:
-                result = await Session(agent, lambda *_: None).run(args.text.strip())
-                return result
+    async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
+        if args.text is not None:
+            return await Session(agent, lambda *_: None).run(args.text.strip())
+        await panel(agent)
     return None
-
-
-def _terminal_message(message, *, error=False):
-    """Keep CLI output separate from framework logs, even across repeated invocations."""
-    logger = logging.Logger("jiuwen-cua.cli")
-    logger.addHandler(logging.StreamHandler(sys.stderr if error else sys.stdout))
-    logger.log(logging.ERROR if error else logging.INFO, "%s", message)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Jiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。"
-    )
-    target = parser.add_mutually_exclusive_group()
-    target.add_argument("--case", choices=EXAMPLES, default="cars", help="仅操作演示窗口，默认车谱")
-    target.add_argument("--desktop", action="store_true", help="使用普通 Agent 的桌面工具与配置权限")
-    target.add_argument(
-        "--window", nargs=2, metavar=("APP", "TITLE"), help="只允许点击指定应用窗口中已观察到的唯一按钮"
+        description="Jiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
+        allow_abbrev=False,
     )
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")
-    parser.add_argument("--text", help="执行一条指令后退出，不打开悬浮窗")
+    parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
     args = parser.parse_args(argv)
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
@@ -311,14 +288,14 @@ def main(argv=None):
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = asyncio.run(launch(args, settings))
         if result:
-            _terminal_message(result)
+            report(result)
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        _terminal_message("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", error=True)
+        report("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", stream=sys.stderr)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
-        _terminal_message(error, error=True)
+        report(error, stream=sys.stderr)
         return 1
     return 0
 

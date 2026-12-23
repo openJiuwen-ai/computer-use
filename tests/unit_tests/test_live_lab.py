@@ -3,12 +3,12 @@
 
 import hashlib
 import io
+import plistlib
 import subprocess
 from unittest.mock import Mock
 
 import pytest
-
-from computer_use_agent.live import lab
+from manual.live import lab
 
 
 @pytest.fixture
@@ -34,6 +34,15 @@ def test_webkit_build_does_not_inherit_model_credentials(local_lab):
     assert local_lab
     assert all("QWEN_API_KEY" not in kwargs["env"] for _, kwargs in local_lab)
     assert "--verify" in local_lab[-1][0]
+
+
+def test_webkit_bundle_uses_usecase_identity(local_lab):
+    executable = lab._executable()
+    bundle = executable.parents[2]
+    assert bundle.name == "Use Case.app"
+    info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    assert info["CFBundleName"] == info["CFBundleExecutable"] == executable.name == "Use Case"
+    assert info["CFBundleIdentifier"] == "org.openjiuwen.usecase.browser"
 
 
 def test_failed_fetch_does_not_poison_future_launches(local_lab, monkeypatch):

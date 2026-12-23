@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. 直接使用 CLI
 
-同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.json` 中填写 `model`、`provider`、`api_base`、`api_key`，随后进入对话或执行单次任务：
+同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.yaml` 中填写 `model`、`provider`、`api_base`、`api_key`。如果已有 `config.json` 且没有 `config.yaml`，则继续使用原配置。随后进入对话或执行单次任务：
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent

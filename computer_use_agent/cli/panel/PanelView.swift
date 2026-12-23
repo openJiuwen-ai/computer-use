@@ -41,6 +41,10 @@ struct PanelView: View {
                         colors: [violet.opacity(0.22), .clear], center: .bottomTrailing, startRadius: 0, endRadius: 228)
                 )
             }.overlay { edge.strokeBorder(spectrum.opacity(0.52)) }
+        }.onExitCommand {
+            state.cancel()
+            focus = false
+            releaseFocus()
         }.foregroundStyle(.white).buttonStyle(.plain).tint(accent).environment(\.colorScheme, .dark)
     }
 
@@ -67,6 +71,7 @@ struct PanelView: View {
                     .white.opacity(0.055), in: Capsule())
                 Spacer(minLength: 0)
             }.overlay(DragArea())
+            if state.canManageResult && !state.question.isEmpty { resultMenu }
             Button(action: close) { icon("xmark") }.help("关闭悬浮窗并停止任务").accessibilityLabel("关闭悬浮窗并停止任务")
         }
     }
@@ -77,28 +82,24 @@ struct PanelView: View {
         ).contentShape(Rectangle())
     }
 
+    private var resultMenu: some View {
+        Menu {
+            if !state.reply.isEmpty {
+                Button("复制回复") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(state.reply, forType: .string)
+                }
+            }
+            Button("清除本次显示") { state.clearResult() }
+        } label: {
+            icon("ellipsis")
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多").accessibilityLabel("更多")
+    }
+
     private var result: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(state.question).font(.system(size: 12, weight: .medium)).foregroundStyle(muted).lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer()
-                if state.canManageResult {
-                    if !state.reply.isEmpty {
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(state.reply, forType: .string)
-                        } label: {
-                            icon("doc.on.doc")
-                        }.help("复制回复").accessibilityLabel("复制回复")
-                    }
-                    Button {
-                        state.clearResult()
-                    } label: {
-                        icon("trash")
-                    }.help("清除本次显示").accessibilityLabel("清除本次显示")
-                }
-            }.frame(height: 24)
+            Text(state.question).font(.system(size: 12, weight: .medium)).foregroundStyle(muted).lineLimit(1)
+                .truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -129,8 +130,7 @@ struct PanelView: View {
     }
 
     private var inputField: some View {
-        let listening = state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
-        let prompt = state.phase == .listening ? listening : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
+        let prompt = state.phase == .listening ? "请说出指令…" : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
         return TextField(
             "", text: Binding(get: { state.draft }, set: state.editDraft),
             prompt: Text(prompt).foregroundColor(muted), axis: .vertical
@@ -139,49 +139,46 @@ struct PanelView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 8) {
-            if state.dictating {
-                Label(state.automatic ? "连续语音" : "单次听写", systemImage: "waveform").font(
-                    .system(size: 12, weight: .medium)
-                ).foregroundStyle(accent)
-            } else {
-                Toggle("连续语音", isOn: $state.automatic).toggleStyle(.switch).controlSize(.small).help(
-                    "开启后，点麦克风开始本机听写，停顿后自动发送文字并继续听下一句。")
+        HStack(spacing: 10) {
+            Label(state.dictating ? "连续语音" : "未开麦", systemImage: state.dictating ? "waveform" : "mic.slash")
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(state.dictating ? accent : muted)
+            Spacer(minLength: 0)
+            if state.remotePhase == .executing {
+                Button {
+                    state.interrupt()
+                    focus = false
+                    releaseFocus()
+                } label: {
+                    Label("停止任务", systemImage: "stop.fill").font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.red).padding(.horizontal, 10).frame(height: 34)
+                        .background(.red.opacity(0.10), in: Capsule())
+                }.fixedSize().help("停止当前任务，保持麦克风状态")
             }
-            Spacer()
-            Button {
-                state.cancel()
-                focus = false
-                releaseFocus()
-            } label: {
-                Label(state.dictating && state.remotePhase == .idle ? "取消语音" : "停止并接管", systemImage: "stop.fill").font(
-                    .system(size: 13, weight: .medium)
-                ).foregroundStyle(.red).padding(.horizontal, 10).frame(height: 34).background(
-                    .red.opacity(0.10), in: Capsule())
-            }.keyboardShortcut(.escape, modifiers: []).disabled(!state.busy).fixedSize()
+            if state.phase == .listening || (!state.dictating && state.hasText) {
+                circle("arrow.up", state.dictating ? "立即发送本句" : "发送指令", action: submit)
+                    .keyboardShortcut(.return, modifiers: [.command])
+            }
             if state.dictating {
-                circle("checkmark", "关闭麦克风并保留文字，继续当前任务", enabled: state.automatic || state.phase == .listening) {
-                    state.finishDictation(sendText: false)
-                }
-                circle("arrow.up", "立即发送本句的最终转写", enabled: state.phase == .listening, action: submit).keyboardShortcut(
-                    .return, modifiers: [.command])
+                Button(action: state.closeMicrophone) {
+                    Label("关麦", systemImage: "mic.slash.fill").font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(midnight).padding(.horizontal, 11).frame(height: 34)
+                        .background(accent, in: Capsule())
+                }.fixedSize().help("关闭麦克风，不发送当前草稿")
             } else {
-                circle("mic.fill", state.automatic ? "开始连续语音，停顿后自动发送文字" : "打断当前任务并在本机转写普通话", enabled: true) {
+                circle("mic.fill", "开始连续语音") {
                     focus = false
                     releaseFocus()
                     state.startDictation()
                 }
-                circle("arrow.up", "发送指令", enabled: state.hasText, action: submit).keyboardShortcut(
-                    .return, modifiers: [.command])
             }
-        }
+        }.frame(height: 34)
     }
 
     private func submit() {
         if state.phase == .listening {
             focus = false
             releaseFocus()
-            state.finishDictation(sendText: true)
+            state.sendPhrase()
             return
         }
         guard state.canStart && state.hasText else { return }
@@ -190,34 +187,31 @@ struct PanelView: View {
         state.submit()
     }
 
-    private func circle(_ symbol: String, _ name: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 16, weight: .semibold)).foregroundStyle(
-                enabled ? (symbol == "mic.fill" ? midnight : .white) : muted.opacity(0.52)
-            ).frame(width: 34, height: 34).background {
-                if enabled {
+    private func circle(_ symbol: String, _ name: String, action: @escaping () -> Void) -> some View {
+        let mic = symbol == "mic.fill"
+        return Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(mic ? midnight : .white).frame(width: 34, height: 34)
+                .background {
                     Circle().fill(
                         LinearGradient(
-                            colors: symbol == "mic.fill" ? [accent, .cyan] : [azure, violet], startPoint: .topLeading,
+                            colors: mic ? [accent, .cyan] : [azure, violet], startPoint: .topLeading,
                             endPoint: .bottomTrailing)
-                    ).shadow(color: (symbol == "mic.fill" ? accent : violet).opacity(0.32), radius: 7)
-                } else {
-                    Circle().fill(.white.opacity(0.08))
+                    ).shadow(color: (mic ? accent : violet).opacity(0.32), radius: 7)
                 }
-            }
-        }.disabled(!enabled).help(name).accessibilityLabel(name)
+        }.help(name).accessibilityLabel(name)
     }
 
     private var hint: some View {
         HStack(spacing: 6) {
             if state.dictating {
-                Label(state.automatic ? "本机转写 · 发送后继续听" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
+                Text("停顿后自动发送，发完继续听")
                 Spacer()
-                Text(state.automatic ? "✓ 关麦留稿    ↑ 立即发送" : "✓ 停止录音并编辑    ↑ 结束并发送")
+                Text("Esc 取消")
             } else {
                 Label(state.busy ? "输入新指令可打断" : "指令与任务画面将发送给模型", systemImage: "display")
                 Spacer()
-                Text("⌘ ↩ 发送")
+                Text(state.hasText ? "⌘ ↩ 发送" : "点麦克风连续说话")
             }
         }.font(.system(size: 11)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(
             .horizontal, 3)

@@ -38,16 +38,18 @@ class ComputerUseAgent(DeepAgent):
         realtime: Session | None = None,
         include_desktop_tools: bool = True,
         on_event=None,
-        window_scope=None,
         stderr=None,
         **kwargs,
     ):
+        # The Harness ignores unknown configuration fields. Never silently broaden the caller's requested scope.
+        if "window_scope" in kwargs:
+            raise TypeError("ComputerUseAgent got an unexpected keyword argument 'window_scope'")
         config = config or AgentConfig()
         card = card or AgentCard(
             name="computer_use_agent", description="Operate desktop applications using UI observations."
         )
         super().__init__(card)
-        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr, window_scope=window_scope)
+        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr)
         if realtime is not None:
             self.toolkit.realtime = RealtimeAdapter(realtime, self.toolkit.emit)
             rails = [*(rails or []), self.toolkit.realtime]
@@ -92,23 +94,15 @@ class ComputerUseAgent(DeepAgent):
         context = toolkit.realtime.turn(self.react_agent.context_engine) if toolkit.realtime else nullcontext()
         with context:
             async with observe(toolkit.connection if enabled else None, toolkit.emit):
-                try:
-                    yield
-                finally:
-                    if toolkit.window_scope is not None:
-                        await toolkit.window_scope.finish()
+                yield
 
     async def invoke(self, inputs, session=None):
         async with self.toolkit.connection.activity_turn() as turn, self._observe():
-            if self.toolkit.window_scope is not None:
-                inputs = await turn.run(self.toolkit.window_scope.start(self.toolkit, inputs))
             return await turn.run(super().invoke(inputs, session))
 
     async def stream(self, inputs, session=None, stream_modes=None):
         exhausted = object()
         async with self.toolkit.connection.activity_turn() as turn, self._observe():
-            if self.toolkit.window_scope is not None:
-                inputs = await turn.run(self.toolkit.window_scope.start(self.toolkit, inputs))
             chunks = super().stream(inputs, session, stream_modes)
             try:
                 while True:

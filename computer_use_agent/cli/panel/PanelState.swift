@@ -12,7 +12,7 @@ enum DictationEvent {
 }
 
 @MainActor protocol PanelDictation {
-    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void)
+    func begin(_ report: @escaping (DictationEvent) -> Void)
     func finish()
     func cancel()
 }
@@ -35,12 +35,9 @@ enum DictationEvent {
 
     private let send: ([String: String]) -> Void
     private let dictation: PanelDictation
-    @Published var automatic = true
     @Published private(set) var remotePhase = Phase.idle
     private var session: UUID?
     private var prefix = ""
-    private var sendAfterDictation = false
-    private var continuous = false
 
     init(dictation: PanelDictation, send: @escaping ([String: String]) -> Void) {
         self.dictation = dictation
@@ -76,7 +73,7 @@ enum DictationEvent {
     func cancel() {
         interrupt()
         if dictating {
-            endDictation()
+            closeMicrophone()
             draft = prefix
         }
     }
@@ -95,7 +92,7 @@ extension PanelState {
     func editDraft(_ text: String) {
         guard text != draft else { return }
         interrupt()
-        if dictating { endDictation() }
+        closeMicrophone()
         notice = ""
         draft = text
     }
@@ -110,7 +107,7 @@ extension PanelState {
         guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count < 65536 else {
             if question.isEmpty { question = "未发送" }
             notice = "内容过长，请缩短任务后重试。"
-            if dictating { endDictation() }
+            closeMicrophone()
             return
         }
         question = draft
@@ -125,34 +122,26 @@ extension PanelState {
 
     func startDictation() {
         guard canStart else { return }
-        continuous = automatic
-        if !continuous { interrupt() }
         notice = ""
         prefix = draft
-        sendAfterDictation = continuous
         let id = UUID()
         session = id
         phase = .permission
-        dictation.begin(continuous: continuous) { [weak self] event in
+        dictation.begin { [weak self] event in
             guard let self, self.session == id else { return }
             self.acceptDictation(event)
         }
     }
 
-    func finishDictation(sendText: Bool) {
-        guard dictating else { return }
-        if continuous && !sendText {
-            // Closing the mic preserves visible text and leaves any desktop job alone.
-            endDictation()
-            return
-        }
+    func sendPhrase() {
         guard phase == .listening else { return }
-        sendAfterDictation = sendText
         phase = .submitting
         dictation.finish()
     }
 
-    private func endDictation() {
+    // Keep the visible draft and any desktop task. Ignore late recognition callbacks.
+    func closeMicrophone() {
+        guard dictating else { return }
         session = nil
         phase = remotePhase
         dictation.cancel()
@@ -166,7 +155,7 @@ extension PanelState {
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty {
                 // Waiting for speech must never interrupt the running desktop job.
-                if continuous && !final && draft == prefix { interrupt() }
+                if !final && draft == prefix { interrupt() }
                 draft = prefix + (prefix.isEmpty ? "" : " ") + words
             }
             if final { completeDictation(hasWords: !words.isEmpty) }
@@ -175,24 +164,19 @@ extension PanelState {
             phase = .listening
             showVoiceError(message)
         case .failure(let message):
-            endDictation()
+            closeMicrophone()
             showVoiceError(message)
         }
     }
 
     private func completeDictation(hasWords: Bool) {
-        if continuous {
-            phase = .listening
-            if !hasWords {
-                if draft != prefix { showVoiceError("未识别到完整指令，本句未发送。请再说一次。") }
-                draft = prefix
-                return
-            }
-        } else {
-            endDictation()
-            guard sendAfterDictation else { return }
+        phase = .listening
+        guard hasWords else {
+            if draft != prefix { showVoiceError("未识别到完整指令，本句未发送。请再说一次。") }
+            draft = prefix
+            return
         }
-        if hasWords { sendDraft() } else { showVoiceError("未识别到完整指令，请检查文字后再发送。") }
+        sendDraft()
     }
 
     private func showVoiceError(_ message: String) {

@@ -14,7 +14,7 @@ from uuid import UUID
 from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import SDK_VERSION
 from computer_use.native.preview import latest_preview_sink
-from computer_use.protocol.primitives import trim
+from computer_use.protocol.primitives import is_exact_type, trim
 from computer_use.protocol.schema import obj, string
 
 from mcp import types
@@ -26,7 +26,7 @@ from .instructions import CODE_DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, 
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
-from .session import ExecutionSession, unsent_script
+from .session import ExecutionSession, clear_tree_baselines, unsent_script
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -43,6 +43,7 @@ def capabilities():
             "computer-use-host": dict(version=1, platform=platform),
             **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
             "computer-use-preview": dict(version=2),
+            "computer-use-observation-history": {"version": 1},
             "computer-use-demo-foreground": dict(version=1),
         },
     )
@@ -128,7 +129,7 @@ class ComputerUseServer:
                 if self.session is not None:
                     meta = self.server.request_context.meta
                     recovery = meta.model_dump().get("computer-use-recover-request") if meta else None
-                    if recovery is not None and type(recovery) is not int:
+                    if recovery is not None and not is_exact_type(recovery, int):
                         raise ValueError("Invalid interrupted request ID")
                 result = (
                     await self.session.reset(recover_request=recovery)
@@ -183,13 +184,17 @@ class ComputerUseServer:
                 except Exception:
                     _LOG.debug("Progress notification could not be delivered.", exc_info=True)
 
-            result = await session.execute(
-                args["code"],
-                title=args.get("title"),
-                request_id=context.request_id,
-                **({"activity_scope": scope} if scope is not None else {}),
-                on_progress=report_progress if progress_token is not None else None,
-            )
+            token = clear_tree_baselines.set(metadata.get("computer-use-clear-baselines") is True)
+            try:
+                result = await session.execute(
+                    args["code"],
+                    title=args.get("title"),
+                    request_id=context.request_id,
+                    **({"activity_scope": scope} if scope is not None else {}),
+                    on_progress=report_progress if progress_token is not None else None,
+                )
+            finally:
+                clear_tree_baselines.reset(token)
             return types.CallToolResult.model_validate(result)
 
     def _execution_session(self, context):

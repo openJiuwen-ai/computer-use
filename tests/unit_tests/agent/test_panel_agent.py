@@ -5,7 +5,9 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from computer_use_agent import AgentConfig, create_agent
+import pytest
+
+from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
 from computer_use_agent.cli import live
 
 from .conftest import answer, tool_call
@@ -138,45 +140,72 @@ def test_interruption_rejects_delayed_dispatch_even_if_provider_swallows_cancel(
     asyncio.run(run())
 
 
-def test_scoped_tool_cannot_run_model_code_even_with_desktop_syntax(tmp_path):
-    from unittest.mock import AsyncMock
+def test_retired_window_scope_cannot_fall_through_to_desktop():
+    with pytest.raises(TypeError, match="window_scope"):
+        create_agent(Mock(), window_scope=object())
+    with pytest.raises(TypeError, match="window_scope"):
+        ComputerUseToolkit(window_scope=object())
 
-    from computer_use_agent import ComputerUseToolkit
-    from computer_use_agent.live.scope import WindowScope
+
+@pytest.mark.parametrize("text", [None, "  打开腾讯会议  "])
+def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
+    from unittest.mock import AsyncMock, MagicMock
+
+    model, config = object(), AgentConfig(allow_global_input=False)
+    build = Mock(return_value=(model, config))
+    monkeypatch.setattr(live, "build", build)
+    agent = MagicMock()
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = agent
+    monkeypatch.setattr("computer_use_agent.create_agent", factory)
+    panel = AsyncMock()
+    run = AsyncMock(return_value="完成")
+    monkeypatch.setattr(live, "panel", panel)
+    monkeypatch.setattr(live.Session, "run", run)
+
+    result = asyncio.run(live.launch(SimpleNamespace(text=text), {"model_timeout": 42}))
+
+    factory.assert_called_once_with(model, config=config, completion_timeout=42)
+    if text is None:
+        panel.assert_awaited_once_with(agent)
+        run.assert_not_awaited()
+        assert result is None
+    else:
+        panel.assert_not_awaited()
+        run.assert_awaited_once_with("打开腾讯会议")
+        assert result == "完成"
+
+
+@pytest.mark.parametrize("linked, expected", [("15:30", "edits []"), ("16:00", "edits ['15:30']")])
+def test_one_general_script_checks_linked_field_before_writing(model_server, tmp_path, linked, expected):
+    """A planned local decision costs no second tool call and never replays the first edit."""
+    code = f"""
+from types import SimpleNamespace
+edits = []
+class Field:
+    def __init__(self, value):
+        self.value = value
+    def read_text(self):
+        return SimpleNamespace(text=self.value, next=None)
+    def type_text(self, value, *, replace):
+        assert replace
+        edits.append(value)
+        self.value = value
+
+end = Field({linked!r})
+page = end.read_text()
+if page.next is None and page.text != '15:30':
+    end.type_text('15:30', replace=True)
+print('edits', edits, 'final', end.read_text().text)
+"""
+    server = model_server([tool_call(code), answer("done")])
 
     async def run():
-        config = AgentConfig(allow_global_input=False, workspace=str(tmp_path))
-        toolkit = ComputerUseToolkit(config, window_scope=WindowScope("Editor", "Document"))
-        toolkit.connection.call = AsyncMock()
-        assert [t.card.name for t in toolkit.tools] == ["computer_use"]
-        for data in [{"code": "print(1)"}, {"clicks": ["not observed"]}, {"clicks": [], "code": "print(1)"}]:
-            assert not (await toolkit.call("computer_use", data)).success
-        toolkit.connection.call.assert_not_awaited()
+        config = AgentConfig(workspace=str(tmp_path), continuous_observation=True)
+        async with create_agent(server.model(), config=config) as agent:
+            await live.Session(agent, Mock()).run("Set the ending time")
 
     asyncio.run(run())
-
-
-def test_scoped_tool_reuses_validated_clicks_after_async_refresh(tmp_path):
-    from unittest.mock import AsyncMock
-
-    from computer_use_agent import ComputerUseToolkit
-    from computer_use_agent.live.scope import WindowScope
-
-    async def run():
-        config = AgentConfig(allow_global_input=False, workspace=str(tmp_path))
-        async with ComputerUseToolkit(config, window_scope=WindowScope("Editor", "Document")) as toolkit:
-            inputs = {"clicks": ["打开"]}
-
-            async def refresh(clicks):
-                assert clicks == ["打开"]
-                await asyncio.sleep(0)
-                inputs.clear()
-                return "read()"
-
-            toolkit.window_scope.script = refresh
-            result = SimpleNamespace(success=True, data={"mcp_result": {"content": []}})
-            toolkit.execute = AsyncMock(return_value=result)
-            await toolkit.call("computer_use", inputs)
-            toolkit.execute.assert_awaited_once_with("computer_use", {"code": "read()", "title": "操作目标窗口"})
-
-    asyncio.run(run())
+    assert len(server.requests) == 2
+    results = [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "tool"]
+    assert len(results) == 1 and expected + " final 15:30" in results[0]
