@@ -233,3 +233,38 @@ def test_rejected_or_interrupted_resolution_keeps_claim_and_callbacks_can_check_
     assert host.run("one", **request()).reason == "pending"
     assert host.resolve("one", call_id, effect="none")
     assert host.status("one") is None
+
+
+@pytest.mark.parametrize("stage, resolution", [("returned", "confirmed"), ("failed", "none")])
+def test_receipt_can_resolve_the_current_attempt_before_returning(rig, stage, resolution):
+    _, _, request, _ = rig
+    receipts = []
+
+    def receive(call_id, phase, effect):
+        receipts.append((call_id, phase, effect))
+        if effect == "possible":
+            pending = host.status("one")
+            assert (pending.state, pending.reason, pending.call_id) == ("pending", stage, call_id)
+            assert host.resolve("one", call_id, effect=resolution)
+
+    def perform(_):
+        if stage == "failed":
+            raise TimeoutError("response missing")
+
+    host = Feedback(SCOPE, on_receipt=receive)
+    if stage == "failed":
+        with pytest.raises(TimeoutError, match="response missing"):
+            host.run("one", **request(perform=perform))
+        assert host.status("one") is None
+    else:
+        outcome = host.run("one", **request(perform=perform))
+        assert host.status("one").state == "confirmed"
+        assert host.run("one", **request()).reason == "confirmed"
+        assert outcome.call_id == receipts[0][0]
+
+    call_id = receipts[0][0]
+    assert receipts == [
+        (call_id, "requested", "unknown"),
+        (call_id, stage, "possible"),
+        (call_id, "returned", resolution),
+    ]

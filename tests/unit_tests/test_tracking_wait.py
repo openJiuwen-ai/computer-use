@@ -6,9 +6,19 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from computer_use import App
 from computer_use.session import events
+from computer_use.session.results import display_read_results
 from computer_use.visual.tracking import Target, wait_for
 from computer_use.visual.tracking import wait as waiting
+
+
+class _Reader(App):
+    _controller = None
+    _executor = SimpleNamespace(run=lambda call: asyncio.run(call()))
+
+    def __init__(self, read):
+        self._read = read
 
 
 def _tree(frame, *, enabled, scope="jobs", duplicated=False):
@@ -46,6 +56,44 @@ def _exercise(monkeypatch, frames, delivered):
     return asyncio.run(waiting._observe(read, target, 4500))
 
 
+def test_wait_for_uses_first_capture_to_start_stability_and_displays_only_the_last(monkeypatch):
+    delivered, shown = [], []
+    clock = 0
+    first, final = _tree("first", enabled=True), _tree("stable", enabled=True)
+    source = iter([first, final])
+
+    async def sleep(seconds):
+        nonlocal clock
+        clock += round(seconds * 1000)
+
+    async def read(**kwargs):
+        assert kwargs == {"view": "tree", "full": True, "window": 7}
+        frame = next(source)
+        events.explicit_observation_completed({"state": frame, "view": "window"})
+        return frame
+
+    monkeypatch.setattr(waiting, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(waiting, "_now_ms", lambda: clock)
+    monkeypatch.setattr(waiting, "observation_document", lambda value: value)
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+
+    class WrappedReader(App):
+        pass
+
+    app = WrappedReader.from_app(_Reader(read))
+    with display_read_results(shown.append):
+        result = wait_for(app, labels=["A12"], button="Preview", window=7, timeout=0.25)
+    assert result is final and shown == [final]
+    assert [event["observation"]["state"] for event in delivered] == [final]
+
+
+def test_first_capture_ambiguity_hands_off_without_polling_or_publication(monkeypatch):
+    delivered = []
+    with pytest.raises(ValueError, match="ambiguous"):
+        _exercise(monkeypatch, [_tree("first", enabled=True, duplicated=True)], delivered)
+    assert not delivered
+
+
 def test_one_delivery_for_many_reads(monkeypatch):
     frames = [_tree("1", enabled=False), _tree("2", enabled=True), _tree("3", enabled=True)]
     delivered = []
@@ -81,14 +129,15 @@ def test_invalidated_wait_leaks_no_refs_and_restores_normal_reads(monkeypatch, r
 )
 def test_invalid_wait_arguments_never_read(labels, button, timeout):
     with pytest.raises(ValueError):
-        wait_for(None, labels=labels, button=button, timeout=timeout)
+        wait_for(_Reader(None), labels=labels, button=button, timeout=timeout)
 
 
-def test_timeout_discards_pending_delivery(monkeypatch):
+@pytest.mark.parametrize("arrival_ms", [25, 30])
+def test_timeout_discards_pending_delivery(monkeypatch, arrival_ms):
     delivered = []
     monkeypatch.setattr(events, "_observation_handler", delivered.append)
     monkeypatch.setattr(waiting, "observation_document", lambda state: state)
-    ticks = iter([0, 0, 30])
+    ticks = iter([0, 0, arrival_ms])
     monkeypatch.setattr(waiting, "_now_ms", lambda: next(ticks))
 
     async def slow_read():
@@ -131,9 +180,11 @@ def test_cancellation_preserves_unrelated_read_and_display_order(monkeypatch):
 def test_tree_with_unconfirmed_button_cannot_become_ready(monkeypatch):
     monkeypatch.setattr(waiting, "observation_document", lambda value: value)
     unavailable = _tree("disabled", enabled=None)
-    view = waiting._view(unavailable, ("button", "Preview"))
-    assert view.candidates[1].enabled is None
+    final = _tree("ready", enabled=True)
+    delivered = []
+    frames = [unavailable, _tree("first", enabled=True), final]
+    assert _exercise(monkeypatch, frames, delivered) is final
     capture = unavailable.parts[0].prepared.snapshot.capture
     capture.collection_issues = lambda: [("nodes", "partial")]
     with pytest.raises(ValueError, match="incomplete"):
-        waiting._view(unavailable, ("button", "Preview"))
+        _exercise(monkeypatch, [unavailable], [])

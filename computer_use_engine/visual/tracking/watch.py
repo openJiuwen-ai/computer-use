@@ -151,8 +151,8 @@ class Watch:
 class Motion:
     """A conservative margin for smooth motion, in projected source pixels."""
 
-    error_px: float = 0
-    speed_px_s: float = 0
+    error_px: float = 0.0
+    speed_px_s: float = 0.0
     delivery_ms: int = 0
 
     def __post_init__(self):
@@ -161,7 +161,9 @@ class Motion:
 
     def safe_point(self, decision: Decision, *, now_ms: int, exposed: bool) -> tuple[int, int] | None:
         box = decision.box
-        if not decision.rechecked or not box or not exposed or now_ms < decision.at_ms:
+        if not box or not exposed:
+            return None
+        if not decision.rechecked or now_ms < decision.at_ms:
             return None
         margin = self.error_px + self.speed_px_s * (now_ms - decision.at_ms + self.delivery_ms) / 1000
         if margin >= min(box.width, box.height) // 2:

@@ -75,6 +75,25 @@ def test_step_mode_is_host_driven_and_uses_vertical_axis():
     assert servo.verify(sample(4, 599)) == "verified"
 
 
+def test_pending_motion_spends_read_budget_only_and_refuses_late_success():
+    servo = DragServo(ServoConfig(max_reads=1))
+    assert servo.update(sample(1, 580)).action == "move"
+    pending = servo.update(sample(2, 580, 212))
+    assert (pending.action, pending.reason, pending.target) == ("read", "awaiting_response", None)
+    exhausted = servo.update(sample(3, 580, 212))
+    assert (exhausted.action, exhausted.reason) == ("stop", "read_limit")
+    assert servo.verify(sample(4, 600)) == "not_aligned"
+
+
+def test_an_intervening_correction_requires_two_new_aligned_samples():
+    servo = DragServo(ServoConfig(max_moves=1))
+    assert servo.update(sample(1, 600)).reason == "confirm_alignment"
+    assert servo.update(sample(2, 590)).action == "move"
+    assert servo.update(sample(3, 599)).reason == "confirm_alignment"
+    assert servo.update(sample(4, 600)).action == "release"
+    assert servo.verify(sample(5, 600)) == "verified"
+
+
 def test_no_motion_replay_on_delayed_response_duplicate_or_older_image():
     gesture = Gesture(
         sample(3, 590),

@@ -33,13 +33,16 @@ def request(inputs):
     app_id, window, labels, button = (inputs[key] for key in REQUIRED)
     if any(type(ref) is not int or ref < 0 for ref in (app_id, window)):
         raise ValueError("Use the nonnegative numeric app_id and window_ref from this session")
-    if type(labels) is not list or not labels or any(type(s) is not str or not s.strip() for s in labels):
+    if not isinstance(labels, list) or not labels or any(not isinstance(s, str) or not s.strip() for s in labels):
         raise ValueError("Provide exact nonempty cell texts from the same record")
-    if type(button) is not str or not button.strip():
+    if not isinstance(button, str) or not button.strip():
         raise ValueError("Provide an exact button name")
     timeout = inputs.get("timeout", 30)
     if type(timeout) not in (int, float) or not 0.001 <= timeout <= 60:
         raise ValueError("Timeout must be 0.001 to 60 seconds")
+    # Only built-in string representations may enter the Python transport.
+    labels = [str.__str__(label) for label in labels]
+    button = str.__str__(button)
     code = (
         f"computer.app({app_id}).click_when_ready("
         f"labels={labels!r}, button={button!r}, window={window}, timeout={timeout})"
@@ -47,16 +50,34 @@ def request(inputs):
     return {"code": code, "title": "Wait for a row button and click once"}
 
 
+def _repeated_button(text):
+    """Repeated button names in expanded trees suggest a list, never a binding."""
+    seen = {}
+    if text.count(" text ") < 2:
+        return False
+    for line in text.splitlines():
+        prefix, role, value = line.strip().partition(" button ")
+        if not role or not prefix.isdecimal():
+            continue
+        if value.startswith("("):
+            value = value.partition(") ")[2]
+        name = value.partition(", Value:")[0].partition(", Actions:")[0].strip()
+        if name and seen.setdefault(name, prefix) != prefix:
+            return True
+    return False
+
+
 def guidance(text):
     """Advertise a capability only. Display text never selects a record or authorizes an input."""
     if "AX: collected" not in text:
         return ""
-    if not any("button (disabled)" in line and " | " in line for line in text.splitlines()):
+    pending = any("button (disabled" in line and " | " in line for line in text.splitlines())
+    if not pending and not _repeated_button(text):
         return ""
     return (
-        "SDK hint: For an outstanding request to wait for and click a button in a particular row, "
-        "call the click_when_ready tool directly now, without sleep or a polling script. "
-        "Use the observed app_id, window, stable labels (include the row ID, omit status and button), "
-        "and button name. For standalone buttons use app.element(...).click(). "
-        "Do not repeat an action already dispatched."
+        "SDK hint: For a requested action on one named record in a list, use the click_when_ready "
+        "tool instead of picking a repeated button by number or coordinates. Supply the observed "
+        "app_id, window, exact stable field(s) such as a name or ID, and the button caption. "
+        "Omit status and role markers. It handles ready and pending buttons. "
+        "For standalone buttons use app.element(...).click(). Never repeat a dispatched action."
     )

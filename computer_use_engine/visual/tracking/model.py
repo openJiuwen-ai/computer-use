@@ -40,8 +40,8 @@ class Candidate:
 class Transform:
     """Source units per pixel of an observation, with an optional crop origin."""
 
-    scale_x: float = 1
-    scale_y: float = 1
+    scale_x: float = 1.0
+    scale_y: float = 1.0
     left: int = 0
     top: int = 0
 
@@ -72,7 +72,7 @@ class TrackView:
     discontinuity: bool = False
 
     def __post_init__(self):
-        if not self.window or not self.frame_id or self.at_ms < 0 or self.generation < 0 or not self.mapping:
+        if not all((self.window, self.frame_id, self.mapping)) or self.at_ms < 0 or self.generation < 0:
             raise ValueError("Missing window, mapping, frame identity or observation time")
         if not isinstance(self.candidates, tuple):
             raise TypeError("Provide an immutable tuple of candidates")
@@ -103,7 +103,7 @@ class Target:
     def __post_init__(self):
         if not (self.key or self.labels or self.box):
             raise ValueError("A child alone does not identify a record")
-        if self.box and (self.key or self.labels or self.child):
+        if self.box and any((self.key, self.labels, self.child)):
             raise ValueError("Use a separate pixel tracker for supplemental visual evidence")
         if (self.anchor or self.container) and not self.box:
             raise ValueError("Container and anchor require a visual target")

@@ -41,7 +41,9 @@ def _decode(png: bytes):
 
 
 def _crop(image, box):
-    return image[box.y : box.y + box.height, box.x : box.x + box.width]
+    rows = slice(box.y, box.y + box.height)
+    columns = slice(box.x, box.x + box.width)
+    return image[rows, columns]
 
 
 def _contains(outer, inner):
@@ -107,7 +109,9 @@ def _require_anchor(scores, evidence, dx, dy):
     right, bottom = min(scores.shape[1], evidence.shape[1] - dx), min(scores.shape[0], evidence.shape[0] - dy)
     valid = np.zeros(scores.shape, dtype=bool)
     if left < right and top < bottom:
-        valid[top:bottom, left:right] = evidence[top + dy : bottom + dy, left + dx : right + dx] >= _MIN_SCORE
+        rows = slice(top + dy, bottom + dy)
+        columns = slice(left + dx, right + dx)
+        valid[top:bottom, left:right] = evidence[rows, columns] >= _MIN_SCORE
     scores[~valid] = -1
 
 

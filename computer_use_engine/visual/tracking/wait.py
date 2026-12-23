@@ -5,11 +5,9 @@
 import asyncio
 from time import monotonic_ns
 
-from ...client.execution import synchronous
 from ...session.events import final_tree_delivery
 from ...session.observation import observation_document
-from ...session.results import displayed_read
-from .adapters import ax_candidates, click_candidates
+from .adapters import button_candidates
 from .model import Target, TrackView, When
 from .watch import Watch
 
@@ -36,30 +34,31 @@ def _primary(observation, *, for_click=False):
     return part
 
 
-def _view(observation, child, *, click_target=None):
-    part = _primary(observation, for_click=click_target is not None)
+def _view(observation, target, *, for_click=False, discontinuity=False):
+    part = _primary(observation, for_click=for_click)
     snapshot = part.prepared.snapshot
     capture = snapshot.capture
     nodes = {token: capture.node_view(token) for token in snapshot.source_tokens}
-    if click_target is not None:
-        rows = click_candidates(nodes, capture.roots, click_target, _ROW_ROLES)
-    else:
-        rows = ax_candidates({"nodes": nodes, "roots": capture.roots}, child=child, row_roles=_ROW_ROLES)
-    return TrackView(repr(part.scope), 0, capture.id, _now_ms(), rows)
+    rows = button_candidates(nodes, capture.roots, target, _ROW_ROLES, for_click=for_click)
+    return TrackView(repr(part.scope), 0, capture.id, _now_ms(), rows, discontinuity=discontinuity)
 
 
-async def _observe(read, target, timeout_ms):
+async def _observe(read, target, timeout_ms, *, for_click=False):
     with final_tree_delivery():
-        return await _sample(read, target, timeout_ms)
+        return await _sample(read, target, timeout_ms, for_click=for_click)
 
 
 async def _sample(read, target, timeout_ms, *, for_click=False):
     deadline = _now_ms() + timeout_ms
     watch = None
-    when = When(enabled=True, stable_ms=100, max_gap_ms=2000)
-    while _now_ms() < deadline:
+    # A single native tree read can take seconds. Only idle time between active
+    # reads breaks continuity. The original deadline still covers every read.
+    when = When(enabled=True, stable_ms=100, max_gap_ms=timeout_ms)
+    started = _now_ms()
+    while started < deadline:
+        interrupted = watch is not None and started - watch.latest.at_ms > 2000
         observation = await read()
-        view = _view(observation, target.child, click_target=target if for_click else None)
+        view = _view(observation, target, for_click=for_click, discontinuity=interrupted)
         if view.at_ms >= deadline:
             break
         if watch is None:
@@ -79,13 +78,14 @@ async def _sample(read, target, timeout_ms, *, for_click=False):
         if decision.state == "handoff":
             raise ValueError(f"Check the current record before continuing ({decision.reason})")
         await asyncio.sleep(min(0.15, max(0, deadline - _now_ms()) / 1000))
+        started = _now_ms()
     raise TimeoutError("The labelled button was not confirmed before the deadline")
 
 
 async def _button_ref(read, watch, decision):
     """Recheck ownership on a new capture and resolve only that capture's button alias."""
     fresh = await read()
-    checked = watch.recheck(decision, _view(fresh, watch.target.child, click_target=watch.target))
+    checked = watch.recheck(decision, _view(fresh, watch.target, for_click=True))
     if checked.state == "handoff" and checked.reason == "deadline":
         raise TimeoutError("Button verification exceeded the wait budget")
     if not checked.rechecked or checked.state != "ready":
@@ -97,21 +97,6 @@ async def _button_ref(read, watch, decision):
     return int(alias)
 
 
-@synchronous
-async def _ready_ref(app, *, target, window, timeout_ms):
-    with final_tree_delivery():
-        return await _sample(
-            lambda: app._read(view="tree", full=True, window=window), target, timeout_ms, for_click=True
-        )
-
-
-@displayed_read
-@synchronous
-async def _wait(app, *, target, window, timeout_ms):
-    # Use the same read as App.read. Only the final tree is displayed to the caller.
-    return await _observe(lambda: app._read(view="tree", full=True, window=window), target, timeout_ms)
-
-
 def wait_for(app, *, labels, button: str, window: int | None = None, timeout: float = 20):
     """Show and return the final Observation once one record's button is stably enabled.
 
@@ -120,15 +105,13 @@ def wait_for(app, *, labels, button: str, window: int | None = None, timeout: fl
     guarantees that a later action will still land on it. Recheck before acting. Timeout is
     a sampling budget in seconds; a read already in progress can finish after the deadline.
     """
-    target, timeout_ms = _request(labels, button, timeout)
-    return _wait(app._bound_app or app, target=target, window=window, timeout_ms=timeout_ms)
+    return app.wait_for_button(labels=labels, button=button, window=window, timeout=timeout)
 
 
-def click_when_ready(app, *, labels, button, window, timeout):
-    """Perform one standard Element click, preserving its delivery, cancellation and failure semantics."""
+async def sample_button(read, *, labels, button, timeout, for_click=False):
+    """Sample within the owning App's executor, with no handle or input access."""
     target, timeout_ms = _request(labels, button, timeout)
-    ref = _ready_ref(app, target=target, window=window, timeout_ms=timeout_ms)
-    return app.element(ref, window=window).click()
+    return await _observe(read, target, timeout_ms, for_click=for_click)
 
 
 def _request(labels, button, timeout):

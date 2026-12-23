@@ -28,7 +28,7 @@ def _frame(number, *, name="A12", button_ref="26", enabled=True, scope="jobs", o
     return SimpleNamespace(parts=[part], screenshot=None)
 
 
-class _App:
+class _App(App):
     _bound_app = None
     _controller = None
     _executor = SimpleNamespace(run=lambda f: asyncio.run(f()))
@@ -166,3 +166,111 @@ def test_button_name_does_not_substitute_for_unrelated_record_text(deliveries):
     with pytest.raises(ValueError, match="standalone"):
         App.click_when_ready(app, labels=["Heading", "Preview"], button="Preview", window=0)
     assert app.clicks == 0 and not deliveries
+
+
+def _wrapped(number, *, role="row", disabled=False):
+    frame = _frame(number)
+    snapshot = frame.parts[0].prepared.snapshot
+    nodes = {ref: snapshot.capture.node_view(ref) for ref in snapshot.source_tokens}
+    nodes["a"].update(role=role, children=["title", "wrap"])
+    nodes["wrap"] = {"role": "container", "children": ["controls"], "enabled": not disabled}
+    nodes["controls"] = {"role": "group", "children": ["button"]}
+    snapshot.capture.node_view = nodes.get
+    snapshot.source_tokens = tuple(nodes)
+    return frame
+
+
+@pytest.mark.parametrize("role", ["row", "list_item", "tree_item"])
+def test_click_follows_nested_controls_and_inherited_disabled_state(deliveries, role):
+    frames = [_wrapped(1, role=role, disabled=True), *[_wrapped(i, role=role) for i in (2, 3, 4)]]
+    app = _App(frames)
+    assert _click(app) is app.receipt
+    assert app.selected == [(26, 0)]
+    assert [item["observation"]["state"] for item in deliveries] == [frames[-1]]
+
+
+def test_nested_record_keeps_its_own_button(deliveries):
+    fresh = _wrapped(3, role="row")
+    capture = fresh.parts[0].prepared.snapshot.capture
+    capture.node_view("wrap")["role"] = "list_item"
+    app = _App([_frame(1), _frame(2), fresh])
+    with pytest.raises(ValueError, match="missing_child"):
+        _click(app)
+    assert not app.selected and not deliveries
+
+
+def _linked_entry(number, *, y=917, nested_key="", link_name="A12"):
+    frame = _group(number, button_y=y)
+    snapshot = frame.parts[0].prepared.snapshot
+    nodes = {ref: snapshot.capture.node_view(ref) for ref in snapshot.source_tokens}
+    nodes["a"]["children"] = ["title", "controls"]
+    nodes["title"].update(role="link", name=link_name)
+    nodes["controls"] = {"role": "group", "children": ["button"], "key": nested_key}
+    nodes["toolbar"] = {"role": "group", "children": [{"role": "button", "name": s} for s in ("Back", "Next")]}
+    nodes["window"]["children"].append("toolbar")
+    snapshot.capture.node_view = nodes.get
+    snapshot.source_tokens = tuple(nodes)
+    return frame
+
+
+def test_named_link_can_identify_a_separate_aligned_button_in_a_layout_wrapper(deliveries):
+    app = _App([_linked_entry(i) for i in (1, 2, 3)])
+    assert _click(app) is app.receipt
+    assert app.selected == [(26, 0)]
+
+
+@pytest.mark.parametrize("changes", [{"y": 1010}, {"nested_key": "A13"}, {"link_name": "A13"}])
+def test_nested_button_cannot_cross_a_row_or_reuse_an_old_link(deliveries, changes):
+    app = _App([_frame(1), _frame(2), _linked_entry(3, **changes)])
+    with pytest.raises(ValueError, match="share a row|missing_child|missing_labels"):
+        _click(app)
+    assert not app.selected
+
+
+@pytest.mark.parametrize("identity", [{"name": "A13"}, {"identifier": "A13"}, {}])
+def test_semantic_row_does_not_borrow_a_button_from_a_nested_record(deliveries, identity):
+    fresh = _wrapped(3)
+    snapshot = fresh.parts[0].prepared.snapshot
+    nodes = {ref: snapshot.capture.node_view(ref) for ref in snapshot.source_tokens}
+    nodes["wrap"].update(identity)
+    if not identity:
+        nodes["wrap"]["children"].insert(0, "other")
+        nodes["other"] = {"role": "static_text", "name": "A13", "box": (0, 100, 50, 20)}
+        nodes["title"]["box"] = (0, 0, 50, 20)
+        nodes["button"]["box"] = (100, 100, 50, 20)
+        snapshot.source_tokens = tuple(nodes)
+        snapshot.capture.node_view = nodes.get
+    app = _App([_frame(1), _frame(2), fresh])
+    with pytest.raises(ValueError, match="missing_child|share a row"):
+        _click(app)
+    assert not app.selected
+
+
+def test_existing_unrelated_action_does_not_cancel_wait_for_new_button(deliveries):
+    first = _frame(1)
+    first.parts[0].prepared.snapshot.capture.node_view("button")["name"] = "Copy link"
+    app = _App([first, _frame(2), _frame(3), _frame(4)])
+    assert _click(app) is app.receipt
+    assert app.selected == [(26, 0)]
+
+
+@pytest.mark.parametrize("pause, expected_ref", [(150, 33), (2100, 34)])
+def test_slow_active_reads_are_distinct_from_idle_gaps(deliveries, monkeypatch, pause, expected_ref):
+    clock = 0
+    pauses = iter([pause, 150])
+
+    async def sleep(_seconds):
+        nonlocal clock
+        clock += next(pauses)
+
+    class SlowReader(_App):
+        async def _read(self, **options):
+            nonlocal clock
+            clock += 3100
+            return await super()._read(**options)
+
+    monkeypatch.setattr(waiting, "_now_ms", lambda: clock)
+    monkeypatch.setattr(waiting, "asyncio", SimpleNamespace(sleep=sleep))
+    app = SlowReader([_frame(i, button_ref=str(30 + i)) for i in range(1, 5)])
+    assert _click(app) is app.receipt
+    assert app.selected == [(expected_ref, 0)] and app.clicks == 1

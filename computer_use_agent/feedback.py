@@ -47,7 +47,8 @@ class Feedback:
         possible effect. Both callbacks run synchronously outside the task lock.
         """
         window, generation = scope
-        if not isinstance(window, str) or not window or type(generation) is not int or generation < 0:
+        valid_generation = type(generation) is int and generation >= 0
+        if not isinstance(window, str) or not window or not valid_generation:
             raise ValueError("Identify the window and nonnegative generation")
         self._scope = window, generation
         self._on_receipt = on_receipt
@@ -195,9 +196,8 @@ class Feedback:
                 self._receipt(call_id, "blocked", "none")
 
     def _finish(self, operation, decision, call_id, stage):
-        try:
-            return self._receipt(call_id, stage, "possible")
-        finally:
-            # The receiver may already have acted, even if the receipt sink failed.
-            with self._lock:
-                self._operations[operation] = Outcome("pending", stage, decision, call_id)
+        # A receipt callback can synchronously resolve this attempt. Publish
+        # pending first and never overwrite the callback's resolution on exit.
+        with self._lock:
+            self._operations[operation] = Outcome("pending", stage, decision, call_id)
+        return self._receipt(call_id, stage, "possible")

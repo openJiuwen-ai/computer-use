@@ -208,3 +208,46 @@ def test_hidden_completion_label_does_not_supply_positive_evidence():
     button = {"role": "button", "name": "下载", "enabled": True}
     row = {"role": "row", "key": "D17", "children": [status, button]}
     assert ax_candidates(row, child=ACTION, **OPTIONS) == (Candidate("D17", child=ACTION, enabled=True),)
+
+
+@pytest.mark.parametrize("role", ["text", "static_text", "cell"])
+def test_matching_text_without_a_button_keeps_waiting(role):
+    label = {"role": role, "name": "下载"}
+    row = {"role": "row", "key": "D17", "children": [label]}
+    rows = ax_candidates(row, child=ACTION)
+    watch = Watch.bind(TrackView("jobs", 1, "a", 0, rows), Target(key="D17", child=ACTION))
+    assert (watch.latest.state, watch.latest.reason) == ("wait", "missing_child")
+    row["children"].append({"role": "button", "name": "下载", "enabled": True})
+    updated = ax_candidates(row, child=ACTION)
+    assert watch.update(TrackView("jobs", 1, "b", 200, updated)).reason == "stabilizing"
+    assert watch.update(TrackView("jobs", 1, "c", 300, updated)).state == "ready"
+
+
+@pytest.mark.parametrize("role, name", [("link", "下载"), ("button", "取消")])
+def test_replaced_action_still_requires_handoff(role, name):
+    row = {"role": "row", "key": "D17", "children": [{"role": role, "name": name}]}
+    rows = ax_candidates(row, child=ACTION)
+    watch = Watch.bind(TrackView("jobs", 1, "a", 0, rows), Target(key="D17", child=ACTION))
+    assert (watch.latest.state, watch.latest.reason) == ("handoff", "action_changed")
+
+
+def test_wrappers_inside_semantic_rows_do_not_detach_nested_controls():
+    north, east = ax_candidates(_tree(), child=ACTION, row_roles=("row", "group", "container"), **OPTIONS)
+    assert north.key == "D42" and north.ref == "button1"
+    assert east.key == "D17" and east.ref == "button2" and east.enabled is False
+
+
+def test_reported_table_rows_have_priority_over_duplicate_column_views():
+    tree = _tree()
+    nodes = dict(tree.nodes)
+    children = Relation("children", ("north", "east", "column"))
+    nodes["table"] = NativeNode(
+        role="table",
+        relations={"children": children, "rows": Relation("rows", ("north", "east"), total=2, evidence="reported")},
+    )
+    nodes["column"] = _node("column", "cell")
+    rows = ax_candidates(replace(tree, nodes=nodes), child=ACTION, **OPTIONS)
+    assert [c.ref for c in rows] == ["button1", "button2"]
+    nodes["north"] = _node("row", "cell")
+    with pytest.raises(AmbiguousRows, match="shared"):
+        ax_candidates(replace(tree, nodes=nodes), child=ACTION, **OPTIONS)

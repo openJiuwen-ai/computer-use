@@ -97,3 +97,33 @@ def test_toolkit_adds_guidance_to_returned_content_and_keeps_raw_receipt(monkeyp
     assert result.data["mcp_result"]["content"][0]["text"] == tree
     assert emitted.count("conditional_click_hint") == 1
     transport.assert_awaited_once()
+
+
+def test_only_plain_string_literals_reach_the_transport():
+    from computer_use_agent.conditional_click import request
+
+    class Label(str):
+        def __repr__(self):
+            raise AssertionError("A custom representation must not reach the script")
+
+    fields = {"app_id": 1, "window": 2, "labels": [Label("Job")], "button": Label("Open")}
+    call = ast.parse(request(fields)["code"]).body[0].value
+    arguments = {item.arg: ast.literal_eval(item.value) for item in call.keywords}
+    assert arguments["labels"] == ["Job"] and arguments["button"] == "Open"
+
+
+def test_hint_recognizes_repeated_row_controls_without_copying_screen_text():
+    from computer_use_agent.conditional_click import guidance
+
+    header = "AX: collected\n"
+    rows = (
+        "1 container\n 2 text A\n  3 button (collapsed) Open, Value: nothing\n"
+        "4 container\n 5 text B\n  6 button (disabled, collapsed) Open, Actions: something"
+    )
+    hint = guidance(header + rows)
+    assert "click_when_ready" in hint and "Open" not in hint
+    assert not guidance(rows)
+    assert not guidance(header + rows.replace("6 button", "3 button"))
+    assert not guidance(header + rows.replace("Open, Actions", "Save, Actions"))
+    assert not guidance(header + "1 button Open\n2 button Open")
+    assert guidance(header + "2 text A | 3 button (disabled, collapsed) Open")

@@ -47,9 +47,8 @@ result = app.click_when_ready(labels=["A12", "Print job"], button="Preview", win
 ```
 
 Check the resulting observation. Never click again just because this call returned.
-On ambiguity or timeout, inspect the current state. Only for observation without a click,
-use `from computer_use.visual.tracking import wait_for` and
-`wait_for(app, labels=["A12"], button="Preview", window=window_ref)`.
+On ambiguity or timeout, inspect the current state. To wait without clicking,
+use app.wait_for_button with the same arguments.
 
 On desktop, for precise alignment before releasing, retain an App and read its window, then use
 App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
@@ -239,6 +238,11 @@ class App:
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
         allow_foreground: bool = False, window: int | None = None,
         visual: Literal["auto", "always", "never"] = "never",
+    ) -> Observation: ...
+
+    def wait_for_button(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
     ) -> Observation: ...
 
     def click_when_ready(

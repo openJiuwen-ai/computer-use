@@ -219,6 +219,12 @@ class App:
         visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 
+    # 只等同一行按钮稳定启用，返回最后一次观察。
+    def wait_for_button(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
+    ) -> Observation: ...
+
     # 等待同一行按钮稳定启用，复核后点击一次。
     def click_when_ready(
         self, *, labels: list[str] | tuple[str, ...], button: str,

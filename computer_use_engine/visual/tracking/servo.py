@@ -52,7 +52,7 @@ class ServoConfig:
     axis: Literal["x", "y"] = "x"
     gain: float = 0.6
     max_step: int = 12
-    tolerance: float = 2
+    tolerance: float = 2.0
     max_moves: int = 6
     max_reads: int = 3
     reserve_ms: int = 100
@@ -168,9 +168,14 @@ class DragServo:
 
 
 class _Gesture(Protocol):
-    def status(self) -> Mapping: ...
-    def move_and_observe(self, target: tuple[float, float]): ...
-    def release(self): ...
+    def status(self) -> Mapping:
+        """Return the active gesture identity, phase and remaining time."""
+
+    def move_and_observe(self, target: tuple[float, float]):
+        """Move the held pointer and collect a new observation."""
+
+    def release(self):
+        """Release the current gesture once."""
 
 
 class _HeldDrag:

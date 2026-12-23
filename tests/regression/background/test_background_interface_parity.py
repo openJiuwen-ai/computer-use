@@ -169,7 +169,8 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         "Computer": {"document", "list_apps", "list_windows", "show_window", "app", "read", "point", "begin_drag"}
         | pointer
         | keyboard,
-        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag", "click_when_ready"}
+        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"}
+        | {"wait_for_button", "click_when_ready"}
         | pointer
         | keyboard,
         "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
