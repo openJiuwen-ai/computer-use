@@ -31,16 +31,19 @@ def _cell_refs(lines, indent, members):
         depth = len(line) - len(value)
         if depth <= indent:
             break
-        if depth != indent + 1:
-            continue
-        if value.startswith("Within cell "):
+        if depth == indent + 1 and value.startswith("Within cell "):
             active = value.removeprefix("Within cell ").removesuffix(":") in members
             continue
+        # A cell's direct value is either level with its marker or indented
+        # one step below. Ignore deeper descendants and unrelated siblings.
+        if not active or depth > indent + 2:
+            active = False
+            continue
+        active = False
         item = re.match(r"([0-9]{1,10}) (button|text|link|链接) ", value)
-        if active and item:
+        if item:
             refs = buttons if item[2] == "button" else fields
             refs.append(item[1])
-        active = False
     if fields and len(buttons) == 1:
         return ", ".join(fields[:4]) + " -> " + buttons[0]
     return ""

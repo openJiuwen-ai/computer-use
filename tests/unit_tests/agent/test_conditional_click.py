@@ -105,7 +105,8 @@ def test_hint_recognizes_repeated_row_controls_without_copying_screen_text():
     assert guidance(header + "2 text A | 3 button (disabled, collapsed) Open")
 
 
-def test_compact_row_hint_pairs_only_direct_cell_text_with_its_own_button():
+@pytest.mark.parametrize("indent_cell_value", [False, True])
+def test_compact_row_hint_pairs_only_direct_cell_text_with_its_own_button(indent_cell_value):
     from computer_use_agent.conditional_click import guidance
 
     tree = (
@@ -116,9 +117,12 @@ def test_compact_row_hint_pairs_only_direct_cell_text_with_its_own_button():
         " Within cell 8:\n 9 text Second\n Within cell 10:\n 11 button Stop\n"
         "12 text Outside\n 13 button Stop"
     )
+    if indent_cell_value:
+        tree = tree.replace(":\n ", ":\n  ")
     hint = guidance(tree)
     assert "4 -> 6" in hint and "9 -> 11" in hint
     assert "1 ->" not in hint and "12 ->" not in hint
     assert all(word not in hint for word in ("Orders", "First", "Second", "Stop", "Outside"))
     assert "4 ->" not in guidance(tree.replace("Within cell 3:", "Within cell 99:"))
-    assert "4 ->" not in guidance(tree.replace(" 6 button Stop", "6 button Stop"))
+    button_line = "  6 button Stop" if indent_cell_value else " 6 button Stop"
+    assert "4 ->" not in guidance(tree.replace(button_line, "6 button Stop"))
