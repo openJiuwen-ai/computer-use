@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from computer_use_mcp.browser import INPUT_SCHEMA as BROWSER_INPUT
 from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
 from computer_use_mcp.browser import description as browser_description
+from computer_use_mcp.browser import input_schema as browser_input_schema
 from computer_use_mcp.instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
@@ -134,13 +134,16 @@ class ComputerUseToolkit:
         self._route_depth = 0
         if self.config.browser:
             self.routing = None
+            schema = browser_input_schema(headless=self.config.browser_headless)
             self.tools = [
                 DesktopTool(
                     self,
                     name=BROWSER_TOOL,
-                    description=browser_description(headless=self.config.browser_headless),
-                    properties=BROWSER_INPUT["properties"],
-                    required=BROWSER_INPUT["required"],
+                    description=browser_description(
+                        headless=self.config.browser_headless, backend=self.config.browser_backend
+                    ),
+                    properties=schema["properties"],
+                    required=schema["required"],
                 )
             ]
             return

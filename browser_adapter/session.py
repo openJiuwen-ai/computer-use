@@ -4,20 +4,19 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from time import monotonic
 from typing import TYPE_CHECKING
 
-from .actions import Attempt, Rejected, check_document, check_url, interact
+from .backends.base import ChromiumDriver
+from .backends.playwright.actions import interact
 from .chrome import ManagedChrome, check_endpoint
 from .page import BoundPage, browser_pid, target_for
+from .protocols import Attempt, Rejected, check_document, check_url
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, Page, Playwright
 
 
-class BrowserAdapter:
+class BrowserAdapter(ChromiumDriver):
     def __init__(self):
         self._driver: Playwright | None = None
         self._browser: Browser | None = None
@@ -84,44 +83,19 @@ class BrowserAdapter:
                 if managed is not None:
                     await managed.close()
 
-    def _bound(self) -> BoundPage:
-        if self._tab is None or self._tab.page.is_closed():
-            raise Rejected("session_lost")
-        return self._tab
-
-    async def identity(self) -> dict:
-        return await self._bound().identity(self._pid)
-
-    async def viewport_png(self) -> bytes:
-        """Capture only the bound document for comparison with a native window."""
-        return await self._bound().viewport_png()
-
-    async def perform(self, action: dict, timeout_ms: int, *, checkpoint: Callable[[], None] | None = None) -> dict:
+    @staticmethod
+    def _errors():
         from playwright.async_api import Error
         from playwright.async_api import TimeoutError as PlaywrightTimeout
 
-        attempt = Attempt(monotonic() + timeout_ms / 1000, checkpoint=checkpoint)
-        try:
-            async with asyncio.timeout(timeout_ms / 1000):
-                attempt.remaining()
-                value = await self._execute(action, attempt)
-        except asyncio.CancelledError as exc:
-            exc.dispatch = attempt.dispatch
-            raise
-        except Rejected as exc:
-            reason = str(exc)
-            result = {"status": "unavailable" if reason == "no_dom" else "error", "reason": reason}
-        except (TimeoutError, PlaywrightTimeout):
-            reason = "actionability_timeout" if attempt.dispatch == "notDispatched" else "timeout"
-            result = {"status": "error", "reason": reason}
-        except (KeyError, ValueError, TypeError, AttributeError):
-            result = {"status": "error", "reason": "invalid_action"}
-        except (Error, RuntimeError):
-            lost = not self._browser or not self._browser.is_connected() or not self._tab or self._tab.page.is_closed()
-            result = {"status": "error", "reason": "session_lost" if lost else "browser_error"}
-        else:
-            result = {"status": "ok", "value": value}
-        return {**result, "dispatch": attempt.dispatch, "targetId": self._tab.target_id if self._tab else None}
+        return (RuntimeError, Error), (TimeoutError, PlaywrightTimeout)
+
+    def _session_lost(self) -> bool:
+        return (
+            self._tab is None
+            or self._tab.page.is_closed()
+            or (self._browser is not None and not self._browser.is_connected())
+        )
 
     async def _execute(self, action: dict, attempt: Attempt):
         tab = self._bound()
@@ -137,7 +111,9 @@ class BrowserAdapter:
         if kind == "tabs":
             return [await target_for(page) for page in tab.page.context.pages]
         if kind == "snapshot":
-            snapshot = await tab.snapshot()
+            if action.get("documentId"):
+                check_document(action, (await tab.frame())["loaderId"])
+            snapshot = await tab.snapshot(cursor=action.get("cursor"))
             check_document(action, snapshot["documentId"])
             return snapshot
         if kind == "closePage":

@@ -101,7 +101,9 @@ def discover_packages():
                 iter(
                     find_packages(
                         where=str(ROOT / directory),
-                        exclude=("backends", "backends.*", "_resources", "_resources.*"),
+                        exclude=("_resources", "_resources.*")
+                        if package == "computer_use_browser"
+                        else ("backends", "backends.*", "_resources", "_resources.*"),
                     )
                 ),
                 package,

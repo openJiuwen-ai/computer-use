@@ -76,7 +76,8 @@ class ManagedChrome:
             "--disable-background-networking",
         ]
         if headless:
-            args.append("--headless=new")
+            # Keep the isolated desktop layout. Never resize an attached user tab.
+            args.extend(("--headless=new", "--window-size=1360,1000"))
         self.process = await asyncio.create_subprocess_exec(
             *args,
             "about:blank",

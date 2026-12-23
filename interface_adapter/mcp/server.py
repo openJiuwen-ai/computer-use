@@ -272,6 +272,7 @@ def cli(argv=None):
     browser.add_argument(
         "--browser-headless", action="store_true", help="Use browser mode without native window input."
     )
+    browser.add_argument("--browser-backend", choices=("playwright", "cdp"), help="Host choice for this session.")
     browser.add_argument("--browser-executable", help="Host-selected Chrome executable for browser mode.")
     browser.add_argument("--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000).")
     display = parser.add_argument_group("optional display settings")
@@ -313,11 +314,12 @@ def cli(argv=None):
         if args.browser_timeout_ms is not None and args.browser_timeout_ms <= 0:
             parser.error("--browser-timeout-ms must be positive.")
         worker = BrowserWorker(
+            backend=args.browser_backend or "playwright",
             headless=args.browser_headless, executable=args.browser_executable, timeout_ms=args.browser_timeout_ms or 15000
         )
         asyncio.run(main(allow_global_input=False, browser=worker))
         return
-    if args.browser_executable is not None or args.browser_timeout_ms is not None:
+    if args.browser_backend or args.browser_executable is not None or args.browser_timeout_ms is not None:
         parser.error("Browser options require --browser or --browser-headless.")
     if args.desktop == "isolated":
         from .isolated import run_isolated

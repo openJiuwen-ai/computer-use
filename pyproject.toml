@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = ["playwright>=1.60,<2"]
+cdp = ["websockets>=15,<17"]
 mcp = ["mcp>=1.30,<2"]
 agent = [
     "anyio>=4.5",

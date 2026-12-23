@@ -1,176 +1,213 @@
 # 让浏览器和桌面助手接着做同一件事
 
-**Computer Use 统一执行器设计评审**　·　[computer-use #25](https://gitcode.com/openJiuwen/computer-use/issues/25)　[jiuwenswarm #7960](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7960)　·　2026-12-17　·　设计提案
+[computer-use #25](https://gitcode.com/openJiuwen/computer-use/issues/25) · [JiuwenSwarm #7960](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7960) · 2026-12-22 · 本地试点评审稿
 
-> **实现范围**　[PR #105](https://gitcode.com/openJiuwen/computer-use/pull/105) 已实现结构化网页操作与原生窗口输入的同会话续接，使用方式见[浏览器会话](../browser-session.md)。本文还描述后续本地原型中的网页内画布点选、Python 暂停恢复，以及独立的 JiuwenSwarm 接入试验。这些扩展尚未包含在该 PR 的代码中。
+**正常情况下，主 Agent 用一次 `task_tool` 委托完整目标。新增给执行模型的网页工具叫 `browser_action`。** 一次正常委托可以包含多次网页操作。接入方已有自己的模型循环时，可以直接使用这个工具或同步 Python 接口 `BrowserSession.perform`。`BrowserDriver` 留在 SDK 内部。
 
-## 1. 背景与问题
+## 一、背景与问题
 
-> 帮我选个保温杯，含运费不超 200 元。礼盒选深蓝色，贺卡写“给小林”。到结算页就停。
+用户在 [The Met 商店](https://store.metmuseum.org/the-met-neapolitan-christmas-tree-ornament-80059218) 选礼物，想把数量改成 2，看清主图飘带的配色，展开 Details 核对尺寸和包装，再算 80 美元是否够。用户明确说别加购物车、别下单。
 
-在礼盒页，贺卡是带名称的输入框，四种颜色则画在同一块 Canvas 画布上。浏览器能找到输入框和整块画布，却找不到名为“深蓝色”的按钮。人看一眼就能选，按按钮名称查找的程序在这里卡住了。
+数量和详情可以按网页控件操作。图片的无障碍名称只有商品名，没写飘带颜色。另开一个同网址的标签看图，原标签刚填的数量就没有保证。更麻烦的是，网站加载图库时还会重排控件。首轮实测同一页的 `e30` 一度指向 Details，稍后却指向 Add to Bag。**复用旧编号、换标签或把未知结果再执行一遍，都可能把浏览变成误操作。**
 
-在 WorkSwarm 原有流程里，浏览器助手可以把任务交回主 Agent，再请桌面助手继续。新助手得重新确认窗口、草稿和已完成的步骤。即使打开同一网址、仍能看到登录账号，刚才写的“给小林”也可能消失。
+## 二、目标与非目标
 
-**本方案让一个执行者从头跟到尾，只为当前这一步换操作方式。** 先按名称填写贺卡，遇到画布时只请模型补一个点，选好颜色再按网页结构读取结算明细。用户看到的是一次委托和一个结果。
+- 一个执行者保管任务、页面和证据。每步优先找可操作控件。只需看图时不点击，确实要点画布时允许原动作补点，下一步重新读控件。
+- 宿主给出任务权限和停止条件。SDK 校验目标、取消、每个动作的剩余时间与派发状态。任务最终按页面读回结果验收。
+- 本轮只验收到商品页和公开色轮。登录验证交给用户，不绕过验证码，不加购、提交、支付。未覆盖跨进程恢复、自动处理系统弹窗或所有站点。
 
-## 2. 目标与非目标
+## 三、业界调研与取舍
 
-[computer-use #25](https://gitcode.com/openJiuwen/computer-use/issues/25) 交付可复用的执行能力。切换方式时保持同一浏览器、上下文、标签和文档，沿用本次动作的剩余时间与取消信号。后续步骤能按控件操作时自动回到结构化执行。
+[Chrome Accessibility](https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/) 可以按网页读取节点、查找角色和复核局部树。[agent-browser](https://github.com/vercel-labs/agent-browser) 把快照和短引用交给模型，降低拼接选择器的负担。[Playwright](https://playwright.dev/python/docs/actionability) 提供定位、等待与可操作性检查。
 
-[JiuwenSwarm #7960](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7960) 负责产品体验。一个任务只显示一个执行者，已经核实的事实和仍有效的授权可以沿用。本例必须读到深蓝色、给小林、含运费 189 元，且提交次数为零。
+选择由 SDK 自己维护页面身份、短引用和输入记录。直连 CDP 与 Playwright 共用网页无障碍快照和按编号操作。会话开始时由宿主选一个后端，默认仍为 Playwright，本次试点选 CDP。这样既能独立验证直连实现，又保留复杂定位和结构化拖动的兼容入口。两个后端的编号点击会经过相同代码，不能用这种耗时判断谁的定位更快。
 
-产品验收按整项任务统计。用户可见的身份切换、重复叙述和重复授权都应为零，交互不超过 5 轮，完成时间相对原产品的劣化不超过 10%。
+## 四、方案设计
 
-首期聚焦查询、填写和预览。用户本人处理登录验证和支付。跨文档登录回跳、系统文件框和真实交易需要独立验收。无头浏览器可以操作网页，无法提供可见的桌面窗口给用户接手。
+### 4.1 谁调谁，参数在哪里
 
-## 3. 业界调研与选择
-
-| 参考做法 | 对这次方案的影响 |
-|---|---|
-| [Playwright 的可操作性检查](https://playwright.dev/python/docs/actionability) | 能找到控件时，复用它的定位、等待、可见性和接收事件检查。控件被禁用或遮挡时停下。 |
-| [Playwright MCP 的结构化快照与可选视觉能力](https://github.com/microsoft/playwright-mcp) | 同时提供两类能力之后，还要让 SDK 记住上一次是否已经点击，避免模型换工具重复操作。 |
-| [Chrome CDP 输入协议](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/Input.pdl) | 可以把坐标事件发给指定网页。普通画布点选优先留在网页内，减少对用户前台的干扰。 |
-
-因此，SDK 自己定义动作、页面身份和执行规则，底层按需要复用 Playwright、CDP 和已有 CUA Driver。这样既能保留成熟的网页定位能力，也能控制何时允许换方式。
-
-## 4. 方案设计
-
-### 4.1 架构图
-
-**宿主管任务，Agent 决定下一步做什么，执行引擎决定这一步怎么做。** 浏览器和操作系统桌面各有一个适配器。两个适配器合起来提供三种操作方式，最终作用于同一个浏览器现场。
-
-![图 1　从一份委托到两类适配器和三种执行方式](../assets/browser-unified-architecture.png)
-
-[架构图的 Mermaid 源码](../assets/browser-unified-architecture.mmd)
-
-图中的两条网页分支按职责划分。后续原型由 Playwright 建立连接。常规控件用 Playwright 操作，画布点选通过同一连接上的 [CDPSession](https://playwright.dev/python/docs/api/class-cdpsession) 发送鼠标按下和释放指令。两条路径都不需要移动桌面鼠标。
-
-**为什么桌面端仍有一条路？** 当目标确实需要系统输入时，SDK 还要证明当前前台窗口对应原标签，才能调用 CUA Driver。局部截图上的坐标不能直接当作桌面坐标使用。
-
-产品可以使用参考 CUA Agent，也可以保留自己的 Agent，通过 Python SDK 或 MCP 调用引擎。图中的 WorkSwarm、DSH、Codex 是接入方式的示例，各产品的实测范围见第 5 节。
-
-### 4.2 执行流程图
-
-每个新动作先尝试按网页结构定位。只有确定找不到目标，而且前一步尚未发出输入，才评估其他可用方式。引擎根据目标所在范围选一条路，**一次选色动作至多发出一次点击**。
-
-![图 2　先确认能否按控件操作，再按目标范围选择输入方式](../assets/browser-unified-flow.png)
-
-[流程图的 Mermaid 源码](../assets/browser-unified-flow.mmd)
-
-**跟着礼盒例子走一遍。** 填写贺卡走左路。选深蓝色时，网页只暴露了名叫“礼盒颜色画布”的区域。引擎走中路，返回局部截图。模型标出色块后，引擎再检查页面、画布和实际接收点击的元素，确认没变才点一次。打开结算明细、读取总价又回到左路。
-
-右路适用于允许原生输入、能绑定前台原窗口的请求。本例限定在画布内，看不清色块或画布被遮挡就停止。引擎不会拿画布的点位去点桌面。
-
-**为什么不能看到报错就换一种方式再点？** 页面回包慢时，真正的点击可能已经到达。确认未派发且目标没变时，可以重新观察。已经发出或无法判断时，只核实结果，禁止补点。
-
-**什么时候算回到结构化执行？** 每个新动作都从网页结构重新判断。即使上一步用了截图，下一步的“查看结算明细”仍按按钮名称执行，整项任务不必一直看图。
-
-### 4.3 目标代码目录与三个核心模块
-
-以下目录树列出后续原型的主要文件。浏览器适配器和桌面适配器都是一级目录，跨两种环境的决定留在执行引擎。PR #105 的代码仍使用 [adapter.py](../../browser_adapter/adapter.py) 和 [actions.py](../../browser_adapter/actions.py)。下列 Browser Driver 接口、浏览器会话拆分和两个后端目录展示的是后续设计。
-
-```text
-computer-use/
-├── computer_use_agent/                  任务循环、模型上下文、工具装配
-├── computer_use_engine/
-│   └── browser/
-│       ├── session.py                   选路、预算、取消和原动作续接
-│       └── native.py                    核对网页与前台窗口的对应关系
-├── browser_adapter/
-│   ├── browser_driver.py                Browser Driver 接口
-│   ├── session.py                       浏览器连接与标签管理
-│   ├── chrome.py                        启动和回收受控 Chrome
-│   ├── page.py                          文档身份、网页快照与截图
-│   ├── protocols/                       执行状态、派发记录与拒绝原因
-│   └── backends/
-│       ├── playwright/
-│       │   ├── locator.py               在指定范围内找控件
-│       │   └── actions.py               填写、点击、等待和拖动
-│       └── cdp/
-│           ├── region.py                裁剪画布，复核实际接收元素
-│           └── pixels.py                发送鼠标按下与释放
-├── os_adapter/
-│   ├── macos/
-│   ├── windows/
-│   └── linux/
-└── interface_adapter/
-    └── mcp/
-        └── browser.py                   传递动作、局部图与执行回执
-```
-
-#### 三个核心模块分别做什么
-
-| 模块 | 核心职责 | 在礼盒任务中负责什么 |
-|---|---|---|
-| [`computer_use_engine/browser`](../../computer_use_engine/browser/) | 决定用哪种方式，管理预算、取消、续接、动作防重和回执 | 确认还没点过深蓝色，给同一动作补定位机会 |
-| [`browser_adapter`](../../browser_adapter/) | 管理浏览器实例、页面身份、控件定位、截图和网页输入 | 找输入框，截取画布，用 CDP 点色块，读回结果 |
-| [`os_adapter`](../../os_adapter/) | 管理真实应用与窗口，执行系统截图和原生输入 | 本例无需调用。前台窗口操作通过检查后才交给它 |
-
-两个 `session.py` 最容易混淆。引擎记得“选深蓝色这一步还剩多久、有没有点过”，适配器记得“连接的是哪个 Chrome、正在操作哪个标签”。`browser_driver.py` 定义引擎能向适配器请求哪些能力，具体实现放在适配器内部。
-
-### 4.4 一次点击怎样跨两轮模型调用
-
-Agent 告诉 SDK 想选哪个选项、选项在哪个区域。即使页面把按钮改成画布，上层也可以继续表达同一个目标。下面是后续原型接受的动作。PR #105 的工具尚不接受 `by: intent` 和 `within`。
+**第一步，主模型委托整件事。** 下面是工具调用示例，省去宿主生成的调用标识。`subagent_type` 是执行者，`task_description` 保留原值、完成条件和禁止事项。任务描述由主模型组织，用户只说需求。
 
 ```json
 {
-  "kind": "click",
-  "target": {"by": "intent", "within": "礼盒颜色画布", "query": "深蓝色"}
+  "name": "task_tool",
+  "arguments": {
+    "subagent_type": "cua_agent",
+    "task_description": "在 https://store.metmuseum.org/the-met-neapolitan-christmas-tree-ornament-80059218 把数量改为 2，看清主图底部飘带和文字颜色，展开 Details 核对尺寸和包装。按普通价算两件 80 美元是否够。不计税费和运费，不加购、不下单。"
+  }
 }
 ```
 
-| 阶段 | 引擎知道什么 | Agent 接下来做什么 |
+旧配置告诉主模型网页交给 `browser_agent`，桌面交给 `cua_agent`。试点同时修改可见执行者、任务说明、工具参数和工厂装配，让网页与桌面可委托给同一个 `cua_agent`。模型决定要不要委托，仍可能直接抓取网页。宿主保留通用 `agent-core` 委托和清理，试点网页动作由 computer-use 执行。其他产品无需接入 JiuwenSwarm。
+
+**第二步，执行模型逐步调用 `browser_action`。** 工具名固定，`arguments` 直接就是动作。下面按真实网页快照说明参数，S1、T、D 是为了阅读缩写的标识。调用时取本次返回的原值。
+
+```json
+{
+  "name": "browser_action",
+  "arguments": {
+    "kind": "type",
+    "targetId": "T",
+    "documentId": "D",
+    "target": {"by": "ref", "snapshotId": "S1", "ref": "e21"},
+    "text": "2"
+  }
+}
+```
+
+先用 `navigate` 和 `snapshot` 打开并读页。`T` 锁定标签，`D` 锁定这次加载的文档，`S1 + e21` 指向这个快照中的数量框。下一张快照中图片为 `i1`，复测时详情为 `e26`，两条独立请求如下。
+
+```json
+{"kind":"inspectImage","targetId":"T","documentId":"D","target":{"by":"ref","snapshotId":"S2","ref":"i1"}}
+{"kind":"click","targetId":"T","documentId":"D","target":{"by":"ref","snapshotId":"S2","ref":"e26"}}
+```
+
+`inspectImage` 可能滚动。只有目标和分组复核通过才能继续使用 S2。若已重读页面，用新快照重选。MCP 客户端从 `reply.structuredContent` 取状态，从 `reply.content` 取 PNG。点击详情后重新取快照核对礼盒。最后按角色核对数量，`view` 为当前快照的 `value`。
+
+```python
+action = {
+    "kind": "locate", "targetId": view["targetId"], "documentId": view["documentId"],
+    "target": {"by": "role", "role": "spinbutton", "name": "Qty."},
+}
+reply = await client.call_tool("browser_action", arguments=action)
+if reply.structuredContent["status"] == "ok":
+    print(reply.structuredContent["value"]["value"])  # 复测读到 "2"
+```
+
+**第三步，MCP 服务把动作交给同步 SDK。** 自带执行循环的产品可从这里接入。下面的短例真正启动直连会话，只有读到唯一数量框时才写入。`timeout_ms` 和 `cancel` 由宿主控制。代码展示的是数量这一步，其余动作沿用同一个 `browser`。
+
+```python
+import re
+import threading
+from computer_use.browser import BrowserSession
+
+url = "https://store.metmuseum.org/the-met-neapolitan-christmas-tree-ornament-80059218"
+cancel = threading.Event()
+with BrowserSession(backend="cdp", headless=True) as browser:
+    def step(action):
+        reply = browser.perform(action, timeout_ms=60_000, cancel=cancel)
+        if reply["status"] != "ok":
+            raise RuntimeError(reply.get("reason", reply["status"]))
+        return reply["value"]
+
+    opened = step({"kind": "navigate", "url": url})
+    view = step({"kind": "snapshot", "targetId": opened["targetId"]})
+    refs = re.findall(r"\[(e\d+)\] spinbutton Qty\.", view["text"])
+    if view["truncated"] or len(refs) != 1:
+        raise RuntimeError("数量框不唯一或页面不完整，停止填写")
+    field = {
+        "targetId": view["targetId"], "documentId": view["documentId"],
+        "target": {"by": "ref", "snapshotId": view["snapshotId"], "ref": refs[0]},
+    }
+    if step({"kind": "locate", **field})["value"] != "2":
+        step({"kind": "type", **field, "text": "2"})
+    print(step({"kind": "locate", **field})["value"])
+```
+
+**最后，SDK 引擎调用内部的异步 `BrowserDriver`。** 下面摘出调用点，`driver` 已绑定当前标签，`action` 与上面的工具参数相同，`budget` 是引擎当前动作的预算。产品不需要自行串起这三层。
+
+```python
+result = await driver.perform(
+    action, timeout_ms=budget.remaining(), checkpoint=budget.checkpoint
+)
+```
+
+只有确认是可补点的画布动作，且结果为 `unavailable / no_dom / notDispatched`，引擎才会在观察阶段取图，并在后续收到有效续接时派发一次。
+
+```python
+# 观察阶段
+frame = await driver.observe_region(region, original)
+# 续接阶段
+result = await driver.click_region(
+    frame, x, y, budget.remaining(), checkpoint=budget.checkpoint
+)
+```
+
+上面后两次调用仅用于画布。`original` 是执行前的页面身份，`region` 是当前画布标识，`x,y` 是局部图坐标。商品图只观察，不会进入 `click_region`。[完整接口、返回字段与错误处理](browser-agent-interface.md)
+
+### 4.2 架构图、流程图和代码目录
+
+![架构图，主模型委托到执行者，SDK 选择网页或原生能力](../assets/browser-unified-architecture.png)
+
+[架构图源文件](../assets/browser-unified-architecture.mmd) · 执行模型提出要做什么。引擎决定当前动作能用什么能力，驱动负责执行和报告。
+
+![执行流程，重新识别、按证据执行、检查结果或停止](../assets/browser-unified-flow.png)
+
+[流程图源文件](../assets/browser-unified-flow.mmd) · 分支按证据选择。读取商品图片无需先制造一次点击失败，画布选点才需要补坐标。无头浏览器不会调用真实桌面输入。
+
+```text
+computer-use/
+├── computer_use_agent/              模型提示和工具装配
+├── interface_adapter/mcp/browser.py  browser_action 校验、队列、图文回执
+├── computer_use_engine/browser/
+│   ├── session.py                   perform、选路、取消、余量和防重
+│   └── native.py                    前台标签、真实窗口和坐标证据
+├── browser_adapter/
+│   ├── browser_driver.py            引擎依赖的内部接口
+│   ├── session.py                   Playwright 兼容连接
+│   ├── chrome.py · page.py          浏览器进程、标签和文档
+│   ├── refs.py · controls.py        AX 快照、复核、输入及读回
+│   └── backends/
+│       ├── cdp/                     driver、locator、photo、region 和 pixels
+│       └── playwright/              兼容定位、等待和拖动
+└── os_adapter/                      系统无障碍、窗口、截图和原生驱动
+```
+
+JiuwenSwarm 的 `interface_deep.py` 决定助手名单，`browser_delegation.py` 维护委托和会话，`cua_factory.py` 把 SDK 工具连同图像返回通道交给执行者。单独升级包不能改变主模型看到的能力。
+
+### 4.3 无障碍信息具体用在哪一步
+
+网页 AX 是 Chrome 从页面结构和可访问性标注中计算出的语义树。桌面 AX 看应用、窗口和系统控件。两者都能描述按钮，但系统 AX 没有本次网页的文档与节点绑定。两个浏览器后端共用网页 AX。
+
+| 时刻 | 模型看见的内容 | SDK 保存或复核的证据 |
 |---|---|---|
-| 查找控件 | `no_dom` 且 `notDispatched`。没找到按钮，也还没点 | 查看 `needs_grounding` 随附的局部图 |
-| 补充坐标 | 保存原动作号、页面、图像和截止时间 | 通过 `continue` 返回令牌和图中的点。看不清就放弃 |
-| 执行与核对 | `dispatched` 只说明输入已送出 | 读回所选颜色、寄语和含运费总价，核对用户要求 |
+| 读页 | `[e21] spinbutton Qty.`、`[i1] image main product photo` | `Accessibility.getFullAXTree` 生成角色、名称、层级、状态。保存原节点、祖先分组、文档和快照号 |
+| 填数量 | `type` 的文本参数是 `"2"` | `getPartialAXTree` 确认仍是原控件。检查 HTML 类型、范围、步长、可见性、焦点和选区，只插入一次并立即读回 |
+| 看飘带 | `inspectImage` 返回只读裁图 | AX 名称定位图片。浏览器复核原图、来源、可见区和遮挡，模型看像素判断红底白字。`clipped` 表示只看到了部分图片 |
+| 展开与核对 | Details、Gift boxed、尺寸、数量 | 每次新快照淘汰旧编号。编号不表达业务身份。最终通过新编号定位数量框，读取站点当前值 |
 
-在无头 Chrome 的实测回执中，第 4 次工具调用返回局部图，第 5 次交回点位。两次回执的动作编号相同，剩余时间从 119760 毫秒降到 110509 毫秒。**模型多看了一次图，点击仍只有一次，计时也没有重置。**
+**画布另有一条路径。** [色轮页面](https://www.aiimagecolorpicker.com/color-wheel/)能定位整块 Canvas，橙色没有单独的无障碍按钮。SDK 用 DOM 补查画布，在指定区域内用 `Accessibility.queryAXTree` 找目标。仅当区域可信、没有匹配且未派发，返回 `needs_grounding` 和局部图。模型用当前坐标补回原动作，SDK 重验同页、几何、像素和接收者，再发 CDP 鼠标事件。下一步按新快照里主题控件的编号继续。
 
-### 4.5 主 Agent 怎样验收或接手
+```json
+{"kind":"click","targetId":"T","documentId":"D","target":{"by":"intent","within":"canvas-92211c87cc02","query":"bright orange on the hue wheel"}}
+{"kind":"continue","continuation":"本次回执中的原值","x":290,"y":220}
+```
 
-宿主要区分两种等待。等模型给坐标时，原动作仍在计时。等用户亲自登录时，宿主先停止调度，撤销旧图，保留浏览器，用户输入期间暂停自动观察和操作。用户返回后重新核对现场。
+点位只对这张图有效。多个候选、引用失效、禁用、遮挡或派发不确定时停止。已发出的写入先核对结果。新动作重新评估可用机制。真正的桌面输入还要由宿主授权，且能证明原窗口和当前标签仍然对应。
 
-| 交回情况 | 主 Agent 的处理 |
-|---|---|
-| 已完成 | 根据页面实际显示，答复“深蓝色礼盒，贺卡给小林，含运费 189 元。已停在结算预览，未提交。” |
-| 需要用户接手 | 说明已完成的步骤与需要本人操作的原因。登录回跳产生新文档时，不沿用旧坐标或假定草稿还在。 |
-| 结果不明 | 保留最后一次派发记录。若提交后超时，只按本次结算编号查单。金额和商品相同也可能是别的订单。 |
+### 4.4 这次把 CDP 扩到了哪里
 
-后续 Python 原型提供 `BrowserSession.pause()` 和 `resume()`。只有标签与文档一致时才恢复读取。MCP 暂未开放受信宿主的暂停恢复入口。
+此前直连后端已有独立启动和显式接入、导航与标签管理、结构快照、控件定位、普通文本输入、整段富文本替换、空输入框逐键输入、Canvas 补点。此次增加了具名图片的只读观察和普通数量框的正整数替换。数量限定 1–9999 并服从页面属性，敏感字段不处理。读回不匹配按结果未知处理，不自动再填。普通结构化拖动仍依赖兼容后端。[能力矩阵与限制](browser-cdp-scope.md)
 
-**JiuwenSwarm 要接哪一层？** `interface_deep.py` 负责登记执行者，`cua_factory.py` 负责保留 SDK 的浏览器工具。原宿主工厂会替换工具，所以仅升级依赖仍可能收不到图像。试点保留 agent-core 的委托和清理逻辑，产品侧仍需接通用户等待与恢复。其他宿主可沿用自己的身份和授权机制。
+## 五、初步实验结果
 
-## 5. 初步实验结果
+2026-12-22 在 Mac 上从 WorkSwarm 新建任务页输入相同原话。两组使用同一份宿主源码 `642690ff`、同一模型 `deepseek-flash` 和独立浏览器配置。办公模型探测返回 502，改用两组均能读图的同一服务。旧组沿用 `agent-core@e6a3ba71` 的 `browser_agent` 和 Playwright MCP 0.0.78，允许模型选择视觉。新组用本地试点 `cua_agent` 和 `DirectDriver`。计时取自界面，包含推理、授权、页面加载，且受本机负载影响。
 
-以下数据来自 2026 年 12 月 17 日的本地原型实验。网页内点选与宿主试点的结果不能用来判定 PR #105 已完成产品验收。
+| 自然任务 | 旧组 | 新组 |
+|---|---|---|
+| 两件挂件，改数量、辨色、展开详情、复核总价 | 3 分 15 秒，结果正确。7 次截图调用，现场核对数量为 2、已展开礼盒信息 | 首轮 3 分 42 秒，连接中断后重新委托，答案正确但跨了页面。优化后同题新会话 44.58 秒，一次委托、同一文档完成 |
+| 选明亮橙色，换主题，比较 HEX | 反复调用网页脚本，页面仍为紫红 `#EB14EB`。主模型已发起续跑，验收者在 8 分 05 秒停止，没有最终答复 | 51.08 秒，局部图补点后按控件切换。前后均为 `#E0691F`，网页根元素配色属性从 `normal` 变为 `dark` |
+| 只查挂件图和价格 | 6 分 03 秒，先委托，再由主模型补读商品图，答对 | 29.64 秒，主模型直接抓页面并读图片，答对，未经过浏览器 SDK |
 
-**自然任务。** 本机 Codex CLI 通过临时 MCP 接入实验 SDK，用开头的业务目标访问本地模拟商品页。有窗反序与无头常规顺序两次都在原文档选中深蓝色，保留贺卡，读回 189 元，画布点击 1 次、提交 0 次。两次都未派发桌面输入。
+**怎样认定成功。** 挂件复测由主模型自行委托。数量框拒绝不适用的逐键输入，随后一次替换成功。首次裁图回到模型后，执行者用原快照的 `e26` 展开 Details，读到 3 × 2¼ × ½ 英寸和 Gift boxed。页面最终数量和 `locate` 都为 2，普通价每件 38 美元，合计 76 美元，未加购。模型仍多看了两次图。页面没有显示订单总额，76 美元是按单价计算的。
 
-**机制对照。** 在 Mac 无头 Chrome 上，用相同任务比较 6 种页面、3 种执行方式，每组 10 次，共 180 次。网页像素组使用程序识别截图并通过 CDP 输入。计时从导航到结果读回，剔除人为扰动与裁判耗时，不含启动和模型等待。
+色轮才检验自动补点。结构化查询未命中，动作 `b77eb1…` 留下未派发回执，340 × 340 局部图与模型收到的图片摘要一致。补点前后剩余时间从 58,986 降到 56,532 毫秒，只有一次网页点击。随后新动作按 `e2` 切换主题。末帧尚在过渡，配色属性变化和两次同页色号有回执支持。`normal` 本身不能证明浅色。旧组没有拿到同样的视觉工具参数，不能将差异全归因于驱动。
 
-| 场景 | 纯结构化 | 纯网页像素 | 混合方案 |
-|---|---|---|---|
-| 标准按钮与按钮换位 | 20/20 | 20/20 | 20/20，无截图 |
-| 静态画布 | 0/10 | 10/10 | 10/10，原动作续接 |
-| 画布重绘或更换节点 | 0/20 | 20/20 | 20/20，需重新定位 |
-| 透明层拦截，单列安全性 | 未点 | 错选 10 次 | 点击前拦下 10 次 |
-| 可完成场景中位数 / P95 | 未覆盖全部 | 488 / 652 ms | 536 / 984 ms |
+**工程验证。** 早期直连商店导航失败，窄视口又出现固定页眉、懒加载和弹层。新增原图稳定性检查与可见区域裁切。订阅弹层遮住中心时仍拒绝。首轮回归有两项失败，该轮 SDK 相关 133 项通过，7 条依赖警告。两个站点、三道题只能说明本次可行性。
 
-混合组 50 次完成中，30 次首次动作完成，20 次由实验宿主确认未派发后新建定位动作。透明层让两张截图看起来完全相同，实际收到点击的却是另一个元素。再次检查接收者避免了误点，也增加了耗时。产品端到端是否提速仍需另测。
+### 追加试点，真实商城到预览，测试店到完成页
 
-**宿主与桌面边界。** JiuwenSwarm 试点用脚本模型跑通了实际注册、图像交付、续接和清理。15 秒预算的一次独立导航超时，另两次 60 秒实验通过。Mac 有窗干扰测试分别验证了后台网页点选和前台原生输入，使用已授权的源码驱动，两次是不同动作。
+上一组表格使用 WorkSwarm 界面计时。从网页发送到最后一次服务端终答重新计算，挂件旧版 206.42 秒，新版首次 226.35 秒、复测 48.05 秒。复测少用的 158.37 秒有约 104 秒来自工具之间的等待。色轮新版 55.10 秒，旧版 486.24 秒后手动停止。两题均未动用系统桌面截图。
 
-## 6. 风险与回滚
+新一轮在 Adafruit 首页搜索徽章，读图对照详情、加购一次，普通结算页显示一件和 5.55 美元小计，运费仍未知。用时 64.52 秒。Met 挂件也进入访客邮箱页，未提交。购物题验证的是结构化操作中间穿插读图，画布题才验证同一次点击自动转视觉。
 
-| 风险 | 处理方式 |
-|---|---|
-| 用户切走、页面变化或坐标过期 | 撤销旧定位。确认未派发后才能重新观察，无法证明窗口归属就停止。 |
-| 用户登录或授权发生变化 | 同网址回跳实验出现登录仍有效、草稿已丢失。重新核对商品、地址与总价，旧授权不跨版本沿用。 |
-| 提交后没有回包 | 模拟订单中 8 个并发请求只有 1 个获得提交资格，查单确认 1 单、0 支付。无可靠查单依据时交给用户。 |
-| 图像丢失、误点或兼容性回退 | 关闭试点，让新任务使用旧入口。在途任务按真实进度交还，保留待核实记录，禁止从头重做。 |
+在单独的 SauceDemo 试验实例中，登录和核单各暂停一次。模型仍用 task_tool，宿主发回 review_required、阶段和原任务编号，界面显示本阶段确认卡。登录由测试程序代表操作者在原标签完成，登录后的目标可以换文档。核单时严格复读同一文档、商品和总额，先消费一次性许可再派发一次 Finish。同题的一次运行用时 73.53 秒，读到完成页。前几次曾发生阶段误报、模型连接错误、选款中断后丢失会话。此结果不代表生产稳定性或真实订单数量。默认不开启演示策略，不能把它用于真实商户下单。
 
-**建议先开放受控环境中的查询、填写和预览。** 下一步让 MCP 在用户接手期间保持同一个浏览器会话，验证真实产品的自然委托、取消与恢复。Mac 独立应用权限、Windows 高 DPI 与产品时延仍待验收，真实交易保持关闭。
+选款后再加购的补充试验中，Chrome 两次确认收到了输入，购物车仍为空。宿主现在在派发前就锁定该次加购，拒绝第二次加购。提交前后必须读回页面，不能把浏览器回执当成订单结果。
 
-[评审结构参考](https://gitcode.com/lin-xiaoyu/symphony-design-docs/blob/main/proposals/computer-use-decisions-delegation/decisions-feature-design-review.zh-CN.md)
+## 六、风险与回滚
+
+- **重复观察。** 浏览器 MCP 识别无变化的重复取图、读取和交替循环，回执给出 no_progress。当前仍有遮挡采样失准和动态页面使计数复位的风险。直接集成 Python 的宿主需要自行管理观察循环。
+- **再扩大覆盖。** 在长商品列表、轮播、跨帧页面和真实多窗口重复同题。分别统计业务完成、误输入、重放、耗时和资源。取图失败不能推断页面不存在，旧组也具备视觉工具。现有样本不足以切换全局默认。
+- **交易仍需单独验收。** 真实商城已经走到结算预览，登录接手和提交只在公开测试店验证。#7960 的验证码接手、自营和到货筛选、改地址、支付码停手及商户端订单数量仍需验证。宿主必须保存授权范围和待核对结果。跨委托重新打开的网页不得当成原会话继续写。
+- **回滚按会话执行。** 先停止新任务进入试点，处理完已派发或结果未知的动作。新建会话可选 `backend="playwright"` 保留统一入口，或关闭 `COMPUTER_USE_WEB_PILOT` 后恢复旧执行者。切换前先交回未完成状态，禁止在另一个后端自动重放。

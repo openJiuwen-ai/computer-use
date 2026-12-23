@@ -106,6 +106,7 @@ def build(value, *, workspace):
         browser=value.get("browser", False),
         browser_headless=value.get("browser_headless", False),
         browser_executable=value.get("browser_executable"),
+        browser_backend=value.get("browser_backend", "playwright"),
         browser_timeout_ms=value.get("browser_timeout_ms", 15000),
         check_desktop=value.get("check_desktop", False),
         pause_on_user_input=value.get("pause_on_user_input", False),

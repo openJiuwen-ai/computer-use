@@ -55,6 +55,7 @@ class AgentConfig:
     browser_headless: bool = False
     browser_executable: str | None = None
     browser_timeout_ms: int = 15000
+    browser_backend: str = "playwright"
 
     def __post_init__(self):
         if self.allow_global_input is not True and self.allow_global_input is not False:
@@ -65,7 +66,14 @@ class AgentConfig:
             raise TypeError("browser and browser_headless must be booleans")
         if type(self.browser_timeout_ms) is not int or self.browser_timeout_ms < 1:
             raise ValueError("browser_timeout_ms must be a positive integer")
-        if not self.browser and (self.browser_headless or self.browser_executable or self.browser_timeout_ms != 15000):
+        if self.browser_backend not in ("playwright", "cdp"):
+            raise ValueError("browser_backend must be playwright or cdp")
+        if not self.browser and (
+            self.browser_headless
+            or self.browser_executable
+            or self.browser_timeout_ms != 15000
+            or self.browser_backend != "playwright"
+        ):
             raise ValueError("Browser options require browser=True")
         if self.max_iterations < 1 or self.context_window < 1:
             raise ValueError("max_iterations and context_window must be positive")
@@ -75,8 +83,12 @@ class AgentConfig:
             return McpConfig(
                 command=sys.executable,
                 args=(
-                    "-m", "computer_use_mcp", "--browser-headless" if self.browser_headless else "--browser",
-                    "--browser-timeout-ms", str(self.browser_timeout_ms),
+                    "-m",
+                    "computer_use_mcp",
+                    "--browser-headless" if self.browser_headless else "--browser",
+                    "--browser-timeout-ms",
+                    str(self.browser_timeout_ms),
+                    *(("--browser-backend", self.browser_backend) if self.browser_backend != "playwright" else ()),
                     *(("--browser-executable", self.browser_executable) if self.browser_executable else ()),
                 ),
             )

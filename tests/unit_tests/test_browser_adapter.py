@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from computer_use_browser import BrowserAdapter
-from computer_use_browser.actions import Attempt, Rejected, check_url, interact
+from computer_use_browser.backends.playwright.actions import interact
 from computer_use_browser.page import BoundPage
+from computer_use_browser.protocols import Attempt, Rejected, check_url
 
 
 @pytest.mark.parametrize(
@@ -136,3 +137,16 @@ def test_snapshot_does_not_export_ax_input_values():
     snapshot = asyncio.run(BoundPage(None, session, "A").snapshot())
     assert snapshot["text"] == "textbox Field"
     assert "private" not in repr(snapshot)
+
+
+def test_stale_document_is_rejected_before_reading_accessibility_tree():
+    driver = BrowserAdapter()
+    tab = SimpleNamespace(
+        target_id="t",
+        frame=AsyncMock(return_value={"loaderId": "new"}),
+        snapshot=AsyncMock(return_value={"documentId": "new"}),
+    )
+    driver._bound = Mock(return_value=tab)
+    with pytest.raises(Rejected, match="document_changed"):
+        asyncio.run(driver._execute({"kind": "snapshot", "documentId": "old"}, Mock()))
+    tab.snapshot.assert_not_awaited()

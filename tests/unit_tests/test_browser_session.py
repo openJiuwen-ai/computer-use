@@ -171,3 +171,28 @@ def test_desktop_import_does_not_load_playwright():
     subprocess.run(
         [sys.executable, "-c", "import computer_use, sys; assert 'playwright' not in sys.modules"], check=True
     )
+
+
+@pytest.mark.parametrize("action", [
+    {"kind": "snapshot", "cursor": None},
+    {"kind": "snapshot", "cursor": "a" * 33},
+    {"kind": "snapshot", "cursor": "?" * 32},
+    {"kind": "click", "cursor": "a" * 32},
+    {"kind": "snapshot", "mode": "vision", "cursor": "a" * 32},
+])
+def test_page_cursor_only_on_structured_snapshot(session, action):
+    from computer_use_mcp.browser import _VALIDATOR
+
+    assert not _VALIDATOR.is_valid(action)
+    assert session.perform(action)["reason"] == "invalid_action"
+    session._adapter.perform.assert_not_called()
+
+
+def test_page_cursor_reaches_driver(session):
+    from computer_use_mcp.browser import _VALIDATOR
+
+    action = {"kind": "snapshot", "cursor": "a" * 32}
+    assert _VALIDATOR.is_valid(action)
+    session._adapter.perform.return_value = READ
+    assert session.perform(action)["status"] == "ok"
+    assert session._adapter.perform.await_args.args[0]["cursor"] == action["cursor"]

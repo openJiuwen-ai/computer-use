@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .refs import AXRefs
+
 if TYPE_CHECKING:
     from playwright.async_api import Browser, CDPSession, Page
 
@@ -65,6 +67,7 @@ class BoundPage:
         self.page = page
         self.session = session
         self.target_id = target_id
+        self.refs = AXRefs()
 
     @classmethod
     async def bind(cls, page: Page) -> BoundPage:
@@ -79,16 +82,19 @@ class BoundPage:
     async def frame(self) -> dict:
         return (await self.session.send("Page.getFrameTree"))["frameTree"]["frame"]
 
-    async def identity(self, pid: int | None) -> dict:
+    async def window(self) -> dict:
         from playwright.async_api import Error
 
+        try:
+            return await self.session.send("Browser.getWindowForTarget")
+        except Error:
+            return {}
+
+    async def identity(self, pid: int | None) -> dict:
         info = await self.session.send("Target.getTargetInfo")
         target = _target(info["targetInfo"])
         frame = await self.frame()
-        try:
-            window = await self.session.send("Browser.getWindowForTarget")
-        except Error:
-            window = {}
+        window = await self.window()
         world = await self.session.send(
             "Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": "computer-use-observation"}
         )
@@ -111,24 +117,10 @@ class BoundPage:
         """Capture the current viewport at CSS resolution without activating the tab."""
         return await self.page.screenshot(type="png", scale="css")
 
-    async def snapshot(self) -> dict:
+    async def snapshot(self, *, cursor: str | None = None) -> dict:
         """Return accessible names and roles without exporting password/form values."""
         info = _target((await self.session.send("Target.getTargetInfo"))["targetInfo"])
-        document = (await self.frame())["loaderId"]
-        nodes = (await self.session.send("Accessibility.getFullAXTree"))["nodes"]
-        if document != (await self.frame())["loaderId"]:
-            raise RuntimeError("Document changed during snapshot.")
-        lines = []
-        for node in nodes:
-            role = node.get("role", {}).get("value")
-            if node.get("ignored") or role in (None, "none", "generic", "InlineTextBox"):
-                continue
-            name = node.get("name", {}).get("value", "")
-            if not name and role in ("paragraph", "LineBreak"):
-                continue
-            lines.append(f"{role} {name}".strip())
-        text = "\n".join(lines)
-        return {**info, "documentId": document, "text": text[:24000], "truncated": len(text) > 24000}
+        return await self.refs.snapshot(self, info, cursor=cursor)
 
     async def detach(self) -> None:
         if not self.page.is_closed():

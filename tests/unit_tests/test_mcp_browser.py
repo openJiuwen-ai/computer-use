@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from computer_use_mcp import server
-from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker
+from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker, description, input_schema
 from mcp import types
 
 
@@ -81,7 +81,7 @@ def test_browser_only_owns_session_and_preserves_grounding(monkeypatch):
 
     asyncio.run(run())
     assert [event[1:] for event in events] == [
-        ({"headless": False, "native": True, "executable": "chrome"},),
+        ({"headless": False, "native": True, "executable": "chrome", "backend": "playwright"},),
         (click, 4733),
         (resume, 4733),
         ("close",),
@@ -162,3 +162,52 @@ def test_browser_cli_selects_only_the_requested_surface(monkeypatch):
     for args in (["--browser", "--browser-timeout-ms", "0"], ["--browser-executable", "chrome"]):
         with pytest.raises(SystemExit):
             server.cli(args)
+
+
+def test_headless_tool_only_advertises_web_grounding():
+    props = input_schema(headless=True)["properties"]
+    assert props["mode"]["enum"] == ["dom"]
+    for name in ("target", "to"):
+        fields = props[name]["properties"]
+        assert "intent" in fields["by"]["enum"]
+        assert "vision" not in fields["by"]["enum"] and "screenshotRef" not in fields
+    assert 'mode="vision"' not in description(headless=True)
+    window = input_schema(headless=False)["properties"]
+    assert "vision" in window["mode"]["enum"]
+    assert "vision" in window["target"]["properties"]["by"]["enum"]
+    assert 'mode="vision"' in description(headless=False)
+
+
+def test_web_image_observation_has_no_click_authority(monkeypatch):
+    request = {"kind": "inspectImage", "target": {"by": "ref", "ref": "i1", "snapshotId": "s"}}
+
+    class Session:
+        def __init__(self, **kwargs):
+            assert kwargs["headless"]
+
+        def perform(self, action, *, timeout_ms, cancel):
+            assert request == action
+            return {
+                "status": "ok", "actionId": "a", "coordinateSpace": "image_only",
+                "imageBase64": "AQIDBA==", "imageSize": {"width": 120, "height": 90}, "clipped": False,
+            }
+
+        def close(self):
+            pass
+
+    _install(monkeypatch, Session)
+
+    async def run():
+        host = server.ComputerUseServer(browser=BrowserWorker(headless=True))
+        try:
+            result = await _request(host, "browser_action", **request)
+            assert not result.isError
+            assert result.structuredContent["clipped"] is False
+            assert not ({"imageBase64", "screenshotRef", "continuation"} & result.structuredContent.keys())
+            assert isinstance(result.content[1], types.ImageContent)
+            assert result.content[1].data == "AQIDBA=="
+            assert "observation only" in result.content[1].meta["computer-use"]["caption"]
+        finally:
+            await host.browser.close()
+
+    asyncio.run(run())

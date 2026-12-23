@@ -137,15 +137,15 @@ def focus(page):
     page.wait_for_function("document.hasFocus() && document.visibilityState === 'visible'", timeout=5000)
 
 
-def center(png):
+def center(png, color=(24, 77, 154)):
     image = Image.open(io.BytesIO(png)).convert("RGB")
     masks = [
         band.point(lambda pixel, ref=ref: 255 if abs(pixel - ref) <= 20 else 0)
-        for band, ref in zip(image.split(), (24, 77, 154), strict=True)
+        for band, ref in zip(image.split(), color, strict=True)
     ]
     mask = ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2])
     rect = mask.getbbox()
-    require(rect is not None, "No navy swatch in SDK window image")
+    require(rect is not None, "No matching swatch in SDK image")
     left, top, right, bottom = rect
     area = (right - left) * (bottom - top)
     require(area >= 500 and mask.histogram()[255] >= .70 * area, "Ambiguous swatch; refusing to click")
@@ -254,7 +254,65 @@ def exercise(session, page, manager, output, report):
     require(not fresh["hits"] and not fresh["events"], "Reloaded page received stale input")
 
 
-def run(output, executable, report):
+def compare(session, page, manager, output, report):
+    """A scoped background web click, then a foreground native click in the very same tab."""
+    def perform(label, **action):
+        result = session.perform(action, timeout_ms=30000)
+        report["receipts"][label] = summary(result)
+        return result
+
+    fill = perform("fill", kind="type", target={"by": "selector", "query": "#draft"}, text="For Lin")
+    require(fill["status"] == "ok", "Structured fill failed")
+    initial = report["before"] = observe(page)
+    require(initial["draft"] == "For Lin" and not initial["hits"], "Unexpected initial state")
+    for route, name, rgb, count in (("web", "珊瑚红", (212, 111, 89), 1), ("native", "深蓝色", (24, 77, 154), 2)):
+        focus(page)
+        target = ({"by": "intent", "within": "礼盒颜色画布", "query": name}
+                  if route == "web" else {"by": "role", "role": "button", "name": name})
+        request = perform(route + "_request", kind="click", target=target)
+        require(request["status"] == "needs_grounding", "Grounding not requested")
+        require(request["attempts"][-1]["route"] == route, "Wrong image domain")
+        png = base64.b64decode(request["imageBase64"], validate=True)
+        (output / f"{route}.png").write_bytes(png)
+        x, y = center(png, rgb)
+        resume = {"kind": "continue", "continuation": request["continuation"], "x": x, "y": y}
+        if route == "web":
+            decoy = create_decoy(page, manager, False)
+            for tab in (page, decoy):
+                tab.evaluate("""() => {
+                    window.__changes = [];
+                    document.addEventListener("visibilitychange", () => window.__changes.push(document.visibilityState));
+                }""")
+            report["background"] = observe(page)
+        clicked = perform(route + "_continue", **resume)
+        require(clicked["status"] == "ok", "Click failed")
+        require(clicked["actionId"] == request["actionId"], "Unexpected new action")
+        require(clicked["remainingMs"] <= request["remainingMs"], "New budget")
+        require(clicked["attempts"][-1]["dispatch"] == "dispatched", "Missing dispatch")
+        require(perform(route + "_replay", **resume).get("reason") == "stale_continuation", "Replay was possible")
+        page.wait_for_timeout(350)
+        state = report[route] = observe(page)
+        require(identity(state) == identity(initial), "Unexpected document or draft change")
+        require(state["hits"] == count and state["result"] == name, "Wrong option or event count")
+        require(sum(e["event"] == "click" and e["trusted"] for e in state["events"]) == count, "Bad click events")
+        if route == "web":
+            other = report["decoy"] = observe(decoy)
+            require(other["focused"] and not other["events"] and not other["hits"], "Decoy affected")
+            # Chrome can report hasFocus() on both documents after protocol input.
+            # Check visibility continuously, separately from logical document focus.
+            report["visibilityChanges"] = [tab.evaluate("window.__changes") for tab in (page, decoy)]
+            require(not state["visible"] and other["visible"], "Active tab changed")
+            require(report["visibilityChanges"] == [[], []], "Transient tab activation")
+            require(session._computer._controller.transport.session_identity is None, "Native driver started early")
+            decoy.close()
+        read = perform(route + "_read", kind="snapshot")
+        require(read["attempts"][0]["route"] == "dom", "Did not return to a structured read")
+        require(name in read["value"]["text"] and "For Lin" in read["value"]["text"], "Incorrect preview")
+        require(digest(read["value"]["documentId"]) == initial["document"], "Different document")
+        page.screenshot(path=output / f"{route}-after.png")
+
+
+def run(output, executable, report, *, compare_routes=False, backend="playwright"):
     with site() as url, chrome(executable) as (endpoint, pid), sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(endpoint, no_defaults=True)
         manager = browser.new_browser_cdp_session()
@@ -271,8 +329,9 @@ def run(output, executable, report):
             cdp = page.context.new_cdp_session(page)
             target = cdp.send("Target.getTargetInfo")["targetInfo"]["targetId"]
             cdp.detach()
-            with BrowserSession(endpoint=endpoint, target_id=target) as session:
-                exercise(session, page, manager, output, report)
+            with BrowserSession(endpoint=endpoint, target_id=target, backend=backend) as session:
+                scenario = compare if compare_routes else exercise
+                scenario(session, page, manager, output, report)
         finally:
             browser.close()
 
@@ -281,12 +340,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("browser-test-" + time.strftime("%Y%m%d-%H%M%S")))
     parser.add_argument("--executable", help="Chrome executable path")
+    parser.add_argument("--backend", choices=("playwright", "cdp"), default="playwright")
+    parser.add_argument("--compare", action="store_true", help="Exercise all three routes in one tab")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     require(not any(args.output.iterdir()), "Choose an empty output directory")
     report = {"platform": platform.system(), "playwright": version("playwright"), "receipts": {}, "passed": False}
     try:
-        run(args.output, args.executable, report)
+        report["backend"] = args.backend
+        run(args.output, args.executable, report, compare_routes=args.compare, backend=args.backend)
         report["passed"] = True
     finally:
         path = args.output / "report.json"

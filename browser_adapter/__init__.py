@@ -2,6 +2,7 @@
 
 """Optional Chromium mechanism for the synchronous Computer Use engine."""
 
-from .adapter import BrowserAdapter
+from .browser_driver import BrowserDriver
+from .session import BrowserAdapter
 
-__all__ = ["BrowserAdapter"]
+__all__ = ["BrowserAdapter", "BrowserDriver"]

@@ -42,7 +42,8 @@ def parser():
     )
     browser = result.add_mutually_exclusive_group()
     browser.add_argument("--browser", action="store_true", help="Use the browser-only agent with a managed window.")
-    browser.add_argument("--browser-headless", action="store_true", help="Use only structured browser actions.")
+    browser.add_argument("--browser-headless", action="store_true", help="Use web controls and web pixels without desktop input.")
+    result.add_argument("--browser-backend", choices=("playwright", "cdp"))
     result.add_argument("--browser-executable")
     result.add_argument("--browser-timeout-ms", type=int)
     result.add_argument("--max-iterations", type=int)
@@ -156,6 +157,7 @@ async def main(argv=None):
                 "browser": True if args.browser or args.browser_headless else None,
                 "browser_headless": args.browser_headless if args.browser or args.browser_headless else None,
                 "browser_executable": args.browser_executable,
+                "browser_backend": args.browser_backend,
                 "browser_timeout_ms": args.browser_timeout_ms,
                 "check_desktop": args.desktop_check,
                 "pause_on_user_input": args.pause_on_user_input,

@@ -1,12 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Own the browser, live grounding evidence, and operation budget for one client."""
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import copy
 import threading
 from dataclasses import dataclass
 from time import monotonic
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from computer_use.client.computer import Computer
@@ -15,10 +18,22 @@ from computer_use.session.operations import cancellation_scope, current_operatio
 
 from .native import Blocked, Frame, capture, dispatch
 
+if TYPE_CHECKING:
+    from computer_use_browser.browser_driver import BrowserDriver, WebFrame
+
+
+@dataclass(frozen=True)
+class _Handoff:
+    ticket: str
+    target: str
+    document: str
+    deadline: float
+
 
 @dataclass(frozen=True)
 class Pending:
-    frame: Frame
+    frame: Frame | WebFrame
+    route: str
     token: str
     kind: str
     deadline: float
@@ -43,17 +58,38 @@ class _CancellationPair:
         return self.original.is_set() or self.current.is_set()
 
 
+def _valid_reference(action: dict, target: dict) -> bool:
+    """Never reinterpret an invalid reference as a named control or a pixel."""
+    destination = action.get("to")
+    if isinstance(destination, dict) and (
+        destination.get("by") == "ref" or "ref" in destination or "snapshotId" in destination
+    ):
+        return False
+    if target.get("by") != "ref":
+        return action["kind"] != "inspectImage" and "ref" not in target and "snapshotId" not in target
+    return (
+        action["kind"] in ("locate", "waitFor", "click", "type", "inspectImage")
+        and target.keys() == {"by", "snapshotId", "ref"}
+        and all(isinstance(target[key], str) and target[key] for key in ("snapshotId", "ref"))
+    )
+
+
 class BrowserSession:
     """One actor per browser session. The host may cancel from another thread via an Event."""
 
-    def __init__(self, *, headless=False, executable=None, endpoint=None, target_id=None, native=True):
+    def __init__(self, *, headless=False, executable=None, endpoint=None, target_id=None, native=True, backend="playwright"):
+        if backend not in ("playwright", "cdp"):
+            raise ValueError("backend must be playwright or cdp")
+        self._backend = backend
         self._config = {"headless": headless, "executable": executable, "endpoint": endpoint, "target_id": target_id}
         self._native = native and not headless
         self._lock = threading.Lock()
         self._computer = Computer(allow_global_input=False)
-        self._adapter = None
+        self._adapter: BrowserDriver | None = None
+        self._web_uncertain = False
         self._pending = None
         self._used = set()
+        self._handoff: _Handoff | None = None
         self._closed = self._cleanup_uncertain = False
 
     def __enter__(self):
@@ -68,12 +104,76 @@ class BrowserSession:
             if self._closed:
                 return
             self._closed = True
+            self._handoff = None
             self._pending = None
             try:
                 if self._adapter is not None:
                     self._computer._executor.run(self._adapter.close)
             finally:
                 self._computer.close()
+
+    def pause(self, *, target_id: str, document_id: str, ttl_ms: int = 300000) -> dict:
+        """Host only. Freeze an idle actor at the last trusted observation and revoke visual leases."""
+        if not all(isinstance(value, str) and value for value in (target_id, document_id)):
+            raise ValueError("target_id and document_id are required")
+        if type(ttl_ms) is not int or ttl_ms < 1:
+            raise ValueError("ttl_ms must be a positive integer")
+        if not self._lock.acquire(blocking=False):
+            return {"status": "blocked", "reason": "session_busy"}
+        try:
+            if self._closed:
+                return {"status": "blocked", "reason": "session_closed"}
+            if self._adapter is None:
+                return {"status": "blocked", "reason": "session_not_started"}
+            if self._handoff is not None:
+                return {"status": "blocked", "reason": "session_paused"}
+            # Verify ownership before handing over. Never read the page's form or screenshot here.
+            try:
+                current = self._computer._executor.run(lambda: asyncio.wait_for(self._adapter.identity(), timeout=5))
+            except (Exception, asyncio.CancelledError):  # noqa: BLE001 - keep page details out of diagnostics.
+                return {"status": "blocked", "reason": "identity_unavailable"}
+            if current.get("targetId") != target_id or current.get("documentId") != document_id:
+                return {"status": "blocked", "reason": "page_changed"}
+            self._pending = None
+            ticket = uuid4().hex
+            self._handoff = _Handoff(ticket, target_id, document_id, monotonic() + ttl_ms / 1000)
+            return {"status": "paused", "ticket": ticket}
+        finally:
+            self._lock.release()
+
+    def resume(self, ticket: str, *, timeout_ms=15000, cancel=None) -> dict:
+        """Host only. Return a fresh structured observation. Never replay an earlier action."""
+        if type(timeout_ms) is not int or timeout_ms < 1:
+            raise ValueError("timeout_ms must be a positive integer")
+        receipt = {"actionId": uuid4().hex, "attempts": []}
+        if not self._lock.acquire(blocking=False):
+            return _failed(receipt, "blocked", "session_busy")
+        try:
+            if self._closed:
+                return _failed(receipt, "blocked", "session_closed")
+            handoff = self._handoff
+            if not handoff or type(ticket) is not str or ticket != handoff.ticket:
+                return _failed(receipt, "blocked", "invalid_handoff")
+            if monotonic() >= handoff.deadline:
+                return _failed(receipt, "blocked", "handoff_expired")
+            deadline = min(handoff.deadline, monotonic() + timeout_ms / 1000)
+            action = {"kind": "snapshot", "targetId": handoff.target, "documentId": handoff.document}
+            self._cancel = cancel
+            self._used.add(receipt["actionId"])
+            result = self._computer._executor.run(lambda: self._run(action, receipt, deadline))
+            if result["status"] != "ok":
+                return result
+            if cancel is not None and cancel.is_set():
+                return _failed(receipt, "cancelled", "cancelled")
+            if monotonic() >= deadline:
+                return _failed(receipt, "timeout", "budget_exhausted")
+            if result.get("targetId") != handoff.target or result["value"].get("documentId") != handoff.document:
+                return _failed(receipt, "blocked", "page_changed")
+            self._handoff = None
+            return result
+        finally:
+            self._cancel = None
+            self._lock.release()
 
     def perform(self, action: dict, *, timeout_ms=15000, cancel=None) -> dict:
         """Execute one intent. A visual continuation consumes its original deadline and ID."""
@@ -90,21 +190,66 @@ class BrowserSession:
         try:
             if self._closed:
                 return _failed(receipt, "blocked", "session_closed")
+            if self._handoff is not None:
+                return _failed(receipt, "blocked", "session_paused")
             if not isinstance(action_id, str) or not action_id or not isinstance(action.get("kind"), str):
                 return _failed(receipt, "error", "invalid_action")
             target = action.get("target", {})
             mode = action.get("mode")
             if not isinstance(target, dict) or mode not in (None, "dom", "vision"):
                 return _failed(receipt, "error", "invalid_action")
+            if "cursor" in action:
+                cursor = action["cursor"]
+                if (
+                    action["kind"] != "snapshot" or mode == "vision" or not isinstance(cursor, str)
+                    or len(cursor) != 32 or any(c not in "0123456789abcdef" for c in cursor)
+                ):
+                    return _failed(receipt, "error", "invalid_action")
+            if not _valid_reference(action, target):
+                return _failed(receipt, "error", "invalid_target")
+            if "within" in target and target.get("by") != "intent":
+                return _failed(receipt, "error", "invalid_target")
+            if target.get("by") == "intent" and action["kind"] != "click":
+                return _failed(receipt, "error", "invalid_target")
+            if "entry" in action:
+                text = action.get("text")
+                if (
+                    action["kind"] != "type" or action["entry"] != "keys"
+                    or not isinstance(text, str) or not text.isprintable() or not 1 <= len(text) <= 128
+                    or target.get("by") not in {"ref", "role", "selector", "text"}
+                ):
+                    return _failed(receipt, "error", "invalid_key_entry")
+            if action["kind"] == "type" and action.get("sensitive", False) is not False:
+                return _failed(receipt, "blocked", "grant_required")
+            if self._web_uncertain and action["kind"] in ("click", "type", "drag", "continue"):
+                return _failed(receipt, "blocked", "web_cleanup_uncertain")
             visual = target.get("by") == "vision" or action["kind"] == "continue"
             if (mode == "dom" and visual) or (mode == "vision" and not visual and action["kind"] != "snapshot"):
                 return _failed(receipt, "blocked", "conflicting_mode")
             pending = self._pending
+            if action["kind"] == "discard":
+                if not pending or pending.kind == "snapshot" or action.get("continuation") != pending.token:
+                    return _failed(receipt, "blocked", "stale_continuation")
+                if action.get("actionId", pending.action_id) != pending.action_id:
+                    return _failed(receipt, "blocked", "action_changed")
+                self._pending = None
+                return {
+                    "status": "ok",
+                    "value": {"discarded": True},
+                    "attempts": pending.attempts,
+                    "actionId": pending.action_id,
+                    "targetId": pending.frame.identity["targetId"],
+                    "remainingMs": max(0, int((pending.deadline - monotonic()) * 1000)),
+                }
             if action["kind"] == "continue":
                 if not pending or pending.kind == "snapshot" or action.get("continuation") != pending.token:
                     return _failed(receipt, "blocked", "stale_continuation")
                 if action.get("actionId", pending.action_id) != pending.action_id:
                     return _failed(receipt, "blocked", "action_changed")
+                if "target" in action or (pending.route == "web" and mode == "vision"):
+                    return _failed(receipt, "blocked", "conflicting_mode")
+                if pending.kind != "drag" and "to" in action:
+                    return _failed(receipt, "error", "invalid_target")
                 deadline = min(deadline, pending.deadline)
                 receipt.update(actionId=pending.action_id, attempts=pending.attempts)
                 if pending.cancel:
@@ -114,7 +259,18 @@ class BrowserSession:
                         cancel = _CancellationPair(pending.cancel, cancel)
             elif action_id in self._used:
                 return _failed(receipt, "blocked", "duplicate_action")
-            elif visual and (not pending or pending.kind != "snapshot" or target.get("screenshotRef") != pending.token):
+            elif pending and pending.route == "web":
+                # A separately requested screenshot would turn one unresolved regional
+                # choice into unrestricted window input with a new action deadline.
+                remaining = int((pending.deadline - monotonic()) * 1000)
+                if remaining > 0 and not (pending.cancel and pending.cancel.is_set()):
+                    receipt.update(pendingActionId=pending.action_id, remainingMs=remaining)
+                    return _failed(receipt, "blocked", "grounding_pending")
+            if (
+                action["kind"] != "continue"
+                and visual
+                and (not pending or pending.kind != "snapshot" or target.get("screenshotRef") != pending.token)
+            ):
                 return _failed(receipt, "blocked", "stale_screenshot")
             self._pending = None
             self._used.add(receipt["actionId"])
@@ -161,9 +317,15 @@ class BrowserSession:
         """SessionPipeline branch. A fresh structured operation always starts with the DOM."""
         budget = current_operation_budget()
         if self._adapter is None:
-            from computer_use_browser import BrowserAdapter
+            # Backend selection belongs to the host and stays fixed for this actor.
+            if self._backend == "cdp":
+                from computer_use_browser.backends.cdp.driver import DirectDriver
 
-            adapter = BrowserAdapter()
+                adapter = DirectDriver()
+            else:
+                from computer_use_browser import BrowserAdapter
+
+                adapter = BrowserAdapter()
             await adapter.start(**self._config)
             self._adapter = adapter
         kind = action["kind"]
@@ -178,24 +340,41 @@ class BrowserSession:
                 if action.get(key, original[key]) != original[key]:
                     raise Blocked("page_changed")
             return await self._observe(kind, receipt, original)
-        fallback = kind in {"click", "drag"} and self._native and action.get("mode") != "dom"
+        scoped = target.get("by") == "intent"
+        fallback = (
+            kind in {"click", "drag"}
+            and target.get("by") != "ref"
+            and (scoped or self._native)
+            and action.get("mode") != "dom"
+        )
         original = None
         if fallback:
             try:
                 original = await self._adapter.identity()
             except Exception:  # noqa: BLE001 - unavailable window evidence must not disable valid DOM operations.
                 fallback = False
-        reading = kind in {"snapshot", "locate", "waitFor", "tabs"}
+        reading = kind in {"snapshot", "locate", "waitFor", "tabs", "inspectImage"}
         attempt = {"route": "dom", "dispatch": "notDispatched" if reading else "unknown"}
+        if kind == "inspectImage":
+            attempt.update(route="web", phase="observe")
         receipt["attempts"].append(attempt)
         try:
             result = await self._adapter.perform(action, timeout_ms=budget.remaining(), checkpoint=budget.checkpoint)
         except asyncio.CancelledError as error:
             attempt["dispatch"] = getattr(error, "dispatch", attempt["dispatch"])
+            self._record_cleanup(attempt, getattr(error, "cleanup", None))
             raise
+        self._record_cleanup(attempt, result.get("cleanup"))
         attempt.update(dispatch=result["dispatch"], reason=result.get("reason"))
         receipt["targetId"] = result.get("targetId")
         if result["status"] == "ok":
+            if kind == "inspectImage":
+                image = dict(result["value"])
+                png = image.pop("png")
+                return {
+                    **receipt, **image, "status": "ok", "coordinateSpace": "image_only",
+                    "imageBase64": base64.b64encode(png).decode("ascii"),
+                }
             return {**receipt, "status": "ok", "value": result.get("value")}
         if (
             fallback
@@ -203,28 +382,54 @@ class BrowserSession:
             and result["reason"] == "no_dom"
             and attempt["dispatch"] == "notDispatched"
         ):
-            return await self._observe(kind, receipt, original)
+            return await self._observe(kind, receipt, original, target["within"] if scoped else None)
         status = {"timeout": "timeout", "cancelled": "cancelled"}.get(result.get("reason"), "error")
         return _failed(receipt, status, result["reason"])
 
-    async def _observe(self, kind, receipt, original):
-        if not self._native:
+    async def _observe(self, kind, receipt, original, region=None):
+        if not region and not self._native:
             raise Blocked("native_unavailable")
         budget = current_operation_budget()
         budget.checkpoint()
-        receipt["attempts"].append({"route": "native", "phase": "observe", "dispatch": "notDispatched"})
-        frame = await capture(self._computer, self._adapter, original)
+        route = "web" if region else "native"
+        attempt = {"route": route, "phase": "observe", "dispatch": "notDispatched"}
+        receipt["attempts"].append(attempt)
+        if region:
+            from computer_use_browser.protocols import Rejected
+
+            try:
+                frame = await self._adapter.observe_region(region, original)
+                if frame.identity.get("layout") != original.get("layout"):
+                    attempt["preparation"] = "scroll"
+            except Rejected as error:
+                attempt["reason"] = str(error)
+                raise Blocked(str(error)) from error
+        else:
+            frame = await capture(self._computer, self._adapter, original)
         token = uuid4().hex
         budget.checkpoint()
         self._pending = Pending(
-            frame, token, kind, budget.deadline, receipt["actionId"], copy.deepcopy(receipt["attempts"]), self._cancel
+            frame,
+            route,
+            token,
+            kind,
+            budget.deadline,
+            receipt["actionId"],
+            copy.deepcopy(receipt["attempts"]),
+            self._cancel,
         )
         result = dict(
             receipt,
             targetId=frame.identity["targetId"],
+            documentId=frame.identity["documentId"],
+            coordinateSpace="region_css" if region else "window_image",
             screenshotRef=token,
             imageBase64=base64.b64encode(frame.png).decode("ascii"),
         )
+        if region:
+            left, top, right, bottom = frame.crop
+            result["imageSize"] = {"width": right - left, "height": bottom - top}
+            result["next"] = ["continue", "discard"]
         if kind == "snapshot":
             return {**result, "status": "ok"}
         return {**result, "status": "needs_grounding", "continuation": token, "remainingMs": budget.remaining()}
@@ -244,14 +449,17 @@ class BrowserSession:
             ):
                 raise Blocked("stale_screenshot")
         target_id = pending.frame.identity["targetId"]
-        if self._cleanup_uncertain:
+        if pending.route == "native" and self._cleanup_uncertain:
             raise Blocked("native_cleanup_uncertain")
         document = pending.frame.identity["documentId"]
         if action.get("documentId", document) != document or action.get("targetId", target_id) != target_id:
             raise Blocked("target_changed")
         receipt["targetId"] = target_id
-        attempt = {"route": "native", "phase": "input", "dispatch": "notDispatched"}
+        receipt["documentId"] = document
+        attempt = {"route": pending.route, "phase": "input", "dispatch": "notDispatched"}
         receipt["attempts"].append(attempt)
+        if pending.route == "web":
+            return await self._web_click(receipt, pending.frame, source, attempt)
         try:
             result = await dispatch(
                 self._computer, self._adapter, pending.frame, kind, source, action.get("to"), attempt
@@ -260,3 +468,28 @@ class BrowserSession:
             if attempt.get("cleanup") in ("unknown", "failed"):
                 self._cleanup_uncertain = True
         return {**receipt, **result}
+
+    def _record_cleanup(self, attempt, cleanup):
+        if cleanup:
+            attempt["cleanup"] = cleanup
+        if cleanup in ("unknown", "failed"):
+            self._web_uncertain = True
+
+    async def _web_click(self, receipt, frame, source, attempt):
+        budget = current_operation_budget()
+        budget.checkpoint()
+        attempt.update(mechanism="cdp.Input.dispatchMouseEvent", dispatch="unknown")
+        try:
+            result = await self._adapter.click_region(
+                frame, source.get("x"), source.get("y"), budget.remaining(), checkpoint=budget.checkpoint
+            )
+            attempt.update(dispatch=result["dispatch"], reason=result.get("reason"))
+            self._record_cleanup(attempt, result.get("cleanup"))
+        except asyncio.CancelledError as error:
+            attempt["dispatch"] = getattr(error, "dispatch", "unknown")
+            self._record_cleanup(attempt, getattr(error, "cleanup", None))
+            raise
+        if result["status"] != "ok":
+            status = {"timeout": "timeout", "cancelled": "cancelled"}.get(result.get("reason"), "blocked")
+            return _failed(receipt, status, result["reason"])
+        return {**receipt, "status": "ok", "value": result["value"]}

@@ -220,3 +220,13 @@ def test_browser_cli_sends_receipt_but_omits_page_data_from_event_log(model_serv
     events = next((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl")).read_text()
     assert "browser_action" in events and "snapshot" in events
     assert "private gift" not in events and "private preview" not in events
+
+
+def test_host_can_select_one_browser_backend():
+    config = AgentConfig(browser=True, browser_backend="cdp")
+    args = config.mcp_config().args
+    assert args[args.index("--browser-backend") + 1] == "cdp"
+    with pytest.raises(ValueError):
+        AgentConfig(browser_backend="cdp")
+    with pytest.raises(ValueError):
+        AgentConfig(browser=True, browser_backend="other")
