@@ -24,7 +24,10 @@ def _eval(session, expression):
 
 @pytest.fixture(params=["cdp", "playwright"])
 def page(request):
-    pytest.importorskip("playwright.async_api" if request.param == "playwright" else "websockets")
+    if request.param == "playwright":
+        pytest.importorskip("playwright.async_api")
+    else:
+        pytest.importorskip("websockets", minversion="15")
     try:
         chrome_binary(None)
     except FileNotFoundError:

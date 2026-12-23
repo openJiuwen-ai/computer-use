@@ -68,12 +68,8 @@ class AgentConfig:
             raise ValueError("browser_timeout_ms must be a positive integer")
         if self.browser_backend not in ("playwright", "cdp"):
             raise ValueError("browser_backend must be playwright or cdp")
-        if not self.browser and (
-            self.browser_headless
-            or self.browser_executable
-            or self.browser_timeout_ms != 15000
-            or self.browser_backend != "playwright"
-        ):
+        custom_browser = self.browser_timeout_ms != 15000 or self.browser_backend != "playwright"
+        if not self.browser and any((self.browser_headless, self.browser_executable, custom_browser)):
             raise ValueError("Browser options require browser=True")
         if self.max_iterations < 1 or self.context_window < 1:
             raise ValueError("max_iterations and context_window must be positive")

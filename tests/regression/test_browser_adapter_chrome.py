@@ -13,13 +13,32 @@ from PIL import Image
 
 URL = "https://example.test/card"
 HTML = """<!doctype html><title>Cards</title>
-<input type="hidden" id="hidden" value="fake-hidden"><input aria-label="Gift"><input id="secret" type="password" value="fake-private">
+<input type="hidden" id="hidden" value="fake-hidden">
+<input aria-label="Gift"><input id="secret" type="password" value="fake-private">
+<input type="number" name="pin" aria-label="Code" value="1234">
+<input type="number" name="shopping-quantity" aria-label="Quantity" value="1">
 <button disabled>Unavailable</button><button onclick="out.textContent='Saved'">Save</button>
 <span>Save</span><output id="out"></output><canvas></canvas>
 <script>
 Object.defineProperty(document, 'visibilityState', {get: () => 'visible'});
 document.hasFocus = () => true;
 </script>"""
+
+
+async def _check_number_fields(call, page):
+    # A semantic lookup and a CSS lookup must agree with the numbered-ref path.
+    code = {"by": "role", "role": "spinbutton", "name": "Code"}
+    selector = {"by": "selector", "query": "input[name=pin]"}
+    seen = await call("locate", target=selector)
+    denied = await call("type", target=code, text="4567")
+    assert seen["value"]["value"] is None
+    assert denied["reason"] == "requires_user_input" and denied["dispatch"] == "notDispatched"
+    assert await page.locator(selector["query"]).input_value() == "1234"
+    assert (await call("waitFor", target=code))["value"]["value"] is None
+
+    quantity = {"by": "role", "role": "spinbutton", "name": "Quantity"}
+    assert (await call("type", target=quantity, text="2"))["dispatch"] == "dispatched"
+    assert (await call("locate", target=quantity))["value"]["value"] == "2"
 
 
 async def _exercise():
@@ -49,6 +68,7 @@ async def _exercise():
             assert (await call("locate", target={"by": "selector", "query": field}))["value"]["value"] is None
         denied = await call("type", target={"by": "selector", "query": "#secret"}, text="test")
         assert denied["reason"] == "requires_user_input" and denied["dispatch"] == "notDispatched"
+        await _check_number_fields(call, page)
         missing = await call("click", target={"by": "text", "query": "color"})
         assert missing["status"] == "unavailable" and missing["reason"] == "no_dom"
         ambiguity = await call("click", target={"by": "text", "query": "Save"})

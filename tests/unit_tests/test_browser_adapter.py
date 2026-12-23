@@ -150,3 +150,26 @@ def test_stale_document_is_rejected_before_reading_accessibility_tree():
     with pytest.raises(Rejected, match="document_changed"):
         asyncio.run(driver._execute({"kind": "snapshot", "documentId": "old"}, Mock()))
     tab.snapshot.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["navigate", "newPage", "closePage"])
+def test_stale_document_rejected_before_page_mutation(kind):
+    page = Mock()
+    page.context.new_page = AsyncMock()
+    page.goto = AsyncMock()
+    page.close = AsyncMock()
+    tab = SimpleNamespace(target_id="t", page=page, frame=AsyncMock(return_value={"loaderId": "new"}))
+    driver = BrowserAdapter()
+    driver._bound = Mock(return_value=tab)
+    driver._openers[page] = Mock()
+    driver._openers[page].is_closed.return_value = False
+    attempt = Attempt(monotonic() + 2)
+    action = {"kind": kind, "targetId": "t", "documentId": "old"}
+    if kind == "navigate":
+        action["url"] = "https://example.org/"
+    with pytest.raises(Rejected, match="document_changed"):
+        asyncio.run(driver._execute(action, attempt))
+    page.goto.assert_not_awaited()
+    page.close.assert_not_awaited()
+    page.context.new_page.assert_not_awaited()
+    assert attempt.dispatch == "notDispatched"

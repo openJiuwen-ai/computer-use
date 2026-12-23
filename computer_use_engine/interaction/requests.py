@@ -101,4 +101,6 @@ if TYPE_CHECKING:
 
     from .agent.requests import InterfaceRequest
 
-    InteractionRequest: TypeAlias = InterfaceRequest | FindElement | ExecuteAction | ComputerInput | AppDragInput | BrowserAction
+    InteractionRequest: TypeAlias = (
+        InterfaceRequest | FindElement | ExecuteAction | ComputerInput | AppDragInput | BrowserAction
+    )

@@ -149,11 +149,10 @@ def _rows(nodes, by_id, surfaces):
         # Chromium exposes unlabelled contenteditable hosts as generic. Stop at
         # the editor below so editable descendants never become separate refs.
         editor = role == "generic" and bool(props.get("editable"))
-        if (
-            (not node.get("ignored") or anonymous_canvas)
-            and (editor or role not in (None, "none", "generic", "InlineTextBox"))
-            and (name or role not in ("paragraph", "LineBreak"))
-        ):
+        visible = not node.get("ignored") or anonymous_canvas
+        semantic = editor or role not in (None, "none", "generic", "InlineTextBox")
+        meaningful = name or role not in ("paragraph", "LineBreak")
+        if visible and semantic and meaningful:
             yield node, depth, role, name, props, editor
             depth += 1
         # Blink also exposes a field's current value via its descendant StaticText.
@@ -245,7 +244,7 @@ async def _appearance(tab, frame):
         if value in ("normal", "light", "dark", "only light", "only dark", "light dark", "dark light"):
             return {"rootColorScheme": value}
     except (KeyError, RuntimeError, Rejected):
-        pass  # Optional CSS evidence must never turn a protocol error into a guessed theme.
+        return {}  # Missing CSS evidence does not establish a theme.
     return {}
 
 
@@ -303,7 +302,9 @@ class AXRefs:
         if any(frame.get(k) != self._frame.get(k) for k in ("loaderId", "id")):
             raise Rejected("stale_ref")
         node = next((n for n in nodes if n.get("backendDOMNodeId") == ref.node), None)
-        if node is None or node.get("parentId") != parent or (node.get("ignored") and not _unlabelled(node)):
+        if node is None or node.get("parentId") != parent:
+            raise Rejected("stale_ref")
+        if node.get("ignored") and not _unlabelled(node):
             raise Rejected("stale_ref")
         if _control(node, {n["nodeId"]: n for n in nodes}) != ref:
             raise Rejected("stale_ref")
@@ -338,9 +339,9 @@ class AXRefs:
             current = _control(node, {n["nodeId"]: n for n in nodes})
             # A click on a checkbox after the user toggles it would undo their
             # change. Reads still work, and edits may legitimately expand a menu.
-            if current != ref or (
-                action["kind"] == "click" and (current.click_state != ref.click_state or current.url != ref.url)
-            ):
+            if current != ref:
+                raise Rejected("stale_ref")
+            if action["kind"] == "click" and (current.click_state != ref.click_state or current.url != ref.url):
                 raise Rejected("stale_ref")
             # Carousels may reuse an image element and label. The image probe
             # takes over while scrolling, including a pending lazy load.

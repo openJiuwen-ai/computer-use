@@ -25,7 +25,7 @@ class Attempt:
     def remaining(self) -> int:
         ms = int((self.deadline - monotonic()) * 1000)
         if ms <= 0:
-            raise TimeoutError
+            raise TimeoutError()
         return ms
 
     def begin_write(self) -> int:

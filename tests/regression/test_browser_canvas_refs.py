@@ -40,7 +40,7 @@ def sdk(request):
     if request.param == "playwright":
         pytest.importorskip("playwright.async_api")
     else:
-        pytest.importorskip("websockets")
+        pytest.importorskip("websockets", minversion="15")
     try:
         chrome_binary(None)
     except FileNotFoundError:

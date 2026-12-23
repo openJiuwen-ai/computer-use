@@ -22,7 +22,10 @@ async def _settle(release: asyncio.Task) -> None:
     """Drain the one outstanding release, even if both driver and host time out."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _RELEASE_GRACE
-    while not release.done() and (remaining := deadline - loop.time()) > 0:
+    while not release.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
         try:
             await asyncio.wait([release], timeout=remaining)
         except asyncio.CancelledError:

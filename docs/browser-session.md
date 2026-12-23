@@ -6,12 +6,13 @@
 
 ## 在当前源码上运行
 
-使用 Python 3.11 以上环境、已安装的 Google Chrome 和本版原生驱动。按[源码构建说明](build-from-source.md)准备本机环境。源码安装时加上可选依赖，例如 `python -m pip install -e ".[browser,mcp]"`。参考 Agent 再加 `agent`。桌面操作无需安装 Playwright。直连 Chrome 选择 `python -m pip install -e ".[cdp,mcp]"`，无需安装 Playwright 和 Agent 框架。结构化和网页内像素路径都不会拉起原生驱动。
+使用 Python 3.11 以上环境、已安装的 Google Chrome。原生窗口输入另需本版原生驱动。按[源码构建说明](build-from-source.md)准备本机环境。源码安装时加上可选依赖，例如 `python -m pip install -e ".[browser,mcp]"`。参考 Agent 再加 `agent`。桌面操作无需安装 Playwright。直连 Chrome 选择 `python -m pip install -e ".[cdp,mcp]"`，无需安装 Playwright 和 Agent 框架。结构化和网页内像素路径都不会拉起原生驱动。
 
 ```python
 from computer_use.browser import BrowserSession
 
-with BrowserSession(headless=True) as session:
+# 直连 Chrome 使用 [cdp]。使用 [browser] 时可以省略 backend，默认选择 Playwright。
+with BrowserSession(headless=True, backend="cdp") as session:
     page = session.perform({"kind": "navigate", "url": "https://docs.python.org/zh-cn/3/"}, timeout_ms=30000)
     if page["status"] == "ok":
         tree = session.perform({"kind": "snapshot", "targetId": page["targetId"]})

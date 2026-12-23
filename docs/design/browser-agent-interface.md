@@ -4,6 +4,8 @@
 
 ## 主 Agent 发出一次委托
 
+下面的委托和恢复示例使用另行接入 SDK 的 JiuwenSwarm 试点。这个仓库提供的是 SDK、MCP 和参考 Agent。
+
 JiuwenSwarm 主模型沿用 `task_tool`。试点参数如下，`task_description` 中保留原值、目标、限制和停止条件。工具同步等待被委托的执行者交付，模型不用为每个控件重新派任务。
 
 ```json
@@ -20,7 +22,7 @@ JiuwenSwarm 主模型沿用 `task_tool`。试点参数如下，`task_description
 |---|---|
 | `subagent_type` | 必填字符串。试点的浏览器任务选 `cua_agent` |
 | `task_description` | 必填字符串。一整件事的描述，传入用户指定的链接、原值和核验条件 |
-| `resume_task_id` | 首次省略。仅有可恢复的原任务才传，试点只允许复核，不重复写入 |
+| `resume_task_id` | 首次省略。仅在宿主保留原任务时传。普通超时只允许复核。单独启用的测试店试点有自己的登录、核单确认流程 |
 
 不增加 `app.delegate` 或 `inputs` 等参数。旧 `browser_agent` 专用的 `browser_capabilities` 在试点工具说明及参数中移除。框架本身仍由 JiuwenSwarm 使用。
 
@@ -57,7 +59,7 @@ JiuwenSwarm 主模型沿用 `task_tool`。试点参数如下，`task_description
 
 ## 三种接入方式
 
-- **JiuwenSwarm**。在宿主创建 `JiuWenSwarmDeepAdapter(sdk_browser_pilot=True, sdk_browser_backend="cdp")`。试点默认关闭，开启后默认使用 Playwright。当前是构造参数，无产品界面开关。宿主仍需安装本轮 SDK 与所选依赖。
+- **JiuwenSwarm**。在试点宿主创建 `JiuWenSwarmDeepAdapter(sdk_browser_pilot=True, sdk_browser_backend="cdp")`。试点默认关闭，开启后默认使用 Playwright。试点宿主还支持用环境变量 `COMPUTER_USE_WEB_PILOT=cdp` 启动。宿主仍需安装本轮 SDK 与所选依赖。
 - **自有主模型**。`python -m computer_use_mcp --browser-headless --browser-backend cdp`，或调用 `BrowserSession(backend="cdp", headless=True)`。这两种入口可以独立于 agent-core 执行。接入方保留自己的模型循环。
 - **参考 Agent**。它使用 openJiuwen 的通用 Agent 框架。已有 `model` 时可按以下形式调用。
 
@@ -73,7 +75,7 @@ async def run_browser_task(model, instruction):
         )
 ```
 
-[参考 Agent](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/computer_use_agent/agent.py#L80-L113) 返回其框架结果，不提供 JiuwenSwarm 的 `browser_orchestration` 格式。上例执行完就退出上下文，适用于一次完整任务。要支持暂停和恢复，宿主需持有同一工作进程和浏览器连接。自带任务循环的主模型也可以直接充当执行者，按下表逐步调 MCP 或 Python，无需安装 JiuwenSwarm。
+[参考 Agent](../../computer_use_agent/agent.py) 返回其框架结果，不提供 JiuwenSwarm 的 `browser_orchestration` 格式。上例执行完就退出上下文，适用于一次完整任务。要支持暂停和恢复，宿主需持有同一工作进程和浏览器连接。自带任务循环的主模型也可以直接充当执行者，按下表逐步调 MCP 或 Python，无需安装 JiuwenSwarm。
 
 ## 1. 执行者使用的入口
 
@@ -119,7 +121,7 @@ async def run_browser_task(model, instruction):
 | `type` | 结构化 `target` 和 `text` | 替换字段内容。受保护的输入要求用户处理 |
 | `drag` | 起点 `target` 和终点 `to` | Playwright 结构化拖动给两个定位条件，直连后端暂未开放。原生视觉拖动的终点给图内坐标 |
 | `continue` | `continuation`、整数 `x,y`，拖动另给 `to:{x,y}` | 在返回图片内补点，沿用原动作编号、期限和取消信号 |
-| `discard` *原型新增* | `continuation` | 放弃尚未写入的补定位请求。原型等待补点期间拦截新动作 |
+| `discard` | `continuation` | 放弃尚未写入的补定位请求。网页区域等待补点期间拦截新动作 |
 
 **目标写法**　下表是 `target` 的值。默认优先语义目标，只有宿主或页面证据明确时才使用 CSS。模型不应凭空猜测选择器。
 
@@ -130,9 +132,9 @@ async def run_browser_task(model, instruction):
 | 文本 | `{"by":"text","query":"保存草稿"}` | 精确文字 |
 | CSS | `{"by":"selector","query":"#result"}` | 指定网页元素 |
 | 明确请求的窗口图 | `{"by":"vision","screenshotRef":"S","x":90,"y":60}` | 先做视觉快照，再新建点击或拖动。这个流程有两个动作编号 |
-| 具名区域里的选项 *原型新增* | `{"by":"intent","within":"礼盒颜色画布","query":"深蓝色"}` | 仅 `click`。先在区域内找同名按钮，符合要求的主文档 Canvas 才能返回局部图 |
+| 具名区域里的选项 | `{"by":"intent","within":"礼盒颜色画布","query":"深蓝色"}` | 仅 `click`。先在区域内找同名按钮，符合要求的主文档 Canvas 才能返回局部图 |
 
-顶层 `actionId` 可省略，由 SDK 生成。对从结构快照决定的控件操作，建议同时传 `targetId` 与 `documentId`，避免切错标签或刷新后沿用旧依据。前者标识标签，后者来自文档加载标识，同文档重绘仍可替换元素。`mode:"dom"` 限制结构化执行。`mode:"vision"` 用于显式视觉路径。原型新增 `type.sensitive=true` 时按 `grant_required` 拦截，不能把明文秘密先发给模型。
+顶层 `actionId` 可省略，由 SDK 生成。对从结构快照决定的控件操作，建议同时传 `targetId` 与 `documentId`，避免切错标签或刷新后沿用旧依据。前者标识标签，后者来自文档加载标识，同文档重绘仍可替换元素。`mode:"dom"` 限制结构化执行。`mode:"vision"` 用于显式视觉路径。本版提供 `type.sensitive=true` 时按 `grant_required` 拦截，不能把明文秘密先发给模型。
 
 **实际校验边界**　工具顶层 JSON Schema 只强制 `kind`，并拒绝额外字段。具体动作还需执行层校验。例如 `{"kind":"click"}` 能通过静态 Schema，却缺少可执行目标。上表给的是调用时应满足的条件。建议下一版把各动作条件同时写进工具定义与运行时校验。
 
@@ -186,16 +188,16 @@ MCP 的 `structuredContent` 是结构化回执，第一段文本内容也是同�
 {"kind":"locate","targetId":"T","documentId":"D","target":{"by":"selector","query":"#result"}}
 ```
 
-测试回执依次出现 `dom / no_dom / notDispatched`、`web / observe / notDispatched`、`web / input / dispatched`。第二、三行同一动作，余量由 7749 降至 7508 毫秒。图上坐标从左上角算起，`region_css` 是网页裁剪图，`window_image` 是原生窗口图。原型明确标出坐标系，PR 的补图只可能是原生窗口。
+测试回执依次出现 `dom / no_dom / notDispatched`、`web / observe / notDispatched`、`web / input / dispatched`。第二、三行同一动作，余量由 7749 降至 7508 毫秒。图上坐标从左上角算起，`region_css` 是网页裁剪图，`window_image` 是原生窗口图。两者使用不同坐标系，续接时只能使用本次返回的图片。
 
-**版本差异影响调用方式。** PR 只有普通 `click/drag` 在 `no_dom` 且尚未派发、有窗且窗口证据通过等条件下才可申请原生补图。无头时没有原生兜底。原型里直接查一个名叫“深蓝色”的按钮仍可能得到 `no_dom`，需要模型给出具名区域或当前快照的 `canvas-…` 区域引用才有网页局部图。缺少区域依据时不要自行切换到全屏盲点。
+**如何选择截图范围。** 普通 `click/drag` 在 `no_dom` 且尚未派发、有窗且窗口证据通过等条件下才可申请原生补图。无头时没有原生兜底。直接查一个名叫“深蓝色”的按钮仍可能得到 `no_dom`，需要模型给出具名区域或当前快照的 `canvas-…` 区域引用才有网页局部图。缺少区域依据时不要自行切换到全屏盲点。
 
-看到 `dispatched`、`partial` 或 `unknown`，先读回实际结果或交给用户，禁止换工具重发。复用 `actionId` 的会话内防重无法代替跨进程、跨订单的持久业务防重。用户接手与恢复在原型中是 Python 宿主的 `pause()/resume()`，模型工具未开放。
+看到 `dispatched`、`partial` 或 `unknown`，先读回实际结果或交给用户，禁止换工具重发。复用 `actionId` 的会话内防重无法代替跨进程、跨订单的持久业务防重。用户接手与恢复通过 Python 宿主的 `pause()/resume()`，模型工具未开放。
 
-新开发版允许以当前 `[within=canvas-…]` 引用代替区域名称。`type` 的可选 `entry="keys"` 适合空普通输入框的短文本逐键输入。`snapshot` 中的 `[last-canvas-input]` 只提示最近点过的画布。见[取色、实时换算和富文本的范围](browser-live-coverage.md)。
+可以以当前 `[within=canvas-…]` 引用代替区域名称。`type` 的可选 `entry="keys"` 适合空普通输入框的短文本逐键输入。`snapshot` 中的 `[last-canvas-input]` 只提示最近点过的画布。见[取色、实时换算和富文本的范围](browser-live-coverage.md)。
 
 ## 4. 核对源码
 
-本地开发版共 14 种动作，新增 `inspectImage` 并区分 `eN` 控件引用和 `iN` 图片引用，保留 `by:"intent"` 和 `discard`。配置后端是宿主的决定，不能在工具参数里覆盖。下方历史链接指 PR #105 的 12 种动作版本，不含上述扩展。
+本版共 14 种动作，新增 `inspectImage` 并区分 `eN` 控件引用和 `iN` 图片引用，保留 `by:"intent"` 和 `discard`。配置后端是宿主的决定，不能在工具参数里覆盖。下方链接对应本分支的实现。
 
-[工具定义与回执](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/interface_adapter/mcp/browser.py) · [参考 Agent 注册](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/computer_use_agent/toolkit.py) · [会话和预算](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/computer_use_engine/browser/session.py) · [快照投影](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/browser_adapter/page.py) · [目标与操作](https://gitcode.com/openJiuwen/computer-use/blob/13bdf39cc9a66467769b50c4f78287aedcd71cc9/browser_adapter/actions.py)
+[工具定义与回执](../../interface_adapter/mcp/browser.py) · [参考 Agent 注册](../../computer_use_agent/toolkit.py) · [会话和预算](../../computer_use_engine/browser/session.py) · [快照投影](../../browser_adapter/page.py) · [目标与操作](../../browser_adapter/controls.py)

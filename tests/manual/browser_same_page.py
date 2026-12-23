@@ -156,7 +156,10 @@ def center(png, color=(24, 77, 154)):
 
 def summary(receipt):
     # Never persist CDP addresses, bearer continuations, model input or unrelated window details.
-    fields = ("status", "reason", "dispatch", "route", "kind", "elapsedMs", "remainingMs", "cleanup", "trigger", "mechanism", "phase", "observation", "confirmation")
+    fields = (
+        "status", "reason", "dispatch", "route", "kind", "elapsedMs", "remainingMs", "cleanup",
+        "trigger", "mechanism", "phase", "observation", "confirmation",
+    )
     result = {key: receipt[key] for key in fields if key in receipt and isinstance(receipt[key], (str, int, float))}
     if "actionId" in receipt:
         result["action"] = digest(receipt["actionId"])
@@ -166,7 +169,8 @@ def summary(receipt):
 
 
 def identity(state):
-    return tuple(state[k] for k in ("target", "window", "context", "document", "marker", "draft", "scroll", "historyLength"))
+    keys = ("target", "window", "context", "document", "marker", "draft", "scroll", "historyLength")
+    return tuple(state[k] for k in keys)
 
 
 def create_decoy(main, target_manager, new_window):
@@ -281,7 +285,9 @@ def compare(session, page, manager, output, report):
             for tab in (page, decoy):
                 tab.evaluate("""() => {
                     window.__changes = [];
-                    document.addEventListener("visibilitychange", () => window.__changes.push(document.visibilityState));
+                    document.addEventListener("visibilitychange", () => {
+                        window.__changes.push(document.visibilityState);
+                    });
                 }""")
             report["background"] = observe(page)
         clicked = perform(route + "_continue", **resume)

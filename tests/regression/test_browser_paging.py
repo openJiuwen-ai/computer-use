@@ -74,6 +74,8 @@ async def _exercise(driver):
 def test_long_list_preserves_control_order_in_chrome(driver):
     if driver is BrowserAdapter:
         pytest.importorskip("playwright.async_api")
+    else:
+        pytest.importorskip("websockets", minversion="15")
     try:
         chrome_binary(None)
     except FileNotFoundError:

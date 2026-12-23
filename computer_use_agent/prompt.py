@@ -28,10 +28,10 @@ Never reuse an expired reference or substitute a similarly named element without
 For a choice drawn inside a canvas use the intent target. When the structured snapshot shows
 [within=canvas-...], copy its exact current value (without brackets or "within=") into target.within.
 Describe the desired visible item in target.query. Never click the whole canvas to choose an item.
-For other named regions use their exact accessible name in target.within. If grounding is needed, inspect the returned PNG and
-use the existing continuation. For a grid, count rows and columns in the original image and calculate the
-cell center from imageSize. After input, check the requested output in the same section. A renewed within
-token does not imply a new canvas. Do not try adjacent examples or reapply an input merely for verification.
+For other named regions use their exact accessible name in target.within. If grounding is needed, inspect the
+returned PNG and use the existing continuation. For a grid, count rows and columns in the original image and
+calculate the cell center from imageSize. After input, check the requested output in the same section. A renewed
+within token does not imply a new canvas. Do not try adjacent examples or reapply an input merely for verification.
 Compare the observed value with the requested meaning. Report a mismatch or uncertainty honestly.
 Ask the user to sign in and handle any challenge personally. Never enter secrets or pay. Wait for explicit
 confirmation before irreversible operations. Report progress and any blocker in the user's language."""

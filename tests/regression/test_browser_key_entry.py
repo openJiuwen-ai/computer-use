@@ -58,7 +58,7 @@ async def test_key_entry_only_on_the_same_empty_control_and_no_replay(monkeypatc
 
         async def lose_release(method, params=None):
             if method == "Input.dispatchKeyEvent" and params.get("type") == "keyUp":
-                raise TimeoutError
+                raise TimeoutError()
             return await raw(method, params)
 
         monkeypatch.setattr(session, "send", lose_release)

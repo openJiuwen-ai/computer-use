@@ -129,7 +129,7 @@ def test_missing_native_evidence_cannot_disable_structured_click(session):
 def test_uncertain_cleanup_stops_native_input_but_dom_reads_continue(session):
     async def lose_receipt(*args):
         args[-1].update(dispatch="dispatched", cleanup="unknown")
-        raise TimeoutError
+        raise TimeoutError()
 
     module.dispatch.side_effect = lose_receipt
     receipt = session.perform(resume(session.perform(CLICK)))

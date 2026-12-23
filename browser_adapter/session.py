@@ -110,9 +110,9 @@ class BrowserAdapter(ChromiumDriver):
             raise Rejected("target_changed")
         if kind == "tabs":
             return [await target_for(page) for page in tab.page.context.pages]
+        if action.get("documentId") and kind in {"snapshot", "navigate", "newPage", "closePage"}:
+            check_document(action, (await tab.frame())["loaderId"])
         if kind == "snapshot":
-            if action.get("documentId"):
-                check_document(action, (await tab.frame())["loaderId"])
             snapshot = await tab.snapshot(cursor=action.get("cursor"))
             check_document(action, snapshot["documentId"])
             return snapshot

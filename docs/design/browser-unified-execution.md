@@ -1,8 +1,8 @@
 # 让浏览器和桌面助手接着做同一件事
 
-[computer-use #25](https://gitcode.com/openJiuwen/computer-use/issues/25) · [JiuwenSwarm #7960](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7960) · 2026-12-22 · 本地试点评审稿
+[computer-use #25](https://gitcode.com/openJiuwen/computer-use/issues/25) · [JiuwenSwarm #7960](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7960) · 2026-12-23 · SDK 方案与宿主试点
 
-**正常情况下，主 Agent 用一次 `task_tool` 委托完整目标。新增给执行模型的网页工具叫 `browser_action`。** 一次正常委托可以包含多次网页操作。接入方已有自己的模型循环时，可以直接使用这个工具或同步 Python 接口 `BrowserSession.perform`。`BrowserDriver` 留在 SDK 内部。
+**在 JiuwenSwarm 试点中，主 Agent 用一次 `task_tool` 委托完整目标。新增给执行模型的网页工具叫 `browser_action`。** 一次正常委托可以包含多次网页操作。接入方已有自己的模型循环时，可以直接使用这个工具或同步 Python 接口 `BrowserSession.perform`。`BrowserDriver` 留在 SDK 内部。
 
 ## 一、背景与问题
 
@@ -14,7 +14,7 @@
 
 - 一个执行者保管任务、页面和证据。每步优先找可操作控件。只需看图时不点击，确实要点画布时允许原动作补点，下一步重新读控件。
 - 宿主给出任务权限和停止条件。SDK 校验目标、取消、每个动作的剩余时间与派发状态。任务最终按页面读回结果验收。
-- 本轮只验收到商品页和公开色轮。登录验证交给用户，不绕过验证码，不加购、提交、支付。未覆盖跨进程恢复、自动处理系统弹窗或所有站点。
+- 挂件同题对照止于加购前。扩展验收在真实商城止于结算预览，仅在公开演示商城模拟提交。登录与核单由宿主协调，未覆盖真实验证码、支付、跨进程恢复或任意系统弹窗。
 
 ## 三、业界调研与取舍
 
@@ -181,7 +181,7 @@ JiuwenSwarm 的 `interface_deep.py` 决定助手名单，`browser_delegation.py`
 
 ## 五、初步实验结果
 
-2026-12-22 在 Mac 上从 WorkSwarm 新建任务页输入相同原话。两组使用同一份宿主源码 `642690ff`、同一模型 `deepseek-flash` 和独立浏览器配置。办公模型探测返回 502，改用两组均能读图的同一服务。旧组沿用 `agent-core@e6a3ba71` 的 `browser_agent` 和 Playwright MCP 0.0.78，允许模型选择视觉。新组用本地试点 `cua_agent` 和 `DirectDriver`。计时取自界面，包含推理、授权、页面加载，且受本机负载影响。
+2026-12-22 在 Mac 上从 WorkSwarm 新建任务页输入相同原话。两组使用同一宿主基线 `642690ff`（新组另加试点接入）、同一模型 `deepseek-flash` 和独立浏览器配置。旧组沿用 `agent-core@e6a3ba71` 的 `browser_agent` 和 Playwright MCP 0.0.78，允许模型选择视觉。新组用本地试点 `cua_agent` 和 `DirectDriver`。计时取自界面，包含推理、授权、页面加载，且受本机负载影响。
 
 | 自然任务 | 旧组 | 新组 |
 |---|---|---|

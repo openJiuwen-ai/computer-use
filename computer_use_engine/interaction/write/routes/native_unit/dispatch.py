@@ -39,7 +39,8 @@ async def send_native_unit(invocation: NativeInvocation, native: NativePort, sta
     plan, command = invocation.unit.plan, invocation.unit.command
     bound = plan.resolved.bound
     budget = invocation.budget
-    if (check := _before_send.get()) is not None:
+    check = _before_send.get()
+    if check is not None:
         await check()
         budget = min(budget, bound.remaining())
     state.steps.append(RecordedStep(command))

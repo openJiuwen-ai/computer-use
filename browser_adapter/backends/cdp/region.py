@@ -19,7 +19,9 @@ def _check_view(identity, current):
         if identity[key] != current[key]:
             raise Rejected("page_changed")
     viewport = current["layout"].get("visualViewport")
-    if not viewport or viewport["scale"] != 1 or viewport["offsetLeft"] or viewport["offsetTop"]:
+    if not viewport or viewport["scale"] != 1:
+        raise Rejected("unsupported_viewport")
+    if viewport["offsetLeft"] or viewport["offsetTop"]:
         raise Rejected("unsupported_viewport")
 
 
@@ -44,7 +46,7 @@ async def _surface(tab, name: str):
     await _check_receiver(tab, node, name)
     model = await tab.session.send("DOM.getBoxModel", {"backendNodeId": node})
     x1, y1, x2, y2, x3, y3, x4, y4 = model["model"]["content"]
-    if x1 != x4 or x2 != x3 or y1 != y2 or y3 != y4:
+    if (x1, x2, y1, y3) != (x4, x3, y2, y4):
         raise Rejected("unsupported_transform")
     return node, (ceil(x1), ceil(y1), floor(x3), floor(y3))
 
@@ -129,7 +131,9 @@ async def _check_receiver(tab, node, name, x=None, y=None):
 
 async def dispatch(tab, frame, x, y, get_identity, attempt) -> dict:
     left, top, right, bottom = frame.crop
-    if type(x) is not int or type(y) is not int or not (0 <= x < right - left and 0 <= y < bottom - top):
+    if type(x) is not int or type(y) is not int:
+        raise Rejected("invalid_point")
+    if not (0 <= x < right - left and 0 <= y < bottom - top):
         raise Rejected("invalid_point")
     current = await observe(tab, frame.region, frame.identity, get_identity)
     if (current.node, current.crop) != (frame.node, frame.crop):

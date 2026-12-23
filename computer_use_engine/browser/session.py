@@ -42,6 +42,10 @@ class Pending:
     cancel: threading.Event | None
 
 
+def _matches_snapshot(pending: Pending | None, target: dict) -> bool:
+    return pending is not None and pending.kind == "snapshot" and target.get("screenshotRef") == pending.token
+
+
 def _failed(receipt, status, reason):
     attempts = receipt["attempts"]
     if attempts and attempts[-1]["dispatch"] != "notDispatched":
@@ -61,10 +65,9 @@ class _CancellationPair:
 def _valid_reference(action: dict, target: dict) -> bool:
     """Never reinterpret an invalid reference as a named control or a pixel."""
     destination = action.get("to")
-    if isinstance(destination, dict) and (
-        destination.get("by") == "ref" or "ref" in destination or "snapshotId" in destination
-    ):
-        return False
+    if isinstance(destination, dict):
+        if destination.get("by") == "ref" or "ref" in destination or "snapshotId" in destination:
+            return False
     if target.get("by") != "ref":
         return action["kind"] != "inspectImage" and "ref" not in target and "snapshotId" not in target
     return (
@@ -77,7 +80,9 @@ def _valid_reference(action: dict, target: dict) -> bool:
 class BrowserSession:
     """One actor per browser session. The host may cancel from another thread via an Event."""
 
-    def __init__(self, *, headless=False, executable=None, endpoint=None, target_id=None, native=True, backend="playwright"):
+    def __init__(
+        self, *, headless=False, executable=None, endpoint=None, target_id=None, native=True, backend="playwright"
+    ):
         if backend not in ("playwright", "cdp"):
             raise ValueError("backend must be playwright or cdp")
         self._backend = backend
@@ -200,10 +205,9 @@ class BrowserSession:
                 return _failed(receipt, "error", "invalid_action")
             if "cursor" in action:
                 cursor = action["cursor"]
-                if (
-                    action["kind"] != "snapshot" or mode == "vision" or not isinstance(cursor, str)
-                    or len(cursor) != 32 or any(c not in "0123456789abcdef" for c in cursor)
-                ):
+                if action["kind"] != "snapshot" or mode == "vision" or not isinstance(cursor, str):
+                    return _failed(receipt, "error", "invalid_action")
+                if len(cursor) != 32 or any(c not in "0123456789abcdef" for c in cursor):
                     return _failed(receipt, "error", "invalid_action")
             if not _valid_reference(action, target):
                 return _failed(receipt, "error", "invalid_target")
@@ -213,18 +217,20 @@ class BrowserSession:
                 return _failed(receipt, "error", "invalid_target")
             if "entry" in action:
                 text = action.get("text")
-                if (
-                    action["kind"] != "type" or action["entry"] != "keys"
-                    or not isinstance(text, str) or not text.isprintable() or not 1 <= len(text) <= 128
-                    or target.get("by") not in {"ref", "role", "selector", "text"}
-                ):
+                if action["kind"] != "type" or action["entry"] != "keys":
+                    return _failed(receipt, "error", "invalid_key_entry")
+                if not isinstance(text, str) or not 1 <= len(text) <= 128 or not text.isprintable():
+                    return _failed(receipt, "error", "invalid_key_entry")
+                if target.get("by") not in {"ref", "role", "selector", "text"}:
                     return _failed(receipt, "error", "invalid_key_entry")
             if action["kind"] == "type" and action.get("sensitive", False) is not False:
                 return _failed(receipt, "blocked", "grant_required")
             if self._web_uncertain and action["kind"] in ("click", "type", "drag", "continue"):
                 return _failed(receipt, "blocked", "web_cleanup_uncertain")
             visual = target.get("by") == "vision" or action["kind"] == "continue"
-            if (mode == "dom" and visual) or (mode == "vision" and not visual and action["kind"] != "snapshot"):
+            if mode == "dom" and visual:
+                return _failed(receipt, "blocked", "conflicting_mode")
+            if mode == "vision" and not visual and action["kind"] != "snapshot":
                 return _failed(receipt, "blocked", "conflicting_mode")
             pending = self._pending
             if action["kind"] == "discard":
@@ -266,11 +272,7 @@ class BrowserSession:
                 if remaining > 0 and not (pending.cancel and pending.cancel.is_set()):
                     receipt.update(pendingActionId=pending.action_id, remainingMs=remaining)
                     return _failed(receipt, "blocked", "grounding_pending")
-            if (
-                action["kind"] != "continue"
-                and visual
-                and (not pending or pending.kind != "snapshot" or target.get("screenshotRef") != pending.token)
-            ):
+            if action["kind"] != "continue" and visual and not _matches_snapshot(pending, target):
                 return _failed(receipt, "blocked", "stale_screenshot")
             self._pending = None
             self._used.add(receipt["actionId"])
@@ -287,7 +289,7 @@ class BrowserSession:
         try:
             remaining = int((deadline - monotonic()) * 1000)
             if remaining < 1:
-                raise TimeoutError
+                raise TimeoutError()
             with cancellation_scope(cancel.is_set if cancel else None), operation_budget(remaining) as budget:
                 budget.checkpoint()
                 request = BrowserAction(self, action, receipt)
@@ -376,12 +378,8 @@ class BrowserSession:
                     "imageBase64": base64.b64encode(png).decode("ascii"),
                 }
             return {**receipt, "status": "ok", "value": result.get("value")}
-        if (
-            fallback
-            and result["status"] == "unavailable"
-            and result["reason"] == "no_dom"
-            and attempt["dispatch"] == "notDispatched"
-        ):
+        missing_control = result["status"] == "unavailable" and result["reason"] == "no_dom"
+        if fallback and missing_control and attempt["dispatch"] == "notDispatched":
             return await self._observe(kind, receipt, original, target["within"] if scoped else None)
         status = {"timeout": "timeout", "cancelled": "cancelled"}.get(result.get("reason"), "error")
         return _failed(receipt, status, result["reason"])
@@ -441,12 +439,7 @@ class BrowserSession:
             kind = pending.kind
         else:
             kind = action["kind"]
-            if (
-                kind not in {"click", "drag"}
-                or not pending
-                or pending.kind != "snapshot"
-                or source.get("screenshotRef") != pending.token
-            ):
+            if kind not in {"click", "drag"} or not _matches_snapshot(pending, source):
                 raise Blocked("stale_screenshot")
         target_id = pending.frame.identity["targetId"]
         if pending.route == "native" and self._cleanup_uncertain:

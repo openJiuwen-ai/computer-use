@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ...controls import IS_PROTECTED_FIELD
 from ...protocols import Attempt, Rejected
 
 if TYPE_CHECKING:
@@ -47,14 +48,12 @@ async def resolve(page: Page, target: dict, attempt: Attempt, *, wait: bool = Fa
 async def describe(element: Locator, attempt: Attempt) -> dict:
     data = await element.evaluate(
         """element => {
-            const protectedField = element.type === "password" || element.type === "file"
-                || /one-time-code|password|cc-|tel/.test(element.autocomplete || "")
-                || element.type === "tel" || element.type === "hidden";
+            const protectedField = (isProtectedField)(element);
             return {
                 text: protectedField ? "" : (element.innerText || "").slice(0, 8192),
                 value: protectedField ? null : (element.value ?? null)
             };
-        }""",
+        }""".replace("isProtectedField", IS_PROTECTED_FIELD),
         timeout=attempt.remaining(),
     )
     data["bounds"] = await element.bounding_box(timeout=attempt.remaining())

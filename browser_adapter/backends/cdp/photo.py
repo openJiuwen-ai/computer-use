@@ -102,12 +102,12 @@ async def _read(session, handle):
 async def _check_center(session, node, crop, layout):
     # elementFromPoint ignores painted overlays with pointer-events:none.
     # Unlike the viewport crop, DOM.getNodeForLocation takes document CSS pixels.
-    l, t, r, b = crop
+    left, top, right, bottom = crop
     hit = await session.send(
         "DOM.getNodeForLocation",
         {
-            "x": int((l + r) / 2 + layout["scrollX"]),
-            "y": int((t + b) / 2 + layout["scrollY"]),
+            "x": int((left + right) / 2 + layout["scrollX"]),
+            "y": int((top + bottom) / 2 + layout["scrollY"]),
             "ignorePointerEventsNone": True,
         },
     )

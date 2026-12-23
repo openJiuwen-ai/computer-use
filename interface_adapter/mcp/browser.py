@@ -38,21 +38,25 @@ For a choice inside a named region, including a drawn control with no individual
 For a canvas marked [within=canvas-...] in the snapshot, use that current canvas-... value as within.
 Never invent the value or use the canvas container as the option. Use query for the desired visible item.
 The SDK looks for a named button there first and may supply a cropped image. Do not click a canvas
-container as a substitute for choosing an option. Use navigate(url) once for a new destination, snapshot for structure, locate or waitFor for a target, type for
+container as a substitute for choosing an option. Use navigate(url) once for a new destination, snapshot for
+structure, locate or waitFor for a target, type for
 a structured field. For a short live calculator or converter that reacts to individual keystrokes, use
 type with entry="keys" on an empty plain textbox (1-128 printable characters). Check the resulting output.
-If value_already_set, read the dependent output. Never change entry method to repeat a write. Use drag with a source (target) and a destination (to). Use tabs and switch(targetId) to
+If value_already_set, read the dependent output. Never change entry method to repeat a write. Use drag with a
+source (target) and a destination (to). Use tabs and switch(targetId) to
 distinguish pages. Preserve the current page and draft. For actions based on a snapshot, pass its targetId
 and documentId to guard against a different tab or a reload. If status is needs_grounding, inspect the
 attached PNG. Coordinates are integer pixels from its top left (region_css is the region only,
 window_image is a native window). For an unambiguous permitted action, return
 {"kind":"continue","continuation":"<returned token>","x":100,"y":50} with the actual point in that image,
-for a click. Omit to for clicks. Only a drag requires to:{x,y}. This continues the same action within its original budget.
+for a click. Omit to for clicks. Only a drag requires to:{x,y}. This continues the same action within its original
+budget.
 During region grounding, use the attached image directly. A new snapshot or click would abandon that
 decision and is blocked (grounding_pending). If the option is ambiguous or the goal changed, use
 {"kind":"discard","continuation":"<returned token>"} to abandon the unwritten action and reassess.
 Resume structured observation after input. For appearance changes, compare rootColorScheme across
-snapshots. "normal" does not establish a light theme. If unsure, report what changed without toggling again. [last-canvas-input] helps identify the previously clicked
+snapshots. "normal" does not establish a light theme. If unsure, report what changed without toggling again.
+[last-canvas-input] helps identify the previously clicked
 canvas on the same document. The within token changes on each snapshot. Check the outputs next to that
 canvas before proceeding. Never try other regions to confirm a completed write.
 On no_progress, stop repeating observations and return verified results and unresolved items to the user.

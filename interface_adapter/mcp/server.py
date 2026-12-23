@@ -267,7 +267,9 @@ def cli(argv=None):
     )
     browser.add_argument("--browser-backend", choices=("playwright", "cdp"), help="Host choice for this session.")
     browser.add_argument("--browser-executable", help="Host-selected Chrome executable for browser mode.")
-    browser.add_argument("--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000).")
+    browser.add_argument(
+        "--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000)."
+    )
     # Existing MCP launch configurations may still pass the retired display name.
     parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
     isolated = parser.add_argument_group("isolated desktop")
@@ -304,7 +306,9 @@ def cli(argv=None):
             parser.error("--browser-timeout-ms must be positive.")
         worker = BrowserWorker(
             backend=args.browser_backend or "playwright",
-            headless=args.browser_headless, executable=args.browser_executable, timeout_ms=args.browser_timeout_ms or 15000
+            headless=args.browser_headless,
+            executable=args.browser_executable,
+            timeout_ms=args.browser_timeout_ms or 15000
         )
         asyncio.run(main(allow_global_input=False, browser=worker))
         return

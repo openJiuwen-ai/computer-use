@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ...controls import IS_PROTECTED_FIELD
 from ...protocols import Attempt, Rejected, check_document
 from ...refs import is_canvas_ref
 from ..cdp.locator import interact as interact_cdp
@@ -55,11 +56,7 @@ async def interact(tab: BoundPage, action: dict, attempt: Attempt) -> dict | Non
     elif kind == "type":
         if not isinstance(action.get("text"), str):
             raise Rejected("invalid_text")
-        if await element.evaluate(
-            """el => ["password", "file", "tel"].includes(el.type)
-                || /one-time-code|password|cc-|tel/.test(el.autocomplete || "")""",
-            timeout=attempt.remaining(),
-        ):
+        if await element.evaluate(IS_PROTECTED_FIELD, timeout=attempt.remaining()):
             raise Rejected("requires_user_input")
         if not await element.is_editable(timeout=attempt.remaining()):
             raise Rejected("target_not_editable")

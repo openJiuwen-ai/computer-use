@@ -10,6 +10,20 @@ from time import monotonic
 from .backends.cdp.pixels import click
 from .protocols import Attempt, Rejected
 
+# Use one predicate for reads and writes, whether the model selected a locator
+# or a numbered AX reference. A numeric input can be a PIN as well as a quantity.
+IS_PROTECTED_FIELD = """el => {
+    const sensitiveName = /otp|password|passcode|(^|[^a-z])pin([^a-z]|$)|cvv|cvc|card[-_ ]?number|phone|验证码|密码|卡号|手机号/i;
+    const sensitiveNumber = el instanceof HTMLInputElement && el.type === "number" && (
+        getComputedStyle(el).webkitTextSecurity !== "none" ||
+        [el.id, el.name, el.placeholder, el.getAttribute("aria-label"),
+         ...Array.from(el.labels || [], label => label.textContent)].some(
+            name => sensitiveName.test(name) || /(?:pin|security|verification)[-_ ]?code/i.test(name)));
+    return sensitiveNumber || ["password","file","tel","hidden"].includes(el.type)
+        || /one-time-code|password|cc-|tel/i.test(el.getAttribute("autocomplete") || "")
+        || (el.isContentEditable && getComputedStyle(el).webkitTextSecurity !== "none");
+}"""
+
 # Keep the last focus, editable state, geometry and receiver checks together
 # in an isolated world. A page can override elementFromPoint in its own world.
 _INSPECT = """function(kind, stage, within, prefix, keys) {
@@ -25,15 +39,7 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
         if (!region) return {reason:"target_outside_region"};
     }
     const quantity = el instanceof HTMLInputElement && el.type === "number";
-    const sensitiveName = /otp|password|passcode|(^|[^a-z])pin([^a-z]|$)|cvv|cvc|card[-_ ]?number|phone|验证码|密码|卡号|手机号/i;
-    const sensitiveNumber = quantity && (
-        getComputedStyle(el).webkitTextSecurity !== "none" ||
-        [el.id, el.name, el.placeholder, el.getAttribute("aria-label"),
-         ...Array.from(el.labels || [], label => label.textContent)].some(
-            name => sensitiveName.test(name) || /(?:pin|security|verification)[-_ ]?code/i.test(name)));
-    const protectedField = sensitiveNumber || ["password","file","tel","hidden"].includes(el.type)
-        || /one-time-code|password|cc-|tel/i.test(el.getAttribute("autocomplete") || "")
-        || (el.isContentEditable && getComputedStyle(el).webkitTextSecurity !== "none");
+    const protectedField = (isProtectedField)(el);
     if (kind === "locate" || kind === "waitFor") {
         if (kind === "waitFor" && !el.checkVisibility({visibilityProperty:true}))
             return {reason:"target_not_visible"};
@@ -109,8 +115,10 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
     }
     // A child icon is expected; a nested control can perform a different action.
     const nested = hit?.closest('a[href],button,input,select,textarea,[role=button],[role=link]');
-    if (!el.contains(hit) || (nested && nested !== el && el.contains(nested)))
-        return {reason:"target_obscured", loading:loading && (hit === document.documentElement || hit === document.body)};
+    if (!el.contains(hit) || (nested && nested !== el && el.contains(nested))) {
+        const pendingLayout = loading && (hit === document.documentElement || hit === document.body);
+        return {reason:"target_obscured", loading:pendingLayout};
+    }
     if (kind === "type" && stage === "keys") {
         if (editor || !(el instanceof HTMLTextAreaElement || ["text","search","url"].includes(el.type)))
             return {reason:"unsupported_key_entry"};
@@ -149,7 +157,7 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
         if (el.getRootNode().activeElement !== el) return {reason:"focus_changed"};
     }
     return {x,y,editor,quantity,focused:document.hasFocus()};
-}"""
+}""".replace("isProtectedField", IS_PROTECTED_FIELD)
 
 
 async def _inspect(tab, object_id, action, stage, prefix=None):
@@ -252,7 +260,8 @@ async def _replace(tab, object_id, action, attempt, point, verify):
                 async with asyncio.timeout(0.5):
                     await tab.session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
             except (TimeoutError, RuntimeError, Rejected):
-                pass
+                # The reply must still identify a possibly active focus override.
+                attempt.cleanup = "unknown"
             else:
                 attempt.cleanup = earlier_cleanup or "complete"
 
@@ -269,13 +278,9 @@ async def _input_point(tab, object_id, action, attempt, verify, moved):
         # A real overlay, disabled control or hidden subtree was already rejected in _inspect.
         # No second scroll, focus, click or locator substitution is allowed during this wait.
         _check_prepare(attempt)
-        if (
-            action["kind"] != "click"
-            or verify is None
-            or attempt.dispatch != "notDispatched"
-            or monotonic() + 0.05 >= deadline
-            or attempt.remaining() <= 50
-        ):
+        if action["kind"] != "click" or verify is None or attempt.dispatch != "notDispatched":
+            raise Rejected(point["reason"])
+        if monotonic() + 0.05 >= deadline or attempt.remaining() <= 50:
             raise Rejected(point["reason"])
         await asyncio.sleep(0.05)
         _check_prepare(attempt)

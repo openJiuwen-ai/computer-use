@@ -42,7 +42,9 @@ def parser():
     )
     browser = result.add_mutually_exclusive_group()
     browser.add_argument("--browser", action="store_true", help="Use the browser-only agent with a managed window.")
-    browser.add_argument("--browser-headless", action="store_true", help="Use web controls and web pixels without desktop input.")
+    browser.add_argument(
+        "--browser-headless", action="store_true", help="Use web controls and web pixels without desktop input."
+    )
     result.add_argument("--browser-backend", choices=("playwright", "cdp"))
     result.add_argument("--browser-executable")
     result.add_argument("--browser-timeout-ms", type=int)

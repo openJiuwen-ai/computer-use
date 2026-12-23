@@ -22,7 +22,7 @@ def _eval(session, expression):
 
 @pytest.fixture
 def page():
-    pytest.importorskip("websockets")
+    pytest.importorskip("websockets", minversion="15")
     try:
         chrome_binary(None)
     except FileNotFoundError:

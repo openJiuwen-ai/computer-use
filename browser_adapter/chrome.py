@@ -43,16 +43,10 @@ def chrome_binary(executable: str | None) -> str:
 def check_endpoint(endpoint: str, target_id: str | None) -> None:
     """An address alone does not identify either the owner or the intended tab."""
     parts = urlsplit(endpoint)
-    if (
-        not target_id
-        or parts.scheme not in {"ws", "http"}
-        or parts.hostname not in {"localhost", "127.0.0.1", "::1"}
-        or not parts.port
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
-    ):
+    local = parts.scheme in {"ws", "http"} and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+    if not target_id or not local or not parts.port:
+        raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
+    if parts.username is not None or parts.query or parts.fragment:
         raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
 
 

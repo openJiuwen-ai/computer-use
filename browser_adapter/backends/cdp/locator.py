@@ -126,7 +126,10 @@ async def interact(tab, action: dict, attempt: Attempt):
     if kind not in {"locate", "waitFor", "click", "type"}:
         raise Rejected("unsupported_action")
     target = action["target"]
-    if target.get("by") == "intent" and kind != "click" or "within" in target and target.get("by") != "intent":
+    intent = target.get("by") == "intent"
+    if intent and kind != "click":
+        raise Rejected("invalid_target")
+    if "within" in target and not intent:
         raise Rejected("invalid_target")
     if target.get("by") == "ref":
         return await tab.refs.interact(tab, action, attempt)
