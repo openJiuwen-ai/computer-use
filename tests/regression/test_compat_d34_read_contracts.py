@@ -11,7 +11,7 @@ import pytest
 from compat_read_fixtures import children, element, scalar, snapshot
 from computer_use.client.factory import session_controller
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import capture_header, publish
@@ -253,6 +253,60 @@ def test_window_reads_and_related_diffs_publish_the_confirmed_ax_focus(monkeypat
     for text in (before["document"].text, delivered):
         assert (focus in text) == (seed == "confirmed" and focused)
         assert text.count("Reported AX focus in window") == int(seed == "confirmed" and focused)
+
+
+@pytest.mark.parametrize("view", ["tree", "image", "both"])
+@pytest.mark.parametrize("catalogue", ["one", "partial", "multiple"])
+def test_windows_delivered_document_without_focus_report_pins_app_key(catalogue, view, native_read, monkeypatch):
+    from dataclasses import replace
+
+    from computer_use.pipeline.core import Control
+
+    from regression.test_compat_dynamic_observation import pixels
+
+    doc = window("Doc")
+    if view != "tree":
+        doc["accessibility"] = False
+    members = [doc, window("Other")] if catalogue == "multiple" else [doc]
+    current = {**directory(*members, reasons=("incomplete",) if catalogue == "partial" else ()), "platform": "windows"}
+    controller, app, state = setup(current)
+    adopt(controller, app, current, state.anchor)
+    app._context = None
+    pipeline = InterfaceReadPipeline(controller)
+
+    async def read_member(_app, item, *_args, **_kwargs):
+        target = member_target(state, item)
+        if view != "tree":
+            gaps = (ObservationGap("tree", "observation_unavailable", "no UIA"),) if view == "both" else ()
+            return WindowPart(target, image=pixels(state, item), gaps=gaps)
+        tree = snapshot(target, nodes=[element(target.node, "AXWindow", item["window"])])
+        return WindowPart(target, tree=tree)
+
+    pipeline.windows.member = AsyncMock(side_effect=read_member)
+    monkeypatch.setattr("computer_use.interaction.agent.pipeline.refresh", AsyncMock(return_value=current))
+    dispatch = AsyncMock()
+    monkeypatch.setattr(controller.interfaces.write, "arun", dispatch)
+    events = []
+    set_observation_handler(events.append)
+    try:
+        result = asyncio.run(pipeline.collect_resolved(
+            app, view, True, None, current, None, None, None, explicit_read=True,
+        ))
+        assert "Reported input window: unknown" in result.text
+        assert state.input_context is None
+        observation_delivered(result)
+        key = controller.interfaces.keyboard(app, "press_key", {"key": "ctrl+shift+k"}, Control())
+        if catalogue == "one":
+            asyncio.run(key)
+            dispatch.assert_awaited_once()
+            assert dispatch.await_args.args[0].target == replace(member_target(state, doc), node=None)
+            assert "Current window: unknown" not in result.text
+        else:
+            with pytest.raises(ComputerUseError, match="no delivered input context"):
+                asyncio.run(key)
+            dispatch.assert_not_awaited()
+    finally:
+        set_observation_handler(None)
 
 
 @pytest.mark.parametrize("focused", ["Sheet", "Other", None])
