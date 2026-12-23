@@ -3,6 +3,7 @@
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
 
 import asyncio
+import functools
 import json
 import logging
 import time
@@ -25,10 +26,10 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.runner.runner import Runner
 
 from .activity import DesktopPause, build_idle_probe
+from .compact import compact_blocks
 from .config import AgentConfig
 from .connection import McpConnection
 from .history import observation_marks, observed_text
-from .live.scope import WindowActions, catalogue
 from .outcome import annotate_result, has_input_receipt, unconfirmed_input, user_stopped
 from .prompt import system_prompt
 from .recovery import WindowRecovery
@@ -343,33 +344,17 @@ class DesktopTool(Tool):
 class ComputerUseToolkit:
     """Pass tools to create_deep_agent; retain the toolkit for the conversation."""
 
-    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None, window_scope=None):
+    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
         self.connection = McpConnection(self.config.mcp_config(), stderr=stderr)
         self.on_event = on_event
+        self.realtime = None
         self._closing = None
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
         self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
         self.recovery = WindowRecovery(self.config.allow_global_input)
-        self.window_scope = WindowActions(window_scope) if window_scope is not None else None
-        if window_scope is not None:
-            from .live.scope import DESCRIPTION as window_description
-
-            if self.config.allow_global_input or self.config.mcp is not None:
-                raise ValueError("Window scope requires local MCP with global input disabled")
-            self.routing = None
-            self.tools = [
-                DesktopTool(
-                    self,
-                    name="computer_use",
-                    description=window_description,
-                    properties={"clicks": {"type": "array", "items": {"type": "string"}}},
-                    required=["clicks"],
-                )
-            ]
-            return
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -450,10 +435,6 @@ class ComputerUseToolkit:
 
     @property
     def system_prompt(self):
-        if self.window_scope is not None:
-            from .live.scope import PROMPT
-
-            return PROMPT
         prompt = system_prompt(routing=self.routing is not None)
         if self.config.allow_global_input:
             prompt += (
@@ -467,13 +448,20 @@ class ComputerUseToolkit:
             )
         if self.config.continuous_observation:
             prompt += (
-                "\nGroup already determined operations into one computer_use script. Recheck after navigation. "
-                "For independent Element clicks with a separate final read, use .click(observe=False). "
+                "\nGroup already determined operations into one computer_use script. Resolve independent controls "
+                "from the observed window, then act in order. Use .click(observe=False) for independent Element "
+                "clicks with one final read. Reuse result.observation. Check simple dependencies locally: when a "
+                "previous edit can update another short plain text field, use page = field.read_text() and skip "
+                "the edit if page.next is None and page.text already matches the requested value. Otherwise "
+                "complete the read before deciding, edit only as needed and verify. End the batch at an unexpected "
+                "dialog or when navigation, focus or target identity requires new evidence. Recheck after navigation. "
                 "After interruption inspect current state before deciding what remains. Never repeat uncertain input."
             )
         return prompt
 
     def emit(self, kind, data):
+        if kind in {"preview_changed", "preview_unavailable"}:
+            self.recovery.preview(data.get("same_target", False))
         if self.on_event is not None:
             try:
                 self.on_event(kind, data)
@@ -501,28 +489,16 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
-        if self.window_scope is not None and name != "computer_use_reset":
-            if name != "computer_use" or not isinstance(inputs, dict) or set(inputs) != {"clicks"}:
-                return ToolOutput(
-                    success=False, data={"content": "仅接受 clicks 数组。"}, error="invalid window action"
-                )
-            try:
-                clicks = inputs.get("clicks")
-                code = await self.window_scope.script(clicks)
-            except ValueError as exc:
-                return ToolOutput(success=False, data={"content": str(exc)}, error=str(exc))
-            inputs = {"code": code, "title": "操作目标窗口" if clicks else "读取目标窗口"}
-            result = await self.execute(name, inputs)
-            self.window_scope.reconcile(clicks, result.data.get("mcp_result"))
-            if result.success:
-                self.window_scope.controls, summary = catalogue(result.data["mcp_result"])
-                result.data["content"] = summary
-            return result
-        return await self.execute(name, inputs)
+        return await self._tracked_call(self._call, name, inputs)
 
-    async def execute(self, name, inputs):
+    async def _tracked_call(self, execute, name, inputs):
+        if self.realtime is not None:
+            return await self.realtime.call(execute, name, inputs)
+        return await execute(name, inputs)
+
+    async def _call(self, name, inputs, *, before_dispatch=None):
         code = inputs.get("code") if isinstance(inputs, dict) else None
-        watch = name == "computer_use" and self.window_scope is None and isinstance(code, str)
+        watch = name == "computer_use" and isinstance(code, str)
         if not watch:
             self.recovery.reset()
         else:
@@ -532,6 +508,10 @@ class ComputerUseToolkit:
                 return ToolOutput(success=False, data={"content": message}, error=message)
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
+            if before_dispatch is not None and not before_dispatch():
+                error = "Realtime request superseded. Route not dispatched."
+                self.emit("tool_result", {"name": name, "result": {"success": False, "error": error}})
+                return ToolOutput(success=False, data={"content": error}, error=error)
             output = await self.route_task(inputs)
             self.emit(
                 "tool_result",
@@ -546,7 +526,7 @@ class ComputerUseToolkit:
                 },
             )
             return output
-        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
+        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use", before_dispatch=before_dispatch)
         if watch and isinstance(output.data, dict):
             advisory = self.recovery.observe(code, output.data.get("execution_progress"))
             if advisory:
@@ -555,7 +535,7 @@ class ComputerUseToolkit:
                 output.data["content"] += "\n\n" + guidance
         return output
 
-    async def _call_mcp(self, name, inputs, *, sample_gui):
+    async def _call_mcp(self, name, inputs, *, sample_gui, before_dispatch=None):
         self.emit("tool_call", {"name": name, "arguments": inputs})
         pause = self._pause if name == "computer_use" else None
         if pause is not None and not self.connection.turn_stopped:
@@ -573,7 +553,8 @@ class ComputerUseToolkit:
                 return ToolOutput(success=False, data={"content": advisory, "script_dispatched": False}, error=advisory)
         started = time.monotonic()
         try:
-            result = await self.connection.call(name, inputs)
+            options = {"before_dispatch": before_dispatch} if before_dispatch else {}
+            result = await self.connection.call(name, inputs, **options)
         except asyncio.CancelledError:
             self.emit("tool_cancelled", {"name": name, "effect": "possible"})
             self._record_gui_sample(sample_gui, inputs, started, None)
@@ -612,9 +593,21 @@ class ComputerUseToolkit:
                 item["observation_scope"] = scope
                 if metadata.get("superseded") is True:
                     item["superseded"] = True
-        data = {**data, "content": render_payload_text(data) or "Execution returned no text."}
-        data = {**data, "mcp_result": raw}
+        text = render_payload_text(data) or "Execution returned no text."
+        data = {**data, "content": text, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
+        if sample_gui and not result.isError:
+            blocks = raw["content"]
+            positions = None
+            if isinstance(tool_metadata, dict) and "observationBlocks" in tool_metadata:
+                positions = observation_marks(blocks, tool_metadata["observationBlocks"])
+            display = compact_blocks(blocks, positions)
+            original = "\n\n".join(b["text"] for b in blocks if b["type"] == "text")
+            if display is not blocks and (text == original or text.startswith(original + "\n\n")):
+                # The host retains the original receipts. History spans refer to exactly what the model sees.
+                body = "\n\n".join(b["text"] for b in display if b["type"] == "text")
+                data["content"] = body + text[len(original):]
+                data["display_blocks"] = display
         progress = tool_metadata.get("progress") if isinstance(tool_metadata, dict) else None
         if isinstance(progress, dict) and _integer(progress.get("executionId")):
             data["execution_progress"] = progress
@@ -675,8 +668,10 @@ class ComputerUseToolkit:
     async def _run_routed_code(self, code):
         # The route is sampled as a whole. Other calls on the same toolkit
         # may still be running while this script waits for the connection.
-        output = await self._call_mcp(
-            "computer_use", {"title": "Routed path execution", "code": code}, sample_gui=False,
+        output = await self._tracked_call(
+            functools.partial(self._call_mcp, sample_gui=False),
+            "computer_use",
+            {"title": "Routed path execution", "code": code},
         )
         data = output.data if isinstance(output.data, dict) else {}
         mcp_result = data.get("mcp_result")
@@ -770,7 +765,8 @@ class ComputerUseToolkit:
         )
 
     async def reset(self):
-        return await self.call("computer_use_reset", {})
+        # Host cleanup is independent of a model decision, including after a stop or a closed session.
+        return await self._call("computer_use_reset", {})
 
     async def close(self):
         if self._closing is None:

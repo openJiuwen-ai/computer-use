@@ -25,6 +25,7 @@ This repository does not vendor third-party source code. Python dependencies are
 
 | Software | License | Provenance |
 |---|---|---|
+| PyYAML | MIT | PyPI package `PyYAML` (`https://github.com/yaml/pyyaml`) |
 | openai (OpenAI Python SDK, used as an OpenAI-compatible client) | Apache-2.0 | PyPI package `openai` (`https://github.com/openai/openai-python`) |
 | FastAPI | MIT | PyPI package `fastapi` (`https://github.com/fastapi/fastapi`) |
 | Starlette | BSD-3-Clause | PyPI package `starlette` (`https://github.com/encode/starlette`) |

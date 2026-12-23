@@ -210,6 +210,12 @@ import Foundation
         }
     }
 
+    static func update(_ stream: SCStream, filter: SCContentFilter) async throws {
+        let _: Bool = try await collect { reply in
+            stream.updateContentFilter(filter) { error in reply(error == nil ? true : nil, error) }
+        }
+    }
+
     static func stop(_ target: any WindowSharingStream) async throws {
         guard let stream = target as? SCStream else { return try await target.stopCapture() }
         // Begin cleanup even if the original read has expired. Reporting an unconfirmed stop

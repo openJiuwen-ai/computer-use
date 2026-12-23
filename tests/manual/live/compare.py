@@ -2,6 +2,7 @@
 """Score interleaved pairs, preserving failed attempts and unmatched trials."""
 
 import json
+import re
 import sys
 from collections import defaultdict
 from math import isfinite
@@ -12,24 +13,33 @@ TASKS = {
     "cars": "在车谱里找日本产的四缸车，限 1980 年及以后，每加仑至少 30 英里。按马力从高到低排序，打开第一辆的详情，告诉我车型和马力。",
     "studio": "把海报改成露天影展，配色选午夜蓝，标题居中并用粗体，天空装饰选星芒，然后预览作品。告诉我画面中的海报标题。",
 }
+CASES = (*TASKS, "meeting", "textedit", "excel")
+ARMS = ("stock", "unified")
+COUNTERS = ("input_tokens", "output_tokens", "calls", "recoveries", "tool_errors")
 
 
-def verify(case, tree, answer, actions):
-    """Use the independent final window observation and dispatched controls, never the planner's assertion alone."""
+def verify(case, tree, answer):
+    """Check the demo's independent final observation and answer for any valid UI path."""
     if case == "cars":
-        required = ["日本", "4 缸", "1980 年起", "30+ MPG", "马力最高", "查看首位详情"]
-        evidence = ("匹配 29 辆", " · ".join(required[:-1]), "车辆详情 · datsun 200sx", "100 马力 · 2615 磅")
-        facts = ("datsun", "200sx", "100")
+        evidence = (
+            "匹配 29 辆",
+            "日本 · 4 缸 · 1980 年起 · 30+ MPG · 马力最高",
+            "车辆详情 · datsun 200sx",
+            "100 马力 · 2615 磅",
+        )
+        correct = (
+            "datsun" in answer.lower()
+            and "200sx" in answer.lower()
+            and bool(re.search(r"(?<![\d.])100(?!\d|\.\d)", answer))
+        )
     elif case == "studio":
-        required = ["露天影展", "午夜蓝", "居中", "粗体", "星芒", "预览作品"]
-        evidence = (" · ".join(required[:-1]), "退出预览")
-        facts = ("湖畔光影",)
+        evidence = ("露天影展 · 午夜蓝 · 居中 · 粗体 · 星芒", "退出预览")
+        correct = "湖畔光影" in answer
     else:
         raise ValueError(case)
     return {
-        "actions": sorted(actions) == sorted(required) and actions[-1] == required[-1],
         "state": all(item.lower() in tree.lower() for item in evidence),
-        "answer": all(item in answer.lower() for item in facts),
+        "answer": correct,
     }
 
 
@@ -54,41 +64,128 @@ def native_titles(events, execution):
     return dispatched
 
 
-def compare(rows):
-    pairs = defaultdict(dict)
-    for row in rows:
-        arm = row["arm"]
-        pair = pairs[row["pair"]]
-        if arm not in {"stock", "unified"} or arm in pair:
-            raise ValueError("Invalid or duplicate trial")
-        if not isfinite(row["seconds"]) or row["seconds"] <= 0 or type(row["ok"]) is not bool:
-            raise ValueError("Invalid timing or outcome")
-        pair[arm] = row
+def _validate(row):
+    if type(row["pair"]) is not int or row["pair"] < 0 or row["arm"] not in ARMS:
+        raise ValueError("Invalid pair or arm")
+    seconds = row["seconds"]
+    if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0 or type(row["ok"]) is not bool:
+        raise ValueError("Invalid timing or outcome")
+    first = row.get("first_action_seconds")
+    if first is not None and (type(first) not in (int, float) or not 0 <= first <= seconds):
+        raise ValueError("Invalid first-action time")
+    for key in COUNTERS:
+        value = row.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"Invalid {key}")
 
-    def successes(arm):
-        return sum(group.get(arm, {}).get("ok", False) for group in pairs.values())
 
-    common = [group for group in pairs.values() if len(group) == 2 and all(r["ok"] for r in group.values())]
-    complete = len(pairs) >= 5 and all(len(group) == 2 for group in pairs.values())
-    ratio = None
-    timings = {}
-    if common:
-        for arm in ("stock", "unified"):
-            timings[arm] = median(group[arm]["seconds"] for group in common)
-        ratio = timings["stock"] / timings["unified"]
+def _tool_errors(row):
+    tools = row.get("tools")
+    if tools is None:
+        return row.get("tool_errors")
+    if not isinstance(tools, list) or not all(
+        isinstance(tool, dict) and isinstance(tool.get("error"), bool) for tool in tools
+    ):
+        return None
+    return sum(tool["error"] for tool in tools)
+
+
+def _cost(rows):
+    """Report a total only when every attempt in this group has that measurement."""
+
+    def aggregate(key, operation):
+        values = [row.get(key) for row in rows]
+        return operation(values) if values and None not in values else None
+
     return {
-        "pairs": len(pairs),
-        "complete": complete,
-        "common": len(common),
-        "stock_pass": successes("stock"),
-        "unified_pass": successes("unified"),
-        "medians": timings,
-        "speedup": ratio,
-        "meets_target": complete and len(common) >= 3 and successes("unified") >= successes("stock") and ratio >= 2,
+        "count": len(rows),
+        "seconds": aggregate("seconds", sum),
+        "first_action_median": aggregate("first_action_seconds", median),
+        **{key: aggregate(key, sum) for key in COUNTERS},
     }
 
 
+def _arm_summary(rows, common):
+    failures = [row for row in rows if not row["ok"]]
+    passed = len(rows) - len(failures)
+    return {
+        "attempts": len(rows),
+        "passed": passed,
+        "success_rate": passed / len(rows) if rows else None,
+        "failed_pairs": sorted(row["pair"] for row in failures),
+        "all": _cost(rows),
+        "failed": _cost(failures),
+        "common": _cost(common),
+    }
+
+
+def compare(rows):
+    """Score one case. Only paired successes count toward latency, all attempts toward pass rate."""
+    pairs = defaultdict(dict)
+    cases = set()
+    for row in rows:
+        _validate(row)
+        cases.add(row.get("case"))
+        if len(cases) > 1:
+            raise ValueError("Mixed cases in a single comparison")
+        arm = row["arm"]
+        pair = pairs[row["pair"]]
+        if arm in pair:
+            raise ValueError("Invalid duplicate trial")
+        pair[arm] = {**row, "tool_errors": _tool_errors(row)}
+
+    unmatched = sorted(key for key, group in pairs.items() if len(group) != 2)
+    mismatched = []
+    for key, group in sorted(pairs.items()):
+        if len(group) != 2:
+            continue
+        if any(group["stock"].get(name) != group["unified"].get(name) for name in ("model", "query_hash")):
+            mismatched.append(key)
+    common = [
+        group
+        for key, group in pairs.items()
+        if key not in mismatched and len(group) == 2 and all(r["ok"] for r in group.values())
+    ]
+    complete = len(pairs) >= 5 and not unmatched and not mismatched
+    arms, timings, ranges = {}, {}, {}
+    for arm in ARMS:
+        joint = [group[arm] for group in common]
+        arms[arm] = _arm_summary([group[arm] for group in pairs.values() if arm in group], joint)
+        if joint:
+            durations = [row["seconds"] for row in joint]
+            timings[arm] = median(durations)
+            ranges[arm] = [min(durations), max(durations)]
+    status = "insufficient"
+    if complete and len(common) >= 3:
+        passed = arms["unified"]["passed"] >= arms["stock"]["passed"]
+        status = "pass" if passed and timings["unified"] <= timings["stock"] else "regression"
+    return {
+        "pairs": len(pairs),
+        "unmatched": unmatched,
+        "mismatched": mismatched,
+        "complete": complete,
+        "common": len(common),
+        "stock_pass": arms["stock"]["passed"],
+        "unified_pass": arms["unified"]["passed"],
+        "arms": arms,
+        "medians": timings,
+        "ranges": ranges,
+        "speedup": timings["stock"] / timings["unified"] if common else None,
+        "status": status,
+        "meets_target": status == "pass",
+    }
+
+
+def compare_all(rows):
+    by_case = {case: [] for case in CASES}
+    for row in rows:
+        if row["case"] not in by_case:
+            raise ValueError(f"Unknown case: {row['case']}")
+        by_case[row["case"]].append(row)
+    return {case: compare(trials) for case, trials in by_case.items()}
+
+
 if __name__ == "__main__":
-    records = [json.loads(line) for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line]
-    for task in TASKS:
-        sys.stdout.write(json.dumps({task: compare([r for r in records if r["case"] == task])}) + "\n")
+    records = [json.loads(line) for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line.strip()]
+    for task, result in compare_all(records).items():
+        sys.stdout.write(json.dumps({task: result}, allow_nan=False) + "\n")

@@ -98,7 +98,8 @@ def test_dirty_regions_cover_only_the_changed_pixels():
     assert dirty_regions(previous, previous, width, height, stride) == ()
 
 
-def test_image_observation_reuses_one_live_stream():
+@pytest.mark.parametrize("viewer", [None, object()])
+def test_image_observation_reuses_one_live_stream(viewer):
     import asyncio
 
     from computer_use.client.watch import ensure_observation_frames, stop_watch
@@ -110,6 +111,7 @@ def test_image_observation_reuses_one_live_stream():
     class Transport:
         def __init__(self):
             self.capabilities = {"nativeFrameStreamV1"}
+            self.preview_targets = viewer
 
         async def connect(self):
             return None
@@ -291,6 +293,119 @@ def test_app_image_read_reuses_the_same_window_stream_as_capture():
         stop_watch(controller)
         for ring in rings:
             ring.unlink()
+
+
+def test_host_preview_does_not_start_side_streams_for_each_window(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from computer_use.client.watch import ensure_capture_frames, ensure_observation_frames, frame_controller
+    from computer_use.interaction.agent.requests import ObserveUI
+    from computer_use.native.contracts import Binding
+
+    # An app observation can collect several window images, including the
+    # sharing control itself. Each failed attachment used to start and stop a stream.
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    monkeypatch.setattr(FrameRing, "open", Mock(side_effect=FileNotFoundError))
+    wire = SimpleNamespace(platform="macos", preview_targets=object(), capabilities=set(), request=AsyncMock())
+
+    async def connect():
+        wire.capabilities.update({"nativeFrameStreamV1", "nativeWindowPreviewV1"})
+
+    wire.connect = connect
+    state = SimpleNamespace(selection=None, name="UseCase", selector="app")
+    entries = {
+        key: SimpleNamespace(
+            name=state.name,
+            identity=SimpleNamespace(window=key, instance="instance"),
+            directory={"surfaces": [{"window": key, "title": key}]},
+        )
+        for key in ("document", "panel")
+    }
+    controller = SimpleNamespace(
+        transport=wire,
+        state=lambda _: state,
+        interfaces=SimpleNamespace(windows=SimpleNamespace(_entries=entries)),
+    )
+
+    async def run():
+        with frame_controller(controller):
+            for _ in range(3):
+                await ensure_observation_frames(controller, ObserveUI(object(), "both", False, None))
+                for window in entries:
+                    target = Binding("session", "instance", window, "surface")
+                    await ensure_capture_frames(kind="window", target=target)
+        wire.request.assert_not_awaited()
+        # Releasing the viewer restores ordinary automatic capture on the same connection.
+        wire.preview_targets = None
+        await ensure_observation_frames(controller, ObserveUI(object(), "image", False, None))
+        assert [call.args[1]["action"] for call in wire.request.await_args_list] == ["start", "stop"]
+
+    asyncio.run(run())
+
+
+def test_explicit_mac_watch_uses_the_posix_name_and_survives_preview_reads(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from computer_use.client.watch import ensure_observation_frames, stop_watch, watch
+    from computer_use.interaction.agent.requests import ObserveUI
+
+    wire = SimpleNamespace(
+        platform="macos",
+        preview_targets=object(),
+        capabilities={"nativeFrameStreamV1", "nativeWindowPreviewV1"},
+        request=AsyncMock(),
+    )
+    state = SimpleNamespace(selection=None, name="UseCase", selector="app")
+    controller = SimpleNamespace(
+        transport=wire,
+        state=lambda _: state,
+        _executor=SimpleNamespace(run=lambda fn: asyncio.run(fn())),
+    )
+    open_ring = Mock()
+    monkeypatch.setattr(FrameRing, "open", open_ring)
+
+    async def run():
+        await watch(controller, kind="desktop", region=(0, 0, 2, 2))
+        assert wire.request.await_args.args[1]["name"] == "/" + open_ring.call_args.args[0]
+        assert open_ring.call_args.kwargs == {"track": False}
+        await ensure_observation_frames(controller, ObserveUI(object(), "both", False, None))
+        wire.request.assert_awaited_once()
+        open_ring.return_value.close.assert_not_called()
+
+    try:
+        asyncio.run(run())
+    finally:
+        stop_watch(controller)
+    open_ring.return_value.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("supports_track", [False, True])
+def test_external_producer_alone_owns_shared_memory_cleanup(monkeypatch, supports_track):
+    from multiprocessing import resource_tracker, shared_memory
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from computer_use.frames import ring
+
+    monkeypatch.setattr(ring, "sys", SimpleNamespace(platform="darwin", version_info=(3, 13 if supports_track else 12)))
+    attach = Mock()
+    unregister = Mock()
+    monkeypatch.setattr(shared_memory, "SharedMemory", attach)
+    monkeypatch.setattr(resource_tracker, "unregister", unregister)
+    reader = FrameRing.open("cuatest", track=False)
+    reader.close()
+    attach.return_value.close.assert_called_once_with()
+    attach.return_value.unlink.assert_not_called()
+    if supports_track:
+        attach.assert_called_once_with(name="cuatest", create=False, track=False)
+        unregister.assert_not_called()
+    else:
+        attach.assert_called_once_with(name="cuatest", create=False)
+        unregister.assert_called_once_with("/cuatest", "shared_memory")
 
 
 def test_live_observation_can_stay_on_the_original_capture(monkeypatch):

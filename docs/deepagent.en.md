@@ -1,6 +1,6 @@
 # DeepAgent: build, install and integrate from source
 
-[Back to README](../README.md) | [简体中文](deepagent.md) | [MCP integration](mcp.en.md)
+[Back to README](../README.md) | [简体中文](deepagent.md) | [MCP integration](mcp.en.md) | [Experimental realtime context (Chinese)](realtime-context.md)
 
 Integrate Computer Use DeepAgent into an application, or add its desktop tools to an existing openJiuwen DeepAgent.
 
@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. Run directly with the CLI
 
-The same agent can also run from the CLI. First run `uv run --python 3.12 --no-sync computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.json`. Start a conversation or pass a task to execute once:
+The same agent can also run from the CLI. First run `uv run --python 3.12 --no-sync computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.yaml`. Existing `config.json` files remain supported when `config.yaml` is absent. Start a conversation or pass a task to execute once:
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent

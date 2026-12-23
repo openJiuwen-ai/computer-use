@@ -27,10 +27,17 @@ class WindowRecovery:
         self._allow_global_input = allow_global_input
         self._steps = deque(maxlen=12)
         self._pending = None
+        self._changed = False
 
     def reset(self):
         self._steps.clear()
         self._pending = None
+        self._changed = False
+
+    def preview(self, changed):
+        # A generation can cover several windows. It is a hint for the next
+        # failed operation only, never authority to dispatch or reject input.
+        self._changed = changed
 
     def before(self, code):
         # Require a new decision only for the very next, identical unconfirmed click.
@@ -43,6 +50,7 @@ class WindowRecovery:
         return None
 
     def observe(self, code, progress):
+        changed, self._changed = self._changed, False
         if not progress or progress.get("completion") != "finished":
             self.reset()
             return None
@@ -75,7 +83,14 @@ class WindowRecovery:
                 self._pending = cycle[0].digest
                 return "repeated_cycle", _REPLAN + self._hint(step)
         hint = self._hint(step)
-        return ("desktop_point", hint) if hint else None
+        if hint:
+            return "desktop_point", hint
+        if changed and step.reason == "stale_target":
+            return "stale_view", (
+                "The preview changed and the SDK rejected a stale target. Check for a new dialog or window "
+                "and read the intended control there. Pixels alone cannot confirm earlier actions."
+            )
+        return None
 
     def _hint(self, step):
         if step.target != "Desktop" or step.reason != "stale_target":

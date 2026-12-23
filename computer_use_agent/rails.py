@@ -7,8 +7,9 @@ import json
 import logging
 import re
 
+from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.progress import unconfirmed_posts
-from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
+from openjiuwen.core.single_agent.rail.base import AgentRail, ModelCallInputs, ToolCallInputs
 
 from .history import (
     ScopedImage,
@@ -18,6 +19,7 @@ from .history import (
     compact_transient_screenshots,
     remember_observations,
     remember_route,
+    tree_evidence,
     trim_tool_text,
 )
 from .outcome import has_input_receipt, user_stopped
@@ -83,6 +85,7 @@ class ComputerUseRail(AgentRail):
         super().__init__()
         self._toolkit = toolkit
         self._image_scopes = {}
+        self._required_trees = set()
         self._no_effect_failures = {}
         self._frame_digests = {}
         self._still_streak = {}
@@ -109,6 +112,8 @@ class ComputerUseRail(AgentRail):
             return
         if inputs.tool_name == "route_task":
             remember_route(inputs.tool_msg, getattr(inputs.tool_result, "data", None))
+            if inputs.tool_msg is not None:
+                self._required_trees.update(tree_evidence((inputs.tool_msg,)))
         if inputs.tool_name not in ("computer_use", "computer_use_reset"):
             self._pending_window = None
             self._no_effect_failures.clear()
@@ -130,7 +135,7 @@ class ComputerUseRail(AgentRail):
             # failed input. A user stop also supersedes every retry advisory.
             self._clear_advisories()
             if isinstance(raw, dict):
-                remember_observations(inputs.tool_msg, raw, stopped=stopped)
+                remember_observations(inputs.tool_msg, raw, stopped=stopped, display_blocks=data.get("display_blocks"))
             return
         metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
         note = self._failure_advisory(data.get("execution_progress") or {}, metadata)
@@ -142,7 +147,9 @@ class ComputerUseRail(AgentRail):
         if still and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + still
         if isinstance(raw, dict):
-            remember_observations(inputs.tool_msg, raw)
+            remember_observations(inputs.tool_msg, raw, display_blocks=data.get("display_blocks"))
+            if inputs.tool_msg is not None:
+                self._required_trees.update(tree_evidence((inputs.tool_msg,)))
         content = inputs.tool_msg.content if inputs.tool_msg is not None else ""
         receipts = metadata.get("receipts") if isinstance(metadata, dict) else ()
         self._state.observe_tool(content if isinstance(content, str) else "", receipts)
@@ -201,7 +208,7 @@ class ComputerUseRail(AgentRail):
                 refs = re.search(r"^Window references?: (\d+(?:, \d+)*)$", path, re.MULTILINE)
                 if not refs or pending not in refs.group(1).split(", "):
                     continue
-            elif type(action) is int and action > 0:
+            elif is_exact_type(action, int) and action > 0:
                 receipt = receipts.get(action)
                 if receipt is None and len(full) == progress.get("receiptCount") and action <= len(full):
                     receipt = full[action - 1]
@@ -247,8 +254,22 @@ class ComputerUseRail(AgentRail):
                 )
         return None
 
+    def _check_tree_baselines(self, messages):
+        # Only track trees since the last invalidation. Further pruning of
+        # older history must not force subsequent reads back to full trees.
+        if self._required_trees and not self._required_trees.issubset(tree_evidence(messages)):
+            self._toolkit.connection.require_full_tree()
+            self._required_trees.clear()
+
+    async def after_model_call(self, ctx):
+        # The final request may omit trees that survived before_model_call.
+        # Check it before the model's next tool call can consume a stale diff.
+        if isinstance(ctx.inputs, ModelCallInputs):
+            self._check_tree_baselines(ctx.inputs.messages)
+
     async def before_model_call(self, ctx):
         if ctx.context is None:
+            self._check_tree_baselines(())
             return
         messages = list(ctx.context.get_messages())
         if not self._state.task:
@@ -270,6 +291,7 @@ class ComputerUseRail(AgentRail):
         changed |= publish_state(messages, self._state)
         if changed:
             ctx.context.set_messages(messages)
+        self._check_tree_baselines(messages)
         self._model_calls += 1
         # One short line per model call: the only way to tell a run that is
         # merely slow from one that is about to hit the 262k window.  Keeping it

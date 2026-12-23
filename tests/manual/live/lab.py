@@ -12,9 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from computer_use_agent.live.scope import WindowScope
-
 HERE = Path(__file__).resolve().parent
+APP_NAME = "Use Case"
 HOME = Path.home() / "Library" / "Caches" / "com.openjiuwen.cua.live"
 DATA_URL = "https://raw.githubusercontent.com/vega/vega-datasets/main/data/cars.json"
 DIGEST = "f686a53678b21f4231e2f6a5ba7ce5761d9d39204fccdea1caa29fb8c460e319"
@@ -28,8 +27,8 @@ def _executable():
     source = (HERE / "Browser.swift").read_bytes()
     version = platform.machine() + "-" + hashlib.sha256(source).hexdigest()
     cache = HOME / version
-    bundle = cache / "JiuwenLab.app"
-    relative = Path("Contents/MacOS/JiuwenLab")
+    bundle = cache / f"{APP_NAME}.app"
+    relative = Path("Contents/MacOS") / APP_NAME
     binary = bundle / relative
     if os.access(binary, os.X_OK):
         return binary
@@ -40,9 +39,9 @@ def _executable():
         src.write_bytes(source)
         (app / relative).parent.mkdir(parents=True)
         info = {
-            "CFBundleName": "JiuwenLab",
-            "CFBundleIdentifier": "org.openjiuwen.lab.browser",
-            "CFBundleExecutable": "JiuwenLab",
+            "CFBundleName": APP_NAME,
+            "CFBundleIdentifier": "org.openjiuwen.usecase.browser",
+            "CFBundleExecutable": APP_NAME,
             "CFBundlePackageType": "APPL",
         }
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
@@ -87,7 +86,7 @@ def browser(case):
                 events.register(proc.stdout, selectors.EVENT_READ)
                 if not events.select(10) or proc.stdout.readline(16) != b"ready\n":
                     raise RuntimeError("演示窗口未就绪")
-            yield WindowScope("JiuwenLab", "Jiuwen Lab")
+            yield None
         finally:
             proc.stdin.close()
             try:

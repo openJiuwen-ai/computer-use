@@ -127,7 +127,8 @@ def test_named_window_example_reads_only_the_identified_window(count, stops):
     computer.list_windows.assert_called_once_with(app_name="Editor")
     if count == 1 and not stops:
         computer.app.assert_called_once_with(3)
-        computer.app.return_value.read.assert_called_once_with(window=7, view="tree", full=True)
+        # The first read is full. Let later reads of this target use the delivered baseline.
+        computer.app.return_value.read.assert_called_once_with(window=7, view="tree")
     else:
         computer.app.assert_not_called()
 

@@ -15,7 +15,7 @@ final class Browser: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         browser = WKWebView(frame: bounds, configuration: config)
         browser.navigationDelegate = self
         window = NSWindow(contentRect: bounds, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Jiuwen Lab"
+        window.title = "Use Case"
         window.contentView = browser
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

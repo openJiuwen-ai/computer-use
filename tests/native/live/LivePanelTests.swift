@@ -10,7 +10,7 @@ import Speech
     var finished = 0
     var cancelled = 0
 
-    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) { callbacks.append(report) }
+    func begin(_ report: @escaping (DictationEvent) -> Void) { callbacks.append(report) }
     func finish() { finished += 1 }
     func cancel() { cancelled += 1 }
 }
@@ -30,8 +30,8 @@ import Speech
     var stream: DictationStream!
     var phrases = [FakePhrase]()
 
-    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) {
-        stream = DictationStream(continuous: continuous, report: report) { [unowned self] callback in
+    func begin(_ report: @escaping (DictationEvent) -> Void) {
+        stream = DictationStream(report: report) { [unowned self] callback in
             let phrase = FakePhrase(callback)
             self.phrases.append(phrase)
             return phrase
@@ -49,8 +49,10 @@ import Speech
 @main struct LivePanelTests {
     @MainActor static func main() async {
         await checkSpeechPermission()
+        checkManualSendThenPause()
         checkListeningDuringExecution()
         checkContinuousVoice()
+        checkBackgroundPause()
         checkAudioBoundaries()
         checkEarlyFinalAndTimeout()
         let speech = StubDictation()
@@ -59,7 +61,6 @@ import Speech
             events.append($0)
         }
         let stop = ["type": "stop"]
-        panel.automatic = false  // One-shot dictation keeps the previous draft controls.
         precondition(panel.canStart && speech.callbacks.isEmpty)
         panel.receive(["type": "status", "text": "已就绪", "busy": false])
         precondition(!panel.busy && panel.reply == "已就绪")
@@ -79,18 +80,22 @@ import Speech
         panel.submit()
         precondition(events.last == ["type": "text", "text": "继续"])
         panel.startDictation()
-        precondition(events.count == 6 && events.last == stop && speech.callbacks.count == 1)
-        panel.receive(["type": "status", "text": "已停止", "busy": false])
+        precondition(events.count == 5 && speech.callbacks.count == 1)
         let first = speech.callbacks[0]
         first(.ready)
+        precondition(panel.phase == .listening && events.count == 5)
         first(.transcript("改成", final: false))
+        precondition(events.count == 6 && events.last == stop)
+        panel.receive(["type": "status", "text": "已停止", "busy": false])
         precondition(panel.phase == .listening && panel.draft == "改成")
         first(.transcript("改成蓝色", final: false))
         precondition(panel.draft == "改成蓝色" && events.count == 6)
-        panel.finishDictation(sendText: true)
+        panel.sendPhrase()
         precondition(speech.finished == 1 && events.count == 6)
         first(.transcript("改成蓝色标题", final: true))
         precondition(events.last == ["type": "text", "text": "改成蓝色标题"])
+        precondition(panel.phase == .listening && speech.cancelled == 0)
+        panel.closeMicrophone()
         first(.transcript("旧转写", final: true))
         precondition(events.count == 7 && panel.draft.isEmpty)
         panel.startDictation()
@@ -115,8 +120,10 @@ import Speech
         precondition(panel.notice.contains("语音") && panel.canStart && panel.draft == "手动纠正")
         panel.startDictation()
         speech.callbacks[4](.ready)
-        speech.callbacks[4](.transcript("最终转写", final: true))
-        precondition(events.count == baseline && panel.draft.contains("最终转写") && panel.canStart)
+        speech.callbacks[4](.transcript("当前文字", final: false))
+        panel.closeMicrophone()
+        speech.callbacks[4](.transcript("关麦后迟到的终稿", final: true))
+        precondition(events.count == baseline && panel.draft == "手动纠正 当前文字" && panel.canStart)
         panel.editDraft(String(repeating: "\n\"", count: 20000))
         panel.submit()
         precondition(events.count == baseline && !panel.notice.isEmpty && !panel.draft.isEmpty)
@@ -127,7 +134,7 @@ import Speech
         let pending = speech.callbacks[5]
         pending(.ready)
         pending(.transcript("取消前的草稿", final: false))
-        panel.finishDictation(sendText: true)
+        panel.sendPhrase()
         precondition(panel.phase == .submitting)
         let beforeCancel = events.count
         panel.cancel()
@@ -136,15 +143,42 @@ import Speech
         panel.startDictation()
         let edit = speech.callbacks[6]
         edit(.ready)
-        panel.finishDictation(sendText: false)
-        edit(.transcript("只编辑", final: true))
+        edit(.transcript("只编辑", final: false))
+        panel.sendPhrase()
+        panel.closeMicrophone()
+        edit(.transcript("不能发送", final: true))
         precondition(events.count == beforeCancel && panel.draft == "只编辑" && panel.canStart)
         panel.startDictation()
         let empty = speech.callbacks[7]
         empty(.ready)
-        panel.finishDictation(sendText: true)
+        empty(.transcript("不完整", final: false))
+        panel.sendPhrase()
         empty(.transcript("  ", final: true))
-        precondition(events.count == beforeCancel && !panel.notice.isEmpty)
+        precondition(events.count == beforeCancel && !panel.notice.isEmpty && panel.phase == .listening)
+        precondition(panel.draft == "只编辑")
+    }
+
+    @MainActor private static func checkManualSendThenPause() {
+        let speech = SimulatedSpeech()
+        var events = [[String: String]]()
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.startDictation()
+        speech.feed(2, 1)
+        panel.sendPhrase()
+        let first = speech.phrases[0]
+        precondition(first.finishes == 1 && panel.phase == .submitting && events.isEmpty)
+        first.report(.transcript("打开日历", final: true))
+        panel.receive(["type": "status", "text": "已打开", "busy": false])
+        precondition(panel.phase == .listening && panel.dictating)
+        speech.feed(3, 2)
+        speech.feed(12)
+        let second = speech.phrases[1]
+        precondition(second.finishes == 1 && events.count == 1)
+        second.report(.transcript("下个月", final: true))
+        precondition(events == [["type": "text", "text": "打开日历"], ["type": "text", "text": "下个月"]])
+        precondition(panel.phase == .listening && panel.dictating)
+        panel.closeMicrophone()
+        precondition(!panel.dictating && panel.phase == .executing)
     }
 
     @MainActor private static func checkListeningDuringExecution() {
@@ -156,7 +190,7 @@ import Speech
         panel.startDictation()
         speech.feed(30)
         precondition(panel.dictating && panel.remotePhase == .executing && events.count == 1)
-        panel.finishDictation(sendText: false)
+        panel.closeMicrophone()
         precondition(panel.phase == .executing && events.count == 1)
         panel.startDictation()
         panel.receive(["type": "status", "text": "已打开", "busy": false])
@@ -194,6 +228,45 @@ import Speech
         precondition(events.count == 4 && events.last == ["type": "stop"] && !panel.dictating)
     }
 
+    @MainActor private static func checkBackgroundPause() {
+        let speech = SimulatedSpeech()
+        var events = [[String: String]]()
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.startDictation()
+        func roomNoise(_ count: Int) {
+            for index in 0..<count {
+                speech.stream.append(Data(count: 3200), level: index.isMultiple(of: 2) ? 0.012 : 0.014)
+            }
+        }
+        speech.feed(4, 1)
+        let first = speech.phrases[0]
+        first.report(.transcript("打开", final: false))
+        roomNoise(11)
+        precondition(first.finishes == 0 && events.isEmpty)
+        speech.feed(3, 2)
+        roomNoise(7)
+        first.report(.transcript("打开日历", final: false))
+        roomNoise(6)
+        precondition(first.finishes == 0, "Do not cut off a quiet continuation")
+        first.report(.transcript("打开日历", final: false))
+        roomNoise(6)
+        precondition(first.finishes == 1, "Room noise blocked automatic submission")
+        precondition(events.isEmpty, "Partial words must not be submitted")
+        first.report(.transcript("打开日历", final: true))
+        roomNoise(20)
+        precondition(speech.phrases.count == 1 && panel.dictating)
+        precondition(events == [["type": "text", "text": "打开日历"]])
+        panel.interrupt()
+        precondition(panel.dictating && events.last == ["type": "stop"])
+        panel.receive(["type": "status", "busy": false, "text": "已停止"])
+        speech.feed(4, 3)
+        let second = speech.phrases[1]
+        second.report(.transcript("下个月", final: true))
+        roomNoise(12)
+        precondition(events.count == 3 && events.last?["text"] == "下个月" && panel.dictating)
+        panel.cancel()
+    }
+
     @MainActor private static func checkAudioBoundaries() {
         let speech = SimulatedSpeech()
         var events = [[String: String]]()
@@ -211,7 +284,7 @@ import Speech
         precondition(events.isEmpty && first.finishes == 0)
         speech.feed(2, 2)
         speech.feed(12)
-        panel.finishDictation(sendText: true)
+        panel.sendPhrase()
         precondition(first.finishes == 1 && events.isEmpty && panel.phase == .submitting)
         speech.feed(3, 3)
         precondition(speech.phrases.count == 1)
@@ -228,14 +301,14 @@ import Speech
         precondition(third.chunks == [4, 4, 4])
         second.report(.transcript("失败后迟到", final: true))
         third.report(.transcript("改用日历", final: false))
-        panel.finishDictation(sendText: true)
+        panel.sendPhrase()
         third.report(.transcript("改用日历", final: true))
         precondition(events.suffix(2) == [["type": "stop"], ["type": "text", "text": "改用日历"]])
         speech.feed(610)
         precondition(events.count == 3 && panel.dictating && speech.phrases.count == 3)
         speech.feed(2, 5)
         speech.feed(12)
-        panel.finishDictation(sendText: false)
+        panel.closeMicrophone()
         let last = speech.phrases[3]
         last.report(.transcript("不应打断日历", final: false))
         last.report(.transcript("不应发送", final: true))
@@ -243,7 +316,7 @@ import Speech
         panel.receive(["type": "status", "text": "完成", "busy": false])
         panel.startDictation()
         speech.feed(1, 6)
-        panel.finishDictation(sendText: true)
+        panel.sendPhrase()
         precondition(speech.phrases.count == 5 && speech.phrases[4].chunks == [6])
         speech.phrases[4].report(.transcript("", final: true))
         precondition(events.count == 3 && panel.dictating)
@@ -279,7 +352,7 @@ import Speech
         precondition(next.chunks.suffix(3) == [4, 4, 4])
         next.report(.transcript("继续操作", final: false))
         precondition(panel.draft == "继续操作")
-        panel.finishDictation(sendText: false)
+        panel.closeMicrophone()
         next.report(.transcript("关闭后", final: true))
         precondition(!panel.busy && !panel.dictating && events.count == 1 && panel.draft == "继续操作")
     }

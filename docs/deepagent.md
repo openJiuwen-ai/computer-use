@@ -1,6 +1,6 @@
 # DeepAgent：从源码构建、安装与接入
 
-[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md)
+[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md) | [实时多模态上下文（实验）](realtime-context.md)
 
 将 Computer Use DeepAgent 集成到应用中，或为已有 openJiuwen DeepAgent 增加电脑操作工具。
 
@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. 直接使用 CLI
 
-同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.json` 中填写 `model`、`provider`、`api_base`、`api_key`，随后进入对话或执行单次任务：
+同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.yaml` 中填写 `model`、`provider`、`api_base`、`api_key`。如果已有 `config.json` 且没有 `config.yaml`，则继续使用原配置。随后进入对话或执行单次任务：
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent
