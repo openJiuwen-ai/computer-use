@@ -1,6 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Desktop fixture tests use a simulated window catalogue. No desktop access."""
 
+import json
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -157,6 +160,43 @@ def test_open_waits_for_transient_duplicate_document_to_resolve(desktop, tmp_pat
     with cases.file_case(desktop, "textedit", tmp_path) as (_, verify):
         assert verify()
     assert desktop.closed == [4]
+
+
+@pytest.mark.parametrize(
+    ("case", "tree", "answer"),
+    [
+        (
+            "cars",
+            "匹配 29 辆\n日本 · 4 缸 · 1980 年起 · 30+ MPG · 马力最高\n车辆详情 · Datsun 200SX\n100 马力 · 2615 磅",
+            "Datsun 200SX 100 马力",
+        ),
+        ("studio", "露天影展 · 午夜蓝 · 居中 · 粗体 · 星芒\n退出预览", "湖畔光影"),
+    ],
+    ids=["cars", "studio"],
+)
+def test_pair_runner_records_independent_checks_without_action_log(desktop, monkeypatch, tmp_path, case, tree, answer):
+    import computer_use
+    from manual.live import run_pairs
+
+    monkeypatch.syspath_prepend(str(Path(run_pairs.__file__).parent))
+    import lab
+
+    async def trial(args, query, directory):
+        desktop.windows[2] = (lab.APP_NAME, tree)
+        return {"case": args.case, "arm": args.arm, "pair": args.pair, "ok": False}, answer
+
+    monkeypatch.setattr(run_pairs, "_require_checkout", lambda: None)
+    monkeypatch.setattr(run_pairs, "trial", trial)
+    monkeypatch.setattr(lab, "browser", lambda case: nullcontext())
+    monkeypatch.setattr(computer_use, "Computer", lambda **kwargs: nullcontext(desktop))
+    desktop.windows[2] = (lab.APP_NAME, "")
+    row = run_pairs.run(SimpleNamespace(case=case, pair=1, arm="unified", results=tmp_path))
+    assert "verification_error" not in row, row
+    assert row["ok"] and row["verified"], row
+    directory = tmp_path / f"{case}-1-unified"
+    assert json.loads((directory / "checks.json").read_text()) == {"state": True, "answer": True}
+    assert json.loads((directory / "result.json").read_text()) == row
+    assert json.loads((tmp_path / "results.jsonl").read_text()) == row
 
 
 def test_lab_verifier_cannot_switch_to_different_window_with_same_title(desktop, monkeypatch):

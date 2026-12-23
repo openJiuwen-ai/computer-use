@@ -124,8 +124,10 @@ def test_panel_entry_and_sources_are_in_packaging_metadata():
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert project["project"]["scripts"]["jiuwen-cua"] == "computer_use_agent.cli.live:main"
     entries = project["tool"]["setuptools"]["package-data"]["computer_use_agent.cli"]
-    assert {"panel/*.swift", "panel/JiuwenCUA.png"}.issubset(entries)
+    assert {"config.example.yaml", "panel/*.swift", "panel/JiuwenCUA.png"}.issubset(entries)
+    assert (root / "computer_use_agent/cli/config.example.yaml").is_file()
     manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
+    assert "include computer_use_agent/cli/config.example.yaml" in manifest.splitlines()
     assert "recursive-include computer_use_agent/cli/panel *.swift" in manifest
     assert "include computer_use_agent/cli/panel/JiuwenCUA.png" in manifest
 

@@ -132,7 +132,7 @@ def fixture(case, workdir):
         tree = lab_tree(computer, window)
         if "Tree: unavailable" in tree:
             raise RuntimeError("Independent UI tree unavailable")
-        checks = verify(case, tree, answer)
+        checks = verify(case=case, tree=tree, answer=answer)
         (workdir / "checks.json").write_text(json.dumps(checks))
         return all(checks.values())
 
@@ -180,7 +180,7 @@ async def trial(args, query, directory):
     return row, answer
 
 
-def run(args):
+def _require_checkout():
     import computer_use
     import computer_use_mcp
     from computer_use.interaction.read.accessibility._native import require_read_engine
@@ -193,6 +193,10 @@ def run(args):
     ):
         raise RuntimeError("Use the selected checkout's editable installation.")
     require_read_engine()
+
+
+def run(args):
+    _require_checkout()
     directory = args.results.resolve() / f"{args.case}-{args.pair}-{args.arm}"
     directory.mkdir(parents=True, exist_ok=False)
     with fixture(args.case, directory) as (query, check):
