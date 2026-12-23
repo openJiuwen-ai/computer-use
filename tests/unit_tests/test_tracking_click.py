@@ -161,6 +161,58 @@ def test_multiple_scopes_do_not_default_to_first_window(deliveries):
     assert not app.selected and not deliveries
 
 
+def _with_sharing_control(number, *, signature=True, focused="owner", **changes):
+    frame = _frame(number)
+    owner = {"window": "owner", "instance": "a", "surface": "main", "node": "window", "kind": "window"}
+    child = {
+        "window": "child", "instance": "b", "surface": "aux", "node": "dialog", "kind": "dialog",
+        "parentState": "known", "parent": "owner", "modal": False, **changes,
+    }
+    directory = {"session": "s", "focusedWindow": focused, "surfaces": (owner, child), "rootDiscoveryComplete": True}
+    header = SimpleNamespace(directory=directory, directory_gaps=())
+    frame.parts[0].scope = ("s", "a", "owner", "main", "window")
+    capture = frame.parts[0].prepared.snapshot.capture
+    capture.session, capture.surface = "s", "main"
+    companion = SimpleNamespace(
+        session="s", surface="aux", roots=("dialog",), collection_issues=list,
+        sharing_control_signature=lambda root: (root, "button") if signature else None,
+    )
+    prepared = SimpleNamespace(snapshot=SimpleNamespace(capture=companion))
+    frame.parts.insert(0, SimpleNamespace(kind="interface_header", values=(header,)))
+    frame.parts.append(SimpleNamespace(prepared=prepared, scope=("s", "b", "child", "aux", "dialog")))
+    return frame
+
+
+def test_verified_sharing_control_does_not_block_click(deliveries):
+    app = _App([_with_sharing_control(i) for i in range(3)])
+    assert _click(app) is app.receipt
+    assert app.selected == [(26, 0)]
+
+
+@pytest.mark.parametrize("changes", [
+    {"signature": False}, {"focused": "child"}, {"focused": None}, {"modal": True}, {"parent": "other"},
+    {"parentState": "unknown"}, {"surface": "replaced"}, {"instance": "new"}, {"node": None}, {"kind": "sheet"},
+])
+def test_recheck_rejects_unverified_companion(deliveries, changes):
+    app = _App([_with_sharing_control(1), _with_sharing_control(2), _with_sharing_control(3, **changes)])
+    with pytest.raises(ValueError, match="Multiple scopes"):
+        _click(app)
+    assert not app.selected and not deliveries
+
+
+@pytest.mark.parametrize("overrides", [
+    {"session": "another"}, {"roots": ("dialog", "second")}, {"collection_issues": lambda: [("partial", None)]},
+])
+def test_incomplete_or_unrelated_capture_does_not_qualify_as_a_sharing_control(deliveries, overrides):
+    frame = _with_sharing_control(1)
+    capture = frame.parts[-1].prepared.snapshot.capture
+    vars(capture).update(overrides)
+    app = _App([frame])
+    with pytest.raises(ValueError, match="Multiple scopes"):
+        _click(app)
+    assert not app.selected and not deliveries
+
+
 def test_button_name_does_not_substitute_for_unrelated_record_text(deliveries):
     app = _App([_frame(1)])
     with pytest.raises(ValueError, match="standalone"):

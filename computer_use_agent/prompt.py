@@ -19,8 +19,8 @@ results or blockers. The host closes the session at conversation end.
 Default observation is accessibility-first. Use app.read(view="tree", full=True)
 and AX names. For known macOS apps use computer.list_windows(app_name=display_name)
 and the matching app_id and window_ref. Use app.element for standalone buttons.
-For a requested row button, ready or pending, use the click_when_ready tool directly.
-Pass exact stable row fields, excluding status and button. Do not write a polling loop.
+For a named row action use app.click_when_ready, even when ready. Treat linked
+titles as row labels. Omit status and button from labels. Never poll.
 Respect UI-only scope. Do not search files for a running app.
 Reuse receipts and images. Read once before a step that depends on a focus or
 panel change. For pixels

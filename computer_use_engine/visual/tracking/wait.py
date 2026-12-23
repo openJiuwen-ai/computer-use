@@ -18,6 +18,38 @@ def _now_ms():
     return monotonic_ns() // 1_000_000
 
 
+def _captured_window(directory, part):
+    """Bind the exact captured tree to a live member, including its window incarnation."""
+    capture = part.prepared.snapshot.capture
+    if directory.get("session") != capture.session or len(capture.roots) != 1:
+        return None
+    for member in directory["surfaces"]:
+        scope = (capture.session, member["instance"], member["window"], member["surface"], member.get("node"))
+        if part.scope == scope and (capture.surface, capture.roots[0]) == scope[-2:]:
+            return member
+    return None
+
+
+def _sharing_control(document, primary, extra):
+    """Allow only a positively identified system sharing control of the focused window."""
+    headers = [p.values[0] for p in document.parts if getattr(p, "kind", None) == "interface_header"]
+    if len(headers) != 1 or headers[0].directory_gaps:
+        return False
+    directory = headers[0].directory
+    if directory.get("rootDiscoveryComplete") is not True:
+        return False
+    owner = _captured_window(directory, primary)
+    if owner is None or directory.get("focusedWindow") != owner["window"]:
+        return False
+    child = _captured_window(directory, extra)
+    if child is None or child["kind"] != "dialog" or child["modal"] is not False:
+        return False
+    if child["parentState"] != "known" or child["parent"] != owner["window"] or child["window"] == owner["window"]:
+        return False
+    capture = extra.prepared.snapshot.capture
+    return not capture.collection_issues() and capture.sharing_control_signature(child["node"]) is not None
+
+
 def _primary(observation, *, for_click=False):
     """Consume the captured native tree, never the model-facing text or a screenshot."""
     document = observation_document(observation)
@@ -25,7 +57,9 @@ def _primary(observation, *, for_click=False):
     if not parts:
         raise ValueError("A structured accessibility tree is required")
     part = parts[0]
-    if for_click and any(other.scope != part.scope for other in parts[1:]):
+    if for_click and any(
+        other.scope != part.scope and not _sharing_control(document, part, other) for other in parts[1:]
+    ):
         raise ValueError("Multiple scopes in this observation; select one window before clicking")
     snapshot = part.prepared.snapshot
     capture = snapshot.capture

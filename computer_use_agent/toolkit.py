@@ -116,31 +116,10 @@ class DesktopTool(Tool):
         return await self.toolkit.call(self.card.name, inputs)
 
     async def stream(self, inputs, **kwargs):
-        yield await self.invoke(inputs, **kwargs)
+        yield await self.toolkit.call(self.card.name, inputs)
 
     def render_for_llm(self, output):
         return output.data["content"]
-
-
-class ConditionalClickTool(DesktopTool):
-    """One structured choice for the model, with the same MCP and execution guards."""
-
-    def __init__(self, toolkit):
-        super().__init__(
-            toolkit,
-            name="click_when_ready",
-            description=conditional_click.DESCRIPTION,
-            properties=conditional_click.PROPERTIES,
-            required=list(conditional_click.REQUIRED),
-        )
-
-    async def invoke(self, inputs, **kwargs):
-        try:
-            request = conditional_click.request(inputs)
-        except ValueError as error:
-            return ToolOutput(success=False, data={"content": str(error)}, error=str(error))
-        self.toolkit.emit("conditional_click", {"tool": self.card.name, "arguments": inputs})
-        return await self.toolkit.call("computer_use", request)
 
 
 class ComputerUseToolkit:
@@ -174,6 +153,9 @@ class ComputerUseToolkit:
                 )
             ]
             return
+        worker = self.config.mcp_config()
+        bundled = AgentConfig(allow_global_input=self.config.allow_global_input).mcp_config()
+        self._row_hints = (worker.command, worker.args) == (bundled.command, bundled.args)
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -188,12 +170,6 @@ class ComputerUseToolkit:
             ),
             DesktopTool(self, name="computer_use_reset", description=RESET_DESCRIPTION, properties={}, required=[]),
         ]
-        # Only the bundled desktop worker speaks this SDK method. Host environment
-        # and working-directory overrides do not change the launch command.
-        worker = self.config.mcp_config()
-        bundled = AgentConfig(allow_global_input=self.config.allow_global_input).mcp_config()
-        if (worker.command, worker.args) == (bundled.command, bundled.args):
-            self.tools.append(ConditionalClickTool(self))
         if self.routing is not None:
             self.tools.append(
                 DesktopTool(
@@ -418,11 +394,11 @@ class ComputerUseToolkit:
             if pause is not None:
                 pause.record_input(started, completed, progress)
         data, error = annotate_result(data, getattr(converted, "error", None))
-        if watch and not result.isError and any(isinstance(t, ConditionalClickTool) for t in self.tools):
+        if watch and self._row_hints and not result.isError and "click_when_ready" not in code:
             hint = conditional_click.guidance(data["content"])
-            if hint and "click_when_ready" not in code:
+            if hint:
                 data["content"] += "\n\n" + hint
-                self.emit("conditional_click_hint", {"tool": "click_when_ready"})
+                self.emit("conditional_click_hint", {"method": "app.click_when_ready"})
         if watch:
             advisory = self.recovery.observe(code, data.get("execution_progress"))
             if advisory:

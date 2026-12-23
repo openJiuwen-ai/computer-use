@@ -1,84 +1,39 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Typed arguments for the ordinary desktop SDK's conditional row click."""
-
-DESCRIPTION = """Wait for a specific desktop record's button and click it ONCE.
-For a standalone button use computer_use with app.element(...).click().
-Use this tool for a requested row action, even if the button is still disabled. Supply
-the exact stable cell texts of a single row and its button name. The SDK follows
-the record through reordering and checks the button again before clicking.
-No scripts, loops or imports are needed. Inspect the returned action and observed
-state to verify the outcome. Never repeat an uncertain click. For viewing only,
-use computer_use instead."""
-
-PROPERTIES = {
-    "app_id": {"type": "integer", "minimum": 0, "description": "Application ID from the SDK catalogue."},
-    "window": {"type": "integer", "minimum": 0, "description": "Its observed window_ref."},
-    "labels": {
-        "type": "array",
-        "items": {"type": "string"},
-        "minItems": 1,
-        "description": "Stable exact fields from the same row. Include its ID when present. Omit changing status.",
-    },
-    "button": {"type": "string", "description": "Exact button name without role, number or disabled marker."},
-    "timeout": {"type": "number", "minimum": 0.001, "maximum": 60, "description": "Wait seconds, default 30."},
-}
-REQUIRED = ("app_id", "window", "labels", "button")
+"""Show an SDK example when the observed AX tree suggests record actions."""
 
 
-def request(inputs):
-    """Produce one literal SDK call without accepting script text or Python objects."""
-    if not isinstance(inputs, dict) or inputs.keys() - PROPERTIES.keys() or not inputs.keys() >= set(REQUIRED):
-        raise ValueError("Supply app_id, window, labels, button and optionally timeout")
-    app_id, window, labels, button = (inputs[key] for key in REQUIRED)
-    if any(type(ref) is not int or ref < 0 for ref in (app_id, window)):
-        raise ValueError("Use the nonnegative numeric app_id and window_ref from this session")
-    if not isinstance(labels, list) or not labels or any(not isinstance(s, str) or not s.strip() for s in labels):
-        raise ValueError("Provide exact nonempty cell texts from the same record")
-    if not isinstance(button, str) or not button.strip():
-        raise ValueError("Provide an exact button name")
-    timeout = inputs.get("timeout", 30)
-    if type(timeout) not in (int, float) or not 0.001 <= timeout <= 60:
-        raise ValueError("Timeout must be 0.001 to 60 seconds")
-    # Only built-in string representations may enter the Python transport.
-    labels = [str.__str__(label) for label in labels]
-    button = str.__str__(button)
-    code = (
-        f"computer.app({app_id}).click_when_ready("
-        f"labels={labels!r}, button={button!r}, window={window}, timeout={timeout})"
-    )
-    return {"code": code, "title": "Wait for a row button and click once"}
-
-
-def _repeated_button(text):
-    """Repeated button names in expanded trees suggest a list, never a binding."""
-    seen = {}
-    if text.count(" text ") < 2:
-        return False
+def _repeated_buttons(text):
+    """Use distinct numeric references only as a hint, never as click targets."""
+    groups = {}
     for line in text.splitlines():
-        prefix, role, value = line.strip().partition(" button ")
-        if not role or not prefix.isdecimal():
+        ref, role, value = line.strip().partition(" button ")
+        if not role or len(ref) > 10 or not ref.isascii() or not ref.isdecimal():
             continue
         if value.startswith("("):
             value = value.partition(") ")[2]
         name = value.partition(", Value:")[0].partition(", Actions:")[0].strip()
-        if name and seen.setdefault(name, prefix) != prefix:
-            return True
-    return False
+        if name:
+            groups.setdefault(name, {})[ref] = None
+    return [", ".join(list(refs)[:4]) for refs in groups.values() if len(refs) > 1][:3]
 
 
 def guidance(text):
-    """Advertise a capability only. Display text never selects a record or authorizes an input."""
+    """Suggest an existing method without copying screen text or selecting a record."""
     if "AX: collected" not in text:
         return ""
     pending = any("button (disabled" in line and " | " in line for line in text.splitlines())
-    if not pending and not _repeated_button(text):
+    fields = text.count(" text ") + text.count(" link ") + text.count(" 链接 ")
+    groups = _repeated_buttons(text) if fields >= 2 else []
+    if not pending and not groups:
         return ""
+    cue = "Repeated button refs by caption: " + " / ".join(groups) + ". " if groups else ""
     return (
-        "SDK hint: For a requested button on one named record, prefer the click_when_ready tool "
-        "with app_id, window, labels and button. Use exact stable field text, without status or roles. "
-        "Inside a computer_use Python script the equivalent is "
+        "SDK hint: " + cue +
+        "For a requested action on ONE named record, use its row button directly in computer_use: "
         "app.click_when_ready(window=window_ref, labels=[field_text], button=caption). "
-        "The app is already bound. Do not pass app_id to the method or call a bare function. "
-        "For standalone buttons use app.element(...).click(). Never repeat a dispatched action."
+        "Use the exact unique name (even a link in a nested group) without opening it. "
+        "Add stable fields if necessary. Keep button caption and status OUT of labels. "
+        "For standalone controls use app.element(...).click(). Check the returned observation "
+        "for a confirmation or effect. Never repeat a dispatched action."
     )
