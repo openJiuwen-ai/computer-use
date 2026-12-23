@@ -149,6 +149,7 @@ import XCTest
         XCTAssertThrowsError(try image.point(CGPoint(x: 600, y: 0)))
         let move = try NativePointerEvents.windowPosition(point, windowID: mapping.id)
         XCTAssertEqual(move.type, .mouseMoved)
+        XCTAssertEqual(move.location, point)
         XCTAssertEqual(move.getIntegerValueField(.mouseEventSubtype), 3)
         XCTAssertEqual(move.getDoubleValueField(.mouseEventPressure), 0)
         for field in [CGEventField.mouseEventNumber, .mouseEventClickState, .mouseEventDeltaX, .mouseEventDeltaY] {

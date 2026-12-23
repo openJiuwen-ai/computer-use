@@ -3,26 +3,39 @@
 import AppKit
 import ApplicationServices
 
-/// Cocoa constructs the window-addressed packet; the SDK's plan is always in
-/// CoreGraphics screen coordinates. The bridge flips y, so restore the plan
-/// before the shared gesture owner samples or posts event.location.
+/// Construct window-addressed moves, clicks and held drags in the same screen space.
+@MainActor enum NativeWindowMouseEvent {
+    static func make(
+        _ type: CGEventType, at point: CGPoint, window: CGWindowID, button: CGMouseButton,
+        number: Int64, count: Int, pressed: Bool, source: CGEventSource? = nil
+    ) throws -> CGEvent {
+        guard let kind = NSEvent.EventType(rawValue: UInt(type.rawValue)) else {
+            throw DriverError("invalid window mouse event type", code: .inputUnavailable)
+        }
+        let packet = NSEvent.mouseEvent(
+            with: kind, location: point, modifierFlags: [], timestamp: 0, windowNumber: Int(window),
+            context: nil, eventNumber: Int(number), clickCount: count, pressure: pressed ? 1 : 0)
+        guard let event = packet?.cgEvent else {
+            throw DriverError("cannot allocate window mouse event", code: .inputUnavailable)
+        }
+        if let source { event.setSource(source) }
+        // AppKit flips y when bridging. Restore the planned point before a
+        // preview, gesture owner or poster can sample the packet.
+        event.location = point
+        event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+        // The window-routed subtype is not filled in by the NSEvent bridge.
+        event.setIntegerValueField(.mouseEventSubtype, value: 3)
+        event.setIntegerValueField(.mouseEventDeltaX, value: 0)
+        event.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        return event
+    }
+}
+
 @MainActor enum NativeAppDragEvents {
     static func buttonDown(for type: CGEventType) -> Bool { type == .leftMouseDown || type == .leftMouseDragged }
 
     static func event(_ type: CGEventType, at point: CGPoint, source: CGEventSource, window: CGWindowID) throws -> CGEvent {
-        guard let nativeType = NSEvent.EventType(rawValue: UInt(type.rawValue)),
-              let event = NSEvent.mouseEvent(
-                with: nativeType, location: point, modifierFlags: [], timestamp: 0,
-                windowNumber: Int(window), context: nil, eventNumber: 0, clickCount: 1,
-                pressure: buttonDown(for: type) ? 1 : 0)?.cgEvent else {
-            throw DriverError("cannot allocate application drag event", code: .inputUnavailable)
-        }
-        event.setSource(source)
-        event.location = point
-        event.setIntegerValueField(.mouseEventSubtype, value: 3)
-        event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-        event.setIntegerValueField(.mouseEventDeltaX, value: 0)
-        event.setIntegerValueField(.mouseEventDeltaY, value: 0)
-        return event
+        try NativeWindowMouseEvent.make(type, at: point, window: window, button: .left, number: 0,
+                                        count: 1, pressed: buttonDown(for: type), source: source)
     }
 }

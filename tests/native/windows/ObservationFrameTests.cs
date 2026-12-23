@@ -107,6 +107,10 @@ namespace ComputerUse.Windows
 
         internal static void Run()
         {
+            var sample = Parse("{\"values\":[1,1.5,true,false,null,\"ok\"]}");
+            var values = Wire.Array(sample["values"]);
+            if (!values.SequenceEqual(new object[] { 1, 1.5, true, false, null, "ok" }))
+                throw new Exception("Portable frame decoding must preserve JSON scalar types.");
             WholeWindow();
             Query(0);
             Query(9007199254740991L);

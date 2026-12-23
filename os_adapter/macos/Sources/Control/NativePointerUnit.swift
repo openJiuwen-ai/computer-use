@@ -1435,27 +1435,21 @@ enum NativePointerDeliveryPolicy {
         _ type: CGEventType, at point: CGPoint, source: CGEventSource?, windowID: CGWindowID?,
         eventNumber: Int64, count: Int, button: CGMouseButton, pressed: Bool
     ) throws -> CGEvent {
-        let encoded: CGEvent?
-        if let windowID, let nativeType = NSEvent.EventType(rawValue: UInt(type.rawValue)) {
-            encoded = NSEvent.mouseEvent(
-                with: nativeType, location: point, modifierFlags: [], timestamp: 0,
-                windowNumber: Int(windowID), context: nil, eventNumber: Int(eventNumber),
-                clickCount: count, pressure: pressed ? 1 : 0)?.cgEvent
+        let event: CGEvent
+        if let windowID {
+            event = try NativeWindowMouseEvent.make(type, at: point, window: windowID, button: button,
+                                                     number: eventNumber, count: count, pressed: pressed)
         } else {
-            encoded = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
-        }
-        guard let event = encoded else { throw DriverError("cannot allocate pointer event", code: .inputUnavailable) }
-        if windowID != nil {
-            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
-            // Keep the window-routed mouse subtype from the addressed
-            // transport. The NSEvent bridge alone leaves this field zero.
-            event.setIntegerValueField(.mouseEventSubtype, value: 3)
+            guard let global = CGEvent(mouseEventSource: source, mouseType: type,
+                                       mouseCursorPosition: point, mouseButton: button) else {
+                throw DriverError("cannot allocate pointer event", code: .inputUnavailable)
+            }
+            event = global
+            // Position, down and up must not inherit the source's last motion.
+            event.setIntegerValueField(.mouseEventDeltaX, value: 0)
+            event.setIntegerValueField(.mouseEventDeltaY, value: 0)
         }
         event.flags = []
-        // Down/up and the initial positioning event carry no relative
-        // motion. Do not inherit a previous event source's delta.
-        event.setIntegerValueField(.mouseEventDeltaX, value: 0)
-        event.setIntegerValueField(.mouseEventDeltaY, value: 0)
         event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
         event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
         event.setDoubleValueField(.mouseEventPressure, value: pressed ? 1 : 0)
