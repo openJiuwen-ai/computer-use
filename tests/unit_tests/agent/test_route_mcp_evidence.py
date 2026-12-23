@@ -4,7 +4,7 @@
 
 import asyncio
 from hashlib import sha256
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp.types import CallToolResult, TextContent
@@ -516,14 +516,27 @@ def test_old_host_failure_without_script_evidence_does_not_prove_dispatch(tmp_pa
     [
         ("output_regex", None, "(", "Action [dispatched]: #1 Run."),
         ("output_regex", None, "x{9999999999999999999}", "Action [dispatched]: #1 Run."),
-        ("json_field", "0.0", "0", "[" * 2000 + "0" + "]" * 2000),
         ("json_field", 1, "0", "Action [dispatched]: #1 Run."),
         ("gui_observe", 1, "0", "Action [dispatched]: #1 Run."),
     ],
-    ids=["invalid-pattern", "oversize-count", "deep-json", "invalid-path", "invalid-read"],
+    ids=["invalid-pattern", "oversize-count", "invalid-path", "invalid-read"],
 )
 def test_bad_verifier_keeps_the_dispatched_script_and_receipt(tmp_path, kind, field, expected, body):
-    route = _route(tmp_path, VerifySpec(kind=kind, field=field, expect=expected), _reply(body, dispatched=True))
+    _check_unconfirmed_dispatch(tmp_path, VerifySpec(kind=kind, field=field, expect=expected), body)
+
+
+def test_json_recursion_limit_keeps_the_dispatched_script_and_receipt(tmp_path, monkeypatch):
+    # The nesting depth that exhausts the decoder depends on Python and the platform.
+    decoder = Mock()
+    decoder.loads.side_effect = RecursionError("JSON nesting limit")
+    monkeypatch.setattr("computer_use_agent.routing.verifiers.json", decoder)
+    body = "[" * 2000 + "0" + "]" * 2000
+    _check_unconfirmed_dispatch(tmp_path, VerifySpec(kind="json_field", field="0.0", expect="0"), body)
+    decoder.loads.assert_called_once_with(body)
+
+
+def _check_unconfirmed_dispatch(tmp_path, spec, body):
+    route = _route(tmp_path, spec, _reply(body, dispatched=True))
     assert route["routing_status"] == "completed"
     assert route["outcome"]["success"] is None and route["outcome"]["dispatched"] is True
     (execution,) = route["outcome"]["executions"]
