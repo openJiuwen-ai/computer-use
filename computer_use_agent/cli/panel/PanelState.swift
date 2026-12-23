@@ -129,6 +129,9 @@ struct SharedWindow {
     private var otherDraft = ""
     private var otherAutomatic = true
     private var normalID = ""
+    // Session.submit advances once per text or stop, never for a speech append.
+    private var minimumRevision = 0
+    private static let receiptUnknown = "补充语句接收状态未知，请以实际任务进度为准。"
     private var utterance = ""
     private var pending = Set<String>()
     private var deferred = [[String: String]]()
@@ -235,6 +238,7 @@ struct SharedWindow {
             picker = false
             confirm = false
             normalID = ""
+            minimumRevision = 0
             token = ""
             clearResult()
         }
@@ -260,7 +264,8 @@ struct SharedWindow {
         else { return }
         if remotePhase == .stopping && running { return }
         if let id = event["id"] as? String {
-            if let previous = Int(normalID), let next = Int(id), next < previous { return }
+            guard let revision = Int(id), revision >= minimumRevision else { return }
+            minimumRevision = revision
             if normalID != id {
                 normalID = id
                 pending.removeAll()
@@ -269,6 +274,7 @@ struct SharedWindow {
             }
         }
         if question.isEmpty { question = "桌面任务" }
+        if notice == Self.receiptUnknown { notice = "" }
         reply = text
         let finished = remotePhase == .executing && !running
         remotePhase = running ? .executing : .idle
@@ -287,6 +293,7 @@ struct SharedWindow {
             pending.removeAll()
             deferred.removeAll()
             phase = .stopping
+            minimumRevision += 1
             send(["type": "stop"])
         } else if dictating && continuous && !normalID.isEmpty {
             send(["action": "end_listening", "id": normalID])
@@ -334,6 +341,7 @@ extension PanelState {
         reply = ""
         notice = ""
         normalID = ""
+        minimumRevision += 1
         pending.removeAll()
         deferred.removeAll()
         remotePhase = .executing
@@ -396,7 +404,14 @@ extension PanelState {
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty {
                 if continuous {
-                    guard localSpeaking || eligibleOnset else { return }
+                    guard localSpeaking || eligibleOnset else {
+                        if final {
+                            onsetTime = nil
+                            phase = .listening
+                            draft = prefix
+                        }
+                        return
+                    }
                     localSpeaking = true
                 }
                 draft = prefix + (prefix.isEmpty ? "" : " ") + words
@@ -460,6 +475,7 @@ extension PanelState {
         guard let phrase = event["utterance"], fits(event) else { return showVoiceError("本句过长，未发送。") }
         pending.insert(phrase)
         send(event)
+        awaitReceipt(phrase)
     }
 
     private func showVoiceError(_ message: String) {
@@ -511,7 +527,12 @@ extension PanelState {
             // Only a candidate captured before the deadline may finish VAD confirmation.
             // Never extend the window for silence, a new late phrase or a failed submission.
             let awaitingVAD = onsetTime.map { $0 < deadline && left > -1.2 } ?? false
-            if !awaitingVAD && !localSpeaking && !hearingFollowup && phase != .submitting && pending.isEmpty {
+            if !awaitingVAD && !localSpeaking && !hearingFollowup && phase != .submitting {
+                // The input pipe is ordered. Muting cannot withdraw an already submitted phrase.
+                if !pending.isEmpty {
+                    pending.removeAll()
+                    notice = Self.receiptUnknown
+                }
                 if realtime { endMonitoring() } else { finishDictation(sendText: false) }
                 return
             }
@@ -520,6 +541,14 @@ extension PanelState {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.deadline == deadline else { return }
             self.refreshListening()
+        }
+    }
+
+    // A muted panel has no listening timer. Never retry a phrase when the receipt is missing.
+    private func awaitReceipt(_ phrase: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.pending.remove(phrase) != nil else { return }
+            self.notice = Self.receiptUnknown
         }
     }
 
@@ -594,6 +623,7 @@ extension PanelState {
     private func submitVoice() {
         if hearingFollowup {
             media(["action": "speech_finish", "id": token, "utterance": utterance])
+            awaitReceipt(utterance)
         } else {
             guard phase == .listening else { return }
             phase = .sending

@@ -48,6 +48,9 @@ import Speech
 
 @main struct LivePanelTests {
     @MainActor static func main() async {
+        checkLateFinal()
+        checkOlderStatus()
+        checkMissingAck()
         checkSpokenCorrections()
         checkFollowupClock()
         checkEarlySpeech()
@@ -183,6 +186,68 @@ import Speech
         precondition(events.last?["action"] == "end_listening" && panel.remotePhase == .executing)
         panel.cancel()
         precondition(events.last?["type"] == "stop")
+    }
+
+    @MainActor private static func checkMissingAck() {
+        let speech = StubDictation()
+        var events = [[String: String]]()
+        var time: TimeInterval = 0
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.now = { time }
+        panel.startDictation()
+        let listen = speech.callbacks[0]
+        listen(.ready)
+        listen(.transcript("打开日历", final: true))
+        panel.receive(["type": "status", "id": "1", "text": "已打开", "busy": false])
+        listen(.transcript("再看明天", final: true))
+        time = 5
+        panel.refreshListening()
+        precondition(!panel.dictating && panel.canSwitch, "Missing receipt kept microphone open")
+        precondition(panel.notice.contains("未知") && events.count == 3 && events.last?["action"] == "end_listening")
+        panel.receive(["type": "status", "id": "1", "text": "正在查看", "busy": true])
+        precondition(!panel.dictating && panel.busy && panel.notice.isEmpty)
+        panel.receive(["type": "status", "id": "1", "text": "已查看", "busy": false])
+        precondition(panel.canSwitch && events.count == 3)
+    }
+
+    @MainActor private static func checkLateFinal() {
+        let speech = StubDictation()
+        var events = [[String: String]]()
+        var time: TimeInterval = 0
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.now = { time }
+        panel.startDictation()
+        let listen = speech.callbacks[0]
+        listen(.ready)
+        listen(.transcript("打开日历", final: true))
+        panel.receive(["type": "status", "id": "1", "text": "已打开", "busy": false])
+        time = 5.1
+        listen(.activity(time, audible: true, confirmed: true))
+        listen(.finishing)
+        listen(.transcript("过期语句", final: true))
+        panel.refreshListening()
+        precondition(!panel.dictating && panel.canSwitch, "Expired final left the panel transcribing forever")
+        precondition(events.count == 2 && events.last?["action"] == "end_listening" && panel.draft.isEmpty)
+    }
+
+    @MainActor private static func checkOlderStatus() {
+        let speech = StubDictation()
+        var events = [[String: String]]()
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.editDraft("打开日历")
+        panel.submit()
+        panel.receive(["type": "status", "id": "1", "text": "正在处理", "busy": true])
+        panel.editDraft("打开浏览器")
+        panel.submit()
+        panel.startDictation()
+        let listen = speech.callbacks[0]
+        listen(.ready)
+        listen(.transcript("打开新标签页", final: true))
+        panel.receive(["type": "status", "id": "1", "text": "旧回调", "busy": false])
+        precondition(events.count == 2 && panel.remaining == nil, "Old status consumed the new task's speech")
+        panel.receive(["type": "status", "id": "2", "text": "新任务", "busy": true])
+        precondition(events.last?["id"] == "2" && events.last?["text"] == "打开新标签页")
+        panel.cancel()
     }
 
     @MainActor private static func checkFollowupClock() {

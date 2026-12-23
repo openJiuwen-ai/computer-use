@@ -152,11 +152,13 @@ uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 
 The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
 
-**Continuous voice** (连续语音) is enabled by default. Recording starts only when you click the microphone. Speak in Mandarin and pause for about 1.2 seconds. The panel sends the final on-device transcript and keeps listening. Silence leaves the current task running. When the next utterance produces text, the panel requests cancellation of the previous task. Nearby voices can trigger actions, so turn the microphone off when done.
+**Check the mode label at the top.** Desktop, demo and single-window launches start in 普通模式 (standard). `--realtime` starts in 实时模式 (realtime). Click the label when idle with the mic off. The label changes only after the backend confirms the switch. Each mode keeps its own draft. Switching never sends a draft, shares a window or turns on the mic. Install both extras and configure both providers to switch in either direction.
 
-- Click ↑ or press `⌘ Return` to finish and send the current phrase immediately. Click ✓ to turn off the microphone and keep the draft. For one-shot dictation, disable 连续语音 before clicking the microphone. Click ✓ to review or ↑ to send and stop recording.
-- Esc, the stop button and editing the input stop dictation and request cancellation. Check the window before correcting a task because dispatched actions can take effect.
-- Failed recognition does not send a command. At the 60-second limit for one utterance, recording stops and visible text remains available for review.
+**Continuous voice is enabled by default.** Click the mic to start. Standard mode sends the final on-device Mandarin transcript after a pause of about 1.2 seconds. Realtime mode sends raw audio to Omni after local speech detection.
+
+- Listening continues throughout execution. Each complete phrase adds to the current task. In-flight actions can finish. After the result appears, you have five seconds to start a follow-up and can finish speaking after the deadline. Each new result starts a fresh five-second window. Otherwise the mic turns off. Typed tasks start with the mic off.
+- Muting stops capture. Already submitted input can still take effect. The panel has no speaker identification or dedicated spoken stop command. **Press Esc or click Stop to request cancellation immediately.** Check the effects of dispatched actions before retrying.
+- For one-shot dictation in standard mode, disable 连续语音. Click ✓ to keep the draft or ↑ to send it. Both turn the mic off. Editing a draft leaves the current task running.
 
 **Launch options**
 
@@ -178,7 +180,7 @@ uv run --no-sync jiuwen-cua --realtime
 
 Realtime starts in observe-only mode with no window shared. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only.
 
-After you enable the microphone, the panel waits for local speech detection before streaming buffered and live audio. Typed tasks start with the mic off. During execution the task continues while Omni evaluates each new phrase for a progress query, addition, correction or stop request. Additions and corrections send that audio again to the task session and may incur extra charges. Nearby voices may be uploaded or misinterpreted. Press Esc to stop the task and microphone immediately. [Setup and tests (中文)](docs/realtime.md)
+Follow-up audio uses the same realtime connection and may incur model charges. Nearby speech may become task input. Demo and `--window` launches only allow observation in realtime mode. Switching from a `--realtime` launch to standard mode uses the default Agent settings and built-in MCP with global input disabled. [Setup and tests (中文)](docs/realtime.md)
 
 ## Inside Computer Use
 

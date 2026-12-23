@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """One stdio MCP session, owned and closed by the same asyncio task."""
@@ -146,9 +145,7 @@ class McpConnection:
         # process itself, but stdio's default environment only carries OS basics,
         # so an exported knob would never reach the server. Explicit config.env
         # still wins over the inherited value.
-        inherited_knobs = {
-            key: value for key, value in os.environ.items() if key.startswith("COMPUTER_USE_")
-        }
+        inherited_knobs = {key: value for key, value in os.environ.items() if key.startswith("COMPUTER_USE_")}
         environment = {
             **get_default_environment(),
             **inherited_knobs,

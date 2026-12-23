@@ -411,9 +411,9 @@ import Foundation
             detector.emit?(.speech)
             if start < 5 {
                 precondition(panel.hearingFollowup && events[2]["capturedAt"] as? Double == 4.9)
-                mic.feed(0, count: 12)
                 time = 8
                 panel.refreshListening()
+                mic.feed(0, count: 12)
                 precondition(events.last?["action"] as? String == "speech_finish")
                 let phrase = events.last!["utterance"] as! String
                 panel.receive(["type": "speech", "id": id, "utterance": "old", "accepted": true])
@@ -456,7 +456,9 @@ import Foundation
         mic.feed(4)
         panel.finishVoice()
         precondition(events.last?["action"] as? String == "speech_finish")
-        panel.toggleMonitor()
+        time += 5
+        panel.refreshListening()
+        precondition(mic.chunk == nil && panel.notice.contains("未知"), "Realtime waits forever for receipt")
         precondition(events.last?["action"] as? String == "end_listening")
         precondition(!events.contains { ["cancel", "speech_abort"].contains($0["action"] as? String ?? "") })
         panel.receive(["type": "replanning", "id": id])

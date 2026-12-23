@@ -99,8 +99,10 @@ struct PanelView: View {
     private var modeMenu: some View {
         Menu {
             if state.canSwitch {
-                Button("普通模式 · 本机听写") { state.switchMode(realtime: false) }.disabled(!state.realtime)
-                Button("实时模式 · 上传语音") { state.switchMode(realtime: true) }.disabled(state.realtime)
+                Picker("当前模式", selection: Binding(get: { state.realtime }, set: { state.switchMode(realtime: $0) })) {
+                    Text("普通模式 · 本机听写").tag(false)
+                    Text("实时模式 · 上传语音").tag(true)
+                }.pickerStyle(.inline).labelsHidden()
             } else {
                 Text(state.modeHint)
             }

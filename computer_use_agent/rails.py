@@ -209,7 +209,8 @@ class ComputerUseRail(AgentRail):
             isinstance(receipt, dict)
             and (
                 receipt.get("status") == "dispatched"
-                or receipt.get("status") == "verified" and not confirmed_no_requested_input(receipt.get("impact"))
+                or receipt.get("status") == "verified"
+                and not confirmed_no_requested_input(receipt.get("impact"))
             )
             for receipt in receipts
         ):
