@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Create, publish and read one local frame ring."""
@@ -68,7 +67,8 @@ class FrameRing:
         return cls(name, shm.buf, shm=shm)
 
     @classmethod
-    def open(cls, name):
+    def open(cls, name, *, track=True):
+        """Attach by logical name. Only the producer unlinks a native-owned POSIX ring."""
         if sys.platform == "win32":
             mapping = mmap.mmap(-1, HEADER_SIZE, tagname=name)
             header = read_header(mapping)
@@ -76,7 +76,16 @@ class FrameRing:
             mapping.close()
             mapping = mmap.mmap(-1, size, tagname=name)
             return cls(name, mapping)
-        shm = shared_memory.SharedMemory(name=name, create=False)
+        if not track and sys.version_info >= (3, 13):
+            shm = shared_memory.SharedMemory(name=name, create=False, track=False)
+        else:
+            shm = shared_memory.SharedMemory(name=name, create=False)
+            if not track:
+                # On Python 3.11/3.12 an attachment always registers the POSIX
+                # name. A separate native process already owns its cleanup.
+                from multiprocessing import resource_tracker
+
+                resource_tracker.unregister("/" + name, "shared_memory")
         return cls(name, shm.buf, shm=shm)
 
     def close(self):
@@ -120,7 +129,8 @@ class FrameRing:
         for index, rect in enumerate(dirty):
             struct.pack_into("<4i", self._mapping, offset + 32 + index * 16, *rect)
         start = offset + header["pixel_offset"]
-        self._mapping[start:start + expected] = pixels
+        end = start + expected
+        self._mapping[start:end] = pixels
         struct.pack_into("<Q", self._mapping, offset, 2)
         struct.pack_into("<Q", self._mapping, 56, header["frames_seen"] + 1)
         struct.pack_into("<Q", self._mapping, 40, seq)
