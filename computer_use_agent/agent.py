@@ -1,9 +1,8 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """DeepAgent assembly using the standard openJiuwen tools and context engine."""
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import DialogueCompressorConfig
@@ -17,6 +16,8 @@ from openjiuwen.harness.rails.context_engineer.context_processor_rail import Con
 from .config import AgentConfig
 from .live.observation import observe
 from .rails import ComputerUseRail
+from .realtime_adapter import RealtimeAdapter
+from .realtime_context import Session
 from .toolkit import ComputerUseToolkit
 
 
@@ -34,6 +35,8 @@ class ComputerUseAgent(DeepAgent):
         config: AgentConfig | None = None,
         card: AgentCard | None = None,
         rails=None,
+        realtime: Session | None = None,
+        include_desktop_tools: bool = True,
         on_event=None,
         window_scope=None,
         stderr=None,
@@ -45,6 +48,9 @@ class ComputerUseAgent(DeepAgent):
         )
         super().__init__(card)
         self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr, window_scope=window_scope)
+        if realtime is not None:
+            self.toolkit.realtime = RealtimeAdapter(realtime, self.toolkit.emit)
+            rails = [*(rails or []), self.toolkit.realtime]
         context = ContextProcessorRail(
             preset=True,
             processors=[
@@ -57,10 +63,12 @@ class ComputerUseAgent(DeepAgent):
                 )
             ],
         )
+        desktop_tools = self.toolkit.tools if include_desktop_tools else []
+        desktop_prompt = self.toolkit.system_prompt if include_desktop_tools else "Use only the authorized host tools."
         options = {
             "card": card,
-            "tools": [*self.toolkit.tools, *(kwargs.pop("tools", None) or [])],
-            "system_prompt": self.toolkit.system_prompt,
+            "tools": [*desktop_tools, *(kwargs.pop("tools", None) or [])],
+            "system_prompt": desktop_prompt,
             "rails": [context, ComputerUseRail(self.toolkit), *(rails or [])],
             "workspace": config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),
             "max_iterations": config.max_iterations,
@@ -81,12 +89,14 @@ class ComputerUseAgent(DeepAgent):
         toolkit = self.toolkit
         toolkit.recovery.reset()
         enabled = toolkit.config.continuous_observation and toolkit.config.mcp is None
-        async with observe(toolkit.connection if enabled else None, toolkit.emit):
-            try:
-                yield
-            finally:
-                if toolkit.window_scope is not None:
-                    await toolkit.window_scope.finish()
+        context = toolkit.realtime.turn(self.react_agent.context_engine) if toolkit.realtime else nullcontext()
+        with context:
+            async with observe(toolkit.connection if enabled else None, toolkit.emit):
+                try:
+                    yield
+                finally:
+                    if toolkit.window_scope is not None:
+                        await toolkit.window_scope.finish()
 
     async def invoke(self, inputs, session=None):
         async with self.toolkit.connection.activity_turn() as turn, self._observe():
@@ -123,6 +133,13 @@ class ComputerUseAgent(DeepAgent):
         await self.toolkit.__aexit__(exc_type, exc_value, traceback)
 
 
-def create_agent(model: Model, **kwargs) -> ComputerUseAgent:
-    """Create a ComputerUseAgent with standard DeepAgent invocation semantics."""
-    return ComputerUseAgent(model, **kwargs)
+def create_agent(
+    model: Model, *, realtime: Session | None = None, include_desktop_tools: bool = True, **kwargs
+) -> ComputerUseAgent:
+    """Optionally project a host-owned realtime session into each model request.
+
+    A realtime agent runs one turn at a time. The caller owns the session lifetime.
+    For a host exposing only its own scoped tools, set include_desktop_tools=False.
+    This controls the model tool list. The host remains responsible for enforcing access.
+    """
+    return ComputerUseAgent(model, realtime=realtime, include_desktop_tools=include_desktop_tools, **kwargs)
