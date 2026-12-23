@@ -180,6 +180,9 @@ class NativeImages:
         if type(max_dimension) is not int or not 1 <= max_dimension <= 4096:
             raise ValueError("Image dimension budget must be an integer in 1..4096")
         options = {"confirm_retained_window": True} if confirm_retained_window else {}
+        from computer_use.client.watch import ensure_capture_frames
+
+        await ensure_capture_frames(kind="window", target=target)
         with _capture_timeout(read.remaining()) as timeout_ms:
             result = await self.port.capture(read.token, target, max_dimension, timeout_ms, **options)
         image = result["image"]
