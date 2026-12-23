@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -502,9 +503,12 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
+        return await self._tracked_call(self._call, name, inputs)
+
+    async def _tracked_call(self, execute, name, inputs):
         if self.realtime is not None:
-            return await self.realtime.call(self._call, name, inputs)
-        return await self._call(name, inputs)
+            return await self.realtime.call(execute, name, inputs)
+        return await execute(name, inputs)
 
     async def _call(self, name, inputs, *, before_dispatch=None):
         options = {"before_dispatch": before_dispatch} if before_dispatch else {}
@@ -557,7 +561,7 @@ class ComputerUseToolkit:
                 },
             )
             return output
-        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
+        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use", before_dispatch=before_dispatch)
         if watch and isinstance(output.data, dict):
             advisory = self.recovery.observe(code, output.data.get("execution_progress"))
             if advisory:
@@ -566,7 +570,7 @@ class ComputerUseToolkit:
                 output.data["content"] += "\n\n" + guidance
         return output
 
-    async def _call_mcp(self, name, inputs, *, sample_gui):
+    async def _call_mcp(self, name, inputs, *, sample_gui, before_dispatch=None):
         self.emit("tool_call", {"name": name, "arguments": inputs})
         pause = self._pause if name == "computer_use" else None
         if pause is not None and not self.connection.turn_stopped:
@@ -687,8 +691,8 @@ class ComputerUseToolkit:
     async def _run_routed_code(self, code):
         # The route is sampled as a whole. Other calls on the same toolkit
         # may still be running while this script waits for the connection.
-        output = await self._call_mcp(
-            "computer_use", {"title": "Routed path execution", "code": code}, sample_gui=False,
+        output = await self._tracked_call(
+            partial(self._call_mcp, sample_gui=False), "computer_use", {"title": "Routed path execution", "code": code}
         )
         data = output.data if isinstance(output.data, dict) else {}
         mcp_result = data.get("mcp_result")

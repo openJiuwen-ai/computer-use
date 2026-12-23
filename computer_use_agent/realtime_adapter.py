@@ -133,7 +133,7 @@ class RealtimeAdapter(AgentRail):
             self._record(call_id, "blocked", "none")
             reason = requested.reason or "superseded"
             error = f"Tool was not dispatched ({reason})."
-            return ToolOutput(success=False, data={"content": error}, error=error)
+            return ToolOutput(success=False, data={"content": error, "script_dispatched": False}, error=error)
 
         dispatched = False
 

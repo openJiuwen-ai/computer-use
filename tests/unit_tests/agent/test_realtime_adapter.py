@@ -28,6 +28,7 @@ from computer_use_agent.realtime_context import (
     Speech,
     open_session,
 )
+from computer_use_agent.routing import ExecutionStatus, PathKind, SdkSpec, TaskPath
 
 from .conftest import answer, tool_call
 
@@ -278,6 +279,43 @@ def test_window_rebuild_preserves_basis_and_overlapping_turns_fail(model_server,
     asyncio.run(run())
     assert [record["frame_ids"] for record in records] == [["F1"], ["F2"]]
     assert _images(server.requests[0]["messages"]) == [first.data]
+
+
+@pytest.mark.parametrize("change", [None, "before_call", "during_startup"])
+def test_routed_script_checks_request_before_dispatch(model_server, tmp_path, change):
+    session = _session()
+    server = model_server([])
+    current = change is None
+    update = Goal(session.scope, 6, 1, "Copy link")
+
+    async def run():
+        async with create_agent(server.model(), config=AgentConfig(workspace=str(tmp_path)), realtime=session) as agent:
+            client = _desktop(agent)
+            if change == "during_startup":
+                client.start = AsyncMock(side_effect=lambda: session.publish(update))
+            router = agent.toolkit.routing
+            router.registry.register(
+                TaskPath(
+                    id="card.open",
+                    kind=PathKind.GUI,
+                    app="board",
+                    intent="open",
+                    sdk=SdkSpec(code_template="open_card()"),
+                )
+            )
+            with agent.toolkit.realtime.turn(agent.react_agent.context_engine):
+                await agent.toolkit.realtime.before_model_call(SimpleNamespace(context=None))
+                if change == "before_call":
+                    session.publish(update)
+                result = await router.route("open", choose="card.open")
+                (execution,) = result.executions
+                assert execution.dispatched is current
+                assert execution.status == (ExecutionStatus.COMPLETED if current else ExecutionStatus.FAILED)
+                assert client.session.call_tool.await_count == int(current)
+
+    asyncio.run(run())
+    last = session.snapshot().last_receipt
+    assert (last.stage, last.effect) == (("returned", "possible") if current else ("blocked", "none"))
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
