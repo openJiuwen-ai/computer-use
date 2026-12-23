@@ -133,3 +133,84 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
             assert receipts[0]["success"] and "42" in receipts[0]["content"]
 
     asyncio.run(run())
+
+
+def test_panel_followup_keeps_observation_session(monkeypatch):
+    from computer_use_agent.cli import realtime_ui
+
+    connect = client.connect
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "fixture")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "local-test")
+    sessions = []
+    speaking = asyncio.Event()
+    approved = asyncio.Event()
+
+    async def handler(peer):
+        async def receive(kind):
+            data = json.loads(await peer.recv())
+            assert data["type"] == kind
+            return data
+
+        async def send(kind, **fields):
+            await peer.send(json.dumps({"type": kind, **fields}))
+
+        async def turn():
+            audio = (await receive("input_audio_buffer.append"))["audio"]
+            await receive("input_audio_buffer.commit")
+            await send("input_audio_buffer.committed")
+            await receive("response.create")
+            return audio
+
+        await send("session.created")
+        config = (await receive("session.update"))["session"]
+        await send("session.updated")
+        sessions.append(await turn())
+        if "tools" in config:
+            assert [tool["function"]["name"] for tool in config["tools"]] == ["voice_control"]
+            call = {
+                "type": "function_call",
+                "call_id": "c",
+                "name": "voice_control",
+                "arguments": json.dumps({"action": "append"}),
+            }
+            await send("response.done", response={"status": "completed", "output": [call]})
+        else:
+            speaking.set()
+            await approved.wait()
+            await send("response.done", response={"status": "completed", "output": []})
+            assert await turn() == "Y2Q="
+            await send("response.text.delta", delta="新的答复")
+            await send("response.done", response={"status": "completed", "output": []})
+        await peer.wait_closed()
+
+    async def scenario():
+        async with server.serve(handler, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+
+            def local(_url, **kwargs):
+                return connect(f"ws://127.0.0.1:{port}", proxy=None, **kwargs)
+
+            monkeypatch.setattr(client, "connect", local)
+            events = []
+
+            def report(event):
+                events.append(event)
+                if event.get("decision") == "append":
+                    approved.set()
+
+            panel = realtime_ui.Panel(report)
+            await panel.receive({"action": "start", "id": "one", "kind": "voice"})
+            await panel.receive({"action": "audio", "id": "one", "pcm": "YWI="})
+            await panel.receive({"action": "finish", "id": "one"})
+            await speaking.wait()
+            for action in ("speech_start", "speech_audio", "speech_finish"):
+                await panel.receive({"action": action, "id": "one", "pcm": "Y2Q="})
+            await panel.job
+            assert events[-1]["type"] == "done" and {e["id"] for e in events} == {"one"}
+            assert [e["text"] for e in events if e["type"] == "text"] == ["新的答复"]
+
+    async def run():
+        await asyncio.wait_for(scenario(), 8)
+
+    asyncio.run(run())
+    assert sessions == ["YWI=", "Y2Q="]

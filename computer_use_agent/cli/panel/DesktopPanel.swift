@@ -26,7 +26,7 @@ private final class FloatingPanel: NSPanel {
         installMenu()
         let microphone = Microphone()
         func send(_ event: [String: Any]) {
-            guard var data = try? JSONSerialization.data(withJSONObject: event) else { return }
+            guard var data = panelFrame(event) else { return }
             data.append(10)
             do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
         }

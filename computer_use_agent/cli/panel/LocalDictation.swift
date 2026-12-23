@@ -6,13 +6,13 @@ import Speech
 /// A microphone session spans many short-lived, strictly on-device recognition tasks.
 @MainActor final class LocalDictation: PanelDictation {
     typealias Authorization = @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void
-    private let microphone: Microphone
+    private let microphone: PanelMicrophone
     private let requestAccess: (@escaping Authorization) -> Void
     private var session: UUID?
     private var stream: DictationStream?
 
     init(
-        microphone: Microphone,
+        microphone: PanelMicrophone,
         requestAccess: @escaping (@escaping Authorization) -> Void = { SFSpeechRecognizer.requestAuthorization($0) }
     ) {
         self.microphone = microphone

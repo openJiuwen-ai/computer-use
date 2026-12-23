@@ -245,15 +245,17 @@ class DashScopeRealtime:
                     raise RuntimeError("Duplicate function completion")
                 arguments[call.call_id] = call
 
-    async def submit_results(self, results: dict[str, str], *, frames: tuple[bytes, ...] = ()):
-        self._require("tools")
+    async def submit_results(
+        self, results: dict[str, str], *, frames: tuple[bytes, ...] = (), speech: tuple[bytes, ...] = ()
+    ):
+        self._require("input" if speech and not results else "tools")
         if set(self._pending) != results.keys() or len(self._pending) != len(results):
             raise ValueError("Expected exactly one result per pending call")
         self._state = "submitting"
         for call_id in self._pending:
             item = {"type": "function_call_output", "call_id": call_id, "output": results[call_id]}
             await self._send("conversation.item.create", item=item)
-        if not frames:
+        if not frames and not speech:
             await self._request()
             return
 
@@ -266,4 +268,6 @@ class DashScopeRealtime:
             # Complete the last image's time slot too, or it can be absent from the response.
             for _ in range(10):
                 await self.push_audio(SILENT_CHUNK)
+        for chunk in speech:
+            await self.push_audio(chunk)
         await self.commit()

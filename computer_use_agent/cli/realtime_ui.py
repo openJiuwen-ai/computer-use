@@ -9,6 +9,7 @@ import os
 from collections import Counter
 from contextlib import suppress
 
+from ..realtime.control import VoiceControl
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
 
@@ -78,6 +79,7 @@ class Panel:
         self.token = None
         self.queue = None
         self.metrics = None
+        self.control = None
 
     def _finish(self, kind, **fields):
         self.queue = None
@@ -93,17 +95,32 @@ class Panel:
 
     async def _run(self, request, queue):
         def report(kind, **values):
+            if kind not in ("speech", "text"):
+                self.control.stage = kind
             self.send(dict(type=kind, id=self.token, **values))
 
         try:
             args = options(request)
-            final = await realtime.run_turn(
-                args,
-                self.metrics,
-                audio_chunks=self._audio(queue) if queue is not None else None,
-                on_text=lambda text: report("text", text=text),
-                on_status=report,
-            )
+
+            def connect(**kwargs):
+                return realtime.open_session(args, **kwargs)
+
+            self.control = args.voice_control = VoiceControl(connect, self.metrics, report)
+            try:
+                final = await realtime.run_turn(
+                    args,
+                    self.metrics,
+                    audio_chunks=self._audio(queue) if queue is not None else None,
+                    on_text=lambda text: report("text", text=text),
+                    on_status=report,
+                )
+            finally:
+                await args.voice_control.close()
+                self.control = None
+        except asyncio.CancelledError:
+            if not args.voice_control.stopping:
+                raise
+            self._finish("cancelled", text="已按语音要求停止。")
         except realtime.UserStopped:
             self._finish("cancelled")
         except Exception as error:  # noqa: BLE001 - sanitize the failure at the UI boundary
@@ -115,7 +132,8 @@ class Panel:
                 self._finish("done")
 
     async def _cancel(self, message=None):
-        self.job.cancel()
+        if not self.job.cancelling():
+            self.job.cancel()
         with suppress(asyncio.CancelledError):
             await self.job
         if self.job.cancelled():
@@ -146,6 +164,8 @@ class Panel:
         elif busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()
+            elif action.startswith("speech_") and self.control is not None:
+                self.control.receive(event)
             elif self.queue is not None:
                 if self.queue.full():
                     await self._cancel("音频传输积压，录音已停止。")

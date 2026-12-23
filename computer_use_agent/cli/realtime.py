@@ -147,6 +147,16 @@ async def _run(args):
     return metrics.outcome
 
 
+def open_session(args, **kwargs):
+    return DashScopeRealtime(
+        workspace_id=os.environ.get("DASHSCOPE_WORKSPACE_ID", ""),
+        api_key=os.environ.get("DASHSCOPE_API_KEY", ""),
+        model=args.model,
+        region=args.region,
+        **kwargs,
+    )
+
+
 async def run_turn(
     args,
     metrics,
@@ -226,15 +236,14 @@ async def run_turn(
                 "Tool results include text only. Use accessibility observations and verify the effect.\n"
                 f"{feedback}{instructions}\n{INSTRUCTIONS}"
             )
-        session = await stack.enter_async_context(
-            DashScopeRealtime(
-                workspace_id=os.environ.get("DASHSCOPE_WORKSPACE_ID", ""),
-                api_key=os.environ.get("DASHSCOPE_API_KEY", ""),
-                model=args.model,
-                region=args.region,
-                instructions=instructions,
-                tools=(*executor.tools, FINISH) if executor else (),
+        control = getattr(args, "voice_control", None)
+        if control:
+            instructions += (
+                "\nLater spoken updates refine or supersede the original task and any older task fields. "
+                "Replan using these updates. Verify possible effects before acting again."
             )
+        session = await stack.enter_async_context(
+            open_session(args, instructions=instructions, tools=(*executor.tools, FINISH) if executor else ())
         )
         try:
             status("ready")
@@ -245,7 +254,12 @@ async def run_turn(
             if turn:
                 await turn.run(session, args.task)
             else:
-                await run_response(session, on_text=text, on_response=metrics.record)
+                while True:
+                    await run_response(session, on_text=text, on_response=metrics.record)
+                    if not control or not control.updates:
+                        break
+                    responding = False
+                    await session.submit_results({}, speech=control.take())
             if task is not None:
                 metrics.outcome = task.outcome
                 return task.message

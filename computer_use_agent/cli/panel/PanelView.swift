@@ -52,6 +52,10 @@ struct PanelView: View {
     }
 
     private var phaseLabel: String {
+        if state.realtime && state.phase == .listening { return "正在上传语音" }
+        if state.hearingFollowup { return "正在听 · 任务继续" }
+        if state.monitor == .armed { return state.phase.rawValue + " · 正在听" }
+        if state.monitor == .opening { return "正在打开麦克风" }
         if state.phase == .listening && state.remotePhase == .executing { return "操作中 · 正在听" }
         return state.phase.rawValue
     }
@@ -141,12 +145,20 @@ struct PanelView: View {
             }
     }
 
+    private var inputPrompt: String {
+        if state.phase == .awaitingSpeech { return "请说指令，检测到人声后开始上传…" }
+        if state.phase == .listening || state.hearingFollowup {
+            if state.realtime { return "请说指令，按 ↑ 结束本句…" }
+            return state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
+        }
+        if state.monitor == .armed { return "可询问进度、补充要求或说“停止”…" }
+        return state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…"
+    }
+
     private var inputField: some View {
-        let listening = state.realtime ? "正在传输语音，按 ↑ 结束并发送…" : state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
-        let prompt = state.phase == .listening ? listening : (state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…")
         return TextField(
-            "", text: Binding(get: { state.draft }, set: state.editDraft), prompt: Text(prompt).foregroundColor(muted),
-            axis: .vertical
+            "", text: Binding(get: { state.draft }, set: state.editDraft),
+            prompt: Text(inputPrompt).foregroundColor(muted), axis: .vertical
         ).textFieldStyle(.plain).font(.system(size: 15)).lineLimit(1...3).focused($focus).accessibilityLabel("任务或纠正指令")
             .simultaneousGesture(TapGesture().onEnded { state.interrupt() }).onSubmit { submit() }
     }
@@ -191,7 +203,7 @@ struct PanelView: View {
     }
 
     private func submit() {
-        if state.realtime && state.phase == .listening {
+        if state.realtime && (state.phase == .listening || state.hearingFollowup) {
             state.finishVoice()
             return
         }
@@ -228,7 +240,7 @@ struct PanelView: View {
     private var hint: some View {
         HStack(spacing: 6) {
             if state.realtime {
-                Label(state.configured ? "实时模式 · 录音时原始语音发给模型" : "请在设置中查看实时模式配置", systemImage: "waveform")
+                Label(mediaHint, systemImage: "waveform").foregroundStyle(state.monitor == .armed ? accent : muted)
                 Spacer()
                 Text(state.target == nil ? "未共享画面" : "共享 " + (state.target?.app ?? "")).lineLimit(1)
             } else if state.dictating {
@@ -242,6 +254,16 @@ struct PanelView: View {
             }
         }.font(.system(size: 11)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(
             .horizontal, 3)
+    }
+
+    private var mediaHint: String {
+        if !state.configured { return "请在设置中查看实时模式配置" }
+        if state.phase == .awaitingSpeech { return "本机检测中 · 尚未上传音频" }
+        if state.phase == .listening { return "正在发送原始语音 · 发完本句继续听" }
+        if state.monitor == .armed { return "正在听 · 可说“进度如何”或“停止”" }
+        if state.hearingFollowup { return "正在发送语音 · 原任务继续" }
+        if state.canMonitor { return "点麦克风可补充或纠正要求" }
+        return "开麦后持续听 · 检测到人声再上传"
     }
 
     private var mediaControls: some View {
@@ -271,12 +293,22 @@ struct PanelView: View {
             if state.busy {
                 circle("stop.fill", "停止并接管", enabled: state.phase != .stopping) { state.cancel() }.keyboardShortcut(
                     .escape, modifiers: [])
-                if state.phase == .listening {
-                    circle("arrow.up", "结束录音并发送", enabled: true, action: submit).keyboardShortcut(
+                if state.canMonitor {
+                    let listening = state.monitor != .off
+                    circle(
+                        listening ? "mic.slash.fill" : "mic.fill", listening ? "关麦，继续当前任务" : "开麦，询问进度或更新任务",
+                        enabled: true
+                    ) {
+                        focus = false
+                        releaseFocus()
+                        state.toggleMonitor()
+                    }
+                } else if state.phase == .listening || state.hearingFollowup {
+                    circle("arrow.up", "发送本句并继续听", enabled: true, action: submit).keyboardShortcut(
                         .return, modifiers: [.command])
                 }
             } else {
-                circle("mic.fill", "实时发送原始语音", enabled: state.canStart) {
+                circle("mic.fill", "本机检测到人声后上传原始语音，持续监听至任务结束", enabled: state.canStart) {
                     focus = false
                     releaseFocus()
                     state.startDictation()
@@ -299,11 +331,13 @@ struct PanelView: View {
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("语音和桌面操作").font(.headline)
-            Toggle("停顿后自动结束录音并请求回复", isOn: $state.automatic)
+            Toggle("停顿后自动发送本句", isOn: $state.automatic)
             Toggle("允许全局键鼠输入", isOn: $state.globalInput).disabled(!state.execute)
             Text("全局输入作用于当前焦点。共享窗口只限制采样范围。")
             Divider()
-            Text("每次任务开启独立会话。录音时语音实时上传至百炼，文字、所选画面和工具结果也会发给 Qwen Omni，可能产生费用。")
+            Text(
+                "开麦后持续监听至任务结束。检测到讲话后发送原始语音（含最近最多 3 秒的缓存）给百炼判断意图，期间任务继续。追加或纠正时同段语音还会发给任务会话。旁人声音可能误触发。文字、所选画面和工具结果也会发给模型，可能额外计费。立即停止请按 Esc。"
+            )
             if !state.configured {
                 Text("请设置 DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE_ID，然后重新启动。").textSelection(.enabled)
             }

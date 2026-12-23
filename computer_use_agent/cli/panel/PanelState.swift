@@ -11,10 +11,27 @@ enum DictationEvent {
     case failure(String)
 }
 
+@MainActor protocol PanelMicrophone {
+    func start(
+        onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void)
+    func flushAvailable()
+    func stop()
+}
+
+extension Microphone: PanelMicrophone {}
+
 @MainActor protocol PanelDictation {
     func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void)
     func finish()
     func cancel()
+}
+
+/// Base64 may consist entirely of slashes. Avoid doubling a buffered audio frame on the wire.
+func panelFrame(_ event: [String: Any]) -> Data? {
+    guard let data = try? JSONSerialization.data(withJSONObject: event, options: .withoutEscapingSlashes),
+        data.count < 65536
+    else { return nil }
+    return data
 }
 
 /// Use the PCM clock, independent of window reads and UI animation.
@@ -23,14 +40,21 @@ struct RealtimePause {
     private var voiced = 0
     private var quiet = 0
     private(set) var samples = 0
-    private var heardSpeech = false
+    private(set) var heardSpeech = false
+    var endedInSilence: Bool { quiet >= 1600 }
+    var sustained: Bool { voiced >= 3200 }
+
+    init(detectedSpeechSamples: Int = 0) {
+        samples = detectedSpeechSamples
+        heardSpeech = detectedSpeechSamples > 0
+    }
 
     mutating func accept(samples count: Int, rms: Float, automatic: Bool) -> Decision {
         samples += count
         if rms >= 0.01 {
             voiced += count
             quiet = 0
-            if voiced >= 3200 { heardSpeech = true }
+            if sustained { heardSpeech = true }
         } else {
             quiet += count
             voiced = 0
@@ -55,6 +79,7 @@ struct SharedWindow {
         case checking = "核对中"
         case responding = "回复中"
         case permission = "正在打开麦克风"
+        case awaitingSpeech = "等待人声"
         case listening = "正在听"
         case submitting = "转写中"
         case executing = "操作中"
@@ -82,7 +107,13 @@ struct SharedWindow {
     private var token = ""
     private var voice = false
     private var pause = RealtimePause()
-    private var microphone: Microphone?
+    enum Monitor { case off, opening, armed, speaking }
+    @Published private(set) var monitor = Monitor.off
+    private var onset: SpeechOnset?
+    var makeVoiceDetector: VoiceDetectorFactory = systemVoiceDetector
+    private var captureID: UUID?
+    var hearingFollowup: Bool { monitor == .speaking }
+    private var microphone: PanelMicrophone?
     private var sendMedia: (([String: Any]) -> Void)?
     var realtime: Bool { sendMedia != nil }
 
@@ -100,7 +131,7 @@ struct SharedWindow {
         self.send = send
     }
 
-    convenience init(microphone: Microphone, send: @escaping ([String: Any]) -> Void) {
+    convenience init(microphone: PanelMicrophone, send: @escaping ([String: Any]) -> Void) {
         self.init(dictation: LocalDictation(microphone: microphone)) { send($0) }
         self.microphone = microphone
         self.sendMedia = send
@@ -110,6 +141,9 @@ struct SharedWindow {
     static func panelHeight(_ result: CGFloat) -> CGFloat { 238 + (result > 0 ? result + 13 : 0) }
     var resultHeight: CGFloat { Self.resultHeight(question) }
     var busy: Bool { phase != .idle }
+    var canMonitor: Bool {
+        realtime && !hearingFollowup && [.sending, .thinking, .executing, .checking, .responding].contains(phase)
+    }
     var dictating: Bool { session != nil }
     var canManageResult: Bool { realtime ? !busy : remotePhase == .idle }
     var canStart: Bool { realtime ? configured && !busy && !loading : !dictating }
@@ -184,7 +218,7 @@ extension PanelState {
 
     private func sendDraft() {
         let event = ["type": "text", "text": draft]
-        guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count < 65536 else {
+        guard panelFrame(event) != nil else {
             if question.isEmpty { question = "未发送" }
             notice = "内容过长，请缩短任务后重试。"
             if dictating { endDictation() }
@@ -293,17 +327,21 @@ extension PanelState {
         sendMedia?(["action": "list", "app": app])
     }
 
-    func start(voice: Bool) {
-        guard realtime && canStart && (voice || hasText) else { return }
-        let id = UUID().uuidString
-        let event: [String: Any] = [
+    private func request(id: String, voice: Bool) -> [String: Any] {
+        [
             "action": "start", "id": id, "kind": voice ? "voice" : "text", "text": voice ? "" : draft,
             "execute": execute, "globalInput": execute && globalInput, "app": target?.app ?? "",
             "window": target?.title ?? ""
         ]
+    }
+
+    func start(voice: Bool) {
+        guard realtime && canStart && (voice || hasText) else { return }
+        let id = UUID().uuidString
+        let event = request(id: id, voice: voice)
         clearResult()
         // Bound the actual UTF-8 frame (including JSON escapes) to the Python reader limit.
-        guard let frame = try? JSONSerialization.data(withJSONObject: event), frame.count <= 65535 else {
+        guard panelFrame(event) != nil else {
             question = "未发送"
             notice = "内容过长，请缩短任务后重试。"
             return
@@ -321,35 +359,110 @@ extension PanelState {
         guard busy && phase != .stopping else { return }
         phase = .stopping
         notice = message
-        microphone?.stop()
+        closeMicrophone()
         sendMedia?(["action": "cancel", "id": token])
     }
 
     func finishVoice() {
-        guard phase == .listening else { return }
-        phase = .sending
-        microphone?.stop()  // Flush the last short chunk before the end marker.
-        guard phase == .sending else { return }
-        sendMedia?(["action": "finish", "id": token])
+        guard hearingFollowup || phase == .listening else { return }
+        microphone?.flushAvailable()
+        submitVoice()
+    }
+
+    private func submitVoice() {
+        if hearingFollowup {
+            sendMedia?(["action": "speech_finish", "id": token])
+        } else {
+            guard phase == .listening else { return }
+            phase = .sending
+            sendMedia?(["action": "finish", "id": token])
+        }
+        armMonitor(afterSpeech: !pause.endedInSilence)
     }
 
     private func accept(_ data: Data, _ level: Float) {
-        guard phase == .listening || phase == .sending else { return }
-        sendMedia?(["action": "audio", "id": token, "pcm": data.base64EncodedString()])
-        guard phase == .listening else { return }
+        if phase == .awaitingSpeech || monitor == .armed {
+            onset?.accept(data, level: level)
+            if phase == .awaitingSpeech, let onset, onset.samples >= (automatic ? 12 : 60) * 16000 {
+                cancelMedia("未检测到说话声，已取消，未上传音频。")
+            }
+            return
+        }
+        guard hearingFollowup || phase == .listening else { return }
+        sendAudio(data)
         let action = pause.accept(samples: data.count / 2, rms: level, automatic: automatic)
         switch action {
         case .discard: cancelMedia("未检测到说话声，已停止录音。")
-        case .submit: finishVoice()
+        case .submit: submitVoice()
         case .listen: break
         }
     }
 
-    private func beginRecording() {
-        phase = .permission
+    private func sendAudio(_ data: Data) {
+        sendMedia?([
+            "action": hearingFollowup ? "speech_audio" : "audio", "id": token, "pcm": data.base64EncodedString()
+        ])
+    }
+
+    private func closeMicrophone() {
+        captureID = nil
+        monitor = .off
+        onset?.stop()
+        onset = nil
+        microphone?.stop()
+    }
+
+    func toggleMonitor() {
+        guard canMonitor else { return }
+        if monitor == .off { beginRecording(monitorOnly: true) } else { closeMicrophone() }
+    }
+
+    private func armMonitor(afterSpeech: Bool, firstPhrase: Bool = false) {
+        onset?.stop()
+        onset = SpeechOnset(afterSpeech: afterSpeech, trimLeadIn: firstPhrase, makeDetector: makeVoiceDetector) {
+            [weak self] beginning in
+            guard let self else { return }
+            self.onset = nil
+            self.pause = RealtimePause(detectedSpeechSamples: beginning.count / 2)
+            if firstPhrase {
+                self.phase = .listening
+            } else {
+                self.monitor = .speaking
+                self.sendMedia?(["action": "speech_start", "id": self.token])
+            }
+            self.sendBufferedAudio(beginning)
+        }
+        if firstPhrase { phase = .awaitingSpeech } else { monitor = .armed }
+    }
+
+    private func beginRecording(monitorOnly: Bool = false) {
+        if monitorOnly { monitor = .opening } else { phase = .permission }
+        let id = UUID()
+        captureID = id
         microphone?.start(
-            onChunk: { [weak self] in self?.accept($0, $1) }, onError: { [weak self] in self?.cancelMedia($0) },
-            onReady: { [weak self] in self?.phase = .listening })
+            onChunk: { [weak self] data, level in
+                guard let self, self.captureID == id else { return }
+                self.accept(data, level)
+            },
+            onError: { [weak self] message in
+                guard let self, self.captureID == id else { return }
+                if self.monitor != .off {
+                    if self.hearingFollowup { self.sendMedia?(["action": "speech_abort", "id": self.token]) }
+                    self.closeMicrophone()
+                    self.notice = message
+                } else {
+                    self.cancelMedia(message)
+                }
+            },
+            onReady: { [weak self] in
+                guard let self, self.captureID == id else { return }
+                self.armMonitor(afterSpeech: false, firstPhrase: !monitorOnly)
+            })
+    }
+
+    private func sendBufferedAudio(_ audio: Data) {
+        // Stay below the 64 KiB pipe frame limit, even after base64 encoding.
+        for offset in stride(from: 0, to: audio.count, by: 40000) { sendAudio(audio.dropFirst(offset).prefix(40000)) }
     }
 
     private func finishReply(_ event: [String: Any], text: String) {
@@ -388,14 +501,18 @@ extension PanelState {
         if ["done", "error", "cancelled"].contains(kind) {
             let calls = event["calls"] as? Int ?? 0
             let frames = event["frames"] as? Int ?? 0
+            summary = "\(calls) 次工具调用  ·  \(frames) 帧画面"
+            if phase != .stopping && kind != "error" { notice = "" }
             phase = .idle
-            microphone?.stop()
+            closeMicrophone()
             if kind != "done" && execute { reply = "" }
             if kind == "error" { notice = text }
-            if kind == "cancelled" && notice.isEmpty { notice = "已停止。" }
+            if kind == "cancelled" {
+                if !text.isEmpty { notice = text }
+                if notice.isEmpty { notice = "已停止。" }
+            }
             if kind != "done" && calls > 0 { notice += " 已派发的操作可能生效，请先核对。" }
             if kind != "done" && !voice && draft.isEmpty { draft = question }
-            summary = "\(calls) 次工具调用  ·  \(frames) 帧画面"
             if kind == "done" { finishReply(event, text: text) }
             return
         }
@@ -404,6 +521,16 @@ extension PanelState {
         case "ready":
             guard phase == .connecting else { return }
             if voice { beginRecording() } else { phase = .sending }
+        case "speech":
+            notice = text
+            if event["decision"] as? String == "stop" {
+                phase = .stopping
+                closeMicrophone()
+            }
+        case "replanning":
+            phase = .thinking
+            reply = ""
+            notice = ""
         case "thinking": phase = .thinking
         case "executing": phase = .executing
         case "checking": phase = .checking

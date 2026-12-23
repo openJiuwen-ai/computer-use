@@ -49,8 +49,10 @@ class RealtimeSession(Protocol):
     def response(self) -> AsyncIterator[str | Response]:
         """Stream text deltas followed by a single completed response, or raise."""
 
-    async def submit_results(self, results: dict[str, str], *, frames: tuple[bytes, ...] = ()) -> None:
-        """Report each tool output, then optional ordered JPEGs, and request one continuation."""
+    async def submit_results(
+        self, results: dict[str, str], *, frames: tuple[bytes, ...] = (), speech: tuple[bytes, ...] = ()
+    ) -> None:
+        """Report each tool output, then optional ordered JPEGs and follow-up audio, and request one continuation."""
 
     async def reprompt(self, instruction: str) -> None:
         """Request a new decision for an unresolved task without replaying any inputs."""

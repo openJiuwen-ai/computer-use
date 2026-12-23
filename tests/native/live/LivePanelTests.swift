@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-// swiftc -swift-version 5 computer_use_agent/cli/panel/{Microphone,PanelState,LocalDictation}.swift \
+// swiftc -swift-version 5 computer_use_agent/cli/panel/{Microphone,PanelState,LocalDictation,VoiceActivity}.swift \
 //   tests/native/live/LivePanelTests.swift -o /tmp/live-panel-tests && /tmp/live-panel-tests
 import Foundation
 import Speech

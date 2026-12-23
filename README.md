@@ -176,7 +176,9 @@ uv sync --python 3.12 --no-dev --extra agent --extra realtime
 uv run --no-sync jiuwen-cua --realtime
 ```
 
-Realtime starts in observe-only mode with no window shared. Once you click the microphone and grant permission, raw audio streams to the model. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only. Press Esc to stop. [Setup and tests (中文)](docs/realtime.md)
+Realtime starts in observe-only mode with no window shared. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only.
+
+After you enable the microphone, the panel waits for local speech detection before streaming buffered and live audio. Typed tasks start with the mic off. During execution the task continues while Omni evaluates each new phrase for a progress query, addition, correction or stop request. Additions and corrections send that audio again to the task session and may incur extra charges. Nearby voices may be uploaded or misinterpreted. Press Esc to stop the task and microphone immediately. [Setup and tests (中文)](docs/realtime.md)
 
 ## Inside Computer Use
 

@@ -228,13 +228,14 @@ class ActionVision:
         if final is not None:
             self._changes.append(final)
 
-    async def submit(self, session: "RealtimeSession", results: dict[str, str]):
+    async def submit(self, session: "RealtimeSession", results: dict[str, str], *, speech=()):
+        extra = {"speech": speech} if speech else {}
         if self._changes:
-            await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes))
+            await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes), **extra)
             for frame in self._changes:
                 self.submitted(frame)
             self._changes.clear()
         else:
-            await session.submit_results(results)
+            await session.submit_results(results, **extra)
         # A successful final sample may be byte-identical to the previously submitted image.
         self.final_observed = self.reference is not None
