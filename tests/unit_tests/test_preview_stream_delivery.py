@@ -181,3 +181,42 @@ def test_headless_player_draws_retires_and_restores_frames(tmp_path):
     assert output is not None, rendered.stderr
     results = json.loads(output.group(1))
     assert results and all(result["pass"] for result in results), results
+
+
+def test_preview_shutdown_allows_viewer_to_finish_snapshot():
+    async def check():
+        stream = PreviewStream(lambda _: None)
+
+        class Server:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                # Python 3.12+ waits for active clients, including the final snapshot.
+                assert not stream.lock.locked()
+                assert not (await stream.snapshot())["available"]
+
+        stream.server = Server()
+        await stream.close()
+
+    asyncio.run(check())
+
+
+def test_close_finishes_with_a_connected_viewer():
+    async def check():
+        stream = PreviewStream(lambda _: None)
+        await stream.local_url()
+        port = stream.server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(f"GET /view/{stream.view_key} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            await writer.drain()
+            await reader.readuntil(b"\r\n\r\n")
+            await reader.readline()
+            await asyncio.wait_for(stream.close(), 2)
+            assert b'"available":false' in await asyncio.wait_for(reader.read(), 2)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    asyncio.run(check())

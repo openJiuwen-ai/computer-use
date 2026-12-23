@@ -156,3 +156,14 @@ def test_different_native_admission_never_publishes_the_rejected_window():
         assert changes == [viewer.token] and viewer.surface == "old"
 
     asyncio.run(run())
+
+
+def test_next_turn_can_subscribe_to_same_app_without_restarting_the_worker():
+    changes = []
+    viewer = PreviewTargets(lambda token, application: changes.append((token, application)))
+    producer = SimpleNamespace(capabilities={"nativeApplicationPreviewV1"}, configure_preview=lambda _: None)
+    viewer.select(producer, "target", "app")
+    viewer.configure(None)  # The old per-turn viewer closed.
+    viewer.select(producer, "target", "app")
+    viewer.select(producer, "sibling", "app")
+    assert changes == [(viewer.token, True)] * 2

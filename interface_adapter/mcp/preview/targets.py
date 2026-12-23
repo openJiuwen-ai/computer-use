@@ -69,6 +69,10 @@ class PreviewTargets:
     def configure(self, output):
         if self.connection is None or (output and output["target"] != self.token):
             return
+        if output is None:
+            # A persistent worker can outlive its viewer. Publish again on the
+            # next operation, even when the user continues in the same app.
+            self._publish_pending = True
         scope = {"application": self.application} if self.application else {"surface": self.surface}
         try:
             self.connection.configure_preview(dict(scope, port=output["port"], key=output["key"]) if output else None)

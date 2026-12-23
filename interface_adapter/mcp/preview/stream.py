@@ -202,7 +202,9 @@ class PreviewStream:
             if self.timer:
                 self.timer.cancel()
             self._idle()
-            if self.server:
-                self.server.close()
-                await self.server.wait_closed()
-                self.server = None
+            server, self.server = self.server, None
+            if server:
+                server.close()
+        # A connected viewer takes this lock to deliver its final empty frame.
+        if server:
+            await server.wait_closed()

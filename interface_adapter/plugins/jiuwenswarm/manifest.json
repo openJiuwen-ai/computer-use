@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "package_type": "extension",
+  "package": {
+    "id": "openjiuwen.computer-use",
+    "version": "0.3.2",
+    "domain": "agentserver"
+  },
+  "display": {
+    "name": {
+      "zh": "电脑操作",
+      "en": "Computer Use"
+    },
+    "description": {
+      "zh": "由电脑操作子智能体查看和操作本机应用。",
+      "en": "Delegate desktop tasks to a Computer Use subagent."
+    }
+  },
+  "extensions": [
+    {
+      "id": "computer-use",
+      "runtime": "backend",
+      "module": "jiuwenswarm_computer_use/extension.py"
+    }
+  ],
+  "ui": {
+    "apiVersion": 1,
+    "items": [
+      {
+        "type": "web.slot.contribution",
+        "slot": "conversation.panel.right",
+        "id": "computer-use.preview",
+        "renderer": {"kind": "webui-tree", "schemaVersion": 1}
+      },
+      {
+        "type": "web.slot.contribution",
+        "slot": "application.settings",
+        "id": "computer-use.menu",
+        "location": {},
+        "kind": "menu",
+        "title": {
+          "zh": "电脑操作",
+          "en": "Computer Use"
+        },
+        "icon": "settings"
+      },
+      {
+        "type": "web.slot.contribution",
+        "slot": "application.settings",
+        "id": "computer-use.section",
+        "location": {
+          "menu": "openjiuwen.computer-use::computer-use.menu"
+        },
+        "kind": "section",
+        "title": {
+          "zh": "电脑操作",
+          "en": "Computer Use"
+        }
+      },
+      {
+        "type": "web.slot.contribution",
+        "slot": "application.settings",
+        "id": "computer-use.enabled",
+        "location": {
+          "menu": "openjiuwen.computer-use::computer-use.menu",
+          "section": "openjiuwen.computer-use::computer-use.section"
+        },
+        "kind": "item",
+        "title": {
+          "zh": "启用电脑操作",
+          "en": "Enable Computer Use"
+        },
+        "scope": "application",
+        "renderer": {
+          "kind": "webui-tree"
+        }
+      },
+      {
+        "type": "web.slot.contribution",
+        "slot": "application.settings",
+        "id": "computer-use.compile",
+        "location": {
+          "menu": "openjiuwen.computer-use::computer-use.menu",
+          "section": "openjiuwen.computer-use::computer-use.section"
+        },
+        "kind": "item",
+        "title": {"zh": "启用 Compile", "en": "Enable Compile"},
+        "description": {
+          "zh": "保存并自动加载桌面操作方法。切换后，下轮会清空 Python 变量，保留已发布的方法。",
+          "en": "Save and automatically load desktop methods. Changing this clears Python variables next turn. Published methods are kept."
+        },
+        "scope": "application",
+        "renderer": {"kind": "webui-tree"}
+      },
+      {
+        "type": "web.slot.contribution",
+        "slot": "application.settings",
+        "id": "computer-use.permissions",
+        "location": {
+          "menu": "openjiuwen.computer-use::computer-use.menu",
+          "section": "openjiuwen.computer-use::computer-use.section"
+        },
+        "kind": "item",
+        "title": {"zh": "桌面权限", "en": "Desktop access"},
+        "scope": "application",
+        "renderer": {"kind": "webui-tree"}
+      }
+    ]
+  }
+}

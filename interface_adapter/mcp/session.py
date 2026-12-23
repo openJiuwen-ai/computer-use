@@ -54,7 +54,10 @@ def _exec_timeout_ms() -> int:
 
 
 class ExecutionSession:
-    def __init__(self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True):
+    def __init__(
+        self, timeout_ms=None, on_preview=None, demo_foreground=False, *,
+        allow_global_input=True, worker_env=None, worker_script=None
+    ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         if timeout_ms is None:
@@ -64,6 +67,8 @@ class ExecutionSession:
             raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
         self.demo_foreground = demo_foreground
+        self._worker_env = dict(worker_env or {})
+        self._worker_script = worker_script
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
         self.preview_stream = None
         self._child = self._pending = self._retiring = self._resetting = self._exited = None
@@ -391,7 +396,7 @@ class ExecutionSession:
         worker = WorkerLifecycle(self._generation, self.timeout_ms / 1000, self._track, self._journal.record)
         self._worker = worker
         env = dict(
-            os.environ,
+            {**os.environ, **self._worker_env},
             COMPUTER_USE_WINDOW_PREVIEW="1" if self.preview_stream is not None else "",
             COMPUTER_USE_REMOTE_PREVIEW="1" if self.on_preview is not None else "",
             COMPUTER_USE_DEMO_FOREGROUND="1" if self.demo_foreground else "0",
@@ -426,6 +431,7 @@ class ExecutionSession:
             try:
                 child, self._reader, self._writer, job, listener = await start_windows_worker(
                     env,
+                    worker_script=self._worker_script,
                     module_args=("--allow-global-input" if self.allow_global_input else "--no-allow-global-input",),
                     stderr=asyncio.subprocess.PIPE,
                     on_spawned=spawned,
@@ -456,8 +462,7 @@ class ExecutionSession:
                 str(child_socket.fileno()),
                 str(life_write),
                 sys.executable,
-                "-m",
-                "computer_use_mcp.runtime",
+                *([self._worker_script] if self._worker_script else ["-m", "computer_use_mcp.runtime"]),
                 "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -834,6 +839,11 @@ class ExecutionSession:
         # A disconnected caller may stop waiting. The session still owns
         # worker retirement and the completion receipt for the interrupted call.
         return asyncio.shield(task)
+
+    @property
+    def cleanup_pending(self):
+        """Whether a previous worker still owns resources after the bounded reset wait."""
+        return self._retiring is not None and not self._retiring.done()
 
     def close(self):
         self._closed = True
