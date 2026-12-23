@@ -150,7 +150,7 @@ MCP 和 DeepAgent 把 Agent 接到 ComputerUseEngine，Python 可以直接调用
 
 </details>
 
-MCP 默认返回文字差异，减少重复上下文。在会话中调用 `computer.document("compile")`，可以了解如何发现、编写与验证可复用的应用方法。操作日志保存在 `~/.computer-use/logs`。
+MCP 默认返回文字差异，减少重复上下文。在会话中调用 `computer.document("compile")`，可以了解如何发现、编写与验证可复用的应用方法。操作日志保存在 `~/.computer-use/logs`，以明文记录步骤代码和输入的文字；设置 `COMPUTER_USE_LOG_DISABLED=1` 可不写日志。
 
 [构建与安装](docs/build-from-source.md) · [MCP 指南](docs/mcp.md) · [DeepAgent 指南](docs/deepagent.md) · [开发打包](PACKAGING.md)
 

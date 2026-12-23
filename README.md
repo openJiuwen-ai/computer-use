@@ -150,7 +150,7 @@ MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it di
 
 </details>
 
-MCP returns text diffs by default to reduce repeated context. To discover, write, and verify reusable application methods, call `computer.document("compile")`. Operation logs are kept in `~/.computer-use/logs`.
+MCP returns text diffs by default to reduce repeated context. To discover, write, and verify reusable application methods, call `computer.document("compile")`. Operation logs are kept in `~/.computer-use/logs` and include step code and typed text in plain text; set `COMPUTER_USE_LOG_DISABLED=1` to write none.
 
 [Build & install](docs/build-from-source.en.md) · [MCP guide](docs/mcp.en.md) · [DeepAgent guide](docs/deepagent.en.md) · [Packaging](PACKAGING.md)
 

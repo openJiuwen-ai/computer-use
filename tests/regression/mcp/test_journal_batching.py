@@ -50,6 +50,24 @@ class JournalBatchingTests(IsolatedAsyncioTestCase):
             journal.metadata()
             self.assertIn('"attempt":2', journal.path.read_text(encoding="utf-8"))
 
+    async def test_disabled_journal_opens_no_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory) / "logs"
+            env = dict(COMPUTER_USE_LOG_DIR=str(logs), COMPUTER_USE_LOG_DISABLED="1")
+            with patch.dict(os.environ, env), patch.object(Path, "open") as opened, patch("os.open") as created:
+                journal = Journal()
+                journal.record(dict(kind="pipeline", attempt=1))
+                journal.record(dict(kind="execution_start", code="type_text('secret')"))
+                await asyncio.sleep(0)
+                journal.record_observation(b'{"kind":"command_end"}', b"{}")
+                metadata = journal.metadata()
+            opened.assert_not_called()
+            created.assert_not_called()
+            self.assertFalse(logs.exists())
+            self.assertNotIn("logPath", metadata)
+            with patch.dict(os.environ, env):
+                self.assertIn("logPath", Journal(Path(directory) / "explicit").metadata())
+
     def test_fast_trace_encoding_preserves_scalar_values_and_custom_fallback(self):
         for event in (
             dict(kind="pipeline", path=["中文", "\ud800", "\ud83d\ude42"], attempt=2, branch=None),
