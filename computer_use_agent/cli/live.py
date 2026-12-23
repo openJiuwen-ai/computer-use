@@ -249,7 +249,7 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
         normal = normal or partial(_ordinary, None)
 
     async def open_model(stack, key, send):
-        if modes[key] == "normal":
+        if modes.get(key) == "normal":
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream

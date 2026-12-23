@@ -191,6 +191,15 @@ def test_realtime_errors_do_not_echo_transport_or_credentials(settings, monkeypa
     connect.assert_awaited_once()
 
 
+def test_shared_yaml_uses_selected_realtime_model(settings, monkeypatch):
+    shared = settings.with_name("config.yaml")
+    shared.write_text("models:\n  voice:\n    protocol: realtime\n    provider: openai\n    model: yaml-voice\n")
+    connect, _ = bind_socket(monkeypatch)
+    args = realtime.parse_args(["--config", str(shared), "--model-id", "voice", "--task", "hi"])
+    assert (args.profile.provider, args.model) == ("openai", "yaml-voice")
+    connect.assert_not_called()
+
+
 def test_invalid_shared_yaml_never_uses_legacy_or_echoes_yaml_excerpt(settings, monkeypatch, capsys):
     settings.write_text('{"provider":"openai"}')
     shared = settings.with_name("broken.yaml")

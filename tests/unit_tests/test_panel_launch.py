@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import computer_use_agent
 from computer_use_agent.cli import live
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="macOS panel uses POSIX pipes")
@@ -100,7 +101,8 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
     async def create(*args, **kwargs):
         yield agent
 
-    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    # Replacing the module attribute via getattr would load the optional Agent before the fake is installed.
+    monkeypatch.setitem(vars(computer_use_agent), "create_agent", create)
     monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
     args = Namespace(text=None, realtime_config=None)
     run = asyncio.wait_for(live._serve_media() if realtime else live.launch(args, {}), timeout=4)

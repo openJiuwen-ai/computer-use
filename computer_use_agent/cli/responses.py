@@ -19,8 +19,9 @@ def _visual_parts(content):
             if isinstance(image, str):
                 image = {"url": image}
             block = {"type": "input_image", "image_url": image["url"]}
-            if image.get("detail"):
-                block["detail"] = image["detail"]
+            detail = image.get("detail")
+            if detail:
+                block["detail"] = detail
             parts.append(block)
         else:
             text = part if isinstance(part, str) else part.get("text", part.get("content"))

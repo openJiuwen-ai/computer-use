@@ -33,6 +33,7 @@ agent = [
 
 [dependency-groups]
 test = [
+    "pyyaml>=6.0,<7",
     "websockets>=15,<17",
     "python-socks[asyncio]>=2.8,<3",
     "anyio>=4.5,<5",
