@@ -27,8 +27,10 @@ from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
 from .history import observation_marks, observed_text
+from .live.scope import WindowActions, catalogue
 from .outcome import annotate_result, has_input_receipt, unconfirmed_input, user_stopped
 from .prompt import system_prompt
+from .recovery import WindowRecovery
 from .routing import (
     GUI_FALLBACK_ID,
     OutcomeRecord,
@@ -42,6 +44,10 @@ from .routing import (
 )
 from .routing.executors import CodeOutcome, ObservationOutput
 from .routing.paths import ExecutionStatus, Verdict
+
+
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _meta_receipts(raw):
@@ -334,7 +340,7 @@ class DesktopTool(Tool):
 class ComputerUseToolkit:
     """Pass tools to create_deep_agent; retain the toolkit for the conversation."""
 
-    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
+    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None, window_scope=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
         self.connection = McpConnection(self.config.mcp_config(), stderr=stderr)
@@ -343,6 +349,24 @@ class ComputerUseToolkit:
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
         self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
+        self.recovery = WindowRecovery(self.config.allow_global_input)
+        self.window_scope = WindowActions(window_scope) if window_scope is not None else None
+        if window_scope is not None:
+            from .live.scope import DESCRIPTION as window_description
+
+            if self.config.allow_global_input or self.config.mcp is not None:
+                raise ValueError("Window scope requires local MCP with global input disabled")
+            self.routing = None
+            self.tools = [
+                DesktopTool(
+                    self,
+                    name="computer_use",
+                    description=window_description,
+                    properties={"clicks": {"type": "array", "items": {"type": "string"}}},
+                    required=["clicks"],
+                )
+            ]
+            return
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -423,7 +447,28 @@ class ComputerUseToolkit:
 
     @property
     def system_prompt(self):
-        return system_prompt(routing=self.routing is not None)
+        if self.window_scope is not None:
+            from .live.scope import PROMPT
+
+            return PROMPT
+        prompt = system_prompt(routing=self.routing is not None)
+        if self.config.allow_global_input:
+            prompt += (
+                "\nOn macOS app.reopen() requests a background window only. To show an observed window to the "
+                "user, use computer.show_window(window=ref) if supported. Check visibility and foreground. "
+                "For an intended foreground click use computer.click(target=app.point((x, y), window=ref)) "
+                "directly, including when onScreen=false. Never use desktop coordinates for a window image. "
+                "On split buttons, distinguish the primary icon from its dropdown label. "
+                "After a dispatched navigation click, check computer.list_windows(app_name=display_name) "
+                "and inspect any new window before deciding on another action."
+            )
+        if self.config.continuous_observation:
+            prompt += (
+                "\nGroup already determined operations into one computer_use script. Recheck after navigation. "
+                "For independent Element clicks with a separate final read, use .click(observe=False). "
+                "After interruption inspect current state before deciding what remains. Never repeat uncertain input."
+            )
+        return prompt
 
     def emit(self, kind, data):
         if self.on_event is not None:
@@ -453,6 +498,35 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
+        if self.window_scope is not None and name != "computer_use_reset":
+            if name != "computer_use" or not isinstance(inputs, dict) or set(inputs) != {"clicks"}:
+                return ToolOutput(
+                    success=False, data={"content": "仅接受 clicks 数组。"}, error="invalid window action"
+                )
+            try:
+                clicks = inputs.get("clicks")
+                code = await self.window_scope.script(clicks)
+            except ValueError as exc:
+                return ToolOutput(success=False, data={"content": str(exc)}, error=str(exc))
+            inputs = {"code": code, "title": "操作目标窗口" if clicks else "读取目标窗口"}
+            result = await self.execute(name, inputs)
+            self.window_scope.reconcile(clicks, result.data.get("mcp_result"))
+            if result.success:
+                self.window_scope.controls, summary = catalogue(result.data["mcp_result"])
+                result.data["content"] = summary
+            return result
+        return await self.execute(name, inputs)
+
+    async def execute(self, name, inputs):
+        code = inputs.get("code") if isinstance(inputs, dict) else None
+        watch = name == "computer_use" and self.window_scope is None and isinstance(code, str)
+        if not watch:
+            self.recovery.reset()
+        else:
+            message = self.recovery.before(code)
+            if message:
+                self.emit("desktop_recovery", {"reason": "repeated_cycle"})
+                return ToolOutput(success=False, data={"content": message}, error=message)
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
             output = await self.route_task(inputs)
@@ -469,7 +543,14 @@ class ComputerUseToolkit:
                 },
             )
             return output
-        return await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
+        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
+        if watch and isinstance(output.data, dict):
+            advisory = self.recovery.observe(code, output.data.get("execution_progress"))
+            if advisory:
+                reason, guidance = advisory
+                self.emit("desktop_recovery", {"reason": reason})
+                output.data["content"] += "\n\n" + guidance
+        return output
 
     async def _call_mcp(self, name, inputs, *, sample_gui):
         self.emit("tool_call", {"name": name, "arguments": inputs})
@@ -519,7 +600,7 @@ class ComputerUseToolkit:
             # images forwarded in a separate multimodal message.
             label = f"Image {identifier}"
             after_action = metadata.get("capturedAfterAction")
-            if type(after_action) is int and after_action > 0:
+            if _integer(after_action) and after_action > 0:
                 item["captured_after_action"] = after_action
                 label += f"\nCaptured after Action #{after_action}."
             item["source_path"] = label + (f"\n{caption}" if caption else "")
@@ -532,7 +613,7 @@ class ComputerUseToolkit:
         data = {**data, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
         progress = tool_metadata.get("progress") if isinstance(tool_metadata, dict) else None
-        if isinstance(progress, dict) and type(progress.get("executionId")) is int:
+        if isinstance(progress, dict) and _integer(progress.get("executionId")):
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)

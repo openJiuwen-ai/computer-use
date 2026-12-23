@@ -13,10 +13,7 @@ from computer_use_agent.rails import _STILL_MARKER, ComputerUseRail
 
 
 def _rail():
-    rail = ComputerUseRail.__new__(ComputerUseRail)
-    rail._frame_digests = {}
-    rail._still_streak = {}
-    return rail
+    return ComputerUseRail(None)
 
 
 def _frame(url, *, dispatched=True, scope="window:2", after_action=1):
@@ -196,3 +193,20 @@ def test_identical_pixels_do_not_refute_a_saved_or_nonvisual_effect(status):
     assert "moved nothing" not in note
     assert "before the action" not in note
     assert "does not establish" in note
+
+
+@pytest.mark.parametrize("ref, pixels, expected", [(7, "AA", True), (8, "AA", False), (7, "BB", False)])
+def test_separate_read_matches_only_the_previously_clicked_window(ref, pixels, expected):
+    rail = ComputerUseRail(None)
+
+    def frame(data):
+        item = _frame(data, scope=f"scope-{ref}", after_action=None)
+        item["multimodal"][0]["source_path"] += f"\nWindow reference: {ref}\n"
+        item["execution_progress"] = {"receipts": [], "completion": "finished"}
+        return item
+
+    assert rail._frame_advisory(frame("AA")) is None
+    receipt = {"target": "Window 7", "intent": "click", "status": "dispatched"}
+    assert rail._frame_advisory({"execution_progress": {"receipts": [receipt]}}) is None
+    assert (rail._frame_advisory(frame(pixels)) == _STILL_MARKER) is expected
+    assert rail._frame_advisory(frame(pixels)) is None

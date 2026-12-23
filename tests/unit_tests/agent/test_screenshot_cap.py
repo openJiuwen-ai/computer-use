@@ -20,7 +20,7 @@ from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.core.single_agent.rail.base import ToolCallInputs
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit
-from computer_use_agent.history import MAX_IMAGES, ScopedImage, trim_screenshots
+from computer_use_agent.history import MAX_IMAGES, ScopedImage, compact_transient_screenshots, trim_screenshots
 from computer_use_agent.rails import ComputerUseRail
 
 
@@ -210,3 +210,152 @@ def test_superseded_reprints_share_history_but_cannot_evict_the_only_active_pict
             assert "Still frame:" in message.content
 
     asyncio.run(run())
+
+
+_NOTEPAD = "application:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+_EXPLORER = "application:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def _caption(kind, window, app, extra=""):
+    if kind == "tooltip":
+        size = "331x120"
+    elif kind == "dialog":
+        size = "1602x1067"
+    elif kind == "explorer":
+        size = "1963x1201"
+    else:
+        size = "2048x942"
+    stale = "\nCoordinate mapping: stale." if kind == "stale" else ""
+    preview = "Point preview (10, 10) on the 1963x1201 screenshot. " if kind == "preview" else ""
+    body = preview or f"Image: window {size} px\nWindow reference: {window}\n"
+    return (
+        f"Image loaded from mcp: Image {window}\n{body}"
+        f"Coordinate target=computer.app('{app}') (window={window}).{stale}{extra}"
+    )
+
+
+def _capture(messages, tool_text, *labels):
+    content = []
+    for label in labels:
+        text, image = _image(label)
+        content.extend((text, image))
+    messages.append(_message("tool", tool_text))
+    messages.append(_message("user", content))
+
+
+def _kept_labels(messages):
+    kept = []
+    for message in messages:
+        if not isinstance(message.content, list):
+            continue
+        for position, block in enumerate(message.content):
+            if isinstance(block, dict) and block.get("type") == "image_url":
+                kept.append(message.content[position - 1]["text"])
+    return kept
+
+
+def test_older_tooltip_preview_and_stale_frames_leave_history():
+    messages = [_message("user", [{"type": "text", "text": "start"}])]
+    _capture(
+        messages,
+        f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')',
+        _caption("document", 1, _NOTEPAD),
+        _caption("tooltip", 5, _NOTEPAD),
+    )
+    _capture(
+        messages,
+        f'Window 9: "另存为", App: "Notepad"; computer.app(\'{_NOTEPAD}\')',
+        _caption("stale", 9, _NOTEPAD),
+        _caption("preview", 3, _EXPLORER),
+    )
+    _capture(
+        messages,
+        f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')',
+        _caption("document", 1, _NOTEPAD),
+        _caption("tooltip", 8, _NOTEPAD),
+    )
+
+    assert compact_transient_screenshots(messages) is True
+    kept = _kept_labels(messages)
+    assert kept == [
+        _caption("document", 1, _NOTEPAD),
+        _caption("document", 1, _NOTEPAD),
+        _caption("tooltip", 8, _NOTEPAD),
+    ]
+    assert messages[2].content[3]["text"].startswith("[Screenshot omitted from history:")
+
+
+def test_closed_dialog_screenshot_drops_after_the_same_app_stops_listing_it():
+    messages = [_message("user", [{"type": "text", "text": "start"}])]
+    _capture(
+        messages,
+        (
+            f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')\n'
+            f'Window 9: "另存为", App: "Notepad"; computer.app(\'{_NOTEPAD}\')'
+        ),
+        _caption("document", 1, _NOTEPAD),
+        _caption("dialog", 9, _NOTEPAD),
+    )
+    _capture(
+        messages,
+        f'Window 3: "cua_state", App: "Explorer"; computer.app(\'{_EXPLORER}\')',
+        _caption("explorer", 3, _EXPLORER),
+    )
+    assert compact_transient_screenshots(messages) is False
+    assert len(_images(messages)) == 3
+
+    _capture(
+        messages,
+        f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')',
+        _caption("document", 1, _NOTEPAD),
+    )
+    assert compact_transient_screenshots(messages) is True
+    kept = _kept_labels(messages)
+    assert _caption("dialog", 9, _NOTEPAD) not in kept
+    assert _caption("document", 1, _NOTEPAD) in kept
+    assert _caption("explorer", 3, _EXPLORER) in kept
+
+
+def test_open_dialog_screenshot_stays_while_the_same_app_still_lists_it():
+    messages = [_message("user", [{"type": "text", "text": "start"}])]
+    _capture(
+        messages,
+        (
+            f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')\n'
+            f'Window 9: "另存为", App: "Notepad"; computer.app(\'{_NOTEPAD}\')'
+        ),
+        _caption("dialog", 9, _NOTEPAD),
+    )
+    _capture(
+        messages,
+        (
+            f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')\n'
+            f'Window 9: "另存为", App: "Notepad"; computer.app(\'{_NOTEPAD}\')'
+        ),
+        _caption("document", 1, _NOTEPAD),
+    )
+    assert compact_transient_screenshots(messages) is False
+    assert _caption("dialog", 9, _NOTEPAD) in _kept_labels(messages)
+
+
+def test_tiny_window_captures_are_not_treated_as_tooltips():
+    messages = [_message("user", [{"type": "text", "text": "start"}])]
+    tiny = "Image: window 8x8 px\nWindow reference: 1\nCoordinate target=computer.app('first window')"
+    _capture(messages, 'Window 1: "first", App: "Test"', tiny)
+    _capture(messages, 'Window 2: "second", App: "Test"', "Image: window 8x8 px\nWindow reference: 2")
+    assert compact_transient_screenshots(messages) is False
+    assert len(_images(messages)) == 2
+
+
+def test_user_reference_images_survive_transient_compaction():
+    label, image = _image("reference")
+    messages = [_message("user", [label, image])]
+    _capture(messages, "capture tooltip", _caption("tooltip", 5, _NOTEPAD))
+    _capture(
+        messages,
+        f'Window 1: "report - Notepad", App: "Notepad"; computer.app(\'{_NOTEPAD}\')',
+        _caption("document", 1, _NOTEPAD),
+    )
+    assert compact_transient_screenshots(messages) is True
+    assert messages[0].content[1]["type"] == "image_url"
+    assert _caption("tooltip", 5, _NOTEPAD) not in _kept_labels(messages)

@@ -33,6 +33,7 @@ def test_only_full_app_handoffs_hold_the_last_frame_and_reset_drops_it(previous_
             await asyncio.sleep(0.01)
             if previous_app and next_app:
                 assert (await view.snapshot()) == previous
+                assert not (await view.snapshot(current=True))["available"]
             else:
                 assert not (await view.snapshot())["available"]
             assert demand[-1]["key"] != key

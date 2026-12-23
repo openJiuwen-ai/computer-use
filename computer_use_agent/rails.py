@@ -5,6 +5,7 @@
 import hashlib
 import json
 import logging
+import re
 
 from computer_use_mcp.progress import unconfirmed_posts
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
@@ -13,11 +14,14 @@ from .history import (
     ScopedImage,
     compact_observations,
     compact_screenshots,
+    compact_superseded_observations,
+    compact_transient_screenshots,
     remember_observations,
     remember_route,
     trim_tool_text,
 )
 from .outcome import has_input_receipt, user_stopped
+from .state import TaskState, publish_state
 
 _ADVISE_AFTER = 3
 # A still image alone cannot establish whether a dispatched action took effect.
@@ -82,15 +86,21 @@ class ComputerUseRail(AgentRail):
         self._no_effect_failures = {}
         self._frame_digests = {}
         self._still_streak = {}
+        self._pending_window = None
         self._model_calls = 0
+        self._state = TaskState()
 
     def _clear_advisories(self):
         self._no_effect_failures.clear()
         self._frame_digests.clear()
         self._still_streak.clear()
+        self._pending_window = None
 
     async def before_invoke(self, ctx):
         self._clear_advisories()
+        query = getattr(getattr(ctx, "inputs", None), "query", None)
+        if isinstance(query, str):
+            self._state.set_task(query)
         await self._toolkit.check_desktop()
 
     async def after_tool_call(self, ctx):
@@ -100,6 +110,7 @@ class ComputerUseRail(AgentRail):
         if inputs.tool_name == "route_task":
             remember_route(inputs.tool_msg, getattr(inputs.tool_result, "data", None))
         if inputs.tool_name not in ("computer_use", "computer_use_reset"):
+            self._pending_window = None
             self._no_effect_failures.clear()
             return
         data = getattr(inputs.tool_result, "data", None)
@@ -126,10 +137,15 @@ class ComputerUseRail(AgentRail):
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + note
         still = self._frame_advisory(data)
+        if still and self._toolkit is not None:
+            self._toolkit.emit("desktop_recovery", {"reason": "still_frame"})
         if still and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + still
         if isinstance(raw, dict):
             remember_observations(inputs.tool_msg, raw)
+        content = inputs.tool_msg.content if inputs.tool_msg is not None else ""
+        receipts = metadata.get("receipts") if isinstance(metadata, dict) else ()
+        self._state.observe_tool(content if isinstance(content, str) else "", receipts)
 
     def _frame_advisory(self, data):
         """Report unchanged pixels without contradicting the action receipt.
@@ -142,12 +158,26 @@ class ComputerUseRail(AgentRail):
         progress = data.get("execution_progress") or {}
         if progress.get("stopReason") == "user_stopped":
             return None
-        # Progress keeps only the last few receipts and their original numbers.
-        # Older servers supplied an unnumbered list in dispatch order.
-        receipts = progress.get("receipts") or ()
         raw = data.get("mcp_result")
         metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
         full = metadata.get("receipts") or ()
+        # Progress retains only the last eight receipts. Captions use absolute
+        # action numbers even after the first receipts have fallen out.
+        receipts = {
+            item.get("number", position): item
+            for position, item in enumerate(progress.get("receipts") or (), 1)
+            if isinstance(item, dict)
+        }
+        # A window click can return only a tree. Compare its very next standalone
+        # read against the same capture scope if it names the clicked window.
+        pending = self._pending_window
+        self._pending_window = None
+        if len(receipts) == 1 and not data.get("multimodal") and not progress.get("isError"):
+            single = next(iter(receipts.values()))
+            if single.get("status") == "dispatched" and single.get("intent") == "click":
+                window = re.fullmatch(r"Window (\d+)", str(single.get("target")))
+                if window:
+                    self._pending_window = window.group(1)
         repeated = False
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
@@ -158,18 +188,26 @@ class ComputerUseRail(AgentRail):
             digest = hashlib.blake2b(url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
             before = self._frame_digests.get(scope)
             self._frame_digests[scope] = digest
-            # Captions can contain arbitrary OCR, including action-like text.
-            action = item.get("captured_after_action")
-            if type(action) is not int or action < 1:
+            if before is None:
                 continue
-            receipt = next(
-                (r for i, r in enumerate(receipts, 1) if isinstance(r, dict) and r.get("number", i) == action),
-                None,
-            )
-            if receipt is None and len(full) == progress.get("receiptCount") and 1 <= action <= len(full):
-                receipt = full[action - 1]
-            status = receipt.get("status") if isinstance(receipt, dict) else None
-            if status not in ("dispatched", "verified") or before is None:
+            # Only structured metadata binds a frame to an action. OCR can contain action-like text.
+            action = item.get("captured_after_action")
+            if action is None:
+                if pending is None or receipts:
+                    continue
+                if progress.get("completion") != "finished" or progress.get("isError"):
+                    continue
+                path = str(item.get("source_path") or "")
+                refs = re.search(r"^Window references?: (\d+(?:, \d+)*)$", path, re.MULTILINE)
+                if not refs or pending not in refs.group(1).split(", "):
+                    continue
+            elif type(action) is int and action > 0:
+                receipt = receipts.get(action)
+                if receipt is None and len(full) == progress.get("receiptCount") and action <= len(full):
+                    receipt = full[action - 1]
+                if not isinstance(receipt, dict) or receipt.get("status") not in ("dispatched", "verified"):
+                    continue
+            else:
                 continue
             if before == digest:
                 streak = self._still_streak.get(scope, 0) + 1
@@ -213,12 +251,23 @@ class ComputerUseRail(AgentRail):
         if ctx.context is None:
             return
         messages = list(ctx.context.get_messages())
+        if not self._state.task:
+            for message in messages:
+                content = getattr(message, "content", None)
+                if getattr(message, "role", "") == "user" and isinstance(content, str) and content.strip():
+                    self._state.set_task(content)
+                    break
         changed = compact_observations(messages)
+        changed |= compact_superseded_observations(messages)
+        # Drop leftover tooltips and closed-window frames before the hard cap,
+        # so those transients cannot evict the current document or folder view.
+        changed |= compact_transient_screenshots(messages)
         self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
         changed |= images_changed
         # The same unbounded growth applies to text: a tree-heavy run carried
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)
+        changed |= publish_state(messages, self._state)
         if changed:
             ctx.context.set_messages(messages)
         self._model_calls += 1

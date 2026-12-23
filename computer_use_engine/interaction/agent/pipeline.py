@@ -971,7 +971,7 @@ class AgentInterfacePipeline:
 
     async def act_element(
         self, ui: UIHandle, snapshot: ElementSnapshot, intent: str, parameters: Record, control: Control,
-        *, global_input=False,
+        *, global_input=False, observe=True,
     ) -> ActionResult:
         """Validate an element and dispatch direct or current-container input.
 
@@ -995,14 +995,14 @@ class AgentInterfacePipeline:
         return await self.write.arun(
             ExecuteAction(
                 ui, Intent(intent, parameters, global_input), snapshot["binding"],
-                forward_current=bool(forward), snapshot=snapshot
+                forward_current=bool(forward), snapshot=snapshot, observe=observe
             ),
             control,
         )
 
     async def pointer(
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
-        *, global_input=False, image=None,
+        *, global_input=False, image=None, observe=True,
     ) -> ActionResult:
         if intent == "key" and not foreground_enabled(self.controller) and (
             global_input or self.controller.transport.platform != "macos"
@@ -1016,7 +1016,7 @@ class AgentInterfacePipeline:
             # Older coordinate-only adapters do not accept this wire option.
             options = {key: value for key, value in options.items() if key != "pointerOnly"}
         return await InterfacePointerPipeline(self.controller, self.write).run(
-            ui, intent, points, options, control, global_input=global_input, image=image
+            ui, intent, points, options, control, global_input=global_input, image=image, observe=observe
         )
 
     async def read_element(
@@ -1171,7 +1171,7 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
         if isinstance(request, ActOnElement):
             return await api.act_element(
                 owner, request.snapshot, request.intent, request.parameters, control,
-                global_input=request.global_input,
+                global_input=request.global_input, observe=request.observe,
             )
         if isinstance(request, ReopenApplication):
             from computer_use.interaction.application_reopen import reopen_application
@@ -1188,7 +1188,7 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
         if isinstance(request, UIPointer):
             return await api.pointer(
                 owner, request.intent, request.points, request.options, control,
-                global_input=request.global_input, image=request.image,
+                global_input=request.global_input, image=request.image, observe=request.observe,
             )
         raise TypeError("Unknown agent interface request")
 

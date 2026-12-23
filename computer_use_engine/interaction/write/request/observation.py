@@ -269,6 +269,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         input_baseline = receipt.pop("appChangeInputBaseline", None)
         observe_layout = receipt.pop("observeWindowLayout", False)
         paste_started = receipt.pop("pasteStarted", None)
+        if not request.observe:
+            return ObservedAction(receipt, observation_status="not_requested")
         if related is not None and baseline is not None and receipt["status"] == "dispatched":
             related = replace(related, changes=PostwriteChanges(
                 input_baseline or baseline, before_tree, recover_window_layout=(

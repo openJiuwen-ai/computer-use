@@ -127,6 +127,10 @@ class _Recoveries:
         return result.model_copy(update=update)
 
 
+# Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
+interruption = ContextVar("computer_use_interruption", default=None)
+
+
 class HostActivityTurn:
     def __init__(self, binding):
         self.binding = binding
@@ -136,6 +140,11 @@ class HostActivityTurn:
         self.ended = False
         self.stopped = False
         self.previous_stop = None
+        self.interruption = interruption.get()
+
+    @property
+    def inactive(self):
+        return self.ended or (self.interruption is not None and self.interruption.is_set())
 
     @staticmethod
     def rejected_call(*, stopped=False):
@@ -289,7 +298,7 @@ class McpConnection:
     async def call(self, name, arguments):
         turn = self._turn.get()
         async with self._lock:
-            if turn is not None and turn.ended:
+            if turn is not None and turn.inactive:
                 return turn.rejected_call()
             await self.start()
             recovery = self._interrupted
@@ -301,7 +310,7 @@ class McpConnection:
             if self._needs_reset and not explicit:
                 # A host turn can expire while connecting. No reset has
                 # been attempted, so keep recovery for the next caller.
-                if turn is not None and turn.ended:
+                if turn is not None and turn.inactive:
                     return turn.rejected_call()
                 reset = await self._invoke("computer_use_reset", {}, turn=turn, recovery=request_id)
                 if reset.isError:
@@ -358,7 +367,7 @@ class McpConnection:
         script = name == "computer_use" and "code" in arguments
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
-            if turn.ended:
+            if turn.inactive:
                 return turn.rejected_call()
             if script and turn.stopped:
                 return turn.rejected_call(stopped=True)

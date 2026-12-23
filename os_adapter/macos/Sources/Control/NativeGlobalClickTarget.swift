@@ -245,15 +245,13 @@ import ApplicationServices
             // Only a positively identified sibling warrants preparing the document's key state.
             let focused = regularWindow ? NativeForegroundWindow.focused(application.processIdentifier)?.id : nil
             if hit != .target || (focused != nil && focused != window), let original = originalWindow(window) {
+                try NativeForegroundWindow(element: original, id: window).restoreIfMinimized(
+                    check: check, onPreparation: { _ in record(.restore) })
                 let siblingIsKey = focused != nil && focused != window
                 let select = siblingIsKey && AXAccess.read(original, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
                 if hit != .target || select {
                     try check()
                     NativeInputActivity.$stage.withValue(.preparation) {
-                        if AXAccess.read(original, kAXMinimizedAttribute).value as? Bool == true {
-                            _ = AXMessaging.setAttributeValue(original, kAXMinimizedAttribute as CFString, kCFBooleanFalse,
-                                                              window: window, timeout: 0.15) { record(.restore) }
-                        }
                         _ = AXMessaging.performAction(original, kAXRaiseAction as CFString, window: window, timeout: 0.15) {
                             record(.raise)
                         }

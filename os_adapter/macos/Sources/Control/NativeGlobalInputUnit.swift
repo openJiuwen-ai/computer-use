@@ -7,7 +7,9 @@ import CoreGraphics
 @MainActor enum NativeGlobalInputUnit {
     static func run(
         _ operation: NativeOperation, receipt: NativeExecutionReceipt, drags: NativeDragSession,
-        resolveWindow: ((Any) throws -> NativeGlobalClickTarget)? = nil, onEffect: @escaping () -> Void = {}
+        resolveWindow: ((Any) throws -> NativeGlobalClickTarget)? = nil,
+        resolvePresentation: ((NativeUnitTarget) throws -> NativeFixedInputWindow?)? = nil,
+        onEffect: @escaping () -> Void = {}
     ) async throws {
         let check: @MainActor () throws -> Void = {
             try operation.check(write: true)
@@ -44,8 +46,19 @@ import CoreGraphics
         }
         try check()
         let window = try locator.map(resolve)
-        switch kind {
-        case "drag_begin":
+        guard let input = NativeGlobalInputKind(rawValue: operation.request.kind) else {
+            throw DriverError("unsupported global input intent", code: .invalidRequest)
+        }
+        switch input {
+        case .showWindow:
+            let request = try NativeTarget(operation.request.parameters["window"])
+            guard request.instance != nil, request.rootWindow != nil, request.surface != nil,
+                request.node == nil, request.capture == nil,
+                let original = try resolvePresentation?(.live(request.wire))
+            else { throw DriverError("the observed window is unavailable for activation", code: .inputUnavailable) }
+            try await original.show(receipt: receipt, check: check, dispatch: recordDispatch)
+            return
+        case .dragBegin:
             if let window {
                 _ = try object(parameters, keys: ["gestureId", "timeoutMs"])
                 let start = try await window.prepare(at: window.point(), receipt: receipt, check: check)
@@ -67,10 +80,10 @@ import CoreGraphics
                     pointer?.move(to: point, window: nil, dragging: false)
                 },
                 onPosted: posted, resolvePress: window.map { target in { try target.exposedPoint() } })
-        case "drag_move":
+        case .dragMove:
             try await drags.move(
                 parameters: operation.request.parameters, check: check, onDispatch: dispatched, onPosted: posted)
-        case "drag_end":
+        case .dragEnd:
             let sent = try await drags.end(
                 parameters: operation.request.parameters, onDispatch: check, onPosted: posted,
                 onRelease: recordDispatch)
@@ -79,7 +92,7 @@ import CoreGraphics
                 receipt.confirmation = "confirmed"
                 return
             }
-        case "click", "scroll", "drag":
+        case .click, .scroll, .drag:
             var exposed: CGPoint?
             if let window {
                 if kind == "drag" {
@@ -108,7 +121,7 @@ import CoreGraphics
                 let point = request.kind == .drag ? planned : (exposed ?? planned)
                 postPointer(event, at: point, request: request)
             }
-        case "key", "insert", "paste", "replace", "focus":
+        case .key, .insert, .paste, .replace, .focus:
             let request = try NativeKeyboardIntent(
                 unit: kind == "paste" ? "clipboard_paste" : kind == "focus" ? "prepare_receiver" : "key_sequence",
                 kind: kind, parameters: parameters, foreground: false)
@@ -159,13 +172,12 @@ import CoreGraphics
                     value, delivery: .desktop, applicationPID: nil, validate: receiver,
                     onDispatch: keyboardDispatch, onPosted: posted, onCleanupUnknown: cleanupUnknown)
             }
-        case "openMenu", "action":
+        case .openMenu, .action:
             let request = try NativeObjectIntent(unit: "native_action", kind: kind, parameters: parameters)
             guard let window else { throw DriverError("action requires a foreground target", code: .invalidRequest) }
             try await window.prepareReceiver(receipt: receipt, check: check, intent: nil)
             try window.perform(request, dispatch: dispatched)
             posted()
-        default: throw DriverError("unsupported global input intent", code: .invalidRequest)
         }
         receipt.dispatch = "dispatched"
     }

@@ -142,6 +142,7 @@ class ActOnElement:
     intent: str
     parameters: Record
     global_input: bool = False
+    observe: bool = True
 
 
 @dataclass(frozen=True)
@@ -195,6 +196,7 @@ class UIPointer:
     window: int | None = None
     global_input: bool = False
     image: InterfaceImage | None = None
+    observe: bool = True
 
 
 READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText, ObserveDrag)

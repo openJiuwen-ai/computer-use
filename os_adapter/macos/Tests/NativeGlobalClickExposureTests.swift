@@ -5,6 +5,13 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeGlobalClickExposureTests: XCTestCase {
+    func testShowWindowNeedsAnExplicitGlobalRequest() throws {
+        let input: [String: Any] = ["kind": "showWindow", "globalInput": true, "parameters": ["window": [:]]]
+        XCTAssertEqual(try NativeIntent(input, mode: "write").kind, "showWindow")
+        XCTAssertThrowsError(try NativeIntent(input, mode: "read"))
+        XCTAssertThrowsError(try NativeIntent(["kind": "showWindow", "parameters": [:]], mode: "write"))
+    }
+
     func testExposureReportsOnlyTheIdentityReturnedAtThisPoint() {
         XCTAssertEqual(NativeGlobalClickTarget.Exposure(window: 2, hit: 2), .target)
         XCTAssertEqual(NativeGlobalClickTarget.Exposure(window: 2, hit: 7), .otherWindow(7))

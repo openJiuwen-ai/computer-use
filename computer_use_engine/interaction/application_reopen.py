@@ -71,7 +71,8 @@ async def reopen_application(controller, ui, collect):
 
     receipt = {
         "intent": "reopen", "target": target.application, "status": "verified",
-        "detail": "The original running application already has a window.",
+        "detail": "The original running application already has a window. "
+        "This background check does not confirm visibility or foreground focus.",
     }
 
     if window_present:

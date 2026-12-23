@@ -1,0 +1,74 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>车谱 · 车辆档案</title>
+<style>
+*{box-sizing:border-box} body{background:#eef2f6;color:#132544;font:15px system-ui;margin:0;font-variant-numeric:tabular-nums}
+header,footer,main,section,article,.bar,.row{display:flex;align-items:center} header,footer,.bar{justify-content:space-between}
+header{background:#10233e;color:white;height:76px;padding:0 32px}header b{font-size:24px}i{color:#70f6cc;font:800 16px system-ui;letter-spacing:2px}
+small,footer,.head{color:#566984;font-size:13px}main{margin:20px 24px;gap:18px;align-items:stretch}
+aside,section{background:white;border-radius:15px;padding:20px;box-shadow:0 1px 5px #20377209}
+aside{width:292px;height:484px}section{flex:1;display:block}h2{margin:0;font-size:19px}
+h3{font-weight:600;font-size:14px;margin:19px 0 8px}button{font:14px system-ui;color:#243951;border:1px solid #d8e1e9;background:#fff;padding:7px 8px;border-radius:8px;margin:0 5px 4px 0}
+button[aria-pressed=true]{background:#094bde;border-color:#094bde;color:white}button:focus-visible{outline:2px solid #5577bb}
+button:active{background:#b5ceff}button.link{color:#125afa;border:0;font-weight:600;padding:5px;margin:0}
+article{margin-top:18px;background:#e4f6f2;border-radius:12px;padding:12px 14px;justify-content:space-between;height:78px}
+strong{font-size:17px} .row{height:48px;border-bottom:1px solid #edf0f7;display:grid;grid-template-columns:2.5fr .75fr .6fr .6fr .6fr;text-transform:capitalize}
+.head{height:41px}.row span:first-child{font-weight:600}footer{padding:0 32px}
+</style>
+<header><b><i>◢ AUTO &nbsp;</i> 车谱 &nbsp; / &nbsp;车型资料库</b><span>历史档案　 1970 — 1982</span></header>
+<main><aside><div class="bar"><h2>筛选条件</h2><button class="link" onclick="reset()">重置筛选</button></div>
+<div id="groups"></div></aside>
+<section><div class="bar"><h2 id="count"></h2><small id="summary"></small></div>
+<article id="detail" aria-live="polite"></article>
+<div class="row head"><span>车型</span><span>年份</span><span>缸数</span><span>MPG</span><span>马力</span></div>
+<div id="results"></div></section></main>
+<footer><span>数据来源　Vega Datasets · Auto MPG</span><span>MPG 为每加仑英里数　 /　显示前 6 条</span></footer>
+<script>
+const cars = /*DATA*/[];
+const filters = [
+ ['产地',['美国','欧洲','日本'],(c,i)=>c.Origin===['USA','Europe','Japan'][i]],
+ ['发动机',['4 缸','6 缸','8 缸'],(c,i)=>c.Cylinders===[4,6,8][i]],
+ ['年份',['70 年代','1980 年起'],(c,i)=>Number(c.Year.slice(0,4))>=1980?i===1:i===0],
+ ['燃油经济性',['20+ MPG','30+ MPG','40+ MPG'],(c,i)=>c.Miles_per_Gallon>=[20,30,40][i]],
+ ['排序',['马力最高','最轻','最省油']]
+];
+let selected=[], opened=false;
+filters.forEach(([title,items],k)=>{
+ const div=document.createElement('div');div.innerHTML='<h3>'+title+'</h3>';
+ items.forEach((name,i)=>{
+   const btn=document.createElement('button');btn.textContent=name;
+   btn.onclick=()=>{selected[k]=selected[k]===i?null:i;opened=false;render()};div.append(btn)
+ });document.getElementById('groups').append(div)
+});
+function reset(){selected=[];opened=false;render()}
+function render(){
+ const summary=[];
+ let list=cars.slice();
+ filters.forEach(([title,items,accept],k)=>{
+   const choice=selected[k];
+   document.querySelectorAll('#groups div')[k].querySelectorAll('button').forEach((b,i)=>b.setAttribute('aria-pressed',String(choice===i)));
+   if(choice==null)return;
+   summary.push(items[choice]);
+   if(accept)list=list.filter(c=>accept(c,choice));
+   else list.sort((a,b)=>[b.Horsepower-a.Horsepower,a.Weight_in_lbs-b.Weight_in_lbs,b.Miles_per_Gallon-a.Miles_per_Gallon][choice])
+ });
+ document.getElementById('count').textContent='匹配 '+list.length+' 辆';
+ document.getElementById('summary').textContent=summary.join(' · ')||'按档案顺序';
+ const results=document.getElementById('results');results.replaceChildren();
+ for(const c of list.slice(0,6)){
+  const el=document.createElement('div');el.className='row';
+  for(const value of [c.Name,c.Year.slice(0,4),c.Cylinders,c.Miles_per_Gallon,c.Horsepower]){
+    const span=document.createElement('span');span.textContent=value??'—';el.append(span)
+  }results.append(el)
+ }
+ const box=document.getElementById('detail');box.replaceChildren();
+ if(!list.length){box.textContent='无匹配记录';return}
+ const top=list[0], label=document.createElement('strong');label.textContent=(opened?'车辆详情 · ':'首位 · ')+top.Name;
+ const button=document.createElement('button');button.textContent=opened?'收起详情':'查看首位详情';
+ button.onclick=()=>{opened=!opened;render()};
+ const wrapper=document.createElement('div');wrapper.append(label);
+ if(opened){const meta=document.createElement('div');meta.textContent=top.Horsepower+' 马力 · '+top.Weight_in_lbs+' 磅 · '+top.Acceleration+' 秒';wrapper.append(meta)}
+ box.append(wrapper,button);
+}
+render();
+</script></html>

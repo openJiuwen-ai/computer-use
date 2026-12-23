@@ -157,6 +157,8 @@ class ImageCaption:
         )
         if regions:
             regions += ("Bounds can overlap and include transparent pixels.",)
+        if self.facts.get("kind") == "window":
+            caption += "\nKeep this window point for clicks. Never pass window pixels to computer.point."
         commands = (*points, "Preview this point: p.preview()", *self.hints.actions) if suggest_input else ()
         return "\n".join((caption, *regions, *commands))
 

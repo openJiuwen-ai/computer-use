@@ -52,6 +52,7 @@ class AgentConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     check_desktop: bool = False
     pause_on_user_input: bool = False
+    continuous_observation: bool = False
 
     def __post_init__(self):
         if self.input_mode not in ("default", "foreground"):
@@ -60,6 +61,8 @@ class AgentConfig:
             raise TypeError("allow_global_input must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
+        if not isinstance(self.continuous_observation, bool):
+            raise TypeError("continuous_observation must be a boolean")
         if self.max_iterations < 1 or self.context_window < 1:
             raise ValueError("max_iterations and context_window must be positive")
 

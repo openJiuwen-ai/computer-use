@@ -114,6 +114,7 @@ class InterfacePointerPipeline:
         *,
         global_input=False,
         image=None,
+        observe=True,
     ) -> ActionResult:
         """Validate the delivered image mapping and execute the gesture on its native window.
 
@@ -207,7 +208,7 @@ class InterfacePointerPipeline:
         display_window = captured.get(host) if host != piece.window else None
         return await self.write.arun(
             ExecuteAction(ui, Intent(intent, parameters, global_input), piece.image.target,
-                          display_window=display_window), control
+                          display_window=display_window, observe=observe), control
         )
 
     @staticmethod

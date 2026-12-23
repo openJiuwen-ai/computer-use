@@ -94,6 +94,7 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
             "Runtime/NativeMetrics.swift",
             "Runtime/ObservationBudget.swift",
             "Runtime/Driver.swift",
+            "Contracts/NativeGlobalInputKind.swift",
             "Control/NativeDragPair.swift",
             "Control/NativeDirectedInputDelay.swift",
             "Control/NativeDragSession.swift",
@@ -120,6 +121,12 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
         "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
     }
     assert hellos and all(expected <= set(reply["result"]["capabilities"]) for reply in hellos)
+    operations = {
+        "showWindow", "click", "scroll", "drag", "key", "insert", "paste", "drag_begin", "drag_move", "drag_end",
+    }
+    for reply in hellos:
+        advertised = [cap for cap in reply["result"]["capabilities"] if cap.startswith("nativeGlobalInput:")]
+        assert sorted(advertised) == sorted("nativeGlobalInput:" + name for name in operations)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native operation seal")
