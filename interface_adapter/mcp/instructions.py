@@ -27,6 +27,7 @@ ClickOption and ComputerUseError are preloaded. Import other types from computer
 ```python
 from __future__ import annotations
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
 
 _AppT = TypeVar("_AppT", bound="App")
@@ -130,6 +131,32 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # macOS/Windows; Linux uses App/Element.paste. Windows leaves the payload on the clipboard.
     def paste(self, text: str) -> ActionResult: ...
+    # Desktop pixel region (x, y, width, height). Close the stream when finished.
+    def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
+
+class Frame:
+    frame_id: str
+    captured_at: float
+    confirmed_at: float
+    changed: bool
+    kind: str
+    window_id: int
+    pid: int
+    width: int
+    height: int
+    origin: tuple[float, float]
+    scale: tuple[float, float]
+    dirty: tuple[tuple[int, int, int, int], ...]
+    pixels: bytes
+    def screen_point(self, x: float, y: float) -> tuple[float, float]: ...
+
+class FrameStream:
+    def latest(self, timeout: float = 1.0) -> Frame: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None: ...
 
 class TouchGesture:
     # Phones only. Each finger has its own timeline in seconds.
@@ -233,6 +260,10 @@ class App:
     # in a delivered window image. This sends a local hover and keeps the system pointer in place.
     # Omit at for Cmd shortcuts.
     def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
+    # Use an observed window number. Region coordinates are relative to the selected view.
+    def watch(
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+    ) -> FrameStream: ...
 
 class Element:
     # Frozen provider state from this capture. None means unknown. No new UI query.

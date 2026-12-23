@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Latest-frame ring keeps only the newest published image."""
@@ -30,6 +29,17 @@ def test_slow_reader_receives_only_the_latest_frame():
         assert slot["pixels"] == third
     finally:
         reader.close()
+        writer.unlink()
+
+
+def test_latest_frame_maps_pixels_using_its_own_origin_and_scale():
+    name = new_ring_name()
+    writer = FrameRing.create(name, width=4, height=4, kind="window", origin=(-10.0, 20.0), scale=(2.0, 1.5))
+    try:
+        writer.publish(_pixels(4, 4, 7))
+        with FrameStream(FrameRing.open(name), lambda: None) as stream:
+            assert stream.latest().screen_point(2, 3) == (-9.0, 22.0)
+    finally:
         writer.unlink()
 
 
