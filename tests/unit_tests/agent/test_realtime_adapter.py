@@ -57,6 +57,25 @@ def test_marker_reuses_only_identical_pixels_and_location_within_budget():
     assert third and third != second
 
 
+@pytest.mark.parametrize("height", [319, 320])
+def test_reference_caption_matches_rendered_detail_even_on_cache_hit(height):
+    session = _session()
+    data = io.BytesIO()
+    Image.new("RGB", (480, height), "white").save(data, format="PNG")
+    session.publish(Frame(session.scope, 5, "F1", data.getvalue()))
+    session.publish(Pointer(session.scope, 5, 80, 80, "user"))
+    session.publish(Speech(session.scope, 6, "s1", 1, "this", (4, 5), final=True))
+    marker = ReferenceMarker()
+    view = session.snapshot()
+    for _ in range(2):
+        content = view.content(marker=marker)
+        (marked,) = _images([{"content": content}])
+        caption = next(part["text"] for part in content if part.get("text", "").startswith("reference:"))
+        assert "pink ring" in caption
+        with Image.open(io.BytesIO(marked)) as annotated:
+            assert ("strip above a dark divider" in caption) == (annotated.height > height)
+
+
 @pytest.mark.parametrize("x,y", [(280, 240), (0, 0), (639, 479)])
 def test_pointer_projection_keeps_full_frame_and_honors_byte_budget(x, y):
     session = _session()
@@ -74,7 +93,11 @@ def test_pointer_projection_keeps_full_frame_and_honors_byte_budget(x, y):
         assert annotated.getpixel((x, 166 + y))[:3] == (67, 77, 120)
         assert annotated.getpixel((20, 163))[:3] == (37, 56, 75)
     small = session.snapshot(budget=Budget(image_bytes=len(raw)))
-    assert _images([{"content": small.content(marker=marker)}]) == [raw]
+    fallback = small.content(marker=marker)
+    assert _images([{"content": fallback}]) == [raw]
+    for item in fallback:
+        assert "pink ring" not in item.get("text", "")
+        assert "strip above" not in item.get("text", "")
     assert _images([{"content": view.content()}]) == [raw]
 
 

@@ -112,13 +112,13 @@ def _image_parts(image, mark, extra_bytes):
     data, mime = frame.data, frame.mime
     caption = f"{image.role}: {_describe(frame, image.pointer)}"
     if mark and image.role == "reference" and image.pointer:
-        marked = mark.render(frame, image.pointer, len(data) + extra_bytes)
+        marked = mark.annotate(frame, image.pointer, len(data) + extra_bytes)
         if marked:
-            data, mime = marked, "image/png"
-            caption += (
-                ". The pink ring marks the user's pointer WHEN SPEAKING. A strip above a dark divider "
-                "is a zoom of the same location. Resolve the user's reference from the item under the ring."
-            )
+            data, mime = marked.png, "image/png"
+            caption += ". The pink ring marks the user's pointer WHEN SPEAKING."
+            if marked.has_detail:
+                caption += " A strip above a dark divider is a zoom of the same location."
+            caption += " Resolve the user's reference from the item under the ring."
     if image.same_as_current:
         caption += f"; same pixels as current: {_describe(image.same_as_current, image.current_pointer)}"
     encoded = base64.b64encode(data).decode("ascii")

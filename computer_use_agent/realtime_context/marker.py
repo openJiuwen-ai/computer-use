@@ -2,9 +2,16 @@
 
 """Annotate a request copy only. Source frames and coordinate authority stay with the host."""
 
+from dataclasses import dataclass
 from io import BytesIO
 
 from .types import Frame, Pointer
+
+
+@dataclass(frozen=True)
+class RenderedReference:
+    png: bytes
+    has_detail: bool
 
 
 class ReferenceMarker:
@@ -14,13 +21,18 @@ class ReferenceMarker:
         self._last = (None, None)
 
     def render(self, frame: Frame, point: Pointer, limit: int) -> bytes | None:
+        rendered = self.annotate(frame, point, limit)
+        return rendered.png if rendered else None
+
+    def annotate(self, frame: Frame, point: Pointer, limit: int) -> RenderedReference | None:
+        """Keep image bytes and their caption metadata together across cache hits."""
         key = (frame.scope, frame.digest, point.x, point.y)
-        previous, data = self._last
+        previous, rendered = self._last
         if previous != key:
-            data = mark_reference(frame.data, point, limit)
-            if data is not None:
-                self._last = (key, data)
-        return data if data is not None and len(data) <= limit else None
+            rendered = _annotate(frame.data, point, limit)
+            if rendered is not None:
+                self._last = (key, rendered)
+        return rendered if rendered is not None and len(rendered.png) <= limit else None
 
 
 def _with_detail(canvas, point):
@@ -29,7 +41,7 @@ def _with_detail(canvas, point):
 
     w, h = canvas.size
     if min(w, h) < 320 or w * h > 8_388_608:
-        return canvas
+        return canvas, False
     width, height = w // 2, min(w, h) // 6
     left = max(0, min(w - width, point.x - width // 2))
     top = max(0, min(h - height, point.y - height // 2))
@@ -37,11 +49,16 @@ def _with_detail(canvas, point):
     result = Image.new("RGBA", (w, h + height * 2 + 6), "#25384b")
     result.paste(detail.resize((w, height * 2), Image.Resampling.BILINEAR))
     result.paste(canvas, (0, height * 2 + 6))
-    return result
+    return result, True
 
 
 def mark_reference(data, point, limit):
     """Return an annotated PNG if it fits. Keep the center and nearby labels legible."""
+    rendered = _annotate(data, point, limit)
+    return rendered.png if rendered else None
+
+
+def _annotate(data: bytes, point: Pointer, limit: int) -> RenderedReference | None:
     from PIL import Image, ImageDraw
 
     try:
@@ -59,5 +76,6 @@ def mark_reference(data, point, limit):
         r = radius + margin
         draw.ellipse((point.x - r, point.y - r, point.x + r, point.y + r), outline=color, width=width)
     buf = BytesIO()
-    _with_detail(canvas, point).save(buf, format="PNG", compress_level=2)
-    return buf.getvalue() if buf.tell() <= limit else None
+    image, has_detail = _with_detail(canvas, point)
+    image.save(buf, format="PNG", compress_level=2)
+    return RenderedReference(buf.getvalue(), has_detail) if buf.tell() <= limit else None
