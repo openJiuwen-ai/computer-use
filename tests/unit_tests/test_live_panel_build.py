@@ -30,7 +30,13 @@ def mac(tmp_path, monkeypatch):
 
     def run(command, *, env, check, **kwargs):
         assert check and env.get("HOME") == str(tmp_path)
-        assert not {"QWEN_API_KEY", "QWEN_BASE_URL", "OTHER_TOKEN"}.intersection(env)
+        assert not {
+            "QWEN_API_KEY",
+            "QWEN_BASE_URL",
+            "OTHER_TOKEN",
+            "DASHSCOPE_API_KEY",
+            "DASHSCOPE_WORKSPACE_ID",
+        }.intersection(env)
         calls.append(command)
         if command[0] == "/usr/bin/xcrun":
             executable = Path(command[command.index("-o") + 1])
@@ -40,6 +46,8 @@ def mac(tmp_path, monkeypatch):
 
     monkeypatch.setenv("QWEN_API_KEY", "placeholder")
     monkeypatch.setenv("QWEN_BASE_URL", "placeholder")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "placeholder")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "placeholder")
     monkeypatch.setenv("OTHER_TOKEN", "placeholder")
     monkeypatch.setattr(subprocess, "run", run)
     return sources, calls
@@ -61,7 +69,7 @@ def test_signed_bundle_is_cached_by_source_and_target(mac, monkeypatch):
         assert icon.format == "ICNS"
     assert plist["LSUIElement"] and "麦克风" in plist["NSMicrophoneUsageDescription"]
     assert "本机" in plist["NSMicrophoneUsageDescription"]
-    assert "上传" not in plist["NSMicrophoneUsageDescription"]
+    assert "实时模式" in plist["NSMicrophoneUsageDescription"] and "原始语音" in plist["NSMicrophoneUsageDescription"]
     assert "本机" in plist["NSSpeechRecognitionUsageDescription"]
     assert calls[0][:5] == ["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library"]
     assert {Path(str(arg)).name for arg in calls[0] if str(arg).endswith(".swift")} == {"Main.swift", "Mic.swift"}
@@ -123,6 +131,7 @@ def test_panel_entry_and_sources_are_in_packaging_metadata():
     root = Path(__file__).resolve().parents[2]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert project["project"]["scripts"]["jiuwen-cua"] == "computer_use_agent.cli.live:main"
+    assert project["project"]["scripts"]["computer-use-realtime"] == "computer_use_agent.cli.realtime:cli"
     entries = project["tool"]["setuptools"]["package-data"]["computer_use_agent.cli"]
     assert {"config.example.yaml", "panel/*.swift", "panel/JiuwenCUA.png"}.issubset(entries)
     assert (root / "computer_use_agent/cli/config.example.yaml").is_file()

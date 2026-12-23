@@ -25,12 +25,13 @@ private final class FloatingPanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         let microphone = Microphone()
-        let dictation = LocalDictation(microphone: microphone)
-        let state = PanelState(dictation: dictation) { event in
-            guard var data = try? JSONSerialization.data(withJSONObject: event) else { return }
+        func send(_ event: [String: Any]) {
+            guard var data = panelFrame(event) else { return }
             data.append(10)
             do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
         }
+        let state = PanelState(
+            microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)
         self.state = state
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
         if let logo { NSApp.applicationIconImage = logo }

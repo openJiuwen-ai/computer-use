@@ -9,8 +9,10 @@ import re
 
 from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.progress import unconfirmed_posts
+from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.single_agent.rail.base import AgentRail, ModelCallInputs, ToolCallInputs
 
+from .connection import turn_updates
 from .history import (
     ScopedImage,
     compact_observations,
@@ -289,8 +291,14 @@ class ComputerUseRail(AgentRail):
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)
         changed |= publish_state(messages, self._state)
-        if changed:
+        updates = turn_updates.get()
+        if updates:
+            # Preserve the original tool replies and append the input only at a complete model boundary.
+            messages.append(UserMessage(content="用户补充（先核对已有操作，再继续）：\n" + "\n".join(updates)))
+        if changed or updates:
             ctx.context.set_messages(messages)
+            if updates:
+                updates.clear()
         self._check_tree_baselines(messages)
         self._model_calls += 1
         # One short line per model call: the only way to tell a run that is

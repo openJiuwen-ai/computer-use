@@ -864,6 +864,8 @@ class ExecutionSession:
         # A later script error leaves earlier captures in this worker.
         # Interrupted streams and Esc can instead replace or reorder blocks.
         if not interrupted and not pending["userStopped"]:
+            if not result.get("isError") and worker_meta.get("readback"):
+                result["_meta"]["computer-use"]["readback"] = worker_meta["readback"]
             omitted = worker_meta.get("omittedObservationBlocks")
             if omitted:
                 result["_meta"]["computer-use"]["omittedObservationBlocks"] = omitted

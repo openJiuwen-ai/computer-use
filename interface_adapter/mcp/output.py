@@ -53,6 +53,9 @@ class OutputBuffer:
         self._stdout = []
         self._slots = None
         self._read_positions = []
+        self._readback = []
+        self._readback_prefix = 0
+        self._readback_slots = {}
         self._read_bytes = self._read_count = 0
         self._read_omitted = False
 
@@ -203,6 +206,7 @@ class OutputBuffer:
         if self._read_omitted:
             return None
         if self._slots is None:
+            self._readback_prefix = len(self._readback)
             self._slots = [(block, False) for block in self.content]
             if self._merge_text:
                 self._slots[-1] = (dict(self.content[-1]), True)
@@ -224,6 +228,19 @@ class OutputBuffer:
         self._slots[position] = self._slots.pop()
         self._read_count -= 1
 
+    def mark_readback(self, text):
+        """Record the latest SDK text, never nearby stdout or omission notices."""
+        if not text:
+            return
+        if self._slots is not None:
+            # Optional reads are reflowed at final delivery. Record their slot until then.
+            self._readback_slots[len(self._slots) - 1] = len(text)
+            if not isinstance(self._slots[-1], tuple):
+                return
+        # If even the omission notice cannot fit, only mandatory blocks survive.
+        end = len(self.content[-1]["text"])
+        self._readback.append([len(self.content) - 1, end - len(text), end])
+
     def _render_reads(self, count, diagnostic, reserved):
         output = OutputBuffer()
         reads = 0
@@ -231,7 +248,8 @@ class OutputBuffer:
         # that identity across insertion of optional reads, including two
         # independent observations with identical text.
         retained = {}
-        for slot in self._slots:
+        spans = self._readback[:self._readback_prefix]
+        for index, slot in enumerate(self._slots):
             if isinstance(slot, tuple):
                 # Merging text and fitting the final error can both edit the last block.
                 # Each trial must leave the original receipts and image captions intact.
@@ -240,36 +258,45 @@ class OutputBuffer:
                 output.append(copy, merge_text)
                 if not merge_text:
                     retained[id(copy)] = block
-                continue
-            if reads < count:
+            elif reads < count:
                 text = slot
                 if reads + 1 == count < self._read_count:
                     text += "\n" + self.READ_OMITTED
-                output.append({"type": "text", "text": text}, True)
-            elif reads == 0:
-                output.append({"type": "text", "text": self.READ_OMITTED}, True)
-            reads += 1
+                block = {"type": "text", "text": text}
+                output.append(block, True)
+                reads += 1
+            else:
+                if reads == 0:
+                    output.append({"type": "text", "text": self.READ_OMITTED}, True)
+                reads += 1
+                continue
+            if index in self._readback_slots:
+                start = len(output.content[-1]["text"]) - len(block["text"])
+                spans.append([len(output.content) - 1, start, start + self._readback_slots[index]])
         if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
             raise RuntimeError(self.LIMIT_ERROR)
-        return [
+        content = [
             retained.get(id(block), block) if block == retained.get(id(block)) else block
             for block in output.content
         ]
+        return content, spans
 
     def final_content(self, diagnostic=None, *, metadata=None):
         """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
         reserved = OutputReservation()
         if self._slots is not None:
-            content = self.fit_reads(diagnostic)
+            content = self.fit_reads(diagnostic, metadata=metadata)
             if content is not None:
                 return content
+        if metadata is not None and diagnostic is None and self._readback:
+            metadata["readback"] = self._readback
         if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
             self.reclaim_stdout_for_diagnostic(diagnostic, reserved)
             if metadata is not None and diagnostic is not None:
                 metadata["terminalDiagnostic"] = diagnostic
         return self.content.copy()
 
-    def fit_reads(self, diagnostic):
+    def fit_reads(self, diagnostic, *, metadata=None):
         if self._slots is None:
             return None
         reserved = OutputReservation()
@@ -286,7 +313,12 @@ class OutputBuffer:
             else:
                 low = count + 1
             count = (low + high) // 2
-        return best
+        if best is None:
+            return None
+        content, spans = best
+        if metadata is not None and diagnostic is None and spans:
+            metadata["readback"] = spans
+        return content
 
 
 def is_output(value):

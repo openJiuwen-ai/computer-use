@@ -1,0 +1,234 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Drive the panel protocol without a desktop, microphone or model account."""
+
+import asyncio
+import base64
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from computer_use_agent.cli import live
+from computer_use_agent.cli import realtime_ui as ui
+
+
+def start(kind="text", **fields):
+    return {"action": "start", "id": "a", "kind": kind, "text": "观察窗口", **fields}
+
+
+def test_type_and_stream(monkeypatch):
+    events = []
+
+    async def run(args, metrics, *, audio_chunks, on_text, on_status):
+        assert audio_chunks is None and not args.allow_global_input
+        assert args.task == "观察窗口" and args.mode == "observe" and args.app is None
+        on_status("ready")
+        on_status("thinking")
+        on_text("第")
+        on_text("一")
+        metrics.frame_sent()
+
+    monkeypatch.setattr(ui.realtime, "run_turn", run)
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start())
+        await bridge.job
+
+    asyncio.run(scenario())
+    assert [e["type"] for e in events] == ["ready", "thinking", "text", "text", "done"]
+    assert [e["text"] for e in events if e["type"] == "text"] == ["第", "一"]
+    assert all(e["id"] == "a" for e in events) and events[-1]["frames"] == 1
+
+
+def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
+    events = []
+
+    async def run(args, metrics, *, audio_chunks, on_text, on_status):
+        assert args.audio == "-" and args.task is None
+        assert (args.app, args.window, args.mode, args.allow_global_input) == ("Editor", "Report", "execute", True)
+        on_status("ready")
+        assert [chunk async for chunk in audio_chunks] == [b"ab", b"cd"]
+
+    monkeypatch.setattr(ui.realtime, "run_turn", run)
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start("voice", app="Editor", window="Report", execute=True, globalInput=True))
+        await asyncio.sleep(0)
+        await bridge.receive(start(id="duplicate"))
+        for label, data in [("old", b"xx"), ("a", b"ab"), ("a", b"cd")]:
+            await bridge.receive({"action": "audio", "id": label, "pcm": base64.b64encode(data).decode()})
+        await bridge.receive({"action": "finish", "id": "a"})
+        await bridge.receive({"action": "finish", "id": "a"})
+        await asyncio.wait_for(bridge.job, 2)
+
+    asyncio.run(scenario())
+    assert [e["type"] for e in events if e["id"] == "a"] == ["ready", "done"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_stop_before_or_during_action_joins_once(monkeypatch, running):
+    events = []
+
+    async def run(args, metrics, **kw):
+        metrics.tool_started()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            events.append({"type": "clean"})
+
+    monkeypatch.setattr(ui.realtime, "run_turn", run)
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start())
+        if running:
+            await asyncio.sleep(0)
+        await bridge.receive({"action": "cancel", "id": "stale"})
+        await bridge.receive({"action": "cancel", "id": "a"})
+        await bridge.close()
+
+    asyncio.run(scenario())
+    assert [e["type"] for e in events] == (["clean", "cancelled"] if running else ["cancelled"])
+    assert events[-1]["calls"] == int(running)
+
+
+def test_failure_does_not_expose_input_or_credentials(monkeypatch):
+    async def run(*args, **kwargs):
+        raise RuntimeError("sensitive workspace or task")
+
+    monkeypatch.setattr(ui.realtime, "run_turn", run)
+    events = []
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start())
+        await bridge.job
+
+    asyncio.run(scenario())
+    assert events[-1]["type"] == "error" and "sensitive" not in str(events)
+
+
+def test_only_explicit_mode_enables_dispatch():
+    args = ui.options(start(execute="true", globalInput=True))
+    assert args.mode == "observe" and not args.allow_global_input
+    with pytest.raises(ValueError):
+        ui.options(start(app="Editor"))
+
+
+def test_catalogue_only_lists_running_apps_and_unique_titles(monkeypatch):
+    import computer_use
+
+    instance = MagicMock()
+    monkeypatch.setattr(computer_use, "Computer", instance)
+    mock = instance.return_value.__enter__.return_value
+    mock.list_apps.return_value = [
+        SimpleNamespace(display_name="Editor", is_running=True),
+        SimpleNamespace(display_name="Closed", is_running=False),
+    ]
+    mock.list_windows.return_value = SimpleNamespace(
+        stop_reasons=(), windows=[SimpleNamespace(title=t) for t in ["Report", "Other", None, "Other", " "]]
+    )
+    assert ui.catalogue("") == ["Editor"]
+    assert ui.catalogue("Editor") == ["Report"]
+    mock.app.assert_not_called()
+    mock.read.assert_not_called()
+
+
+def test_finish_before_consumer_scheduled_keeps_audio(monkeypatch):
+    events = []
+
+    async def run(args, metrics, *, audio_chunks, **kwargs):
+        assert [chunk async for chunk in audio_chunks] == [b"ab"]
+
+    monkeypatch.setattr(ui.realtime, "run_turn", run)
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start("voice"))
+        await bridge.receive({"action": "audio", "id": "a", "pcm": "YWI="})
+        await bridge.receive({"action": "finish", "id": "a"})
+        await asyncio.wait_for(bridge.job, 2)
+
+    asyncio.run(scenario())
+    assert events[-1]["type"] == "done"
+
+
+def test_audio_backpressure_cancels_instead_of_dropping_chunks(monkeypatch):
+    events = []
+
+    async def blocked(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ui.realtime, "run_turn", blocked)
+
+    async def scenario():
+        bridge = ui.Stream(events.append)
+        await bridge.receive(start("voice"))
+        await asyncio.sleep(0)
+        for _ in range(61):
+            await bridge.receive({"action": "audio", "id": "a", "pcm": "YWI="})
+        assert bridge.job.cancelled()
+
+    asyncio.run(scenario())
+    assert len(events) == 1 and events[0]["type"] == "error" and "积压" in events[0]["text"]
+
+
+def test_native_process_isolated_from_provider_credentials(monkeypatch):
+    import json
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "test-workspace")
+    assert not {"DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(live.child_environment())
+    events = []
+
+    async def incoming():
+        yield b'{"type":"text","text":"ordinary mode"}\n'
+        yield b'{"action":"start"}'
+
+    asyncio.run(live.serve(incoming(), events.append))
+    assert [json.loads(e) for e in events] == [{"type": "config", "configured": True}]
+
+
+def test_explicit_realtime_mode_shares_the_launcher_but_never_loads_normal_settings(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    calls = []
+
+    @asynccontextmanager
+    async def channel(*, realtime):
+        calls.append(realtime)
+
+        async def incoming():
+            if False:
+                yield
+
+        yield incoming(), calls.append
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    monkeypatch.setattr(live, "settings_for", MagicMock(side_effect=AssertionError))
+    assert live.main(["--realtime"]) == 0
+    assert calls[0] is True and b'"config"' in calls[1]
+    for opt in (["--desktop"], ["--window", "X", "Y"], ["--case", "cars"], ["--text", "x"], ["--config", "other"]):
+        with pytest.raises(SystemExit):
+            live.main(["--realtime", *opt])
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["connecting through a SOCKS proxy requires python-socks", "python-socks is required to use a SOCKS proxy"],
+)
+def test_missing_proxy_support_identifies_dependency_without_leaking_details(detail):
+    message = ui.failure(ImportError(detail))
+    assert "python-socks" in message and "SOCKS" in message
+    assert "agent" not in message
+    other = ui.failure(ImportError("sensitive input"))
+    assert "sensitive" not in other and "python-socks" not in other
+
+
+@pytest.mark.parametrize("module,extra", [("websockets", "realtime"), ("mcp", "agent"), ("openjiuwen", "agent")])
+def test_panel_names_missing_extra(module, extra):
+    assert extra in ui.failure(ModuleNotFoundError(name=module))
