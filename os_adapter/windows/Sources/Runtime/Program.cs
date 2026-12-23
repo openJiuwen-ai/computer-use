@@ -50,6 +50,8 @@ namespace ComputerUse.Windows
                 return NativeWindowDiscovery.RunWorker();
             if (args.Length == 1 && args[0] == "--application-name-worker")
                 return NativeApplicationNames.RunWorker();
+            if (args.Length == 1 && args[0] == "--mcp-activity-banner")
+                return McpActivityBanner.Run();
             try
             {
                 bool owner = args.Length == 2 && args[0] == "--directed-input-owner";

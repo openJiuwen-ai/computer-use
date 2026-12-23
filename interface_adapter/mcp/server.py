@@ -27,6 +27,7 @@ from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
 from .session import ExecutionSession, unsent_script
+from .windows_banner import DEFAULT_AGENT_DISPLAY_NAME, WindowsExecutionBanner
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -54,11 +55,12 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, input_mode="default"):
+    def __init__(self, *, allow_global_input=True, input_mode="default", agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
         self.input_mode = input_mode
+        self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
         description = input_description(input_mode)
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
@@ -211,6 +213,7 @@ class ComputerUseServer:
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
                 allow_global_input=self.allow_global_input, input_mode=self.input_mode,
+                banner=self._banner,
             )
             self.session.preview_stream = self.preview
         return self.session
@@ -225,6 +228,8 @@ class ComputerUseServer:
             if self.session is not None:
                 await self.session.close()
         finally:
+            if self._banner is not None:
+                await self._banner.close()
             await self.preview.close()
 
     async def run(self):
@@ -241,8 +246,10 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True, input_mode="default"):
-    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode)
+async def main(*, allow_global_input=True, input_mode="default", agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
+    host = ComputerUseServer(
+        allow_global_input=allow_global_input, input_mode=input_mode, agent_display_name=agent_display_name
+    )
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -266,8 +273,10 @@ def cli(argv=None):
     )
     parser.add_argument("--input-mode", choices=("default", "foreground"), default="default",
                         help="Use the foreground mouse and keyboard for macOS and Windows app input.")
-    # Existing MCP launch configurations may still pass the retired display name.
-    parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--agent-display-name", default=DEFAULT_AGENT_DISPLAY_NAME,
+        help="Name shown in the Windows activity banner (default: %(default)s)",
+    )
     isolated = parser.add_argument_group("isolated desktop")
     isolated.add_argument(
         "--desktop", choices=("main", "isolated"), default="main",
@@ -321,7 +330,10 @@ def cli(argv=None):
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input, input_mode=args.input_mode))
+    asyncio.run(main(
+        allow_global_input=args.allow_global_input, input_mode=args.input_mode,
+        agent_display_name=args.agent_display_name,
+    ))
 
 
 if __name__ == "__main__":

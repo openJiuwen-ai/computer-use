@@ -13,7 +13,7 @@ from computer_use_mcp import server
 from computer_use_mcp.session import ExecutionSession
 
 
-def test_windows_tool_call_does_not_launch_a_desktop_banner(monkeypatch, tmp_path):
+def test_windows_tool_call_launches_a_desktop_banner(monkeypatch, tmp_path):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
     monkeypatch.setattr(server, "sys", SimpleNamespace(platform="win32"))
     if not hasattr(subprocess, "CREATE_NO_WINDOW"):
@@ -42,7 +42,7 @@ def test_windows_tool_call_does_not_launch_a_desktop_banner(monkeypatch, tmp_pat
             assert not (await session.reset()).get("isError")
         finally:
             await host.close()
-        assert not banners
+        assert banners
 
     asyncio.run(verify())
 
