@@ -1131,7 +1131,14 @@ class Runtime:
         block = {"type": "image", "mimeType": "image/png", "data": data, "_meta": {"computer-use": metadata}}
         if run is None or not run["active"]:
             return
-        if not run["output"].admits(text, block, reserved=reserved):
+        fits = run["output"].admits(text, block, reserved=reserved)
+        if not fits and caption.facts.get("kind") == "window" and caption.hints.points:
+            # The image metadata retains the full reminder. Keep the exact
+            # window point commands and capture facts in the inline caption.
+            caption = replace(caption, facts={**caption.facts, "omitWindowReminder": True})
+            text["text"] = f"Image {identifier}\n{caption.render()}"
+            fits = run["output"].admits(text, block, reserved=reserved)
+        if not fits:
             if not OutputBuffer().admits(text, block):
                 raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} This image does not fit in a single MCP response.")
             self.defer_image(run, prepared, reserved)

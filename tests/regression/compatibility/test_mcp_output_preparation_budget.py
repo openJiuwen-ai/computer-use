@@ -314,6 +314,8 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("captured_observation_1.read_details()", text)
         self.assertIn("Window title: " + "表" * 140, text)
         (frame,) = [block for block in result["content"] if block["type"] == "image"]
+        self.assertIn("computer.app('editor').point((x, y))", text)
+        self.assertIn("Never pass window pixels to computer.point.", frame["_meta"]["computer-use"]["caption"])
         self.assertEqual(base64.b64decode(frame["data"]), prepare_image(self.png).png)
         self.assertEqual(self.tree_acks, [])
         self.assertEqual(self.image_acks, [self.png])
