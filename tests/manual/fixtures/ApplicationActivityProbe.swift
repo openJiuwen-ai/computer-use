@@ -20,7 +20,7 @@ final class ActivityWindow: NSWindow {
     var presses = [[String: Any]]()
     override func accessibilityTitleUIElement() -> Any? { commandTitle ?? super.accessibilityTitleUIElement() }
     override func sendEvent(_ event: NSEvent) {
-        if (titleCommand || activityButton) && event.type == .leftMouseDown {
+        if (titleCommand || activityButton || nonKeyWindow) && event.type == .leftMouseDown {
             presses.append(["point": [event.locationInWindow.x, event.locationInWindow.y],
                             "active": NSApp.isActive, "key": isKeyWindow])
         }
@@ -237,7 +237,7 @@ let sampling = Timer(timeInterval: 0.025, repeats: true) { _ in
         state["windowDown"] = window.presses
         state["titleCommands"] = actions.events.filter { $0 == "button" }.count
     }
-    if activityButton {
+    if activityButton || nonKeyWindow {
         state["activityButtonPoint"] = activityButtonPoint
         state["windowDown"] = window.presses
         state["notifications"] = activityNotifications

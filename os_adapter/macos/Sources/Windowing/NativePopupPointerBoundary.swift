@@ -28,12 +28,14 @@ import ApplicationServices
 }
 
 extension NativeClickContract {
+    var usesPopupScope: Bool { popupPointer != nil || qtComboChoice != nil }
+
     /// Check the retained offer's immutable shape once. Each packet then samples
     /// the original live popup, its owner and the point through that same route.
     @MainActor func popupScope(
         _ command: NativeUnitCommand, resolved: ResolvedNativeTarget, intent: NativeIntent, scopes: any NativeScopeAccess
     ) throws -> (@MainActor () throws -> [String])? {
-        guard popupPointer != nil || qtComboChoice != nil else { return nil }
+        guard usesPopupScope else { return nil }
         let contract = resolved.contract, binding = resolved.binding
         guard case .pointer(.click) = contract.unit, contract.actuator == nil, contract.receiver == nil,
             delivery == .windowDirected, !command.foreground

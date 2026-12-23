@@ -91,6 +91,8 @@ namespace ComputerUse.Windows
         internal static extern IntPtr GetAncestor(IntPtr h, uint flags);
         [DllImport("user32.dll")]
         internal static extern IntPtr GetWindow(IntPtr h, uint command);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
         internal static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
         [DllImport("user32.dll")]
@@ -130,6 +132,9 @@ namespace ComputerUse.Windows
         [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
         static extern uint SendInputRaw(uint count, INPUT[] inputs, int size);
         static long lastVisualInput;
+        // Count only events actually accepted by the OS from this driver. A
+        // concurrent typist's keys are never inspected or attributed to us.
+        internal static long GlobalEvents;
         internal static void NoteVisualInput()
         {
             Interlocked.Exchange(ref lastVisualInput, (long)Math.Ceiling(Wire.Now));
@@ -138,9 +143,18 @@ namespace ComputerUse.Windows
         internal static uint SendInput(uint count, INPUT[] inputs, int size, bool globalInputAllowed)
         {
             NativeGlobalInput.Require(globalInputAllowed);
+            SetLastError(0);
             uint sent = SendInputRaw(count, inputs, size);
+            if (sent != count)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 0) NativeSystemInput.LastError = error;
+            }
             if (sent > 0)
+            {
+                Interlocked.Add(ref GlobalEvents, sent);
                 NoteVisualInput();
+            }
             return sent;
         }
 
@@ -186,6 +200,13 @@ namespace ComputerUse.Windows
         internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")]
         internal static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern uint GetDpiForWindow(IntPtr h);
+        internal static int WindowDpi(IntPtr handle)
+        {
+            try { return (int)GetDpiForWindow(handle); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
         [DllImport("dwmapi.dll")]
         internal static extern int DwmGetWindowAttribute(IntPtr h, uint attr, out int value, int size);
         [DllImport("user32.dll")]
@@ -196,6 +217,16 @@ namespace ComputerUse.Windows
         static readonly Dictionary<IntPtr, long> generations = new Dictionary<IntPtr, long>();
         internal static volatile bool GenerationTrackingAvailable;
         static EventProc destroy;
+        static volatile NativeWindowEvents windowEvents;
+        internal static void RequireWindowEvents(uint pid, long started)
+        {
+            if (GenerationTrackingAvailable) return;
+            var current = windowEvents;
+            if (current == null || !current.Observe(pid, started))
+                throw new Failure("observation_incomplete",
+                    "Cannot retain this window identity. Desktop destroy and create events and the original " +
+                    "process's window event subscription are unavailable. A matching HWND alone is inconclusive.");
+        }
         internal static void InitializeDpiAwareness()
         {
             try
@@ -208,7 +239,7 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal static void Initialize()
+        internal static void Initialize(bool trackWindowKeyboard = true, bool trackCapture = false)
         {
             InitializeDpiAwareness();
             var ready = new ManualResetEvent(false);
@@ -226,7 +257,15 @@ namespace ComputerUse.Windows
                                         };
                                         var subscription =
                                             SetWinEventHook(0x8001, 0x8001, IntPtr.Zero, destroy, 0, 0, 0);
+                                        // Reuse also requires a new CREATE. IsWindow still detects a
+                                        // closed address even in the absence of DESTROY notifications.
+                                        if (subscription == IntPtr.Zero)
+                                            subscription = SetWinEventHook(0x8000, 0x8000, IntPtr.Zero, destroy, 0, 0, 0);
+                                        if (subscription == IntPtr.Zero)
+                                            windowEvents = new NativeWindowEvents(destroy);
                                         GenerationTrackingAvailable = subscription != IntPtr.Zero;
+                                        using (trackWindowKeyboard ? NativeWindowKeyboardFocus.Observe() : null)
+                                        using (NativeDesktopEvents.Observe(!trackWindowKeyboard, trackCapture))
                                         using (var availability = NativeDesktopState.Observe())
                                         {
                                             ready.Set();
@@ -237,6 +276,9 @@ namespace ComputerUse.Windows
                                             finally
                                             {
                                                 GenerationTrackingAvailable = false;
+                                                var scoped = windowEvents;
+                                                windowEvents = null;
+                                                if (scoped != null) scoped.Dispose();
                                                 if (subscription != IntPtr.Zero)
                                                     UnhookWinEvent(subscription);
                                             }
@@ -360,6 +402,31 @@ namespace ComputerUse.Windows
             var b = new StringBuilder(256);
             GetClassName(h, b, b.Capacity);
             return b.ToString();
+        }
+
+        const string RendererHost = "Chrome_RenderWidgetHostHWND", DocumentFrame = "Chrome_WidgetWin_1";
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+        internal static bool DetachedDocumentFrame(IntPtr handle)
+        {
+            return GetForegroundWindow() != handle && Class(handle) == DocumentFrame && !IsIconic(handle) &&
+                   FindWindowEx(handle, IntPtr.Zero, RendererHost, null) == IntPtr.Zero;
+        }
+
+        // These HWNDs can be inactive proxies for a separate document.
+        // The outer frame can acknowledge a character without forwarding
+        // it and can activate on a raw DOWN after a foreground click.
+        internal static bool BackgroundDocumentSource(IntPtr handle)
+        {
+            if (GetAncestor(handle, 2) == GetForegroundWindow()) return false;
+            var name = Class(handle);
+            return name == RendererHost || name == DocumentFrame;
+        }
+
+        internal static bool WpfSource(IntPtr handle)
+        {
+            return Class(handle).StartsWith("HwndWrapper[", StringComparison.Ordinal);
         }
 
         internal static Rectangle Bounds(IntPtr h)

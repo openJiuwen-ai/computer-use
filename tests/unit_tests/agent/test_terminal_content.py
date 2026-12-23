@@ -37,3 +37,39 @@ def test_mixed_and_missing_content_do_not_raise():
 def test_empty_string_content_is_not_reported_as_text():
     assert content_blocks({"content": ""}) == []
     assert content_text({"content": ""}) == ""
+
+
+def test_read_failure_does_not_inherit_input_uncertainty_from_a_visible_label():
+    from unittest.mock import Mock
+
+    from computer_use_agent.cli.terminal import Terminal
+
+    result = {
+        "isError": True,
+        "content": [
+            {"type": "text", "text": "Tree: full\nEffect: possible"},
+            {"type": "text", "text": "ComputerUseError: unreadable\nEffect: none"},
+        ],
+        "_meta": {"computer-use": {"progress": {"receiptCount": 0, "failure": {"effect": "none"}}}},
+    }
+    terminal = Terminal(console=Mock())
+    terminal.line = Mock()
+    terminal.event("tool_result", {"result": result})
+    assert "执行返回错误" in terminal.line.call_args_list[0].args[0]
+    result["_meta"]["computer-use"]["progress"]["dispatchCount"] = 1
+    terminal.line.reset_mock()
+    terminal.event("tool_result", {"result": result})
+    assert "执行返回未确认" in terminal.line.call_args_list[0].args[0]
+
+
+def test_mixed_blocks_remain_displayable_on_failure():
+    from unittest.mock import Mock
+
+    from computer_use_agent.cli.terminal import Terminal
+
+    terminal = Terminal(console=Mock())
+    terminal.line = Mock()
+    terminal.event("tool_result", {"result": {
+        "isError": True, "content": ["non-block", {"type": "image"}, {"type": "text", "text": "Failed"}],
+    }})
+    assert any(line.args[0] == "Failed" for line in terminal.line.call_args_list)

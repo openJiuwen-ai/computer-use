@@ -6,6 +6,47 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class NativePresentedMenuKeyTests: XCTestCase {
+    func testExplicitPopupListOwnsNavigationWhenTheParentRetainsKeyboardFocus() throws {
+        let pid: pid_t = 901
+        let window = AXUIElementCreateApplication(910), parent = AXUIElementCreateApplication(911)
+        let list = AXUIElementCreateApplication(912)
+        let frame = CGRect(x: 20, y: 40, width: 160, height: 300)
+        let lifetime = NativeProcessIdentity(pid: pid, parent: 1, seconds: 10, microseconds: 2, executable: "/fixture")
+        var row: [String: Any] = [kCGWindowNumber as String: 18, kCGWindowOwnerPID as String: pid,
+            kCGWindowLayer as String: CGWindowLevelForKey(.popUpMenuWindow),
+            kCGWindowBounds as String: frame.dictionaryRepresentation]
+        var query = NativeMenuSurfaces.Query()
+        query.configure = { _ in }
+        query.hit = { _, _ in list }
+        query.nativeID = { CFEqual($0, parent) ? 17 : 18 }
+        query.children = { CFEqual($0, window) ? [list] : [] }
+        query.role = { CFEqual($0, list) ? kAXListRole : kAXWindowRole }
+        query.frame = { _, _ in frame }
+        func sample(_ target: AXUIElement?) -> NativePresentedMenu.Proof? {
+            NativePresentedMenu.current(pid: pid, addressedWindow: target,
+                                        rows: { [row] }, query: query, process: { _ in lifetime })
+        }
+        XCTAssertNil(sample(nil))
+        XCTAssertNil(sample(parent))
+        let proof = try XCTUnwrap(sample(window))
+        XCTAssertEqual(proof.popup, 18)
+        XCTAssertTrue(CFEqual(proof.menu, list))
+        for key in ["Escape", "Down", "Up", "Return"] {
+            XCTAssertEqual(NativePresentedMenuKey.destination(for: .key, key: key, in: proof, window: window,
+                element: nil, documentCommand: true), .popup(proof))
+        }
+        XCTAssertEqual(NativePresentedMenuKey.destination(for: .key, key: "Command+A", in: proof, window: window,
+            element: nil, documentCommand: true), .ordinary)
+        query.children = { _ in [] }
+        XCTAssertNil(sample(window))
+        query.children = { _ in [list] }
+        row[kCGWindowNumber as String] = 19
+        XCTAssertNil(sample(window))
+        row[kCGWindowNumber as String] = 18
+        row[kCGWindowLayer as String] = 0
+        XCTAssertNil(sample(window))
+    }
+
     func testOnlyLiveWindowAttachedPopupCanOwnItsKeyPair() throws {
         let pid: pid_t = 901
         let doc = AXUIElementCreateApplication(910), sibling = AXUIElementCreateApplication(911)

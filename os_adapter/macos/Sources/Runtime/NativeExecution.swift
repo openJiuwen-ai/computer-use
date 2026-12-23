@@ -69,6 +69,9 @@ import ApplicationServices
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
+        // A click may be unwinding its own helper independently of the
+        // in-flight read. Do not exit until that cancellation has settled.
+        for task in retained.values.compactMap(\.observedReturnTask) { await task.value }
         await drags.finish(reason: .connectionClosed)
         discardForegroundContinuation()
         state.pointer.stop()
@@ -100,7 +103,9 @@ import ApplicationServices
             scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
             objects: state.applications, accessibilityActivation: state.accessibilityActivation,
             sharing: state.sharing, contracts: self, drags: drags, recordEffect: state.recordEffect,
-            windowReads: state.applications.chromiumWindowReads)
+            windowReads: state.applications.chromiumWindowReads,
+            observeField: state.appObserver.observeField,
+            waitAfterLatestChange: state.appObserver.waitAfterLatestChange)
     }
     var launchAccess: NativeLaunchAccess {
         NativeLaunchAccess(

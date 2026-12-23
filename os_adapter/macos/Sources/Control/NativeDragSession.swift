@@ -15,6 +15,14 @@ import Foundation
 
         static let global = Scope(session: nil, instance: nil, rootWindow: nil, surface: nil)
         var isGlobal: Bool { instance == nil }
+
+        @MainActor func waitForTracking(
+            waitPrecisely: @MainActor (Int) async throws -> Void = { try await NativeDirectedInputDelay.wait($0) }
+        ) async throws {
+            if isGlobal { try await Task.sleep(for: .milliseconds(12)) }
+            else { try await waitPrecisely(12) }
+        }
+
         var target: [String: Any]? {
             guard !isGlobal else { return nil }
             return ["session": session!, "instance": instance!, "rootWindow": rootWindow!, "surface": surface!,
@@ -71,6 +79,8 @@ import Foundation
         let source: CGEventSource
         let group = Int64.random(in: 1...Int64(Int16.max))
         let releaseDesktop: () -> Void
+        var finishPreparation: (@MainActor () async -> Bool)?
+        var checkFileDrag: ((CGPoint) throws -> Void)?
         let post: (CGEvent) -> Void
         let onEnded: (CGPoint) -> Void
         let validateOwner: () throws -> Void
@@ -78,7 +88,7 @@ import Foundation
         let windowID: UInt32?
         let releaseEvent: ((CGEvent, () -> Void) -> Bool)?
         var point: CGPoint
-        let origin: CGPoint
+        var origin: CGPoint
         var closing = false
         let pair: NativeDragPair
 
@@ -120,12 +130,17 @@ import Foundation
     }
 
     private var held: Held?
-    private var lastEnded: (id: String, scope: Scope, pair: NativeDragPair)?
+    private var lastEnded: (id: String, scope: Scope, pair: NativeDragPair, cleanupConfirmed: Bool)?
     private var lastEndedID: String? { lastEnded?.id }
     private var ending: Task<Void, Never>?
     private let now: () -> TimeInterval
 
     init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
+
+    func cleanupUnconfirmed(for id: String) -> Bool {
+        guard let lastEnded, lastEnded.id == id else { return false }
+        return !lastEnded.cleanupConfirmed
+    }
 
     /// No operation, permission check, expiry transition or input is performed.
     /// A previous completed gesture remains queryable until another one ends.
@@ -156,7 +171,9 @@ import Foundation
         expire()
         guard writable else { return false }
         let staged = ["drag_begin", "drag_move", "drag_end"].contains(kind)
-        let request = staged ? try Request(kind: kind, parameters: parameters, permitsElement: !globalInput) : nil
+        var fields = parameters
+        let bound = globalInput && kind == "drag_begin" && fields.removeValue(forKey: "windowPoint") != nil
+        let request = staged ? try Request(kind: kind, parameters: fields, permitsElement: !globalInput || bound) : nil
         let scope = staged ? try Scope(globalInput: globalInput, target: target) : nil
         if let held {
             guard let request, request.id == held.id, scope == held.scope,
@@ -179,7 +196,11 @@ import Foundation
                scope: Scope = .global, validateOwner: @escaping () throws -> Void = {},
                makeEvent: ((CGEventType, CGPoint, CGEventSource) throws -> CGEvent)? = nil,
                windowID: UInt32? = nil, releaseEvent: ((CGEvent, () -> Void) -> Bool)? = nil,
-               deadlineRelease: (@Sendable (CGEvent) -> Bool)? = nil) async throws {
+               deadlineRelease: (@Sendable (CGEvent) -> Bool)? = nil,
+               prepareDirectedHover: (() throws -> Void) throws -> Void = { try $0() },
+               resolvePress: (() throws -> CGPoint)? = nil,
+               checkFileDrag: ((CGPoint) throws -> Void)? = nil,
+               finishPreparation: (@MainActor () async -> Bool)? = nil) async throws {
         _ = try admit(kind: "drag_begin", parameters: parameters, globalInput: scope.isGlobal, writable: true,
                       target: scope.target)
         let request = try Request(kind: "drag_begin", parameters: parameters)
@@ -196,13 +217,33 @@ import Foundation
         let tracking = try value.event(.leftMouseDragged, at: value.point)
         try check()
         releaseDesktop = try takeDesktop()
+        value.finishPreparation = finishPreparation
+        value.checkFileDrag = checkFileDrag
         held = value
         do {
-            try onDispatch()
-            try value.pair.send(move, post: post)
-            onPosted()
+            if scope.isGlobal {
+                // The explicit desktop move is already part of the requested input.
+                try onDispatch()
+                try value.pair.send(move, post: post)
+                onPosted()
+            } else {
+                // A directed hover can invalidate the target before a press.
+                try prepareDirectedHover { try value.pair.send(move, post: post) }
+            }
             try await Task.sleep(for: .milliseconds(15))
             try checkHeld(value, check: check)
+            // AppKit may reposition the same addressed window in response to
+            // the hover. Rebase the original packet group before its sole
+            // down. Once held, tracking and release follow screen motion.
+            if !scope.isGlobal, let updated = try resolvePress?() {
+                value.point = updated
+                value.origin = updated
+                down.location = updated
+                up.location = updated
+                tracking.location = updated
+            }
+            try value.checkFileDrag?(value.point)
+            if !scope.isGlobal { try onDispatch() }
             value.deadline = now() + value.timeout
             try value.pair.press(down, release: up, timeout: value.timeout, post: post) { [weak self, weak value] in
                 Task { @MainActor in
@@ -211,8 +252,9 @@ import Foundation
                 }
             }
             onPosted()
-            try await Task.sleep(for: .milliseconds(12))
+            try await scope.waitForTracking()
             try checkHeld(value, check: check)
+            try value.checkFileDrag?(value.point)
             try value.pair.send(tracking, post: post)
             onPosted()
         } catch {
@@ -254,10 +296,13 @@ import Foundation
                 previous = point
             }
             try checkHeld(value, check: check)
-            try onDispatch()
-            for (event, point) in events {
-                try await Task.sleep(for: .milliseconds(12))
+            for (index, (event, point)) in events.enumerated() {
+                try await scope.waitForTracking()
                 try checkHeld(value, check: check)
+                // A wait can end in cancellation or a changed receiver before
+                // any motion. An owned cleanup release is not a move.
+                try value.checkFileDrag?(point)
+                if index == 0 { try onDispatch() }
                 try value.pair.send(event, post: value.post)
                 value.point = point
                 onPosted()
@@ -324,10 +369,11 @@ import Foundation
         }
         value.onEnded(value.point)
         ending = Task { @MainActor [weak self] in
-            await value.pair.settle()
+            await value.pair.settle(directed: !value.scope.isGlobal)
+            let confirmed = await value.finishPreparation?() ?? true
             value.releaseDesktop()
             guard let self, self.held === value else { return }
-            self.lastEnded = (value.id, value.scope, value.pair)
+            self.lastEnded = (value.id, value.scope, value.pair, confirmed)
             self.held = nil
             self.ending = nil
         }

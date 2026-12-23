@@ -179,8 +179,8 @@ import ApplicationServices
     }
 
     static func find(_ root: AXUIElement, at point: CGPoint, presenter: pid_t, using reads: Reads,
-                     scrollViewports: Bool = false) throws -> [Hit] {
-        let role = try reads.value(root, kAXRoleAttribute) as? String
+                     scrollViewports: Bool = false, rootRole: String? = nil) throws -> [Hit] {
+        let role = try rootRole ?? (reads.value(root, kAXRoleAttribute) as? String)
         let sheet = role == kAXSheetRole
         if role != kAXWindowRole && !sheet {
             guard role == kAXGroupRole, try reads.value(root, kAXSubroleAttribute) as? String == "AXHostingView"

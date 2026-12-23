@@ -24,6 +24,7 @@ const ROLE_DETAILS: &[(&str, &str)] = &[
     ("AXCloseButton", "close"),
     ("AXMinimizeButton", "minimize"),
     ("AXZoomButton", "zoom"),
+    ("AXSortButton", "sort"),
     ("AXFullScreenButton", "fullscreen"),
     ("AXSearchField", "search"),
     ("AXSwitch", "switch"),
@@ -134,6 +135,45 @@ pub(crate) fn hover_action_in_details(action: &Value) -> bool {
         && action.get("shortcuts").is_none_or(|shortcuts| shortcuts.as_seq() == Some(&[]))
 }
 
+/// NativeAction.resolveExplicit accepts a unique description after exact
+/// name lookup. Only the AppKit envelope with no target and no selector
+/// can be recovered verbatim from the printed string. Use the *original*
+/// catalogue: projected actions can lack an unseen name collision.
+pub(crate) fn empty_action_envelope(name: &str, label: &str) -> bool {
+    name.strip_prefix("Name:").and_then(|s| s.strip_suffix("\nTarget:0x0\nSelector:(null)")) == Some(label)
+}
+
+// Swift compares canonically equivalent strings as equal. The SDK can
+// safely offer a short description only when the whole catalogue has
+// unambiguous spellings. Otherwise show the original name as well.
+fn unambiguous_spelling(text: &str) -> bool {
+    use crate::unicode_tables::ALIAS_STARTERS;
+    text.chars().all(|ch| {
+        if ch.is_ascii() { return !ch.is_ascii_control(); }
+        let code = ch as u32;
+        let index = ALIAS_STARTERS.partition_point(|(_, end)| *end < code);
+        ALIAS_STARTERS.get(index).is_some_and(|(start, _)| *start <= code)
+    })
+}
+
+pub(super) fn described_commands(items: &[Value]) -> bool {
+    if items.len() > 128 || !items.iter().any(|a| a.get("name").and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("Name:"))) { return false; }
+    let mut descriptions = std::collections::HashSet::new();
+    for item in items {
+        let Some(label) = item.get("description").and_then(Value::as_str) else { return false; };
+        if label.is_empty() || label.trim() != label || !unambiguous_spelling(label)
+            || !descriptions.insert(label) { return false; }
+    }
+    let mut names = HashSet::new();
+    items.iter().all(|item| item.get("name").and_then(Value::as_str).is_some_and(|name| {
+        // The resolver deduplicates native names before checking aliases.
+        // Validate every component, including multiline names.
+        !name.is_empty() && name.split('\n').all(unambiguous_spelling)
+            && names.insert(name) && !descriptions.contains(name)
+    }))
+}
+
 const ROLES: &str = "application window dialog alert sheet popover group split_group scroll_area toolbar separator button toggle_button checkbox radio_button switch menu_button popup_button combo_box text_field text_area slider spinner scrollbar progress_indicator static_text heading image link document web_area list list_item tree tree_item row column cell table grid row_header column_header tab_group tab menu_bar menu_bar_item menu menu_item unknown header_item value_indicator browser ruler handle color_well date_field time_field disclosure_triangle grow_area dock_item increment_arrow decrement_arrow increment_page decrement_page";
 
 /// Some providers encode these two binary attributes as CFNumber. The raw
@@ -208,9 +248,7 @@ pub(super) fn fields(node: &mut Builder<'_>) {
     }
     for provider in node.row.get("requestedFields").and_then(Value::as_seq).into_iter().flatten() {
         let Some(name) = provider.as_str() else { continue };
-        if node.properties.iter().any(|(ordinal, property)| !property.arguments.is_empty()
-            && property.key.as_str().is_some_and(|key| format!("{}::{key}#{ordinal}", property.key_namespace) == name))
-        { continue; }
+        if node.has_method(name) { continue; }
         if name == "AXRole" {
             node.paths.entry(name.to_owned()).or_insert_with(|| path(&["role"]));
             continue;
@@ -218,12 +256,13 @@ pub(super) fn fields(node: &mut Builder<'_>) {
         if name == "AXPID" { continue; }
         let value = node.values.get(name);
         if let Some(field) = lookup(TEXT_FIELDS, name) {
-            node.paths.insert(name.to_owned(), path(&[field]));
-            if let Some(value) = value { node.put(name, &[field], value.clone(), is_text); }
+            if let Some(value) = value {
+                node.put(name, &[field], value.clone(), is_text);
+            } else {
+                node.paths.insert(name.to_owned(), path(&[field]));
+            }
         } else if let Some((group, field)) = destination(node, name) {
             let keys = [group, field];
-            let at = path(&keys);
-            node.paths.insert(name.to_owned(), at.clone());
             if let Some(value) = value {
                 match group {
                     "states" if matches!(name, "AXEnabled" | "AXSelected") => {
@@ -233,7 +272,12 @@ pub(super) fn fields(node: &mut Builder<'_>) {
                     "states" => node.put(name, &keys, value.clone(), is_bool),
                     "structure" => node.put(name, &keys, value.clone(), nonnegative),
                     _ if field == "description" => node.put(name, &keys, value.clone(), is_text),
-                    _ => if let Some(converted) = node.extra(value, &at) {
+                    _ => {
+                        let at = path(&keys);
+                        let Some(converted) = node.extra(value, &at) else {
+                            node.paths.insert(name.to_owned(), at);
+                            continue;
+                        };
                         let valid = field != "allowed_values" || converted.allowed_values();
                         let expected: fn(&Value) -> bool = match (field, valid) {
                             ("allowed_values", true) => any,
@@ -244,6 +288,8 @@ pub(super) fn fields(node: &mut Builder<'_>) {
                         node.put_with_typed_origin(name, &keys, converted.into_value(), expected, typed);
                     },
                 }
+            } else {
+                node.paths.insert(name.to_owned(), path(&keys));
             }
         } else if let Some(key) = lookup(SUPPLEMENTS, name) {
             if let Some(value) = value { node.supplement(name, value, Some(key), false); }
@@ -266,7 +312,9 @@ fn special(node: &mut Builder<'_>, name: &str, value: &Value) -> bool {
                 set(&mut node.data, "role", text("dialog"));
                 node.role = Some("dialog".to_owned());
             }
-            if let Some(role) = lookup(ROLE_DETAILS, value) {
+            if value == "AXApplicationStatus" && node.role.as_deref() == Some("group") {
+                node.put(name, &["role_detail"], text("status"), any);
+            } else if let Some(role) = lookup(ROLE_DETAILS, value) {
                 node.put(name, &["role_detail"], text(role), any);
                 if value == "AXSecureTextField" {
                     node.put(name, &["states", "protected"], Value::Bool(true), any);
@@ -294,7 +342,10 @@ fn special(node: &mut Builder<'_>, name: &str, value: &Value) -> bool {
                 {
                     set(node.text_info(), "content_field", Value::Seq(path(&["control_value", "value"])));
                 }
-                if matches!(node.role.as_deref(), Some("checkbox" | "radio_button" | "switch" | "toggle_button")) {
+                let switch = node.role.as_deref() == Some("button")
+                    && node.values.get("AXSubrole").and_then(Value::as_str) == Some("AXSwitch")
+                    && node.row.get("fieldStatus").and_then(|fields| fields.get("AXSubrole")).is_none();
+                if switch || matches!(node.role.as_deref(), Some("checkbox" | "radio_button" | "switch" | "toggle_button")) {
                     let toggle = match &converted {
                         Value::Bool(false) | Value::Int(0) => Some("off"),
                         Value::Bool(true) | Value::Int(1) => Some("on"),
@@ -383,7 +434,7 @@ pub(super) fn status(node: &mut Builder<'_>, provider: &str, status: &Value) {
                 && delivered.is_none_or(|delivered| integer(total).is_none_or(|total| delivered <= total));
             if valid {
                 let mut reference = map([
-                    ("token", text(token)), ("kind", text("text")), ("consistency", text("captured")),
+                    ("token", Value::Text(token.clone())), ("kind", text("text")), ("consistency", text("captured")),
                     ("unit", text("utf16_code_unit")),
                 ]);
                 if !matches!(total, Value::Null) { set(&mut reference, "total", total.clone()); }
@@ -398,8 +449,14 @@ pub(super) fn status(node: &mut Builder<'_>, provider: &str, status: &Value) {
         Some(value) if !matches!(value, Value::Null) => node.gap(&at, "error", Some("Text continuation token is invalid.")),
         _ => (),
     }
-    node.issue(&at, status.get("state").and_then(Value::as_str).unwrap_or("error"),
-        status.get("detail").cloned(), continuation, Vec::new());
+    let state = status.get("state").and_then(Value::as_str).unwrap_or("error");
+    node.issue(&at, state, status.get("detail").cloned(), continuation, Vec::new());
+    // AXValue can also populate numeric_value last. Its coverage still applies to the checkmark.
+    if provider == "AXValue" && at.first().and_then(Value::as_str) == Some("numeric_value")
+        && node.field_sources.get("states.checked").and_then(Value::as_str) == Some(provider)
+    {
+        node.issue(&path(&["states", "checked"]), state, status.get("detail").cloned(), None, Vec::new());
+    }
     for key in ["rawResult", "wrappedNativeValue"] {
         if let Some(value) = status.get(key) {
             let diagnostic = key == "wrappedNativeValue" && node.values.get(provider).is_none()
@@ -418,7 +475,11 @@ pub(super) fn declared_actions(node: &mut Builder<'_>, kinds: &[(&str, &str)]) {
     for (index, raw) in items.iter().enumerate() {
         let Some(name) = raw.get("name").and_then(Value::as_str) else { continue };
         let kind = lookup(kinds, name).unwrap_or("custom");
-        let mut action = map([("kind", text(kind)), ("key", text(name)), ("label", text(name))]);
+        let key = if node.mobile.is_some() { "reported_key" } else { "key" };
+        let mut action = map([("kind", text(kind)), (key, text(name)), ("label", text(name))]);
+        if node.mobile.is_some() {
+            super::provider::mobile::report_action(node, raw, index, &mut action);
+        }
         let at = vec![text("actions"), Value::Int(index as i64), text("description")];
         if let Some(description) = raw.get("description").filter(|value| !matches!(value, Value::Null)) {
             if is_text(description) { set(&mut action, "description", description.clone()); }
@@ -451,8 +512,52 @@ pub(super) fn declared_actions(node: &mut Builder<'_>, kinds: &[(&str, &str)]) {
     }
 }
 
+/// A context-menu getter alone cannot establish an expandable control.
+/// Some providers return false for nearly every AXExpanded query, even
+/// on static text. Retain the raw state and require positive catalogue
+/// evidence before treating this one menu-only inference as diagnostic.
+fn unlisted_menu_default(node: &Builder<'_>) -> bool {
+    if node.values.get("AXExpanded") != Some(&Value::Bool(false))
+        || matches!(node.role.as_deref(), Some("row" | "tree_item" | "disclosure_triangle" | "combo_box"
+            | "menu_button" | "popup_button" | "menu" | "menu_item" | "menu_bar_item"))
+        || node.values.get("AXHasPopup") == Some(&Value::Bool(true))
+        || node.values.get("AXDisclosing") == Some(&Value::Bool(true))
+        || !node.actions.iter().any(|a| a.get("kind").and_then(Value::as_str) == Some("show_menu"))
+    {
+        return false;
+    }
+    unlisted(node, &["AXExpanded", "AXDisclosing"])
+}
+
+fn unlisted(node: &Builder<'_>, keys: &[&str]) -> bool {
+    let mut catalogues = node.properties.iter().filter(|(_, property)| {
+        property.key_namespace == "toolkit" && property.key.as_str() == Some("attribute_names")
+    });
+    let Some((ordinal, _)) = catalogues.next() else { return false };
+    let key = format!("toolkit::attribute_names#{ordinal}");
+    if catalogues.next().is_some() || !node.catalogues.contains(&key) { return false; }
+    node.values.get(&key).and_then(Value::as_seq).is_some_and(|names| {
+        !names.is_empty() && names.iter().all(|item| item.as_str().is_some_and(|s| !keys.contains(&s)))
+    })
+}
+
 pub(super) fn actions(node: &mut Builder<'_>) {
     declared_actions(node, ACTION_KINDS);
+    if unlisted_menu_default(node) {
+        node.diagnostic_fields.push(Value::Seq(path(&["states", "expanded"])));
+    }
+    // Some AX providers answer every bounds probe with zero, including
+    // checked boxes whose current value is one. Preserve both native reports
+    // in details. A real range, even [0, 0], still belongs in the main view.
+    if matches!(node.role.as_deref(), Some("checkbox" | "radio_button" | "switch" | "toggle_button"))
+        && ["AXMinValue", "AXMaxValue"].iter().all(|k| node.values.get(k).and_then(number) == Some(0.0))
+        && node.values.get("AXValueIncrement").is_none() && node.values.get("AXAllowedValues").is_none()
+        && unlisted(node, &["AXMinValue", "AXMaxValue", "AXValueIncrement", "AXAllowedValues"])
+    {
+        for field in ["minimum", "maximum"] {
+            node.diagnostic_fields.push(Value::Seq(path(&["numeric_value", field])));
+        }
+    }
     for (provider, kind, target) in [
         ("settable.AXFocused", "focus", &[][..]),
         ("settable.AXValue", "set_value", &["control_value", "value"][..]),
@@ -548,7 +653,7 @@ pub(super) fn collection_selection(builders: &mut [Builder<'_>], ordinals: &Hash
         if !matches!(owner.values.get("AXRole").and_then(Value::as_str), Some("AXTable" | "AXOutline")) {
             continue;
         }
-        let writable = owner.values.get("AXEnabled").and_then(Value::as_bool) != Some(false)
+        let writable = owner.values.get("AXEnabled").and_then(binary_flag) != Some(false)
             && owner.values.get("settable.AXSelectedRows").and_then(Value::as_bool) == Some(true)
             && owner.row.get("fieldStatus").and_then(|s| s.get("settable.AXSelectedRows")).is_none();
         let selection = selections.get(owner.identity);
@@ -560,13 +665,13 @@ pub(super) fn collection_selection(builders: &mut [Builder<'_>], ordinals: &Hash
             if row.values.get("AXRole").and_then(Value::as_str) == Some("AXRow")
                 && matches!(targets(row, "parent"), Some([parent]) if parent.as_str() == Some(owner.identity))
             {
-                let selected = if row.values.get("AXSelected").and_then(Value::as_bool).is_none() {
+                let selected = if row.values.get("AXSelected").and_then(binary_flag).is_none() {
                     selection.and_then(|(selected, complete)| {
                         let included = selected.contains(token);
                         (included || *complete).then_some(included)
                     })
                 } else { None };
-                let selectable = writable && row.values.get("AXEnabled").and_then(Value::as_bool) != Some(false);
+                let selectable = writable && row.values.get("AXEnabled").and_then(binary_flag) != Some(false);
                 if selectable || selected.is_some() {
                     members.push((index, selectable, selected));
                 }
@@ -580,6 +685,8 @@ pub(super) fn collection_selection(builders: &mut [Builder<'_>], ordinals: &Hash
         }
         if let Some(selected) = selected {
             set(states, "selected", Value::Bool(selected));
+            // Preserve the independent source when a direct AXSelected read failed.
+            set(&mut builders[index].field_sources, "states.selected", text("AXSelectedRows"));
         }
     }
 }

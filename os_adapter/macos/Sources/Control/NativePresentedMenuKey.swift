@@ -136,7 +136,7 @@ import ApplicationServices
             contract.node == nil, contract.within.isEmpty, contract.actuator == nil, contract.receiver == nil,
             !(command.target["capture"] is String)
         else { throw DriverError("key does not match the selected native menu", code: .invalidRequest) }
-        let unit = try context.access.units.keyboardUnit(command.target, actuator: nil, receiver: nil)
+        let unit = try context.access.units.keyboardUnit(.live(command.target), actuator: nil, receiver: nil)
         guard unit.windowCommandScope, unit.element == nil, unit.application.processIdentifier == proof.process.pid,
             CFEqual(unit.window, proof.document)
         else { throw DriverError("the document owning the selected menu changed", code: .staleTarget) }

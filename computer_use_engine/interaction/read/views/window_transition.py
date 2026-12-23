@@ -7,6 +7,7 @@ from __future__ import annotations
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.records import instance_state
+from computer_use.native.queries import reading_write_result
 from computer_use.session.interfaces import WindowIdentity
 
 from .collection import component_view, components
@@ -25,6 +26,10 @@ async def finish_window_transition(reader, ui, request, batch, source):
     permitted = batch.scope.members
     window_family_only = related is not None and related.window_family_only
     notes = []
+    if plan.strict_window and (related is not None or reading_write_result.get()):
+        notice = source.owned_window_notice(plan.anchor, directory["surfaces"])
+        if notice:
+            notes.append(notice)
     empty_related_catalogue = (
         # pylint: disable-next=protected-access
         related is not None and ui._anchor is None

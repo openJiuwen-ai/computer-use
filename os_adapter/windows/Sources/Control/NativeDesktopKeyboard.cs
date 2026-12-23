@@ -49,7 +49,9 @@ namespace ComputerUse.Windows
                                Generation = focus == IntPtr.Zero ? 0 : Native.Generation(focus) };
             // A global shortcut can operate the shell even with no focused edit.
             // Text needs an actual native recipient, which the sequence pins.
-            bool ready = !text || window != IntPtr.Zero && focus != IntPtr.Zero && Native.Inside(window, focus);
+            // Desktop input follows the system queue. A missing GUI thread
+            // sample is common in terminal windows and is not a failed send.
+            bool ready = !text || focus == IntPtr.Zero || Native.Inside(window, focus);
             Check(r);
             return new NativeKeyboardState { Native = receiver,  Label = "Foreground desktop", Enabled = true,
                                              Foreground = true,  WindowRoute = ready,          Focused = ready,
@@ -60,19 +62,9 @@ namespace ComputerUse.Windows
         {
             NativeGlobalInput.Require(globalInputAllowed);
             Check(r);
-            Native.Released();
-            foreach (ushort key in events.Where(e => !e.Up && !e.Unicode).Select(e => e.Code).Distinct())
-                if ((Native.GetAsyncKeyState(key) & 0x8000) != 0)
-                    throw new Failure("input_unavailable", "a requested key is already held; no input sent");
-            Check(r);
         }
 
-        public void Activate(NativeKeyboardState state, Request r)
-        {
-            throw new Failure(
-                "input_unavailable",
-                "desktop input follows the current foreground; choose its recipient with a desktop click or shortcut");
-        }
+        public bool Held(int code) { return Native.GetAsyncKeyState(code) < 0; }
 
         public void Focus(NativeKeyboardState state, Request r)
         {
@@ -103,10 +95,12 @@ namespace ComputerUse.Windows
             {
                 Check(r);
                 NativeInputAccess.RequireWindow(original.Window, "foreground window");
-                if (original.Window == IntPtr.Zero || original.Focus == IntPtr.Zero ||
-                    !Native.IsWindow(original.Focus) || Native.GetForegroundWindow() != original.Window ||
-                    Native.Focus(original.Window) != original.Focus || Native.PID(original.Focus) != original.Pid ||
-                    Native.Generation(original.Focus) != original.Generation)
+                var now = Native.GetForegroundWindow();
+                var focus = now == IntPtr.Zero ? IntPtr.Zero : Native.Focus(now);
+                if (original.Window != IntPtr.Zero && now != IntPtr.Zero && now != original.Window ||
+                    original.Focus != IntPtr.Zero &&
+                    (!Native.IsWindow(original.Focus) || focus != IntPtr.Zero && focus != original.Focus ||
+                     Native.PID(original.Focus) != original.Pid || Native.Generation(original.Focus) != original.Generation))
                     throw new Failure("input_unavailable",
                                       "the native desktop text recipient changed; remaining text was not sent");
             }

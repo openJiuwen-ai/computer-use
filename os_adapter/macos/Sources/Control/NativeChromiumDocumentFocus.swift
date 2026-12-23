@@ -181,10 +181,9 @@ import ApplicationServices
                 guard count >= 0, count <= limit else { return nil }
                 if count == 0 { return [] }
                 var entries: CFArray?
-                guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &entries) == .success,
-                    let children = entries as? [AXUIElement], children.count == count
+                guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &entries) == .success
                 else { return nil }
-                return children
+                return AXAccess.completeElements(entries, count: count)
             default: return nil
             }
         })

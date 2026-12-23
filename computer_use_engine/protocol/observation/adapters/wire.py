@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import base64
 import math
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-_SOURCES = {"macos": "macos.ax", "windows": "windows.uia", "linux": "linux.atspi"}
+from . import mobile
+
+_SOURCES = {"macos": "macos.ax", "windows": "windows.uia", "linux": "linux.atspi", **mobile.SOURCES}
 _STATES = {"value", "absent", "unsupported", "not_read", "error", "timeout", "unavailable", "redacted"}
 _KINDS = {"element", "text_range", "text_marker", "text_marker_range", "native_value", "unknown"}
 _VALUE_REQUIRED = frozenset(("nativeType", "data"))
@@ -31,12 +34,17 @@ def record(
     """Require one transport record with its declared fields."""
     # Exact types preserve scalar validation and identity contracts.
     # pylint: disable-next=unidiomatic-typecheck
-    if type(value) is not dict or not required.issubset(value):
+    if type(value) is not dict:
         raise ValueError("driver observation: unexpected or missing record fields")
-    # Most native values have exactly their required fields. Avoid allocating
-    # two transient sets for every scalar in a large fact batch.
-    if len(value) != len(required) and any(key not in required and key not in optional for key in value):
-        raise ValueError("driver observation: unexpected or missing record fields")
+    # Most field records contain one to three keys. Direct lookups avoid
+    # temporary sets and generators on this path.
+    for key in required:
+        if key not in value:
+            raise ValueError("driver observation: unexpected or missing record fields")
+    if len(value) != len(required):
+        for key in value:
+            if key not in required and key not in optional:
+                raise ValueError("driver observation: unexpected or missing record fields")
     return value
 
 
@@ -67,7 +75,9 @@ def _freeze_metadata(value: Any) -> Any:
 
 
 def _copy_evidence(value: Any) -> Any:
-    if isinstance(value, Mapping):
+    # The decoder produces ordinary dicts and frozen metadata dictionaries.
+    # Avoid an abstract Mapping lookup on every scalar in a pooled record.
+    if isinstance(value, (dict, MappingProxyType)):
         return {key: _copy_evidence(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_copy_evidence(item) for item in value]
@@ -141,6 +151,7 @@ class DriverWire:
         self.metadata_depths = tuple(metadata_depths)
         self._attribute_catalogues: set[int] = set()
         self._expansion_remaining = 64 * 1024 * 1024
+        self._expansion_costs: dict[int, int] = {}
         self._read_metadata = []
         for entry in array(self.raw["readMetadata"]) if "readMetadata" in self.raw else ():
             record(entry, _EMPTY_FIELDS, _READ_FIELDS)
@@ -153,6 +164,10 @@ class DriverWire:
             raise ValueError("driver observation: capture identity and interval are required")
         text(self.details["observation_id"])
         text(self.details.get("surface"))
+        if self.platform in mobile.SOURCES:
+            mobile.validate_snapshot(self.platform, self.details.get("mobile_snapshot"), self.nodes)
+        elif "mobile_snapshot" in self.details:
+            raise ValueError("driver observation: unexpected mobile snapshot profile")
         self._property_pool = []
         if self.platform != "windows" and "propertyPool" in self.raw:
             raise ValueError("driver observation: property pools are Windows-only")
@@ -192,8 +207,14 @@ class DriverWire:
         return entries[index]
 
     def _copy_pool(self, entry: Any) -> Any:
-        # Query reads are small, but still bound expansion independently of frame bytes.
-        self._expansion_remaining -= len(repr(entry)) * 4
+        # Both pools own detached entries for this decoder's lifetime. Measure
+        # each entry lazily, then debit its full cost on every use.
+        identity = id(entry)
+        cost = self._expansion_costs.get(identity)
+        if cost is None:
+            cost = len(repr(entry)) * 4
+            self._expansion_costs[identity] = cost
+        self._expansion_remaining -= cost
         if self._expansion_remaining < 0:
             raise ValueError("driver observation: property expansion budget exceeded")
         return _copy_evidence(entry)
@@ -581,7 +602,8 @@ def query_facts(wire: DriverWire) -> dict[str, Any]:
                 outside.append(identity)
             continue
         values, statuses, requested = {}, {}, []
-        actions = {"state": "unavailable", "items": [], "detail": "Action catalogue was not read"}
+        default = "not_read" if wire.platform in mobile.SOURCES else "unavailable"
+        actions = {"state": default, "items": [], "detail": "Action catalogue was not read"}
         for index, raw_property in enumerate(array(raw["properties"])):
             key, value, state, arguments, read = wire.property(raw_property)
             if identity == focus_root and key == ("toolkit", "focused_read_seed"):
@@ -690,6 +712,7 @@ def query_facts(wire: DriverWire) -> dict[str, Any]:
         **({"focusedElement": focus_seeds[0]} if len(focus_seeds) == 1 and focus_seeds[0] is not None else {}),
         **({"outsideWindowNodes": outside} if outside else {}),
         **({"changeToken": wire.details["change_token"]} if "change_token" in wire.details else {}),
+        **({"mobileSnapshot": wire.details["mobile_snapshot"]} if wire.platform in mobile.SOURCES else {}),
     }
 
 

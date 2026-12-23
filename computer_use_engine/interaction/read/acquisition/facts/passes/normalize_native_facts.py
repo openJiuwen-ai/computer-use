@@ -33,10 +33,7 @@ def create(*, reader: NativeReader) -> Callable[[CollectedFacts, Control], ReadS
         if not isinstance(reply, NativeReadCapture):
             raise ValueError("The accessibility read did not return a Rust capture")
         capture = reply.capture
-        references = reader.display_references(target.session)
-        tokens = capture.source_tokens
-        aliases = dict(zip(tokens, references.reference_batch(tokens), strict=True))
-        return NativeSnapshot.number(capture, aliases)
+        return NativeSnapshot.number(capture, reader.capture_aliases(target.session, capture))
 
     return normalize
 

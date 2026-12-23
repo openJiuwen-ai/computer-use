@@ -41,7 +41,7 @@ def check_closed_clients(evidence):
         state = stage["fixtureAfterClientClose"]
         assert stage["status"] == "dispatched" and stage["driverSHA256"] == evidence["sha256"], stage
         expected = ["process-local application activation notification"] if count == 1 else []
-        assert stage["preparation"] == [expected], stage
+        assert stage["preparation"] in ([expected], [[*expected, "window-directed hover"]]), stage
         assert state["down"] == [1] * count and state["selected"] == 1 and state["titleCommands"] == 0, stage
         assert state["active"] and state["activations"] == 1 and state["deactivations"] == 0, stage
         assert len(state["windowDown"]) == count and all(press["active"] for press in state["windowDown"]), stage
@@ -68,7 +68,7 @@ async def closed_clients(directory, identifier, config, driver, call, observe, e
         with Computer(allow_global_input=False) as temporary_client:
             target = temporary_client.app({identifier!r})
             tree = target.read(view="tree", full=True, allow_foreground=False).text
-            index = int(re.search(r"([0-9]+) text Select this test row", tree)[1])
+            index = int(re.search(r"([0-9]+) text (?:Value: )?Select this test row", tree)[1])
             receipt = target.element(index).click()
             during = owned_drivers(os.getpid(), driver)
         from hashlib import sha256
@@ -141,7 +141,7 @@ async def mixed_clients(directory, first_id, config, driver, call, evidence):
                 for app_id in {ids!r}:
                     app = client.app(app_id)
                     tree = app.read(view="tree", full=True, allow_foreground=False)
-                    index = int(re.search(r"([0-9]+) text Select this test row", tree.text)[1])
+                    index = int(re.search(r"([0-9]+) text (?:Value: )?Select this test row", tree.text)[1])
                     statuses.append(app.element(index).click().status)
             print("MIXED " + json.dumps([os.getpid(), statuses]))
         """)
@@ -219,7 +219,7 @@ async def ordered_default_panel(directory, identifier, config, call, observe, ev
                 from computer_use.paths import native_driver
                 app = computer.app({identifier!r})
                 tree = app.read(view="tree", full=True, allow_foreground=False).text
-                index = int(re.search(r"([0-9]+) text Select this test row", tree)[1])
+                index = int(re.search(r"([0-9]+) text (?:Value: )?Select this test row", tree)[1])
                 print(sha256(Path(native_driver()["command"]).read_bytes()).hexdigest(), app.element(index).click().status)
             """)
             assert evidence["sha256"] + " dispatched" in await call(peer, turn, code)
@@ -263,7 +263,7 @@ async def run(directory, idle_seconds, warm_calls, replace_before_last_close=Fal
         "import re\nfrom pathlib import Path\nimport hashlib\nfrom computer_use.paths import native_driver\n"
         "from computer_use import Computer\nclient=Computer(allow_global_input=False)\n"
         f"app=client.app({identifier!r})\nobs=app.read(view='tree',full=True,allow_foreground=False)\n"
-        r"index=int(re.search(r'(\d+) text Select this test row',obs.text)[1])" "\n"
+        r"index=int(re.search(r'(\d+) text (?:Value: )?Select this test row',obs.text)[1])" "\n"
         "print(hashlib.sha256(Path(native_driver()['command']).read_bytes()).hexdigest())"
     )
 

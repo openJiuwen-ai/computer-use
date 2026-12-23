@@ -4,10 +4,39 @@
 
 import hashlib
 import weakref
+from typing import NamedTuple
 
 from computer_use.identity import WeakIdentityMap
 from computer_use.protocol.captures import bind_capture_metadata
 from computer_use.protocol.png import PNG
+
+
+class _RetainedImage(NamedTuple):
+    fingerprint: bytes
+    delivery: object
+    data: None
+    metadata: object
+    scope: object
+    members: tuple
+
+
+def _retained(prepared):
+    # The transport string belongs to one execution. Keep only the PNG, its
+    # authority and the exact member structure when a script stores this view.
+    fingerprint, delivery, _, metadata, scope, members = prepared
+    children = tuple(_retained(member) for member in members)
+    return _RetainedImage(fingerprint, delivery, None, metadata, scope, children)
+
+
+def prepare_reprint(view, deliveries, encode):
+    """Restore wire text once per execution without refitting the retained pixels."""
+    fingerprint, delivery, _, metadata, scope, members = view
+    key = id(delivery)
+    if key not in deliveries:
+        children = tuple(prepare_reprint(member, deliveries, encode) for member in members)
+        data = encode(delivery.png).decode("ascii")
+        deliveries[key] = fingerprint, delivery, data, metadata, scope, children
+    return deliveries[key]
 
 
 class PresentationImages:
@@ -22,7 +51,7 @@ class PresentationImages:
         delivery = prepared[1]
         png = PNG(delivery.png)
         bind_capture_metadata(png, delivery.source)
-        self._images.set(png, {"prepared": prepared, "fingerprint": hashlib.sha256(png).digest()})
+        self._images.set(png, {"prepared": _retained(prepared), "fingerprint": hashlib.sha256(png).digest()})
         png._bytes_copied = self._bytes_copied  # pylint: disable=protected-access
         width, height = delivery.coordinates.delivered_size
         png._displaySummary = f"PNG presentation {width}x{height}"  # pylint: disable=protected-access

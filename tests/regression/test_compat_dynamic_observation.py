@@ -48,6 +48,7 @@ from regression.test_compat_d34_read_contracts import directory, setup, window
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
+
 def deliver_through_runtime(observations, *, prefix_blocks=0):
     """Use the actual final-response publisher and delivery acknowledgements."""
     async def deliver():
@@ -807,6 +808,37 @@ def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
             assert "AX root is not available" in result.text
 
 
+def test_windows_menu_timeout_refreshes_roots_before_reading_the_other_popups(monkeypatch):
+    host, menu = window("Host"), window("Menu", parent="Host")
+    initial = dict(directory(host, menu), platform="windows")
+    fresh = dict(directory({**host, "node": "new-host"}, {**menu, "node": "new-menu"}), platform="windows")
+    controller, app, state = setup(initial)
+    adopt(controller, app, initial)
+    related = RelatedRead(member_target(state, host), (WindowIdentity.of(host),))
+    request = ViewRequest("tree", False, None, related, None, False, False)
+    reader = InterfaceReadPipeline(controller).windows
+    roots = []
+
+    async def member(_app, item, _view, **_options):
+        roots.append(item["node"])
+        target = member_target(state, item)
+        if item["node"] == host["node"]:
+            return WindowPart(target, gaps=(ObservationGap("tree", "cancelled", "component timeout"),))
+        return WindowPart(target, tree=tree(item, item["window"]))
+
+    async def refresh(*_args, **_kwargs):
+        adopt(controller, app, fresh)
+        return fresh
+
+    reader.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
+    batch = asyncio.run(collect_window_batch(
+        reader, app, request, initial, None, observation_source("windows"), started=time.monotonic(),
+    ))
+    assert sorted(roots) == sorted([host["node"], "new-host", "new-menu"])
+    assert len(batch.parts) == 2 and all(part.tree and not part.gaps for part in batch.parts)
+
+
 def test_failed_refresh_preserves_the_tree_and_source_from_a_successful_root_upgrade(monkeypatch):
     form = window("Form")
     initial = directory({**form, "node": None, "accessibility": False})
@@ -841,3 +873,30 @@ def test_failed_refresh_preserves_the_tree_and_source_from_a_successful_root_upg
     assert part.tree_directory == rooted
     assert part.target.node == form["node"]
     assert any("refresh failed" in gap.detail for gap in part.gaps)
+
+
+def test_postwrite_reports_unexpanded_app_windows_once_and_keeps_each_address(monkeypatch):
+    members = [window(str(i), title=f"Cargo {i:03d}") for i in range(1, 33)]
+    initial = directory(*members, focused="1")
+    controller, app, state = setup(initial)
+    controller.reader.read = AsyncMock(return_value=parent_result(state, members[0], initial, initial))
+    related = RelatedRead(member_target(state, members[0]), tuple(map(WindowIdentity.of, members)))
+    pipeline = InterfaceReadPipeline(controller)
+    monkeypatch.setattr(images, "_delivery_required", True)
+    events = []
+    set_observation_handler(events.append)
+    try:
+        observed = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, initial, None, None, related))
+    finally:
+        set_observation_handler(None)
+
+    reply = deliver_through_runtime([event["observation"] for event in events])
+    assert not reply.get("isError")
+    assert reply["content"] == [{"type": "text", "text": observed.text}]
+    text = reply["content"][0]["text"]
+    assert text.count("not expanded") == 1 and "Windows in read scope, not expanded (31)" in text
+    assert [line for line in text.splitlines() if line.startswith("\twindow=")] == [
+        f'\twindow={i} "Cargo {i+1:03d}"' for i in range(1, 32)
+    ]
+    assert "Window 0: (current, reports input); window=0" in text and "Parent content" in text
+    assert "After action: no newly observed window entries; catalogue complete." in text

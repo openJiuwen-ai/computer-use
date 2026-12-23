@@ -12,6 +12,28 @@ final class NativeWebButtonPointerTests: XCTestCase {
         try assertAddressedButton("left", basis: .ownedControlPart)
     }
 
+    @MainActor func testBackgroundPressCoversRendererButtonsAndTheirOwnedCaptions() throws {
+        func qualifies(_ hit: NativeAddressedPointerReceiver.Qualification?, foreground: Bool = false,
+                       menu: Bool = false) -> Bool {
+            let facts = NativeElementControl.ActionFacts(
+                role: kAXButtonRole, actions: [.init(name: kAXPressAction, description: nil)],
+                enabled: true, applicationMenuContext: menu, foreground: foreground)
+            return SampleNativeClickOffersPass.backgroundButtonPress(hit, facts)
+        }
+        for basis in [NativeElementHitSelection.Basis.exactHit, .ownedControlPart] {
+            let hit = try XCTUnwrap(button.retainedElementQualification(
+                basis: basis, preparation: .geometryReady, exactOriginalHit: basis == .exactHit,
+                popup: false, mouseButton: "left", rendererButton: { true }))
+            XCTAssertTrue(qualifies(hit))
+            XCTAssertFalse(qualifies(hit, foreground: true))
+            XCTAssertFalse(qualifies(hit, menu: true))
+        }
+        let unproved = button.retainedElementQualification(
+            basis: .ownedControlPart, preparation: .geometryReady, exactOriginalHit: false,
+            popup: false, mouseButton: "left", rendererButton: { false })
+        XCTAssertFalse(qualifies(unproved))
+    }
+
     @MainActor func testRendererRightClickKeepsAddressWithoutSelectingWindow() throws {
         try assertAddressedButton("right", basis: .exactHit)
         try assertAddressedButton("right", basis: .ownedControlPart)

@@ -4,7 +4,7 @@ import Foundation
 import Darwin
 
 /// Parent PID describes current ancestry, not the lifetime of a process.
-struct NativeProcessIdentity: Hashable, Sendable {
+struct NativeProcessIdentity: Hashable, Sendable, Codable {
     let pid: pid_t
     let parent: pid_t
     let seconds: UInt64

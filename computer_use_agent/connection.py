@@ -8,9 +8,13 @@ import logging
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from uuid import uuid4
 
-from mcp import ClientSession, StdioServerParameters
+from anyio import fail_after
+from anyio.abc import ObjectSendStream
+from computer_use_mcp.progress import PROGRESS_HISTORY_LIMIT, interruption_notice, unconfirmed_posts, without_delivery
+from mcp import ClientSession, McpError, StdioServerParameters, types
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import CallToolResult, TextContent
 
@@ -31,6 +35,98 @@ _DESKTOP_ENV = (
 )
 
 
+class _RequestStream(ObjectSendStream):
+    """Read the MCP-assigned ID at send time without taking ownership of the request."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.task = self.request_id = None
+
+    async def send(self, message):
+        if asyncio.current_task() is self.task:
+            request = message.message.root
+            if isinstance(request, types.JSONRPCRequest) and request.method == "tools/call":
+                self.request_id = request.id
+        await self.stream.send(message)
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+def _interrupted_progress(meta, request_id):
+    """Keep old hosts' unknown-completion evidence. Never guess a finished script."""
+    record = meta.get("progress")
+    if not isinstance(record, dict) or type(record.get("executionId")) is not int:
+        return None
+    if record.get("completion") not in ("unknown", "finished"):
+        return None
+    if "progressRequestId" in meta:
+        if type(meta["progressRequestId"]) is not int or meta["progressRequestId"] != request_id:
+            return None
+    elif record["completion"] != "unknown":
+        return None
+    return without_delivery(record)
+
+
+class _Recoveries:
+    """A reset can finish even when the caller never receives the following script."""
+
+    def __init__(self, session):
+        self.session = session
+        self.records = []
+        self.previous_stops = None
+        self.omitted = {"count": 0, "dispatchCount": 0, "verifiedCount": 0}
+
+    def matches(self, session, record):
+        return self.session is session and (
+            not self.records or not record or record.get("sessionId") == self.records[-1].get("sessionId")
+        )
+
+    def add(self, record, *, previous_turn):
+        if self.records and self.records[-1].get("executionId") == record.get("executionId"):
+            return
+        if record.get("stopReason") == "user_stopped":
+            # One unscoped stop keeps the original warning for this batch.
+            self.previous_stops = previous_turn and self.previous_stops is not False
+        if len(self.records) == PROGRESS_HISTORY_LIMIT:
+            old = self.records.pop(0)
+            self.omitted["count"] += 1
+            self.omitted.update(unconfirmed_posts(old))
+            for key in ("dispatchCount", "verifiedCount"):
+                if type(old.get(key)) is int:
+                    self.omitted[key] += old[key]
+            if old.get("stopReason") == "user_stopped":
+                self.omitted["userStopped"] = True
+        self.records.append(record)
+
+    def attach(self, result, *, recovered_reset, turn):
+        metadata = dict(result.meta or {})
+        facts = dict(metadata.get("computer-use") or {})
+        old_notice = interruption_notice(facts) if recovered_reset else ""
+        if recovered_reset:
+            # A reset delivered a prior script's progress, not a new execution.
+            facts.pop("progress", None)
+            facts.pop("progressRequestId", None)
+        facts["interruptedProgress"] = self.records[-1]
+        if len(self.records) > 1:
+            facts["earlierInterruptedProgress"] = self.records[:-1]
+        if self.omitted["count"]:
+            facts["omittedInterruptions"] = self.omitted
+        historical = turn is not None and self.previous_stops is True
+        if historical:
+            latest = self.records[-1]
+            turn.previous_stop = (latest["sessionId"], latest["executionId"])
+        update = {"meta": {**metadata, "computer-use": facts}}
+        # A reset can also describe an older stop in this session. Its exact
+        # generated suffix must follow the same request as the new metadata.
+        if old_notice and result.content:
+            tail = result.content[-1]
+            if tail.type == "text" and tail.text.endswith(old_notice):
+                text = tail.text.removesuffix(old_notice) + interruption_notice(facts, previous_turn=historical)
+                update["content"] = [*result.content[:-1], tail.model_copy(update={"text": text})]
+        return result.model_copy(update=update)
+
+
 # Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
 interruption = ContextVar("computer_use_interruption", default=None)
 
@@ -42,6 +138,8 @@ class HostActivityTurn:
         self.session = None
         self.cleanup = None
         self.ended = False
+        self.stopped = False
+        self.previous_stop = None
         self.interruption = interruption.get()
 
     @property
@@ -49,14 +147,14 @@ class HostActivityTurn:
         return self.ended or (self.interruption is not None and self.interruption.is_set())
 
     @staticmethod
-    def rejected_call():
+    def rejected_call(*, stopped=False):
+        metadata = {"scriptDispatched": False}
+        message = "Application activity scope has ended. Requested tool call was not dispatched."
+        if stopped:
+            metadata["stopReason"] = "user_stopped"
+            message = "The user stopped this request. This script was not sent."
         return CallToolResult(
-            isError=True,
-            content=[
-                TextContent(
-                    type="text", text="Application activity scope has ended. Requested tool call was not dispatched."
-                )
-            ],
+            isError=True, _meta={"computer-use": metadata}, content=[TextContent(type="text", text=message)],
         )
 
     async def run(self, awaitable):
@@ -65,6 +163,15 @@ class HostActivityTurn:
             return await awaitable
         finally:
             self.binding.reset(token)
+
+
+@dataclass(frozen=True, eq=False)
+class _InterruptedScript:
+    """An RPC may time out before or after its originating user turn ends."""
+
+    session: ClientSession
+    request_id: int
+    turn: HostActivityTurn | None = None
 
 
 class McpConnection:
@@ -77,10 +184,20 @@ class McpConnection:
         self._stop = asyncio.Event()
         self._lock = asyncio.Lock()
         self._active = None
+        self._requests = self._interrupted = self._recovered = self._reported_recovery = None
         self._ending_turns = set()
         self._closed = False
         self._needs_reset = False
         self._turn = ContextVar("computer_use_host_turn", default=None)
+
+    @property
+    def turn_stopped(self):
+        turn = self._turn.get()
+        return turn is not None and turn.stopped
+
+    def previous_turn_stop(self, record):
+        turn = self._turn.get()
+        return turn is not None and turn.previous_stop == (record.get("sessionId"), record["executionId"])
 
     @asynccontextmanager
     async def activity_turn(self):
@@ -164,7 +281,8 @@ class McpConnection:
                 streams = await stack.enter_async_context(
                     stdio_client(params, **({"errlog": self.stderr} if self.stderr is not None else {}))
                 )
-                self.session = await stack.enter_async_context(ClientSession(*streams))
+                self._requests = _RequestStream(streams[1])
+                self.session = await stack.enter_async_context(ClientSession(streams[0], self._requests))
                 self.info = await self.session.initialize()
                 self._ready.set_result(None)
                 await self._stop.wait()
@@ -175,7 +293,7 @@ class McpConnection:
                 logger.exception("Computer Use MCP connection ended")
                 raise RuntimeError("Computer Use MCP connection ended; previous actions may have executed.") from error
         finally:
-            self.session = None
+            self.session = self._requests = self._interrupted = self._recovered = self._reported_recovery = None
 
     async def call(self, name, arguments):
         turn = self._turn.get()
@@ -183,35 +301,129 @@ class McpConnection:
             if turn is not None and turn.inactive:
                 return turn.rejected_call()
             await self.start()
-            if self._needs_reset and name != "computer_use_reset":
-                reset = await self._invoke("computer_use_reset", {}, turn=turn)
+            recovery = self._interrupted
+            if recovery and recovery.session is not self.session:
+                recovery = self._interrupted = self._reported_recovery = None
+                self._needs_reset = False
+            request_id = recovery.request_id if recovery else None
+            explicit = name == "computer_use_reset"
+            if self._needs_reset and not explicit:
+                # A host turn can expire while connecting. No reset has
+                # been attempted, so keep recovery for the next caller.
+                if turn is not None and turn.inactive:
+                    return turn.rejected_call()
+                reset = await self._invoke("computer_use_reset", {}, turn=turn, recovery=request_id)
                 if reset.isError:
-                    return reset
-            return await self._invoke(name, arguments, turn=turn)
+                    notice = TextContent(type="text", text="Recovery reset failed. The current script was not sent.")
+                    reset = self._deliver_reset(reset, recovery)
+                    metadata = dict(reset.meta or {})
+                    metadata["computer-use"] = {**metadata.get("computer-use", {}), "scriptDispatched": False}
+                    return reset.model_copy(update={"content": [notice, *reset.content], "meta": metadata})
+                # Retrying cleanup must still target that request, without
+                # claiming its already reported receipts in a later script.
+                if recovery is None or recovery is not self._reported_recovery:
+                    self._remember_recovery(reset, recovery)
+                self._reported_recovery = None
+            result = await self._invoke(name, arguments, turn=turn)
+            return self._deliver_reset(result, recovery) if explicit and recovery else self._deliver(result)
 
-    async def _invoke(self, name, arguments, *, turn=None, scope=None):
+    def _deliver_reset(self, reset, recovery):
+        # Worker retirement can fail after the server recorded a lost script's
+        # input. Its progress belongs to that script even on a failed reset.
+        received = self._remember_recovery(reset, recovery)
+        if not reset.isError:
+            self._reported_recovery = None
+        elif received:
+            self._reported_recovery = recovery
+        return self._deliver(reset, recovered_reset=received)
+
+    def _deliver(self, result, *, recovered_reset=False):
+        if self._recovered is not None:
+            current = (result.meta or {}).get("computer-use", {}).get("progress")
+            if self._recovered.matches(self.session, current):
+                result = self._recovered.attach(result, recovered_reset=recovered_reset, turn=self._turn.get())
+            self._recovered = None
+        return result
+
+    def _remember_recovery(self, reset, recovery):
+        request_id = recovery.request_id if recovery else None
+        metadata = (getattr(reset, "meta", None) or {}).get("computer-use", {})
+        record = _interrupted_progress(metadata, request_id)
+        if record is None:
+            return False
+        if self._recovered is None or not self._recovered.matches(self.session, record):
+            self._recovered = _Recoveries(self.session)
+        # Older hosts can supply useful progress without proving a request
+        # match. Only the originating turn can inherit an authenticated stop.
+        matched = recovery is not None and metadata.get("progressRequestId") == request_id
+        owner = recovery.turn if matched else None
+        previous = owner is not None and owner.ended and bool(record.get("sessionId"))
+        self._recovered.add(record, previous_turn=previous)
+        if owner is not None and not owner.ended and record.get("stopReason") == "user_stopped":
+            owner.stopped = True
+        return True
+
+    async def _invoke(self, name, arguments, *, turn=None, scope=None, recovery=None):
+        script = name == "computer_use" and "code" in arguments
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
             if turn.inactive:
                 return turn.rejected_call()
+            if script and turn.stopped:
+                return turn.rejected_call(stopped=True)
             capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
             if name == "computer_use" and capabilities.get("computer-use-activity-scope") == {"version": 1}:
                 turn.session = self.session
                 scope = {"id": turn.id}
         metadata = {"meta": {"computer-use-activity-scope": scope}} if scope is not None else {}
-        self._active = asyncio.create_task(self.session.call_tool(name, arguments=arguments, **metadata))
+        if recovery is not None:
+            metadata = {"meta": {"computer-use-recover-request": recovery}}
+        session = self.session
+        requests = self._requests if script else None
+
+        async def send():
+            # An eager task can reach the wire before create_task returns.
+            if requests is not None:
+                requests.task = asyncio.current_task()
+            return await session.call_tool(name, arguments=arguments, **metadata)
+
+        self._active = asyncio.create_task(send())
         try:
             result = await self._active
+            if turn is not None and script:
+                progress = (result.meta or {}).get("computer-use", {}).get("progress") or {}
+                if type(progress.get("executionId")) is int and progress.get("stopReason") == "user_stopped":
+                    turn.stopped = True
             if name == "computer_use_reset" and not result.isError:
-                self._needs_reset = False
+                self._interrupted, self._needs_reset = None, False
             return result
-        except asyncio.CancelledError:
-            # Cancellation notifications have no cleanup acknowledgement. The
-            # reset request joins server cleanup before a later script is sent.
+        except (asyncio.CancelledError, TimeoutError, McpError) as error:
+            if isinstance(error, McpError) and error.error.code != 408:
+                raise
+            # ClientSession drops its response waiter on timeout. Notify the
+            # original request now, even when the user never calls us again.
             self._needs_reset = True
+            if requests is not None:
+                self._needs_reset = requests.request_id is not None
+                if self._needs_reset:
+                    self._interrupted = _InterruptedScript(session, requests.request_id, turn)
+                    await self._notify_cancel(session, requests.request_id)
             raise
         finally:
+            if requests is not None:
+                requests.task = requests.request_id = None
             self._active = None
+
+    @staticmethod
+    async def _notify_cancel(session, request_id):
+        notice = types.CancelledNotification(params=types.CancelledNotificationParams(requestId=request_id))
+        try:
+            # An AnyIO cancellation scope cancels every checkpoint. Shield
+            # only this bounded notification, never the script request.
+            with fail_after(0.25, shield=True):
+                await session.send_notification(types.ClientNotification(notice))
+        except Exception:
+            logger.debug("Cancellation notification could not be delivered.", exc_info=True)
 
     async def close(self):
         if self._closed:

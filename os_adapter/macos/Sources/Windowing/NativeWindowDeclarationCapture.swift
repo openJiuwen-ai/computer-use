@@ -24,20 +24,8 @@ typealias NativeWindowsReadObserver = @MainActor (pid_t, AXUIElement, AXRead<CFT
 
     func take(currentProcess: NativeProcessIdentity?) -> [AXUIElement]? {
         guard let read = attempt.take(owner: currentProcess), case .value(let raw) = read else { return nil }
-        return Self.completeElements(raw)
+        return AXAccess.completeElements(raw)
     }
 
     func close() { attempt.close() }
-
-    /// Validate the entire raw array. Swift's conditional CF collection bridge
-    /// alone does not establish every member's native type. Empty is complete.
-    static func completeElements(_ raw: CFTypeRef) -> [AXUIElement]? {
-        guard CFGetTypeID(raw) == CFArrayGetTypeID(), let members = raw as? [AnyObject] else { return nil }
-        var elements = [AXUIElement]()
-        for member in members {
-            guard CFGetTypeID(member) == AXUIElementGetTypeID() else { return nil }
-            elements.append(unsafeDowncast(member, to: AXUIElement.self))
-        }
-        return elements
-    }
 }

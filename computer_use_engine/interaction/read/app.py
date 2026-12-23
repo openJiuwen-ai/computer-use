@@ -34,6 +34,7 @@ from computer_use.interaction.read.presentation.content import (
     join,
     render_text,
     template,
+    tree_heading,
 )
 from computer_use.interaction.read.presentation.content import (
     json_value as quoted,
@@ -144,7 +145,6 @@ class NativeAppReader:
     """Coordinate application discovery, native facts, menus, and window images."""
 
     _window_references: DisplayReferences | None
-    _element_references: DisplayReferences | None
 
     def __init__(self, port: NativePort) -> None:
         self.port = port
@@ -155,7 +155,6 @@ class NativeAppReader:
         self.menus = NativeMenus(self.directory, self.reader)
         self._window_references = None
         self.window_registry = None
-        self._element_references = None
         # The reader owns a driver session. Recovery survives temporary App
         # wrapper lifetimes and is keyed by the retained installation.
         self.pending_launches: dict[str, PendingApplicationLaunch] = {}
@@ -180,9 +179,10 @@ class NativeAppReader:
         if not snapshots:
             return ()
         session = snapshot_session(snapshots[0])
-        if self._element_references is None or self._element_references.session != session:
-            self._element_references = read_references(session, getattr(self.port, "platform", None))
-        return number_snapshots(snapshots, self._element_references, _control=_control)
+        references = self.reader.element_references
+        if references is None or references.session != session:
+            references = self.reader.element_references = read_references(session, getattr(self.port, "platform", None))
+        return number_snapshots(snapshots, references, _control=_control)
 
     def window_aliases(self, directory: DirectoryFacts) -> dict[str, str]:
         if self.window_registry is not None:
@@ -215,6 +215,8 @@ class NativeAppReader:
         scope_managed: bool = False,
         include_menus: bool = True,
         source_applications: DirectoryFacts | None = None,
+        feedback_window: Binding | None = None,
+        feedback_child: Binding | None = None,
     ) -> AppObservation | MenuAppObservation:
         """Read an application through request, acquisition and delivery pipelines.
 
@@ -234,6 +236,8 @@ class NativeAppReader:
             scope_managed: The enclosing interface owns member discovery and final presentation;
                 retain numbered components without an inner scope recollection or duplicate projection.
             include_menus: Collect the optional application menu summary after window content.
+            feedback_child: A scheduled passive child to collect before the same directory reconciliation.
+            feedback_window: Previously delivered canvas eligible for pixels if this tree lacks a body.
             source_applications: Catalogue that selected the installation before the startup branch.
         """
         from computer_use.interaction.read.app_read.model import ReadRequest
@@ -256,6 +260,8 @@ class NativeAppReader:
             scope_managed,
             include_menus,
             source_applications,
+            feedback_window,
+            feedback_child,
         )
         return await ApplicationObservationPipeline(self).arun(request)
 
@@ -610,7 +616,7 @@ class NativeAppReader:
                     aliases[selected["window"]],
                 )
             )
-        lines.append("Tree: full" if prepared is not None else "Tree: unavailable")
+        lines.append(tree_heading() if prepared is not None else "Tree: unavailable")
         if image is not None:
             metadata = capture_metadata(image.image)
             lines.append(

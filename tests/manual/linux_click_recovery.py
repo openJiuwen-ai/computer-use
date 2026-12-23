@@ -5,6 +5,7 @@
 Run from the checkout with uv run python tests/manual/linux_click_recovery.py --output PATH.
 Each run creates its own Xvfb/Openbox desktop and D-Bus session. Debian dependencies include xvfb,
 xauth, openbox, dbus-x11, python3-gi, gir1.2-gtk-3.0 and the normal Linux driver dependencies.
+Use --cases batch to exercise the SDK and installed MCP server together. This case needs the MCP extra.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = ROOT / "tests/manual/fixtures/linux_withdrawing_action.py"
-CASES = ("table", "withdrawn", "delayed", "point")
+DEFAULT_CASES = ("table", "withdrawn", "delayed", "point")
 
 
 @contextmanager
@@ -215,6 +216,12 @@ def inside_desktop(directory, cases):
                 from linux_retained_table import retained_tables
 
                 results[case] = retained_tables(folder, python)
+            elif case == "batch":
+                from linux_batch import run_batch
+
+                with child([python, str(PROVIDER.with_name("linux_batch_form.py"))], folder):
+                    wait_for((folder / "ready").exists, bool)
+                    results[case] = run_batch(folder)
             else:
                 results[case] = row_chain(folder, python, case)
             (directory / "result.json").write_text(json.dumps(results, indent=2, default=dict) + "\n")
@@ -224,7 +231,7 @@ def inside_desktop(directory, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=(*DEFAULT_CASES, "batch"), default=DEFAULT_CASES)
     parser.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside is not None:

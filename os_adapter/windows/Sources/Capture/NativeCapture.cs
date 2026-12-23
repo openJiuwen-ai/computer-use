@@ -110,6 +110,7 @@ namespace ComputerUse.Windows
                                       "show the same window, or read it with allow_foreground=True if minimized");
                 var layout = captures == null ? null : new NativePointerLayout();
                 Rectangle physical = Native.Bounds(window.Handle);
+                int dpi = Native.WindowDpi(window.Handle);
                 string livePng = null;
                 NativeCaptureGeometry liveGeometry = null;
                 bool live = !visualText && TryLive("window", window.Handle, maxDimension, r, out livePng, out liveGeometry);
@@ -123,13 +124,20 @@ namespace ComputerUse.Windows
                 var windowImage = Image(kind, (string)target["surface"], start, geometry, png);
                 if (!live && windowPixels.VisualText != null)
                     windowImage["visualText"] = windowPixels.VisualText;
-                if (!live && windowPixels.Notes.Length > 0)
-                    windowImage["stopReasons"] = windowPixels.Notes;
+                var imageNotes = live ? new string[0] : windowPixels.Notes;
+                if (Native.DetachedDocumentFrame(window.Handle))
+                    imageNotes = imageNotes.Concat(new[] {
+                        "The background document has no attached rendering window. Pixels may predate the latest input."
+                    }).ToArray();
+                if (imageNotes.Length > 0)
+                    windowImage["stopReasons"] = imageNotes;
                 if (captures != null)
                 {
                     if (new NativePointerLayout().Signature != layout.Signature)
                         throw new Failure("stale_target", "display layout changed during window capture");
-                    captures.Add((string)windowImage["id"], target, geometry, layout.Canvas, layout.Signature, layout.Displays, new NativeCaptureGeometry(physical.X, physical.Y, physical.Width, physical.Height, maxDimension));
+                    captures.Add((string)windowImage["id"], target, geometry, layout.Canvas, layout.Signature, layout.Displays,
+                        new NativeCaptureGeometry(physical.X, physical.Y, physical.Width, physical.Height, maxDimension),
+                        dpi == Native.WindowDpi(window.Handle) ? dpi : 0);
                 }
 
                 return Wire.Obj("kind", "capture", "binding", new Dictionary<string, object>(target), "observed", Stamp(start), "image", windowImage, "coordinates", geometry.Coordinates());

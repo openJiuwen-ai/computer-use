@@ -1626,6 +1626,99 @@ async def test_context_reply_is_admitted_before_command_success(tmp_path, missin
     assert end["stage"] == "connection" and end["status"] == "error"
 
 
+@pytest.mark.parametrize("successor", [None, (2, "session")])
+@pytest.mark.parametrize("mode", ["read", "prepared", "declined", "unreported", "write"])
+def test_admitted_operation_cannot_continue_on_another_connection(successor, mode):
+    from computer_use.native.contracts import Intent
+
+    target = Binding("session", "instance", "window", "surface", "root")
+    connection = SimpleNamespace(
+        protocol_version=6, session_identity=(1, "session"), platform="macos", capabilities=frozenset(),
+    )
+    port = ConnectionPort(connection, HostPolicy())
+    visibility = mode in {"prepared", "declined", "unreported"}
+    methods = []
+
+    async def request(method, params, _options):
+        methods.append(method)
+        if method == "finish":
+            return {"cleanup": "complete"}
+        assert method == "begin"
+        # The response was valid on its originating connection. The reader task
+        # can consume a buffered EOF before the waiting operation resumes.
+        connection.session_identity = successor
+        answer = {"operation": "original", "target": params["target"]}
+        if mode in ("prepared", "declined"):
+            answer["windowVisibilityPrepared"] = mode == "prepared"
+        return answer
+
+    async def run():
+        connection.request = request
+        with port.calls.claim(1000) as remaining:
+            intent = Intent("click") if mode == "write" else None
+            async with port.calls.operation(target, remaining, intent=intent, window_visibility=visibility):
+                methods.append("body")
+
+    with pytest.raises(ComputerUseError) as caught:
+        asyncio.run(run())
+    assert methods == ["begin"] and "original" not in port._operations
+    error = caught.value
+    assert error.scope_cleanup == "unknown" and error.action_receipt is None
+    assert error.effect == ("possible" if mode in {"prepared", "unreported"} else "none")
+    assert "admitted" in error.detail
+    if mode == "write":
+        assert "not dispatched" in error.detail
+    if mode == "prepared":
+        assert "visibility was prepared" in error.detail
+    if mode == "unreported":
+        assert "visibility preparation is unconfirmed" in error.detail
+
+
+@pytest.mark.parametrize("successor", [None, (2, "session")])
+@pytest.mark.parametrize("kind", ["directory", "nodes", "query_nodes", "capture"])
+def test_inspection_result_cannot_borrow_a_new_driver_platform_or_retain_cursors(native_read, kind, successor):
+    target = (Binding("session", "instance", "window", "surface", "root")
+              if kind in ("nodes", "query_nodes") else Binding("session", None, None, None))
+    connection = SimpleNamespace(
+        protocol_version=6, session_identity=(1, "session"), platform="macos", capabilities=frozenset(CAPS),
+    )
+    port = ConnectionPort(connection, HostPolicy())
+    methods = []
+    frame = Mock()
+    frame.admit_nodes.return_value = [("next", "session", "surface", "root", "AXChildren", 8, 9)]
+
+    async def request(method, params, _options, **_kwargs):
+        methods.append(method)
+        if method == "begin":
+            return {"operation": "original", "target": params["target"]}
+        connection.session_identity = successor
+        if successor is None:
+            connection.platform = None
+        if kind == "directory":
+            return {"kind": "surfaces", "session": "session", "application": "example", "platform": "macos"}
+        if kind == "capture":
+            return {"kind": "desktopCapture", "binding": params["target"],
+                    "observation": {"canvas": {"width": 16, "height": 16}}}
+        return NativeReadFrame(frame) if kind == "nodes" else DecodedDriverObservation(payload())
+
+    async def run():
+        connection.request = request
+        async with port.calls.open(target, 1000) as read:
+            if kind == "directory":
+                await port.directory(read.token, target, {"kind": "surfaces", "application": "example"}, 500)
+            elif kind == "capture":
+                await port.capture(read.token, target, 1024, 500, kind="desktop")
+            else:
+                await getattr(port, kind)(read.token, target, ["AXRole"], 10, 2, 500)
+
+    with pytest.raises(ComputerUseError, match="connection ended") as caught:
+        asyncio.run(run())
+    assert caught.value.scope_cleanup == "unknown" and caught.value.effect == "none"
+    assert methods == ["begin", "capture" if kind == "capture" else "inspect"]
+    frame.admit_nodes.assert_not_called()
+    assert not port._continuations
+
+
 @pytest.mark.parametrize("capture_result", ["native", "capture_error", "scope_error", "ordinary_reply"])
 def test_native_nodes_register_cursors_once_and_require_rust_capture(native_read, capture_result):
     from types import SimpleNamespace
@@ -1885,15 +1978,15 @@ def test_native_reader_reuses_public_numbers_until_driver_session_changes():
     _, first = numbered_sources()
     expected = [("2", "right-hidden"), ("1", "shared"), ("0", "right-visible")]
     assert list(reader.number_snapshots((first,))[0].refs.items()) == expected
-    references = reader._element_references
+    references = reader.reader.element_references
     assert references.reference(("other", "window", "shared")) == "3"
     assert list(reader.number_snapshots((first,))[0].refs.items()) == expected
-    assert reader._element_references is references
+    assert reader.reader.element_references is references
 
     _, replacement = numbered_sources("next session")
     assert list(reader.number_snapshots((replacement,))[0].refs.items()) == expected
-    assert reader._element_references is not references
-    assert reader._element_references.reference(("other", "window", "shared")) == "3"
+    assert reader.reader.element_references is not references
+    assert reader.reader.element_references.reference(("other", "window", "shared")) == "3"
 
 
 @pytest.mark.anyio
@@ -2050,17 +2143,19 @@ def test_native_element_read_requires_normalized_observation_evidence(monkeypatc
     def remember(state, target, tree):
         state.refs.update({ref: {"binding": target, "source": {"ref": ref}} for ref in tree.refs})
 
+    target = Binding("s", "instance", "window", "surface", "node")
+    connection = SimpleNamespace(capabilities=(), session_identity=(1, target.session))
     controller = SimpleNamespace(
         interfaces=SimpleNamespace(validate_snapshot=lambda *_: None),
         reader=SimpleNamespace(
             reader=NativeReader(SimpleNamespace(platform="macos")),
             number_snapshots=lambda sources: sources,
         ),
-        transport=SimpleNamespace(capabilities=()),
+        transport=connection,
+        port=SimpleNamespace(connection=connection),
         state=lambda _: state,
         remember_observation=remember,
     )
-    target = Binding("s", "instance", "window", "surface", "node")
     request = {"binding": target, "scope_kind": "window"}
     pipeline = AgentElementReadPipeline(controller)
     if observed:

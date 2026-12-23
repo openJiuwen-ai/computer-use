@@ -15,6 +15,7 @@ from computer_use.client.host import (
     set_text_page_handler,
 )
 from computer_use.client.images import register_image
+from computer_use.json import dumps, utf8
 from computer_use.protocol.captures import decode_capture
 from computer_use.protocol.png import PNG
 from computer_use.session import images
@@ -33,6 +34,18 @@ def uncompressed_image(color, size=1024):
     buffer = BytesIO()
     Image.new("RGB", (size, size), color).save(buffer, "PNG", compress_level=0)
     return PNG(buffer.getvalue())
+
+
+def test_image_admission_does_not_reserialize_the_base64_body():
+    payload = base64.b64encode(bytes(range(256)) * 128).decode("ascii")
+    block = {"type": "image", "mimeType": "image/png", "data": payload, "_meta": {"caption": "标题"}}
+    expected = len(utf8(dumps(block)))
+    with patch("computer_use_mcp.output.dumps", wraps=dumps) as encode:
+        assert OutputBuffer.encoded_size(block) == expected
+        assert all(payload not in str(call.args) for call in encode.call_args_list)
+    for value in ('quote"', "back\\slash", "control\u0000", "new\nline", "😄"):
+        unusual = {**block, "data": value}
+        assert OutputBuffer.encoded_size(unusual) == len(utf8(dumps(unusual)))
 
 
 @pytest.mark.usefixtures("native_read")
@@ -125,6 +138,10 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["content"][-1]["text"], "prior content\n\nValueError: failure")
         self.assertNotIn("terminalDiagnostic", result["_meta"]["computer-use"])
+        chars = result["_meta"]["computer-use"]["terminalSuffixChars"]
+        self.assertEqual(result["content"][-1]["text"][-chars:], "ValueError: failure")
+
+
 
     async def test_read_between_receipt_and_failure_keeps_the_diagnostic_in_the_last_block(self):
         self.runtime.task_namespace["state"] = self.state
@@ -226,6 +243,134 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Form", details["content"][0]["text"])
         self.assertEqual(self.tree_acks, [])
 
+    def register_long_window_caption(self):
+        register_image(self.png, {
+            "kind": "window", "selector": "editor", "context": "Window title: " + "表" * 140,
+            "delivered": lambda *_: self.image_acks.append(self.png),
+        })
+
+    async def test_paired_caption_uses_the_window_context_already_in_the_observation(self):
+        self.register_long_window_caption()
+        with patch.object(self.runtime.presenter, "text", return_value="Form\nWindow title: " + "表" * 140):
+            result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 806})\ncapture()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertEqual(text.count("Window title: " + "表" * 140), 1)
+        self.assertNotIn("deferred", text)
+        self.assertEqual(self.tree_acks, [self.state])
+        self.assertEqual(self.image_acks, [self.png])
+
+    async def test_large_standalone_caption_does_not_hide_both_continuations(self):
+        # The tree alone fits, but the standalone caption is too long.
+        # Both exact continuations still fit beside the dispatched receipt.
+        self.register_long_window_caption()
+        result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 262})\ncapture()\naction()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertEqual(text.count("Action [dispatched]"), 1)
+        self.assertIn("captured_observation_1.read_details()", text)
+        self.assertIn("print_image(captured_image_1)", text)
+        self.assertEqual(self.tree_acks, [])
+        self.assertEqual(self.image_acks, [])
+        self.assertFalse(self.runtime.presenter._baselines.memory)
+
+        details = await self.execute("print(captured_observation_1.read_details().text)", execution_id=2)
+        self.assertIn("Form", details["content"][0]["text"])
+        self.assertEqual(self.image_acks, [])
+        continuation = await self.execute("print_image(captured_image_1)", execution_id=3)
+        (frame,) = [block for block in continuation["content"] if block["type"] == "image"]
+        self.assertEqual(base64.b64decode(frame["data"]), prepare_image(self.png).png)
+        self.assertEqual(self.image_acks, [self.png])
+        self.assertEqual(self.tree_acks, [])
+
+    async def test_standalone_caption_only_fits_if_it_displaces_the_tree_continuation(self):
+        self.register_long_window_caption()
+        with patch.object(self.runtime.presenter, "text", return_value="表" * 300):
+            result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 760})\ncapture()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertIn("captured_observation_1.read_details()", text)
+        self.assertIn("print_image(captured_image_1)", text)
+        self.assertEqual(self.tree_acks, [])
+        self.assertEqual(self.image_acks, [])
+
+    async def test_short_image_notice_leaves_the_complete_tree_next_to_the_receipt(self):
+        self.register_long_window_caption()
+        result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 298})\ncapture()\naction()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertEqual(text.count("Action [dispatched]"), 1)
+        self.assertIn("Unchanged unrelated control", text)
+        self.assertIn("print_image(captured_image_1)", text)
+        self.assertEqual(self.tree_acks, [self.state])
+        self.assertEqual(self.image_acks, [])
+
+    async def test_short_tree_notice_leaves_the_original_standalone_image_and_caption(self):
+        self.register_long_window_caption()
+        with patch.object(self.runtime.presenter, "text", return_value="表" * 300):
+            result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 806})\ncapture()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertIn("captured_observation_1.read_details()", text)
+        self.assertIn("Window title: " + "表" * 140, text)
+        (frame,) = [block for block in result["content"] if block["type"] == "image"]
+        self.assertIn("computer.app('editor').point((x, y))", text)
+        self.assertIn("Never pass window pixels to computer.point.", frame["_meta"]["computer-use"]["caption"])
+        self.assertEqual(base64.b64decode(frame["data"]), prepare_image(self.png).png)
+        self.assertEqual(self.tree_acks, [])
+        self.assertEqual(self.image_acks, [self.png])
+
+    async def test_small_remaining_budget_can_still_name_both_original_sources(self):
+        self.register_long_window_caption()
+        with patch.object(self.runtime.presenter, "text", return_value="表" * 300):
+            result = await self.execute(f"print('x' * {OutputBuffer.TEXT_LIMIT - 172})\ncapture()\naction()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-400:])
+        self.assertEqual(text.count("Action [dispatched]"), 1)
+        self.assertIn("captured_observation_1.read_details()", text)
+        self.assertIn("print_image(captured_image_1)", text)
+        self.assertFalse(self.tree_acks or self.image_acks)
+        details = await self.execute("print(captured_observation_1.read_details())", execution_id=2)
+        self.assertIn("Form", details["content"][0]["text"])
+        continuation = await self.execute("print_image(captured_image_1)", execution_id=3)
+        (frame,) = [block for block in continuation["content"] if block["type"] == "image"]
+        self.assertEqual(base64.b64decode(frame["data"]), prepare_image(self.png).png)
+        self.assertEqual(self.image_acks, [self.png])
+        self.assertEqual(self.tree_acks, [])
+
+    async def test_full_stdout_and_script_failure_keep_the_deferred_capture_address(self):
+        self.captured["state"] = lazy_observation(self.document)
+        self.captured["explicitRead"] = True
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 768):
+            result = await self.execute("action()\nprint('x' * 700)\ncapture()\nraise ValueError('late error')")
+        self.assertTrue(result["isError"])
+        text = "\n".join(block["text"] for block in result["content"])
+        self.assertIn("Action [dispatched]", text)
+        self.assertIn("ValueError: late error", text)
+        self.assertIn("captured_observation_1.read_details()", text)
+        self.assertEqual(result["_meta"]["computer-use"]["observationBlocks"], [])
+        self.assertFalse(self.runtime.presenter._baselines.memory)
+        self.assertLessEqual(sum(len(block["text"].encode()) for block in result["content"]), 768)
+
+    async def test_receipt_filling_last_slot_still_reports_why_the_live_tree_is_missing(self):
+        self.captured["state"] = lazy_observation(self.document)
+        self.captured["explicitRead"] = True
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 1):
+            result = await self.execute("action()\ncapture()")
+        self.assertTrue(result["isError"])
+        (block,) = result["content"]
+        receipt, diagnostic = block["text"].rsplit("\n\n", 1)
+        self.assertIn("Action [dispatched]", receipt)
+        self.assertIn("Output limit reached", diagnostic)
+        self.assertIn("captured_observation_1.read_details()", diagnostic)
+        self.assertNotIn("image continuation", diagnostic)
+        meta = result["_meta"]["computer-use"]
+        self.assertEqual(meta["observationBlocks"], [])
+        self.assertEqual(meta["terminalSuffixChars"], len(diagnostic))
+        self.assertEqual(len(meta["receipts"]), 1)
+        details = await self.execute("print(captured_observation_1.read_details())", execution_id=2)
+        self.assertIn("Form", details["content"][0]["text"])
+
     async def test_observation_does_not_consume_space_for_later_receipt(self):
         # The rendered text by itself fits, but not beside its image and a
         # receipt already accepted while the script ran.
@@ -305,13 +450,17 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_oversized_image_is_fitted_before_delivery_with_the_receipt(self):
         self.runtime.task_namespace["too_large"] = uncompressed_image("black", 1536)
-        result = await self.execute("print_image(too_large)\naction()")
+        with patch.object(self.runtime, "record_image", wraps=self.runtime.record_image) as sent:
+            result = await self.execute("print_image(too_large)\naction()")
 
         self.assertFalse(result.get("isError"))
         self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), OutputBuffer.BYTE_LIMIT)
         (frame,) = [block for block in result["content"] if block["type"] == "image"]
         with Image.open(BytesIO(base64.b64decode(frame["data"]))) as fitted:
-            self.assertLess(max(fitted.size), 1536)
+            delivery = sent.call_args.args[1]
+            self.assertEqual(delivery.coordinates.source_size, (1536, 1536))
+            self.assertEqual(delivery.coordinates.delivered_size, fitted.size)
+            self.assertLessEqual(max(fitted.size), 1536)
             self.assertEqual(fitted.convert("RGB").getpixel((0, 0)), (0, 0, 0))
         self.assertIn("Action [dispatched]", result["content"][-1]["text"])
         self.assertNotIn("captured_image_1", self.runtime.task_namespace)
@@ -366,7 +515,7 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         }, "window")
         source = {"kind": "window", "selector": "fixture", "coordinateScope": ("window", "session", ("window",))}
         for frame in (first, enriched):
-            register_image(frame, source)
+            register_image(frame, {**source, "delivered": lambda *_, image=frame: self.image_acks.append(image)})
         namespace = self.runtime.task_namespace
         namespace.update(first=first, enriched=enriched)
         before = await self.execute("print_image(first)\naction()")
@@ -381,6 +530,16 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
                 "Recognized fixture text" in image["_meta"]["computer-use"]["caption"], limit > byte_limit,
             )
             self.assertTrue(result["content"][-1]["text"].startswith("Action [dispatched]"))
+            self.assertEqual(any(ack is enriched for ack in self.image_acks), limit > byte_limit)
+            self.assertFalse(self.runtime._captured_images)
+
+    async def test_terminal_message_in_tree_block_never_becomes_trimmable_history(self):
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 1):
+            result = await self.execute("state = capture()\nraise RuntimeError('Do not replay.')")
+        block, = result["content"]
+        self.assertIn("Form", block["text"])
+        self.assertIn("Do not replay.", block["text"])
+        self.assertFalse(result["_meta"]["computer-use"]["observationBlocks"])
 
 
 class PurePresentationCheckpointTests(unittest.TestCase):

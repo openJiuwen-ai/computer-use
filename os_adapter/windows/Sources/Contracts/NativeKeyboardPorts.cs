@@ -15,7 +15,7 @@ namespace ComputerUse.Windows
             Code = code;
             Up = up;
             Unicode = unicode;
-            Extended = !unicode && (code >= 33 && code <= 46 || code == 91);
+            Extended = !unicode && (code >= 33 && code <= 46 || code == 91 || code == 93);
         }
     }
 
@@ -26,13 +26,25 @@ namespace ComputerUse.Windows
         internal string Role, Label, EditorRole, FocusedNode, EditorNode, EditorOwner;
         internal bool? Enabled, Focusable, TextWritable;
         internal bool TextSelection, SelectionPreparable, WritableTextRange;
-        internal bool Foreground, WindowRoute, Focused;
+        internal bool Foreground, WindowRoute, Focused, LocalFocus;
         internal bool Ready
         {
             get {
-                return Enabled == true && Foreground && WindowRoute && Focused;
+                return Enabled == true && (LocalFocus || Foreground && WindowRoute && Focused);
             }
         }
+    }
+
+    internal sealed class NativeFocusCall
+    {
+        internal string Mechanism;
+        internal Action Send; // null only when already focused
+    }
+
+    internal interface INativeAddressedFocus
+    {
+        // Resolve and recheck inside the selected native execution step.
+        NativeFocusCall ResolveFocus(Dictionary<string, object> target, string[] within, Request request);
     }
 
     internal interface INativeKeyboardProvider
@@ -40,18 +52,9 @@ namespace ComputerUse.Windows
         NativeKeyboardState Read(Dictionary<string, object> target, string[] within, Request request,
                                  bool text = false);
         void RequireIdle(NativeKeyEvent[] events, Request request);
-        void Activate(NativeKeyboardState state, Request request);
         void Focus(NativeKeyboardState state, Request request);
-        // No request/deadline argument: paired releases must survive cancellation
-        // and target destruction. Return the native accepted-event count.
-        int Send(NativeKeyEvent[] events);
     }
 
-    internal interface INativeKeyboardEditorPreparation
-    {
-        void PrepareEditor(NativeKeyboardState state, NativeWriteOperation operation, Request request,
-                           List<string> preparation);
-    }
     // One fresh sample for one typed scalar/selection guard, inside the same
     // native execute call. No result grants authority to a later scalar.
     // Composite discovery and clipboard sequences retain their original path.

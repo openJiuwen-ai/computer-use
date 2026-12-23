@@ -43,7 +43,7 @@ fn shallow_source_keeps_deep_heading_sections_on_an_sdk_worker_stack() {
     let source = format!(r#"{{"ref":"0","role":"window","children":[{}]}}"#, children.join(","));
     let projection = projection(&source, HEADINGS + 2);
     let geometry = Geometry::default();
-    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
     std::thread::scope(|scope| {
         std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(scope, || {
             let mut plan = GeometricPlan::seed(&context, true).unwrap();
@@ -80,7 +80,7 @@ fn adjacent_full_height_native_groups_are_named_as_panes() {
         (5, 20.0, 5.0, 25.0, 25.0),
     ]);
     let panes = |frames: &Geometry| {
-        let context = GeometricContext { projection: &source, geometry: frames, facts: None, atoms: None };
+        let context = GeometricContext { projection: &source, geometry: frames, facts: None, shapes: None };
         let plan = GeometricPlan::build(&context, true).unwrap();
         let native = |id| {
             let block = plan.block(plan.ref_locations[&NodeId(id)]).unwrap();
@@ -117,7 +117,7 @@ fn native_panes_keep_independent_sources_across_recursive_region_layout() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let root = plan.block(plan.roots[0]).unwrap();
@@ -166,7 +166,7 @@ fn unmeasured_unit_is_a_local_barrier() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let root = plan.block(plan.roots[0]).unwrap();
@@ -195,7 +195,7 @@ fn coincident_control_keeps_independent_native_action_owners() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let window = plan.block(plan.roots[0]).unwrap();
@@ -221,7 +221,7 @@ fn invalid_optional_layout_recovers_only_the_closed_original_subtree() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let owner = plan.source_block(NodeId(1)).unwrap();
@@ -259,7 +259,7 @@ fn alignment_and_column_refinement_keep_sparse_rows_and_original_members() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::seed(&context, true).unwrap();
     let items = [5, 3, 4, 2, 1].map(|id| alignment::LayoutItem {
@@ -267,7 +267,7 @@ fn alignment_and_column_refinement_keep_sparse_rows_and_original_members() {
         bounds: geometry[&NodeId(id)].clone(),
     });
     let alignment = alignment::analyze(&items).unwrap();
-    let columns = columns::project_columns(&alignment).unwrap();
+    let columns = columns::project_columns(&alignment, None).unwrap();
     assert_eq!(columns.alignments, ["left", "left"]);
     assert_eq!(
         columns.rows.iter().map(|row| row.slots.as_slice()).collect::<Vec<_>>(),
@@ -279,30 +279,8 @@ fn alignment_and_column_refinement_keep_sparse_rows_and_original_members() {
     );
 }
 
-fn atom(role: &str, caption: Option<&str>) -> AtomLayoutEvidence {
-    AtomLayoutEvidence {
-        role_label: role.to_owned(),
-        source_description: None,
-        state_labels: Vec::new(),
-        has_actions: false,
-        actions_unavailable: false,
-        declarations: false,
-        partial: false,
-        focused: false,
-        slots: caption
-            .map(|caption| AtomSlot {
-                key: "name".into(),
-                format: "text".into(),
-                value: Value::Text(caption.into()),
-                block: false,
-                caption: true,
-                protected: false,
-                preview: false,
-                label: None,
-            })
-            .into_iter()
-            .collect(),
-    }
+fn atom(_role: &str, caption: Option<&str>) -> LayoutShape {
+    LayoutShape::sample(caption)
 }
 
 #[test]
@@ -328,7 +306,7 @@ fn coincident_objects_keep_all_sources_without_inventing_columns() {
         .iter()
         .enumerate()
         .all(|(i, row)| row.members == [BlockId(i)]));
-    assert!(columns::project_columns(&layout).is_none());
+    assert!(columns::project_columns(&layout, None).is_none());
 }
 
 #[test]
@@ -396,7 +374,7 @@ fn renamed_public_references_and_atom_text_keep_the_same_grid() {
             projection: &p,
             geometry: &g,
             facts: None,
-            atoms: None,
+            shapes: None,
         };
         let plan = GeometricPlan::build(&cx, true).unwrap();
         let grid = plan.geometric_patterns.iter().find(|p| p.kind == "grid").unwrap();
@@ -433,7 +411,7 @@ fn declared_reading_direction_applies_to_numeric_controls() {
     let cx = GeometricContext {
         projection: &p,
         geometry: &g,
-        atoms: None,
+        shapes: None,
         facts: None,
     };
     let plan = GeometricPlan::build(&cx, true).unwrap();
@@ -456,7 +434,7 @@ fn similar_controls_only_share_a_line_with_spatial_evidence() {
         (geometry(&[(1, 10.0, 10.0, 80.0, 20.0), (2, 110.0, 10.0, 80.0, 20.0), (3, 210.0, 10.0, 80.0, 20.0)]), "visual-row"),
         (Geometry::new(), "sequence"),
     ] {
-        let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
         let plan = GeometricPlan::build(&context, true).unwrap();
         let root = plan.block(plan.roots[0]).unwrap();
         if expected == "visual-row" {
@@ -488,7 +466,7 @@ fn ordered_ancestor_and_multiline_payload_do_not_block_local_rows() {
         (2, 10.0, 10.0, 210.0, 30.0),
         (3, 10.0, 10.0, 80.0, 30.0), (4, 110.0, 10.0, 80.0, 30.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     rows::group_rows(&mut plan, &context).unwrap();
     let owner = plan.block(plan.source_block(NodeId(2)).unwrap()).unwrap();
@@ -510,7 +488,7 @@ fn mixed_direction_row_keeps_capture_order_without_losing_layout() {
         (0, 0.0, 0.0, 350.0, 200.0),
         (1, 110.0, 10.0, 80.0, 30.0), (2, 10.0, 10.0, 80.0, 30.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let root = plan.block(plan.roots[0]).unwrap();
     let [row] = root.children.as_slice() else { panic!("one visual row") };
@@ -531,7 +509,7 @@ fn menu_owns_its_child_order_even_when_rectangles_suggest_reordering() {
         (0, 0.0, 0.0, 120.0, 120.0),
         (1, 10.0, 60.0, 100.0, 20.0), (2, 10.0, 10.0, 100.0, 20.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     rows::order_regions(&mut plan, &context);
     assert_eq!(plan.block_sources(plan.roots[0]), [NodeId(0), NodeId(1), NodeId(2)]);
@@ -553,7 +531,7 @@ fn overlapping_units_do_not_block_unrelated_spatial_segments() {
         (1, 10.0, 10.0, 80.0, 40.0), (2, 20.0, 30.0, 80.0, 40.0),
         (3, 10.0, 120.0, 80.0, 30.0), (4, 110.0, 120.0, 80.0, 30.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let plan = GeometricPlan::seed(&context, true).unwrap();
     let scope = scopes::scope_plan(&plan, &context, plan.roots[0], None).unwrap();
     assert_eq!(scope.unplaced, [plan.source_block(NodeId(1)).unwrap(), plan.source_block(NodeId(2)).unwrap()]);
@@ -573,7 +551,7 @@ fn scope_reuses_only_unchanged_measurements() {
         (0, 0.0, 0.0, 350.0, 300.0),
         (1, 10.0, 10.0, 80.0, 30.0), (2, 110.0, 10.0, 80.0, 30.0),
     ]);
-    let mut context = GeometricContext { projection: &projection, geometry: &horizontal, facts: None, atoms: None };
+    let mut context = GeometricContext { projection: &projection, geometry: &horizontal, facts: None, shapes: None };
     let plan = GeometricPlan::seed(&context, true).unwrap();
     let root = plan.roots[0];
     let original = scopes::scope_plan(&plan, &context, root, None).unwrap();
@@ -609,6 +587,35 @@ fn region_runs_check_all_ancestors_and_ignore_unassigned_sources() {
 }
 
 #[test]
+fn scope_caption_index_skips_empty_reports_but_keeps_one_way_links() {
+    let projection = projection(
+        r#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"staticText","value":"Caption","children":[]},
+            {"ref":"2","role":"button","name":"Open","children":[]}
+        ]}"#, 3,
+    );
+    let boxes = geometry(&[
+        (0, 0.0, 0.0, 250.0, 100.0), (1, 10.0, 10.0, 80.0, 30.0), (2, 110.0, 10.0, 80.0, 30.0),
+    ]);
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
+    let mut plan = GeometricPlan::seed(&context, true).unwrap();
+    let root = plan.roots[0];
+    let owners = scopes::owners(&plan, &plan.block(root).unwrap().children);
+    let report = |targets, complete| Relation {
+        source: NodeId(2), property: "labelled_by".into(), kind: "labelled_by".into(),
+        targets, complete, confirmed: true,
+    };
+    for complete in [false, true] {
+        plan.set_relations(vec![report(vec![], true), report(vec![], false), report(vec![NodeId(1)], complete)]);
+        assert_eq!(plan.native.relations.len(), 3);
+        assert!(scopes::linked_members(&owners, &plan, &context));
+        let scope = scopes::scope_plan(&plan, &context, root, None).unwrap();
+        assert_eq!(scope.keep_together.len(), usize::from(complete));
+        assert_eq!(plan.caption_relations().count(), 1);
+    }
+}
+
+#[test]
 fn uncertain_order_relation_preserves_independent_layout_segments() {
     let projection = projection(
         r#"{"ref":"0","role":"window","children":[
@@ -622,7 +629,7 @@ fn uncertain_order_relation_preserves_independent_layout_segments() {
         (0, 0.0, 0.0, 350.0, 300.0), (1, 10.0, 10.0, 80.0, 30.0),
         (2, 10.0, 120.0, 80.0, 30.0), (3, 110.0, 120.0, 80.0, 30.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let neutral = scopes::scope_plan(&plan, &context, plan.roots[0], None).unwrap();
     plan.set_relations(vec![Relation {
@@ -653,7 +660,7 @@ fn repeated_top_and_left_anchors_preserve_grid_despite_bad_heights() {
         (3, 10.0, 74.0, 150.0, 189.0), (4, 180.0, 74.0, 150.0, 189.0),
         (5, 10.0, 138.0, 150.0, 253.0), (6, 180.0, 138.0, 150.0, 253.0),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, shapes: None };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let root = plan.block(plan.roots[0]).unwrap();
     let [grid] = root.children.as_slice() else { panic!("one grid, decisions: {:?}", plan.decisions) };
@@ -687,7 +694,7 @@ fn final_member_plans_keep_all_empty_and_named_controls_addressable() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: Some(&atoms),
+        shapes: Some(&atoms),
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let children = &plan.block(plan.roots[0]).unwrap().children;
@@ -712,13 +719,13 @@ fn wrapper_layout_does_not_depend_on_action_disclosure() {
         (NodeId(1), atom("group", Some("Wrapper"))),
         (NodeId(2), atom("button", Some("Target"))),
     ]);
-    let make_plan = |atoms: &HashMap<NodeId, AtomLayoutEvidence>| {
+    let make_plan = |atoms: &HashMap<NodeId, LayoutShape>| {
         GeometricPlan::build(
             &GeometricContext {
                 projection: &projection,
                 geometry: &geometry,
                 facts: None,
-                atoms: Some(atoms),
+                shapes: Some(atoms),
             },
             true,
         )
@@ -746,14 +753,14 @@ fn local_row_path_keeps_cell_and_button_numbers_when_the_outer_table_is_unknown(
             {"ref":"3","role":"button","name":"Discover","children":[]}]}]}]}"#, 4);
     let geometry = Geometry::new();
     let atoms = plan_atoms(&p, &AtomOptions { compact: true, ..Default::default() }).unwrap();
-    let evidence = atoms.layout_evidence();
-    let context = GeometricContext { projection: &p, geometry: &geometry, facts: None, atoms: Some(&evidence) };
+    let evidence = layout_inputs(&p);
+    let context = GeometricContext { projection: &p, geometry: &geometry, facts: None, shapes: Some(&evidence) };
     for confirmed in [false, true] {
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
-        plan.relations = [1,2].into_iter().map(|id| Relation {
+        plan.set_relations([1,2].into_iter().map(|id| Relation {
             source: NodeId(id), property: "children".into(), kind: "children".into(),
             targets: vec![NodeId(id+1)], complete: true, confirmed: id == 1 || confirmed,
-        }).collect();
+        }).collect());
         terminal::plan_record_members(&mut plan, &context).unwrap();
         let rendered = render_geometric(&plan.freeze().unwrap(), &p, &atoms, &WriterOptions::default(), &mut Default::default()).unwrap().section;
         assert_eq!(rendered.nodes.len(), 4);
@@ -777,12 +784,12 @@ fn lone_zero_width_text_keeps_its_reference_and_mixed_content_stays_literal() {
           {"ref":"3","role":"staticText","value":"a\u200bb","children":[]}]}]}"#, 4);
     let geometry = Geometry::new();
     let atoms = plan_atoms(&p, &AtomOptions { compact: true, ..Default::default() }).unwrap();
-    let context = GeometricContext { projection: &p, geometry: &geometry, facts: None, atoms: None };
+    let context = GeometricContext { projection: &p, geometry: &geometry, facts: None, shapes: None };
     let plan = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
     let styles = readable::plan(&p, &plan, &atoms, &SharingPlan::default()).unwrap();
     let options = WriterOptions::from_plans(&plan, &atoms, None, None, Some(&styles), None).unwrap();
     let rendered = render_geometric(&plan, &p, &atoms, &options, &mut Default::default()).unwrap().section;
-    assert!(rendered.text.lines().any(|l| l.contains("Folder") && l.contains("[2 static text U+200B]")), "{}", rendered.text);
+    assert!(rendered.text.lines().any(|l| l.contains("Folder") && l.contains("[2 static text Value: U+200B]")), "{}", rendered.text);
     assert!(rendered.text.contains("a\u{200b}b"));
     assert!(rendered.nodes.iter().find(|n| n.reference == "2").unwrap().content.contains('\u{200b}'));
 }
@@ -813,7 +820,7 @@ fn visual_span_survives_translation_and_scale_with_one_original_member() {
             .collect();
         items.reverse();
         let aligned = alignment::analyze(&items).unwrap();
-        let grid = columns::project_columns(&aligned).unwrap();
+        let grid = columns::project_columns(&aligned, None).unwrap();
         assert_eq!(grid.rows[2].members, [BlockId(4)]);
         assert_eq!(
             grid.rows[2].spans,

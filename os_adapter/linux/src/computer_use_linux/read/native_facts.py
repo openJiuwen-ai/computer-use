@@ -628,7 +628,7 @@ class NativeFacts:
             gap = "Table coordinate prefix incomplete: " + status.get("detail", status["state"])
         return TableCellRead(objects, total, gap, shape)
 
-    def relation(self, node, relation_property, *, limit=128, cursor=None, retain=None):
+    def relation(self, node, relation_property, *, limit=128, cursor=None, retain=None, gaps=None):
         base = dict(source=node.ref, property=relation_property, targets=[], certainty="confirmed")
         failures = []
         page = None
@@ -687,6 +687,9 @@ class NativeFacts:
             if not objects and not total and not gap:
                 base["state"] = "absent" if relation_property in ("parent", "TableCell.table") else "complete"
             if gap:
+                # A final geometry or count check can fail even after a full page.
+                if gaps is not None:
+                    gaps.add(relation_property)
                 base["detail"] = (base.get("detail", "") + (" " if "detail" in base else "") + gap)[:4096]
                 if failures:
                     base["failures"] = failures
@@ -713,6 +716,7 @@ class NativeFacts:
         self.until = min(time.monotonic() + 5, ctx.deadline - 0.1)
         root = self.store.get(target["node"], target["surface"])
         nodes, relations, seen, unread, reasons = [], [], set(), set(), []
+        partial_relations = set()
         edge_count, wire_size = 0, 0
         pending = deque([(root.ref, 0)])
         properties = list(RELATIONS) + [p for p in query.get("followRelations", []) if p not in RELATIONS]
@@ -748,6 +752,7 @@ class NativeFacts:
                 nodes.append(collected)
                 wire_size += len(json.dumps(collected, ensure_ascii=True))
                 for property_name in properties:
+                    is_page = page is not None and ref == root.ref and property_name == page["property"]
                     # Global graph limits include relation-only references.
                     remaining = min(8000 - len(retained), 24000 - edge_count)
                     if remaining <= 0:
@@ -759,23 +764,37 @@ class NativeFacts:
                             state="partial",
                             detail="Native graph reference budget exhausted.",
                         )
+                        if not reasons:
+                            reasons.append(edge["detail"])
                     else:
-                        selected = (
-                            page if page is not None and ref == root.ref and property_name == page["property"] else {}
-                        )
+                        selected = page if is_page else {}
                         edge = self.relation(
                             node,
                             property_name,
                             limit=min(remaining, selected.get("limit", 128)),
                             cursor=selected.get("cursor"),
                             retain=retained,
+                            gaps=partial_relations,
                         )
                     relations.append(edge)
                     edge_count += len(edge["targets"])
                     wire_size += len(json.dumps(edge, ensure_ascii=True))
-                    unread.update(edge["targets"])
-                    is_page = page is not None and ref == root.ref and property_name == page["property"]
-                    if depth < query["maxDepth"] and (property_name in followed or is_page):
+                    # The wire encoder still declares every target. A parent or table
+                    # link outside the requested traversal is not a missed descendant.
+                    if property_name not in followed and not is_page:
+                        continue
+                    if edge["state"] == "error":
+                        # Failure before the first target (e.g. child count) leaves no unread token.
+                        partial_relations.add(property_name)
+                    elif remaining > 0 and edge["state"] == "partial":
+                        # A requested page can be complete even though its relation has
+                        # other pages. A hole within the page may have no target token.
+                        available = edge["total"] - edge.get("offset", 0)
+                        if not is_page or len(edge["targets"]) < min(page["limit"], available):
+                            partial_relations.add(property_name)
+                    if depth >= query["maxDepth"]:
+                        unread.update(edge["targets"])
+                    else:
                         children = [(child, depth + 1) for child in edge["targets"] if child not in seen]
                         if property_name in ("Selection.selectedChildren", "Table.viewportCandidates") and not is_page:
                             # Selected objects can lie far beyond the bounded
@@ -786,6 +805,8 @@ class NativeFacts:
                 if len(nodes) % 32 == 0:
                     self.ax.pump()
         unread.difference_update(seen)
+        if partial_relations:
+            reasons.append(f"Partial relation data for {', '.join(sorted(partial_relations))}.")
         if unread:
             reasons.append("Related objects remain unread within this node/depth/time budget.")
         if time.monotonic() >= self.until:

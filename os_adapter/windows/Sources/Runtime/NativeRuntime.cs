@@ -15,6 +15,7 @@ namespace ComputerUse.Windows
                                                       "requestDedup",
                                                       "nativeOperations",
                                                       "nativeDirectory",
+                                                      "nativeWindowCatalogue",
                                                       "nativeWindowTitleSelection",
                                                       "nativeStrictWindowRead",
                                                       "nativeReadMetadataPoolV1",
@@ -43,7 +44,8 @@ namespace ComputerUse.Windows
                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
                     .Concat(new[] { "nativeFrameStreamV1" })
-                    .Concat(launch == null ? new string[0] : new[] { "nativeLaunch", "nativeWindowsApplicationLookup" })
+                    .Concat(launch == null ? new string[0] : new[] { "nativeLaunch", "nativeWindowsApplicationLookup",
+                                                                      "nativeBackgroundApplicationReopen" })
                     .ToArray();
             }
         }
@@ -54,6 +56,8 @@ namespace ComputerUse.Windows
         readonly NativeQueryPipeline queries;
         readonly NativeCapturePipeline captures;
         readonly NativeExecution writer;
+        readonly Func<Dictionary<string, object>, Func<bool>> observeOwner;
+        readonly Action<Dictionary<string, object>, string> noteVisualInput;
         readonly INativeHeldDrag heldDrag;
         readonly FrameStreamHost frames = new FrameStreamHost();
         readonly NativeApplicationLaunch launch;
@@ -102,13 +106,17 @@ namespace ComputerUse.Windows
             string session, INativeReadBackend reader, NativeExecution writer = null,
             INativeCaptureBackend capture = null,
             Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer = null,
-            NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null)
+            NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null,
+            Func<Dictionary<string, object>, Func<bool>> observeOwner = null,
+            Action<Dictionary<string, object>, string> noteVisualInput = null)
         {
             this.session = session;
             this.heldDrag = heldDrag;
             binding = raw => NativeBinding.Resolve(raw, session);
             this.reader = reader;
             this.writer = writer;
+            this.observeOwner = observeOwner;
+            this.noteVisualInput = noteVisualInput;
             this.launch = launch;
             this.capture = capture;
             var live = capture as NativeCapture;
@@ -242,7 +250,7 @@ namespace ComputerUse.Windows
 
             if (method == "begin")
             {
-                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers");
+                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers,dispatchEvidence");
                 string mode = Wire.Str(p, "mode");
                 var intent = Wire.Object(p["intent"]);
                 var target = NativeBinding.Resolve(p["target"], session, allowGlobal: true, allowInstallation: launch != null);
@@ -252,6 +260,9 @@ namespace ComputerUse.Windows
                 string kind = Wire.Str(intent, "kind");
                 var parameters = Wire.Object(intent["parameters"]);
                 bool writable = mode == "write";
+                bool evidence = p.ContainsKey("dispatchEvidence");
+                if (evidence && (!writable || Wire.Str(p, "dispatchEvidence") != "v1"))
+                    throw new Failure("invalid_request", "dispatch evidence requires a write operation");
                 bool clickV1 = p.ContainsKey("clickContract");
                 if (global && (!writable || !Wire.Bool(intent, "globalInput") || clickV1))
                     throw new Failure("invalid_request", "global input requires an explicit primitive write intent");
@@ -270,9 +281,11 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request", "intent evidence requires an addressed element edit or menu");
                 if (installation)
                 {
-                    if (!writable || kind != "launch" || parameters.Count != 0)
-                        throw new Failure("invalid_request", "an installation binding requires an empty launch intent");
-                    launch.Require(Wire.Str(target, "application"));
+                    if (!writable || (kind != "launch" && kind != "reopen") || parameters.Count != 0)
+                        throw new Failure("invalid_request", "an application binding requires a launch or reopen intent");
+                    if (kind == "launch") launch.Require(Wire.Str(target, "application"));
+                    else if (!Wire.Str(target, "application").StartsWith("application:", StringComparison.Ordinal))
+                        throw new Failure("invalid_request", "reopen requires a retained running application");
                 }
                 else if (writable)
                 {
@@ -290,7 +303,16 @@ namespace ComputerUse.Windows
                 if (operation != null)
                     throw new Failure("busy", "another native operation is active");
                 r.Check();
-                bool heldLease = writable && heldDrag != null && heldDrag.Admit(kind, parameters, global, r);
+                // Observe ownership across every directed write, including
+                // the gap between point inspection and the first DOWN.
+                var sameOwner = writable && !global && !installation && observeOwner != null
+                    ? observeOwner(target) : null;
+                bool companion = writable && !global && !installation && target["surface"] != null &&
+                                 kind != "drag" && !NativeDragRequest.IsHeld(kind);
+                bool heldLease = writable && heldDrag != null &&
+                    heldDrag.Admit(kind, parameters, global, r, companion ? target : null);
+                if (heldLease && companion)
+                    NativeResourcePipeline.Acquire(false, target, r, reader, null, ref lease, ref retired);
                 if (!installation && !heldLease)
                     NativeResourcePipeline.Acquire(writable, target, r, global ? null : reader,
                                                    writer == null ? null : new Func<Request, IDisposable>(writer.Acquire),
@@ -300,7 +322,7 @@ namespace ComputerUse.Windows
                 deadline = r.Deadline;
                 highStep = 0;
                 write = writable ? new NativeWriteOperation(target, intent, clickV1, clickVersion == "v3",
-                                                            intentEvidence, actionIntentOffers) : null;
+                                                            intentEvidence, actionIntentOffers, sameOwner) : null;
                 if (write != null && !installation && displayPointer != null)
                 {
                     string displayOperation = operation;
@@ -311,6 +333,11 @@ namespace ComputerUse.Windows
 
                 var begun = Wire.Obj("operation", operation, "target", new Dictionary<string, object>(original),
                                      "remainingMs", Math.Max(0, (int)Math.Floor(deadline - Wire.Now)));
+                if (evidence)
+                {
+                    write.DispatchEvidence = true;
+                    begun["dispatchEvidence"] = "v1";
+                }
                 if (intentEvidence)
                     begun["intentEvidence"] = "v1";
                 if (actionIntentOffers)
@@ -320,6 +347,17 @@ namespace ComputerUse.Windows
                 return begun;
             }
 
+            if (method == "reopenApplication")
+            {
+                Wire.Keys(p, "operation");
+                if (launch == null || operation != Wire.Str(p, "operation") || write == null ||
+                    !Equals(write.Intent["kind"], "reopen") || highStep != 0)
+                    throw new Failure("stale_target", "the original application reopen request is no longer available");
+                r.Deadline = Math.Min(r.Deadline, deadline);
+                r.Check();
+                highStep = 1;
+                return launch.Reopen(original, r);
+            }
             if (method == "execute")
                 return Execute(p, r);
             if (method == "locatePoint")
@@ -364,6 +402,8 @@ namespace ComputerUse.Windows
                 throw new Failure("stale_target", "native write operation is unknown or expired");
             if (NativeBinding.IsGlobal(original) && step != 1)
                 throw new Failure("invalid_request", "a global operation dispatches one primitive");
+            if (installation && write != null && !Equals(write.Intent["kind"], "launch"))
+                throw new Failure("invalid_request", "the original application intent cannot launch a new instance");
             if (installation != NativeBinding.IsInstallation(target) ||
                 installation && (step != 1 || !NativeWriteOperation.Same(original, target)))
                 throw new Failure("invalid_request", "an application launch dispatches one primitive in its original scope");
@@ -396,6 +436,21 @@ namespace ComputerUse.Windows
                 r.Check();
                 object result = installation ? launch.Execute(write, target, command, r)
                                              : writer.Execute(write, command, r, operation, step);
+                // The addressed mouse/key owner may be in another process.
+                // Its local paint clock cannot protect this worker's next
+                // directory or capture. Record delivery (including uncertainty)
+                // once, after the actual step and outside journal replay.
+                if (noteVisualInput != null && !installation && !NativeBinding.IsGlobal(original) &&
+                    !Equals(Wire.Object(result)["dispatch"], "notDispatched"))
+                    noteVisualInput(target, (string)write.Intent["kind"]);
+                if (write.InputRevoked)
+                {
+                    var record = Wire.Object(result);
+                    if (!record.ContainsKey("impact") || record["impact"] == null)
+                        record["impact"] = Wire.Obj("coverage", "partial", "effects", new object[0],
+                                                    "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
+                    Wire.Object(record["impact"])["revocationReason"] = write.RevocationReason ?? "directedOwner";
+                }
                 PromoteWorkerRetirement();
                 PreserveRetiredReceipt(Wire.Object(result));
                 var copy = new Dictionary<string, object>(command);

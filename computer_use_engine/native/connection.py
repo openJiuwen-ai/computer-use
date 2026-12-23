@@ -23,6 +23,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.native import driver_exec
 from computer_use.interaction.read.accessibility.frame import NativeReadFrame
 from computer_use.native.preview import get_preview_handler, read_previews
+from computer_use.native.windows_process import start_windows_driver
 from computer_use.paths import installed_backend_unavailable_reason, native_driver
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.execution import (
@@ -48,6 +49,21 @@ from computer_use.protocol.session import (
 from computer_use.runtime_provenance import startup_provenance
 
 requestCleanupGraceMs, driverTerminationGraceMs = 750, 1000
+
+
+async def _confirmed_windows_exit(child, watcher):
+    """An EOF by itself never retires the owner. Check its original process handle."""
+    if watcher is None:
+        return False
+    if child.returncode is None and child.poll() is None:
+        return False
+    if not watcher.done():
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+    child.close_pipes()
+    return True
+
+
 _MAX_FRAME_BYTES = 64 * 1024 * 1024
 _OPERATION_DECODERS = {
     "prepareObservation": decode_observation_preparation_request,
@@ -114,6 +130,8 @@ class Connection:
         self._stderr_reader = None
         self._preview_transport = None
         self._child_uses_eof = False
+        self._windows_watcher = None
+        self._input_guard = None
         self._retained_session = ContextVar("computer_use_retained_native_session", default=None)
         self._picker_windows = None
         self._picker_setup = None
@@ -248,9 +266,15 @@ class Connection:
         if preview is not None:
             read_fd, write_fd = os.pipe()
         provenance = startup_provenance(command)
+        release_guard = None
         try:
             env = dict(os.environ)
             if windows:
+                if default_path is not None:
+                    from computer_use.windows_guard import _prepare_driver
+
+                    wait = 0.05 if deadline is None else min(0.05, max(0, deadline - _now()) / 20000)
+                    release_guard = await _prepare_driver(env, wait)
                 env.pop("COMPUTER_USE_PREVIEW_FD", None)
                 env.pop("COMPUTER_USE_LIFETIME_FD", None)
                 program = [command, *driver.get("args", [])]
@@ -266,7 +290,8 @@ class Connection:
                     *driver.get("args", []),
                 ]
                 options = dict(pass_fds=tuple(fd for fd in (write_fd, lifetime) if fd >= 0))
-            child = await asyncio.create_subprocess_exec(
+            start = start_windows_driver if windows else asyncio.create_subprocess_exec
+            child = await start(
                 *program,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -275,6 +300,8 @@ class Connection:
                 **options,
             )
         except BaseException:
+            if release_guard is not None:
+                release_guard()
             if read_fd >= 0:
                 os.close(read_fd)
             raise
@@ -290,7 +317,23 @@ class Connection:
             )
             self._preview_transport = transport
             self._track(read_previews(reader, preview))
-        self._track_child(child, command, provenance)
+        watcher = self._track_child(child, command, provenance)
+        if windows:
+            self._windows_watcher = watcher
+        if release_guard is not None:
+            self._input_guard = release_guard
+            watcher.add_done_callback(lambda _: release_guard())
+
+    def _bind_guard(self, method, params):
+        if self._input_guard is None or "nativeDeferredInputGuardV1" not in self.capabilities:
+            return
+        child, session = self._child, self.session
+
+        def publish(endpoint):
+            if self._child is child and self.session == session:
+                self._write({"version": self.protocol_version, "session": session, "inputGuard": endpoint})
+
+        self._input_guard.bind(publish, retry=method == "begin" and params.get("mode") == "write")
 
     def _track_child(self, child, command, provenance):
         diagnostic(
@@ -305,9 +348,9 @@ class Connection:
             )
         )
         atexit.register(self._on_exit)
-        self._track(self._read_stdout(child))
+        stdout = self._track(self._read_stdout(child))
         self._stderr_reader = self._track(self._read_stderr(child, self._traces))
-        self._track(self._watch(child))
+        return self._track(self._watch(child, stdout))
 
     def _on_exit(self):
         child = self._child
@@ -329,6 +372,10 @@ class Connection:
                     break
                 if self._child is child:
                     self._receive(data)
+            # Startup can fail before hello. EOF and the process notification
+            # may both precede the last diagnostic on the independent pipe.
+            if self._child is child and self._handshake is not None and self._stderr_reader is not None:
+                await asyncio.wait((self._stderr_reader,), timeout=requestCleanupGraceMs / 1000)
             if self._child is child:
                 self.close(
                     RuntimeError(
@@ -389,8 +436,10 @@ class Connection:
         if buffer:
             emit(buffer, partial=True)
 
-    async def _watch(self, child):
+    async def _watch(self, child, stdout=None):
         code = await child.wait()
+        if self._child is child and stdout is not None and self._handshake is not None:
+            await asyncio.wait((stdout,), timeout=requestCleanupGraceMs / 1000)
         if self._child is child:
             self.close(
                 RuntimeError(f"driver exited ({code})" + (": " + trim(self._diagnostic) if self._diagnostic else ""))
@@ -404,6 +453,7 @@ class Connection:
             return await self._request(
                 method, params, options.get("timeoutMs") if options is not None else None,
                 decode_response=decode_response,
+                on_cancelled_reply=options.get("onCancelledReply") if options is not None else None,
             )
         finally:
             self._requesting = False
@@ -426,10 +476,12 @@ class Connection:
                 confirmed = receipt.get("windows")
                 exact = [{"windowID": window, "pid": pid} for window, pid in windows]
                 count = receipt.get("count")
-                ready = receipt.get("status") == "ready" and type(count) is int and count == len(windows)
-                confirmed_windows = ready and self._child is not None and confirmed == exact
+                ready = receipt.get("status") == "ready" and self._child is not None
+                exact_count = isinstance(count, int) and not isinstance(count, bool) and count == len(windows)
+                confirmed_windows = ready and exact_count and confirmed == exact
                 if not confirmed_windows or any(
-                    (type(item[key]) is not int for item in confirmed for key in ("windowID", "pid"))
+                    not isinstance(value, int) or isinstance(value, bool)
+                    for item in confirmed for value in item.values()
                 ):
                     reason = receipt.get("reason") or "The driver did not confirm every requested window."
                     raise local_failure(str(reason), "execution_failed", "connection")
@@ -467,7 +519,7 @@ class Connection:
         # connection; only driver retirement is independent cleanup work.
         await future
 
-    async def _request(self, method, params, budget, *, decode_response=None):
+    async def _request(self, method, params, budget, *, decode_response=None, on_cancelled_reply=None):
         if method is not None and method not in REQUEST_EFFECTS:
             raise local_failure("unsupported native protocol-6 method", "invalid_request", method)
         if self._pending is not None or self._waiting_for_exit:
@@ -556,6 +608,7 @@ class Connection:
             remaining()
             await self._connect(deadline)
             await self._negotiate(remaining())
+            self._bind_guard(method, params)
         except asyncio.CancelledError:
             self.close(RuntimeError("connection request cancelled before dispatch"))
             raise
@@ -702,63 +755,25 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        missing_action_intents = (
-            True
-            if (
-                method == "begin"
-                and params.get("intent", {}).get("kind") in ("click", "openMenu")
-                and params.get("target", {}).get("capture") is None
-                and "nativeActionIntents" not in self._hello["capabilities"]
-                and not raw_global
-            )
-            else False
-        )
-        if missing_action_intents:
-            raise local_failure(
-                "backend does not provide nativeActionIntents",
-                "unsupported_operation",
-                method,
-            )
-        keyboard_intent = params["intent"]["kind"] if method == "begin" else None
-        requires_keyboard_contract = (
-            keyboard_intent in ("focus", "key")
-            and (not raw_global)
-            and ("nativeKeyboardIntents" not in self.capabilities)
-        )
-        if requires_keyboard_contract and (
-            not (keyboard_intent == "focus" and "nativeFocusIntentV1" in self.capabilities)
-        ):
-            raise local_failure(
-                "backend does not provide nativeKeyboardIntents"
-                if keyboard_intent == "key"
-                else "backend does not provide nativeFocusIntentV1 or nativeKeyboardIntents",
-                "unsupported_operation",
-                method,
-            )
-        text_intent = method == "begin" and params.get("intent", {}).get("kind") in ("insert", "paste")
-        if text_intent and "nativeTextInput" not in self._hello["capabilities"] and not raw_global:
-            raise local_failure(
-                "backend does not provide nativeTextInput",
-                "unsupported_operation",
-                method,
-            )
-        missing_window_scope = (
-            True
-            if (
-                method == "begin"
-                and params.get("mode") == "write"
-                and params.get("target", {}).get("node") is None
-                and params.get("target", {}).get("surface") is not None
-                and "nativeWindowScope" not in self._hello["capabilities"]
-            )
-            else False
-        )
-        if missing_window_scope:
-            raise local_failure(
-                "backend does not provide nativeWindowScope",
-                "unsupported_operation",
-                method,
-            )
+        # A bound begin asks for the operation's actual units. No input
+        # enters the caller's window until an offered primitive is executed.
+        # Unbound requests still need the corresponding protocol endpoint.
+        if method == "begin" and params.get("mode") == "write" and not raw_global:
+            target = params["target"]
+            if target.get("surface") is None:
+                kind = params["intent"]["kind"]
+                if target.get("capture") is not None:
+                    required = "nativeDesktopInput"
+                elif kind in ("click", "openMenu"):
+                    required = "nativeActionIntents"
+                elif kind in ("key", "focus") and not (kind == "focus" and "nativeFocusIntentV1" in self.capabilities):
+                    required = "nativeKeyboardIntents"
+                elif kind in ("insert", "paste"):
+                    required = "nativeTextInput"
+                else:
+                    required = None
+                if required and required not in self.capabilities:
+                    raise local_failure(f"backend does not provide {required}", "unsupported_operation", method)
         if (
             method == "inspect"
             and params.get("query", {}).get("within")
@@ -796,16 +811,6 @@ class Connection:
                 method,
             )
         if (
-            method == "execute"
-            and params.get("command", {}).get("kind") == "native_scroll"
-            and not {"nativeScroll", "nativeScrollPattern"} & set(self._hello["capabilities"])
-        ):
-            raise local_failure(
-                "backend does not provide native scrolling",
-                "unsupported_operation",
-                method,
-            )
-        if (
             method == "inspect"
             and params.get("query", {}).get("actuator", {}).get("relation") == "scrollPointer"
             and "nativeElementScroll" not in self._hello["capabilities"]
@@ -835,14 +840,6 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        if method == "begin" and params.get("mode") == "write" and params.get("target", {}).get("capture") is not None:
-            capability = "nativeDesktopInput" if params["target"].get("surface") is None else "nativePointer"
-            if capability not in self._hello["capabilities"]:
-                raise local_failure(
-                    "backend does not provide " + capability,
-                    "unsupported_operation",
-                    method,
-                )
         id__value, trace_id = self._next_id, str(uuid.uuid4())
         self._next_id += 1
         self._traces[id__value] = trace_id
@@ -852,13 +849,19 @@ class Connection:
             self._command_target(method, params),
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
+        diagnostic_params = params
+        if method == "begin" and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste"):
+            # Diagnostic sinks need the intent kind, never the input text
+            # or chord, including legacy and explicitly global operations.
+            # Keep the original validated command on the wire.
+            diagnostic_params = {**params, "intent": {**params["intent"], "parameters": {"redacted": True}}}
         diagnostic(
             dict(
                 kind="command_start",
                 traceId=trace_id,
                 id=id__value,
                 method=method,
-                params=params,
+                params=diagnostic_params,
                 target=target_value,
                 timeoutMs=timeout_ms_local,
             )
@@ -921,11 +924,81 @@ class Connection:
             )
         except Exception as error:
             self.close(error)
+        child = self._child
+        drain_input = method == "execute" and "nativeCancelledExecuteReply" in self.capabilities
         try:
-            return await future
-        except asyncio.CancelledError:
-            self.close(RuntimeError("host cancelled the request"))
+            if on_cancelled_reply is None and not drain_input:
+                return await future
+            try:
+                # The cancelled call itself drains the terminal reply below.
+                # Wait without cancelling its future or installing a second
+                # exception reporter (shield does the latter on Python 3.14).
+                if not future.done():
+                    await asyncio.wait((future,))
+                return future.result()
+            except ComputerUseError:
+                await self._settle_disconnected_input(pending, timeout_ms_local)
+                raise
+        except asyncio.CancelledError as interrupted:
+            if drain_input:
+                try:
+                    if self._pending is pending:
+                        # A peer with nativeCancelledExecuteReply observes EOF
+                        # even during a synchronous check. Its stdout can still
+                        # carry this command's terminal evidence.
+                        self._cancel_pending(pending)
+                        child.stdin.close()
+                        await asyncio.wait((future,), timeout=requestCleanupGraceMs / 1000)
+                finally:
+                    if self._child is child and child is not None:
+                        self.close(RuntimeError("host cancelled the request"))
+                    if future.done() and not future.cancelled():
+                        future.exception()
+                raise
+            received = on_cancelled_reply is not None and await self._collect_cancelled_reply(
+                pending, timeout_ms_local, interrupted, on_cancelled_reply
+            )
+            if not received and (on_cancelled_reply is None or "retiring" not in pending):
+                self.close(RuntimeError("host cancelled the request"))
             raise
+
+    @staticmethod
+    def _cleanup_seconds(pending, timeout_ms):
+        # Disconnect and cancellation can arrive in either order. Both
+        # drain the original request within one cleanup allowance.
+        now = _now()
+        until = pending.setdefault("cleanupUntil", min(now, pending["startedAt"] + timeout_ms) + requestCleanupGraceMs)
+        return max(0, until - now) / 1000
+
+    async def _settle_disconnected_input(self, pending, timeout_ms):
+        # Only the retiring driver for this request can settle its last
+        # addressed input. Exit itself never confirms a delivery.
+        retiring = pending.get("retiring")
+        if retiring is not None and not retiring.done():
+            await asyncio.wait((retiring,), timeout=self._cleanup_seconds(pending, timeout_ms))
+
+    async def _collect_cancelled_reply(self, pending, timeout_ms, interrupted, receive):
+        """Signal cancellation immediately, then drain only this command's terminal receipt."""
+        future = pending["future"]
+        # The original cancellation crosses the host boundary unchanged.
+        # send_native_unit consumes this evidence once, even if there was no reply.
+        evidence = vars(interrupted)
+        evidence["_terminal_reply"] = None
+        try:
+            if self._pending is pending:
+                self._cancel_pending(pending)
+                await asyncio.wait((future,), timeout=self._cleanup_seconds(pending, timeout_ms))
+            await self._settle_disconnected_input(pending, timeout_ms)
+            if future.done() and not future.cancelled():
+                evidence["_terminal_reply"] = receive(future.result())
+                return True
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - only the original cancellation may escape
+            # Preserve the original cancellation even on disconnect, invalid
+            # evidence or a second cancellation during bounded cleanup.
+            _LOG.debug("No usable terminal receipt after cancellation.", exc_info=True)
+        if not future.cancel() and not future.cancelled():
+            future.exception()
+        return False
 
     def _receive(self, data: bytes) -> None:
         try:
@@ -1086,6 +1159,8 @@ class Connection:
             self._picker_setup.set_result({"status": "failed", "reason": str(error)})
         self._generation += 1
         child_value, pending_value, uses_eof = self._child, self._pending, self._child_uses_eof
+        watcher, self._windows_watcher = self._windows_watcher, None
+        self._input_guard = None
         stderr_reader = self._stderr_reader if self._picker_windows is not None else None
         self._stderr_reader = None
         if pending_value is not None:
@@ -1162,6 +1237,8 @@ class Connection:
                     try:
                         await asyncio.wait_for(child_value.wait(), grace)
                     except TimeoutError:
+                        if await _confirmed_windows_exit(child_value, watcher):
+                            return
                         if child_value.returncode is None:
                             diagnostic(
                                 dict(
@@ -1174,7 +1251,11 @@ class Connection:
                                 child_value.kill()
                             except ProcessLookupError:
                                 _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
-                        await child_value.wait()
+                        if watcher is None:
+                            await child_value.wait()
+                        else:
+                            while not watcher.done() and not await _confirmed_windows_exit(child_value, watcher):
+                                await asyncio.wait((watcher,), timeout=0.1)
                     else:
                         # Preserve the exact picker's final receipts even if the
                         # app exit is observed before its stderr reaches the host.
@@ -1188,6 +1269,8 @@ class Connection:
                         self._retiring = None
 
             self._retiring = asyncio.create_task(retire())
+            if pending_value is not None:
+                pending_value["retiring"] = self._retiring
 
         # A failed observer must neither interrupt process retirement nor
         # replace an action receipt that is already being returned.

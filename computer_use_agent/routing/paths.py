@@ -92,7 +92,8 @@ class VerifySpec:
     execution: field holds read-only observation code ({argument} tokens
     allowed) and expect is the substring the observation output must contain
     (empty: a completed read alone counts as PASS). Failed or undispatched
-    executions are never re-read; unavailable reads degrade to UNKNOWN.
+    executions are never re-read. An unavailable read or a missing substring
+    in a diff or deferred read is UNKNOWN.
 
     json_field resolves the field path against the output's JSON payload;
     a path under the reserved "receipts" prefix instead addresses the
@@ -186,13 +187,14 @@ class RoutePlan:
 class RouteExecution:
     path_id: str
     status: ExecutionStatus
-    dispatched: bool
+    dispatched: bool | None  # SDK script dispatch can be unknown after loss of the worker's reply.
     latency_s: float
     cost: float | None = None
     output: str = ""
     error: str = ""
     verdict: Verdict = Verdict.UNKNOWN
     detail: str = ""
+    observation: str = ""  # Bounded confirmation read, kept separate from action receipts and metrics.
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -201,3 +203,4 @@ class RouteResult:
     executions: tuple[RouteExecution, ...] = ()
     success: bool | None = None  # None: refused or effect unknown
     summary: str = ""
+    user_stopped: bool = False

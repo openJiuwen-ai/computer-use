@@ -37,6 +37,16 @@ enum WindowSharing {
         var leaseReturnTimes = [TimeInterval]()
         var dispatches = 0
         var accepted = 0
+        var cancelAfterPosting: CGEventType?
+
+        func recordPost() {
+            accepted += 1
+            // The pair has accepted the event and released its lock. Trigger
+            // cancellation at that boundary, independent of executor latency.
+            guard let type = cancelAfterPosting, log.times.last?.0 == type else { return }
+            cancelAfterPosting = nil
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
 
         init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
              scope: NativeDragSession.Scope = .global, windowID: UInt32? = nil) {
@@ -64,16 +74,16 @@ enum WindowSharing {
                 },
                 check: { try Task.checkCancellation() }, onDispatch: { self.dispatches += 1 },
                 post: { self.log.append($0) }, postRelease: { [log] in log.append($0) },
-                onPosted: { self.accepted += 1 }, scope: scope, windowID: windowID)
+                onPosted: recordPost, scope: scope, windowID: windowID)
         }
         func move(x: Double, y: Double = 20.5) async throws {
             try await session.move(parameters: parameters(x: x, y: y), check: { try Task.checkCancellation() },
-                                   onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 },
+                                   onDispatch: { self.dispatches += 1 }, onPosted: recordPost,
                                    scope: scope, windowID: windowID)
         }
         func end(_ id: String? = nil) async throws -> Bool {
             try await session.end(parameters: ["gestureId": id ?? self.id],
-                                  onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 }, scope: scope)
+                                  onDispatch: { self.dispatches += 1 }, onPosted: recordPost, scope: scope)
         }
         func requireDeliverySettled() {
             let ups = log.times.filter { $0.0 == .leftMouseUp }.map { $0.1 }
@@ -367,24 +377,36 @@ enum WindowSharing {
     }
 
     @MainActor static func cancellationAndShutdown() async throws {
+        let beforePress = Scene()
+        beforePress.cancelAfterPosting = .mouseMoved
+        let hover = Task { @MainActor in try await beforePress.begin() }
+        do { try await hover.value; preconditionFailure("cancelled hover succeeded") } catch is CancellationError {}
+        precondition(beforePress.events.map(\.type) == [.mouseMoved] && beforePress.leasesReleased == 1)
+
         let beginScene = Scene()
+        beginScene.cancelAfterPosting = .leftMouseDown
         let begin = Task { @MainActor in try await beginScene.begin() }
-        try await Task.sleep(for: .milliseconds(20))
-        begin.cancel()
-        do { try await begin.value; preconditionFailure("cancelled begin succeeded") } catch {}
+        do { try await begin.value; preconditionFailure("cancelled begin succeeded") } catch is CancellationError {}
+        precondition(beginScene.events.map(\.type) == [.mouseMoved, .leftMouseDown, .leftMouseUp])
         precondition(beginScene.downs == 1 && beginScene.ups == 1 && beginScene.leasesReleased == 1)
         beginScene.requireDeliverySettled()
 
-        let moveScene = Scene()
-        try await moveScene.begin()
-        let move = Task { @MainActor in try await moveScene.move(x: 1000) }
-        try await Task.sleep(for: .milliseconds(30))
-        move.cancel()
-        do { try await move.value; preconditionFailure("cancelled move succeeded") } catch {}
-        precondition(moveScene.downs == 1 && moveScene.ups == 1 && moveScene.leasesReleased == 1)
-        let lastDrag = moveScene.events.last { $0.type == .leftMouseDragged }!
-        precondition(moveScene.events.last!.location == lastDrag.location)
-        moveScene.requireDeliverySettled()
+        let app = NativeDragSession.Scope(session: "session", instance: "app", rootWindow: "window", surface: "surface")
+        for moveScene in [Scene(), Scene(scope: app, windowID: 41)] {
+            try await moveScene.begin()
+            // The initial tracking event has already been sent. Cancel after
+            // the first actual displacement in the continuation.
+            moveScene.cancelAfterPosting = .leftMouseDragged
+            let move = Task { @MainActor in try await moveScene.move(x: 1000) }
+            do { try await move.value; preconditionFailure("cancelled move succeeded") } catch is CancellationError {}
+            precondition(moveScene.events.map(\.type) == [
+                .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
+            ])
+            precondition(moveScene.downs == 1 && moveScene.ups == 1 && moveScene.leasesReleased == 1)
+            let lastDrag = moveScene.events.last { $0.type == .leftMouseDragged }!
+            precondition(moveScene.events.last!.location == lastDrag.location)
+            moveScene.requireDeliverySettled()
+        }
 
         let shutdownScene = Scene()
         try await shutdownScene.begin()

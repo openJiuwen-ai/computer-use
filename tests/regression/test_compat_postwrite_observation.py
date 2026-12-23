@@ -195,6 +195,33 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
                 self.execute.assert_awaited_once()
                 self.read.assert_awaited_once()
 
+    async def test_windows_open_menu_requests_the_host_tree_even_when_the_menu_has_no_separate_window(self):
+        from computer_use.session.interfaces import WindowIdentity
+
+        self.controller.port.platform = "windows"
+        self.directory["platform"] = "windows"
+        self.ui._instance.directory = self.directory
+        request = ExecuteAction(self.ui, Intent("openMenu", {}), self.target, snapshot={"binding": self.target})
+        with patch(
+            "computer_use.interaction.write.request.passes.validate_element_scope.refresh_element_scope",
+            return_value=self.directory,
+        ):
+            result = await self.controller.run(request)
+        self.assertEqual(result.status, "dispatched")
+        self.assertEqual(self.read.call_args.args[1], "image")
+        related = self.read.call_args.kwargs["related"]
+        self.assertEqual(related.menu_origin, WindowIdentity.of(self.directory["surfaces"][0]))
+        self.execute.assert_awaited_once()
+
+    async def test_windows_explicit_window_menu_delivers_local_tree_without_widening_the_scope(self):
+        self.controller.port.platform = "windows"
+        self.directory["platform"] = "windows"
+        self.ui._instance.directory = self.directory
+        self.ui._strict_window = True
+        result = await self.controller.run(ExecuteAction(self.ui, Intent("openMenu", {}), self.target))
+        self.assertEqual(result.status, "dispatched")
+        self.read.assert_awaited_once_with(self.ui, "both", False, None)
+
     async def test_dispatched_app_event_baseline_remains_internal_to_related_observation(self):
         self.ui._instance.directory = self.directory
         self.controller.transport.capabilities = ("nativeAppChangeEvents",)

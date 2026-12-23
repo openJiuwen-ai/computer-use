@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from computer_use.interaction.read.acquisition.helpers import window_binding
 from computer_use.native.contracts import Binding
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.png import PNG
@@ -73,6 +74,7 @@ class WindowImage:
         coordinates: Original native-to-image coordinate map with its declared coordinate space.
         scope_changed: An armed native window or menu change notification arrived during capture.
         rechecked_scope: Exact member path confirmed after capture in an incomplete directory.
+        retained_scope: Original native root whose live check was deferred by a directory timeout.
     """
 
     target: Binding
@@ -81,6 +83,7 @@ class WindowImage:
     coordinates: Mapping[str, Any]
     scope_changed: bool = False
     rechecked_scope: ImageMemberScope | None = None
+    retained_scope: ImageMemberScope | None = None
 
     def member_scope(self, directory: NativeDirectory) -> ImageMemberScope | None:
         """Identify this native member and its known parent chain independently of peers."""
@@ -113,6 +116,29 @@ class WindowImage:
                 break
             window = parent
         return None
+
+    def retain_root(self, target: Binding, directory: NativeDirectory) -> WindowImage:
+        """Keep an addressed macOS root on timeout without claiming a fresh catalogue."""
+        # windowScopeChanged covers the entire application, including
+        # unrelated menus. Native input revalidates this exact window.
+        if not self.target.capture or window_binding(self.target) != window_binding(target):
+            return self
+        scope = self.member_scope(directory)
+        if scope is None or len(scope[1]) != 1:
+            return self
+        return replace(self, retained_scope=scope)
+
+    def recheck_member(self, current: Binding, origin: NativeDirectory, directory: NativeDirectory) -> WindowImage:
+        """Confirm this capture's native member and parent chain independently of other AX gaps."""
+        if not self.target.capture or window_binding(self.target) != window_binding(current):
+            return self
+        scope = self.member_scope(directory)
+        if scope is None or scope != self.member_scope(origin):
+            return self
+        # A child still depends on its placement within the family.
+        if self.scope_changed and len(scope[1]) != 1:
+            return self
+        return replace(self, rechecked_scope=scope)
 
     def native_upgrade_scope(
         self, source: NativeDirectory, current: NativeDirectory,

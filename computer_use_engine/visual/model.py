@@ -19,7 +19,7 @@ class VisualElement:
         label: Recognized text used only as evidence for this region.
         rect: Source PNG pixels as ``(x, y, width, height)``.
         source: Provider that supplied the region.
-        confidence: Provider confidence when available; 1.0 for exact OCR lines.
+        confidence: Provider's score in [0, 1], or None if the provider supplied no score.
         frame_id: Capture identity this reference belongs to.
     """
 
@@ -27,7 +27,7 @@ class VisualElement:
     label: str
     rect: tuple[float, float, float, float]
     source: VisualSource = "windowsOCR"
-    confidence: float = 1.0
+    confidence: float | None = None
     frame_id: str = ""
 
     def __post_init__(self) -> None:
@@ -36,7 +36,7 @@ class VisualElement:
         _x, _y, width, height = self.rect
         if width <= 0 or height <= 0:
             raise ValueError("visual rectangle must have positive size")
-        if not 0 <= self.confidence <= 1:
+        if self.confidence is not None and not 0 <= self.confidence <= 1:
             raise ValueError("visual confidence must be within 0..1")
 
     @property
@@ -54,13 +54,13 @@ class VisualIndex:
         frame_id: Capture identity shared by every element.
         elements: Visual-only elements in reading order.
         truncated: Whether the provider or this index omitted eligible regions.
-        source: Provider that supplied the captured regions.
+        source: Reported OCR provider, or "unavailable" for an empty index with no provider evidence.
     """
 
     frame_id: str
     elements: tuple[VisualElement, ...]
     truncated: bool = False
-    source: VisualSource = "windowsOCR"
+    source: VisualSource | Literal["unavailable"] = "windowsOCR"
     detail: str = ""
 
     def element(self, ref: int) -> VisualElement | None:

@@ -82,14 +82,17 @@ async def verify(spec: VerifySpec | None, evidence: dict[str, Any]) -> tuple[Ver
                 else (Verdict.FAIL, f"output does not match {spec.expect!r}")
             )
         if spec.kind == "json_field":
-            if not spec.field:
+            if not isinstance(spec.field, str) or not spec.field:
                 return Verdict.UNKNOWN, "json_field verifier needs a field path"
             actual = _json_actual(spec, evidence, output)
             if actual is None:
                 return Verdict.FAIL, f"field {spec.field!r} missing"
             if str(spec.expect) in str(actual):  # equality is subsumed by the containment check
                 return Verdict.PASS, f"field {spec.field} contains {spec.expect!r}"
-            return Verdict.FAIL, f"field {spec.field} is {actual!r}, expected {spec.expect!r}"
-    except (TypeError, ValueError) as error:
+            # The actual value may be the entire payload or an internal
+            # receipt. Its contents belong to the original evidence.
+            return Verdict.FAIL, f"field {spec.field} does not contain {spec.expect!r}"
+    except (TypeError, ValueError, re.error, OverflowError, RecursionError) as error:
+        # Invalid patterns and parser limits do not undo an executed path.
         return Verdict.UNKNOWN, f"verification error: {error}"
     return Verdict.UNKNOWN, f"unknown verifier kind {spec.kind!r}"

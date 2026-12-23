@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Iterable
 
 from .paths import OutcomeRecord, PathKind
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_PRIORS = {
     PathKind.API: (6.0, 1.0),  # ~0.86 cold-start success
@@ -51,8 +54,13 @@ class PathMetricsStore:
         self._metrics: dict[str, PathMetrics] = {}
         self._kinds: dict[str, PathKind] = {}
         self._path = Path(persistence_path) if persistence_path else None
-        if self._path and self._path.exists():
-            self._load()
+        if self._path:
+            try:
+                self._load()
+            except FileNotFoundError:
+                pass  # First use of this workspace.
+            except OSError as error:
+                _LOG.warning("Could not load routing metrics (%s). Using available samples.", type(error).__name__)
 
     def snapshot(self, path_id: str, kind: PathKind) -> PathMetrics:
         with self._lock:
@@ -75,33 +83,42 @@ class PathMetricsStore:
         with self._lock:
             return dict(self._kinds)
 
+    def _accumulate(self, outcome: OutcomeRecord, kind: PathKind):
+        self._kinds.setdefault(outcome.path_id, kind)
+        metrics = self._metrics.setdefault(outcome.path_id, PathMetrics())
+        metrics.attempts += 1
+        if outcome.success is None:
+            metrics.unknown_effects += 1
+        else:
+            metrics.successes += int(outcome.success)
+        if outcome.latency_s > 0:
+            alpha = self.priors.ema_alpha
+            metrics.ema_latency_s = (
+                outcome.latency_s
+                if metrics.ema_latency_s is None
+                else (1 - alpha) * metrics.ema_latency_s + alpha * outcome.latency_s
+            )
+        if outcome.cost is not None:
+            metrics.total_cost += outcome.cost
+            alpha = self.priors.ema_alpha
+            metrics.ema_cost = (
+                outcome.cost if metrics.ema_cost is None else (1 - alpha) * metrics.ema_cost + alpha * outcome.cost
+            )
+
     def record(self, outcome: OutcomeRecord, kind: PathKind):
         with self._lock:
-            self._kinds.setdefault(outcome.path_id, kind)
-            metrics = self._metrics.setdefault(outcome.path_id, PathMetrics())
-            metrics.attempts += 1
-            if outcome.success is None:
-                metrics.unknown_effects += 1
-            else:
-                metrics.successes += int(outcome.success)
-            if outcome.latency_s > 0:
-                alpha = self.priors.ema_alpha
-                metrics.ema_latency_s = (
-                    outcome.latency_s
-                    if metrics.ema_latency_s is None
-                    else (1 - alpha) * metrics.ema_latency_s + alpha * outcome.latency_s
-                )
-            if outcome.cost is not None:
-                metrics.total_cost += outcome.cost
-                alpha = self.priors.ema_alpha
-                metrics.ema_cost = (
-                    outcome.cost if metrics.ema_cost is None else (1 - alpha) * metrics.ema_cost + alpha * outcome.cost
-                )
-            line = json.dumps({"kind": str(kind), **outcome.__dict__}, ensure_ascii=False)
+            self._accumulate(outcome, kind)
         if self._path:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with self._path.open("a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
+            line = json.dumps({"kind": str(kind), **outcome.__dict__}, ensure_ascii=False)
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                # An isolated surrogate still has a lossless JSON escape.
+                with self._path.open("a", encoding="utf-8", errors="backslashreplace") as stream:
+                    stream.write(line + "\n")
+            except OSError as error:
+                # The sample is already in memory. A journal failure cannot
+                # undo the input or replace its receipt or cancellation.
+                _LOG.warning("Could not persist routing metrics (%s). Kept sample in memory.", type(error).__name__)
 
     def posterior_success(self, path_id: str, kind: PathKind) -> float:
         alpha, beta = self.priors.success_alpha_beta.get(kind, (1.0, 1.0))
@@ -136,39 +153,30 @@ class PathMetricsStore:
         return exploration * math.sqrt(math.log(total) / snapshot.attempts)
 
     def _load(self):
-        with self._lock:
-            for line in self._path.read_text(encoding="utf-8").splitlines():
+        # JSONL separates records with LF. Unicode line separators can be
+        # part of a title, and a broken UTF-8 record need not lose its peers.
+        with self._lock, self._path.open("rb") as stream:
+            for line in stream:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    payload = json.loads(line)
+                    payload = json.loads(line.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        continue
                     kind = PathKind(payload.pop("kind", str(PathKind.GUI)))
                     outcome = OutcomeRecord(**payload)
-                except (ValueError, TypeError, KeyError):
-                    continue  # corrupt or schema-incompatible line; never block startup over history
-                metrics = self._metrics.setdefault(outcome.path_id, PathMetrics())
-                metrics.attempts += 1
-                if outcome.success is None:
-                    metrics.unknown_effects += 1
-                else:
-                    metrics.successes += int(outcome.success)
-                if outcome.latency_s > 0:
-                    alpha = self.priors.ema_alpha
-                    metrics.ema_latency_s = (
-                        outcome.latency_s
-                        if metrics.ema_latency_s is None
-                        else (1 - alpha) * metrics.ema_latency_s + alpha * outcome.latency_s
-                    )
-                if outcome.cost is not None:
-                    metrics.total_cost += outcome.cost
-                    alpha = self.priors.ema_alpha
-                    metrics.ema_cost = (
-                        outcome.cost
-                        if metrics.ema_cost is None
-                        else (1 - alpha) * metrics.ema_cost + alpha * outcome.cost
-                    )
-                self._kinds.setdefault(outcome.path_id, kind)
+                    # Validate the values used by the counters before applying
+                    # any of them. A damaged sample must not count as an attempt.
+                    if not isinstance(outcome.path_id, str) or type(outcome.success) not in (bool, type(None)):
+                        continue
+                    if not math.isfinite(outcome.latency_s) or (
+                        outcome.cost is not None and not math.isfinite(outcome.cost)
+                    ):
+                        continue
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                self._accumulate(outcome, kind)
 
     def dump(self) -> dict[str, dict]:
         with self._lock:

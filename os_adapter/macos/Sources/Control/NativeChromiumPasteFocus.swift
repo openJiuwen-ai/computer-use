@@ -53,7 +53,7 @@ import ApplicationServices
             var found: CFTypeRef?
             guard AXUIElementCopyParameterizedAttributeValue(doc, "AXUIElementsForSearchPredicate" as CFString,
                       query as NSDictionary, &found) == .success else { return nil }
-            return found as? [AXUIElement]
+            return AXAccess.completeElements(found)
         }, focused: { AXAccess.read($0, kAXFocusedAttribute).value as? Bool == true })
         return field.flatMap(proof)
     }
@@ -135,6 +135,7 @@ import ApplicationServices
                             state.reportedFocusWindowID == BackgroundEvents.nativeWindowID(unit.window),
                             AXAccess.read(editor, kAXFocusedAttribute).value as? Bool == true, validContents()
                         else { throw NativePreparationUnavailable(description: "the paste editor changed before focus") }
+                        try NativePointerFocusUnit.stopIfFocused(state.receivesPreparedPasteEditor(editor))
                         if !beganGesture {
                             guard NativeKeyboardTextEntry.read(editor)?.selection(editor) == proof.selection else {
                                 throw NativePreparationUnavailable(description: "the original paste selection changed")

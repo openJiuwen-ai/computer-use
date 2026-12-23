@@ -8,7 +8,8 @@ enum NativeContainment {
 
     static func check<Node>(
         leaf: Node, within: [Node], same: (Node, Node) -> Bool, parent: (Node) throws -> Node?,
-        children: (Node) throws -> [Node]?, check: () throws -> Void, maxNodes: Int = 2048, maxDepth: Int = 40
+        children: (Node) throws -> (elements: [Node], complete: Bool)?, check: () throws -> Void,
+        maxNodes: Int = 2048, maxDepth: Int = 40
     ) throws -> Evidence {
         guard !within.isEmpty else { return .confirmed }
         guard maxNodes > 0, maxDepth > 0, !within.contains(where: { same($0, leaf) }) else { return .unavailable }
@@ -50,10 +51,14 @@ enum NativeContainment {
                 }
                 remaining -= 1
                 visited.append(current)
-                guard let items = try children(current) else {
+                guard let page = try children(current) else {
                     unknown = true
                     continue
                 }
+                // Verified children can prove the edge even when a sibling
+                // was unreadable. Only a complete search can disprove it.
+                if !page.complete { unknown = true }
+                let items = page.elements
                 if items.contains(where: { same($0, target) }) {
                     found = true
                     break

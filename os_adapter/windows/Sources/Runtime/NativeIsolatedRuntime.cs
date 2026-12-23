@@ -43,7 +43,9 @@ namespace ComputerUse.Windows
         readonly bool globalInputAllowed;
         readonly NativeDragSession heldDrag;
         readonly NativeDragBridge heldBridge;
+        readonly DirectedInputChannel pairs = new DirectedInputChannel();
         readonly AgentPointer pointer = new AgentPointer();
+        NativeObservationFrames frames;
         INativeWorkerProcess child;
         readonly Func<INativeWorkerProcess> createChild;
         public string WorkerRetirementReason { get; private set; }
@@ -58,14 +60,20 @@ namespace ComputerUse.Windows
         readonly HashSet<string> completedReads = new HashSet<string>();
         readonly Queue<string> completedOrder = new Queue<string>();
         string operation;
-        bool writing, retired, recycleRequested;
+        NativeDesktopImpact impact, pendingImpact;
+        string pendingOperation;
+        bool writing, retired, recycleRequested, recycleAfterSuccess;
+        string pasteSurface;
         double readDeadline;
         long sequence;
         string[] capabilities;
         public string[] Capabilities
         {
             get {
-                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1" }).ToArray();
+                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1",
+                                                   "nativePostwriteForegroundReturn", "nativeDeferredInputGuardV1",
+                                                   "nativeRetainedInputScopeV1", "nativeVisualResponseV1",
+                                                   "nativeObservationDeltaV1" }).ToArray();
             }
         }
         internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
@@ -73,8 +81,8 @@ namespace ComputerUse.Windows
             this.session = session;
             this.globalInputAllowed = globalInputAllowed;
             heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
-                CreateAppDragInput);
-            heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed);
+                CreateAppDragInput, IndependentWindows);
+            heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed, SendPair);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
             try
             {
@@ -86,6 +94,67 @@ namespace ComputerUse.Windows
                 heldDrag.Dispose();
                 pointer.Dispose();
                 throw;
+            }
+        }
+
+        object SendPair(Dictionary<string, object> parameters, Request request)
+        {
+            var command = Wire.Object(parameters["command"]);
+            var op = Wire.Str(command, "op");
+            if (op == "protectClipboard" || op == "confirmClipboard")
+            {
+                var worker = child as NativeChildProcess;
+                var owner = new IntPtr(Int64.Parse(Wire.Str(command, "owner")));
+                if (pasteSurface == null || !writing || worker == null || worker.Exited ||
+                    Native.PID(owner) != worker.ProcessId)
+                    throw new Failure("input_unavailable", "clipboard publisher no longer belongs to this paste");
+                if (op == "protectClipboard")
+                {
+                    var consumer = DirectedPair.Bind(Wire.Object(command["source"]));
+                    lock (windowGate)
+                    {
+                        Dictionary<string, object> record;
+                        if (!windows.TryGetValue(pasteSurface, out record) || !Valid(record, generations[pasteSurface]) ||
+                            !Native.Inside(new IntPtr(Convert.ToInt64(record["handle"])), consumer.Handle))
+                            throw new Failure("stale_target", "paste receiver left its original window");
+                    }
+                }
+            }
+            if (op == "endClipboard") throw new Failure("invalid_request", "clipboard cleanup belongs to the driver");
+            if (op == "reserve")
+            {
+                Wire.Keys(parameters, "command,timeout,surface");
+                string surface = Wire.Str(parameters, "surface");
+                string kind = Wire.Str(command, "kind");
+                if ((kind == "documentPaste" || kind == "pasteKey") && (!writing || pasteSurface != surface))
+                    throw new Failure("invalid_request", "document paste requires the original clipboard target");
+                if (Wire.Str(command, "kind") == "drag")
+                    throw new Failure("invalid_request", "persistent input belongs to the held owner");
+                var root = Wire.Object(command["root"]);
+                lock (windowGate)
+                {
+                    Dictionary<string, object> record;
+                    if (!windows.TryGetValue(surface, out record) || !Valid(record, generations[surface]) ||
+                        Convert.ToInt64(record["handle"]).ToString() != Wire.Str(root, "handle") ||
+                        Convert.ToUInt32(record["pid"]) != Convert.ToUInt32(root["pid"]) ||
+                        !Equals(record["started"], root["started"]))
+                        throw new Failure("stale_target", "directed pair lost its original parent checkpoint");
+                }
+                parameters.Remove("surface");
+            }
+            return pairs.Call(parameters, request);
+        }
+
+        bool IndependentWindows(Dictionary<string, object> pressed, Dictionary<string, object> next)
+        {
+            string first = Wire.Str(pressed, "surface"), second = Wire.Str(next, "surface");
+            if (first == second || !Equals(pressed["session"], next["session"])) return false;
+            lock (windowGate)
+            {
+                Dictionary<string, object> a, b;
+                return windows.TryGetValue(first, out a) && windows.TryGetValue(second, out b) &&
+                       Convert.ToUInt32(a["pid"]) != Convert.ToUInt32(b["pid"]) &&
+                       Valid(a, generations[first]) && Valid(b, generations[second]);
             }
         }
 
@@ -105,7 +174,7 @@ namespace ComputerUse.Windows
                     throw new Failure("stale_target", "directed drag window no longer matches its retained parent checkpoint");
                 var identity = new Dictionary<string, object>(endpoint);
                 identity["generation"] = generations[surface].ToString();
-                return new NativeAppDragInputWin32(identity, request);
+                return new NativeAppDragInputWin32(identity, request, pairs.Call);
             }
         }
 
@@ -137,6 +206,7 @@ namespace ComputerUse.Windows
                 }
             child = createChild();
             sequence = 0;
+            frames = new NativeObservationFrames();
             try
             {
                 child.Send(Wire.Obj("session", session, "heldPipe", heldBridge.Name, "windows", windows.Values.ToArray(),
@@ -270,12 +340,20 @@ namespace ComputerUse.Windows
             }
             return true;
         }
-        void RetireWorker()
+        void RetireWorker(bool completedRead = false)
         {
-            StopHeldDrag("operation_failed");
-            if (child == null)
-                return;
-            if (!StopOwnedWorker())
+            // Acknowledged read recycling replaces only the UIA process. A
+            // directed press belongs to the stable driver and its live sender.
+            // Disconnects, failed reads and unconfirmed retirement still cancel.
+            var worker = child as NativeChildProcess;
+            bool preserve = completedRead && !writing && !retired && pairs.HasHeldPair &&
+                            worker != null && !worker.Exited && !pairs.OwnerExited();
+            StopMenu();
+            if (!preserve) StopHeldDrag("operation_failed");
+            if (child == null) return;
+            bool stopped = StopOwnedWorker();
+            if (preserve && (!stopped || WorkerDisposalFailure != null)) StopHeldDrag("operation_failed");
+            if (!stopped)
             {
                 retired = true;
                 throw new Failure("execution_unknown", "isolated native worker termination was not confirmed");
@@ -286,6 +364,7 @@ namespace ComputerUse.Windows
         }
         void RetireUnsafeWorker(string reason, Dictionary<string, object> response)
         {
+            StopMenu();
             StopHeldDrag("operation_failed");
             // Sticky before Stop: exceptions/false results never reopen this session.
             retired = true;
@@ -325,11 +404,12 @@ namespace ComputerUse.Windows
             }
         }
 
-        void EndInterruptedRead()
+        void RetireReadWorker(Request finish = null)
         {
             // Never acknowledge cleanup before the old process is confirmed
             // gone. Failure leaves this session retired, not safely resumable.
-            RetireWorker();
+            RetireWorker(finish != null && recycleAfterSuccess && !finish.Token.IsCancellationRequested &&
+                         Wire.Now < Math.Min(finish.Deadline, readDeadline));
             if (operation != null)
             {
                 completedReads.Add(operation);
@@ -339,18 +419,83 @@ namespace ComputerUse.Windows
                     completedReads.Remove(completedOrder.Dequeue());
             }
 
-            recycleRequested = false;
+            recycleRequested = recycleAfterSuccess = false;
+        }
+
+        NativeDesktopImpact StartImpact(Dictionary<string, object> parameters)
+        {
+            if (!Equals(parameters["mode"], "write")) return null;
+            var binding = Wire.Object(parameters["target"]);
+            var handle = IntPtr.Zero;
+            object scope;
+            if (binding.TryGetValue("surface", out scope) && scope is string)
+            {
+                Dictionary<string, object> value;
+                lock (windowGate)
+                    if (windows.TryGetValue((string)scope, out value))
+                        handle = new IntPtr(Convert.ToInt64(value["handle"]));
+            }
+            return new NativeDesktopImpact(handle, Wire.Str(Wire.Object(parameters["intent"]), "kind"),
+                                           scope is string && parameters.ContainsKey("dispatchEvidence"),
+                                           parameters.ContainsKey("dispatchEvidence"));
+        }
+
+        object PerformObserved(string method, Dictionary<string, object> parameters, Request request)
+        {
+            if (method == "finishForegroundReturn")
+            {
+                Wire.Keys(parameters, "operation");
+                if (pendingImpact == null || Wire.Str(parameters, "operation") != pendingOperation)
+                    throw new Failure("stale_target", "the foreground observation belongs to another write");
+                var completed = pendingImpact;
+                pendingImpact = null;
+                pendingOperation = null;
+                return completed.Finish(request);
+            }
+
+            var started = method == "begin" ? StartImpact(parameters) : null;
+            bool finish = method == "finish" && Wire.Str(parameters, "operation") == operation;
+            bool retain = finish && parameters.ContainsKey("afterObservation") && Wire.Bool(parameters, "afterObservation");
+            if (retain)
+            {
+                Wire.Keys(parameters, "operation,afterObservation");
+                parameters = Wire.Obj("operation", operation);
+            }
+            bool observeInput = method == "execute" || method == "reopenApplication";
+            if (observeInput && impact != null) impact.BeforeExecute();
+            var result = PerformCore(method, parameters, request);
+            if (method == "begin") impact = started;
+            if (observeInput && impact != null) impact.Record(Wire.Object(result));
+            if (finish)
+            {
+                if (retain && impact != null && impact.Executed && Equals(Wire.Object(result)["cleanup"], "complete"))
+                {
+                    pendingImpact = impact;
+                    pendingOperation = Wire.Str(parameters, "operation");
+                    Wire.Object(result)["foregroundPending"] = true;
+                }
+                impact = null;
+            }
+            return result;
         }
 
         public object Perform(string method, Dictionary<string, object> parameters, Request request)
         {
             if (method == "dragState") return heldDrag.State(parameters, request);
+            if (method == "begin" && pairs.MenuOpen && Equals(parameters["mode"], "write"))
+            {
+                var intent = Wire.Str(Wire.Object(parameters["intent"]), "kind");
+                var target = Wire.Object(parameters["target"]);
+                bool appKey = intent == "key" && target.ContainsKey("node") && target["node"] == null;
+                if (NativeBinding.IsGlobal(target) || !appKey && intent != "click" && intent != "openMenu")
+                    pairs.EndMenu();
+            }
             using (request.Token.Register(() => StopHeldDrag("cancelled")))
             using (var isolation = method == "capture" ? pointer.IsolateCapture() : null)
             {
                 try
                 {
-                    return PerformCore(method, parameters, request);
+                    return PerformObserved(method, parameters, request);
                 }
                 catch
                 {
@@ -367,7 +512,23 @@ namespace ComputerUse.Windows
 
                     throw;
                 }
-                finally { heldBridge.Revoke(); }
+                finally
+                {
+                    heldBridge.Revoke();
+                    try
+                    {
+                        pairs.EndRequest();
+                        if (method == "finish" || method == "begin" && operation == null || retired)
+                            heldDrag.EndCompanion();
+                    }
+                    catch (Exception error)
+                    {
+                        retired = true;
+                        WorkerRetirementReason = "directed cleanup was not confirmed: " + error.Message;
+                        retiredOperation = operation;
+                        retiredCleanup = "unknown";
+                    }
+                }
             }
         }
 
@@ -381,7 +542,7 @@ namespace ComputerUse.Windows
             {
                 if (method == "finish" && Wire.Str(parameters, "operation") == operation)
                 {
-                    EndInterruptedRead();
+                    RetireReadWorker(request);
                     return Wire.Obj("cleanup", "complete");
                 }
 
@@ -389,7 +550,7 @@ namespace ComputerUse.Windows
                 // one read lease. Drain only their Win32 metadata; the Python
                 // caller finishes this lease before reading trees or pixels.
                 var query = method == "inspect" ? Wire.Object(parameters["query"]) : null;
-                if (query == null || !new[] { "applications", "surfaces" }.Contains(Wire.Str(query, "kind")))
+                if (query == null || !new[] { "applications", "surfaces", "windowCatalogue" }.Contains(Wire.Str(query, "kind")))
                     throw new Failure(
                         "stale_target",
                         "UIA enrichment failed during this read lease");
@@ -397,12 +558,14 @@ namespace ComputerUse.Windows
 
             Start(request);
             bool writeRequest = writing || method == "begin" && Equals(parameters["mode"], "write");
-            if (method == "prepareObservation")
+            if (method == "prepareObservation" || method == "reopenApplication")
                 request.Effect = true; // Lost reply may hide a foreground change, never a content dispatch.
             long id = ++sequence;
+            var forwarded = parameters;
+            long? workerBase = frames.Prepare(method, ref forwarded);
             var before = Native.GenerationSnapshot();
             heldBridge.Grant(id, request);
-            child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
+            child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", forwarded,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
             int cleanupGraceMs = 750;
@@ -451,7 +614,7 @@ namespace ComputerUse.Windows
             {
                 if (writeRequest)
                 {
-                    request.Effect = method == "execute";
+                    request.Effect = method == "execute" || method == "reopenApplication";
                     CancelChild(id);
 
                     // Let native units release paired keys before terminating.
@@ -468,7 +631,7 @@ namespace ComputerUse.Windows
                             (stopped ? "" : "; worker termination was not confirmed"));
                 }
 
-                EndInterruptedRead();
+                RetireReadWorker();
                 var failure = error as Failure;
                 if (failure != null && (failure.Code == "cancelled" || failure.Code == "deadline_exceeded"))
                     throw;
@@ -483,6 +646,9 @@ namespace ComputerUse.Windows
                 RetireWorker();
                 throw new Failure("observation_unavailable", "native worker response identity mismatch");
             }
+            object delivered;
+            if (response.TryGetValue("globalEvents", out delivered))
+                Interlocked.Add(ref Native.GlobalEvents, Convert.ToInt64(delivered));
             object retirement;
             if (response.TryGetValue("workerRetirement", out retirement))
             {
@@ -523,6 +689,7 @@ namespace ComputerUse.Windows
                                           "native write worker unexpectedly requested read recovery");
                     }
                     recycleRequested = true;
+                    recycleAfterSuccess = false;
                 }
             }
 
@@ -531,10 +698,17 @@ namespace ComputerUse.Windows
             {
                 var error = Wire.Object(raw);
                 request.Effect = !Equals(error["effect"], "none");
+                if (method == "inspect" && error.ContainsKey("target") && Equals(error["target"], "observationNode"))
+                    request.Target = "observationNode";
                 throw new Failure((string)error["code"], (string)error["detail"], (string)error["next"]);
             }
 
             var result = response["result"];
+            var observation = workerBase.HasValue
+                ? frames.Accept(Wire.Object(result), id, request.NativeRequestId, workerBase.Value)
+                : null;
+            if (method == "reopenApplication")
+                request.Effect = Equals(Wire.Object(result)["dispatch"], "dispatched");
             if (!retired && method == "capture" && response.TryGetValue("captureCheckpoint", out raw) && raw != null)
                 CheckpointCapture(raw, parameters, result);
             if (method == "prepareObservation")
@@ -547,6 +721,9 @@ namespace ComputerUse.Windows
             {
                 operation = (string)Wire.Object(result)["operation"];
                 writing = Equals(parameters["mode"], "write");
+                pasteSurface = writing && !NativeBinding.IsGlobal(Wire.Object(parameters["target"])) &&
+                               Equals(Wire.Object(parameters["intent"])["kind"], "paste")
+                    ? Wire.Object(parameters["target"])["surface"] as string : null;
                 readDeadline = request.Deadline;
                 if (writing && !NativeBinding.IsInstallation(Wire.Object(parameters["target"])))
                     try
@@ -566,26 +743,59 @@ namespace ComputerUse.Windows
                 {
                 }
 
+            // Set only after the read result and its checkpoints were accepted.
+            if (recycleRequested) recycleAfterSuccess = true;
             if (method == "finish")
             {
                 pointer.End();
+                if (recycleRequested)
+                    RetireReadWorker(Equals(Wire.Object(result)["cleanup"], "complete") ? request : null);
                 operation = null;
                 writing = false;
             }
 
             if (method == "execute" && Wire.Object(result)["errorCode"] != null)
                 pointer.Outcome(false);
-            return result;
+            return observation ?? result;
         }
 
         public void Expire()
         {
             if (retired)
                 return;
+            // A held App gesture outlives the RPC. Neither an idle worker
+            // death nor loss of its independent sender will produce another
+            // request token to cancel. Check liveness on the existing pump.
+            if (pairs.MenuOpen)
+            {
+                var worker = child as NativeChildProcess;
+                if (worker == null || worker.Exited || pairs.OwnerExited()) StopMenu();
+            }
+            if (pairs.HasHeldPair)
+            {
+                var worker = child as NativeChildProcess;
+                if (pairs.OwnerExited() || worker != null && worker.Exited)
+                    StopHeldDrag("operation_failed");
+            }
             if (writing && Wire.Now >= readDeadline)
                 pointer.End(false);
             if (recycleRequested && Wire.Now >= readDeadline)
-                EndInterruptedRead();
+                RetireReadWorker();
+        }
+
+        // These calls also run at idle expiry and EOF. Preserve failures
+        // for the client without throwing on the protocol reader thread.
+        void StopMenu()
+        {
+            try { pairs.EndMenu(); }
+            catch (Exception error)
+            {
+                retired = true;
+                if (WorkerRetirementReason == null)
+                    WorkerRetirementReason = "menu cleanup was not confirmed: " + error.Message;
+                retiredOperation = operation;
+                retiredCleanup = "unknown";
+            }
         }
 
         void StopHeldDrag(string reason)
@@ -604,6 +814,7 @@ namespace ComputerUse.Windows
         }
         internal void StopDisplay()
         {
+            StopMenu();
             preview.Configure(null);
             pointer.Dispose();
             StopHeldDrag("connection_closed");
@@ -611,6 +822,7 @@ namespace ComputerUse.Windows
 
         public void Close()
         {
+            StopMenu();
             StopHeldDrag("connection_closed");
             heldBridge.Dispose();
             try { heldDrag.Dispose(); }
@@ -619,6 +831,7 @@ namespace ComputerUse.Windows
                 retired = true;
                 WorkerDisposalFailure = "held input owner: " + error.Message;
             }
+            pairs.Dispose();
             preview.Configure(null);
             pointer.Dispose();
             if (child != null)

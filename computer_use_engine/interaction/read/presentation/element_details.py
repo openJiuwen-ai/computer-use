@@ -12,6 +12,9 @@ from functools import cached_property
 from computer_use.diagnostics import local_failure
 from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.native.contracts import Binding
+from computer_use.protocol.primitives import is_exact_type
+from computer_use.types import ElementState
 
 
 @dataclass(frozen=True)
@@ -75,7 +78,7 @@ class CapturedElementDetails:
 
     def __call__(self, element: int) -> CapturedElementDocument:
         """Return this number's retained captures, or report an absent or conflicting alias."""
-        if type(element) is not int or element < 0:
+        if not is_exact_type(element, int) or element < 0:
             raise local_failure("details element must be a nonnegative integer")
         reference = str(element)
         sources = self._references.get(reference, ())
@@ -90,3 +93,40 @@ class CapturedElementDetails:
                 f"element {element} has conflicting captured identities",
             )
         return CapturedElementDocument(reference, sources)
+
+
+def captured_state(document: object, binding: Binding) -> ElementState:
+    """Match retained identities only. Names and display numbers may coincide across views."""
+    reports = []
+    if isinstance(document, DisplayDocument):
+        target = binding.session, binding.instance, binding.root_window, binding.surface
+        for source in CapturedElementDetails.from_document(document).sources:
+            snapshot = source.snapshot
+            if snapshot.session != binding.session or binding.node not in snapshot.aliases:
+                continue
+            if binding.surface is not None and snapshot.surface is not None and binding.surface != snapshot.surface:
+                continue
+            if any(a != b for a, b in zip(target, source.scope, strict=False) if a is not None and b is not None):
+                continue
+            states = snapshot.capture.control_states(binding.node)
+            if states is not None:
+                reports.append(states)
+    if not reports:
+        raise local_failure("the element was not recorded in this observation")
+
+    def same(key, choices=None):
+        first = reports[0].get(key)
+        valid = isinstance(first, bool) if choices is None else first in choices
+        if not valid:
+            return None
+        for report in reports[1:]:
+            value = report.get(key)
+            if type(value) is not type(first) or value != first:
+                return None
+        return first
+
+    return ElementState(
+        toggle=same("checked", ("on", "off", "mixed")),
+        selected=same("selected"), enabled=same("enabled"), focused=same("focused"), busy=same("busy"),
+        expansion=same("expanded", ("expanded", "collapsed", "partial", "leaf")),
+    )

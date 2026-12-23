@@ -33,15 +33,7 @@ fn protected_value(node: &Value) -> bool {
 }
 
 fn complete_help(native: &Value, fact: &Value, source: &ProjectionNode) -> bool {
-    let Some(help) = native.get("help").and_then(Value::as_str) else { return false };
-    field(&source.native_fields, "help").and_then(Value::as_str) == Some(help)
-        && fact.get("observed").and_then(Value::as_bool) != Some(false)
-        && fact.get("values").and_then(|values| values.get("help")).and_then(Value::as_str) == Some(help)
-        && fact.get("fieldPaths").and_then(|fields| fields.get("help")).and_then(Value::as_seq)
-            .is_some_and(|path| matches!(path, [name] if name.as_str() == Some("help")))
-        && !fact.get("fieldStatus").and_then(Value::as_map).is_some_and(|status| {
-            status.iter().any(|(field, _)| field == "help" || field.starts_with("help."))
-        })
+    crate::facts::reports::complete_help(native, fact) && field(&source.native_fields, "help") == native.get("help")
 }
 
 fn none(value: Option<&Value>) -> bool {
@@ -114,7 +106,7 @@ fn action_keys(native: &[Value], display: &[Action], issues: &[&Value]) -> Vec<V
     let full = Value::Seq(vec![
         Value::Seq(native.iter().map(action_record).collect()),
         Value::Seq(display.iter().map(|action| Value::Seq(vec![
-            Value::Text(action.name.clone()), Value::Text(action.label.clone()), action.record.clone(),
+            Value::text(action.name.clone()), Value::text(action.label.clone()), action.record.clone(),
         ])).collect()),
         Value::Seq(issues.iter().map(|issue| issue_record(issue, items(issue.get("path"))[2..].to_vec())).collect()),
     ]);
@@ -155,7 +147,20 @@ pub(crate) fn capture_sharing_evidence(
         if fact.is_some_and(|fact| complete_help(node, fact, source)) {
             result.complete_fields.insert(FactKey { source: id, attribute: "help".to_owned() });
         }
-        if protected_value(node) {
+        // Semantic decisions emit these fields only for complete reports.
+        // Nonempty status and the current selection always stay on the item.
+        for (attribute, value) in &source.native_fields {
+            let known = match attribute.as_str() {
+                "itemStatus" => value.as_str() == Some(""),
+                "rangeMinimum" | "rangeMaximum" => matches!(value, Value::Int(_) | Value::BigInt(_) | Value::Float(_)),
+                "canSelectMultiple" | "selectionRequired" => value.as_bool().is_some(),
+                _ => false,
+            };
+            if known {
+                result.complete_fields.insert(FactKey { source: id, attribute: attribute.clone() });
+            }
+        }
+        if protected_value(node) || compression.is_some_and(|evidence| evidence.needs_local_value(id, node)) {
             result.protected_values.insert(id);
         }
         if complete_actions(node, fact, issues.get(token.as_str()).unwrap_or(&empty)) {
@@ -168,7 +173,8 @@ pub(crate) fn capture_sharing_evidence(
         let node = projection.node(source).ok_or(SharingError("unknown folded sharing source"))?;
         let native_actions = native.get(source.0).map(|(_, node)| items(node.get("actions"))).unwrap_or_default();
         if !complete.contains(&source) || field(&node.native_fields, "actionsUnavailable").is_some_and(truthy)
-            || !actions(projection, node, &options, &[]).map_err(|_| SharingError("invalid folded sharing actions"))?.is_empty()
+            || !actions(projection, node, &options, &[], &atoms.demand.distinguish_invoke)
+                .map_err(|_| SharingError("invalid folded sharing actions"))?.is_empty()
             || native_actions.iter().any(|action| action.get("available").and_then(Value::as_bool) != Some(false))
         {
             composed.insert(owner);
@@ -185,9 +191,12 @@ pub(crate) fn capture_sharing_evidence(
         {
             continue;
         }
-        let display = actions(projection, node, &options, &[]).map_err(|_| SharingError("invalid native sharing actions"))?;
+        let display = actions(projection, node, &options, &[], &atoms.demand.distinguish_invoke)
+            .map_err(|_| SharingError("invalid native sharing actions"))?;
         if display.is_empty() || display.iter().map(|action| &action.name).ne(atom.actions.iter().map(|action| &action.name))
             || display.iter().map(|action| &action.name).collect::<HashSet<_>>().len() != display.len()
+                && !(matches!(native_role(node), Some("checkBox" | "switch"))
+                    && matches!(collection_command_keys(&display), Some(["AXPress", "AXShowMenu"])))
         {
             continue;
         }

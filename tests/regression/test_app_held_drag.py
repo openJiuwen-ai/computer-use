@@ -15,7 +15,8 @@ from computer_use.client.app_drag import AppDragScope
 from computer_use.client.computer import computer_for_controller
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.app_drag import APP_DRAG_CAPABILITIES, AppDragInputPipeline
-from computer_use.interaction.requests import AppDragInput
+from computer_use.interaction.global_input import GlobalInput
+from computer_use.interaction.requests import AppDragInput, ComputerInput
 from computer_use.native.contracts import Binding, HostPolicy, Intent
 from computer_use.native.transport import ConnectionPort
 from computer_use.protocol.drag import decode_drag_state
@@ -150,12 +151,56 @@ def test_app_gesture_cannot_observe_another_scope_before_moving(app_hold, scope)
     gesture.release()
 
 
+def test_normal_close_pairs_once_before_the_transport_closes(app_hold):
+    computer, controller, app = app_hold
+    app.begin_drag((10, 20), window=7)
+    computer.close()
+    computer.close()
+    assert [r.intent.kind for r in app_inputs(controller)] == ["drag_begin", "drag_end"]
+    assert all(not r.intent.global_input for r in app_inputs(controller))
+
+
 def test_retained_host_cleanup_releases_app_gesture_through_original_directed_dispatcher(app_hold):
     computer, controller, app = app_hold
     app.begin_drag((10, 20), window=7)
     computer._executor.run(lambda: computer._executor._release_held_drag(controller))
     assert [r.intent.kind for r in app_inputs(controller)] == ["drag_begin", "drag_end"]
     assert all(not r.intent.global_input for r in app_inputs(controller))
+
+
+@pytest.mark.parametrize("dispatch", ["unknown", "dispatched", "notDispatched"])
+def test_windows_release_preserves_first_up_even_at_public_close(app_hold, dispatch):
+    computer, controller, app = app_hold
+    controller.port.platform = "windows"
+    gesture = app.begin_drag((10, 20), window=7)
+    previous = controller.run
+    releases = []
+
+    async def run(request):
+        if isinstance(request, AppDragInput) and request.intent.kind == "drag_end":
+            releases.append(request)
+            if len(releases) == 1:
+                failure = ComputerUseError({
+                    "code": "execution_unknown", "target": "App.begin_drag", "detail": "original UP acknowledgment",
+                    "effect": "none" if dispatch == "notDispatched" else "possible",
+                    "impact": {"attempts": [{"route": "app_drag", "dispatch": dispatch, "cleanup": "failed"}]},
+                })
+                failure.scope_cleanup = "unknown"
+                raise failure
+        return await previous(request)
+
+    controller.run = run
+    with pytest.raises(ComputerUseError, match="original UP"):
+        gesture.release()
+    if dispatch == "notDispatched":
+        gesture.release()
+    else:
+        with pytest.raises(ComputerUseError, match="original UP") as repeated:
+            gesture.release()
+        assert repeated.value.impact["attempts"][0]["dispatch"] == dispatch
+        assert repeated.value.scope_cleanup == "unknown"
+    computer.close()
+    assert len(releases) == (2 if dispatch == "notDispatched" else 1)
 
 
 def test_missing_app_capability_never_creates_or_sends_hold(app_hold):
@@ -243,6 +288,7 @@ def test_app_native_path_uses_directed_operation_with_global_permission_disabled
     result = connection.run(AppDragInputPipeline(controller).arun(AppDragInput(None, Intent(kind, params), target)))
     assert result.status == "dispatched"
     assert ("session-wide pressed-button state" in result.detail) == (kind == "drag_begin")
+    assert ("tracking may end before release" in result.detail) == (kind == "drag_begin")
     assert result.impact["attempts"][0]["declared_global_input"] == "no"
     assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
     begin, execute = connection.requests[:2]
@@ -296,6 +342,18 @@ def test_other_platforms_without_directed_capability_fail_before_native_input(tm
         connection.run(AppDragInputPipeline(controller).arun(request))
     assert caught.value.code == "unsupported_operation" and caught.value.effect == "none"
     assert connection.requests == []
+
+
+def test_takeover_is_a_terminal_directed_drag_without_synthetic_mouse_up():
+    from uuid import uuid4
+
+    state = {"gestureId": str(uuid4()), "state": "released", "remainingMs": 0, "timeoutMs": 15000,
+             "endReason": "user_takeover", "position": {"x": 10, "y": 3}, "sampledAtUptimeMs": 1234,
+             "scope": "app", "releaseDispatch": "notDispatched"}
+    assert decode_drag_state(state) == state
+    for change in ({"state": "holding"}, {"scope": "global"}, {"releaseDispatch": "dispatched"}):
+        with pytest.raises(ValueError):
+            decode_drag_state({**state, **change})
 
 
 def test_native_drag_state_preserves_directed_scope_and_undelivered_release():
@@ -415,3 +473,42 @@ def test_app_release_preserves_dispatch_effects_and_terminal_state(tmp_path, mon
     command = decode_unit_command(records[1][1]["command"])
     assert command["kind"] == "app_drag" and not command["foreground"]
     assert command["target"] == begin["target"]
+
+
+@pytest.mark.parametrize("directed", [True, False], ids=["app", "computer"])
+@pytest.mark.parametrize("dispatch,release,expected", [
+    ("notDispatched", "invoked", "possible"),
+    ("notDispatched", "possible", "possible"),
+    ("notDispatched", "notInvoked", "none"),
+    ("notDispatched", None, "none"),
+    ("partial", "invoked", "partial"),
+])
+def test_rejected_move_keeps_the_effect_of_releasing_an_earlier_press(tmp_path, directed, dispatch, release, expected):
+    capabilities = (*APP_DRAG_CAPABILITIES, "nativeBoundContracts", "desktopCoordination",
+                    "nativeUnitReadinessV2", "nativeWindowScope", "nativePointer")
+    effects = [] if release is None else [{
+        "stage": "cleanup", "device": "mouse", "transport": "process" if directed else "globalHID",
+        "mechanism": "release", "state": release,
+    }]
+    impact = {"coverage": "complete", "effects": effects, "foregroundChanged": "no",
+              "clipboardRestoration": "notUsed", "foregroundRestoration": "notUsed", "omittedEffects": 0}
+    connection = PrimitiveConnection(
+        tmp_path / "wire.jsonl", dispatch=dispatch, impact=impact, held_drag=not directed,
+        global_input=not directed, extra_capabilities=capabilities if directed else (),
+    )
+    port = ConnectionPort(connection, HostPolicy(allow_global_input=not directed))
+    controller = SimpleNamespace(port=port, _action_result=action_result)
+    if directed:
+        scope = Binding("session", "app", "window", "surface", capture="capture")
+        request = AppDragInput(None, Intent("drag_move", {"gestureId": "one", "x": 20, "y": 30}), scope)
+        run = AppDragInputPipeline(controller).arun(request)
+    else:
+        request = ComputerInput(Intent("drag_move", {"gestureId": "one"}, True), ((20, 30),))
+        run = GlobalInput(controller).arun(request)
+    with pytest.raises(ComputerUseError) as caught:
+        connection.run(run)
+    assert caught.value.effect == expected
+    attempt, = caught.value.impact["attempts"]
+    assert attempt["dispatch"] == dispatch
+    assert list(attempt["actual"]["effects"]) == effects
+    assert [name for name, _ in connection.requests] == ["begin", "execute", "finish"]

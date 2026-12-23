@@ -399,17 +399,121 @@ namespace ComputerUse.Windows
             return Encoding.UTF8.GetByteCount(Wire.Json(value));
         }
 
-        sealed class SharedRead
+        // One slot per field in this collection. Compare the current raw
+        // facts before constructing a typed property and its read metadata.
+        // Objects, annotations, ranges, arrays and provider values still go
+        // through their own encoders and resource admission every time.
+        sealed class Projection
         {
-            internal readonly Dictionary<string, object> Value;
-            internal readonly int Bytes;
-            internal readonly List<Dictionary<string, object>> Owners = new List<Dictionary<string, object>>();
-            internal SharedRead(Dictionary<string, object> value, string json)
+            sealed class Slot
             {
-                Value = value;
-                Bytes = Encoding.UTF8.GetByteCount(json);
+                internal bool Present;
+                internal object Payload, Status;
+                internal Dictionary<string, object> Record;
             }
-            internal long Savings { get { return (long)Owners.Count * (Bytes - 24) - Bytes; } }
+
+            readonly Dictionary<string, Slot> fields = new Dictionary<string, Slot>();
+            readonly Dictionary<string, Slot> relations = new Dictionary<string, Slot>();
+
+            static bool Same(object a, object b, bool edge = false)
+            {
+                if (a == null || a is string || a is int || a is bool) return Equals(a, b);
+                var x = a as Dictionary<string, object>;
+                var y = b as Dictionary<string, object>;
+                if (x == null || y == null || x.Count != y.Count) return false;
+                // Ordered records become ordered field arrays on the wire.
+                var right = y.GetEnumerator();
+                foreach (var pair in x)
+                {
+                    if (!right.MoveNext() || pair.Key != right.Current.Key) return false;
+                    if (edge && (pair.Key == "source" || pair.Key == "targets")) continue;
+                    if (!Same(pair.Value, right.Current.Value)) return false;
+                }
+                return true;
+            }
+
+            internal object Field(string name, object payload, bool present, object status,
+                                  Func<object, NativeObservationReference> opaque)
+            {
+                Slot slot;
+                if (fields.TryGetValue(name, out slot) && present == slot.Present &&
+                    Same(payload, slot.Payload) && Same(status, slot.Status))
+                    return slot.Record;
+                var record = Property(name, payload, present, status, opaque: opaque);
+                fields[name] = new Slot { Present = present, Payload = payload, Status = status, Record = record };
+                return record;
+            }
+
+            internal object Edge(Dictionary<string, object> edge, Func<object, NativeObservationReference> opaque)
+            {
+                var targets = edge["targets"] as string[];
+                if (targets == null || targets.Length != 0) return Relation(edge, opaque);
+                string name = (string)edge["property"];
+                Slot slot;
+                if (relations.TryGetValue(name, out slot) && Same(edge, slot.Payload, edge: true))
+                    return slot.Record;
+                var record = Relation(edge, opaque);
+                relations[name] = new Slot { Payload = edge, Record = record };
+                return record;
+            }
+        }
+
+        sealed class SharedEvidence<T>
+        {
+            internal object Value;
+            internal int Bytes;
+            internal long Savings;
+            internal readonly List<T> Owners = new List<T>();
+        }
+
+        sealed class EvidencePool<T>
+        {
+            readonly Dictionary<object, SharedEvidence<T>> entries =
+                new Dictionary<object, SharedEvidence<T>>(new PropertyEvidenceComparer());
+            readonly Dictionary<Dictionary<string, object>, SharedEvidence<T>> known =
+                new Dictionary<Dictionary<string, object>, SharedEvidence<T>>();
+
+            internal void Collect(Dictionary<string, object> value, T owner)
+            {
+                SharedEvidence<T> entry;
+                if (!known.TryGetValue(value, out entry))
+                {
+                    if (!entries.TryGetValue(value, out entry))
+                    {
+                        entry = new SharedEvidence<T> { Value = value };
+                        entries.Add(value, entry);
+                    }
+                    known.Add(value, entry);
+                }
+                entry.Owners.Add(owner);
+            }
+
+            internal IEnumerable<SharedEvidence<T>> Select(int markerBytes)
+            {
+                var serializer = Wire.Serializer();
+                var candidates = new List<SharedEvidence<T>>();
+                foreach (var entry in entries.Values)
+                {
+                    if (entry.Owners.Count < 2) continue;
+                    // Reference-bearing records must remain inline so admission
+                    // can charge the full dependency closure for every node.
+                    bool reference = false;
+                    References(entry.Value, id => reference = true);
+                    if (reference) continue;
+                    entry.Bytes = Encoding.UTF8.GetByteCount(serializer.Serialize(entry.Value));
+                    entry.Savings = (long)(entry.Bytes - markerBytes) * entry.Owners.Count - entry.Bytes;
+                    if (entry.Savings > 0) candidates.Add(entry);
+                }
+                // The whole table is charged before admitting nodes. Keep the
+                // same bound for each pool so a large record cannot evict a root.
+                int bytes = 0;
+                foreach (var entry in candidates.OrderByDescending(item => item.Savings))
+                {
+                    if (bytes + entry.Bytes + 1 > WireBudget / 8) continue;
+                    bytes += entry.Bytes + 1;
+                    yield return entry;
+                }
+            }
         }
 
         // Read records are immutable evidence. A dense UIA tree often repeats
@@ -418,7 +522,7 @@ namespace ComputerUse.Windows
         internal static void CompactReadMetadata(Dictionary<string, object> graph,
                                                   IEnumerable<Dictionary<string, object>> nodes)
         {
-            var repeated = new Dictionary<string, SharedRead>(StringComparer.Ordinal);
+            var repeated = new EvidencePool<Dictionary<string, object>>();
             Action<Dictionary<string, object>> collect = owner =>
             {
                 object raw;
@@ -427,21 +531,7 @@ namespace ComputerUse.Windows
                 var read = raw as Dictionary<string, object>;
                 if (read == null || read.ContainsKey("metadataRead"))
                     return;
-                string json = Wire.Json(read);
-                SharedRead entry;
-                if (!repeated.TryGetValue(json, out entry))
-                {
-                    // A pooled record has no native-resource dependencies.
-                    // Keep reference-bearing reads inline so node admission
-                    // continues to account for their full declaration closure.
-                    bool reference = false;
-                    References(read, id => reference = true);
-                    if (reference)
-                        return;
-                    entry = new SharedRead(read, json);
-                    repeated.Add(json, entry);
-                }
-                entry.Owners.Add(owner);
+                repeated.Collect(read, owner);
             };
             foreach (var node in nodes)
             {
@@ -451,17 +541,10 @@ namespace ComputerUse.Windows
                         collect(property);
             }
             var values = new List<object>();
-            int bytes = 0;
-            foreach (var entry in repeated.Values.Where(item => item.Savings > 0).OrderByDescending(item => item.Savings))
+            foreach (var entry in repeated.Select(24))
             {
-                // The entire table is charged before node admission. Bound its
-                // prepayment so rare large records cannot crowd out the root;
-                // unselected candidates simply retain the original inline form.
-                if (bytes + entry.Bytes + 1 > WireBudget / 8)
-                    continue;
                 var marker = Wire.Obj("metadataRead", values.Count);
                 values.Add(entry.Value);
-                bytes += entry.Bytes + 1;
                 foreach (var owner in entry.Owners)
                     owner["read"] = marker;
             }
@@ -528,19 +611,11 @@ namespace ComputerUse.Windows
             }
         }
 
-        sealed class SharedProperty
-        {
-            internal object Value;
-            internal int Bytes;
-            internal readonly List<Tuple<object[], int>> Owners = new List<Tuple<object[], int>>();
-            internal long Savings { get { return (long)(Bytes - 20) * Owners.Count - Bytes; } }
-        }
-
         internal static void CompactProperties(Dictionary<string, object> graph,
                                                  IEnumerable<Dictionary<string, object>> nodes)
         {
             var rows = nodes.Where(n => n["properties"] != null).ToArray();
-            var repeated = new Dictionary<object, SharedProperty>(new PropertyEvidenceComparer());
+            var repeated = new EvidencePool<Tuple<object[], int>>();
             foreach (var node in rows)
             {
                 var properties = Wire.Array(node["properties"]);
@@ -549,33 +624,14 @@ namespace ComputerUse.Windows
                 {
                     var property = properties[i] as Dictionary<string, object>;
                     if (property == null) continue;
-                    bool reference = false;
-                    References(property, id => reference = true);
-                    if (reference) continue;
-                    SharedProperty entry;
-                    if (!repeated.TryGetValue(property, out entry))
-                    {
-                        entry = new SharedProperty { Value = property };
-                        repeated.Add(property, entry);
-                    }
-                    entry.Owners.Add(Tuple.Create(properties, i));
+                    repeated.Collect(property, Tuple.Create(properties, i));
                 }
             }
-            // Serialization is the expensive part of the old JSON-keyed lookup.
-            // Measure each repeated candidate once, after structural equality
-            // has found its occurrences; unique properties stay untouched.
-            var candidates = repeated.Values.Where(entry => entry.Owners.Count > 1).ToArray();
-            var serializer = Wire.Serializer();
-            foreach (var entry in candidates)
-                entry.Bytes = Encoding.UTF8.GetByteCount(serializer.Serialize(entry.Value));
             var pool = new List<object>();
-            int bytes = 0;
-            foreach (var entry in candidates.OrderByDescending(entry => entry.Savings))
+            foreach (var entry in repeated.Select(20))
             {
-                if (entry.Savings <= 0 || bytes + entry.Bytes + 1 > WireBudget / 8) continue;
                 int index = pool.Count;
                 pool.Add(entry.Value);
-                bytes += entry.Bytes + 1;
                 foreach (var owner in entry.Owners)
                     owner.Item1[owner.Item2] = Wire.Obj("property", index);
             }
@@ -590,6 +646,7 @@ namespace ComputerUse.Windows
             readonly Dictionary<string, object> graph;
             readonly string[] nodes;
             readonly bool shallow;
+            readonly Func<string, int, string> compact;
 
             internal Publication(Dictionary<string, object> graph, string[] nodes, bool shallow)
             {
@@ -599,6 +656,13 @@ namespace ComputerUse.Windows
             }
 
             internal Dictionary<string, object> Graph { get { return graph; } }
+            internal string[] Fragments { get { return shallow ? nodes : null; } }
+
+            internal Publication(Dictionary<string, object> graph, string[] nodes, Func<string, int, string> compact)
+                : this(graph, nodes, true)
+            {
+                this.compact = compact;
+            }
 
             internal string Reply(Dictionary<string, object> response)
             {
@@ -619,6 +683,7 @@ namespace ComputerUse.Windows
                     return Wire.Json(response);
                 var line = new StringBuilder(length);
                 line.Append(shell, 0, start).Append("\"nodes\":[");
+                int first = line.Length;
                 for (int i = 0; i < nodes.Length; i++)
                 {
                     if (i != 0)
@@ -626,7 +691,7 @@ namespace ComputerUse.Windows
                     line.Append(nodes[i]);
                 }
                 line.Append(']').Append(shell, end, shell.Length - end);
-                return line.ToString();
+                return compact == null ? line.ToString() : compact(line.ToString(), first);
             }
         }
 
@@ -814,20 +879,25 @@ namespace ComputerUse.Windows
             bool poolProperties = false)
         {
             var declarations = new Dictionary<string, Dictionary<string, object>>();
+            var projection = new Projection();
             // The protocol already supports immutable read-metadata values.
             // Query field lists describe a shared request, not per-node data.
             var metadataValues = new List<object>();
-            var fieldCatalogues = new Dictionary<string, object>();
+            var fieldCatalogues = new Dictionary<object, object>(new PropertyEvidenceComparer());
+            string[] lastFields = null;
+            object lastCatalogue = null;
             Func<string[], object> requestedFields = fields =>
             {
-                string key = Wire.Json(fields);
+                if (ReferenceEquals(lastFields, fields)) return lastCatalogue;
                 object reference;
-                if (!fieldCatalogues.TryGetValue(key, out reference))
+                if (!fieldCatalogues.TryGetValue(fields, out reference))
                 {
                     reference = Wire.Obj("metadataValue", metadataValues.Count);
                     metadataValues.Add(Value(fields));
-                    fieldCatalogues.Add(key, reference);
+                    fieldCatalogues.Add(fields, reference);
                 }
+                lastFields = fields;
+                lastCatalogue = reference;
                 return reference;
             };
             Action<string> declare = id =>
@@ -858,7 +928,7 @@ namespace ComputerUse.Windows
                 declare(id);
                 var values = Wire.Object(row["values"]);
                 var statuses = Wire.Object(row["fieldStatus"]);
-                var fields = Wire.Array(row["requestedFields"]).Cast<string>().ToArray();
+                var fields = row["requestedFields"] as string[] ?? Wire.Array(row["requestedFields"]).Cast<string>().ToArray();
                 var properties = new List<object>();
                 foreach (string field in fields.Concat(values.Keys).Concat(statuses.Keys).Distinct())
                 {
@@ -869,7 +939,7 @@ namespace ComputerUse.Windows
                     if (has && nativeValues != null && nativeValues.TryGetValue(id, out exact) &&
                         exact.ContainsKey(field))
                         payload = exact[field];
-                    properties.Add(Property(field, payload, has, status, opaque: opaque));
+                    properties.Add(projection.Field(field, payload, has, status, opaque));
                 }
 
                 var actions = Wire.Object(row["actions"]);
@@ -903,7 +973,7 @@ namespace ComputerUse.Windows
                     declarations[source]["properties"] = properties;
                 }
 
-                properties.Add(Relation(edge, opaque));
+                properties.Add(projection.Edge(edge, opaque));
             }
 
             var details =
@@ -924,9 +994,6 @@ namespace ComputerUse.Windows
             if (resources != null)
                 foreach (var resource in resources)
                     declarations.Add((string)resource["id"], resource);
-            foreach (var row in declarations.Values.ToArray())
-                References(row, declare);
-            References(read, declare);
             var rootIds = roots.ToArray();
             var graph = Wire.Obj("kind", "observation", "session", session, "platform", "windows", "roots", rootIds,
                                  "nodes", new object[0], "read", read, "metadataValues", metadataValues);
@@ -934,6 +1001,11 @@ namespace ComputerUse.Windows
                 CompactReadMetadata(graph, declarations.Values);
             if (poolProperties)
                 CompactProperties(graph, declarations.Values);
+            // Only reference-free values entered either pool. Walk the
+            // compact rows for dependencies instead of every duplicate.
+            foreach (var row in declarations.Values.ToArray())
+                References(row, declare);
+            References(read, declare);
             return Bound(graph, declarations, rootIds, rootIds
                 .Concat(records.Select(row => (string)Wire.Object(row)["node"]))
                 .Concat(edges.Select(edge => (string)Wire.Object(edge)["source"]))

@@ -17,7 +17,7 @@ fn geometry(rows: &[(usize, [f64; 4])]) -> Geometry {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 #[test]
@@ -33,7 +33,7 @@ fn parallel_regions_keep_source_order_and_divider_binding() {
         (0, [0.0, 0.0, 240.0, 150.0]), (1, [120.0, 0.0, 100.0, 150.0]),
         (3, [110.0, 0.0, 3.0, 150.0]), (4, [0.0, 0.0, 100.0, 150.0]),
     ]);
-    protect_regions(&mut result, &bounds).unwrap();
+    protect_regions(&mut result, &bounds, &CompressionEvidence::default()).unwrap();
     let root = result.node(NodeId(0)).unwrap();
     assert_eq!(root.children, [NodeId(1), NodeId(3), NodeId(4)]);
     assert_eq!(root.children, root.native_children);

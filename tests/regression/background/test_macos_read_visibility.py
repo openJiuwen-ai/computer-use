@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Exact image-bearing read preparation is a private native operation intent."""
+"""Exact window or node visibility preparation is a private native operation intent."""
 
 import pytest
 from computer_use.protocol.execution import decode_begin
@@ -19,7 +19,9 @@ def request(*, target=None, prepare=True):
 def test_read_visibility_accepts_only_exact_window_scope():
     value = request()
     assert decode_begin(value) == value
-    for field, invalid in (("node", "element"), ("capture", "image"), ("rootWindow", None)):
+    element = request(target={**value["target"], "node": "status"})
+    assert decode_begin(element) == element
+    for field, invalid in (("capture", "image"), ("rootWindow", None), ("surface", None), ("instance", None)):
         target = {**value["target"], field: invalid}
         with pytest.raises(ValueError):
             decode_begin(request(target=target))

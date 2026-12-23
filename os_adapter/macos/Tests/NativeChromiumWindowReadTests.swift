@@ -5,6 +5,138 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class NativeChromiumWindowReadTests: XCTestCase {
+    func testReadCatchesPublicationAfterAFullSelectionOrAPartialCommit() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 10...10)
+        for initial in [CFRange(location: 0, length: 4), CFRange(location: 1, length: 0)] {
+            // The page can consume the last key after the first AX query.
+            var time = 10.03, published = false, probes = 0
+            let waited = try await edit.settle(until: 14, clock: { time }, selection: {
+                published ? CFRange(location: 5, length: 0) : initial
+            }, refresh: {
+                probes += 1
+                if time >= 10.41 { published = true }
+                return .queried
+            }, pause: { time += $0 })
+            XCTAssertTrue(waited)
+            XCTAssertTrue(published)
+            XCTAssertLessThanOrEqual(time, 10.6)
+            XCTAssertLessThanOrEqual(probes, 6)
+        }
+    }
+
+    func testPublicationDoesNotWaitForAnUnrelatedSelectionOrUseAnotherBudget() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 1...1)
+        let caret = CFRange(location: 5, length: 0)
+        let selected = CFRange(location: 0, length: 4)
+        let samples: [(TimeInterval, TimeInterval, CFRange?)] = [
+            (1.1, 5, nil), (1.1, 5, caret), (1.1, 5, CFRange(location: 3, length: 2)),
+            (1.7, 5, selected), (1.1, 1.15, selected)
+        ]
+        for (now, deadline, range) in samples {
+            let waited = try await edit.settle(until: deadline, clock: { now }, selection: { range },
+                refresh: { XCTFail("unexpected refresh"); return .inapplicable },
+                pause: { _ in XCTFail("unexpected wait") })
+            XCTAssertFalse(waited)
+        }
+    }
+
+    func testUnchangedSelectionAndTruncatedInputHaveOneShortAllowanceFromDispatch() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 2...2)
+        for range in [CFRange(location: 0, length: 4), CFRange(location: 2, length: 0)] {
+            var time = 2.11
+            _ = try await edit.settle(until: 8, clock: { time }, selection: { range }, refresh: {
+                .queried
+            }, pause: { time += $0 })
+            XCTAssertLessThanOrEqual(time, 2.44)
+        }
+    }
+
+    func testEarlierUnchangedSelectionDoesNotAcquireANewWaitAfterTheLastKey() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 1...1.25)
+        var time = 1.35
+        let waiting = try await edit.settle(
+            until: 5, clock: { time }, selection: { CFRange(location: 0, length: 4) },
+            refresh: { .queried }, pause: { time += $0 })
+        XCTAssertTrue(waiting)
+        XCTAssertLessThanOrEqual(time, 1.431)
+
+        time = 1.5
+        let expired = try await edit.settle(
+            until: 5, clock: { time }, selection: { CFRange(location: 0, length: 0) },
+            refresh: { .queried }, pause: { time += $0 })
+        XCTAssertFalse(expired)
+        XCTAssertEqual(time, 1.5)
+    }
+
+    func testProgressUsesTheOriginalFinalKeyTimeEvenAfterAnInitiallyUnchangedSelection() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 1...1.25)
+        var time = 1.37, caret = 0
+        _ = try await edit.settle(
+            until: 5, clock: { time }, selection: { CFRange(location: caret, length: caret == 0 ? 6 : 0) },
+            refresh: {
+                caret = time >= 1.61 ? 5 : 4
+                return .queried
+            }, pause: { time += $0 })
+        XCTAssertEqual(caret, 5)
+        XCTAssertLessThanOrEqual(time, 1.681)
+    }
+
+    func testVetoedInputRemainsObservableAndCancellationStopsPublication() async throws {
+        let edit = NativeChromiumWindowRead.Replacement(
+            editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 2...2)
+        let unchanged = CFRange(location: 0, length: 4)
+        var time = 2.12, probes = 0
+        let waited = try await edit.settle(until: 8, clock: { time }, selection: { unchanged }, refresh: {
+            probes += 1
+            return .queried
+        }, pause: { time += $0 })
+        XCTAssertTrue(waited)
+        XCTAssertLessThanOrEqual(time, 2.6)
+        XCTAssertGreaterThan(probes, 0)
+        XCTAssertLessThanOrEqual(probes, 6)
+        do {
+            _ = try await edit.settle(until: 8, clock: { 2.1 }, selection: { unchanged },
+                refresh: { XCTFail("another refresh after cancellation"); return .queried },
+                pause: { _ in throw CancellationError() })
+            XCTFail("cancellation must propagate")
+        } catch is CancellationError {}
+    }
+
+    func testRendererPublicationRespectsTheSharedDeadlineAndDoesNotGrantAnotherBudget() {
+        let timeout = NativeChromiumWindowRead.publicationTimeout(remaining:)
+        XCTAssertNil(timeout(-1))
+        XCTAssertNil(timeout(0.10))
+        XCTAssertEqual(timeout(0.20), Float(0.025))
+        XCTAssertEqual(timeout(1), Float(0.05))
+        XCTAssertEqual(timeout(.infinity), Float(0.05))
+    }
+
+    func testLocalWebTypingAndReplacementCanRefreshTheOriginalBackgroundWindowOnce() throws {
+        let process = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let updates = NativeChromiumWindowRead()
+        let input = NativeChromiumWindowRead.Input(process: process, window: 6819)
+        let eligible = NativeChromiumWindowRead.afterKeyboard(_:localWebEditor:foreground:noChange:)
+        for kind: NativeKeyboardIntent.Kind in [.insert, .replace] {
+            if eligible(kind, true, false, false) { updates.record(input, scope: "editor") }
+            var queries = 0
+            for _ in 0..<2 {
+                updates.observe("editor", target: { input }) { _ in queries += 1; return .queried }
+            }
+            XCTAssertEqual(queries, 1)
+            XCTAssertFalse(eligible(kind, false, false, false))
+            XCTAssertFalse(eligible(kind, true, true, false))
+            XCTAssertFalse(eligible(kind, true, false, true))
+        }
+        XCTAssertFalse(eligible(.focus, true, false, false))
+        XCTAssertTrue(eligible(.key, false, true, false))
+        XCTAssertTrue(eligible(.paste, false, false, false))
+    }
+
     func testFirstOriginalWindowTreeReadCanSeeRendererChangeAfterOrdinaryPairedKey() throws {
         let process = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
         let updates = NativeChromiumWindowRead()
@@ -51,6 +183,23 @@ import XCTest
         read(6819, process)
         read(6820, process)
         XCTAssertEqual(sampled, [6820, 6819])
+    }
+
+    func testAutomaticReadCanUsePublicationHintWithoutLosingTheExplicitRefresh() throws {
+        let updates = NativeChromiumWindowRead()
+        var input = NativeChromiumWindowRead.Input(process: try XCTUnwrap(.read(getpid())), window: 7219)
+        input.replacement = .init(editor: AXUIElementCreateApplication(getpid()), length: 5, posted: 3...3)
+        updates.record(input, scope: "editor")
+        var seen = [Int?]()
+        for (preserve, outcome) in [(true, NativeChromiumWindowRead.Outcome.deferred), (true, .queried),
+                                    (false, .queried), (false, .queried)] {
+            let queried = updates.observe("editor", preserveRefresh: preserve, target: { input }) { change in
+                seen.append(change.replacement?.length)
+                return outcome
+            }
+            XCTAssertEqual(queried?.replacement?.length, preserve && outcome == .queried ? 5 : nil)
+        }
+        XCTAssertEqual(seen, [5, 5, nil])
     }
 
     func testRelatedObservationDoesNotConsumeTheCallersFirstWindowRefresh() throws {

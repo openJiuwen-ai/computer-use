@@ -26,9 +26,9 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 **读取。** 获取应用的无障碍树和截图，通过控件名称、观察中的编号或图上的坐标定位。
 
-**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 的 App / Element 操作优先使用后台或定向路线，减少前台干扰。
+**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 和 Windows 的 App / Element 操作默认优先使用后台或定向路线。实验功能 [`Computer(input_mode="foreground")`](docs/mcp.md#实验性前台输入) 可在读取前置前目标窗口，并使用系统鼠标和键盘操作。
 
-**确认。** 保留动作回执，再读取一次界面。输入已经派发、任务已经完成，是两件事。
+**确认。** 结合动作回执和写后观察核对结果。若证据不足，再按需读取界面。
 
 ## 开始使用
 
@@ -164,6 +164,176 @@ uv run --no-sync jiuwen-cua --case studio --text '预览作品'
 - 通过 `--config` 指定与命令行相同的 JSON。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
 原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
+
+## 交互示例
+
+[选一篇笔记，查看无障碍树](#如何读取电脑界面) · [比较一段 Python 的三次运行](#程序化调用)
+
+想亲手改笔记、看无障碍树随输入更新，或改几行 Python 再运行，可以下载演示文件，用浏览器打开。无需安装 SDK。[交互演示（单个 HTML 文件）](docs/demos/computer-use.html) · [离线 ZIP](docs/demos/computer-use.zip)
+
+### 如何读取电脑界面
+
+`app.read(view="both")` 同时返回窗口截图和无障碍树。树给出控件的角色、名称和值，引擎利用控件边界、包含关系和行列对齐来压缩树。遇到画面里的文字，还可以通过 OCR 取得它在截图中的位置。
+
+**选一篇备忘录**，展开看 Agent 在这个窗口里读到的标题和正文。
+
+<details>
+<summary>早班交接</summary>
+
+```text
+31 text field 笔记标题, Value: 早班交接
+32 text area 笔记正文, Value: "今天的拣货单已放在打印机旁。\n交班前再核对一次箱数。"
+```
+
+交接事项分两行，树中的 `\n` 保留了正文的换行。
+
+</details>
+
+<details>
+<summary>补给清单</summary>
+
+```text
+31 text field 笔记标题, Value: 补给清单
+32 text area 笔记正文, Value: 咖啡豆、便签和备用电池。
+```
+
+在这篇笔记末尾加上「黑笔」后，再读同一个编辑区，编号仍是 `32`。
+
+```text
+32 text area 笔记正文, Value: 咖啡豆、便签、备用电池和黑笔。
+```
+
+<p><picture>
+  <source media="(max-width: 650px)" srcset="docs/assets/readme/notes-zh-mobile.webp">
+  <img src="docs/assets/readme/notes-zh.webp" alt="备忘录的文件夹、笔记列表和正文，以及同一窗口的无障碍树。正文编辑区和树中编号 32 的条目同时高亮。">
+</picture></p>
+
+</details>
+
+### 如何操作
+
+**你要点哪个目标？** 展开一个目标，看 SDK 怎样定位这次点击。
+
+<details>
+<summary>工具栏里的「导出」按钮</summary>
+
+按钮在无障碍树中有名字，可以直接按名称操作。
+
+```python
+app.element("导出").click()
+```
+
+</details>
+
+<details>
+<summary>四键键盘电路板右下角的安装孔 H2</summary>
+
+如果编辑器只把画布暴露为一个控件，就在窗口截图里定位安装孔。这张示意画布为 840 × 410 像素，H2 的中心在 `(694, 300)`。
+
+<img src="docs/assets/readme/macropad-h2.webp" width="630" alt="四键键盘的电路板示意图。水平、垂直两条准线在右下角安装孔 H2 相交。">
+
+```python
+app.read(window=window_ref, view="both")
+point = app.point((694, 300), window=window_ref)
+app.click(at=point)
+```
+
+这里的 `app` 与 `window_ref` 来自已选定的应用和窗口。坐标从**这张截图**的左上角量起，SDK 将选点映射回原窗口。点击回执记录输入派发情况，再次读取窗口可以核对选中状态。[窗口定位与输入接口](docs/mcp.md#python-sdk)
+
+</details>
+
+<p><picture>
+  <source media="(max-width: 540px)" srcset="docs/assets/readme/desktop-actions-mobile.webp">
+  <img src="docs/assets/readme/desktop-actions.webp" alt="折纸指针、玻璃窗口和坐标底板的分解图。SDK 先读取窗口，再从截图建立定位点，最后点击。">
+</picture></p>
+
+### 程序化调用
+
+一次 `computer_use` MCP 调用可以执行整段 Python。下面的程序同步导出设置，读到值相同就执行 `continue`，最后读回整个窗口。这里的 `app` 已绑定「导出设置」，字段编号来自该窗口的观察。
+
+```python
+target = {531: "release", 532: "png", 533: 1440}
+
+for ref, value in target.items():
+    field = app.element(ref)
+    text = str(value)
+    if field.read_text().text == text:
+        continue
+    field.type_text(text, replace=True)
+
+print(app.read(view="tree").text)
+```
+
+起始设置为 `draft / png / 1080`。**每轮会写几个字段？** 选一轮看运行记录。
+
+<details>
+<summary>第一次同步</summary>
+
+**4 次读取，2 次写入。** 文件名前缀 `531` 从 `draft` 变为 `release`，长边 `533` 从 `1080` 变为 `1440`。格式 `532` 已是 `png`，循环直接跳过。第 4 次读取是最后的整窗读回。
+
+</details>
+
+<details>
+<summary>保持目标不变，再运行一次</summary>
+
+**4 次读取，0 次写入。** 三个字段都执行了 `continue`，循环结束后仍会打印窗口。
+
+```text
+0 window 导出设置
+	531 text field 文件名前缀, Value: release
+	532 text field 格式, Value: png
+	533 text field 长边 (px), Value: 1440
+```
+
+</details>
+
+<details>
+<summary>接着把目标长边改成 1080 × 2</summary>
+
+**4 次读取，1 次写入。** 把代码中的 `533: 1440` 改为 `533: 1080 * 2`。Python 先算出 `2160`，只有长边需要更新。下面是最后一次读回的节选。
+
+```text
+533 text field 长边 (px), Value: 2160
+```
+
+</details>
+
+[看前两轮的单步动图](docs/assets/readme/program-zh.gif) · [下载可编辑 Python 的演示（HTML）](docs/demos/computer-use.html)
+
+在一次工具脚本中，已确定的操作可以直接顺序调用。每次输入立即执行并返回各自的回执。SDK 自动合并相容的写后观察。
+
+```python
+app.element(531).type_text("release", replace=True)
+last = app.element(532).type_text("png", replace=True)
+print(last.status)
+```
+
+如果下一步取决于界面变化，先看 `last.observation`，也可以直接用 `app.read()` 获取所需视图。相容的显式读取会同时满足写后观察。后续失败不会撤销已完成的输入，重试前先核对原目标。参见[一次调用中的多步操作与延迟结果](docs/mcp.md#多步操作与延迟结果)。
+
+可以用 `control.state_in(observation)` 查看上次观察到的勾选状态，无需重新查询。
+如果应用会给出本单特有的凭证，`status.read(until_text=expected, timeout_ms=1800)` 可以在原控件内等待，
+只返回最后一次观察。若应用会更换提示文字控件，优先绑定包含它的稳定状态区。
+仍需核对内容，等待结束时可能还是旧值。
+
+### 每天早班的拣货单
+
+仓库每天都要在桌面进销存里筛出待发货订单、按货位排序、核对库存并出单。第二天换了订单，同样的步骤可以复用，缺货的那一行则需要单独判断。
+
+<details>
+<summary>第二天换了一批订单，筛单规则相同</summary>
+
+**Compile** 可以把验证过的筛单、排序步骤保存为带参数的方法。下一班传入新的日期，整批订单复用同一流程，减少逐步规划和模型调用。源码 SDK 中的 `computer.document("compile")` 提供方法编写与验证指南。[流程编译设计](https://gitcode.com/openJiuwen/computer-use/issues/4)
+
+</details>
+
+<details>
+<summary>三行订单里，有一行库存不足</summary>
+
+放映示例把缺货行标为待复核，其余两行继续出单。**Decisions** 提案描述了如何把这一处判断交给决策模型，然后继续处理同一批订单。[任务委托设计](https://gitcode.com/openJiuwen/computer-use/issues/5)
+
+</details>
+
+**桌面操作实录** · 视频待补充。
 
 ## 源码导览
 
@@ -350,6 +520,10 @@ OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备�
 | **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
 在单独的 macOS 评测中，Jiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
+
+### OSWorld v1.0 · OSWorld-Verified
+
+论文报告 **93.5%**。被评测的是由 **openJiuwen agent-core 与 Claude Opus 5** 组成的完整 Agent 系统。它在 Ubuntu 上运行 361 项任务，每项最多 100 次 GUI 操作。评测器允许部分得分，合计 **337.71 / 361 分**。[论文实验设置与结果](https://arxiv.org/html/2611.36988#S5)
 
 ## 参与贡献
 

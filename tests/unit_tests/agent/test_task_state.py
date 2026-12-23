@@ -208,6 +208,15 @@ def test_later_diff_summarizes_an_earlier_diff_and_keeps_the_full_baseline():
     assert latest in messages[2].content
 
 
+def test_unchanged_reply_keeps_the_last_diff_intact():
+    header = 'Window 7: "notes.txt - Notepad", App: "Notepad".\n'
+    diff = header + "Tree: diff\n" + "delta\n" * 80 + "~last changed row"
+    messages = [_message(diff), _message(header + "Tree: unchanged\n")]
+
+    assert not compact_superseded_observations(messages)
+    assert messages[0].content == diff
+
+
 def test_closed_dialog_tree_is_summarized_after_the_app_returns_to_the_document():
     dialog = _tree("Notepad", "另存为", "1 编辑 文件名\n" + "field\n" * 80, window=4)
     document = _tree("Notepad", "minutes.txt - Notepad", "Document text: 会议主题：预算核对\n" + "row\n" * 80, window=3)

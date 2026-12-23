@@ -39,3 +39,12 @@ class PlannedDelivery:
 
     observation: Record
     plan: DeltaPlan | RustDeltaPlan
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedText:
+    """Terminal output and the publication mode of each native tree in order."""
+
+    text: str
+    mode: str
+    tree_modes: tuple[str, ...]

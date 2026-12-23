@@ -14,6 +14,8 @@ namespace ComputerUse.Windows
                                              { "Escape", 27 },
                                              { "BackSpace", 8 },
                                              { "Delete", 46 },
+                                             { "Insert", 45 },
+                                             { "Apps", 93 },
                                              { "space", 32 },
                                              { "Left", 37 },
                                              { "Right", 39 },
@@ -35,6 +37,36 @@ namespace ComputerUse.Windows
                                              { ".", 0xBE },
                                              { "/", 0xBF },
                                              { "`", 0xC0 } };
+        // The input owner verifies the same primary-key domain as the
+        // parser. Which shortcuts have an effect belongs to the receiver.
+        internal static bool IsPrimary(int code)
+        {
+            return code >= '0' && code <= '9' || code >= 'A' && code <= 'Z' ||
+                   code >= 112 && code <= 135 || Known.ContainsValue((ushort)code);
+        }
+
+        // AcceleratorKey is optional. A provider may use a different
+        // spelling or omit the menu entirely. Neither prevents key delivery.
+        internal static string Accelerator(string key)
+        {
+            if (key.IndexOf('+') < 0) return null;
+            var chord = EditorChord.From(Chord(key));
+            if (chord == null) return null;
+            string primary = key.Substring(key.LastIndexOf('+') + 1);
+            switch (primary)
+            {
+                case "Page_Up": primary = "Page Up"; break;
+                case "Page_Down": primary = "Page Down"; break;
+                case "Return": primary = "Enter"; break;
+                case "BackSpace": primary = "Backspace"; break;
+                default: primary = Char.ToUpperInvariant(primary[0]) + primary.Substring(1); break;
+            }
+            return (chord.Control ? "Ctrl+" : "") +
+                   ((chord.Modifiers & QueueModifiers.Alt) != 0 ? "Alt+" : "") +
+                   (chord.Shift ? "Shift+" : "") +
+                   ((chord.Modifiers & QueueModifiers.Super) != 0 ? "Win+" : "") + primary;
+        }
+
         // Validate the entire chord before any focus preparation or key down.
         internal static NativeKeyEvent[] Chord(string key)
         {
@@ -43,15 +75,15 @@ namespace ComputerUse.Windows
             var parts = key.Split('+');
             string last = parts.Last();
             ushort code;
-            if (key == "super")
-                code = 91;
+            if (key == "super" || key == "ctrl" || key == "alt" || key == "shift")
+                code = (ushort)(key == "super" ? 91 : key == "ctrl" ? 17 : key == "shift" ? 16 : 18);
             else if (!Known.TryGetValue(last, out code))
             {
                 int number;
                 if (last.Length == 1 && (last[0] >= 'a' && last[0] <= 'z' || last[0] >= '0' && last[0] <= '9'))
                     code = (ushort)Char.ToUpperInvariant(last[0]);
                 else if (last.StartsWith("F") && Int32.TryParse(last.Substring(1), out number) && number >= 1 &&
-                         number <= 12 && last == "F" + number)
+                         number <= 24 && last == "F" + number)
                     code = (ushort)(111 + number);
                 else
                     throw new Failure("invalid_request", "unsupported key " + last);
@@ -137,109 +169,69 @@ namespace ComputerUse.Windows
             string kind = (string)operation.Intent["kind"];
             return kind == "focus" ? "prepare_receiver" : kind == "paste" ? "clipboard_paste" : "key_sequence";
         }
-        NativeKeyboardState ReadInsertState(INativeAppInsertPinOwner pin, Dictionary<string, object> target,
-                                            string[] within, Request r, bool text)
-        {
-            if (pin != null && pin.AppInsertRecipient != null)
-                return pin.AppInsertRecipient.Read(r);
-            var state = provider.Read(target, within, r, text);
-            r.Check();
-            var capture = provider as INativeAppInsertProvider;
-            // Background queries do not pin an unrelated current App. Capture
-            // only the first actual ready receiver, after authorized preparation.
-            if (pin != null && capture != null && state.Ready)
-            {
-                var recipient =
-                    NativeAppInsertRecipientFailure.Query(true, r, () => capture.CaptureAppInsertRecipient(state, r));
-                pin.CaptureAppInsertRecipient(recipient);
-                return recipient.Read(r);
-            }
-            return state;
-        }
-
         internal object Inspect(NativeWriteOperation operation, Dictionary<string, object> target, string[] within,
                                 Request r)
         {
             ValidateIntent(operation.Intent);
             operation.Bind(target, within);
-            bool text = new[] { "insert", "replace", "paste" }.Contains((string)operation.Intent["kind"]);
-            bool replacement = (string)operation.Intent["kind"] == "replace";
-            var state = ReadInsertState(operation.AppInsertPin, target, within, r, text);
+            string inputKind = (string)operation.Intent["kind"];
+            if (NativeWindowKeyboard.Handles(inputKind))
+                return NativeWindowKeyboard.Inspect(provider as INativeWindowKeyboardProvider, operation, target, within, r);
+            bool directed = operation.DirectedInput && inputKind == "focus" && target["node"] != null;
+            var focus = directed ? provider as INativeAddressedFocus : null;
+            var state = directed
+                ? (r.MinimumInput && focus != null ? null :
+                    NativePointerProperty.Optional(() => provider.Read(target, within, r), r)) ?? new NativeKeyboardState()
+                : provider.Read(target, within, r);
             r.Check();
-            // Focus and whole-control replacement may prepare a confirmed
-            // internal editor even when its owner cannot take native focus.
-            // Insertion/paste must not gain an implicit caret-relocating click.
-            bool editorPreparable = provider is INativeKeyboardEditorPreparation && state.SelectionPreparable &&
-                                    (replacement || (string)operation.Intent["kind"] == "focus");
-            bool supported = target["node"] == null || state.Focusable == true || state.Focused || editorPreparable;
-            if (text)
-                supported = supported && (target["node"] == null || state.TextWritable == true);
-            if (replacement)
-                supported = supported && target["node"] != null && (state.TextSelection || state.SelectionPreparable);
+            // A covered document can focus its own editor without activating
+            // the desktop. Bind that preparation to the original Element.
+            INativeWindowKeyboardReceiver local = null;
+            var windows = provider as INativeWindowKeyboardProvider;
+            if (directed && windows != null && !state.Foreground && !state.Ready && !r.MinimumInput)
+            {
+                local = NativePointerProperty.Optional(() =>
+                {
+                    var candidate = windows.ResolveKeyboard(target, within, inputKind, null, r);
+                    var activation = candidate as INativeWindowActivation;
+                    if (activation == null || !activation.RequiresActivation) return null;
+                    candidate.Validate(r);
+                    return candidate;
+                }, r);
+            }
+            bool address = local == null && focus != null && !state.Ready;
+            bool supported = address || local != null || target["node"] == null || state.Focusable == true || state.Focused || state.LocalFocus;
             var contract = new NativeInputContract { Id = "primitive:" + Guid.NewGuid().ToString("N"),
                                                      Unit = Unit(operation),
                                                      Target = new Dictionary<string, object>(target),
                                                      Within = (string[])within.Clone(),
-                                                     Role = state.Role,
+                                                     Role = state.Role, WindowKeyboard = local,
                                                      Supported = supported,
-                                                     Text = text,
-                                                     Replacement = replacement,
-                                                     AppInsertPin = operation.AppInsertPin };
+                                                     Text = false };
+            if (address)
+                contract.FocusCall = request => focus.ResolveFocus(contract.Target, contract.Within, request);
             operation.Contracts.Add(contract.Id, contract);
             var pending = new List<string>();
-            if (state.Enabled != true)
+            // A provider's disabled hint can rule out its SetFocus route.
+            // The directed receiver independently checks its window and
+            // must still establish focus on the original editor.
+            if (state.Enabled != true && local == null && !address)
                 pending.Add("enabled");
-            if (!state.Foreground)
-                pending.Add("foreground");
-            if (!state.WindowRoute || !state.Focused)
+            if (!state.Foreground && !state.LocalFocus)
                 pending.Add("receiver");
-            if (replacement && !state.TextSelection)
-                pending.Add("selection");
-            // Chords, replacement and clipboard recipes use SendInput. Plain
-            // insertion may select a qualified directed character route later.
-            string inputKind = (string)operation.Intent["kind"];
-            string globalInput = inputKind == "insert" ? "unknown"
-                                 : inputKind == "focus" ? (Ready(state, false) ? "no" : "unknown")
-                                 : "yes";
-            bool ready = supported && Ready(state, replacement);
-            bool canFocusHere = state.Foreground && (state.Focusable == true || editorPreparable);
-            string[] preparations = !supported || state.Enabled != true ? new string[0]
+            if (!state.LocalFocus && state.Foreground && (!state.WindowRoute || !state.Focused))
+                pending.Add("receiver");
+            const string globalInput = "no";
+            bool ready = supported && state.Ready;
+            bool canFocusHere = address || local != null || state.Foreground && state.Focusable == true;
+            string[] preparations = !supported || state.Enabled != true && local == null && !address ? new string[0]
                 : ready ? (inputKind == "focus" ? new[] { "background" } : new string[0])
-                : !state.Foreground ? new[] { "foreground" }
                 : canFocusHere ? new[] { "background" } : new string[0];
             var primitive = Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "keyboard", "globalInput", globalInput, "supported",
                                  supported ? "yes" : "no", "readiness",
                                  ready ? "yes" : "no", "pending", pending, "preparationOptions", preparations,
                                  "backgroundPreparation", canFocusHere ? "yes" : "no");
-            if (operation.IntentEvidence && supported && target["node"] != null)
-            {
-                if (!replacement && (inputKind == "insert" || inputKind == "paste") &&
-                    state.WritableTextRange && state.Ready && state.EditorNode == null &&
-                    state.FocusedNode == (string)target["node"])
-                    primitive["textRoute"] = "focusedWritableRange";
-                if (replacement && ((state.EditorNode != null && state.EditorOwner == (string)target["node"]) ||
-                                    editorPreparable))
-                    primitive["textRoute"] = "contextualReplacement";
-                else if (replacement && state.TextSelection)
-                {
-                    var segmented = provider as INativeKeyboardReplacementProvider;
-                    if (segmented != null)
-                    {
-                        try
-                        {
-                            string literal = Wire.Str(Wire.Object(operation.Intent["parameters"]), "text", true);
-                            if (segmented.Replacement(state, literal, r) != null)
-                                primitive["textRoute"] = "contextualReplacement";
-                        }
-                        catch (Failure error)
-                        {
-                            if (error.Code != "input_unavailable")
-                                throw;
-                            r.Check();
-                        }
-                    }
-                }
-            }
+            if (address) primitive["mechanismFamily"] = "localFocus";
             return Wire.Obj(
                 "kind", "inputContext", "binding", new Dictionary<string, object>(target), "observed",
                 "observation:" + Guid.NewGuid().ToString("N"), "targetLabel",
@@ -267,31 +259,34 @@ namespace ComputerUse.Windows
 
         internal NativeKeyboardState Guard(NativeInputContract contract, Request r, bool preparing = false)
         {
-            return NativeAppInsertRecipientFailure.Query(
-                contract.AppInsertPin != null && contract.AppInsertPin.AppInsertRecipient != null, r,
-                () =>
-                {
-                    var state =
-                        ReadInsertState(contract.AppInsertPin, contract.Target, contract.Within, r, contract.Text);
-                    r.Check();
-                    if (!NativeBinding.IsGlobal(contract.Target))
-                        NativeKeyboardStateChecks.Validate(contract, state, preparing);
-                    return state;
-                });
+            var state = provider.Read(contract.Target, contract.Within, r, contract.Text);
+            r.Check();
+            if (!NativeBinding.IsGlobal(contract.Target))
+                NativeKeyboardStateChecks.Validate(contract, state, preparing);
+            return state;
         }
 
-        internal void RequireGlobalInput()
+        internal INativeGlobalKeyboardAuthority RequireGlobalInput()
         {
             var authority = provider as INativeGlobalKeyboardAuthority;
-            if (authority != null)
-                authority.RequireGlobalInput();
+            if (authority == null)
+                throw new Failure("invalid_request", "object keyboard has no desktop input channel");
+            authority.RequireGlobalInput();
+            return authority;
         }
 
         internal void SendBatch(NativeWriteOperation operation, NativeKeyEvent[] events, Request r,
                                 Dictionary<string, object> result, Action guard)
         {
+            if (!NativeBinding.IsGlobal(operation.Original))
+                throw new Failure("invalid_request", "desktop key batches require an explicit Computer operation");
+            var desktop = RequireGlobalInput();
             provider.RequireIdle(events, r);
+            // A foreground UIA query can run application callbacks. Check clipboard
+            // ownership and the pinned sequence after those callbacks, next to SendInput.
+            if (operation.CheckReceiver != null) operation.CheckReceiver();
             guard();
+            events = DesktopKeyBatch.Owned(events, desktop.Held);
             bool priorInput = operation.Dispatched, priorEffect = r.Effect, priorRequestInput = r.Dispatched;
             r.Sending();
             operation.Dispatched = true;
@@ -299,7 +294,7 @@ namespace ComputerUse.Windows
             int? accepted = null;
             try
             {
-                int sent = provider.Send(events);
+                int sent = r.SystemInput.Send("input", events.Length, () => desktop.Send(events));
                 if (sent >= 0 && sent <= events.Length)
                     accepted = sent;
                 if (sent == 0)
@@ -336,7 +331,8 @@ namespace ComputerUse.Windows
                     var releases = held.AsEnumerable().Reverse().Select(e => { e.Up = true; return e; }).ToArray();
                     try
                     {
-                        if (releases.Length != 0 && provider.Send(releases) != releases.Length)
+                        if (releases.Length != 0 &&
+                            r.SystemInput.Send("cleanup", releases.Length, () => desktop.Send(releases)) != releases.Length)
                             operation.Cleanup = "failed";
                     }
                     catch
@@ -345,6 +341,33 @@ namespace ComputerUse.Windows
                     }
                 }
             }
+        }
+
+        static void DispatchFocus(NativeWriteOperation operation, NativeInputContract contract, Request r,
+                                  Dictionary<string, object> result)
+        {
+            operation.CheckOwnership();
+            var call = contract.FocusCall(r);
+            r.Check();
+            operation.CheckOwnership();
+            if (call.Send == null)
+            {
+                result["confirmation"] = "confirmed";
+                result["detail"] = "The original element already has local keyboard focus.";
+                return;
+            }
+            var effect = Wire.Obj("stage", "input", "device", "focus", "transport",
+                call.Mechanism == "UIA.SetFocus" || call.Mechanism == "LegacyIAccessible.Select" ? "accessibility" : "process",
+                "mechanism", call.Mechanism, "state", "possible");
+            result["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
+                "effects", new[] { effect }, "clipboardRestoration", "notUsed");
+            r.Sending();
+            operation.Dispatched = true;
+            result["dispatch"] = "unknown";
+            call.Send();
+            result["dispatch"] = "dispatched";
+            effect["state"] = "invoked";
+            result["detail"] = "Dispatched a focus request to the original element. Keyboard focus is unconfirmed.";
         }
 
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r)
@@ -376,21 +399,44 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request",
                                       "keyboard dispatch cannot activate a window or change its unit");
                 ValidateIntent(operation.Intent);
-                if ((contract.Unit == "clipboard_paste" || global && contract.Text) &&
+                if (!global && NativeWindowKeyboard.Handles((string)operation.Intent["kind"]))
+                {
+                    bool restore = contract.VirtualKeyboard != null && contract.VirtualKeyboard.Restore != null;
+                    if (preparing != restore || (bool)command["foreground"] ||
+                        !restore && contract.WindowKeyboard == null && contract.WindowCommand == null)
+                        throw new Failure("input_unavailable", "object keyboard input requires a window-directed contract");
+                    if (restore) contract.VirtualKeyboard.Prepare(operation, r, result, preparation);
+                    else
+                    {
+                        var trace = new KeyboardPreparation(operation, r, preparation);
+                        try
+                        {
+                            var local = contract.WindowKeyboard as INativeWindowKeyboardPreparation;
+                            if (local != null && NativeWriteOperation.Same(operation.Original, target))
+                                contract.WindowKeyboard = local.PrepareReceiver((string)operation.Intent["kind"],
+                                                                                contract.AppMessageLoopKey, r, trace);
+                            if (contract.Unit == "clipboard_paste")
+                                NativePaste.SendDirected(clipboard, operation, contract, r, result, preparation);
+                            else NativeWindowKeyboard.Execute(operation, contract, r, result, preparation);
+                        }
+                        finally { trace.Include(result); }
+                    }
+                }
+                else if (global && contract.Text && !Equals(operation.Intent["kind"], "replace") &&
                     ((string)Wire.Object(operation.Intent["parameters"])["text"]).Length == 0)
                 {
-                    if (!global)
-                        Guard(contract, r);
                     result["confirmation"] = "confirmed";
                     result["detail"] = "Empty text; no input, clipboard change or focus preparation was needed.";
                 }
                 else if (preparing)
                 {
-                    // Key chords and clipboard paste always use SendInput here.
-                    // Focus and text may use object/message routes instead.
-                    if (contract.Unit == "clipboard_paste" || !contract.Text && contract.Unit == "key_sequence")
-                        RequireGlobalInput();
-                    if (preparationPipeline.Run(contract, (bool)command["foreground"], r, preparation, operation))
+                    if ((bool)command["foreground"] || contract.Unit != "prepare_receiver")
+                        throw new Failure("input_unavailable", "object focus does not activate another window");
+                    if (contract.FocusCall != null)
+                        DispatchFocus(operation, contract, r, result);
+                    else if (contract.WindowKeyboard != null)
+                        NativeWindowKeyboard.Execute(operation, contract, r, result, preparation);
+                    else if (preparationPipeline.Run(contract, r, preparation))
                     {
                         result["confirmation"] = "confirmed";
                         result["detail"] = "The selected receiver is ready for keyboard input.";
@@ -405,19 +451,35 @@ namespace ComputerUse.Windows
                 }
                 else
                 {
-                    if (contract.Unit == "clipboard_paste" && global)
+                    if (!global) throw new Failure("invalid_request", "global keyboard input requires a Computer command");
+                    if (contract.Unit == "clipboard_paste")
                     {
                         var state = Guard(contract, r);
                         if (!state.Ready)
                             throw new Failure("input_unavailable", "the foreground paste recipient is not ready");
                         var sequence = textProvider.BeginSequence(state, r);
                         NativePaste.SendGlobal(this, clipboard, operation, r, result, preparation,
-                                               () => sequence.Validate(r));
+                                               () =>
+                                               {
+                                                   if (operation.CheckReceiver != null) operation.CheckReceiver();
+                                                   sequence.Validate(r);
+                                               });
                     }
-                    else if (contract.Unit == "clipboard_paste")
-                        NativePaste.Send(this, textProvider, clipboard, operation, contract, r, result, preparation);
                     else if (contract.Text)
-                        NativeTypedText.Send(this, textProvider, operation, contract, r, result, preparation);
+                    {
+                        bool replace = Equals(operation.Intent["kind"], "replace");
+                        if (replace)
+                        {
+                            SendBatch(operation, NativeKeys.Chord("ctrl+a"), r, result, r.Check);
+                            result["dispatch"] = "partial";
+                        }
+                        if (replace && Equals(Wire.Object(operation.Intent["parameters"])["text"], ""))
+                        {
+                            SendBatch(operation, NativeKeys.Chord("BackSpace"), r, result, r.Check);
+                            result["detail"] = "Select-all and Backspace sent to the foreground control.";
+                        }
+                        else NativeTypedText.Send(this, textProvider, operation, contract, r, result, preparation);
+                    }
                     else
                     {
                         string key = (string)Wire.Object(operation.Intent["parameters"])["key"];
@@ -439,8 +501,6 @@ namespace ComputerUse.Windows
             }
             catch (Exception error)
             {
-                if (operation.AppInsertPin != null && operation.AppInsertPin.AppInsertRecipient != null)
-                    error = NativeAppInsertRecipientFailure.Preserve(error);
                 var desktopCleanup = error as NativeDesktopCleanupFailure;
                 if (desktopCleanup != null)
                     operation.RetireWorker(desktopCleanup.Reason);
@@ -451,9 +511,8 @@ namespace ComputerUse.Windows
                                                              : "input_unavailable";
                 result["detail"] =
                     String.IsNullOrWhiteSpace(error.Message) ? "Native keyboard operation failed." : error.Message;
-                if (!global && !(error is NativeAppInsertRecipientFailure) && !operation.Dispatched &&
-                    !preparation.Contains("clipboard") &&
-                    (string)result["errorCode"] == "input_unavailable")
+                if (!global && operation.RouteUnavailable(error, (string)result["errorCode"]) &&
+                    !preparation.Contains("clipboard"))
                     result["retryReason"] =
                         (string)command["kind"] == "prepare_receiver" ? "preparationUnavailable" : "routeUnavailable";
             }

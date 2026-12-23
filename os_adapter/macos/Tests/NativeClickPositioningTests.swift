@@ -9,6 +9,66 @@ import XCTest
     private let point = CGPoint(x: 24, y: 36)
     private let windowID: CGWindowID = 827
 
+    func testReadyWindowResamplesThePointWithoutRepeatingItsDirectoryWalk() throws {
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let mapping = WindowGeometry.WindowMapping(
+            id: windowID, pid: 821, frame: frame, title: nil, width: 120, height: 80)
+        let viewport = NativeElementViewport(
+            frame: frame, clipped: frame, exposure: nil, verticalClip: nil, mapping: mapping,
+            requiresExactElementHit: false)
+        let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+        let evidence = NativeClickEvidence(target: [:], family: "macos.windowDirected.v1")
+        let sample = NativeClickExposurePipeline.Result.visible(viewport)
+        let ready = sample.unpreparedViewport(receipt, evidence)
+        XCTAssertEqual(ready?.mapping.id, windowID)
+        XCTAssertNil(NativeClickExposurePipeline.Result.scrolled.unpreparedViewport(receipt, evidence))
+        XCTAssertNil(NativeClickExposurePipeline.Result.notApplicable.unpreparedViewport(receipt, evidence))
+        evidence.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activation", window: windowID))
+        XCTAssertNil(sample.unpreparedViewport(receipt, evidence))
+        receipt.recordPreparation("selected another document")
+        XCTAssertNil(sample.unpreparedViewport(receipt, .init(target: [:], family: "macos.windowDirected.v1")))
+        typealias Stage = SampleNativeClickPreparationPass.Stage
+        var calls = [String]()
+        for stage in [Stage.initial, .sameWindow(viewport), .afterPreparation] {
+            try stage.check(scope: { calls.append("scope") }, operation: { calls.append("operation") })
+        }
+        XCTAssertEqual(calls, ["scope", "operation", "scope"])
+    }
+
+    func testPreparedElementDoesNotQueryTheDirectoryToCopyItsPoint() async throws {
+        enum Stop: Error { case cancelled }
+        let window = AXUIElementCreateApplication(821)
+        let unit = NativeElementPointerUnit(application: .current, window: window, element: window)
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let mapping = WindowGeometry.WindowMapping(
+            id: windowID, pid: 821, frame: frame, title: nil, width: 120, height: 80)
+        let preparation = NativeClickWindowPreparation(
+            pointer: unit.pointerUnit(mapping: mapping), point: point, needed: false,
+            elementGeometry: .init(
+                mapping: mapping, frame: frame, visible: frame, candidate: .init(point: point, source: .center)))
+        for (prepared, count, expected) in [(true, 1, "guard"), (true, 2, "scope"), (false, 1, "scope")] {
+            let intent = try NativePointerIntent(
+                unit: "pointer_sequence", kind: "click", parameters: ["button": "left", "count": count],
+                foreground: false, element: true)
+            var stages = [String]()
+            do {
+                try await unit.deliver(
+                    intent,
+                    check: {
+                        stages.append("scope");
+                        throw Stop.cancelled
+                    },
+                    guardOperation: {
+                        stages.append("guard");
+                        throw Stop.cancelled
+                    }, onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() },
+                    clickPreparation: prepared ? preparation : nil)
+                XCTFail("cancelled input reached dispatch")
+            } catch Stop.cancelled {}
+            XCTAssertEqual(stages, [expected])
+        }
+    }
+
     func testOnlyThePreparedCopyRequiresAnExactElementHit() {
         let element = AXUIElementCreateApplication(71), window = AXUIElementCreateApplication(72)
         let original = NativeElementPointerUnit(application: .current, window: window, element: element)
@@ -402,6 +462,52 @@ import XCTest
         XCTAssertEqual(pointsAtButtons, [point, point])
     }
 
+    func testDirectedSingleClickChecksTheReceiverAfterTheLastHover() async throws {
+        enum Motion: CaseIterable { case still, beforeQuery, duringQuery, outAndBack }
+        for motion in Motion.allCases {
+            for attachOnRefresh in [false, true] {
+                let sequence = try click()
+                var cursor = CGPoint(x: 43, y: 17)
+                var hovers = 0, checksAfterRefresh = 0, dispatches = 0
+                var serial: UInt32 = 0
+                var attached = false, positionRequested = false
+                var packets = [CGEventType]()
+                do {
+                    try await sequence.deliver(check: { _, _ in
+                        if hovers == 1 && motion == .duringQuery { cursor.x = 62 }
+                        if hovers == 2 {
+                            checksAfterRefresh += 1
+                            XCTAssertTrue(positionRequested)
+                        }
+                        positionRequested = false
+                        if attached { throw DriverError("sheet attached on refresh", code: .blockedByModal) }
+                    }, post: { event, point in
+                        if event.type == .mouseMoved {
+                            hovers += 1
+                            XCTAssertEqual(point, self.point)
+                            attached = hovers == 2 && attachOnRefresh
+                        } else { packets.append(event.type) }
+                    }, canRelease: { true }, skipped: { XCTFail("lost the button release") },
+                        onDispatch: { dispatches += 1 }, onPosted: {},
+                        willPostPointerPreparation: { _ in },
+                        beforeFirstInput: { _, positioned in positionRequested = positioned },
+                        physicalPointer: { cursor }, physicalMotion: { serial }, sleep: { _ in
+                            if hovers == 1 && motion == .beforeQuery { cursor.x = 62 }
+                            if hovers == 1 && motion == .outAndBack { serial &+= 2 }
+                        })
+                    XCTAssertFalse(attached)
+                } catch let error as DriverError {
+                    XCTAssertTrue(attached)
+                    XCTAssertEqual(error.code, .blockedByModal)
+                }
+                XCTAssertEqual(hovers, motion == .still ? 1 : 2)
+                XCTAssertEqual(checksAfterRefresh, motion == .still ? 0 : 1)
+                XCTAssertEqual(dispatches, attached ? 0 : 1)
+                XCTAssertEqual(packets, attached ? [] : [.leftMouseDown, .leftMouseUp])
+            }
+        }
+    }
+
     func testAddressedFirstPressRefreshesPositionOnlyAfterPhysicalMotion() async throws {
         enum Motion { case none, changedPosition, samePosition }
         let cases: [(Motion, Bool)] = [(.none, true), (.changedPosition, true), (.samePosition, true), (.samePosition, false)]
@@ -574,6 +680,65 @@ import XCTest
             XCTAssertFalse(receipt.succeeded)
             XCTAssertNil(receipt.retryReason)
             XCTAssertEqual((evidence.wire["continuation"] as? [String: Any])?["kind"] as? String, "observe")
+        }
+    }
+
+    func testMovedElementCanReacquireOneExactPointOnlyBeforeItsFirstPress() async throws {
+        enum Change: CaseIterable { case stable, translated, layout, resize, blocked, hidden, neighbor, replaced, foreign, movedAgain, frozen }
+        typealias Geometry = NativeElementPointerUnit.Geometry
+        let frame = CGRect(x: 4, y: 6, width: 220, height: 110)
+        func geometry(_ change: Change) -> Geometry {
+            let translated = [Change.translated, .resize].contains(change)
+            var bounds = translated ? frame.offsetBy(dx: 96, dy: 0) : frame
+            if change == .resize { bounds.size.width += 40 }
+            let window = WindowGeometry.WindowMapping(
+                id: change == .replaced ? windowID + 1 : windowID, pid: change == .foreign ? 25 : 24,
+                frame: bounds, title: nil, width: Int(bounds.width), height: 110)
+            let dx: CGFloat = [.stable, .neighbor].contains(change) ? 0 : 96
+            let rect = CGRect(x: 10 + dx, y: 18, width: 45, height: 35)
+            return .init(mapping: window, frame: rect, visible: rect,
+                         candidate: .init(point: CGPoint(x: point.x + dx, y: point.y), source: .center))
+        }
+        let original = geometry(.stable)
+        for change in Change.allCases {
+            var current = original, confirmed = original, refreshes = 0
+            var types = [CGEventType](), points = [CGPoint]()
+            var failure: Error?
+            do {
+                try await click().deliver(check: { _, _ in
+                    guard !types.isEmpty else { return }
+                    confirmed = try original.positionedPoint(canRefresh: change != .frozen, verify: { selected in
+                        if change == .blocked { throw DriverError("sheet", code: .blockedByModal) }
+                        if change == .neighbor || !selected.same(as: current) {
+                            throw NativeClickPointUnavailable.frozenPointChanged
+                        }
+                        return current
+                    }, resample: {
+                        refreshes += 1
+                        if change == .hidden { return nil }
+                        let sample = current
+                        if change == .movedAgain { current = original }
+                        return sample
+                    })
+                }, post: { event, _ in
+                    types.append(event.type)
+                    if event.type == .mouseMoved { current = geometry(change) }
+                    else {
+                        BackgroundEvents.addressPointerEvent(event, window: confirmed.mapping, point: confirmed.point)
+                        points.append(event.location)
+                    }
+                }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                   willPostPointerPreparation: { _ in }, sleep: { _ in })
+            } catch { failure = error }
+            if [.stable, .translated, .layout, .resize].contains(change) {
+                XCTAssertNil(failure, "\(change)")
+                XCTAssertEqual(types, [.mouseMoved, .leftMouseDown, .leftMouseUp])
+                XCTAssertEqual(points, [current.point, current.point])
+            } else {
+                XCTAssertEqual(types, [.mouseMoved], "\(change)")
+                XCTAssertEqual((failure as? ClassifiedFailure)?.code, change == .blocked ? .blockedByModal : .inputUnavailable)
+            }
+            XCTAssertEqual(refreshes, [.stable, .blocked, .frozen].contains(change) ? 0 : 1, "\(change)")
         }
     }
 

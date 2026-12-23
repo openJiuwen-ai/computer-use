@@ -77,19 +77,134 @@ import XCTest
         XCTAssertTrue(gecko.processTextUnavailable, "marker-debug metadata does not identify a process-local Unicode interpreter")
     }
 
+    func testFocusedWebIncrementorAcceptsLayoutTextWithoutAUnicodeClient() throws {
+        let window = AXUIElementCreateApplication(901), area = AXUIElementCreateApplication(902)
+        let port = AXUIElementCreateApplication(903)
+        let state = NativeReceiverSnapshot(windowRoute: "yes", focus: port, ancestors: [], foreground: false,
+            window: window, surface: window, scopeRoute: "yes", rawFocus: port, rawFocusOwner: window,
+            rawLocalFocus: true, localReceiverWindowID: 17, localApplicationActive: true)
+        func field(_ key: String) -> AXRead<CFTypeRef> {
+            switch key {
+            case kAXRoleAttribute: return .value(kAXIncrementorRole as CFString)
+            case kAXEnabledAttribute: return .value(kCFBooleanTrue)
+            case kAXNumberOfCharactersAttribute: return .value(NSNumber(value: 0))
+            default: return .unsupported
+            }
+        }
+        let entry = NativeKeyboardTextEntry.read(
+            role: kAXIncrementorRole, enabled: field(kAXEnabledAttribute), field: field)
+        let layout = try XCTUnwrap(asciiLayout("8181"))
+        for addressed in [false, true] {
+            var unit = NativeKeyboardUnit(application: .current, window: window, element: addressed ? port : nil)
+            unit.originalAddressedElement = addressed
+            let proposal = try XCTUnwrap(unit.textProposal(
+                kind: .insert, text: "8181", state: state, textEditor: { _ in entry?.isPlainTextControl == true },
+                layoutField: { node, key in
+                    XCTAssertEqual(node, port)
+                    return field(key)
+                }, layoutPlan: { _ in layout }, read: { focused, _, _, _ in
+                    XCTAssertEqual(focused, port)
+                    return .init(interpreter: .init(kind: .localWeb, area: area, complete: true))
+                }))
+            XCTAssertNil(proposal.refusalReason)
+            XCTAssertEqual(proposal.qualifiedLocalEditor, port)
+            XCTAssertNotNil(proposal.layoutText)
+            XCTAssertNil(proposal.unicodeClient)
+        }
+    }
+
+    func testFocusedLayoutKeysRespectControlSemanticsWithoutRequiringAnAXSetter() {
+        func accepts(_ role: String, _ fields: [String: CFTypeRef] = [:]) -> Bool {
+            NativeKeyboardTextEntry.acceptsFocusedLayoutKeys { key in
+                if key == kAXRoleAttribute { return .value(role as CFString) }
+                return fields[key].map(AXRead.value) ?? .unsupported
+            }
+        }
+        XCTAssertTrue(accepts(kAXIncrementorRole))
+        XCTAssertTrue(accepts(kAXComboBoxRole))
+        XCTAssertTrue(accepts(kAXGroupRole, ["AXEditable": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXButtonRole))
+        XCTAssertFalse(accepts(kAXIncrementorRole, [kAXEnabledAttribute: kCFBooleanFalse]))
+        XCTAssertFalse(accepts(kAXComboBoxRole, ["AXEditable": kCFBooleanFalse]))
+        XCTAssertFalse(accepts(kAXIncrementorRole, ["AXReadOnly": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXIncrementorRole, ["AXProtectedContent": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXTextFieldRole, ["AXEditable": kCFBooleanTrue,
+            kAXSubroleAttribute: kAXSecureTextFieldSubrole as CFString]))
+    }
+
+    func testFocusedLayoutKeysCannotAuthorizeReplacementUnicodeOrAnotherReceiver() throws {
+        let window = AXUIElementCreateApplication(901), area = AXUIElementCreateApplication(902)
+        let editor = AXUIElementCreateApplication(903), other = AXUIElementCreateApplication(904)
+        var unit = NativeKeyboardUnit(application: .current, window: window, element: editor)
+        unit.originalAddressedElement = true
+        var state = NativeReceiverSnapshot(windowRoute: "yes", focus: editor, ancestors: [], foreground: false,
+            window: window, surface: window, scopeRoute: "yes", rawFocus: editor, rawFocusOwner: window)
+        func proposal(_ kind: NativeKeyboardIntent.Kind = .insert, text: String = "80") throws
+            -> NativeKeyboardDeliveryProposal
+        {
+            try XCTUnwrap(unit.textProposal(kind: kind, text: text, state: state, textEditor: { _ in false },
+                layoutField: { _, key in
+                    key == kAXRoleAttribute ? .value(kAXIncrementorRole as CFString) : .unsupported
+                }, backgroundEditingHost: { _, _, _, _ in
+                    XCTFail("Layout input cannot qualify a Unicode client")
+                    return true
+                },
+                layoutPlan: asciiLayout, read: { _, _, _, _ in
+                    .init(interpreter: .init(kind: .localWeb, area: area, complete: true))
+                }))
+        }
+        XCTAssertTrue(try proposal().permitsQualifiedLocalInsertion)
+        XCTAssertTrue(try proposal(.replace).processTextUnavailable)
+        XCTAssertTrue(try proposal(text: "8🙂").processTextUnavailable)
+        state.rawFocus = other
+        XCTAssertTrue(try proposal().processTextUnavailable)
+        state.rawFocus = editor
+        state.rawFocusOwner = other
+        XCTAssertTrue(try proposal().processTextUnavailable)
+    }
+
+    func testPlainChromiumHostQualifiesOnlyForOrdinaryLiteralText() {
+        let plain = NativeKeyboardTextEntry(role: kAXTextFieldRole, subrole: nil)
+        func permits(_ field: NativeKeyboardTextEntry?, protected: Bool = false, electron: Bool = false) -> Bool {
+            NativeKeyboardDeliveryProposal.supportsChromiumHost(
+                allowPlainEditor: true, field: field, protected: protected, electron: electron)
+        }
+        XCTAssertTrue(permits(plain))
+        XCTAssertFalse(permits(plain, protected: true))
+        XCTAssertFalse(permits(nil))
+        XCTAssertFalse(permits(.init(role: kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole)))
+        XCTAssertFalse(permits(.init(role: kAXTextFieldRole, subrole: kAXSearchFieldSubrole)))
+        XCTAssertFalse(permits(.init(role: kAXComboBoxRole, subrole: nil)))
+        let area = NativeKeyboardTextEntry(role: kAXTextAreaRole, subrole: nil)
+        XCTAssertTrue(permits(area))
+        XCTAssertFalse(permits(area, protected: true))
+        XCTAssertFalse(permits(.init(role: kAXTextAreaRole, subrole: "AXSearchField")))
+        XCTAssertTrue(permits(area, electron: true))
+
+        func unexpectedRead() -> NativeKeyboardTextEntry? {
+            XCTFail("Commands do not require a text control")
+            return plain
+        }
+        for mapped in [false, true] {
+            XCTAssertEqual(NativeKeyboardDeliveryProposal.supportsChromiumHost(
+                allowPlainEditor: false, field: unexpectedRead(), protected: false, electron: mapped), mapped)
+        }
+    }
+
     func testBackgroundUnicodeInsertionIntoAnIdentifiedEditingHost() throws {
         let window = AXUIElementCreateApplication(901), editor = AXUIElementCreateApplication(902)
         let area = AXUIElementCreateApplication(903)
         let state = NativeReceiverSnapshot(windowRoute: "yes", focus: editor, ancestors: [], foreground: false,
             window: window, surface: window, scopeRoute: "yes", rawFocus: editor, rawFocusOwner: window,
             rawLocalFocus: true, localReceiverWindowID: 17, localApplicationActive: true)
-        for addressed in [true, false] {
-            var unit = NativeKeyboardUnit(application: .current, window: window, element: addressed ? editor : nil)
-            unit.originalAddressedElement = addressed
+        for (bound, original) in [(true, true), (true, false), (false, true), (false, false)] {
+            var unit = NativeKeyboardUnit(application: .current, window: window, element: bound ? editor : nil)
+            unit.originalAddressedElement = original
             func proposal(_ kind: NativeKeyboardIntent.Kind, supported: Bool) throws -> NativeKeyboardDeliveryProposal {
                 try XCTUnwrap(unit.textProposal(kind: kind, text: "天坛🙂", state: state, textEditor: { _ in true },
-                    backgroundEditingHost: { field, web, _ in
-                        supported && CFEqual(field, editor) && CFEqual(web, area)
+                    backgroundEditingHost: { field, web, _, allowPlainEditor in
+                        XCTAssertTrue(allowPlainEditor)
+                        return supported && CFEqual(field, editor) && CFEqual(web, area)
                     }, layoutPlan: { _ in nil },
                     read: { _, _, _, _ in .init(interpreter: .init(kind: .localWeb, area: area, complete: true)) }))
             }
@@ -97,11 +212,32 @@ import XCTest
             XCTAssertEqual(insertion.unicodeClient, .localEditingHost)
             XCTAssertEqual(insertion.qualifiedLocalEditor, editor)
             XCTAssertTrue(try proposal(.insert, supported: false).processTextUnavailable)
-            XCTAssertTrue(try proposal(.replace, supported: true).processTextUnavailable)
+            let replacement = try proposal(.replace, supported: true)
+            XCTAssertEqual(replacement.processTextUnavailable, !bound || !original)
+            XCTAssertEqual(replacement.permitsBackgroundRange, bound && original)
+            XCTAssertFalse(try proposal(.replace, supported: false).permitsBackgroundRange)
+            if bound && original {
+                XCTAssertEqual(replacement.unicodeClient, .localEditingHost)
+                XCTAssertEqual(replacement.qualifiedLocalEditor, editor)
+            }
+            XCTAssertTrue(try proposal(.replace, supported: false).processTextUnavailable)
         }
     }
 
-    private let asciiLayout: @MainActor (String) -> Input.LayoutText? = { text in
+    func testOnlyLocalTextOrLayoutCanPrepareAnOriginalBackgroundRange() throws {
+        let area = AXUIElementCreateApplication(901)
+        var offer = NativeKeyboardDeliveryProposal(interpreter: .init(kind: .localWeb, area: area, complete: true))
+        XCTAssertFalse(offer.permitsBackgroundRange)
+        offer.unicodeClient = .foreground
+        XCTAssertFalse(offer.permitsBackgroundRange)
+        offer.layoutText = try XCTUnwrap(asciiLayout("LakeP"))
+        XCTAssertTrue(offer.permitsBackgroundRange)
+        offer.layoutText = nil
+        offer.unicodeClient = .localEditingHost
+        XCTAssertTrue(offer.permitsBackgroundRange)
+    }
+
+    private func asciiLayout(_ text: String) -> Input.LayoutText? {
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
         return Input.LayoutText.plan(text, source: Input.LayoutText.Source.read(source))
     }
@@ -116,7 +252,7 @@ import XCTest
         }
         func currentMembership() throws -> NativeContainment.Evidence {
             try NativeContainment.check(leaf: Node.editor, within: [.window, .webArea], same: ==,
-                                        parent: { _ in nil }, children: { children[$0] ?? [] }, check: {})
+                                        parent: { _ in nil }, children: { (children[$0] ?? [], true) }, check: {})
         }
         XCTAssertTrue(capturedPathMatches())
         children[.group] = [.newContainer]
@@ -386,6 +522,266 @@ import XCTest
         XCTAssertTrue(readiness.ready, "a confirmed local receiver must be able to receive the paste chord")
     }
 
+    func testCoveredRendererCanPrepareVisibilityForTextOnItsOwnLocalWindow() throws {
+        let pid: pid_t = 901
+        let mapping = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        var recipient = try NativeKeyboardRecipient.resolve(mapping, using: query)
+        func candidate(_ kind: NativeKeyboardIntent.Kind, foreground: Bool = false, owner: pid_t = 901) -> CGWindowID? {
+            recipient.visibilityWindow(for: kind, foreground: foreground, owner: owner)?.id
+        }
+        XCTAssertEqual(candidate(.paste), 17)
+        XCTAssertNil(candidate(.insert))
+        XCTAssertNil(candidate(.replace))
+        let field = AXUIElementCreateApplication(951), web = AXUIElementCreateApplication(953)
+        recipient.expectedLocalFocus = .init(element: field, window: AXUIElementCreateApplication(952))
+        XCTAssertNil(candidate(.insert))
+        recipient.expectedLocalFocus?.webArea = web
+        XCTAssertFalse(try recipient.ownsRendererEditor(until: .infinity, qualify: { _, _, _ in false }))
+        XCTAssertTrue(try recipient.ownsRendererEditor(until: .infinity, qualify: { editor, area, owner in
+            owner == pid && CFEqual(editor, field) && CFEqual(area, web)
+        }))
+        XCTAssertEqual(candidate(.insert), 17)
+        XCTAssertEqual(candidate(.replace), 17)
+        XCTAssertNil(candidate(.insert, foreground: true))
+        XCTAssertNil(candidate(.replace, owner: 902))
+        XCTAssertNil(candidate(.key))
+        XCTAssertNil(candidate(.focus))
+        recipient.requiresForegroundTextClient = true
+        XCTAssertNil(candidate(.insert))
+        recipient.localKeyboardWindow = nil
+        XCTAssertNil(candidate(.paste))
+    }
+
+    func testAddressedEditingCommandCanRefreshWithoutBecomingATextDelivery() throws {
+        let pid: pid_t = 901
+        let mapping = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let recipient = try NativeKeyboardRecipient.resolve(mapping, using: query)
+        for key in ["super+a", "super+z", "super+shift+z", "shift+super+z"] {
+            XCTAssertEqual(recipient.visibilityWindow(for: .key, foreground: false, owner: pid, key: key)?.id, 17)
+            XCTAssertNil(recipient.visibilityWindow(for: .key, foreground: true, owner: pid, key: key))
+            XCTAssertNil(recipient.visibilityWindow(for: .key, foreground: false, owner: 902, key: key))
+        }
+        for key in ["super+s", "super+v", "super+c", "super+shift+a", "ctrl+z", "a", "z"] {
+            XCTAssertNil(recipient.visibilityWindow(for: .key, foreground: false, owner: pid, key: key))
+        }
+        let window = AXUIElementCreateApplication(951), field = AXUIElementCreateApplication(952)
+        let web = AXUIElementCreateApplication(953)
+        let snapshot = NativeReceiverSnapshot(
+            windowRoute: "yes", focus: field, ancestors: [], foreground: false, window: window)
+        let focus = NativeKeyboardRecipient.DispatchFocus()
+        var lookupCount = 0
+        func eligible(_ area: AXUIElement?) throws -> Bool {
+            try recipient.ownsRendererEditor(until: .infinity, command: focus.expected, areaForCommand: { current, owner in
+                lookupCount += 1
+                XCTAssertEqual(owner, pid)
+                XCTAssertEqual(current.window, window)
+                XCTAssertEqual(current.element, field)
+                return area
+            }, qualify: { $0 == field && $1 == web && $2 == pid })
+        }
+        XCTAssertFalse(try eligible(web))
+        focus.update(snapshot, addressed: nil)
+        XCTAssertFalse(try eligible(web))
+        focus.update(snapshot, addressed: web)
+        XCTAssertFalse(try eligible(web))
+        XCTAssertEqual(lookupCount, 0)
+        focus.update(snapshot, addressed: field)
+        XCTAssertFalse(try eligible(nil))
+        XCTAssertFalse(try eligible(window))
+        XCTAssertTrue(try eligible(web))
+        XCTAssertEqual(lookupCount, 3)
+        XCTAssertNil(recipient.expectedLocalFocus)
+    }
+
+    func testOptionalEditorQualificationBoundsEveryAXReadAndCannotRenewAnExpiredBudget() throws {
+        let pid: pid_t = 901
+        let mapping = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let recipient = try NativeKeyboardRecipient.resolve(mapping, using: query)
+        let editor = AXUIElementCreateApplication(951), window = AXUIElementCreateApplication(952)
+        let command = NativeKeyboardRecipient.LocalFocus(element: editor, window: window, addressedEditor: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var reads = 0
+        func inspect() throws -> Bool {
+            try recipient.ownsRendererEditor(until: deadline, command: command, areaForCommand: { focus, _ in
+                reads += 1
+                let budget = RequestDiagnostics.observationBudget
+                XCTAssertTrue(budget?.boundsAXReads == true)
+                XCTAssertLessThanOrEqual(budget?.collectionDeadline ?? .infinity, deadline)
+                return focus.window
+            }, qualify: { _, _, _ in
+                XCTAssertTrue(RequestDiagnostics.observationBudget?.boundsAXReads == true)
+                return true
+            })
+        }
+        try RequestDiagnostics.$observationBudget.withValue(ObservationBudget(collectionDeadline: 0)) {
+            XCTAssertFalse(try inspect())
+            XCTAssertEqual(reads, 0)
+        }
+        try RequestDiagnostics.$observationBudget.withValue(nil) {
+            XCTAssertTrue(try inspect())
+            XCTAssertEqual(reads, 1)
+            XCTAssertNil(RequestDiagnostics.observationBudget)
+        }
+    }
+
+    func testClearAndWindowPasteUseOnlyTheFinalConcreteEditorForRefresh() throws {
+        let pid: pid_t = 901
+        let mapping = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        var recipient = try NativeKeyboardRecipient.resolve(mapping, using: query)
+        XCTAssertNil(recipient.visibilityWindow(for: .replace, foreground: false, owner: pid))
+        XCTAssertEqual(recipient.visibilityWindow(for: .replace, foreground: false, owner: pid, clearing: true)?.id, 17)
+        XCTAssertNil(recipient.visibilityWindow(for: .replace, foreground: true, owner: pid, clearing: true))
+        XCTAssertNil(recipient.visibilityWindow(for: .insert, foreground: false, owner: pid, clearing: true))
+        let window = AXUIElementCreateApplication(951), field = AXUIElementCreateApplication(952)
+        let web = AXUIElementCreateApplication(953)
+        let focus = NativeKeyboardRecipient.DispatchFocus()
+        func canObservePaste() throws -> Bool {
+            try recipient.ownsRendererEditor(until: .infinity, command: focus.expected, windowPaste: true,
+                areaForCommand: { _, _ in web }, qualify: { $0 == field && $1 == web && $2 == pid })
+        }
+        XCTAssertFalse(try canObservePaste())
+        focus.update(.init(windowRoute: "yes", focus: field, ancestors: [], foreground: false, window: window),
+                     addressed: nil)
+        XCTAssertTrue(try canObservePaste())
+        recipient.requiresForegroundTextClient = true
+        XCTAssertFalse(try canObservePaste())
+        XCTAssertNil(recipient.expectedLocalFocus)
+    }
+
+    func testCoveredEditorObservationStopsOnTheFirstExactValueOrTheOriginalCutoff() async throws {
+        func count(_ values: [String?], expected: String, until: TimeInterval = 1) async throws -> Int {
+            var index = 0, clock = 0.0
+            try await NativeRendererValueRefresh.waitForValue(
+                expected, until: until, active: { true }, read: { key, deadline in
+                    XCTAssertLessThanOrEqual(deadline, min(until, 0.12))
+                    if key == kAXRoleAttribute { return .value(kAXTextAreaRole as CFString) }
+                    guard key == kAXValueAttribute else { return .unsupported }
+                    defer { index += 1 }
+                    return values[min(index, values.count - 1)].map { .value($0 as CFString) }
+                }, now: { clock }, pause: { clock += $0 })
+            return index
+        }
+        let delayed = try await count(["old", "é", "e\u{301}"], expected: "e\u{301}")
+        let immediate = try await count([""], expected: "")
+        let unavailable = try await count([nil], expected: "new")
+        let expired = try await count(["old"], expected: "new", until: 0)
+        let interrupted = try await count(["old"], expected: "new", until: 0.020)
+        let stale = try await count(["old"], expected: "new")
+        XCTAssertEqual(delayed, 3)
+        XCTAssertEqual(immediate, 1)
+        XCTAssertEqual(unavailable, 1)
+        XCTAssertEqual(expired, 0)
+        XCTAssertEqual(interrupted, 2)
+        XCTAssertLessThanOrEqual(stale, 8)
+    }
+
+    func testCoveredEditorRechecksProtectionAndSizeAfterWaitingForAnAXUpdate() async throws {
+        for change in ["role", "secure", "protected", "timeout", "oversize", "expired", "normal"] {
+            var clock = 0.0, reads = 0
+            try await NativeRendererValueRefresh.waitForValue(
+                "new", until: 0.1, active: { true }, read: { key, deadline in
+                    XCTAssertEqual(deadline, 0.1)
+                    if reads > 0 {
+                        switch (key, change) {
+                        case (kAXRoleAttribute, "role"): return .value(kAXStaticTextRole as CFString)
+                        case (kAXSubroleAttribute, "secure"): return .value(kAXSecureTextFieldSubrole as CFString)
+                        case ("AXProtectedContent", "protected"): return .value(kCFBooleanTrue)
+                        case ("AXProtectedContent", "timeout"): return .unavailable(.cannotComplete)
+                        case (kAXNumberOfCharactersAttribute, "oversize"): return .value(NSNumber(value: 65537))
+                        case (kAXNumberOfCharactersAttribute, "expired"): clock = deadline
+                        default: break
+                        }
+                    }
+                    if key == kAXRoleAttribute { return .value(kAXTextAreaRole as CFString) }
+                    guard key == kAXValueAttribute else { return .unsupported }
+                    reads += 1
+                    return .value((reads == 1 ? "old" : "new") as CFString)
+                }, now: { clock }, pause: { clock += $0 })
+            XCTAssertEqual(reads, change == "normal" ? 2 : 1, change)
+        }
+    }
+
+    func testCoveredEditorDoesNotQueryAProtectedOrKnownOversizeValueToEndSharing() async throws {
+        for condition in ["secure", "protected", "timeout", "oversize", "normal"] {
+            var readValue = false
+            try await NativeRendererValueRefresh.waitForValue(
+                "text", until: .infinity, active: { true }, read: { key, _ in
+                    switch key {
+                    case kAXRoleAttribute: return .value(kAXTextAreaRole as CFString)
+                    case kAXSubroleAttribute where condition == "secure":
+                        return .value(kAXSecureTextFieldSubrole as CFString)
+                    case "AXProtectedContent" where condition == "protected": return .value(kCFBooleanTrue)
+                    case "AXProtectedContent" where condition == "timeout": return .unavailable(.cannotComplete)
+                    case kAXNumberOfCharactersAttribute where condition == "oversize":
+                        return .value(NSNumber(value: 65537))
+                    case kAXValueAttribute:
+                        readValue = true
+                        return .value("text" as CFString)
+                    default: return .unsupported
+                    }
+                })
+            XCTAssertEqual(readValue, condition == "normal", condition)
+        }
+    }
+
+    func testRendererRefreshCannotHandFocusToSuggestionsWhileTyping() async throws {
+        enum Trial { case completed, satisfied, interrupted }
+        for trial in [Trial.completed, .satisfied, .interrupted] {
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+            var events: [String] = []
+            do {
+                let satisfied = try await BuildNativeKeyboardRoutePass.withEditorVisibility(
+                    receipt, prepare: { onStart, _ in
+                        events.append("visible")
+                        onStart()
+                        return nil
+                    }, input: {
+                        events.append("input")
+                        if trial == .satisfied { return true }
+                        receipt.recordAccepted()
+                        if trial == .interrupted { throw CancellationError() }
+                        return false
+                    })
+                XCTAssertNotEqual(trial, .interrupted)
+                XCTAssertEqual(satisfied, trial == .satisfied)
+            } catch is CancellationError {
+                XCTAssertEqual(trial, .interrupted)
+            }
+            XCTAssertEqual(events, trial == .completed ? ["input", "visible"] : ["input"])
+            XCTAssertEqual(receipt.acceptedCount, trial == .satisfied ? 0 : 1)
+        }
+    }
+
+    func testCancelledEditorObservationCannotDowngradeCompletedTextToAPrefix() async throws {
+        let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+        do {
+            _ = try await BuildNativeKeyboardRoutePass.withEditorVisibility(
+                receipt, prepare: { onStart, _ in
+                    onStart()
+                    throw CancellationError()
+                }, input: {
+                    receipt.dispatch = "unknown"
+                    receipt.recordAccepted()
+                    return false
+                })
+            XCTFail("the operation must retain cancellation")
+        } catch is CancellationError {
+            receipt.recordFailure(CancellationError())
+        }
+        XCTAssertEqual(receipt.dispatch, "dispatched")
+        XCTAssertEqual(receipt.acceptedCount, 1)
+        XCTAssertEqual(receipt.preparation.count, 1)
+        XCTAssertNotEqual(receipt.confirmation, "confirmed")
+    }
+
     func testLocalKeysRejectKnownSiblingAtResolutionAndAtFinalDispatch() throws {
         let pid: pid_t = 901
         let requested = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
@@ -408,6 +804,190 @@ import XCTest
         }
         queries.belongs = { _, _ in true } // Attached surface explicitly linked to the same keyboard window.
         try recipient.validateFocus(using: queries)
+    }
+
+    func testConfirmedFocusIsTheRequestedActionAndKeepsItsPreparationEvidence() {
+        for kind: NativeKeyboardIntent.Kind in [.focus, .insert, .replace, .paste] {
+            let receipt = NativeExecutionReceipt(target: [:]) {}
+            receipt.recordPreparation("native window selection")
+            BuildNativeKeyboardRoutePass.confirmPreparation(kind, receipt: receipt)
+            XCTAssertEqual(receipt.confirmation, "confirmed")
+            XCTAssertEqual(receipt.preparation, ["native window selection"])
+            XCTAssertEqual(receipt.acceptedCount, 0)
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            if kind == .focus {
+                XCTAssertEqual(receipt.detail, "Keyboard focus confirmed for the requested target.")
+            } else {
+                XCTAssertTrue(receipt.detail.contains("no requested input was sent"))
+            }
+        }
+    }
+
+    func testWindowKeyDetailReflectsTheReceiverCheckedForDispatch() {
+        let window = AXUIElementCreateApplication(901), child = AXUIElementCreateApplication(902)
+        let coarse = "Key sent to the window. In-app receiver unconfirmed."
+        let specific = "key dispatched to the selected receiver."
+        func detail(
+            initial: AXUIElement?, final: AXUIElement?, addressed: AXUIElement? = nil,
+            kind: NativeKeyboardIntent.Kind = .key
+        ) -> String {
+            let unit = NativeKeyboardUnit(
+                application: .current, window: window, element: addressed, windowCommandScope: addressed == nil)
+            func state(_ focus: AXUIElement?) -> NativeReceiverSnapshot {
+                .init(windowRoute: "yes", focus: focus, ancestors: [], foreground: false, window: window)
+            }
+            let continuity = NativeReceiverContinuity(element: addressed, window: window, state: state(initial))
+            let checked = NativeKeyboardRecipient.DispatchFocus()
+            checked.update(state(final), addressed: addressed, continuity: continuity)
+            return BuildNativeKeyboardRoutePass.dispatchedDetail(kind, unit: unit, focus: checked)
+        }
+        XCTAssertEqual(detail(initial: child, final: child), specific)
+        XCTAssertEqual(detail(initial: window, final: window), coarse)
+        XCTAssertEqual(detail(initial: nil, final: nil), coarse)
+        // A late descendant does not replace the window-only contract.
+        XCTAssertEqual(detail(initial: window, final: child), coarse)
+        XCTAssertEqual(detail(initial: window, final: window, addressed: window), specific)
+        XCTAssertEqual(detail(initial: child, final: child, addressed: child), specific)
+        XCTAssertEqual(detail(initial: nil, final: nil, kind: .paste), "paste dispatched to the selected receiver.")
+    }
+
+    func testBorrowedKeyAndPasteRecheckTheSelectedWindowWithoutRediscoveringIt() throws {
+        let owner = NSRunningApplication.current
+        let process = NativeProcessIdentity(
+            pid: owner.processIdentifier, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let user = NativeForegroundWindow(element: AXUIElementCreateApplication(1101), id: 16)
+        let selected = NativeForegroundWindow(element: AXUIElementCreateApplication(1102), id: 17)
+        let mapping = WindowGeometry.WindowMapping(
+            id: 17, pid: process.pid, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let local = NativeKeyboardDelivery.process(try .resolve(mapping, using: query))
+        let unit = NativeKeyboardUnit(application: owner, window: selected.element,
+                                      element: AXUIElementCreateApplication(1103), windowCommandScope: false)
+        var focused = user
+        let holder = NativeForegroundResponsibility(
+            snapshot: { .init(foregroundPID: process.pid, activity: [0]) },
+            process: { _ in process }, window: { _ in focused }, watchActivation: false)
+        defer { holder.stop() }
+        try NativeForegroundResponsibility.$current.withValue(holder) {
+            let loan = NativeForegroundRestorationScope(
+                target: process, onPreparation: { _ in }, onCleanupUnknown: { XCTFail() },
+                afterInput: true, inputState: { .notDispatched }, presentation: { .absent })
+            try loan.claimLocalWindowSelection(previous: user, selected: selected)
+            var directories = 0
+            @MainActor func inspect(_ kind: NativeKeyboardIntent.Kind, _ delivery: NativeKeyboardDelivery) throws {
+                let parameters = kind == .key ? ["key": "super+s"] : ["text": "parcel"]
+                let request = try NativeKeyboardIntent(
+                    unit: kind.unit, kind: kind.rawValue, parameters: parameters, foreground: false)
+                let op = NativeOperation(timeoutMs: 30000, writable: true, intent: try NativeIntent(
+                    ["kind": kind.rawValue, "parameters": parameters], mode: "write"),
+                    target: [:], release: {}, cancelActive: {})
+                try BuildNativeKeyboardRoutePass.checkReceiverQuery(
+                    request, unit: unit, delivery: delivery, original: nil, operation: op, handoff: loan,
+                    check: {
+                        directories += 1
+                        try loan.validateLocalWindowSelection(requireSelected: true)
+                    })
+                XCTAssertFalse(op.inputStarted)
+            }
+            focused = selected
+            try inspect(.paste, local)
+            try inspect(.key, local)
+            XCTAssertEqual(directories, 0)
+            try inspect(.insert, local)
+            try inspect(.key, .desktop)
+            XCTAssertEqual(directories, 2)
+            focused = user
+            XCTAssertThrowsError(try inspect(.key, local))
+        }
+    }
+
+    func testRootWindowKeyDiscoversTheReceiverWithoutASecondDirectory() throws {
+        let owner = NSRunningApplication.current
+        let root = AXUIElementCreateApplication(1101), child = AXUIElementCreateApplication(1102)
+        let mapping = WindowGeometry.WindowMapping(id: 17, pid: owner.processIdentifier, frame: .zero, title: nil,
+                                                   width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let local = NativeKeyboardDelivery.process(try .resolve(mapping, using: query))
+        let state = NativeReceiverSnapshot(windowRoute: "yes", focus: root, ancestors: [], foreground: false,
+                                           window: root)
+        let op = NativeOperation(timeoutMs: 30000, writable: true,
+                                 intent: try NativeIntent(["kind": "key", "parameters": ["key": "Tab"]], mode: "write"),
+                                 target: [:], release: {}, cancelActive: {})
+        var directories = 0
+        func discover(
+            _ snapshot: NativeReceiverSnapshot?, key: String = "Tab", element: AXUIElement? = nil,
+            delivery: NativeKeyboardDelivery = local
+        ) throws {
+            let unit = NativeKeyboardUnit(application: owner, window: root, element: element, windowCommandScope: true)
+            let request = try NativeKeyboardIntent(unit: "key_sequence", kind: "key", parameters: ["key": key],
+                                                   foreground: false)
+            try BuildNativeKeyboardRoutePass.checkReceiverQuery(
+                request, unit: unit, delivery: delivery, original: snapshot, operation: op,
+                check: { try op.check(write: true); directories += 1 })
+        }
+        try discover(state)
+        try discover(state, key: "super+Tab")
+        // An embedded editor may have no local AX focus until delivery
+        // samples its endpoint. The discovery itself still posts nothing.
+        try discover(.init(windowRoute: "yes", focus: nil, ancestors: [], foreground: false, window: root))
+        try discover(.init(windowRoute: "yes", focus: child, ancestors: [root], foreground: false, window: root))
+        XCTAssertEqual(directories, 0)
+        try discover(nil)
+        try discover(state, element: child)
+        try discover(state, delivery: .desktop)
+        try discover(
+            .init(
+                windowRoute: "yes", focus: child, ancestors: [], foreground: false, window: root, scopeRoute: "unknown")
+        )
+        try discover(.init(windowRoute: "yes", focus: root, ancestors: [], foreground: false, window: child))
+        XCTAssertEqual(directories, 5)
+        op.stop("cancelled")
+        XCTAssertThrowsError(try discover(state))
+        XCTAssertEqual(directories, 5)
+        XCTAssertFalse(op.inputStarted)
+    }
+
+    func testLocalInsertInspectsItsReceiverBeforeTheLiveScalarBoundary() throws {
+        let owner = NSRunningApplication.current
+        let root = AXUIElementCreateApplication(1101), child = AXUIElementCreateApplication(1102)
+        let mapping = WindowGeometry.WindowMapping(
+            id: 17, pid: owner.processIdentifier, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let local = NativeKeyboardDelivery.process(try .resolve(mapping, using: query))
+        let state = NativeReceiverSnapshot(
+            windowRoute: "yes", focus: child, ancestors: [root], foreground: false, window: root)
+        let op = NativeOperation(
+            timeoutMs: 30000, writable: true,
+            intent: try NativeIntent(["kind": "insert", "parameters": ["text": "abc"]], mode: "write"), target: [:],
+            release: {}, cancelActive: {})
+        let request = try NativeKeyboardIntent(
+            unit: "key_sequence", kind: "insert", parameters: ["text": "abc"], foreground: false)
+        var directories = 0
+        func queryReceiver(
+            _ snapshot: NativeReceiverSnapshot?, _ element: AXUIElement?, _ delivery: NativeKeyboardDelivery
+        ) throws {
+            let unit = NativeKeyboardUnit(
+                application: owner, window: root, element: element, windowCommandScope: element == nil,
+                originalAddressedElement: element != nil)
+            try BuildNativeKeyboardRoutePass.checkReceiverQuery(
+                request, unit: unit, delivery: delivery, original: snapshot, operation: op,
+                check: {
+                    try op.check(write: true);
+                    directories += 1
+                })
+        }
+        try queryReceiver(state, nil, local)
+        try queryReceiver(state, child, local)
+        XCTAssertEqual(directories, 0)
+        try queryReceiver(nil, child, local)
+        try queryReceiver(state, child, .desktop)
+        XCTAssertEqual(directories, 2)
+        op.stop("cancelled")
+        XCTAssertThrowsError(try queryReceiver(state, child, local))
+        XCTAssertFalse(op.inputStarted)
     }
 
     func testLocalKeyDownUsesTheReceiverJustValidatedForThisEvent() throws {
@@ -586,7 +1166,7 @@ import XCTest
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
     }
 
-    func testQualifiedKeyboardRecipientKeepsExactLocalFocusWhenRootReportBecomesAbsent() throws {
+    func testQualifiedKeyboardRecipientKeepsLocalFocusWithPartialRootReports() throws {
         let pid: pid_t = 901
         let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
         let root = AXUIElementCreateApplication(901), field = AXUIElementCreateApplication(902)
@@ -609,7 +1189,21 @@ import XCTest
         try recipient.validateFocus(using: queries)
         queries.windowID = { _ in window.id }
 
+        // A temporarily unreadable app-level report cannot overrule
+        // the original focused editor and focused window.
         queries.focusReport = { _ in .unavailable }
+        XCTAssertNoThrow(try recipient.validateFocus(using: queries))
+        queries.fieldWindow = { _ in nil }
+        XCTAssertNoThrow(try recipient.validateFocus(using: queries))
+        queries.fieldWindow = { _ in root }
+        queries.fieldFocused = { _ in false }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.fieldFocused = { _ in true }
+        var samples = 0
+        queries.focusReport = { _ in
+            samples += 1
+            return samples == 1 ? .unavailable : .element(sibling)
+        }
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
         queries.focusReport = { _ in .element(sibling) }
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))

@@ -52,7 +52,8 @@ def build(monkeypatch, fields, *, max_characters=128, capacity=128, native_pages
         def __init__(self, controller):
             assert controller.port == "port"
 
-        async def collect(self, _ui, snapshot, *, max_nodes):
+        async def collect(self, _ui, snapshot, *, max_nodes, text_page):
+            assert text_page is True
             requests.append(("collect", snapshot["binding"], max_nodes))
             return None, {"text": fields.popleft(), "source": source}
 

@@ -126,5 +126,6 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
         child_compiler, child_args = direct_commands[3]
         assert child_compiler == compiler
         assert f"/out:{output.with_name('computer-use-child-session.exe')}" in child_args
+        assert len(direct_commands) == 4
         assert f"/reference:{framework / 'System.Windows.Forms.dll'}" in child_args
         assert any(str(arg).endswith("Workers\\ChildSession\\Program.cs") or str(arg).endswith("Workers/ChildSession/Program.cs") for arg in child_args)

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    block_key, composition::{form_control, member_span}, evidence::{node_evidence, original_parent, original_role},
+    block_key, composition::{form_control, MemberIndex}, evidence::{node_evidence, original_parent, original_role},
     field_text, ordered_ancestry, reading_scope, role, scopes::owners,
     seq, truth, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, ParentReport, Result,
 };
@@ -29,8 +29,8 @@ const STRUCTURAL_FIELDS: &[&str] = &[
     "selectionRange", "documentReports", "documentUrl", "disclosureLevel", "layoutGroups",
 ];
 
-fn exact_parent(plan: &GeometricPlan, node: NodeId, parent: NodeId) -> bool {
-    matches!(plan.parent_reports.get(&node), Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) if *id == parent)
+pub(super) fn exact_parent(plan: &GeometricPlan, node: NodeId, parent: NodeId) -> bool {
+    matches!(plan.native.parent_reports.get(&node), Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) if *id == parent)
 }
 
 fn allowed_text(value: Option<&Value>, allowed: &[&str]) -> bool {
@@ -67,15 +67,12 @@ fn passive_caption_wrapper(plan: &GeometricPlan, context: &GeometricContext<'_>,
     }
     let members: Vec<_> = std::iter::once(reference).chain(node.native_children.iter().copied()).collect();
     plan.same_scope(&members, context)
-        && matches!(plan.parent_reports.get(&reference), Some(ParentReport::Confirmed(_) | ParentReport::Semantic(_)))
+        && matches!(plan.native.parent_reports.get(&reference), Some(ParentReport::Confirmed(_) | ParentReport::Semantic(_)))
         && node.native_children.iter().all(|child| exact_parent(plan, *child, reference))
-        && !plan.relations.iter().any(|relation| {
-            !matches!(relation.kind.as_str(), "children" | "parent" | "window")
-                && (relation.source == reference && !relation.targets.is_empty() || relation.targets.contains(&reference))
-        })
+        && !plan.native.linked.contains(&reference)
 }
 
-fn same_extent(a: &Box, b: &Box) -> bool {
+pub(super) fn same_extent(a: &Box, b: &Box) -> bool {
     a.comparable(b)
         && (a.x - b.x).abs().max((a.right() - b.right()).abs()) <= 0.08 * a.width.min(b.width)
         && (a.y - b.y).abs().max((a.bottom() - b.bottom()).abs()) <= 0.08 * a.height.min(b.height)
@@ -112,8 +109,9 @@ pub(super) fn frontier_wrapper(plan: &GeometricPlan, context: &GeometricContext<
     outer.zip(context.geometry.get(child)).is_none_or(|(a, b)| same_extent(a, b))
 }
 
-pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
-    if !plan.enabled { return Ok(()); }
+pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<Vec<BlockId>> {
+    let mut expanded = Vec::new();
+    if !plan.enabled { return Ok(expanded); }
     let mut protected = HashSet::new();
     let mut pending: Vec<_> = plan.active_ids().filter(|id| plan.block(*id).is_some_and(|block| block.visual_unit)).collect();
     while let Some(key) = pending.pop() {
@@ -159,11 +157,63 @@ pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &Ge
         }
         pending.extend(children.iter().rev().copied());
         if !retained.is_empty() {
+            expanded.push(key);
             children.extend(retained);
             plan.block_mut(key).expect("inspected frontier parent").children = children;
         }
     }
-    Ok(())
+    Ok(expanded)
+}
+
+/// A frontier lets geometry see through a wrapper when joining peers. When an
+/// entire branch still stands on its own, printing its wrappers at the end of
+/// the window separates headings from their contents and shifts every line of
+/// the branch whenever one wrapper gains provider evidence. Restore only
+/// complete single-child paths, in the position of the intact subtree.
+pub(super) fn restore_tree_branches(
+    plan: &mut GeometricPlan, context: &GeometricContext<'_>, expanded: Vec<BlockId>,
+) {
+    for owner in expanded {
+        let Some(block) = plan.block(owner).filter(|b| b.origin == "native" && b.layout == "tree") else { continue };
+        let Some(root) = block.primary_ref else { continue };
+        let mut links = HashMap::new();
+        for (index, &key) in block.children.iter().enumerate() {
+            let Some(wrapper) = plan.block(key).filter(|b| b.layout == "source-only") else { continue };
+            let Some(node) = wrapper.primary_ref.and_then(|id| context.projection.node(id)) else { continue };
+            // The projection may already have folded an empty intermediate group.
+            if let ([_], [child]) = (node.native_children.as_slice(), node.children.as_slice()) {
+                links.insert(*child, (node.id, key, index));
+            }
+        }
+        if links.is_empty() { continue; }
+        let mut children: Vec<_> = block.children.iter().copied().map(Some).collect();
+        let mut path = Vec::new();
+        for slot in 0..children.len() {
+            let Some(mut key) = children[slot] else { continue };
+            let Some(branch) = plan.block(key).filter(|b| {
+                b.origin == "native" && b.kind == "tree" && b.layout == "tree"
+                    && !b.children.is_empty() && !b.visual_unit && b.position.is_none()
+            }) else { continue };
+            let Some(mut child) = branch.primary_ref else { continue };
+            path.clear();
+            while let Some((id, wrapper, index)) = links.remove(&child) {
+                path.push((wrapper, index));
+                child = id;
+            }
+            if path.is_empty() || plan.projected_parents.get(&child) != Some(&root) { continue; }
+            for &(wrapper, position) in &path {
+                let group = plan.block_mut(wrapper).expect("retained group");
+                group.layout = "tree";
+                group.children.push(key);
+                children[position] = None;
+                key = wrapper;
+            }
+            children[slot] = Some(key);
+        }
+        if children.contains(&None) {
+            plan.block_mut(owner).expect("expanded frontier").children = children.into_iter().flatten().collect();
+        }
+    }
 }
 
 fn native_record<'a>(context: &GeometricContext<'a>, reference: NodeId) -> Option<(&'a str, &'a Value)> {
@@ -220,7 +270,9 @@ fn contained_caption_path(plan: &GeometricPlan, context: &GeometricContext<'_>, 
     }
 }
 
-fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId) -> bool {
+fn conflicts(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId, measured_parts: bool,
+) -> bool {
     let Some(target_node) = context.projection.node(target) else { return true; };
     let Some(label_node) = context.projection.node(label) else { return true; };
     if ["titleRef", "visualLabelRef"].iter().any(|name| {
@@ -230,7 +282,13 @@ fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeI
     {
         return true;
     }
-    plan.relations.iter().filter(|relation| matches!(relation.kind.as_str(), "labels" | "labelled_by")).any(|relation| {
+    // An unsupported, empty reverse-label probe has no receiver. It cannot
+    // contradict a verified child edge inside one measured control. Keep
+    // actual partial edges and all constraints on external labels.
+    [target, label].into_iter().flat_map(|id| plan.native.caption_index.get(&id).into_iter().flatten())
+        .filter(|i| if measured_parts { !plan.native.unsupported_labels.contains(i) } else { plan.native.relevant(**i, context) })
+        .map(|i| &plan.native.relations[*i])
+        .filter(|relation| matches!(relation.kind.as_str(), "labels" | "labelled_by")).any(|relation| {
         if relation.targets.is_empty() {
             return (relation.source == target || relation.source == label) && (!relation.complete || !relation.confirmed);
         }
@@ -241,7 +299,9 @@ fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeI
     })
 }
 
-fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId) -> bool {
+fn same_visual_control(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId, label: NodeId, measured_parts: bool,
+) -> bool {
     let (Some(control), Some(caption)) = (context.projection.node(target), context.projection.node(label)) else { return false; };
     if target == label { return false; }
     let role_name = role(control);
@@ -269,7 +329,7 @@ fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, tar
     {
         return false;
     }
-    if conflicts(plan, context, target, label) { return false; }
+    if conflicts(plan, context, target, label, measured_parts) { return false; }
     let (Some(control), Some(caption)) = (context.geometry.get(&target), context.geometry.get(&label)) else { return false; };
     if control.contains(caption) { return true; }
     let gap = caption.x - control.right();
@@ -280,7 +340,7 @@ fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, tar
 
 fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId) -> Option<NodeId> {
     let node = context.projection.node(target)?;
-    let atoms = context.atoms?;
+    let atoms = context.shapes?;
     if !matches!(role(node), "button" | "link")
         || node.field("capabilities").and_then(|caps| caps.get("click")).and_then(Value::as_str) != Some("available")
     {
@@ -301,15 +361,57 @@ fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>,
             }
         }
     }
-    let mut captions = atoms.get(&target)?.slots.iter().filter(|slot| slot.caption);
-    let caption = captions.next()?.value.as_str().filter(|caption| !caption.is_empty())?;
-    let [slot] = atoms.get(&child)?.slots.as_slice() else { return None; };
-    if captions.next().is_some() || !matches!(slot.key.as_str(), "name" | "description" | "value")
-        || slot.format != "text" || slot.protected || slot.value.as_str() != Some(caption) || caption.contains(['\r', '\n', '\t'])
-    {
-        return None;
+    let caption = field_text(node, "name").filter(|caption| !caption.is_empty())?;
+    let original = context.projection.node(child)?;
+    if atoms.get(&child)?.single_text(original) != Some(caption) { return None; }
+    Some(child)
+}
+
+/// Establish a local visual unit, without deciding which of its sources may
+/// be omitted. An empty offscreen text can be a member of the native branch
+/// but supplies no location evidence. Only the visible face anchors the unit.
+fn contained_parts(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId,
+) -> Option<NodeId> {
+    let owner = context.projection.node(target)?;
+    if !matches!(role(owner), "button" | "menuButton" | "popUpButton" | "link" | "radioButton" | "checkBox" | "switch")
+        || owner.children.is_empty() || owner.native_children != owner.children
+        || !plan.same_scope(&owner.children, context)
+    { return None; }
+    if let [id] = owner.children.as_slice() {
+        // A repeated caption can be the only inner source. Leave ordinary
+        // single visual labels to the relation path (including its checks).
+        if field_text(owner, "visualLabelRef").is_some()
+            || context.projection.node(*id)?.field("textReadOnly") != Some(&Value::Bool(true))
+        { return None; }
     }
-    same_visual_control(plan, context, target, child).then_some(child)
+    let bounds = context.geometry.get(&target)?;
+    let shapes = context.shapes?;
+    let explicit = field_text(owner, "visualLabelRef");
+    let title = field_text(owner, "name")?;
+    let mut label = None;
+    for &id in &owner.children {
+        let child = context.projection.node(id)?;
+        let shape = shapes.get(&id)?;
+        let evidence = plan.evidence.get(&id)?;
+        if role(child) != "staticText" || !child.native_children.is_empty() || !child.children.is_empty()
+            || child.parent != Some(target) || !exact_parent(plan, id, target)
+            || plan.projected_parents.get(&id) != Some(&target) || evidence.incomplete || evidence.boundary
+            || shape.declarations || shape.multiline || shape.partial
+        { return None; }
+        if evidence.hidden {
+            if child.field("offscreen") != Some(&Value::Bool(true)) { return None; }
+            continue;
+        }
+        if !bounds.contains(context.geometry.get(&id)?) { return None; }
+        let matches = match explicit {
+            Some(reference) => child.reference == reference,
+            None => shape.single_text(child) == Some(title),
+        };
+        // Two plausible faces can represent e.g. the before/after values.
+        if matches && label.replace(id).is_some() { return None; }
+    }
+    label
 }
 
 fn unit_order(plan: &GeometricPlan, context: &GeometricContext<'_>, children: Vec<BlockId>, target: NodeId) -> Vec<BlockId> {
@@ -332,24 +434,34 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
     let mut users = HashMap::<_, usize>::new();
     for &target in &plan.target_refs {
         let node = context.projection.node(target).ok_or(GeometryError::Invalid("control unit target"))?;
-        let label = match field_text(node, "visualLabelRef") {
-            Some(reference) => context.projection.by_reference(reference).map(|label| label.id),
-            None => duplicate_child_caption(plan, context, target),
-        };
+        let parts = contained_parts(plan, context, target);
+        let label = parts.or_else(|| {
+            match field_text(node, "visualLabelRef") {
+                Some(reference) => context.projection.by_reference(reference).map(|label| label.id),
+                None => duplicate_child_caption(plan, context, target),
+            }
+        });
         if let Some(label) = label {
-            labels.insert(target, label);
+            labels.insert(target, (label, parts.is_some()));
             *users.entry(label).or_default() += 1;
         }
     }
     let mut used = HashSet::new();
+    let mut index = MemberIndex::default();
     for target in plan.target_refs.clone() {
-        let Some(&label) = labels.get(&target) else { continue; };
+        let Some(&(label, measured_parts)) = labels.get(&target) else { continue; };
         if users[&label] != 1 || used.contains(&target) || used.contains(&label)
-            || !same_visual_control(plan, context, target, label)
+            || !same_visual_control(plan, context, target, label, measured_parts)
         {
             continue;
         }
-        let Some(span) = member_span(plan, context, &[target, label]) else { continue; };
+        let mut refs = vec![target, label];
+        if measured_parts {
+            let owner = context.projection.node(target).ok_or(GeometryError::Invalid("control owner"))?;
+            refs.extend(owner.children.iter().copied().filter(|&id| id != label));
+            if refs.iter().skip(2).any(|id| used.contains(id) || users.contains_key(id)) { continue; }
+        }
+        let Some(span) = index.span(plan, context, &refs) else { continue; };
         if plan.block(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?.kind == "field" { continue; }
         let children = unit_order(plan, context, span.children, target);
         let key = block_key(plan, "control-unit", span.parent, &children)?;
@@ -363,12 +475,12 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
             .filter(|id| *id != target && *id != label).map(|id| (id, "content")));
         block.visual_unit = true;
         let key = plan.insert(block);
-        plan.block_mut(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?.children.splice(span.start..span.stop, [key]);
-        used.extend([target, label]);
+        index.reserve(span.parent, span.start, span.stop, key, plan);
+        used.extend(refs);
         let node = context.projection.node(target).ok_or(GeometryError::Invalid("control unit target"))?;
         plan.decisions.push(format!("geometric-control-unit:{}", node.reference));
     }
-    Ok(())
+    index.apply(plan, context)
 }
 
 #[cfg(test)]
@@ -394,7 +506,7 @@ mod tests {
             (NodeId(1), Box { space: "screen".to_owned(), x: 12.0, y: 2.0, width: 20.0, height: 12.0 }),
             (NodeId(2), Box { space: "screen".to_owned(), x: 0.0, y: 0.0, width: 50.0, height: 18.0 }),
         ]);
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         compose_control_units(&mut plan, &context).unwrap();
         let parent = plan.block(plan.roots[0]).unwrap();
@@ -426,7 +538,7 @@ mod tests {
         ].map(|(id, x, y, width, height)| (
             NodeId(id), Box { space: "screen".to_owned(), x, y, width, height },
         )));
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let ids: Vec<_> = (0..6).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
         expand_transparent_frontier(&mut plan, &context).unwrap();
@@ -447,7 +559,7 @@ mod tests {
           {"ref":"3","role":"group","capabilities":{"click":"unavailable"},"actions":[],"children":[
             {"ref":"4","role":"button","name":"Cancel","children":[]}]}] }"#, 5);
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let ids: Vec<_> = (0..5).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
         expand_transparent_frontier(&mut plan, &context).unwrap();

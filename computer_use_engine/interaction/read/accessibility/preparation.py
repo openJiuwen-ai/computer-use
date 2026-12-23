@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +56,7 @@ class SnapshotRenderRequest:
         public_api: Whether continuation hints use the current public element API syntax.
         share_descriptions: Whether compact whole-view output may share proven empty
             description fields; element reads retain their local inline fields.
+        until_text: Optional literal to preserve in a captured excerpt while polling an element.
     """
 
     snapshot: NativeSnapshot
@@ -65,6 +66,7 @@ class SnapshotRenderRequest:
     share_descriptions: bool = True
     window_context: WindowDisclosureContext | None = None
     recovery_prefix_units: int = 0
+    until_text: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,11 @@ class PreparedSnapshot:
     @cached_property
     def inline_child_refs(self) -> tuple[str, ...]:
         return tuple(self.handle.inline_child_refs())
+
+    def matches_until_text(self) -> bool:
+        """Only text actually rendered for this element can satisfy its wait."""
+        literal = self.request.until_text
+        return literal is None or self.handle.render(False).contains_subtree_text(literal)
 
     @property
     def recovery_units(self) -> int:
@@ -101,7 +108,7 @@ def _prepare(request: SnapshotRenderRequest, control: Control) -> PreparedSnapsh
         checkpoint()
     handle = snapshot.numbered.prepare(
         window, request.recovery_prefix_units, checkpoint,
-        request.compact, request.public_api, request.share_descriptions, request.trace,
+        request.compact, request.public_api, request.share_descriptions, request.trace, request.until_text,
     )
     if checkpoint is not None:
         checkpoint()

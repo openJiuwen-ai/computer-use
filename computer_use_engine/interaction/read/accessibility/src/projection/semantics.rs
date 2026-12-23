@@ -89,7 +89,7 @@ fn refs(value: Option<&Value>) -> Result<Vec<String>> {
 }
 
 fn strings(values: impl IntoIterator<Item = String>) -> Value {
-    Value::Seq(values.into_iter().map(Value::Text).collect())
+    Value::Seq(values.into_iter().map(Value::text).collect())
 }
 
 fn is_window(node: &SemanticNode) -> bool {
@@ -132,7 +132,7 @@ pub(super) fn annotate_interactions(tree: &mut SemanticTree, inherited: &[String
         if !blocked.is_empty() && node.field("capabilities").is_some() {
             let values = CAPABILITIES
                 .iter()
-                .map(|key| (key.to_string(), Value::Text("unavailable".to_owned())))
+                .map(|key| (key.to_string(), Value::text("unavailable".to_owned())))
                 .collect();
             put(&mut node.fields, "capabilities", Value::Map(values));
         }
@@ -168,7 +168,7 @@ pub(super) fn scope_interactions(tree: &mut SemanticTree) -> Result<()> {
                 put(
                     &mut node.fields,
                     "partialReason",
-                    Value::Text(format!("background blocked by {}", blocked.join(", "))),
+                    Value::text(format!("background blocked by {}", blocked.join(", "))),
                 );
                 remove(&mut node.fields, "childrenRead");
                 remove(&mut node.fields, "childCount");
@@ -228,10 +228,10 @@ fn capability(node: &SemanticNode, name: &str) -> Result<bool> {
 
 fn control(kind: &str, members: Vec<(String, &'static str)>) -> Value {
     let members = members.into_iter().map(|(reference, part)| {
-        Value::Map(vec![("ref".to_owned(), Value::Text(reference)), ("part".to_owned(), Value::Text(part.to_owned()))])
+        Value::Map(vec![("ref".to_owned(), Value::text(reference)), ("part".to_owned(), Value::text(part.to_owned()))])
     });
     Value::Map(vec![
-        ("kind".to_owned(), Value::Text(kind.to_owned())),
+        ("kind".to_owned(), Value::text(kind.to_owned())),
         ("members".to_owned(), Value::Seq(members.collect())),
     ])
 }

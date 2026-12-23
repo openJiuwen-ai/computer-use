@@ -13,6 +13,52 @@ final class KeyboardLayoutTests: XCTestCase {
         return try Input.chord(key, layout: { source })
     }
 
+    @MainActor func testMissingLayoutAfterEncodingKeepsOriginalShortcut() throws {
+        for name in ["super+s", "super+v"] {
+            let original = try chord(name, layout: "US")
+            let events = try Input.keyEvents(original, source: XCTUnwrap(CGEventSource(stateID: .privateState)))
+            var checks = 0
+            for index in events.downs.indices {
+                try original.validateDown(at: index, receiver: { checks += 1 }) {
+                    try Input.sampleChord(name, layout: { nil })
+                }
+            }
+            XCTAssertEqual(checks, 2)
+            let codes = events.downs.map { $0.getIntegerValueField(.keyboardEventKeycode) }
+            XCTAssertEqual(codes, [55, name == "super+s" ? 1 : 9])
+            XCTAssertEqual(events.ups.map { $0.getIntegerValueField(.keyboardEventKeycode) }, codes)
+        }
+    }
+
+    @MainActor func testUnusableOrConflictingLayoutDoesNotInventAnInitialKey() throws {
+        XCTAssertThrowsError(try Input.chord("super+s", layout: { nil }))
+        let original = try chord("a", layout: "US")
+        XCTAssertThrowsError(try original.validateDown(at: 0, receiver: {}) {
+            try chord("a", layout: "Russian")
+        })
+        XCTAssertThrowsError(try original.validateDown(at: 0, receiver: { throw CancellationError() }) {
+            XCTFail("cancelled before comparing layouts")
+            return nil
+        }) { XCTAssertTrue($0 is CancellationError) }
+    }
+
+    @MainActor func testShortcutStillMatchesAfterTheLastReceiverQuery() throws {
+        let original = try chord("super+a", layout: "US")
+        let changed = try chord("super+a", layout: "French")
+        for index in 0...1 {
+            var current = original
+            XCTAssertThrowsError(try original.validateDown(at: index, receiver: { current = changed }) { current }) {
+                XCTAssertEqual(($0 as? DriverError)?.code, .inputUnavailable)
+            }
+            XCTAssertNoThrow(try original.validateDown(at: index, receiver: { current = original }) { current })
+        }
+        let named = try Input.chord("shift+Right")
+        try named.validateDown(at: 1, receiver: {}) {
+            XCTFail("a named key has no typing layout dependency")
+            return named
+        }
+    }
+
     @MainActor func testFrenchSelectAllUsesTheKeyThatProducesA() throws {
         let binding = try chord("super+a", layout: "French")
         XCTAssertEqual(binding.code, 12)

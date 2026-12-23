@@ -101,7 +101,7 @@ let terminationSignals = [SIGTERM, SIGINT, SIGHUP].map { number in
             }
             if !pending.isEmpty { diagnose("protocol: incomplete final frame") }
         } catch { diagnose("stdin: \(error)") }
-        DispatchQueue.main.async { driver.shutdown(code: 0) }
+        driver.inputClosed()
     }
 }
 

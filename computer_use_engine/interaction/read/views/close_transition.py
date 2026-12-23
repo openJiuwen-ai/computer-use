@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Wait for a proved lifetime change after an addressed macOS document close."""
+"""Confirm original-family changes after an addressed macOS window close."""
 
 from computer_use.diagnostics import diagnostic
 from computer_use.interaction.query.instances.membership import ancestor
@@ -38,7 +38,7 @@ def captured_close_document(snapshot, target):
     )
 
 
-async def wait_for_close_transition(controller, related, directory, part, *, collection_ms):
+async def wait_for_close_transition(controller, related, directory, part, *, initial_directory, collection_ms):
     """Use the existing event stream, publishing only proved original-family changes."""
     budget = current_operation_budget()
     stamp = directory.get("appChange")
@@ -68,7 +68,10 @@ async def wait_for_close_transition(controller, related, directory, part, *, col
     lifecycle = window_lifecycle(identity, directory)
     if lifecycle == "closed" or member is not None and _original_sheet(directory, identity):
         return None
-    if not related.close_document_observed and not current_document:
+    # The first catalogue can lose a window just before its native lifetime
+    # ends. With no component to collect, normal reconciliation never runs.
+    missing_on_first_read = initial_directory and member is None
+    if not (missing_on_first_read or related.close_document_observed or current_document):
         return None
 
     async def check_transition(available):

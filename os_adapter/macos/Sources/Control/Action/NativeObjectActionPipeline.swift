@@ -84,7 +84,9 @@ import ApplicationServices
             } else {
                 current = try context.access.objects.nativeActionFacts(node)
             }
-            return try current.resolvingDocument { try context.access.scopes.fixedInputWindow(context.command.target) }
+            return try current.resolvingDocument {
+                try context.access.scopes.fixedInputWindow(.live(context.command.target))
+            }
         }
         let documentScope = NativeActionDocumentContexts.Scope(
             node: node, surface: try string(binding.wire["surface"], label: "surface"), within: contract.within,
@@ -234,10 +236,19 @@ import ApplicationServices
                     let reads = context.access.windowReads
                     let original = reads != nil && name == kAXPressAction && !context.command.foreground
                         ? context.access.scopes.retainedWindowReadInput(documentScope.surface) : nil
+                    let menu = name == kAXPressAction ? current.buttonMenu?() : nil
                     try context.access.objects.executeNativeExplicitAction(
                         node, request: request.value!, action: name, onDispatch: actionBoundary, onReturned: {})
                     // A completed addressed press can mutate the covered renderer before it publishes AX.
                     if let original { reads?.record(original, scope: documentScope.surface) }
+                    if let menu {
+                        try await CompleteNativeMenuPressPass.run(
+                            windowID: menu.id, pid: menu.pid, receipt: context.receipt, evidence: nil,
+                            deadline: op.deadline, check: {
+                                try op.check(write: true)
+                                try RequestDiagnostics.checkCancellation()
+                            })
+                    }
                 } else {
                     @MainActor func action() throws {
                         try context.access.objects.executeNativeAction(

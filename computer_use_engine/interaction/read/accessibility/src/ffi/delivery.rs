@@ -2,12 +2,14 @@
 
 //! Opaque terminal renders and detached comparison baselines.
 
+pub(super) mod evidence;
+
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyTuple},
+    types::{PyDict, PyString, PyTuple},
 };
 
 use super::{compact_error, value_from_py, value_to_py};
@@ -16,12 +18,12 @@ use crate::{
     delivery_budget::DeliveryBudget,
     diff::{
         self, Bindings, ComparisonNode, ComparisonTree, ContextNode, Coverage, CurrentTree, DeltaPlan, DisplayOptions,
-        DisplayRoot, Mode,
+        visible::SharedRecord, DisplayRoot, Invocation, Mode, ReceiverEnablement,
     },
     geometry::ViewportKind,
     legacy::LegacySnapshot,
     publication::view::title_evidence,
-    render::{self, text::{json, JsonFormat}, RenderedPart, RenderedSnapshot},
+    render::{self, text::{json, JsonFormat}, RenderedPart, RenderedSnapshot, SharedField},
     value::Value,
     wire,
 };
@@ -139,7 +141,7 @@ impl NativeCurrent {
     }
 }
 
-fn text(value: &str) -> Value { Value::Text(value.to_owned()) }
+fn text(value: &str) -> Value { Value::text(value.to_owned()) }
 fn optional(value: &Option<String>) -> Value { value.as_deref().map_or(Value::Null, text) }
 fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
@@ -155,7 +157,18 @@ fn viewport_note_parts(note: &ViewportNote) -> impl Iterator<Item = &str> {
 }
 
 fn tree_data(tree: &ComparisonTree) -> Value {
+    // One byte per report per node in the detached baseline, in display
+    // order. This evidence is never part of the displayed observation.
+    let mut enablement = String::with_capacity(tree.nodes.len());
+    let mut invocations = String::with_capacity(tree.nodes.len());
     let nodes = tree.nodes.iter().map(|node| {
+        invocations.push(node.implicit_invocation.map_or('.', Invocation::encode));
+        enablement.push(match node.receiver_enablement {
+            Some(ReceiverEnablement::Enabled) => '1',
+            Some(ReceiverEnablement::Unreported) => '?',
+            Some(ReceiverEnablement::Explicit) => '*',
+            None => '.',
+        });
         let mut fields = vec![
             ("ref".to_owned(), text(&node.reference)),
             ("parent".to_owned(), optional(&node.parent)),
@@ -200,6 +213,8 @@ fn tree_data(tree: &ComparisonTree) -> Value {
     map([
         ("scope", Value::Seq(tree.scope.iter().map(optional).collect())),
         ("nodes", Value::Seq(nodes)),
+        ("receiver_enablement", Value::text(enablement)),
+        ("implicit_invocation", Value::text(invocations)),
         ("details", Value::Bool(tree.options.details)),
         ("compact", Value::Bool(tree.options.compact)),
         ("public_api", Value::Bool(tree.options.public_api)),
@@ -211,6 +226,11 @@ fn tree_data(tree: &ComparisonTree) -> Value {
         ("viewport_notes", Value::Seq(notes)),
         ("model_notes", Value::Seq(tree.model_notes.iter().map(|(key, line)| Value::Seq(vec![text(key), text(line)])).collect())),
         ("visible_lines", tree.visible_lines.as_ref().map_or(Value::Null, |lines| Value::Seq(lines.iter().map(|s| text(s)).collect()))),
+        ("local_status", Value::Seq(tree.local_status.iter().map(|id| text(id)).collect())),
+        ("shared", Value::Seq(tree.shared.iter().map(|record| Value::Seq(vec![
+            Value::Int(record.line as i64), text(&record.field.label),
+            Value::Seq(record.field.members.iter().map(|id| text(id)).collect()), text(&record.signature),
+        ])).collect())),
         ("failed", Value::Bool(tree.failed)),
     ])
 }
@@ -262,8 +282,16 @@ fn tree_size(tree: &ComparisonTree) -> usize {
             sequence_size(5 + usize::from(!note.page_text.is_empty()), viewport_note_parts(note).map(string_size))
         }))
     }));
-    r#"{"scope":,"nodes":,"details":,"compact":,"public_api":,"root_contexts":,"versions":,"layout_orders":,"reading_predecessors":,"viewport_columns":,"viewport_notes":,"model_notes":,"visible_lines":,"failed":}"#.len()
+    r#"{"scope":,"nodes":,"details":,"compact":,"public_api":,"root_contexts":,"versions":,"layout_orders":,"reading_predecessors":,"viewport_columns":,"viewport_notes":,"model_notes":,"visible_lines":,"local_status":,"shared":,"failed":}"#.len()
         + tree.visible_lines.as_ref().map_or(4, |lines| sequence_size(lines.len(), lines.iter().map(|s| string_size(s))))
+        + sequence_size(tree.local_status.len(), tree.local_status.iter().map(|id| string_size(id)))
+        + sequence_size(tree.shared.len(), tree.shared.iter().map(|record| {
+            let field = &record.field;
+            5 + record.line.to_string().len() + string_size(&field.label) + string_size(&record.signature)
+                + sequence_size(field.members.len(), field.members.iter().map(|id| string_size(id)))
+        }))
+        + r#","receiver_enablement":"""#.len() + tree.nodes.len()
+        + r#","implicit_invocation":"""#.len() + tree.nodes.len()
         + scope + nodes + contexts + versions + orders + reading_predecessors + columns + notes
         + sequence_size(tree.model_notes.len(), tree.model_notes.iter().map(|(key, line)| 3 + string_size(key) + string_size(line)))
         + [tree.options.details, tree.options.compact, tree.options.public_api, tree.failed].iter()
@@ -341,7 +369,16 @@ fn viewport_note(value: &Value) -> BaselineResult<ViewportNote> {
 }
 
 fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
-    let nodes = sequence(field(record, "nodes")?)?.iter().map(|row| {
+    let rows = sequence(field(record, "nodes")?)?;
+    let enablement = match record.get("receiver_enablement") {
+        None => None,
+        Some(raw) => Some(raw.as_str().filter(|s| s.len() == rows.len()).ok_or("receiver_enablement")?.as_bytes()),
+    };
+    let invocations = match record.get("implicit_invocation") {
+        None => None,
+        Some(raw) => Some(raw.as_str().filter(|s| s.len() == rows.len()).ok_or("implicit_invocation")?.as_bytes()),
+    };
+    let nodes = rows.iter().enumerate().map(|(index, row)| {
         Ok(ComparisonNode {
             reference: string(field(row, "ref")?)?,
             parent: optional_string(field(row, "parent")?)?,
@@ -349,6 +386,17 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
             signature: string(field(row, "signature")?)?,
             content: string(field(row, "content")?)?,
             coverage: row.get("coverage").map(optional_string).transpose()?.flatten(),
+            implicit_invocation: match invocations.map(|reports| reports[index]) {
+                None | Some(b'.') => None,
+                Some(code) => Some(Invocation::decode(code).ok_or("implicit_invocation")?),
+            },
+            receiver_enablement: match enablement.map(|reports| reports[index]) {
+                Some(b'1') => Some(ReceiverEnablement::Enabled),
+                Some(b'?') => Some(ReceiverEnablement::Unreported),
+                Some(b'*') => Some(ReceiverEnablement::Explicit),
+                Some(b'.') | None => None,
+                _ => return Err("receiver_enablement"),
+            },
             action_catalogue_complete: row.get("action_catalogue_complete")
                 .map(|value| value.as_bool().ok_or("action_catalogue_complete")).transpose()?,
         })
@@ -406,6 +454,19 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
             Ok((string(key)?, string(line)?))
         }).collect::<BaselineResult<_>>()?),
         visible_lines: match record.get("visible_lines") { None | Some(Value::Null) => None, Some(lines) => Some(sequence(lines)?.iter().map(string).collect::<BaselineResult<_>>()?) },
+        local_status: record.get("local_status").map(sequence).transpose()?.unwrap_or_default()
+            .iter().map(string).collect::<BaselineResult<_>>()?,
+        shared: record.get("shared").map(sequence).transpose()?.unwrap_or_default().iter().map(|row| {
+            let [line, label, members, signature] = sequence(row)? else { return Err("shared field"); };
+            Ok(SharedRecord {
+                line: line.as_i64().and_then(|n| n.try_into().ok()).ok_or("shared field index")?,
+                field: SharedField {
+                    label: string(label)?,
+                    members: sequence(members)?.iter().map(string).collect::<BaselineResult<_>>()?,
+                },
+                signature: string(signature)?,
+            })
+        }).collect::<BaselineResult<_>>()?,
         failed: flag("failed")?,
     })
 }
@@ -579,6 +640,17 @@ impl NativeDelta {
 impl NativeRendered {
     fn text(&self) -> String { self.body.text() }
 
+    /// In a multi-root capture only the first section is the requested subtree.
+    /// A lone root keeps the same visible notes and budget as the document.
+    fn contains_subtree_text(&self, literal: &Bound<'_, PyString>) -> bool {
+        let Ok(literal) = literal.to_str() else { return false };
+        match self.body.parts.as_slice() {
+            [RenderedPart::Section(root), rest @ ..] if !rest.is_empty()
+                || self.body.model_notes.is_empty() && root.viewport_notes.is_empty() => root.text.contains(literal),
+            _ => self.body.text().contains(literal),
+        }
+    }
+
     fn details(&self) -> &str { &self.body.details }
 
     fn detail_supplement(&self) -> Option<&str> { self.body.detail_supplement.as_deref() }
@@ -636,6 +708,12 @@ mod tests {
                     signature: "signature".to_owned(), content: "content".to_owned(),
                     coverage: Some("child coverage".to_owned()),
                     action_catalogue_complete: Some(!failed),
+                    implicit_invocation: Invocation::decode(b'1'),
+                    receiver_enablement: Some(if failed {
+                        ReceiverEnablement::Unreported
+                    } else {
+                        ReceiverEnablement::Enabled
+                    }),
                 }],
                 root_contexts: HashMap::from([("0".to_owned(), vec![("1".to_owned(), "related".to_owned())])]),
                 versions: HashMap::from([("0".to_owned(), Some("4".to_owned()))]),
@@ -647,6 +725,11 @@ mod tests {
                 }]), ("9".to_owned(), Vec::new())]),
                 reading_predecessors: HashMap::from([("8".to_owned(), Some("4".to_owned()))]),
                 model_notes: Arc::new(vec![("Selection [1]".into(), "Selection [1]: 文".into())]),
+                local_status: vec!["6".into(), "17".into()],
+                shared: vec![SharedRecord {
+                    line: 12, field: SharedField { label: "Help".into(), members: vec!["1".into(), "2".into()] },
+                    signature: "digest".into(),
+                }],
                 failed,
                 ..Default::default()
             };

@@ -22,8 +22,8 @@ namespace ComputerUse.Windows
     {
         INativeAppInsertRecipient CaptureAppInsertRecipient(NativeKeyboardState ready, Request request);
     }
-    // A boundary/permission loss differs from optional mechanism absence.
-    // Existing Failure protocol mapping is retained, with no retry permission.
+    // Retain the pinned query's failure for classification without changing
+    // the subject of independently addressed keyboard offers.
     internal sealed class NativeAppInsertRecipientFailure : Failure
     {
         internal readonly Exception Original;
@@ -34,7 +34,7 @@ namespace ComputerUse.Windows
         {
             Original = original;
         }
-        // The marker stops route replacement; it does not turn an ordinary
+        // The marker alone does not turn an ordinary
         // exception into a known provider refusal. Receipt owners still apply
         // their original dispatch-sensitive mapping to unknown exceptions.
         internal static Failure FailureForClassification(Exception error)

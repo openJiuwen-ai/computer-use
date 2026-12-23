@@ -8,7 +8,7 @@ import Foundation
 enum NativeObservationLine {
     static func encode(
         _ observation: NativeObservationEncoding.Publication, id: Int64, session: String, version: Int,
-        maximumBytes: Int = 64 << 20
+        maximumBytes: Int = 64 << 20, delta: NativeObservationDelta? = nil
     ) -> Data? {
         let limit = min(maximumBytes, 64 << 20)
         var proof = NativeObservationLineProof(remainingBytes: limit)
@@ -19,7 +19,7 @@ enum NativeObservationLine {
             prefix.append(contentsOf: ",\"result\":".utf8)
             let suffix = try JSONSerialization.data(
                 withJSONObject: ["session": session, "version": version], options: [.sortedKeys, .fragmentsAllowed])
-            var writer = NativeObservationJSON(prefix: prefix, sharedRelations: proof.sharedRelations)
+            var writer = NativeObservationJSON(prefix: prefix, sharedReads: proof.sharedReads)
             // A large unframed reply still uses the original writer. This
             // local fast-path cap does not limit what the driver can send.
             guard var line = try writer.encodeLineBody(observation, maximumSize: limit - suffix.count - 1)
@@ -27,7 +27,10 @@ enum NativeObservationLine {
             line.append(44)
             line.append(contentsOf: suffix.dropFirst())
             line.append(10)
-            return Data(line)
+            let data = Data(line)
+            return delta?.encode(
+                data, observation: observation, ranges: writer.nodeRanges, id: id, session: session, version: version)
+                ?? data
         } catch {
             // The whole-document encoder owns any failure and its original order.
             return nil
@@ -42,7 +45,8 @@ private struct NativeObservationLineProof {
     typealias Record = Encoding.Record
 
     private var templates = [ObjectIdentifier: (bytes: Int, expansion: Int)]()
-    private var relationUses = [ObjectIdentifier: (template: Encoding.RelationReadTemplate, count: Int)]()
+    private var standalone = [ObjectIdentifier: (record: Record, count: Int)]()
+    private var issueOrder = [ObjectIdentifier]()
     private var relationOrder = [ObjectIdentifier]()
     private var metadata = [Record]()
     private var valueCosts = [Int]()
@@ -50,18 +54,55 @@ private struct NativeObservationLineProof {
     // overhead and retain ordinary inline encoding if the estimate is too high.
     private var expansionRemaining = 48 << 20
 
-    var sharedRelations: [Encoding.RelationReadTemplate] {
+    var sharedReads: [NativeObservationJSON.SharedRead] {
         var available = expansionRemaining
-        var result = [Encoding.RelationReadTemplate]()
-        for identity in relationOrder {
-            guard let candidate = relationUses[identity], candidate.count >= 3,
-                let details = candidate.template.record["details"] as? [[Any]],
-                let charge = relationCost(details), charge <= available / candidate.count
-            else { continue }
+        var result = [NativeObservationJSON.SharedRead]()
+        // Preserve existing relation slots and their priority under a tight budget.
+        for identity in relationOrder + issueOrder {
+            guard let candidate = standalone[identity], candidate.count >= 3 else { continue }
+            let charge: Int?
+            if let details = candidate.record["details"] as? [[Any]] {
+                charge = relationCost(details)
+            } else {
+                charge = issueCost(candidate.record)
+            }
+            guard let charge, charge <= available / candidate.count else { continue }
             available -= charge * candidate.count
-            result.append(candidate.template)
+            result.append((identity, candidate.record))
         }
         return result
+    }
+
+    // A standalone field issue may refer to a native status in metadataValues.
+    // Validate through that slot. Batch owners, nested objects and continuations
+    // cannot be folded into a shared read. Account for Python repr escaping and
+    // the owned Rust record, in addition to the existing value expansion charge.
+    private func issueCost(_ record: Record) -> Int? {
+        guard record.count == 2, record["complete"] as? Bool == false,
+            let issues = record["issues"] as? [Record], issues.count == 1,
+            let issue = issues.first, issue.count == 3,
+            let reason = issue["reason"] as? String, let detail = issue["detail"] as? String,
+            let native = issue["nativeStatus"], let index = Self.marker(native), metadata.indices.contains(index)
+        else { return nil }
+        let status = metadata[index]
+        guard status.count == 2, status["nativeType"] as? String == "record",
+            let data = status["data"] as? Record, data.count == 1,
+            let fields = data["fields"] as? [[Any]], fields.count == 2
+        else { return nil }
+        // Quotes and backslashes can double a printable ASCII byte in
+        // repr. A control byte may require four characters.
+        func charge(_ text: String) -> Int {
+            text.utf8.count * (text.utf8.allSatisfy { (32...126).contains($0) } ? 8 : 16)
+        }
+        var cost = 1024 + charge(reason) + charge(detail)
+        for (field, name) in zip(fields, ["detail", "state"]) {
+            guard field.count == 2, field[0] as? String == name,
+                let item = field[1] as? Record, item.count == 2, item["nativeType"] as? String == "CFString",
+                let text = item["data"] as? String
+            else { return nil }
+            cost += charge(text)
+        }
+        return cost
     }
 
     private func relationCost(_ details: [[Any]]) -> Int? {
@@ -108,10 +149,15 @@ private struct NativeObservationLineProof {
         guard depth < 32, record.count == 2, let type = record["nativeType"] as? String,
             let data = record["data"]
         else { return 64 << 20 }
-        if let text = data as? String, type == "CFString" { return 64 + 8 * text.utf8.count }
+        // Only a top-level scalar can occur in a pooled relation read.
+        // Inline collection entries charge owned UTF-8 in the Rust reader.
+        // Python retains metadataValues by index. Any shared issue that
+        // points into a collection accounts for repr separately in issueCost.
+        let width = depth == 0 ? 8 : 1
+        if let text = data as? String, type == "CFString" { return 64 + width * text.utf8.count }
         if type.hasPrefix("CFNumber.") || type == "CFBoolean" || type == "CFNull" || type == "AXValue.AXError" {
-            if let integer = (data as? [String: String])?["integer"] { return 64 + 8 * integer.utf8.count }
-            if data is NSNumber || data is NSNull { return 128 }
+            if let integer = (data as? [String: String])?["integer"] { return 64 + width * integer.utf8.count }
+            if data is NSNumber || data is NSNull { return depth == 0 ? 128 : 64 }
         }
         if type == "AXUIElement", let ref = (data as? [String: String])?["ref"] { return 160 + 8 * ref.utf8.count }
         if type == "CFArray", let items = (data as? Record)?["items"] as? [Record] {
@@ -119,10 +165,12 @@ private struct NativeObservationLineProof {
         }
         if type == "record", let fields = (data as? Record)?["fields"] as? [[Any]] {
             var cost = 64
+            var names = Set<String>()
             for pair in fields {
-                guard pair.count == 2, let key = pair[0] as? String, let value = pair[1] as? Record
+                guard pair.count == 2, let key = pair[0] as? String, names.insert(key).inserted,
+                    let value = pair[1] as? Record
                 else { return 64 << 20 }
-                cost = min(64 << 20, cost + 64 + 8 * key.utf8.count + metadataCost(value, depth: depth + 1))
+                cost = min(64 << 20, cost + 64 + key.utf8.count + metadataCost(value, depth: depth + 1))
             }
             return cost
         }
@@ -180,10 +228,14 @@ private struct NativeObservationLineProof {
         case .record(let value): return accepts(value)
         case .relationTemplate(let template):
             let id = ObjectIdentifier(template)
-            if relationUses[id] == nil { relationOrder.append(id) }
-            relationUses[id, default: (template, 0)].count += 1
+            if standalone[id] == nil { relationOrder.append(id) }
+            standalone[id, default: (template.record, 0)].count += 1
             return acceptsTemplate(template, record: template.record)
-        case .issueTemplate(let template): return acceptsTemplate(template, record: template.read)
+        case .issueTemplate(let template):
+            let id = ObjectIdentifier(template)
+            if standalone[id] == nil { issueOrder.append(id) }
+            standalone[id, default: (template.read, 0)].count += 1
+            return acceptsTemplate(template, record: template.read)
         case .batch(let batch):
             guard batch.owner >= 0, batch.position >= 0, reserve(192) else { return false }
             chargeMetadata(batch.owner)

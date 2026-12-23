@@ -8,7 +8,8 @@ ObservationPresenter and per-execution ObservationOutput; co-location does not
 share their state across processes. Delivered baselines persist for this session.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from secrets import token_hex
 
 from computer_use.client.images import image_output_scope
 from computer_use.identity import WeakIdentityMap
@@ -29,8 +30,6 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 
 from .baseline_store import DeliveredBaselineStore
-
-USER_STOP_NOTICE = "Execution stopped by the user (Esc)."
 
 
 @dataclass
@@ -67,12 +66,13 @@ class OutputBuffer:
 
     @staticmethod
     def encoded_size(block):
-        # PNG payloads are base64. For unescaped ASCII the JSON string grows
-        # by exactly its length, without serializing megabytes for each budget.
-        data = block.get("data") if isinstance(block, dict) and block.get("type") == "image" else None
-        plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
-        if plain_ascii and '"' not in data and "\\" not in data:
-            return len(data) + len(utf8(dumps(dict(block, data=""))))
+        if isinstance(block, dict) and block.get("type") == "image":
+            # PNG base64 needs no JSON escaping. Measure the actual envelope
+            # without copying megabytes for each admission or caption change.
+            data = block.get("data")
+            plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+            if plain_ascii and '"' not in data and "\\" not in data:
+                return len(data) + len(utf8(dumps({**block, "data": ""})))
         return len(utf8(dumps(block)))
 
     @classmethod
@@ -95,7 +95,7 @@ class OutputBuffer:
             len(self.content) + len(blocks) + reserved.blocks <= self.BLOCK_LIMIT
             and sum(len(utf8(block["text"])) for block in blocks if block["type"] == "text") + reserved.text
             <= self.remaining_text_bytes
-            and sum(map(self.encoded_size, blocks)) + self._bytes + reserved.bytes <= self.BYTE_LIMIT
+            and sum(map(self.encoded_size, blocks)) + reserved.bytes <= self.remaining_bytes
         )
 
     def replace(self, *pairs, reserved=None):
@@ -129,16 +129,15 @@ class OutputBuffer:
             return False
         # A full block list can still have space in its trailing text.
         tail = self.content[-1]
-        return self.replace((tail, {"type": "text", "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
+        return self.replace((tail, {**tail, "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
 
-    def reclaim_stdout_for_diagnostic(self, message, reserved):
+    def reclaim_stdout_for_diagnostic(self, message, reserved=None) -> bool:
         """Make room on failure by shortening printed text, without changing receipts or images."""
         tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
-        if not self._stdout or tail is None:
-            return
-        suffix = "\n\n[Printed text shortened to show the stop notice.]"
-        if message is not None:
-            suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
+        if not self._stdout or tail is None or message is None:
+            return False
+        reserved = reserved or OutputReservation()
+        suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
         text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
         bytes_short = self._bytes + self.encoded_size(suffix) - 2 + reserved.bytes - self.BYTE_LIMIT
         cuts = {}
@@ -152,7 +151,7 @@ class OutputBuffer:
             text_short -= len(utf8(removed))
             bytes_short -= self.encoded_size(removed) - 2
         if text_short > 0 or bytes_short > 0:
-            return
+            return False
         cuts.setdefault(id(tail), (tail, []))
         pairs = []
         for block, spans in cuts.values():
@@ -163,16 +162,22 @@ class OutputBuffer:
                 end = left
             shortened = text[:end] + "".join(reversed(portions))
             pairs.append((block, dict(block, text=shortened + (suffix if block is tail else ""))))
-        self.replace(*pairs, reserved=reserved)
+        return self.replace(*pairs, reserved=reserved)
 
     def append(self, block, merge_text=False, *, stdout=False):
+        reason = self.append_if_fits(block, merge_text, stdout=stdout)
+        if reason is not None:
+            raise RuntimeError(reason)
+
+    def append_if_fits(self, block, merge_text=False, *, stdout=False) -> str | None:
+        """Append atomically or return the budget violation without changing the buffer."""
         last = self.content[-1] if self.content else None
         merged = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
         cost = self.cost(block, merged=merged)
         if self._bytes + cost.bytes > self.BYTE_LIMIT or len(self.content) + cost.blocks > self.BLOCK_LIMIT:
-            raise RuntimeError(self.LIMIT_ERROR)
+            return self.LIMIT_ERROR
         if cost.text > self.remaining_text_bytes:
-            raise RuntimeError("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted.")
+            return "Output limit reached (256 KiB UTF-8 text per call); this text block was omitted."
         self._bytes += cost.bytes
         self._text_bytes += cost.text
         start = 0
@@ -190,6 +195,8 @@ class OutputBuffer:
         self._merge_text = merge_text
         if self._slots is not None:
             self._slots.append((dict(block) if merge_text else block, merge_text))
+
+        return None
 
     def append_read(self, text):
         """Retain a bounded prefix of automatic reads separately from required output."""
@@ -220,12 +227,19 @@ class OutputBuffer:
     def _render_reads(self, count, diagnostic, reserved):
         output = OutputBuffer()
         reads = 0
+        # A published observation belongs to one exact text block. Keep
+        # that identity across insertion of optional reads, including two
+        # independent observations with identical text.
+        retained = {}
         for slot in self._slots:
             if isinstance(slot, tuple):
                 # Merging text and fitting the final error can both edit the last block.
                 # Each trial must leave the original receipts and image captions intact.
                 block, merge_text = slot
-                output.append(dict(block), merge_text)
+                copy = dict(block)
+                output.append(copy, merge_text)
+                if not merge_text:
+                    retained[id(copy)] = block
                 continue
             if reads < count:
                 text = slot
@@ -237,14 +251,16 @@ class OutputBuffer:
             reads += 1
         if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
             raise RuntimeError(self.LIMIT_ERROR)
-        return output.content
+        return [
+            retained.get(id(block), block) if block == retained.get(id(block)) else block
+            for block in output.content
+        ]
 
-    def final_content(self, diagnostic=None, *, metadata=None, stopped=False):
+    def final_content(self, diagnostic=None, *, metadata=None):
         """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
-        # The supervisor prepends this notice even when every read was explicitly printed.
-        reserved = self.cost({"type": "text", "text": USER_STOP_NOTICE}) if stopped else OutputReservation()
+        reserved = OutputReservation()
         if self._slots is not None:
-            content = self._fit_reads(diagnostic, reserved)
+            content = self.fit_reads(diagnostic)
             if content is not None:
                 return content
         if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
@@ -253,7 +269,10 @@ class OutputBuffer:
                 metadata["terminalDiagnostic"] = diagnostic
         return self.content.copy()
 
-    def _fit_reads(self, diagnostic, reserved):
+    def fit_reads(self, diagnostic):
+        if self._slots is None:
+            return None
+        reserved = OutputReservation()
         # Try all reads first. On overflow find a prefix that also fits the
         # omission notice using the same byte, separator and block accounting.
         best = None
@@ -368,7 +387,7 @@ class ObservationPresenter:
             operationBudget=budget,
         )
 
-    def text(self, observation):
+    def text(self, observation, *, context=None):
         if "draftState" in observation and observation["draftState"] is not observation["state"]:
             raise ValueError("Prepared delivery belongs to another captured observation")
         trees = self.trees(observation)
@@ -392,13 +411,47 @@ class ObservationPresenter:
                         ),
                     },
                 }
-        return DeliverySelectionPipeline().run(DeliverySelection(observation, previous))
+        selected = DeliverySelectionPipeline().run(DeliverySelection(observation, previous))
+        if context is not None and trees:
+            # Only producer-bound trees have an unambiguous delivery stream.
+            # Keep raw session/surface IDs and application text inside the worker.
+            token = token_hex(12)
+            required = {}
+            retained = []
+            for i, baseline in enumerate(baselines):
+                mode = selected.tree_modes[i] if i < len(selected.tree_modes) else "full"
+                parent = None
+                if mode != "full":
+                    # An old client or a missing delivery stamp cannot prove
+                    # the reference client has the predecessor. Leave a gap.
+                    parent = (baseline or {}).get("historyId") or token_hex(12)
+                    required[parent] = None
+                retained.append(parent if mode == "unchanged" else token)
+            context.update(id=token, mode=selected.mode, requires=list(required))
+            if len(trees) > 1:
+                # Internal only. Unchanged components preserve their own
+                # parent, even when another window in this block changed.
+                context["components"] = retained
+        return selected.text
 
-    def delivered(self, observation):
-        if "baselineDrafts" in observation:
-            if observation["draftState"] is not observation["state"]:
+    def delivered(self, observation, *, context=None):
+        if "baselineDrafts" in observation or context:
+            if "baselineDrafts" in observation and observation["draftState"] is not observation["state"]:
                 raise ValueError("Prepared baseline belongs to another captured observation")
-            for draft in observation["baselineDrafts"]:
+            drafts = observation.get("baselineDrafts")
+            if drafts is None:
+                drafts = (assemble_baseline().run(value) for value in self.baseline_inputs(observation))
+            for i, draft in enumerate(drafts):
+                if context:
+                    # Repeated unchanged replies do not form a chain of new
+                    # dependencies. Retain the last substantive observation.
+                    parents = context["requires"]
+                    if "components" in context:
+                        token = context["components"][i]
+                    else:
+                        token = parents[0] if context["mode"] == "unchanged" and len(parents) == 1 else context["id"]
+                    size = draft.size + len(token)
+                    draft = replace(draft, size=size, baseline={**draft.baseline, "bytes": size, "historyId": token})
                 publish_observation(store=self).run(draft)
             return
         for value in self.baseline_inputs(observation):
@@ -587,12 +640,10 @@ class ObservationOutput:
 
     def invalidate(self, source):
         self.presenter.invalidate(source)
-        self.discard_pending(source)
-
-    def discard_pending(self, source):
-        for key, observation in list(self._pending.items()):
-            if observation["source"] is source:
-                self._pending.pop(key)
+        return [
+            self._pending.pop(key) for key, observation in tuple(self._pending.items())
+            if observation["source"] is source
+        ]
 
     def contains(self, state):
         """Match the captured object, never a rendered string or its contents."""

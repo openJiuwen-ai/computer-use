@@ -19,10 +19,14 @@ import Foundation
 
     static func find(
         in window: AXUIElement, role: (AXUIElement) throws -> String?, children: (AXUIElement) throws -> [AXUIElement],
-        isLocalDocument: (AXUIElement) throws -> Bool, withinBudget: () throws -> Bool
+        isLocalDocument: (AXUIElement) throws -> Bool, withinBudget: () throws -> Bool,
+        windowDocument: String? = nil, groupURL: ((AXUIElement) throws -> String?)? = nil
     ) rethrows -> Bool {
         var pending = [window], visited = Set<AXUIElement>()
-        var next = 0
+        var next = 0, endOfWindowChildren = 0
+        let webDocument = windowDocument.flatMap { value in
+            value.hasPrefix("https://") || value.hasPrefix("http://") ? value : nil
+        }
         while next < pending.count && next < 48 {
             guard try withinBudget() else { return false }
             let node = pending[next]
@@ -32,15 +36,22 @@ import Foundation
                 if try isLocalDocument(node) { return true }
                 continue
             }
+            // A fully covered renderer can publish only its immediate document
+            // host. Do not use a URL from a tab, link, child panel or remote view.
+            if next <= endOfWindowChildren, kind == kAXGroupRole, let webDocument,
+               try groupURL?(node) == webDocument, try isLocalDocument(node) { return true }
             if node != window && [kAXWindowRole, kAXSheetRole, "AXPopover"].contains(kind) { continue }
             // An optional document probe must not materialize cell contents and scroll the viewport.
             if kind == kAXCellRole || pending.count == 48 { continue }
             pending.append(contentsOf: try children(node).prefix(48 - pending.count))
+            if node == window && kind == kAXWindowRole { endOfWindowChildren = pending.count }
         }
         return false
     }
 
-    static func published(in window: AXUIElement?, owner: pid_t, until deadline: TimeInterval) throws -> Bool {
+    static func isLocalWebContent(
+        in window: AXUIElement?, owner: pid_t, until deadline: TimeInterval, includeDocumentHost: Bool
+    ) throws -> Bool {
         guard let window else { return false }
         // Bound optional probes independently. Normal capture still runs if a provider is slow
         // or a cold accessibility tree does not yet expose a document.
@@ -65,6 +76,15 @@ import Foundation
                 try AXMessaging.read(node, until: focusDeadline) { AXAccess.read(node, kAXRoleAttribute).value as? String }
             }, isLocalDocument: localDocument) { return true }
         }
+        func address(_ element: AXUIElement, _ attribute: String) throws -> String? {
+            try AXMessaging.read(element, until: end) {
+                let raw = AXAccess.read(element, attribute).value
+                return (raw as? String) ?? (raw as? URL)?.absoluteString
+            }
+        }
+        // Only the existing covered-window visibility lease may use this
+        // evidence. It cannot qualify a post-input hit test or an action.
+        let document = includeDocumentHost ? try address(window, kAXDocumentAttribute) : nil
         return try find(in: window, role: { node in
             try AXMessaging.read(node, until: end) { AXAccess.read(node, kAXRoleAttribute).value as? String }
         }, children: { node in
@@ -77,6 +97,6 @@ import Foundation
         }, isLocalDocument: localDocument, withinBudget: {
             try RequestDiagnostics.checkCancellation()
             return ProcessInfo.processInfo.systemUptime < end
-        })
+        }, windowDocument: document, groupURL: { try address($0, kAXURLAttribute) })
     }
 }

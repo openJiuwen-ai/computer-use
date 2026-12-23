@@ -73,14 +73,27 @@ class ImagePiece:
         """Sample the alpha drawn by the compositor in this canvas pixel."""
         x, y, width, height = self.box
         col, row = math.floor(point[0] - x), math.floor(point[1] - y)
-        with Image.open(BytesIO(self.image.image)) as pixels:
+        with Image.open(BytesIO(self.image.image)) as original:
+            pixels = original if original.mode == "RGBA" else original.convert("RGBA")
             if pixels.size == (width, height):
-                return pixels.convert("RGBA").getpixel((col, row))[3] != 0
-            # Resample only the output pixel, using the same filter and source footprint as composition.
-            sx, sy = pixels.width / width, pixels.height / height
-            region = (col * sx, row * sy, (col + 1) * sx, (row + 1) * sy)
-            alpha = pixels.convert("RGBA").getchannel("A")
-            return alpha.resize((1, 1), Image.Resampling.LANCZOS, box=region).getpixel((0, 0)) != 0
+                return pixels.getpixel((col, row))[3] != 0
+            # A one-pixel floating crop can round transparent edges differently
+            # from the full layer. Use the compositor's actual sampling grid.
+            left, right = _lanczos_span(col, pixels.width, width)
+            top, bottom = _lanczos_span(row, pixels.height, height)
+            with pixels.crop((left, top, right, bottom)) as support:
+                low, high = support.getextrema()[3]
+            if low == high:
+                return bool(low)
+            with pixels.getchannel("A") as alpha, alpha.resize((width, height), Image.Resampling.LANCZOS) as fitted:
+                return fitted.getpixel((col, row)) != 0
+
+
+def _lanczos_span(pixel, source, size):
+    """Include the three-lobe filter support on both sides of the entire pixel."""
+    scale = source / size
+    radius = 3 * max(1, scale)
+    return max(0, math.floor(pixel * scale - radius)), min(source, math.ceil((pixel + 1) * scale + radius))
 
 
 @dataclass

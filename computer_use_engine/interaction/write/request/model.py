@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from computer_use.interaction.records import Remaining
     from computer_use.native.contracts import Binding, Intent, OperationTarget
     from computer_use.protocol.records import Record
+    from computer_use.session.results import PendingObservation
     from computer_use.session.state import AppState
     from computer_use.types import Observation, ObservationError, WindowInfo
 
@@ -60,3 +61,4 @@ class ObservedAction:
     observation_error: ObservationError | None = None
     window_lifecycle: Literal["observed", "closed", "unknown", "not_applicable"] = "unknown"
     choices: tuple[WindowInfo, ...] = ()
+    pending: PendingObservation | None = None

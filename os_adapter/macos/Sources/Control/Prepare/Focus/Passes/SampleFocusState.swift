@@ -7,6 +7,11 @@ import ApplicationServices
 @MainActor enum SampleFocusStatePass {
     static func run(_ request: NativeFocusRequest) throws -> NativeFocusSnapshot {
         try request.check()
+        return try applicationState(request)
+    }
+
+    static func applicationState(_ request: NativeFocusRequest) throws -> NativeFocusSnapshot {
+        try RequestDiagnostics.checkCancellation()
         try request.target.validate(input: true)
         let root = AXUIElementCreateApplication(request.window.pid)
         AXUIElementSetMessagingTimeout(root, 0.1)

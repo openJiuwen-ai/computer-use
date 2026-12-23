@@ -30,7 +30,7 @@ namespace ComputerUse.Windows
             }));
         }
 
-        static object Run()
+        static object Run(DirectedInputChannel pairs)
         {
             var actual = new List<object>();
             int reads = 0, switchAt = 0, switches = 0;
@@ -38,17 +38,32 @@ namespace ComputerUse.Windows
                 if (++reads == switchAt) { Focus(neighbor); switches++; }
                 return NativeReadStore.Runtime(element);
             });
-            var provider = new NativeUiaKeyboard(store, allowGlobalInput: true);
-            var keyboard = new NativeKeyboard(provider);
             Focus(original);
             var w = store.RetainWindow(handle, R(), false);
+            // This fixture is its own reader. Check its single retained
+            // surface before forwarding a reservation to the real owner.
+            var provider = new NativeUiaKeyboard(store, pair: (parameters, request) => {
+                var command = Wire.Object(parameters["command"]);
+                if (Wire.Str(command, "op") == "reserve")
+                {
+                    w.Native.Validate();
+                    var root = Wire.Object(command["root"]);
+                    if (Wire.Str(parameters, "surface") != w.Native.Scope ||
+                        Wire.Str(root, "handle") != handle.ToInt64().ToString() ||
+                        Convert.ToUInt32(root["pid"]) != w.Native.Pid ||
+                        Wire.Str(root, "started") != w.Native.Started.ToString())
+                        throw new Exception("Unexpected handoff window");
+                    parameters.Remove("surface");
+                }
+                return pairs.Call(parameters, request);
+            });
+            var keyboard = new NativeKeyboard(provider);
             string node = store.Keep(UiaElement.FocusedElement, w, R());
             var target = Wire.Obj("session", "test", "instance", w.Native.Selector, "rootWindow", w.Native.Ref,
                                   "surface", w.Native.Scope, "node", node, "capture", null);
             reads = 0;
             if (!provider.Read(target, new string[0], R()).Ready || reads == 0)
                 throw new Exception("Could not establish the normal input route");
-            int lastIdentity = reads;
             foreach (bool move in new[] {true, false})
             {
                 Focus(original);
@@ -58,41 +73,40 @@ namespace ComputerUse.Windows
                 var command = Wire.Obj("kind", "key_sequence", "primitiveId", id, "target", target, "foreground", false);
                 int beforeOriginal = originalKeys, beforeNeighbor = neighborKeys;
                 reads = 0;
+                op.Contracts[(string)id].WindowKeyboard.Validate(R());
+                int lastIdentity = reads;
+                if (lastIdentity == 0) throw new Exception("No original identity check before key dispatch");
+                reads = 0;
                 switchAt = move ? lastIdentity : 0;
                 var reply = Wire.Object(keyboard.Execute(op, command, R()));
                 switchAt = 0;
-                // The application receives SendInput asynchronously.
+                // Posted key messages are consumed asynchronously.
                 Thread.Sleep(250);
                 actual.Add(new { route = "key", move, switches, dispatch = reply["dispatch"], error = reply["errorCode"],
+                                 detail = reply.ContainsKey("detail") ? reply["detail"] : null,
                                  originalKeys = originalKeys - beforeOriginal, neighborKeys = neighborKeys - beforeNeighbor });
             }
             Focus(original);
-            var sequence = provider.BeginSequence(provider.Read(target, new string[0], R(), true), R());
-            reads = 0;
-            sequence.Validate(R());
-            int lastSequenceIdentity = reads;
-            if (lastSequenceIdentity == 0)
-                throw new Exception("The pinned sequence did not validate its original object identity");
             foreach (bool move in new[] {true, false})
             {
                 Focus(original);
                 int beforeSwitches = switches;
-                reads = 0;
-                switchAt = move ? lastSequenceIdentity : 0;
                 var before = window.Dispatcher.Invoke(() => new[] { original.Text, neighbor.Text });
                 var textOp = new NativeWriteOperation(target, Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "X")));
-                var result = Wire.Obj("dispatch", "notDispatched");
-                var request = R();
-                string failure = null;
-                // The same pinned sequence guards paste and composite typing. A single
-                // Unicode scalar lets the controls report delivery without touching the clipboard.
-                try { keyboard.SendBatch(textOp, NativeText.Characters("X").Single(), request, result, () => sequence.Validate(request)); }
-                catch (Failure error) { failure = error.Code; }
+                var offer = Wire.Object(keyboard.Inspect(textOp, target, new string[0], R()));
+                var primitive = Wire.Object(Wire.Array(offer["primitives"])[0]);
+                var command = Wire.Obj("kind", primitive["unit"], "primitiveId", primitive["id"], "target", target, "foreground", false);
+                reads = 0;
+                textOp.Contracts[(string)primitive["id"]].WindowKeyboard.Validate(R());
+                if (reads == 0) throw new Exception("No original identity check before text dispatch");
+                switchAt = move ? reads : 0;
+                reads = 0;
+                var result = Wire.Object(keyboard.Execute(textOp, command, R()));
                 Thread.Sleep(250);
                 var after = window.Dispatcher.Invoke(() => new[] { original.Text, neighbor.Text });
                 switchAt = 0;
                 bool moved = switches != beforeSwitches;
-                actual.Add(new { route = "pinnedSequence", move, moved, error = failure, dispatch = result["dispatch"],
+                actual.Add(new { route = "directedText", move, moved, error = result["errorCode"], dispatch = result["dispatch"],
                                  originalAdded = after[0].Length - before[0].Length,
                                  neighborAdded = after[1].Length - before[1].Length, before, after });
             }
@@ -102,6 +116,23 @@ namespace ComputerUse.Windows
         [STAThread]
         static int Main(string[] args)
         {
+            // The paired owner authenticates the executable as well as the
+            // process. Run the same owner entry point from this test binary.
+            if (args.Length == 2 && args[0] == "--directed-input-owner")
+            {
+                try
+                {
+                    Console.InputEncoding = new System.Text.UTF8Encoding(false);
+                    Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+                    Native.Initialize(false, true);
+                    return new DirectedInputHost().Run(Int32.Parse(args[1]));
+                }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine(error);
+                    return 2;
+                }
+            }
             Native.Initialize();
             string output = args[0];
             var app = new Application();
@@ -121,7 +152,8 @@ namespace ComputerUse.Windows
                     try {
                         if (Native.GetForegroundWindow() != handle)
                             Native.Foreground(new NativeReadStore().RetainWindow(handle, R(), false).Native, true, R(), true);
-                        var evidence = Run();
+                        object evidence;
+                        using (var pairs = new DirectedInputChannel()) evidence = Run(pairs);
                         File.WriteAllText(output, Wire.Json(Wire.Obj("sharedHWND", handle.ToInt64(), "cases", evidence)));
                     } catch (Exception error) {
                         File.WriteAllText(output, Wire.Json(Wire.Obj("error", error.ToString())));

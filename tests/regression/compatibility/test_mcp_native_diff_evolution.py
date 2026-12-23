@@ -78,6 +78,33 @@ def test_partial_children_absence_diff_is_not_a_removal(presenter, observe):
     assert f"Removed element IDs: {missing}" in deliver(presenter, observe(short=True))
 
 
+def test_compact_element_page_keeps_the_callable_cursor_hint_from_the_window(presenter, observe):
+    from types import SimpleNamespace
+
+    from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
+    from computer_use.interaction.read.pages import ContentPages
+    from computer_use.interaction.read.views.publication import tree_document
+    from computer_use.native.contracts import Binding
+    from computer_use.session.observation import lazy_observation
+
+    controller = SimpleNamespace(pages=ContentPages(), transport=SimpleNamespace(capabilities=("nativeRelationPages",)))
+    for index, share in enumerate((True, False), 1):
+        cursor = f"next-native-page-{index}"
+        observation = observe(short=True, partial=True, incomplete=True, child_cursor=cursor)
+        original = observation["document"].parts[0].prepared
+        prepared = PrepareSnapshotPipeline().run(replace(original.request, share_descriptions=share))
+        snapshot = prepared.snapshot
+        target = Binding(snapshot.session, "instance", "window", snapshot.surface, "window")
+        controller.pages.remember(target, snapshot)
+        document = tree_document(controller, target, snapshot, prepared=prepared)
+        text = deliver(presenter, dict(observation, document=document, state=lazy_observation(document)))
+        alias = f"p{index}"
+        hint = f'Children [0]: app.element(0).read(cursor="{alias}") (live order)'
+        assert text.count(hint) == 1
+        assert cursor not in text
+        assert controller.pages.resolve(alias, target)["cursor"] == cursor
+
+
 def test_unchanged_incomplete_tree_keeps_current_child_coverage_while_omitting_steady_rows(presenter, observe):
     from types import SimpleNamespace
 
@@ -104,7 +131,7 @@ def test_unchanged_incomplete_tree_keeps_current_child_coverage_while_omitting_s
     assert "Tree: unchanged" in text
     assert "Child coverage remains incomplete for elements 0" in text
     assert "Children [0]:" in text
-    assert 'cursor="p2"' in text and 'cursor="p1"' not in text
+    assert 'app.element(0).read(cursor="p2")' in text and 'cursor="p1"' not in text
     assert controller.pages.resolve("p2", target)["cursor"] == "current-children"
     assert "Initial" not in text
     assert "Initial" in current["state"].text

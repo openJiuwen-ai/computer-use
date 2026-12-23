@@ -126,6 +126,28 @@ def current_operation_budget():
     return _budget.get()
 
 
+def host_cancelled():
+    """Check the host signal between calls without opening a new operation."""
+    cancelled = _cancellation_source.get()
+    return cancelled is not None and cancelled()
+
+
+@contextmanager
+def release_owned_resource():
+    """Only for returning an existing lease with its own original deadline.
+
+    Neither cancellation of the script nor a subsequent operation owns this
+    cleanup. Do not admit work, initiate reads, or dispatch input here.
+    """
+    budget = _budget.set(None)
+    cancellation = _cancellation_source.set(None)
+    try:
+        yield
+    finally:
+        _cancellation_source.reset(cancellation)
+        _budget.reset(budget)
+
+
 _BUDGET_REMAINING = OperationBudget.remaining
 _BUDGET_AVAILABLE = OperationBudget.available_ms
 

@@ -39,6 +39,7 @@ namespace ComputerUse.Windows
                 request.Check();
                 if (disposed || retired)
                     throw new Failure("observation_unavailable", "capture helper cleanup is unconfirmed or its owner is closed");
+                bool noItem = false;
                 try
                 {
                     double deadline = Math.Min(request.Deadline, Wire.Now + budgetMs);
@@ -61,12 +62,20 @@ namespace ComputerUse.Windows
                     if (!result.ContainsKey("id") || Convert.ToInt64(result["id"]) != id)
                         throw new Failure("observation_unavailable", "capture helper response identity mismatch");
                     if (result.ContainsKey("error"))
+                    {
+                        object rejected, route;
+                        noItem = result.Count == 3 && result["error"] is string &&
+                                 result.TryGetValue("noCaptureItem", out rejected) && Equals(rejected, true) &&
+                                 parameters.TryGetValue("route", out route) && Equals(route, "wgc");
                         throw new Failure("observation_unavailable", (string)result["error"]);
+                    }
                     return result;
                 }
                 catch
                 {
-                    Discard();
+                    // An explicit, matching CreateForWindow rejection owns no
+                    // session. The same helper can serve the PrintWindow fallback.
+                    if (!noItem) Discard();
                     throw;
                 }
             }

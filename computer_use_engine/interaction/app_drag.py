@@ -7,7 +7,12 @@ import asyncio
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
-from computer_use.interaction.global_input import global_impact
+from computer_use.interaction.global_input import (
+    foreground_enabled,
+    foreground_write,
+    primitive_failure,
+    primitive_impact,
+)
 from computer_use.interaction.requests import AppDragInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
@@ -30,14 +35,6 @@ def require_app_drag(port):
         )
 
 
-def app_drag_impact(port, step=None, error=None, *, entered=False):
-    """Reuse receipt effects, while recording the actual directed transport authority."""
-    impact = global_impact(port, step, error, entered=entered)
-    for attempt in impact["attempts"]:
-        attempt.update(route="app_drag", declared_global_input="no")
-    return impact
-
-
 class AppDragInputPipeline(Node):
     """Execute a single held step on its immutable captured window owner."""
 
@@ -54,7 +51,15 @@ class AppDragInputPipeline(Node):
         observations_before_write(self.controller)
         with port.calls.claim(30000) as remaining:
             await port.connect(remaining())
-            require_app_drag(port)
+            if foreground_enabled(self.controller):
+                receipt = await foreground_write(port, request.target, request.intent, remaining)
+                return self._deliver(receipt, request.intent)
+            try:
+                require_app_drag(port)
+            except ComputerUseError as error:
+                if port.platform == "windows":
+                    error.impact = primitive_impact(port, request.intent, error=error)
+                raise
             return await self._primitive(request, request.target, remaining)
 
     async def _primitive(self, request, scope, remaining):
@@ -64,8 +69,9 @@ class AppDragInputPipeline(Node):
         receipt = None
         try:
             async with port.calls.operation(scope, remaining, intent=intent) as operation:
+                timeout = remaining()
                 entered = True
-                step = await port.execute_app_drag(operation.token, scope, intent, remaining())
+                step = await port.execute_app_drag(operation.token, scope, intent, timeout)
                 confirmed_noop = (
                     intent.kind == "drag_end"
                     and step.dispatch == Dispatch.NOT_DISPATCHED
@@ -73,28 +79,22 @@ class AppDragInputPipeline(Node):
                 )
                 input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
                 if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
-                    raise failure(
-                        step.error_code or "execution_unknown",
-                        "App.begin_drag",
-                        step.detail,
-                        step.dispatch,
-                        step.preparation,
-                    )
+                    raise primitive_failure(intent.kind, "App.begin_drag", step)
                 detail = step.detail
                 if intent.kind == "drag_begin":
                     detail += (
-                        " Window-directed events do not set session-wide pressed-button state;"
-                        " some WebViews may report buttons=0. Check the actual control response."
+                        " Directed events do not set session-wide pressed-button state."
+                        " Native drag tracking may end before release. Verify the drop target."
                     )
                 receipt = {
                     "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
                     "detail": detail,
                     "target": "App.begin_drag",
                     "intent": intent.kind,
-                    "impact": app_drag_impact(port, step, entered=True),
+                    "impact": primitive_impact(port, intent, step, entered=True),
                 }
         except asyncio.CancelledError as caught:
-            caught.impact = app_drag_impact(port, step, caught, entered=entered)
+            caught.impact = primitive_impact(port, intent, step, caught, entered=entered)
             if receipt is not None:
                 publish_cancelled_action(caught, freeze_result(receipt))
             raise
@@ -115,7 +115,7 @@ class AppDragInputPipeline(Node):
                     step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
                     step.preparation if step is not None else (),
                 )
-            error.impact = app_drag_impact(port, step, error, entered=entered)
+            error.impact = primitive_impact(port, intent, step, error, entered=entered)
             if receipt is not None and port.calls.retired:
                 # Finish can fail independently of the completed native unit.
                 error.action_receipt = freeze_result(receipt)
@@ -126,6 +126,10 @@ class AppDragInputPipeline(Node):
             if error is caught:
                 raise
             raise error from caught
+        return self._deliver(receipt, intent)
+
+    def _deliver(self, receipt, intent):
+        port = self.controller.port
         try:
             action_completed(receipt)
             # The directed route uses the session-owned result constructor without object routing.

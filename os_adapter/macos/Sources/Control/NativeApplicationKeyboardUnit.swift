@@ -38,10 +38,14 @@ import ApplicationServices
 
     func isForeground() -> Bool { queries.foreground(application.processIdentifier) }
 
-    private func children(_ element: AXUIElement) throws -> [AXUIElement] {
+    private func children(_ element: AXUIElement, discovering: Bool) throws -> [AXUIElement] {
         switch queries.read(element, kAXChildrenAttribute) {
         case .value(let value):
-            if let children = value as? [AXUIElement], children.count <= 512 { return children }
+            // Discovery must prove shortcut uniqueness. A later check needs
+            // only the original edge, even if another menu item is unreadable.
+            guard let members = value as? NSArray, members.count <= 512 else { break }
+            let children = AXAccess.typedElements(value, limit: 512)
+            if !discovering || children.complete { return children.elements }
         case .unsupported, .unavailable(.noValue): return []
         default: break
         }
@@ -86,7 +90,7 @@ import ApplicationServices
                 guard found == nil else { return nil }
                 found = path
             }
-            let descendants = try children(current)
+            let descendants = try children(current, discovering: true)
             guard pending.count + descendants.count <= 512 else { return nil }
             pending += descendants.map { path + [$0] }
         }
@@ -101,7 +105,8 @@ import ApplicationServices
         guard original.process.pid == pid, queries.process(pid) == original.process, isForeground(),
             try queries.keyCode(original.key) == original.code,
             let item = original.path.last, original.path.allSatisfy({ queries.owner($0) == pid }),
-            try ObservedPath.matches(original.path, root: menu, same: { CFEqual($0, $1) }, children: children),
+            try ObservedPath.matches(original.path, root: menu, same: { CFEqual($0, $1) },
+                                     children: { try children($0, discovering: false) }),
             advertises(item, letter: String(original.key.suffix(1)), code: original.code),
             queries.process(pid) == original.process, isForeground()
         else {

@@ -53,8 +53,10 @@ import ApplicationServices
             if NativeForegroundRestorationScope.current == nil {
                 // Explicit-action preparation may precede dispatch in another
                 // RPC. Its operation owner still retains this first context.
-                NativeForegroundResponsibility.current?.recordPotentialForegroundEffect(
-                    target: BackgroundTarget(application).capturedProcessIdentity)
+                let target = BackgroundTarget(application).capturedProcessIdentity
+                let owner = NativeForegroundResponsibility.current
+                owner?.recordPotentialForegroundEffect(target: target)
+                owner?.recordLocalFocusPost(to: target)
             }
             onNativePreparation(
                 .init(

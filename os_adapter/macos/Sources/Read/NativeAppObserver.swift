@@ -6,6 +6,26 @@ import ApplicationServices
 /// Change hints belong to one process incarnation. Notifications never query
 /// provider content, mutate directory lifetimes, or authorize another input.
 @MainActor final class NativeAppObserver {
+    /// Observe only an exact field during a pending loan. The existing app
+    /// subscription must support value changes. Never arm one here.
+    final class FieldWatch {
+        fileprivate let element: AXUIElement
+        fileprivate(set) var changedAt: TimeInterval?
+        fileprivate(set) var active = true
+        fileprivate init(_ element: AXUIElement) { self.element = element }
+    }
+
+    typealias ObserveField = @MainActor (NSRunningApplication, AXUIElement) -> FieldWatch?
+
+    func observeField(_ owner: NSRunningApplication, _ element: AXUIElement) -> FieldWatch? {
+        guard !closed, let record = records[owner.processIdentifier], record.owner.isEqual(owner),
+            record.registration.notifications.contains("AXValueChanged"), record.field == nil
+        else { return nil }
+        let watch = FieldWatch(element)
+        record.field = watch
+        return watch
+    }
+
     struct Stamp: Sendable, Equatable {
         let session: String
         let application: String
@@ -57,6 +77,7 @@ import ApplicationServices
         let registration: Registration
         var epoch: UInt64 = 0
         var last = [String: UInt64]()
+        weak var field: FieldWatch?
         var windowLayouts = [WindowLayout]()
         init(owner: NSRunningApplication, process: NativeProcessIdentity, application: String, session: String,
              registration: Registration) {
@@ -185,6 +206,16 @@ import ApplicationServices
         return record.stamp()
     }
 
+    /// Wait for a new event following a synchronous receiver sample. Borrow
+    /// only the existing registration. No event is consumed from other readers.
+    func waitAfterLatestChange(_ owner: NSRunningApplication, _ armed: Stamp, _ timeoutMs: Int) async -> [String] {
+        guard let current = latest(armed) else { return [] }
+        let result = try? await wait(
+            owner: owner, application: current.application, session: current.session,
+            after: current.token, timeoutMs: timeoutMs)
+        return result?.events ?? []
+    }
+
     /// Borrow an already-armed change marker without querying or registering the provider.
     func windowScopeEpoch(owner: NSRunningApplication, session: String) -> (incarnation: String, epoch: UInt64)? {
         guard !closed, let record = records[owner.processIdentifier], record.owner.isEqual(owner),
@@ -242,6 +273,9 @@ import ApplicationServices
             record.registration.notifications.contains(name) else { return }
         record.epoch += 1
         record.last[name] = record.epoch
+        if name == "AXValueChanged", let field = record.field, let element, CFEqual(field.element, element) {
+            field.changedAt = ProcessInfo.processInfo.systemUptime
+        }
         if name == "AXLayoutChanged", let element {
             // The callback neither queries AX nor infers a window from a descendant. Leave unmatched hints app-wide.
             let matching = record.windowLayouts.indices.filter { CFEqual(record.windowLayouts[$0].root, element) }
@@ -304,6 +338,7 @@ import ApplicationServices
         waiter.continuation.resume(throwing: CancellationError())
     }
     private func retire(_ pid: pid_t) {
+        records[pid]?.field?.active = false
         records.removeValue(forKey: pid)?.registration.stop()
         for id in waiters.keys.filter({ waiters[$0]?.pid == pid }) { complete(id, reason: "unavailable") }
     }

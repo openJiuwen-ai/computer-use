@@ -6,7 +6,7 @@ import ApplicationServices
 @MainActor final class NativePrimitiveDeclarations {
     let previous: [NativePrimitiveContract]
     let op: NativeOperation
-    let binding: (wire: [String: Any], blocked: [String], node: String?)
+    let binding: NativeInputBinding
     let within: [String]
     let actuator: NativeInspectQuery.Actuator?
     let receiver: NativeInspectQuery.Receiver?
@@ -82,7 +82,7 @@ import ApplicationServices
         _ unit: NativeInputUnit, supported: Bool, enabled: Bool?, actionDocument: NativeActionDocumentContract? = nil,
         keyboardInsertion: NativeKeyboardTextEntry? = nil,
         geckoKeyboardInsertion: NativeGeckoTextProvider.Proof? = nil,
-        pasteFocus: NativeChromiumPasteFocus.Proof? = nil, opensMenu: Bool = false,
+        pasteFocus: NativeChromiumPasteFocus.Proof? = nil, opensMenu: Bool = false, contextualRange: Bool = false,
         readiness: (Bool) throws -> NativeReadiness
     ) rethrows {
         let prior = previous.first {
@@ -141,11 +141,14 @@ import ApplicationServices
             wire["preparationImpact"] = impact
         }
         if case .keyboard(let kind, let replacement, _) = unit,
-            keyboardInsertion != nil || replacement?.keyboardEntry != nil
+            keyboardInsertion != nil || replacement?.keyboardEntry != nil || contextualRange
         {
             wire["keyboardEditing"] = kind.rawValue
-            if op.intentEvidence, supported, kind == .replace, case .keyboardSelectAll(_, contextualValue: true) = replacement {
-                wire["textRoute"] = "contextualReplacement"
+            if op.intentEvidence, supported, kind == .replace {
+                let contextual: Bool
+                if case .keyboardSelectAll(_, contextualValue: true) = replacement { contextual = true }
+                else { contextual = contextualRange && (replacement == .range || replacement == .selectedArea) }
+                if contextual { wire["textRoute"] = "contextualReplacement" }
             }
         }
         primitives.append(wire)

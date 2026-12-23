@@ -21,7 +21,7 @@ from computer_use.pipeline import Control
 
 if TYPE_CHECKING:
 
-    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
+    from computer_use.interaction.read.accessibility.snapshot import ReadCaptureHandle, ReadSnapshot
     from computer_use.interaction.records import Remaining
     from computer_use.native.contracts import Binding
     from computer_use.native.lifecycle import OperationLease
@@ -122,6 +122,21 @@ class NativeReader:
     def __init__(self, port: NativePort) -> None:
         self.port = port
         self._references = None
+        self.element_references: DisplayReferences | None = None
+
+    def capture_aliases(self, session: str, capture: ReadCaptureHandle) -> dict[str, str]:
+        """Use established public numbers for the new facts when the whole scope is known."""
+        tokens = tuple(capture.source_tokens)
+        # Acquisition has its own allocation order, including on failures.
+        # Never reserve a public number here. New identities still need the
+        # visible-first preview across all parts of the observation.
+        provisional = self.display_references(session).reference_batch(tokens)
+        assigned = self.element_references
+        if assigned is not None and assigned.session == session:
+            known = assigned.existing_batch(capture.surface, capture.scope_kind, tokens)
+            if known is not None:
+                return known
+        return dict(zip(tokens, provisional, strict=True))
 
     def display_references(self, session: str) -> DisplayReferences:
         """Borrow the allocator owned by this reader's current driver session.
@@ -146,10 +161,13 @@ class NativeReader:
         scope_kind: str | None = None,
         strict_window: bool = False,
         settle_result_rows: bool = False,
+        window_visibility: bool = False,
+        text_page: bool = False,
         _control: Control | None = None,
     ) -> ReadSnapshot:
         self.validate(target, max_nodes, max_depth)
-        async with self.port.calls.open(target, timeout_ms) as read:
+        preparation = {"window_visibility": True} if window_visibility else {}
+        async with self.port.calls.open(target, timeout_ms, **preparation) as read:
             return await self.collect(
                 read,
                 fields=fields,
@@ -160,6 +178,7 @@ class NativeReader:
                 scope_kind=scope_kind,
                 strict_window=strict_window,
                 settle_result_rows=settle_result_rows,
+                text_page=text_page,
                 _control=_control,
             )
 
@@ -181,6 +200,7 @@ class NativeReader:
         query_remaining: Remaining | None = None,
         strict_window: bool = False,
         settle_result_rows: bool = False,
+        text_page: bool = False,
         _control: Control | None = None,
     ) -> ReadSnapshot:
         """Collect inside an existing node or window read operation.
@@ -191,7 +211,7 @@ class NativeReader:
         """
         request = FactReadRequest(
             read, node, fields, max_nodes, max_depth, children_page, relation_page, scope_kind, query_remaining,
-            strict_window, settle_result_rows,
+            strict_window, settle_result_rows, text_page=text_page,
         )
         control = scope_control(self.port, read.remaining, _control or Control())
         return await AccessibilityReadPipeline(self).arun(request, control)

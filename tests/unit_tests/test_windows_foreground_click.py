@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.client.targets import Target
-from computer_use.interaction.agent.requests import ActOnElement, UIPointer
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.global_input import GlobalInput
 from computer_use.interaction.requests import ComputerInput
-from computer_use.interaction.write.routes.policy import Attempts, choose, route_key
+from computer_use.interaction.write.routes.policy import Attempts, choose
 from computer_use.native.contracts import Binding, HostPolicy, Intent
-from computer_use.native.transport import ConnectionPort
+from computer_use.native.transport import ConnectionPort, encode_target
 from computer_use.session.interface_images import ImagePiece, InterfaceImage
 from computer_use.session.results import action_result
 from regression.compatibility.click_route_fixtures import CLICK, TARGET, click_route, facts
@@ -23,7 +23,7 @@ from regression.test_image_gesture_scope import capture
 def windows(tmp_path):
     peer = PrimitiveConnection(
         tmp_path / "wire.jsonl", platform="windows",
-        extra_capabilities=("nativeGlobalInputIntentsV1", "nativeGlobalInput:click"),
+        extra_capabilities=("nativeGlobalInputIntentsV1", "nativeGlobalInput:click", "nativeGlobalWindowClickV1"),
     )
     controller = SimpleNamespace(port=ConnectionPort(peer, HostPolicy()), run=AsyncMock(), _action_result=action_result)
     return peer, controller
@@ -41,15 +41,25 @@ def test_global_click_preserves_the_original_windows_receiver(windows, element):
     )
     intent = Intent("click", {"button": "left" if element else "right", "count": 1}, global_input=True)
     peer.run(GlobalInput(controller).arun(ComputerInput(intent, (target,))))
-    controller.run.assert_awaited_once()
-    scoped, = controller.run.await_args.args
-    assert scoped.owner is owner and scoped.global_input and scoped.intent == "click"
-    if element:
-        assert isinstance(scoped, ActOnElement) and scoped.snapshot["binding"] == TARGET
-        assert scoped.parameters == intent.parameters
-    else:
-        assert isinstance(scoped, UIPointer) and scoped.image is image and scoped.points == (pixel,)
-        assert scoped.options == intent.parameters
+    controller.run.assert_not_awaited()
+    assert [method for method, _ in peer.requests] == ["begin", "execute", "finish"]
+    begin = dict(peer.requests)["begin"]
+    assert begin["target"] == {"session": "session", "global": True}
+    assert begin["intent"]["parameters"] == {
+        **intent.parameters,
+        "windowPoint": {"target": encode_target(TARGET if element else window.target),
+                        "point": None if element else {"x": pixel[0], "y": pixel[1]}},
+    }
+
+
+def test_old_windows_driver_keeps_window_bound_computer_click_out_of_object_routing(tmp_path):
+    peer = PrimitiveConnection(tmp_path / "old.jsonl", platform="windows")
+    controller = SimpleNamespace(port=ConnectionPort(peer, HostPolicy()), run=AsyncMock())
+    target = Target(controller, object(), TARGET, _snapshot={"binding": TARGET}, _internal=True)
+    with pytest.raises(ComputerUseError) as caught:
+        peer.run(GlobalInput(controller).arun(ComputerInput(Intent("click", {}, True), (target,))))
+    assert caught.value.code == "unsupported_operation"
+    controller.run.assert_not_awaited()
     assert peer.requests == []
 
 
@@ -70,17 +80,39 @@ def test_windows_screen_click_stays_positional(windows, desktop_image):
     assert begin["intent"]["parameters"] == ({"x": -285, "y": 63} if desktop_image else {"x": 15, "y": 23})
 
 
-@pytest.mark.parametrize("ready", [True, False], ids=["foreground", "covered"])
-def test_windows_element_click_prefers_an_eligible_mouse_and_keeps_uia_as_fallback(ready):
+@pytest.mark.parametrize("allow_global", [False, True])
+def test_windows_object_click_uses_only_addressed_input(allow_global):
     invoke = click_route("object_action", action="Invoke.Invoke")
     invoke = replace(invoke, click=replace(invoke.click, equivalence="elementClick"))
-    mouse = click_route(
-        "desktop_pointer", "ready" if ready else "preparationRequired", () if ready else ("foreground",)
-    )
-    target = facts(invoke, mouse, platform="windows", native_role="ControlType.Button", action_intent_offers=True)
-    attempts = Attempts()
-    command = choose(target, CLICK, HostPolicy(), attempts)
-    assert command.primitive == mouse and command.foreground == (not ready)
-    attempts.unavailable.add(route_key(command))
-    assert choose(target, CLICK, HostPolicy(), attempts).primitive == invoke
-    assert choose(target, CLICK, HostPolicy(False), Attempts()).primitive == invoke
+    physical = click_route("desktop_pointer", "preparationRequired", ("foreground",))
+    directed = click_route("surface_pointer")
+
+    def choose_click(*routes, intent=CLICK):
+        target = facts(*routes, platform="windows", native_role="ControlType.Button", action_intent_offers=True)
+        return choose(target, intent, HostPolicy(allow_global), Attempts())
+
+    assert choose_click(invoke, physical).primitive == invoke
+    forced = Intent("click", {"button": "left", "count": 1, "pointerOnly": True})
+    assert choose_click(physical, directed, invoke, intent=forced).primitive == directed
+    with pytest.raises(ComputerUseError) as error:
+        choose_click(physical)
+    assert error.value.code == "input_unavailable"
+
+
+def test_windows_legacy_click_preserves_background_preparation_and_explicit_desktop_input():
+    directed = replace(click_route("surface_pointer", "preparationRequired", ("foreground",)),
+                       click=None, preparation_options=("foreground",))
+    window = facts(directed, platform="windows")
+    with pytest.raises(ComputerUseError) as failed:
+        choose(window, CLICK, HostPolicy(), Attempts())
+    assert failed.value.code == "input_unavailable"
+
+    background = replace(directed, preparation_options=("background", "foreground"))
+    preparation = choose(replace(window, primitives=(background,)), CLICK, HostPolicy(), Attempts())
+    assert preparation.prepare and not preparation.foreground
+
+    desktop = Binding("session", None, None, None, capture="old-desktop")
+    pointer = replace(click_route("desktop_pointer"), click=None)
+    current = facts(pointer, platform="windows", binding=desktop)
+    command = choose(current, Intent("click", {"x": 15, "y": 23}, global_input=True), HostPolicy(), Attempts())
+    assert command.target == desktop and command.primitive == pointer

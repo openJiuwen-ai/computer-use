@@ -49,4 +49,5 @@ struct NativeFocusPlan {
     var prepareColdCommand: @MainActor (NativeFocusRequest) async throws -> Bool = { _ in false }
     var restoreCommandResponder: @MainActor (NativeFocusRequest) throws -> Void = { _ in }
     var finishPreparation: @MainActor (NativeFocusRequest) async throws -> Bool = { _ in false }
+    var sampleAfterApplicationContext: (@MainActor (NativeFocusRequest) throws -> NativeFocusSnapshot)?
 }

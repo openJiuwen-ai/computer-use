@@ -109,7 +109,7 @@ impl LegacySnapshot {
         let focused = options.focused.and_then(|id| root.node(id)).map(|node| node.reference.as_str());
         let subtree = options.subtree.and_then(|id| root.node(id)).map(|node| node.reference.as_str());
         let selection = if options.compact {
-            accounting::selection_summary_refs(snapshot, semantic, root, tokens)?
+            accounting::ModelSources::new(snapshot, semantic, tokens)?.selection_summary_refs(root)
         } else {
             HashSet::new()
         };
@@ -135,7 +135,7 @@ impl LegacySnapshot {
             seed.defer_urls(&urls.selected)?;
             for destination in &mut urls.destinations {
                 if let Value::Map(fields) = destination {
-                    fields.push(("property".to_owned(), Value::Text("url".to_owned())));
+                    fields.push(("property".to_owned(), Value::text("url".to_owned())));
                 }
             }
             urls.destinations
@@ -295,7 +295,7 @@ mod tests {
                 compact, public_api: true, share_descriptions: false, ..Default::default()
             }).unwrap();
             let rendered = LegacySnapshot::new(capture).render(true, &mut DeliveryBudget::default()).unwrap();
-            let plain = "0 image Description: 画面, Secondary Actions: <unavailable>";
+            let plain = "0 image Description: 画面, Action list: incomplete";
             if compact {
                 assert_eq!(rendered.text(), plain);
                 assert!(rendered.details.contains("\n\t0 url: \"https://example.test/image\""));

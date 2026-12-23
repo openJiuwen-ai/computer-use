@@ -5,6 +5,54 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeChromiumRangeReplacementTests: XCTestCase {
+    @MainActor func testCoveredEditorSelectionAndFocusUseTheSameRefreshedReceiver() {
+        let field = AXUIElementCreateApplication(901), neighbor = AXUIElementCreateApplication(902)
+        let full = NativeTextSelection(count: 4, location: 0, length: 4)
+        for focused in [field, neighbor] {
+            for changed in [NativeTextSelection(count: 4, location: 1, length: 0),
+                            NativeTextSelection(count: 4, location: 1, length: 2)] {
+                var visible = full, focus = CFEqual(focused, field) ? neighbor : field
+                var reads = 0
+                let result = SampleNativeInputRoutesPass.originalValueFocus(
+                    field, foreground: false, text: "LakeP", refresh: {
+                        visible = changed
+                        focus = focused
+                    }, sample: {
+                        reads += 1
+                        return .init(windowRoute: "yes", focus: focus, ancestors: [], foreground: false)
+                    }, canPrepare: { CFEqual(focused, neighbor) })
+                XCTAssertEqual(visible, changed)
+                XCTAssertEqual(reads, 1)
+                XCTAssertEqual(result?.state.focus, focused)
+                XCTAssertEqual(result?.phase, CFEqual(focused, field) ? .current : .prepare)
+            }
+        }
+    }
+
+    @MainActor func testBlurredOriginalValueOffersOnlyBackgroundFocusWithoutClaimingSelection() {
+        let field = AXUIElementCreateApplication(901), neighbor = AXUIElementCreateApplication(902)
+        func phase(_ focus: AXUIElement?, _ foreground: Bool, _ text: String, _ writable: Bool,
+                   nowActive: Bool = false) -> SampleNativeInputRoutesPass.ValueEditFocus? {
+            SampleNativeInputRoutesPass.originalValueFocus(field, foreground: foreground, text: text, refresh: {
+                XCTAssertFalse(foreground || text.isEmpty)
+            }, sample: {
+                .init(windowRoute: "yes", focus: focus, ancestors: [], foreground: foreground || nowActive)
+            }, canPrepare: {
+                XCTAssertFalse(foreground || nowActive || text.isEmpty || focus == field)
+                return writable
+            })?.phase
+        }
+        XCTAssertEqual(phase(neighbor, false, "LakeP", true), .prepare)
+        XCTAssertEqual(phase(nil, false, "LakeP", true), .prepare)
+        XCTAssertNil(phase(neighbor, false, "LakeP", false))
+        XCTAssertNil(phase(nil, false, "LakeP", false))
+        XCTAssertNil(phase(neighbor, true, "LakeP", true))
+        XCTAssertNil(phase(neighbor, false, "LakeP", true, nowActive: true))
+        XCTAssertNil(phase(neighbor, false, "", true))
+        XCTAssertEqual(phase(field, true, "LakeP", false), .current)
+        XCTAssertEqual(phase(field, false, "", false), .current)
+    }
+
     @MainActor func testEditableOwnerUsesProviderDeclarationAndTheOutermostRangeOrigin() {
         let names = ["AXEditableAncestor", "AXHighestEditableAncestor"]
         func qualifies(_ published: [String]?, _ nearest: Int?, _ highest: Int?) -> Bool {

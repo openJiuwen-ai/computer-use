@@ -6,15 +6,19 @@ use super::{
     presentation::typed_equal, text, Geometry, NodeId, OutlineCellPresentation, Slot, Source,
     TablePlan, TableRowPlan, Value,
 };
-use crate::render::atoms::{Format, Placement};
+use crate::render::atoms::{AtomPlan, Format, Placement};
 use std::collections::{HashMap, HashSet};
 
 // Unknown action catalogues and independent capabilities keep their own target.
-fn passive_target(source: &Source<'_>, id: NodeId) -> bool {
-    let (Some(atom), Some(node), Some(native)) = (source.atom(id), source.node(id), source.native_node(id)) else {
+pub(super) fn passive_target(source: &Source<'_>, id: NodeId) -> bool {
+    let (Some(node), Some(native)) = (source.projected(id), source.native_node(id)) else {
         return false;
     };
-    source.atoms.focused != Some(id) && !atom.actions_unavailable && atom.actions.is_empty()
+    source.projection.options.focused != Some(id)
+        && node.field("actionsUnavailable") != Some(&Value::Bool(true))
+        && !super::items(node.field("actions")).iter().any(|action| {
+            action.get("available") != Some(&Value::Bool(false)) || action.get("name").is_some()
+        })
         && source.clean(id, &["actions"]) && native.get("actions").and_then(Value::as_seq).is_some_and(|actions| {
             actions.iter().all(|action| action.get("key").is_none()
                 && action.get("available").and_then(Value::as_bool) == Some(false))
@@ -33,22 +37,22 @@ fn sibling_label(source: &Source<'_>, label: NodeId, target: NodeId) -> bool {
 }
 
 fn record_caption(
-    source: &Source<'_>, row: &TableRowPlan, elisions: &HashMap<NodeId, &[NodeId]>,
+    atoms: &AtomPlan, source: &Source<'_>, row: &TableRowPlan,
 ) -> Option<(NodeId, Slot)> {
     let [cell] = row.cells.as_slice() else { return None };
     let [target] = cell.children.as_slice() else { return None };
     if row.partial { return None; }
     let native = source.relation(cell.reference, "children", false)?;
     let mut labels = native.iter().filter(|&&id| {
-        elisions.get(&id).is_some_and(|owners| *owners == [*target]) && sibling_label(source, id, *target)
+        source.projection.resolved_elision(id).is_some_and(|owners| owners == [*target]) && sibling_label(source, id, *target)
     });
     let label = *labels.next()?;
     if labels.next().is_some() || !native.contains(target) { return None; }
-    let slot = source.atom(*target)?.slots.iter().find(|slot| {
+    let slot = atoms.atoms.get(target)?.slots.iter().find(|slot| {
         slot.placement == Placement::Caption && slot.format == Format::Text && slot.protection.is_none()
             && !slot.has_preview() && slot.facts.iter().any(|fact| fact.key.source == label)
     })?;
-    if [row.reference, cell.reference].iter().filter_map(|&id| source.atom(id)).flat_map(|atom| &atom.slots)
+    if [row.reference, cell.reference].iter().filter_map(|&id| atoms.atoms.get(&id)).flat_map(|atom| &atom.slots)
         .any(|existing| existing.placement == Placement::Caption && !typed_equal(&existing.value, &slot.value)) {
         return None;
     }
@@ -56,18 +60,17 @@ fn record_caption(
 }
 
 fn passive_cell(
-    source: &Source<'_>,
+    atoms: &AtomPlan, source: &Source<'_>,
     table: &TablePlan,
     row: &TableRowPlan,
     geometry: &Geometry,
-    elisions: &HashMap<NodeId, &[NodeId]>,
     details: &HashSet<(NodeId, &str)>,
 ) -> Option<OutlineCellPresentation> {
     let [cell] = row.cells.as_slice() else { return None; };
     let reference = cell.reference;
     let cell_node = source.node(reference)?;
-    let row_atom = source.atom(row.reference)?;
-    let cell_atom = source.atom(reference)?;
+    let row_atom = atoms.atoms.get(&row.reference)?;
+    let cell_atom = atoms.atoms.get(&reference)?;
     let native = source.native_node(reference)?;
     let block = source.interface.block(*source.interface.ref_locations.get(&reference)?)?;
     if block.primary_ref != Some(reference) || block.source_refs != [reference] {
@@ -76,12 +79,12 @@ fn passive_cell(
     // For a complete labelled pair the native row/cell/column establishes
     // membership even when the provider displaces the row rectangle.
     let children = source.relation(reference, "children", false)?;
-    let local_label = |id: &NodeId| elisions.get(id).is_some_and(|targets| {
-        matches!(*targets, [target] if cell.children.contains(target) && children.contains(target)
+    let local_label = |id: &NodeId| source.projection.resolved_elision(*id).is_some_and(|targets| {
+        matches!(targets, [target] if cell.children.contains(target) && children.contains(target)
             && sibling_label(source, *id, *target))
     });
     let row_caption_child = |id: &NodeId| source.native_node(*id).and_then(|node| text(node, "role")) == Some("static_text")
-        && elisions.get(id).is_some_and(|owners| *owners == [row.reference]);
+        && source.projection.resolved_elision(*id).is_some_and(|owners| owners == [row.reference]);
     let spatially_contained = geometry.get(&row.reference).zip(geometry.get(&reference))
         .is_some_and(|(parent, child)| parent.contains(child));
     let selected = source.native_node(row.reference)?.get("states")?.get("selected")?.as_bool()?;
@@ -92,8 +95,8 @@ fn passive_cell(
         || !(spatially_contained || children.iter().any(local_label)
             || !cell.children.is_empty() && children.iter().any(row_caption_child))
         || !children.iter().all(|child| {
-            cell.children.contains(child) || local_label(child) || elisions.get(child).is_some_and(|destinations| {
-                matches!(*destinations, [owner] if *owner == reference || *owner == row.reference)
+            cell.children.contains(child) || local_label(child) || source.projection.resolved_elision(*child).is_some_and(|destinations| {
+                matches!(destinations, [owner] if *owner == reference || *owner == row.reference)
             })
         })
         || !cell_atom.declarations.is_empty()
@@ -141,25 +144,35 @@ fn passive_cell(
             None => fields.push(slot.clone()),
         }
     }
-    Some(OutlineCellPresentation { reference, fields, folded_wrappers: Vec::new() })
+    // A one-cell record can borrow its title from an independently
+    // actionable text. Prefer the original value next to its receiver.
+    // The final row still has to show both in full on the same line.
+    let label_value = match children.as_slice() {
+        [id] if spatially_contained && cell.children == [*id] && cell.descendant_refs == [*id]
+            && source.projected(*id).is_some_and(|n| super::role(n) == "staticText"
+                && n.parent == Some(reference) && n.children.is_empty() && n.scope == cell_node.scope)
+            && geometry.get(&reference).zip(geometry.get(id)).is_some_and(|(outer, title)| outer.contains_caption(title))
+            && source.clean(*id, &["control_value", "value"]) => Some(*id),
+        _ => None,
+    };
+    Some(OutlineCellPresentation { reference, fields, label_value, folded_wrappers: Vec::new() })
 }
 
 // A single-child presentation wrapper can repeat the row's label while its
 // child contributes a badge or a real button. Fold only the repeated wrapper.
 fn repeated_wrapper(
-    source: &Source<'_>, id: NodeId, row: NodeId, cell: &OutlineCellPresentation, geometry: &Geometry,
-    elisions: &HashMap<NodeId, &[NodeId]>,
+    atoms: &AtomPlan, source: &Source<'_>, id: NodeId, row: NodeId, cell: &OutlineCellPresentation, geometry: &Geometry,
 ) -> Option<NodeId> {
     let node = source.node(id)?;
     let [child] = node.children.as_slice() else { return None; };
-    let atom = source.atom(id)?;
-    let row_atom = source.atom(row)?;
+    let atom = atoms.atoms.get(&id)?;
+    let row_atom = atoms.atoms.get(&row)?;
     let native = source.native_node(id)?;
     if !matches!(text(native, "role"), Some("group" | "unknown" | "static_text"))
         || !geometry.get(&row)?.contains(geometry.get(&id)?)
         || !source.relation(id, "children", false)?.iter().all(|native_child| {
-            native_child == child || elisions.get(native_child).is_some_and(|destinations| {
-                matches!(*destinations, [owner] if *owner == id || *owner == row || *owner == cell.reference)
+            native_child == child || source.projection.resolved_elision(*native_child).is_some_and(|destinations| {
+                matches!(destinations, [owner] if *owner == id || *owner == row || *owner == cell.reference)
             })
         })
         || !passive_target(source, id) || !atom.states.is_empty() || !atom.declarations.is_empty()
@@ -178,21 +191,19 @@ fn repeated_wrapper(
     Some(*child)
 }
 
-pub(super) fn select_row_representatives(plan: &mut TablePlan, source: &Source<'_>, geometry: &Geometry) {
+pub(super) fn select_row_representatives(plan: &mut TablePlan, atoms: &AtomPlan, source: &Source<'_>, geometry: &Geometry) {
     if !source.projection.options.compact || plan.layout != "outline" {
         return;
     }
-    let elisions: HashMap<_, _> = source.projection.resolved_elisions.iter()
-        .map(|(id, destinations)| (*id, destinations.as_slice())).collect();
-    let details: HashSet<_> = plan.detail_fields.iter().map(|field| (field.reference, field.slot.key.as_str())).collect();
-    let endpoints: HashSet<_> = source.interface.reading_edges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let details: HashSet<_> = plan.detail_fields.iter().map(|field| (field.reference, field.key)).collect();
+    let endpoints: HashSet<_> = source.interface.native.reading_edges.iter().flat_map(|&(a, b)| [a, b]).collect();
     let represented: Vec<_> = plan.rows.iter().map(|row| {
         if row.cells.iter().any(|cell| endpoints.contains(&cell.reference)) { return None; }
-        let mut presentation = passive_cell(source, plan, row, geometry, &elisions, &details)?;
+        let mut presentation = passive_cell(atoms, source, plan, row, geometry, &details)?;
         if let [first] = row.cells[0].children.as_slice() {
             let mut current = *first;
             while !endpoints.contains(&current) {
-                let Some(child) = repeated_wrapper(source, current, row.reference, &presentation, geometry, &elisions) else { break; };
+                let Some(child) = repeated_wrapper(atoms, source, current, row.reference, &presentation, geometry) else { break; };
                 presentation.folded_wrappers.push(current);
                 current = child;
             }
@@ -200,7 +211,7 @@ pub(super) fn select_row_representatives(plan: &mut TablePlan, source: &Source<'
         Some(presentation)
     }).collect();
     for (row, cell) in plan.rows.iter_mut().zip(represented) {
-        row.record_caption = record_caption(source, row, &elisions);
+        row.record_caption = record_caption(atoms, source, row);
         row.represented_cell = cell;
     }
 }
@@ -230,7 +241,7 @@ pub(crate) fn prioritize_visible_records(
     let visibility: HashMap<_, _> = [(Inside, &range.inside), (Edge, &range.intersects_edge),
         (Outside, &range.outside), (Unknown, &range.unknown)].into_iter()
         .flat_map(|(class, ids)| ids.iter().map(move |&id| (id, class))).collect();
-    let endpoints: HashSet<_> = interface.reading_edges.iter().flat_map(|&(a,b)| [a,b]).collect();
+    let endpoints: HashSet<_> = interface.native.reading_edges.iter().flat_map(|&(a,b)| [a,b]).collect();
     for table in tables.tables.values_mut() {
         if table.layout != "outline" || !table.outline_level_runs.is_empty()
             || !table.rows.iter().any(|row| row.record_caption.is_some()

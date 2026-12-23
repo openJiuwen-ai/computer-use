@@ -15,24 +15,28 @@ import Foundation
         }
     }
 
+    private let starts = ScreenCaptureReply.Starts()
     private var entries = [ObjectIdentifier: Entry]()
+
+    var isEmpty: Bool { starts.isEmpty && entries.isEmpty }
 
     func start(_ stream: any WindowSharingStream) async throws {
         try Task.checkCancellation()
         let id = ObjectIdentifier(stream)
         // Switching viewers cancels its follower. Keep the start reply so that retirement
         // can stop the exact stream, including a start already submitted to the system.
-        let start = Task { try await ScreenCaptureReply.start(stream) }
+        let start = Task { try await starts.start(stream) }
         let entry = Entry(stream, start: start)
         entries[id] = entry
         do { try await start.value }
         catch {
-            if !(error is RequestDeadlineExceeded), entries[id] === entry { entries.removeValue(forKey: id) }
+            if entries[id] === entry { entries.removeValue(forKey: id) }
             throw error
         }
     }
 
     func ended(_ stream: any WindowSharingStream) {
+        starts.ended(stream)
         entries.removeValue(forKey: ObjectIdentifier(stream))
     }
 
@@ -40,8 +44,7 @@ import Foundation
         let id = ObjectIdentifier(stream)
         guard let entry = entries[id], entry.stop == nil else { return }
         entry.stop = Task {
-            _ = try? await entry.start.value
-            guard entries[id] === entry else { return }
+            guard (try? await entry.start.value) != nil, entries[id] === entry else { return }
             do {
                 try await ScreenCaptureReply.stop(stream)
                 entries.removeValue(forKey: id)
@@ -58,6 +61,7 @@ import Foundation
         let remaining = Array(entries.values)
         for entry in remaining { stop(entry.stream) }
         for entry in remaining { await entry.stop?.value }
-        return entries.isEmpty
+        _ = await starts.finish()
+        return isEmpty
     }
 }

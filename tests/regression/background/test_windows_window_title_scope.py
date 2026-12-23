@@ -41,7 +41,7 @@ def test_window_caption_cannot_alias_an_application_name(monkeypatch, named_app_
 
     titled = computer.app(window_title=caption)
     assert controller.state(titled).running is None
-    selected = asyncio.run(request_scope(controller, titled, None, discover_title=True))
+    selected = asyncio.run(request_scope(controller, titled, None))
     assert selected.identity.window == window["window"]
     named = computer.app(caption)
     with pytest.raises(ComputerUseError) as wrong_owner:

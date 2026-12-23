@@ -44,7 +44,7 @@ pub(crate) fn inline_caption(context: &GeometricContext<'_>, source: NodeId) -> 
     let Some(projection) = context.projection.node(source) else {
         return false;
     };
-    let Some(atom) = context.atoms.and_then(|atoms| atoms.get(&source)) else {
+    let Some(atom) = context.shapes.and_then(|atoms| atoms.get(&source)) else {
         return false;
     };
     let interactive = ["pressable", "selectable", "editable", "selected"]
@@ -60,16 +60,7 @@ pub(crate) fn inline_caption(context: &GeometricContext<'_>, source: NodeId) -> 
     if interactive || action_entry(context, source) || atom.focused || atom.declarations || atom.has_actions {
         return false;
     }
-    let mut words = false;
-    for slot in &atom.slots {
-        if let Some(text) = slot.value.as_str().filter(|text| !text.trim().is_empty()) {
-            if slot.block || slot.preview || text.contains(['\r', '\n', '\t', '|']) {
-                return false;
-            }
-            words = true;
-        }
-    }
-    words
+    atom.words && !atom.row_break && !atom.preview
 }
 
 pub(crate) fn unique_entry(context: &GeometricContext<'_>, owners: &[NodeId]) -> Option<NodeId> {

@@ -7,7 +7,8 @@ import asyncio
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
-from computer_use.interaction.query.instances.scope import resolve
+from computer_use.interaction.query.instances.scope import connected_platform, resolve, validate_session
+from computer_use.interaction.write.impact import actual_impact
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import ApplicationBinding, Intent
 from computer_use.session.events import action_completed, observations_before_write
@@ -50,12 +51,22 @@ async def observe_reopened(controller, ui):
 
 
 async def reopen_application(controller, ui, collect):
-    directory, _ = await resolve(controller, ui, "tree", allow_startup=False)
+    validate_session(controller, ui)
+    windows = await connected_platform(controller) == "windows"
+    running = controller.state(ui).running
+    if windows and running is not None:
+        # Hidden windows disappear from EnumWindows. A retained application
+        # token lets the driver validate the original HWND without a UIA read.
+        target = ApplicationBinding(running.session, running.application)
+        directory = None
+    else:
+        directory, _ = await resolve(controller, ui, "image" if windows else "tree", allow_startup=False)
+        target = ApplicationBinding(directory["session"], directory["application"])
     if "nativeBackgroundApplicationReopen" not in controller.transport.capabilities:
         raise local_failure("This driver does not provide background application reopen.", "unsupported_operation")
-    target = ApplicationBinding(directory["session"], directory["application"])
-    window_present = has_working_window(directory)
-    if not window_present and not can_reopen_application(controller, directory):
+    # The Windows driver must check even visible entries for minimization.
+    window_present = not windows and has_working_window(directory)
+    if not windows and not window_present and not can_reopen_application(controller, directory):
         raise local_failure("The application's current window catalogue is incomplete.", "observation_incomplete")
 
     receipt = {
@@ -67,14 +78,19 @@ async def reopen_application(controller, ui, collect):
     if window_present:
         action_completed(receipt)
     else:
-        observations_before_write(ui)
+        observations_before_write(controller)
         try:
             with controller.port.calls.claim(3000) as remaining:
                 async with controller.port.calls.operation(target, remaining, intent=Intent("reopen")) as lease:
                     native = await controller.port.reopen_application(lease.token, lease.target, lease.remaining())
-                    if native["dispatch"] == "dispatched":
+                    dispatched = native["dispatch"] == "dispatched"
+                    if dispatched:
                         receipt.update(
                             status="dispatched", detail="The original running application accepted a background reopen."
+                        )
+                    if windows:
+                        receipt["impact"] = _reopen_impact(
+                            native, dispatched, controller.port.policy.allow_global_input
                         )
                     action_completed(receipt)
         except BaseException as error:
@@ -107,3 +123,21 @@ async def reopen_application(controller, ui, collect):
         })
         outcome = ObservedAction(receipt, observation_error=gap, window_lifecycle="not_applicable")
     return action_result(receipt, observation=outcome)
+
+
+def _reopen_impact(native, dispatched, allow_global_input):
+    attempts = ()
+    if dispatched:
+        attempts = ({
+            "route": "reopen_application", "declared_global_input": "no", "preparation_potential": None,
+            "foreground_requested": False, "preparation_only": False, "preparation": (), "dispatch": native["dispatch"],
+            "cleanup": "complete", "actual": actual_impact(native["impact"]) if native.get("impact") else None,
+            "mechanism_family": None, "input_progress": None, "transport": {},
+        },)
+    return {
+        "global_input_allowed": allow_global_input, "attempts": attempts,
+        "decisions": ({
+            "stage": "execution", "intent": "reopen", "address": "application",
+            "reason": "dispatched" if dispatched else "alreadyOpen", "remaining": (),
+        },),
+    }
