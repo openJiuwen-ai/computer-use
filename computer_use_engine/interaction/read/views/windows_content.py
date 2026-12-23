@@ -120,6 +120,17 @@ class WindowsWindowSource(WindowSource):
         return False
 
     @staticmethod
+    def input_member(directory, item):
+        # The caller already proved that the tree or window image belongs
+        # to this exact member. Its HWND does not depend on UIA availability.
+        if directory.get("focusedWindow") is not None:
+            return WindowSource.input_member(directory, item)
+        return (
+            item["nativeWindow"] and directory.get("rootDiscoveryComplete") is True and not directory["stopReasons"]
+            and len(directory["surfaces"]) == 1
+        )
+
+    @staticmethod
     def use_unselected_members(ui, request):
         return (
             request.related is not None

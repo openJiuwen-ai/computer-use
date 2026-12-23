@@ -256,7 +256,7 @@ class Matrix:
             assert self.samples > 0 and (self.report["quiet"] or self.sent)
             assert exact and not self.errors and not focus_loss and final == baseline, self.report
 
-    def call(self, name, operation, verify=None, *, refusal=False, read=False):
+    def call(self, name, operation, verify=None, *, refusal=False, read=False, foreground_window=None):
         assert not self.errors, self.errors
         self.phase = name
         entry = {"name": name, "read": read, "expectedRefusal": refusal}
@@ -302,7 +302,13 @@ class Matrix:
                 actual = attempt["actual"]
                 assert actual and actual["foreground_changed"] == "no", entry
                 changes = actual["desktop_changes"]
-                assert changes["global_input"] == changes["keyboard_focus"] == changes["cursor"] == "no", changes
+                assert changes["global_input"] == changes["cursor"] == "no", changes
+                if foreground_window is None:
+                    assert changes["keyboard_focus"] == "no", changes
+                else:
+                    # A foreground flyout can focus its own menu items.
+                    assert desktop()[0] == foreground_window
+                    assert all(sample["foreground"] == "target" for sample in actual["observations"])
             if self.report["scenario"] == "wpf":
                 attempt = entry["attempts"][-1]
                 effects = [(e["stage"], e["mechanism"], e["state"]) for e in attempt["actual"]["effects"]]
@@ -344,6 +350,55 @@ def build_wpf(matrix, fixture):
             "WPF/UIAutomationTypes",
         ],
     )
+
+
+def lazy_menu(matrix):
+    import comtypes.client
+
+    process = matrix.start(build_wpf(matrix, "WindowsLazyMenu"), matrix.folder, matrix.title)
+    path = matrix.folder / "events.txt"
+    wait_until(lambda: path.exists() and "ready" in path.read_text())
+    hwnd = locate_window(lambda title: title == matrix.title)
+    assert hwnd and window_pid(hwnd) == process.pid
+    # Establish the initial test focus only on the disposable window.
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
+    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    root = client.ElementFromHandle(hwnd)
+    editor = root.FindFirst(
+        uia.TreeScope_Descendants, client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_EditControlTypeId)
+    )
+    editor.SetFocus()
+    wait_until(lambda: desktop()[0] == hwnd and editor.CurrentHasKeyboardFocus)
+    app = matrix.computer.app(window_title=matrix.title)
+    app.read(view="tree")
+    matrix.call("navigation", lambda: app.press_key("ctrl+Left"))
+    assert path.read_text().splitlines() == ["ready"]
+    for chord in ("Ctrl+Shift+K", "Ctrl+S"):
+        assert desktop()[0] == hwnd
+        matrix.call(
+            chord, lambda key=chord: app.press_key(key.lower()),
+            lambda key=chord: wait_until(lambda: "execute " + key in path.read_text().splitlines()),
+            foreground_window=hwnd,
+        )
+    matrix.call("ambiguous", lambda: app.press_key("ctrl+j"), foreground_window=hwnd)
+    events = path.read_text().splitlines()
+    assert events[-4:] == ["open Workspace", "close Workspace", "open Tools", "close Tools"]
+    header = root.FindFirst(
+        uia.TreeScope_Descendants,
+        client.CreateAndCondition(
+            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_MenuItemControlTypeId),
+            client.CreatePropertyCondition(uia.UIA_NamePropertyId, "Tools"),
+        ),
+    )
+    menu = header.GetCurrentPattern(uia.UIA_ExpandCollapsePatternId).QueryInterface(
+        uia.IUIAutomationExpandCollapsePattern
+    )
+    menu.Expand()
+    wait_until(lambda: menu.CurrentExpandCollapseState == 1)
+    matrix.call("already-open", lambda: app.press_key("ctrl+s"), foreground_window=hwnd)
+    assert menu.CurrentExpandCollapseState == 1
+    assert path.read_text().splitlines() == [*events, "open Tools"]
+    assert [e for e in events if e.startswith("execute ")] == ["execute Ctrl+Shift+K", "execute Ctrl+S"]
 
 
 def wpf(matrix):
@@ -2136,6 +2191,7 @@ SCENARIOS = {
     "menu-back-key": win32,
     "menu-first": win32,
     "wpf": wpf,
+    "wpf-lazy-menu": lazy_menu,
     "wpf-chords": wpf,
     "wpf-accelerators": wpf,
     "wpf-tab-app": wpf,

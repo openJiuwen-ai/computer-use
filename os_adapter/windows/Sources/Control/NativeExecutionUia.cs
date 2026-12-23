@@ -467,6 +467,19 @@ namespace ComputerUse.Windows
                     }
                     r.Check();
                 }
+                if (click && state.Role == "ControlType.Button" && patterns.Contains(InvokePattern.Pattern.Id) &&
+                    !patterns.Contains(ExpandCollapsePattern.Pattern.Id) && !patterns.Contains(TogglePattern.Pattern.Id) &&
+                    !patterns.Contains(SelectionItemPattern.Pattern.Id))
+                {
+                    state.ExpandMenuContent = NativePointerProperty.Optional(
+                        () => NativeMenuBarHit.ContentExpansion(element, state.Label, r), r);
+                    if (state.ExpandMenuContent != null)
+                    {
+                        state.Actions = new[] { "ExpandCollapse.Expand" };
+                        state.CollapsedExpansion = true;
+                        return;
+                    }
+                }
                 if (click && (state.Role == "ControlType.CheckBox" || state.Role == "ControlType.Button" &&
                     patterns.Contains(InvokePattern.Pattern.Id) && !patterns.Contains(TogglePattern.Pattern.Id)) &&
                     patterns.Contains(LegacyPatternId) &&
@@ -593,6 +606,8 @@ namespace ComputerUse.Windows
                 if (original == null) throw new Failure("input_unavailable", "the original button lost its default action");
                 return original;
             }
+            if (action == "ExpandCollapse.Expand" && state.ExpandMenuContent != null)
+                return WithRepaint(state.ExpandMenuContent);
             AutomationPattern type;
             if (!NativeUiaActions.Patterns.TryGetValue(action, out type) ||
                 !element.TryGetCurrentPattern(type, out pattern))
