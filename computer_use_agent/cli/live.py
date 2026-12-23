@@ -18,7 +18,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from computer_use_native_tools.console import report
 
@@ -179,6 +179,40 @@ def _send(write, generation, event):
     write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
 
+def _driver_permissions(guide):
+    from computer_use_native_tools.native import read_permissions
+
+    status = read_permissions(request=guide, timeout=4)
+    # The driver also returns its executable path. Only forward verified permission flags.
+    flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
+    if not all(isinstance(value, bool) for value in flags.values()):
+        raise ValueError("Invalid driver permission response")
+    return flags
+
+
+async def _report_permissions(write, request, guide):
+    try:
+        result = await asyncio.to_thread(_driver_permissions, guide)
+    except Exception:  # noqa: BLE001 - driver errors can include command lines and local paths
+        result = {"error": "无法打开授权引导，请检查本机驱动。" if guide else "无法检查权限，请确认本机驱动已构建。"}
+    _send(write, None, {"type": "permissions", "request": request, **result})
+
+
+def _permission_command(write, event, current):
+    # These commands belong to the local panel, independently of model generations and task IDs.
+    request = event.get("request")
+    if event.keys() != {"action", "request"} or not isinstance(request, str):
+        return current
+    try:
+        UUID(request)
+    except ValueError:
+        return current
+    if current is not None and not current.done():
+        _send(write, None, {"type": "permissions", "request": request, "error": "正在检查权限，请稍后重试。"})
+        return current
+    return asyncio.create_task(_report_permissions(write, request, event["action"] == "open_permission_guide"))
+
+
 async def _switch(key, active, open_model, write):
     if active.busy:
         return None, "请等待当前任务和语音处理结束。"
@@ -227,6 +261,7 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
 
     mode = modes[selected]
     generation = None
+    permission_task = None
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
@@ -239,6 +274,9 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
         else:
             send({"type": "config", "configured": configured, **active.configuration, **fields})
         async for event in _commands(reader):
+            if event.get("action") in ("check_permissions", "open_permission_guide"):
+                permission_task = _permission_command(write, event, permission_task)
+                continue
             if event.get("generation") != generation:
                 continue
             if event.get("action") in ("switch_model", "switch_mode"):
@@ -275,6 +313,9 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
             elif configured:
                 await _media_command(active, event, restricted)
     finally:
+        if permission_task is not None:
+            permission_task.cancel()
+            await asyncio.gather(permission_task, return_exceptions=True)
         await stack.aclose()
 
 

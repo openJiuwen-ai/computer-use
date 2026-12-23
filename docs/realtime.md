@@ -69,6 +69,10 @@ uv run --no-sync jiuwen-cua --realtime
 
 首次启动会用本机 Swift 工具链构建并签名悬浮窗，后续复用缓存。从终端启动可以让 Python 进程负责会话和工具，悬浮窗进程只负责交互和收音。未配置实时服务时可打开面板查看配置提示。
 
+**本机权限。** 两种模式共用顶部的权限栏。启动时自动检查驱动的辅助功能、屏幕录制和键鼠输入权限，不弹出授权请求。缺少权限时点击「打开授权引导」，按提示为驱动授权。悬浮窗会在接下来约一分钟内定时复查，离开系统设置时也会刷新。检查失败时可点右侧刷新按钮重试。切换模型会保留本机权限状态，授权后仍需按任务选择「只观察」或「操作桌面」。
+
+点击「本机权限」可查看悬浮窗的麦克风和语音识别状态。首次使用语音时再按需授权，已拒绝的权限可从详情页打开系统设置。实时模型接收原始语音，无需本机语音识别权限。文字输入不需要这两项权限。
+
 1. **选择范围。** 默认只观察，未共享画面。点击“共享窗口”，选择已打开的应用和标题唯一的窗口。选择后仅在执行任务时采样。重新打开列表可取消共享。
 2. **文字输入。** 输入任务后点发送按钮或按 `⌘ Return`。例如先选中表格窗口，发送“哪些单元格还没填公式？”。
 3. **语音输入。** 点击麦克风后会先连接选中的实时服务，获得系统授权后开始收音。显示“等待人声”时只在本机检测，不发送麦克风音频或共享窗口画面。检测到讲话后显示“正在听 · 上传中”，先补发起音缓存，再流式发送原始语音和所选画面，可能计费。面板不保存录音文件。文字任务默认不开麦，执行中可点麦克风开始监听。
@@ -209,7 +213,7 @@ uv run --no-sync python tests/manual/qwen_realtime.py --help
 
 第一条命令运行离线测试，覆盖百炼和 OpenAI 的模拟 WebSocket 服务。`tests/manual/qwen_realtime.py` 是百炼专项脚本，不读取实时配置文件。它的两种真实验证都消耗百炼额度，均使用合成画面，不访问桌面。`--text` 无需音频文件，要求模型调用一次本地工具，识别操作前、操作中和结束时的圆形颜色。工具回执不包含答案。音频验证按 `--help` 中的语句准备 WAV 并传入路径，检查两帧颜色顺序和本地工具回执。
 
-在 macOS 上还可以单独运行合成音频转换和界面状态测试。这两项测试不录音、不连接百炼。
+在 macOS 上还可以单独运行合成音频转换、界面状态和权限引导测试。测试不录音，不连接百炼，也不打开系统设置。
 
 ```sh
 work=$(mktemp -d)
@@ -218,6 +222,8 @@ xcrun swiftc -swift-version 5 "$panel/Microphone.swift" tests/native/live/Microp
 "$work/mic"
 xcrun swiftc -swift-version 5 "$panel/Microphone.swift" "$panel/PanelState.swift" "$panel/LocalDictation.swift" "$panel/VoiceActivity.swift" tests/native/realtime/PanelTests.swift -o "$work/panel"
 "$work/panel"
+xcrun swiftc -swift-version 5 "$panel/PanelPermissions.swift" tests/native/realtime/PanelPermissionTests.swift -o "$work/permissions"
+"$work/permissions"
 ```
 
 协议依据包括[百炼实时模型接入指南](https://help.aliyun.com/zh/model-studio/realtime)、[客户端事件](https://help.aliyun.com/zh/model-studio/client-events)和[服务端事件](https://help.aliyun.com/zh/model-studio/server-events)。

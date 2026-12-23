@@ -153,7 +153,9 @@ uv run --no-sync jiuwen-cua
 
 You can also double-click `Jiuwen CUA Live.command` in the checkout. The panel waits for you to type or dictate a task. To run one task directly on your desktop without opening the panel, use `jiuwen-cua --text 'Open Tencent Meeting'`.
 
-The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
+The panel builds and signs locally on first use. In both modes, it checks the driver's Accessibility, Screen Recording, and keyboard and mouse event permissions at startup. If any are missing, click **打开授权引导** to open the permission guide. The panel rechecks automatically. You can also click the refresh icon. Granting system permissions does not enable desktop control or global input.
+
+Click **本机权限** to inspect Microphone and Speech Recognition access. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Both are optional for text input.
 
 **Click the model name at the top to switch.** The [shared configuration](docs/examples/models.yaml) selects a startup entry with `default_model`. The `protocol` field selects standard mode for `chat_completions` or `responses`, and realtime mode for `realtime`. Use `--model-id voice` to start with another entry. Switch when idle with the mic off, including between two models in the same mode. A successful switch starts a fresh session, restores the selected model’s draft and clears window sharing and realtime permissions. Failed switches keep the current session.
 

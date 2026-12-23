@@ -153,7 +153,7 @@ struct PanelModel: Identifiable {
     }
 
     static func resultHeight(_ question: String) -> CGFloat { question.isEmpty ? 0 : 84 }
-    static func panelHeight(_ result: CGFloat) -> CGFloat { 238 + (result > 0 ? result + 13 : 0) }
+    static func panelHeight(_ result: CGFloat) -> CGFloat { 275 + (result > 0 ? result + 13 : 0) }
     var resultHeight: CGFloat { Self.resultHeight(question) }
     var busy: Bool { phase != .idle || !pending.isEmpty || !deferred.isEmpty }
     var canMonitor: Bool {

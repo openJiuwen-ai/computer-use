@@ -2,11 +2,11 @@
 
 import SwiftUI
 
-private let accent = Color(red: 0.23, green: 0.93, blue: 0.96)
+let accent = Color(red: 0.23, green: 0.93, blue: 0.96)
 private let azure = Color(red: 0.22, green: 0.48, blue: 1)
 private let violet = Color(red: 0.65, green: 0.46, blue: 1)
 private let midnight = Color(red: 0.024, green: 0.062, blue: 0.135)
-private let muted = Color(red: 0.65, green: 0.73, blue: 0.84)
+let muted = Color(red: 0.65, green: 0.73, blue: 0.84)
 private let spectrum = LinearGradient(colors: [accent, azure, violet], startPoint: .leading, endPoint: .trailing)
 
 private struct DragArea: NSViewRepresentable {
@@ -18,6 +18,7 @@ private struct DragArea: NSViewRepresentable {
 
 struct PanelView: View {
     @ObservedObject var state: PanelState
+    let permissions: PanelPermissions
     @FocusState private var focus: Bool
     let logo: NSImage?
     var releaseFocus: () -> Void
@@ -25,7 +26,12 @@ struct PanelView: View {
 
     var body: some View {
         VStack(spacing: 13) {
-            header
+            VStack(spacing: 9) {
+                header
+                PermissionStrip(permissions: permissions).onChange(of: state.phase == .permission) {
+                    if !$0 { permissions.refreshVoice() }
+                }
+            }
             if !state.question.isEmpty { result }
             composer
             hint
