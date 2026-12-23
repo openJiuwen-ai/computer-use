@@ -1,6 +1,6 @@
 # DeepAgent：从源码构建、安装与接入
 
-[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md)
+[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md) | [实时多模态上下文（实验）](realtime-context.md)
 
 将 Computer Use DeepAgent 集成到应用中，或为已有 openJiuwen DeepAgent 增加电脑操作工具。
 

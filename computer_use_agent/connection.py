@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """One stdio MCP session, owned and closed by the same asyncio task."""
@@ -21,6 +20,7 @@ from mcp.types import CallToolResult, TextContent
 from .config import McpConfig
 
 logger = logging.getLogger(__name__)
+_ACTIVITY_SCOPE = "computer-use-activity-scope"
 _DESKTOP_ENV = (
     "SSH_AUTH_SOCK",
     "DISPLAY",
@@ -223,7 +223,8 @@ class McpConnection:
         try:
             async with self._lock:
                 if self.session is turn.session and not self._closed:
-                    turn.cleanup = await self._invoke("computer_use", {}, scope={"id": turn.id, "end": True})
+                    meta = {_ACTIVITY_SCOPE: {"id": turn.id, "end": True}}
+                    turn.cleanup = await self._invoke("computer_use", {}, meta=meta)
                 else:
                     reason, detail = "hostSessionEnded", "The original MCP session ended."
         except Exception as error:  # noqa: BLE001 - preserve the turn's business result and report cleanup separately
@@ -295,7 +296,7 @@ class McpConnection:
         finally:
             self.session = self._requests = self._interrupted = self._recovered = self._reported_recovery = None
 
-    async def call(self, name, arguments):
+    async def call(self, name, arguments, *, before_dispatch=None):
         turn = self._turn.get()
         async with self._lock:
             if turn is not None and turn.inactive:
@@ -312,7 +313,8 @@ class McpConnection:
                 # been attempted, so keep recovery for the next caller.
                 if turn is not None and turn.inactive:
                     return turn.rejected_call()
-                reset = await self._invoke("computer_use_reset", {}, turn=turn, recovery=request_id)
+                meta = {"computer-use-recover-request": request_id} if request_id is not None else None
+                reset = await self._invoke("computer_use_reset", {}, turn=turn, meta=meta)
                 if reset.isError:
                     notice = TextContent(type="text", text="Recovery reset failed. The current script was not sent.")
                     reset = self._deliver_reset(reset, recovery)
@@ -324,7 +326,7 @@ class McpConnection:
                 if recovery is None or recovery is not self._reported_recovery:
                     self._remember_recovery(reset, recovery)
                 self._reported_recovery = None
-            result = await self._invoke(name, arguments, turn=turn)
+            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch)
             return self._deliver_reset(result, recovery) if explicit and recovery else self._deliver(result)
 
     def _deliver_reset(self, reset, recovery):
@@ -363,7 +365,7 @@ class McpConnection:
             owner.stopped = True
         return True
 
-    async def _invoke(self, name, arguments, *, turn=None, scope=None, recovery=None):
+    async def _invoke(self, name, arguments, *, turn=None, meta=None, before_dispatch=None):
         script = name == "computer_use" and "code" in arguments
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
@@ -372,16 +374,24 @@ class McpConnection:
             if script and turn.stopped:
                 return turn.rejected_call(stopped=True)
             capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
-            if name == "computer_use" and capabilities.get("computer-use-activity-scope") == {"version": 1}:
-                turn.session = self.session
-                scope = {"id": turn.id}
-        metadata = {"meta": {"computer-use-activity-scope": scope}} if scope is not None else {}
-        if recovery is not None:
-            metadata = {"meta": {"computer-use-recover-request": recovery}}
+            if name == "computer_use" and capabilities.get(_ACTIVITY_SCOPE) == {"version": 1}:
+                meta = {_ACTIVITY_SCOPE: {"id": turn.id}}
+        metadata = {"meta": meta} if meta is not None else {}
         session = self.session
         requests = self._requests if script else None
 
         async def send():
+            # A lock, startup, recovery reset or task switch can outlive the model decision.
+            if turn is not None and turn.inactive:
+                return turn.rejected_call()
+            if before_dispatch is not None and not before_dispatch():
+                return CallToolResult(
+                    isError=True,
+                    _meta={"computer-use": {"scriptDispatched": False}},
+                    content=[TextContent(type="text", text="Realtime request superseded. No tool input dispatched.")],
+                )
+            if turn is not None and meta is not None and _ACTIVITY_SCOPE in meta:
+                turn.session = session
             # An eager task can reach the wire before create_task returns.
             if requests is not None:
                 requests.task = asyncio.current_task()
