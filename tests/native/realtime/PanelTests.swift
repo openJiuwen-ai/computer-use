@@ -12,6 +12,7 @@ import Foundation
 @MainActor private final class TestMicrophone: PanelMicrophone {
     var chunk: ((Data, Float) -> Void)?
     var fail: ((String) -> Void)?
+    var capturedAt: TimeInterval?
     var tail: Data?
     var starts = 0
 
@@ -103,6 +104,8 @@ import Foundation
         checkCancelledCorrection()
         checkRepeatedFollowup()
         checkNativeActivity()
+        checkDeadline()
+        checkResultDuringSpeech()
     }
 
     @MainActor static func checkFirstSpeech() {
@@ -229,8 +232,10 @@ import Foundation
         let voiced = [2, 3, 4].reduce(Data()) { $0 + Data(repeating: UInt8($1), count: 3200) }
         precondition(pcm.range(of: voiced) != nil && !pcm.contains(9) && !pcm.contains(1))
         precondition(events.last!["action"] as? String == "speech_finish")
-        panel.receive(["type": "speech", "id": old, "decision": "progress", "text": "正在核对"])
-        precondition(panel.notice == "正在核对" && panel.phase == .checking)
+        let phrase = events[before]["utterance"] as! String
+        precondition(events[before...].allSatisfy { $0["utterance"] as? String == phrase })
+        panel.receive(["type": "speech", "id": old, "accepted": true, "utterance": phrase, "text": "已追加"])
+        precondition(panel.notice == "已追加" && panel.phase == .checking)
         panel.receive(["type": "done", "id": old, "text": "已完成", "outcome": "answered"])
         precondition(mic.chunk == nil && !panel.busy && panel.reply == "已完成")
     }
@@ -250,16 +255,18 @@ import Foundation
         panel.toggleMonitor()
         let stale = mic.chunk
         panel.toggleMonitor()
-        precondition(mic.chunk == nil && panel.busy && events.count == 1)
+        precondition(mic.chunk == nil && panel.busy)
+        precondition(events.compactMap { $0["action"] as? String } == ["start", "monitor_on", "end_listening"])
         panel.toggleMonitor()
         stale?(Data(count: 6400), 0.1)
-        precondition(events.count == 1 && panel.monitor == .armed)
+        precondition(events.count == 4 && panel.monitor == .armed)
         panel.receive(["type": "responding", "id": id])
         mic.feed(5, count: 2)
         precondition(panel.hearingFollowup && mic.starts == 2)
         mic.fail?("设备变化")
         precondition(
-            mic.chunk == nil && panel.phase == .responding && events.last!["action"] as? String == "speech_abort")
+            mic.chunk == nil && panel.phase == .responding
+                && events.suffix(2).compactMap { $0["action"] as? String } == ["speech_abort", "end_listening"])
         precondition(panel.notice == "设备变化" && panel.busy)
         panel.receive(["type": "done", "id": id, "text": "答复"])
         precondition(!panel.busy)
@@ -282,7 +289,10 @@ import Foundation
             if submitted { panel.finishVoice() }
             let before = events.count
             panel.cancel()
-            panel.receive(["type": "speech", "id": old, "decision": "append", "text": "追加"])
+            panel.receive([
+                "type": "speech", "id": old, "accepted": true, "text": "追加",
+                "utterance": events[before - 1]["utterance"]!
+            ])
             panel.receive(["type": "cancelled", "id": old])
             precondition(mic.chunk == nil && !panel.busy && events.count == before + 1)
             precondition(events.last!["action"] as? String == "cancel" && panel.notice == "已停止。")
@@ -318,8 +328,10 @@ import Foundation
             precondition(panel.phase == .thinking && mic.starts == 1)
             panel.finishVoice()
             precondition(events.last!["action"] as? String == "speech_finish")
-            panel.receive(["type": "speech", "id": id, "decision": "ignore", "text": "继续"])
-            precondition(panel.monitor == .armed && panel.notice == "继续")
+            panel.receive([
+                "type": "speech", "id": id, "accepted": true, "text": "已追加", "utterance": events.last!["utterance"]!
+            ])
+            precondition(panel.monitor == .armed && panel.notice == "已追加")
         }
         panel.cancel()
         precondition(mic.chunk == nil)
@@ -345,16 +357,16 @@ import Foundation
         panel.receive(["type": "executing", "id": id])
         panel.toggleMonitor()
         mic.feed(3, count: 7)
-        precondition(events.count == 1, "Loud sound must not bypass the native detector")
+        precondition(events.count == 2, "Loud sound must not bypass the native detector")
         panel.toggleMonitor()
         panel.toggleMonitor()
         mic.feed(0, count: 32)
         detectors[0].emit?(.speech)
-        precondition(events.count == 1 && detectors[0].stopped)
+        precondition(events.count == 4 && detectors[0].stopped)
         mic.feed(4, count: 8)
         detectors[1].emit?(.speech)
         detectors[1].emit?(.unavailable)
-        precondition(detectors[1].stopped && events[1]["action"] as? String == "speech_start")
+        precondition(detectors[1].stopped && events[4]["action"] as? String == "speech_start")
         let audio = events.compactMap { $0["pcm"] as? String }.reduce(Data()) { $0 + Data(base64Encoded: $1)! }
         precondition(audio.count <= 96000 && audio.suffix(8 * 3200) == Data(repeating: 4, count: 8 * 3200))
         mic.feed(0, count: 12)
@@ -365,10 +377,91 @@ import Foundation
         precondition(panel.phase == .checking, "Fallback must not act on stale noise")
         mic.feed(6, count: 2)
         precondition(detectors[2].stopped && panel.hearingFollowup && panel.phase == .checking)
-        panel.receive(["type": "speech", "id": id, "decision": "stop", "text": "正在停止"])
-        precondition(panel.phase == .stopping && mic.chunk == nil)
+        precondition(!events.contains { $0["action"] as? String == "cancel" })
+        panel.cancel()
+        precondition(events.last?["action"] as? String == "cancel" && panel.phase == .stopping && mic.chunk == nil)
         panel.receive(["type": "cancelled", "id": id])
         precondition(mic.chunk == nil)
+    }
+
+    @MainActor static func checkDeadline() {
+        for start in [4.9, 5.1] {
+            let mic = TestMicrophone()
+            var events: [[String: Any]] = []
+            let panel = PanelState(microphone: mic) { events.append($0) }
+            var time: TimeInterval = 0
+            panel.now = { time }
+            let detector = TestDetector()
+            panel.makeVoiceDetector = { callback in
+                detector.emit = callback
+                return detector
+            }
+            panel.receive(["type": "config", "configured": true])
+            panel.editDraft("看一下日历")
+            panel.submit()
+            let id = events[0]["id"] as! String
+            panel.receive(["type": "ready", "id": id])
+            panel.toggleMonitor()
+            panel.receive(["type": "result", "id": id, "text": "已打开"])
+            precondition(panel.reply == "已打开" && panel.remaining == 5 && panel.monitor == .armed)
+            mic.capturedAt = start
+            time = 5.1
+            mic.feed(7)
+            panel.refreshListening()
+            detector.emit?(.speech)
+            if start < 5 {
+                precondition(panel.hearingFollowup && events[2]["capturedAt"] as? Double == 4.9)
+                mic.feed(0, count: 12)
+                time = 8
+                panel.refreshListening()
+                precondition(events.last?["action"] as? String == "speech_finish")
+                let phrase = events.last!["utterance"] as! String
+                panel.receive(["type": "speech", "id": id, "utterance": "old", "accepted": true])
+                precondition(panel.remaining == 0)
+                panel.receive(["type": "speech", "id": id, "utterance": phrase, "accepted": true])
+                precondition(panel.remaining == nil && panel.monitor == .armed)
+                panel.receive(["type": "replanning", "id": id])
+                panel.receive(["type": "result", "id": id, "text": "已更新"])
+                time += 5
+                panel.refreshListening()
+            } else {
+                precondition(!events.contains { $0["pcm"] != nil })
+            }
+            precondition(mic.chunk == nil && events.last?["action"] as? String == "end_listening")
+            precondition(!panel.canSwitch)
+            panel.receive(["type": "done", "id": id, "text": "结束"])
+            precondition(panel.canSwitch)
+        }
+    }
+
+    @MainActor static func checkResultDuringSpeech() {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        var time: TimeInterval = 0
+        panel.now = { time }
+        panel.makeVoiceDetector = { _ in nil }
+        panel.receive(["type": "config", "configured": true])
+        panel.start(voice: true)
+        let id = events[0]["id"] as! String
+        precondition(events[0]["continuous"] as? Bool == true)
+        panel.receive(["type": "ready", "id": id])
+        mic.feed(2, count: 2)
+        mic.feed(0, count: 12)
+        mic.feed(3, count: 2)
+        panel.receive(["type": "result", "text": "打开表单", "id": id])
+        time = 6
+        panel.refreshListening()
+        precondition(panel.hearingFollowup && panel.reply == "打开表单")
+        mic.feed(4)
+        panel.finishVoice()
+        precondition(events.last?["action"] as? String == "speech_finish")
+        panel.toggleMonitor()
+        precondition(events.last?["action"] as? String == "end_listening")
+        precondition(!events.contains { ["cancel", "speech_abort"].contains($0["action"] as? String ?? "") })
+        panel.receive(["type": "replanning", "id": id])
+        panel.receive(["type": "done", "id": id, "text": "已更新"])
+        precondition(panel.reply == "已更新" && mic.chunk == nil && panel.canSwitch)
     }
 
     @MainActor static func checkOutcomes(_ panel: PanelState, currentID: () -> String) {

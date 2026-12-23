@@ -30,12 +30,8 @@ private final class FloatingPanel: NSPanel {
             data.append(10)
             do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
         }
-        let state: PanelState
-        if CommandLine.arguments.contains("--realtime") {
-            state = PanelState(microphone: microphone, send: send)
-        } else {
-            state = PanelState(dictation: LocalDictation(microphone: microphone)) { send($0) }
-        }
+        let state = PanelState(
+            microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)
         self.state = state
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
         if let logo { NSApp.applicationIconImage = logo }

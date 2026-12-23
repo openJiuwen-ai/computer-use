@@ -47,9 +47,12 @@ import Speech
         }
         self.stream = stream
         microphone.start(
-            onChunk: { [weak stream] data, level in stream?.append(data, level: level) },
-            onError: { report(.failure($0)) }, onReady: { [weak stream] in stream?.ready() })
+            onChunk: { [weak self, weak stream] data, level in
+                stream?.append(data, level: level, capturedAt: self?.microphone.capturedAt)
+            }, onError: { report(.failure($0)) }, onReady: { [weak stream] in stream?.ready() })
     }
+
+    func flushAvailable() { microphone.flushAvailable() }
 
     func finish() {
         // Include already captured tail audio when the user presses Send mid-chunk.
@@ -137,7 +140,7 @@ private struct SpeechPause {
     private var phrase: SpeechPhrase?
     private var phraseID: UUID?
     private var pause = SpeechPause()
-    private var pending = [(Data, Float)]()
+    private var pending = [(Data, Float, TimeInterval?)]()
     private var recognized = ""
     private var finishing = false
     private var closed = false
@@ -171,22 +174,26 @@ private struct SpeechPause {
         }
     }
 
-    func append(_ data: Data, level: Float) {
+    func append(_ data: Data, level: Float, capturedAt: TimeInterval? = nil) {
         guard !closed else { return }
         if finishing {
             // 100 ms chunks, bounded by the same four seconds as the final-result timeout.
-            pending.append((data, level))
+            pending.append((data, level, capturedAt))
             if pending.count >= 40 { skip("未收到最终转写，本句未发送。") }
             return
         }
         let shouldFinish = pause.accept(samples: data.count / 2, rms: level, automatic: continuous)
+        if continuous && phrase == nil && recognized.isEmpty {
+            report(.activity(capturedAt, audible: level >= SpeechPause.voiceThreshold, confirmed: pause.heardSpeech))
+            guard !closed else { return }
+        }
         if phrase == nil && !recognized.isEmpty {
             // Apple may finalize a fragment before the user's pause. Keep the same
             // voice turn until the PCM clock confirms a boundary.
             if level >= SpeechPause.voiceThreshold { startPhrase() }
         } else if phrase == nil {
             // Don't run a recognizer in silence. Replay the lead-in once speech is confirmed.
-            pending.append((data, level))
+            pending.append((data, level, capturedAt))
             if pending.count > 5 { pending.removeFirst() }
             guard pause.heardSpeech else { return }
             startBufferedPhrase()
@@ -264,7 +271,7 @@ private struct SpeechPause {
     private func replay() {
         let buffered = pending
         pending.removeAll()
-        for (data, level) in buffered { append(data, level: level) }
+        for (data, level, time) in buffered { append(data, level: level, capturedAt: time) }
     }
 
     private func fail(_ message: String) {

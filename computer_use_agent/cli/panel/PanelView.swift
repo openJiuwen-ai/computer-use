@@ -45,13 +45,18 @@ struct PanelView: View {
             "允许模型操作电脑？", isPresented: $state.confirm
         ) {
             Button("取消", role: .cancel) {}
-            Button("允许操作") { state.execute = true }
+            Button("允许操作") { if !state.restricted { state.execute = true } }
         } message: {
             Text("模型可通过本机工具运行代码、操作其他应用。所选窗口只限制画面共享范围。请仅在可信环境使用。")
         }
     }
 
     private var phaseLabel: String {
+        if state.switching != nil { return "正在切换模式" }
+        if let left = state.remaining {
+            if state.hearingFollowup { return "正在听追问" }
+            return left > 0 ? "可继续提问 · \(left) 秒" : "正在处理语音"
+        }
         if state.realtime && state.phase == .listening { return "正在上传语音" }
         if state.hearingFollowup { return "正在听 · 任务继续" }
         if state.monitor == .armed { return state.phase.rawValue + " · 正在听" }
@@ -69,15 +74,17 @@ struct PanelView: View {
                             RoundedRectangle(cornerRadius: 9).strokeBorder(spectrum.opacity(0.6))
                         }.shadow(color: accent.opacity(0.18), radius: 8)
                 }
-                Text("Jiuwen CUA").font(.system(size: 17, weight: .semibold, design: .rounded))
-                HStack(spacing: 6) {
-                    let status = state.busy ? Color.orange : accent
-                    Circle().fill(status).frame(width: 6, height: 6).shadow(color: status.opacity(0.85), radius: 4)
-                    Text(phaseLabel).font(.system(size: 11, weight: .medium))
-                }.foregroundStyle(muted).padding(.horizontal, 9).padding(.vertical, 4).background(
-                    .white.opacity(0.055), in: Capsule())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Jiuwen CUA").font(.system(size: 16, weight: .semibold, design: .rounded)).fixedSize()
+                    HStack(spacing: 6) {
+                        let status = state.busy ? Color.orange : accent
+                        Circle().fill(status).frame(width: 6, height: 6).shadow(color: status.opacity(0.85), radius: 4)
+                        Text(phaseLabel).font(.system(size: 11, weight: .medium)).lineLimit(1).help(phaseLabel)
+                    }.foregroundStyle(muted)
+                }
                 Spacer(minLength: 0)
             }.overlay(DragArea())
+            modeMenu
             if state.realtime {
                 Button {
                     state.settings.toggle()
@@ -87,6 +94,25 @@ struct PanelView: View {
             }
             Button(action: close) { icon("xmark") }.help("关闭悬浮窗并停止任务").accessibilityLabel("关闭悬浮窗并停止任务")
         }
+    }
+
+    private var modeMenu: some View {
+        Menu {
+            if state.canSwitch {
+                Button("普通模式 · 本机听写") { state.switchMode(realtime: false) }.disabled(!state.realtime)
+                Button("实时模式 · 上传语音") { state.switchMode(realtime: true) }.disabled(state.realtime)
+            } else {
+                Text(state.modeHint)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(state.realtime ? "实时模式" : "普通模式")
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+            }.font(.system(size: 12, weight: .semibold)).foregroundStyle(accent).padding(.horizontal, 10).frame(
+                height: 28
+            ).background(accent.opacity(0.12), in: Capsule())
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(state.modeHint).accessibilityLabel(
+            state.realtime ? "实时模式，切换模式" : "普通模式，切换模式")
     }
 
     private func icon(_ name: String) -> some View {
@@ -138,11 +164,12 @@ struct PanelView: View {
         VStack(spacing: 10) {
             inputField.frame(height: 56, alignment: .topLeading)
             if state.realtime { mediaControls } else { controls }
-        }.padding(13).background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(
-                    spectrum.opacity(focus || state.phase == .listening ? 0.92 : 0.42))
-            }
+        }.disabled(state.switching != nil).padding(13).background(
+            Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+        ).overlay {
+            RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(
+                spectrum.opacity(focus || state.phase == .listening ? 0.92 : 0.42))
+        }
     }
 
     private var inputPrompt: String {
@@ -151,8 +178,8 @@ struct PanelView: View {
             if state.realtime { return "请说指令，按 ↑ 结束本句…" }
             return state.automatic ? "请说指令，停顿 1.2 秒自动发送…" : "请说普通话…"
         }
-        if state.monitor == .armed { return "可询问进度、补充要求或说“停止”…" }
-        return state.busy ? "点此打断，输入新的要求…" : "输入任务，或点麦克风说话…"
+        if state.monitor == .armed { return "说话会自动追加，按 Esc 停止任务…" }
+        return state.busy ? "可先编辑下一条指令…" : "输入任务，或点麦克风说话…"
     }
 
     private var inputField: some View {
@@ -160,7 +187,7 @@ struct PanelView: View {
             "", text: Binding(get: { state.draft }, set: state.editDraft),
             prompt: Text(inputPrompt).foregroundColor(muted), axis: .vertical
         ).textFieldStyle(.plain).font(.system(size: 15)).lineLimit(1...3).focused($focus).accessibilityLabel("任务或纠正指令")
-            .simultaneousGesture(TapGesture().onEnded { state.interrupt() }).onSubmit { submit() }
+            .onSubmit { submit() }
     }
 
     private var controls: some View {
@@ -171,7 +198,7 @@ struct PanelView: View {
                 ).foregroundStyle(accent)
             } else {
                 Toggle("连续语音", isOn: $state.automatic).toggleStyle(.switch).controlSize(.small).help(
-                    "开启后，点麦克风开始本机听写，停顿后自动发送文字并继续听下一句。")
+                    "开麦后在本机听写，自动追加完整语句，任务结束后再听 5 秒。旁人说话也可能被发送。")
             }
             Spacer()
             Button {
@@ -191,7 +218,7 @@ struct PanelView: View {
                 circle("arrow.up", "立即发送本句的最终转写", enabled: state.phase == .listening, action: submit).keyboardShortcut(
                     .return, modifiers: [.command])
             } else {
-                circle("mic.fill", state.automatic ? "开始连续语音，停顿后自动发送文字" : "打断当前任务并在本机转写普通话", enabled: true) {
+                circle("mic.fill", state.automatic ? "开始连续语音，停顿后自动发送文字" : "单次听写普通话，确认后才会发送", enabled: true) {
                     focus = false
                     releaseFocus()
                     state.startDictation()
@@ -244,11 +271,11 @@ struct PanelView: View {
                 Spacer()
                 Text(state.target == nil ? "未共享画面" : "共享 " + (state.target?.app ?? "")).lineLimit(1)
             } else if state.dictating {
-                Label(state.automatic ? "本机转写 · 发送后继续听" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
+                Label(state.automatic ? "本机听写 · 自动追加文字" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
                 Spacer()
                 Text(state.automatic ? "✓ 关麦留稿    ↑ 立即发送" : "✓ 停止录音并编辑    ↑ 结束并发送")
             } else {
-                Label(state.busy ? "输入新指令可打断" : "指令与任务画面将发送给模型", systemImage: "display")
+                Label(state.busy ? "按 Esc 停止并接管" : "指令与任务画面将发送给模型", systemImage: "display")
                 Spacer()
                 Text("⌘ ↩ 发送")
             }
@@ -260,9 +287,9 @@ struct PanelView: View {
         if !state.configured { return "请在设置中查看实时模式配置" }
         if state.phase == .awaitingSpeech { return "本机检测中 · 尚未上传音频" }
         if state.phase == .listening { return "正在发送原始语音 · 发完本句继续听" }
-        if state.monitor == .armed { return "正在听 · 可说“进度如何”或“停止”" }
+        if state.monitor == .armed { return "自动追加语音 · Esc 停止任务" }
         if state.hearingFollowup { return "正在发送语音 · 原任务继续" }
-        if state.canMonitor { return "点麦克风可补充或纠正要求" }
+        if state.canMonitor { return "开麦后自动追加语音" }
         return "开麦后持续听 · 检测到人声再上传"
     }
 
@@ -279,7 +306,7 @@ struct PanelView: View {
                 chip(
                     state.execute ? "cursorarrow.click" : "eye",
                     state.execute ? (state.globalInput ? "全局操作" : "操作桌面") : "只观察", selected: state.execute)
-            }.disabled(state.busy).help("切换只观察或允许桌面操作")
+            }.disabled(state.busy || state.restricted).help(state.restricted ? "当前启动范围仅允许观察" : "切换只观察或允许桌面操作")
             Button {
                 state.list()
                 state.picker = true
@@ -296,19 +323,19 @@ struct PanelView: View {
                 if state.canMonitor {
                     let listening = state.monitor != .off
                     circle(
-                        listening ? "mic.slash.fill" : "mic.fill", listening ? "关麦，继续当前任务" : "开麦，询问进度或更新任务",
-                        enabled: true
+                        listening ? "mic.slash.fill" : "mic.fill", listening ? "关麦，继续当前任务" : "开麦，自动追加语音", enabled: true
                     ) {
                         focus = false
                         releaseFocus()
                         state.toggleMonitor()
                     }
-                } else if state.phase == .listening || state.hearingFollowup {
+                }
+                if state.phase == .listening || state.hearingFollowup {
                     circle("arrow.up", "发送本句并继续听", enabled: true, action: submit).keyboardShortcut(
                         .return, modifiers: [.command])
                 }
             } else {
-                circle("mic.fill", "本机检测到人声后上传原始语音，持续监听至任务结束", enabled: state.canStart) {
+                circle("mic.fill", "本机检测到人声后上传原始语音，任务结束后再听 5 秒", enabled: state.canStart) {
                     focus = false
                     releaseFocus()
                     state.startDictation()
@@ -336,7 +363,7 @@ struct PanelView: View {
             Text("全局输入作用于当前焦点。共享窗口只限制采样范围。")
             Divider()
             Text(
-                "开麦后持续监听至任务结束。检测到讲话后发送原始语音（含最近最多 3 秒的缓存）给百炼判断意图，期间任务继续。追加或纠正时同段语音还会发给任务会话。旁人声音可能误触发。文字、所选画面和工具结果也会发给模型，可能额外计费。立即停止请按 Esc。"
+                "开麦后持续监听，任务结束后再听 5 秒。检测到讲话后发送原始语音（含最近最多 3 秒的缓存）给百炼。后续语句会自动追加，包括旁人讲话。文字、所选画面和工具结果也会发给模型，可能额外计费。立即停止请按 Esc 或点击停止。"
             )
             if !state.configured {
                 Text("请设置 DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE_ID，然后重新启动。").textSelection(.enabled)

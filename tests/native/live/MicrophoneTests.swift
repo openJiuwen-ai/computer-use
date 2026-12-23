@@ -54,12 +54,13 @@ import AVFoundation
         if singlePacket {
             let input = samples(format, 1975, 0.25)
             input.floatChannelData?[0].advanced(by: 1600).update(repeating: -0.75, count: 375)
-            pcm.append(input)
+            pcm.append(input, capturedAt: 4.9)
         } else {
-            pcm.append(samples(format, 1600, 0.25))
+            pcm.append(samples(format, 1600, 0.25), capturedAt: 4.9)
             pcm.append(samples(format, 375, -0.75))
         }
         try pcm.flushAvailable { data, level in
+            precondition(pcm.capturedAt == (lengths.isEmpty ? 4.9 : 5.0))
             precondition(abs(level - (lengths.isEmpty ? 0.25 : 0.75)) < 0.001)
             lengths.append(data.count)
         }

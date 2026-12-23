@@ -48,6 +48,10 @@ import Speech
 
 @main struct LivePanelTests {
     @MainActor static func main() async {
+        checkSpokenCorrections()
+        checkFollowupClock()
+        checkEarlySpeech()
+        checkModeSwitching()
         await checkSpeechPermission()
         checkListeningDuringExecution()
         checkContinuousVoice()
@@ -55,9 +59,7 @@ import Speech
         checkEarlyFinalAndTimeout()
         let speech = StubDictation()
         var events = [[String: String]]()
-        let panel = PanelState(dictation: speech) {
-            events.append($0)
-        }
+        let panel = PanelState(dictation: speech) { events.append($0) }
         let stop = ["type": "stop"]
         panel.automatic = false  // One-shot dictation keeps the previous draft controls.
         precondition(panel.canStart && speech.callbacks.isEmpty)
@@ -70,7 +72,7 @@ import Speech
         precondition(panel.canStart && panel.reply == "打开中")
         panel.editDraft("改")
         panel.editDraft("改用浏览器")
-        precondition(events.count == 2 && events.last == stop)
+        precondition(events.count == 1, "Draft edits do not stop a task")
         panel.submit()
         precondition(events.last == ["type": "text", "text": "改用浏览器"])
         panel.cancel()
@@ -79,20 +81,20 @@ import Speech
         panel.submit()
         precondition(events.last == ["type": "text", "text": "继续"])
         panel.startDictation()
-        precondition(events.count == 6 && events.last == stop && speech.callbacks.count == 1)
-        panel.receive(["type": "status", "text": "已停止", "busy": false])
+        precondition(events.count == 4 && events.last?["type"] == "text" && speech.callbacks.count == 1)
+        panel.receive(["type": "status", "text": "继续中", "busy": true, "id": "4"])
         let first = speech.callbacks[0]
         first(.ready)
         first(.transcript("改成", final: false))
         precondition(panel.phase == .listening && panel.draft == "改成")
         first(.transcript("改成蓝色", final: false))
-        precondition(panel.draft == "改成蓝色" && events.count == 6)
+        precondition(panel.draft == "改成蓝色" && events.count == 4)
         panel.finishDictation(sendText: true)
-        precondition(speech.finished == 1 && events.count == 6)
+        precondition(speech.finished == 1 && events.count == 4)
         first(.transcript("改成蓝色标题", final: true))
-        precondition(events.last == ["type": "text", "text": "改成蓝色标题"])
+        precondition(events.last?["type"] == "speech" && events.last?["text"] == "改成蓝色标题")
         first(.transcript("旧转写", final: true))
-        precondition(events.count == 7 && panel.draft.isEmpty)
+        precondition(events.count == 5 && panel.draft.isEmpty && !panel.dictating)
         panel.startDictation()
         let second = speech.callbacks[1]
         panel.cancel()
@@ -132,19 +134,164 @@ import Speech
         let beforeCancel = events.count
         panel.cancel()
         pending(.transcript("不能发送", final: true))
-        precondition(events.count == beforeCancel && panel.draft.isEmpty)
+        precondition(events.count == beforeCancel + 1 && events.last == stop && panel.draft.isEmpty)
+        let stopped = events.count
         panel.startDictation()
         let edit = speech.callbacks[6]
         edit(.ready)
         panel.finishDictation(sendText: false)
         edit(.transcript("只编辑", final: true))
-        precondition(events.count == beforeCancel && panel.draft == "只编辑" && panel.canStart)
+        precondition(events.count == stopped && panel.draft == "只编辑" && panel.canStart)
         panel.startDictation()
         let empty = speech.callbacks[7]
         empty(.ready)
         panel.finishDictation(sendText: true)
         empty(.transcript("  ", final: true))
-        precondition(events.count == beforeCancel && !panel.notice.isEmpty)
+        precondition(events.count == stopped && !panel.notice.isEmpty)
+    }
+
+    @MainActor private static func checkSpokenCorrections() {
+        let speech = StubDictation()
+        var events = [[String: String]]()
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.editDraft("打开预约表单")
+        panel.submit()
+        panel.receive(["type": "status", "text": "打开中", "busy": true, "id": "1"])
+        panel.automatic = false
+        panel.startDictation()
+        precondition(events.count == 1, "Starting one-shot dictation must not cancel the running task")
+        let once = speech.callbacks[0]
+        once(.ready)
+        panel.finishDictation(sendText: false)
+        once(.transcript("改成三点", final: true))
+        precondition(!panel.dictating && panel.draft == "改成三点" && events.count == 1)
+        panel.editDraft("改成四点")
+        once(.transcript("迟到的结果", final: true))
+        precondition(panel.draft == "改成四点" && events.count == 1)
+        panel.automatic = true
+        panel.startDictation()
+        panel.switchMode(realtime: true)
+        precondition(!panel.canSwitch && panel.modeHint.contains("关麦"))
+        let listen = speech.callbacks[1]
+        listen(.ready)
+        listen(.transcript("几点", final: false))
+        precondition(events.count == 1, "Partial speech must not cancel the running task")
+        listen(.transcript("停", final: true))
+        precondition(events.last?["type"] == "speech" && events.last?["text"] == "停")
+        precondition(panel.remotePhase == .executing)
+        panel.finishDictation(sendText: false)
+        precondition(events.last?["action"] == "end_listening" && panel.remotePhase == .executing)
+        panel.cancel()
+        precondition(events.last?["type"] == "stop")
+    }
+
+    @MainActor private static func checkFollowupClock() {
+        for start in [4.9, 5.1] {
+            let speech = StubDictation()
+            var events = [[String: String]]()
+            var time: TimeInterval = 0
+            let panel = PanelState(dictation: speech) { events.append($0) }
+            panel.now = { time }
+            panel.startDictation()
+            let listen = speech.callbacks[0]
+            listen(.ready)
+            listen(.transcript("打开日历", final: true))
+            panel.receive(["type": "status", "text": "已打开", "busy": false, "id": "9"])
+            precondition(panel.remaining == 5 && !panel.canSwitch)
+            time = 5.1
+            listen(.activity(start, audible: true, confirmed: false))
+            panel.refreshListening()
+            listen(.activity(5.1, audible: true, confirmed: true))
+            listen(.finishing)
+            time = 9
+            panel.refreshListening()
+            listen(.transcript("后天呢", final: true))
+            if start > 5 {
+                precondition(!panel.dictating && events.count == 2 && events.last?["action"] == "end_listening")
+                continue
+            }
+            precondition(panel.dictating && events.last?["type"] == "speech" && events.last?["capturedAt"] == "4.9")
+            panel.receive(["type": "speech", "id": "9", "accepted": true, "utterance": events.last!["utterance"]!])
+            precondition(panel.remaining == nil && panel.remotePhase == .executing)
+            panel.receive(["type": "status", "id": "9", "busy": false, "text": "后天没有安排"])
+            time = 14
+            panel.refreshListening()
+            precondition(!panel.dictating && panel.canSwitch && events.last?["action"] == "end_listening")
+        }
+    }
+
+    @MainActor private static func checkEarlySpeech() {
+        let speech = SimulatedSpeech()
+        var events = [[String: String]]()
+        var time: TimeInterval = 0
+        let panel = PanelState(dictation: speech) { events.append($0) }
+        panel.now = { time }
+        panel.editDraft("打开表单")
+        panel.submit()
+        panel.receive(["type": "status", "id": "3", "text": "执行中", "busy": true])
+        panel.startDictation()
+        speech.feed(3, 4)
+        speech.feed(12)
+        panel.receive(["type": "status", "id": "3", "text": "执行完成", "busy": false])
+        time = 6
+        panel.refreshListening()
+        precondition(panel.reply == "执行完成" && panel.dictating)
+        speech.phrases[0].report(.transcript("改为明天", final: true))
+        speech.phrases[0].report(.transcript("重复", final: true))
+        precondition(events.count == 2 && events.last?["text"] == "改为明天")
+        panel.receive(["type": "speech", "id": "3", "accepted": false, "utterance": events.last!["utterance"]!])
+        panel.refreshListening()
+        precondition(!panel.dictating && events.last?["action"] == "end_listening")
+    }
+
+    @MainActor private static func checkModeSwitching() {
+        let microphone = Microphone { _ in fatalError("Switching must not request microphone access") }
+        var events = [[String: Any]]()
+        let panel = PanelState(microphone: microphone, realtime: false) { events.append($0) }
+        panel.editDraft("普通草稿")
+        panel.automatic = false
+        panel.switchMode(realtime: true)
+        panel.switchMode(realtime: true)
+        panel.submit()
+        precondition(!panel.realtime && events.count == 1 && !panel.canSwitch)
+        let first = events[0]["request"] as! String
+        panel.receive(["type": "mode", "request": "old", "mode": "realtime", "generation": "old"])
+        precondition(!panel.realtime && !panel.canSwitch)
+        panel.receive(["type": "mode", "request": first, "mode": "normal", "text": "请检查配置"])
+        precondition(!panel.realtime && panel.canSwitch && panel.draft == "普通草稿" && panel.notice.contains("配置"))
+        panel.switchMode(realtime: true)
+        let second = events[1]["request"] as! String
+        panel.receive([
+            "type": "mode", "request": second, "mode": "realtime", "generation": "A", "configured": true,
+            "restricted": true, "text": "仅观察"
+        ])
+        precondition(panel.realtime && panel.automatic && panel.draft.isEmpty && panel.restricted)
+        panel.execute = true
+        panel.globalInput = true
+        panel.editDraft("核对页面")
+        panel.submit()
+        let task = events[2]
+        precondition(task["generation"] as? String == "A" && task["execute"] as? Bool == false)
+        precondition(task["globalInput"] as? Bool == false && task["continuous"] as? Bool == false)
+        panel.switchMode(realtime: false)
+        precondition(events.count == 3 && !panel.canSwitch)
+        panel.receive(["type": "done", "generation": "A", "id": task["id"]!, "text": "已核对"])
+        panel.editDraft("实时草稿")
+        panel.target = SharedWindow(app: "Calendar", title: "日历")
+        panel.switchMode(realtime: false)
+        panel.receive([
+            "type": "mode", "request": events.last!["request"]!, "mode": "normal", "generation": "B", "text": "仅限原窗口"
+        ])
+        precondition(!panel.realtime && !panel.automatic && panel.draft == "普通草稿" && panel.reply.contains("原窗口"))
+        panel.receive(["type": "status", "text": "过期", "busy": true])
+        precondition(!panel.busy && !panel.execute && !panel.globalInput && panel.target == nil)
+        panel.switchMode(realtime: true)
+        panel.receive([
+            "type": "mode", "request": events.last!["request"]!, "mode": "realtime", "generation": "C",
+            "configured": true
+        ])
+        panel.receive(["type": "config", "generation": "A", "configured": false])
+        precondition(panel.canStart && panel.draft == "实时草稿" && panel.target == nil)
     }
 
     @MainActor private static func checkListeningDuringExecution() {
@@ -169,9 +316,7 @@ import Speech
     @MainActor private static func checkContinuousVoice() {
         let speech = StubDictation()
         var events = [[String: String]]()
-        let panel = PanelState(dictation: speech) {
-            events.append($0)
-        }
+        let panel = PanelState(dictation: speech) { events.append($0) }
         panel.startDictation()
         let receive = speech.callbacks[0]
         receive(.ready)
@@ -179,27 +324,27 @@ import Speech
         precondition(events.isEmpty)
         receive(.transcript("打开计算器", final: true))
         precondition(events == [["type": "text", "text": "打开计算器"]], "Speak and pause should send once")
-        panel.receive(["type": "status", "text": "正在打开", "busy": true])
+        panel.receive(["type": "status", "text": "正在打开", "busy": true, "id": "1"])
         precondition(panel.dictating && panel.phase == .listening && panel.draft.isEmpty)
         precondition(speech.cancelled == 0 && speech.callbacks.count == 1)
         receive(.transcript("改", final: false))
         receive(.transcript("改成", final: false))
-        precondition(events.count == 2 && events.last == ["type": "stop"])
-        panel.receive(["type": "status", "text": "已停", "busy": false])
+        precondition(events.count == 1)
+        panel.receive(["type": "status", "text": "已打开", "busy": false, "id": "1"])
         receive(.transcript("改成日历", final: true))
-        precondition(events.count == 3 && events.last == ["type": "text", "text": "改成日历"])
+        precondition(events.count == 2 && events.last?["type"] == "speech" && events.last?["text"] == "改成日历")
+        precondition(events.last?["id"] == "1" && events.last?["pcm"] == nil)
+        panel.receive(["type": "speech", "accepted": true, "utterance": events.last!["utterance"]!, "id": "1"])
         precondition(panel.phase == .listening && panel.draft.isEmpty)
         panel.cancel()
         receive(.transcript("取消后", final: true))
-        precondition(events.count == 4 && events.last == ["type": "stop"] && !panel.dictating)
+        precondition(events.count == 3 && events.last == ["type": "stop"] && !panel.dictating)
     }
 
     @MainActor private static func checkAudioBoundaries() {
         let speech = SimulatedSpeech()
         var events = [[String: String]]()
-        let panel = PanelState(dictation: speech) {
-            events.append($0)
-        }
+        let panel = PanelState(dictation: speech) { events.append($0) }
         panel.startDictation()
         speech.feed(719)
         precondition(speech.phrases.isEmpty && events.isEmpty && panel.dictating)
@@ -230,9 +375,12 @@ import Speech
         third.report(.transcript("改用日历", final: false))
         panel.finishDictation(sendText: true)
         third.report(.transcript("改用日历", final: true))
-        precondition(events.suffix(2) == [["type": "stop"], ["type": "text", "text": "改用日历"]])
+        precondition(events.count == 1)
+        panel.receive(["type": "status", "id": "1", "text": "已接收", "busy": true])
+        precondition(events.last?["type"] == "speech" && events.last?["text"] == "改用日历")
+        panel.receive(["type": "speech", "accepted": true, "utterance": events.last!["utterance"]!, "id": "1"])
         speech.feed(610)
-        precondition(events.count == 3 && panel.dictating && speech.phrases.count == 3)
+        precondition(events.count == 2 && panel.dictating && speech.phrases.count == 3)
         speech.feed(2, 5)
         speech.feed(12)
         panel.finishDictation(sendText: false)
@@ -254,9 +402,7 @@ import Speech
     @MainActor private static func checkEarlyFinalAndTimeout() {
         let speech = SimulatedSpeech()
         var events = [[String: String]]()
-        let panel = PanelState(dictation: speech) {
-            events.append($0)
-        }
+        let panel = PanelState(dictation: speech) { events.append($0) }
         panel.editDraft("请")
         panel.startDictation()
         speech.feed(4, 1)
