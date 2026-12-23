@@ -65,6 +65,17 @@ class WindowsWindowSource(PreparedWindowSource):
         # tree here would collect owned popups twice and confuse their pixel maps.
         return False
 
+    @classmethod
+    def input_member(cls, directory, item):
+        # The caller already proved that the tree or window image belongs
+        # to this exact member. Its HWND does not depend on UIA availability.
+        if directory.get("focusedWindow") is not None:
+            return super().input_member(directory, item)
+        return (
+            item["nativeWindow"] and directory.get("rootDiscoveryComplete") is True and not directory["stopReasons"]
+            and len(directory["surfaces"]) == 1
+        )
+
     @staticmethod
     def use_unselected_members(ui, request):
         return (

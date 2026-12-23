@@ -24,6 +24,11 @@ namespace ComputerUse.Windows
         INativeWindowKeyboardReceiver PrepareReceiver(string kind, bool messageLoopKey, Request request, KeyboardPreparation trace);
     }
 
+    internal interface INativeMenuAccelerator
+    {
+        Action PrepareAccelerator(NativeInputContract contract, string chord, Request request, KeyboardPreparation trace);
+    }
+
     // A host can acknowledge a focus notification without restoring its
     // editor. Keep separate receipts for the original notification and
     // any subsequent activation, including a lost reply to the latter.
@@ -34,6 +39,7 @@ namespace ComputerUse.Windows
         readonly List<string> preparation;
         internal readonly List<object> Effects = new List<object>();
         internal Dictionary<string, object> FocusReturn;
+        internal Action CloseFlyout;
         Dictionary<string, object> last;
 
         internal KeyboardPreparation(NativeWriteOperation op, Request request, List<string> preparation)
@@ -47,7 +53,28 @@ namespace ComputerUse.Windows
 
         internal void CheckOwnership() { op.CheckOwnership(); }
 
-        internal void Include(Dictionary<string, object> result)
+        internal Action PrepareCommand(INativeMenuAccelerator provider, NativeInputContract contract)
+        {
+            if (provider == null || !contract.AppMessageLoopKey || contract.WindowCommand != null ||
+                !NativeWriteOperation.Same(op.Original, contract.Target)) return null;
+            var key = Wire.Str(Wire.Object(op.Intent["parameters"]), "key");
+            var invoke = provider.PrepareAccelerator(contract, key, request, this);
+            if (invoke == null) ReleaseFlyout();
+            return invoke;
+        }
+
+        // Release our menu before trying another header or the original
+        // keyboard receiver. A failed cleanup must not be attempted twice.
+        internal void ReleaseFlyout()
+        {
+            var close = CloseFlyout;
+            if (close == null) return;
+            CloseFlyout = null;
+            try { close(); }
+            catch (Exception) { op.Cleanup = "unknown"; throw; }
+        }
+
+        internal void Finish(Dictionary<string, object> result)
         {
             if (Effects.Count == 0) return;
             object raw;
@@ -55,11 +82,17 @@ namespace ComputerUse.Windows
             {
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", Effects,
                     "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
-                return;
             }
-            var impact = Wire.Object(raw);
-            Effects.AddRange(Wire.Array(impact["effects"]));
-            impact["effects"] = Effects;
+            else
+            {
+                var impact = Wire.Object(raw);
+                Effects.AddRange(Wire.Array(impact["effects"]));
+                impact["effects"] = Effects;
+            }
+            // An accepted menu command owns any subsequent UI changes.
+            if (CloseFlyout == null || Equals(result["dispatch"], "dispatched")) return;
+            try { CloseFlyout(); }
+            catch (Exception) { op.Cleanup = "unknown"; }
         }
 
         internal void Enter(string mechanism, bool cleanup = false)
@@ -74,6 +107,18 @@ namespace ComputerUse.Windows
                             "mechanism", mechanism, "state", "possible");
             if (cleanup) FocusReturn = last;
             else Effects.Add(last);
+        }
+
+        internal void Menu(bool expand)
+        {
+            if (expand) request.Check();
+            op.CheckOwnership();
+            request.Effect = true;
+            if (expand && !preparation.Contains("menu accelerator")) preparation.Add("menu accelerator");
+            last = Wire.Obj("stage", expand ? "preparation" : "cleanup", "device", "element",
+                            "transport", "accessibility", "mechanism", expand ? "ExpandCollapse.Expand" : "ExpandCollapse.Collapse",
+                            "state", "possible");
+            Effects.Add(last);
         }
 
         internal void Acknowledge(bool repositioned = false)

@@ -383,10 +383,10 @@ namespace ComputerUse.Windows
 
         internal static void Execute(NativeWriteOperation op, NativeInputContract contract, Request r,
                                      Dictionary<string, object> result, List<string> preparation,
-                                     NativePaste.Directed paste = null)
+                                     NativePaste.Directed paste = null, Action accelerator = null)
         {
             var receiver = contract.WindowKeyboard;
-            Action invoke = null;
+            Action invoke = accelerator;
             if (contract.WindowCommand != null)
             {
                 // Only the read-only lookup may fall through. Once Invoke

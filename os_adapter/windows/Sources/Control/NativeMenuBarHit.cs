@@ -11,6 +11,33 @@ namespace ComputerUse.Windows
     // menu bar can reconcile them. Never rebind either observed element.
     internal static class NativeMenuBarHit
     {
+        // A XAML menu header can expose its template button in the raw
+        // view. Invoke on that decoration returns without opening the menu.
+        // Do not redirect independent children, arrow buttons or USER menus.
+        internal static Action ContentExpansion(UiaElement button, string label, Request r)
+        {
+            r.Check();
+            if (button.Accessible != null || String.IsNullOrEmpty(label) ||
+                button.Native.CurrentIsControlElement != 0 || button.Native.CurrentIsKeyboardFocusable != 0 ||
+                button.Native.CurrentFrameworkId != "XAML" || button.Native.CurrentNativeWindowHandle != IntPtr.Zero)
+                return null;
+            var owner = UiaClient.Parent(button);
+            if (owner == null || owner.Native.CurrentControlType != ControlType.MenuItem.Id ||
+                owner.Native.CurrentFrameworkId != "XAML" || owner.Native.CurrentIsEnabled == 0 ||
+                owner.Native.CurrentName != label) return null;
+            var bounds = button.Native.CurrentBoundingRectangle;
+            if (bounds.right <= bounds.left || bounds.bottom <= bounds.top ||
+                !bounds.Equals(owner.Native.CurrentBoundingRectangle)) return null;
+            var bar = UiaClient.Parent(owner);
+            if (bar == null || bar.Native.CurrentControlType != ControlType.MenuBar.Id) return null;
+            object raw;
+            if (!owner.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out raw)) return null;
+            var expand = (NativeUIA.IUIAutomationExpandCollapsePattern)raw;
+            r.Check();
+            if ((ExpandCollapseState)expand.CurrentExpandCollapseState != ExpandCollapseState.Collapsed) return null;
+            return () => expand.Expand();
+        }
+
         internal const string Unavailable =
             "The native menu proxy can use desktop keys. No menu input was sent. A global click requires an explicit Computer call.";
 
