@@ -56,7 +56,7 @@ struct PanelView: View {
     }
 
     private var phaseLabel: String {
-        if state.switching != nil { return "正在切换模式" }
+        if state.switching != nil { return "正在" + state.switchTitle }
         if let left = state.remaining {
             if state.hearingFollowup { return "正在听追问" }
             return left > 0 ? "可继续提问 · \(left) 秒" : "正在处理语音"
@@ -102,24 +102,41 @@ struct PanelView: View {
     }
 
     private var modeMenu: some View {
-        Menu {
-            if state.canSwitch {
+        let current = state.currentModel
+        let mode = state.realtime ? "实时模式" : "普通模式"
+        // The macOS borderless menu collapses the two-line model label and ignores its maximum width.
+        return Menu {
+            if !state.canSwitch {
+                Text(state.modeHint)
+            } else if let current {
+                Picker("当前模型", selection: Binding(get: { current.id }, set: state.switchModel)) {
+                    ForEach(state.models) { model in Text(verbatim: "\(model.label) · \(model.modeTitle)").tag(model.id)
+                    }
+                }.pickerStyle(.inline).labelsHidden()
+            } else {
                 Picker("当前模式", selection: Binding(get: { state.realtime }, set: { state.switchMode(realtime: $0) })) {
                     Text("普通模式 · 本机听写").tag(false)
                     Text("实时模式 · 上传语音").tag(true)
                 }.pickerStyle(.inline).labelsHidden()
-            } else {
-                Text(state.modeHint)
             }
         } label: {
             HStack(spacing: 5) {
-                Text(state.realtime ? "实时模式" : "普通模式")
+                if let current {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: current.label).lineLimit(1).truncationMode(.middle)
+                        Text(mode).font(.system(size: 10)).foregroundStyle(muted)
+                    }.frame(
+                        minWidth: 64, maxWidth: state.canManageResult && !state.question.isEmpty ? 94 : 120,
+                        alignment: .leading)
+                } else {
+                    Text(mode)
+                }
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
             }.font(.system(size: 12, weight: .semibold)).foregroundStyle(accent).padding(.horizontal, 10).frame(
-                height: 28
+                height: current == nil ? 28 : 36
             ).background(accent.opacity(0.12), in: Capsule())
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(state.modeHint).accessibilityLabel(
-            state.realtime ? "实时模式，切换模式" : "普通模式，切换模式")
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help(state.modeHint)
+            .accessibilityLabel([current?.label, mode, state.switchTitle].compactMap { $0 }.joined(separator: "，"))
     }
 
     private func icon(_ name: String) -> some View {
@@ -367,17 +384,30 @@ struct PanelView: View {
 
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("实时模型").font(.headline)
+                if let current = state.currentModel {
+                    Text(verbatim: current.label).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                if !state.realtimeProfile.isEmpty && state.realtimeProfile != state.currentModel?.label {
+                    Text(verbatim: state.realtimeProfile).fixedSize(horizontal: false, vertical: true).textSelection(
+                        .enabled)
+                }
+                if !state.configured {
+                    Text(verbatim: state.configError.isEmpty ? "请检查实时模型配置，然后重新启动。" : state.configError).fixedSize(
+                        horizontal: false, vertical: true
+                    ).textSelection(.enabled)
+                }
+            }
+            Divider()
             Text("语音和桌面操作").font(.headline)
             Toggle("停顿后自动发送本句", isOn: $state.automatic)
             Toggle("允许全局键鼠输入", isOn: $state.globalInput).disabled(!state.execute)
             Text("全局输入作用于当前焦点。共享窗口只限制采样范围。")
             Divider()
             Text(
-                "开麦后持续监听，任务结束后再听 5 秒。检测到讲话后发送原始语音（含最近最多 3 秒的缓存）给百炼。后续语句会自动追加，包括旁人讲话。文字、所选画面和工具结果也会发给模型，可能额外计费。立即停止请按 Esc 或点击停止。"
+                "开麦后持续监听，任务结束后再听 5 秒。检测到讲话后，原始语音（含最近最多 3 秒的缓存）会发给当前实时模型。后续语句会自动追加，包括旁人讲话。文字、所选画面和工具结果也会发给该模型，可能额外计费。立即停止请按 Esc 或点击停止。"
             )
-            if !state.configured {
-                Text("请设置 DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE_ID，然后重新启动。").textSelection(.enabled)
-            }
         }.toggleStyle(.switch).controlSize(.small).disabled(state.busy).frame(width: 274, alignment: .leading).padding(
             18)
     }

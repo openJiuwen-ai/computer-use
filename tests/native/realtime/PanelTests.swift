@@ -70,7 +70,11 @@ import Foundation
         panel.editDraft("观察窗口")
         panel.start(voice: false)
         precondition(events.isEmpty)
-        panel.receive(["type": "config", "configured": true])
+        panel.receive(["type": "config", "configured": false, "configError": "请设置测试服务的密钥。"])
+        precondition(!panel.canStart && panel.configError == "请设置测试服务的密钥。")
+        panel.receive(["type": "config", "configured": true, "profile": "OpenAI · gpt-realtime"])
+        precondition(panel.realtimeProfile == "OpenAI · gpt-realtime" && panel.configError.isEmpty)
+        precondition(panel.modeHint.contains("OpenAI · gpt-realtime"), "The selected model should be identifiable")
         let longTask = String(repeating: "文", count: 90000)
         panel.editDraft(longTask)
         panel.start(voice: false)
@@ -79,6 +83,7 @@ import Foundation
         panel.start(voice: false)
         panel.start(voice: true)
         precondition(events.count == 1 && events[0]["execute"] as? Bool == false)
+        precondition(events[0]["profile"] == nil && events[0]["configError"] == nil)
         let first = events[0]["id"] as! String
         panel.receive(["type": "ready", "id": first])
         panel.receive(["type": "text", "id": first, "text": "测试"])
@@ -396,7 +401,13 @@ import Foundation
                 detector.emit = callback
                 return detector
             }
-            panel.receive(["type": "config", "configured": true])
+            panel.receive([
+                "type": "config", "configured": true, "modelId": "m1",
+                "models": [
+                    ["id": "m1", "mode": "realtime", "label": "实时一"], ["id": "m2", "mode": "realtime", "label": "实时二"]
+                ]
+            ])
+            precondition(panel.currentModel?.id == "m1" && panel.modeHint.contains("实时一"))
             panel.editDraft("看一下日历")
             panel.submit()
             let id = events[0]["id"] as! String
@@ -404,6 +415,8 @@ import Foundation
             panel.toggleMonitor()
             panel.receive(["type": "result", "id": id, "text": "已打开"])
             precondition(panel.reply == "已打开" && panel.remaining == 5 && panel.monitor == .armed)
+            panel.switchModel("m2")
+            precondition(!panel.canSwitch && events.count == 2 && panel.currentModel?.id == "m1")
             mic.capturedAt = start
             time = 5.1
             mic.feed(7)

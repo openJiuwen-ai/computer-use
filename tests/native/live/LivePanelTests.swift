@@ -55,6 +55,7 @@ import Speech
         checkFollowupClock()
         checkEarlySpeech()
         checkModeSwitching()
+        checkModelSwitching()
         await checkSpeechPermission()
         checkListeningDuringExecution()
         checkContinuousVoice()
@@ -312,6 +313,82 @@ import Speech
         precondition(!panel.dictating && events.last?["action"] == "end_listening")
     }
 
+    @MainActor private static func checkModelSwitching() {
+        let microphone = Microphone { _ in fatalError("Switching models must not request microphone access") }
+        var events = [[String: Any]]()
+        let panel = PanelState(microphone: microphone, realtime: false) { events.append($0) }
+        let models = [
+            ["id": "a", "label": "普通一", "mode": "normal"], ["id": "b", "label": "普通二", "mode": "normal"],
+            ["id": "c", "label": "实时一", "mode": "realtime"], ["id": "d", "label": "实时二", "mode": "realtime"]
+        ]
+        panel.receive(["type": "status", "busy": false, "text": "就绪", "models": models, "modelId": "a"])
+        precondition(panel.modeHint.contains("普通一"), "The selected model name must come from the backend")
+        precondition(panel.models.map(\.id) == ["a", "b", "c", "d"])
+        panel.editDraft("草稿一")
+        panel.automatic = false
+        panel.switchModel("a")
+        panel.switchModel("missing")
+        panel.switchMode(realtime: true)
+        precondition(events.isEmpty)
+
+        func confirm(_ id: String, _ mode: String, _ generation: String) {
+            let event = events.last!
+            precondition(event["action"] as? String == "switch_model" && event["modelId"] as? String == id)
+            panel.receive([
+                "type": "mode", "request": event["request"]!, "mode": mode, "modelId": id, "generation": generation,
+                "configured": true
+            ])
+            precondition(panel.canSwitch && panel.currentModel?.id == id && panel.realtime == (mode == "realtime"))
+        }
+
+        panel.switchModel("b")
+        panel.switchModel("d")
+        panel.submit()
+        panel.receive(["type": "mode", "request": "old", "mode": "normal", "modelId": "b", "generation": "old"])
+        precondition(events.count == 1 && panel.currentModel?.id == "a" && panel.draft == "草稿一")
+        confirm("b", "normal", "B")
+        precondition(panel.draft.isEmpty && panel.automatic && panel.reply.isEmpty)
+        panel.receive(["type": "status", "busy": true, "text": "过期"])
+        precondition(!panel.busy && panel.reply.isEmpty)
+        panel.editDraft("草稿二")
+        panel.switchModel("a")
+        precondition(events.last?["generation"] as? String == "B")
+        confirm("a", "normal", "A")
+        precondition(panel.draft == "草稿一" && !panel.automatic)
+        panel.switchModel("c")
+        confirm("c", "realtime", "C")
+        precondition(panel.draft.isEmpty && panel.automatic)
+
+        panel.editDraft("实时草稿")
+        panel.execute = true
+        panel.globalInput = true
+        panel.target = SharedWindow(app: "Calendar", title: "日历")
+        panel.switchModel("d")
+        panel.receive([
+            "type": "mode", "request": events.last!["request"]!, "mode": "realtime", "modelId": "c", "generation": "C",
+            "text": "目标模型不可用"
+        ])
+        precondition(panel.canStart && panel.currentModel?.id == "c" && panel.notice == "目标模型不可用")
+        precondition(panel.target != nil && panel.globalInput && panel.execute && panel.draft == "实时草稿")
+        panel.switchModel("d")
+        confirm("d", "realtime", "D")
+        precondition(panel.draft.isEmpty && !panel.execute && !panel.globalInput && panel.target == nil)
+        panel.receive(["type": "config", "generation": "C", "configured": false, "modelId": "c"])
+        precondition(panel.canStart && panel.currentModel?.id == "d")
+        panel.editDraft("当前任务")
+        panel.submit()
+        let task = events.last!
+        panel.switchModel("c")
+        precondition(events.last?["id"] as? String == task["id"] as? String && !panel.canSwitch)
+        panel.receive(["type": "done", "generation": "D", "id": task["id"]!, "text": "已完成"])
+        panel.switchModel("c")
+        confirm("c", "realtime", "C2")
+        precondition(panel.draft == "实时草稿" && !panel.execute && panel.target == nil)
+        panel.switchModel("b")
+        confirm("b", "normal", "B2")
+        precondition(panel.draft == "草稿二" && panel.reply.isEmpty)
+    }
+
     @MainActor private static func checkModeSwitching() {
         let microphone = Microphone { _ in fatalError("Switching must not request microphone access") }
         var events = [[String: Any]]()
@@ -331,9 +408,10 @@ import Speech
         let second = events[1]["request"] as! String
         panel.receive([
             "type": "mode", "request": second, "mode": "realtime", "generation": "A", "configured": true,
-            "restricted": true, "text": "仅观察"
+            "restricted": true, "text": "仅观察", "profile": "服务 A · 模型一"
         ])
         precondition(panel.realtime && panel.automatic && panel.draft.isEmpty && panel.restricted)
+        precondition(panel.realtimeProfile == "服务 A · 模型一")
         panel.execute = true
         panel.globalInput = true
         panel.editDraft("核对页面")
@@ -351,15 +429,21 @@ import Speech
             "type": "mode", "request": events.last!["request"]!, "mode": "normal", "generation": "B", "text": "仅限原窗口"
         ])
         precondition(!panel.realtime && !panel.automatic && panel.draft == "普通草稿" && panel.reply.contains("原窗口"))
+        precondition(panel.realtimeProfile.isEmpty && panel.configError.isEmpty)
         panel.receive(["type": "status", "text": "过期", "busy": true])
         precondition(!panel.busy && !panel.execute && !panel.globalInput && panel.target == nil)
         panel.switchMode(realtime: true)
         panel.receive([
             "type": "mode", "request": events.last!["request"]!, "mode": "realtime", "generation": "C",
-            "configured": true
+            "configured": true, "profile": "服务 B · 模型二"
         ])
-        panel.receive(["type": "config", "generation": "A", "configured": false])
+        panel.receive(["type": "config", "generation": "A", "configured": false, "configError": "过期"])
         precondition(panel.canStart && panel.draft == "实时草稿" && panel.target == nil)
+        precondition(panel.realtimeProfile == "服务 B · 模型二" && panel.configError.isEmpty)
+        panel.switchMode(realtime: false)
+        panel.receive(["type": "mode", "request": events.last!["request"]!, "mode": "realtime", "text": "普通模式配置错误"])
+        precondition(panel.realtime && panel.canStart && panel.notice == "普通模式配置错误")
+        precondition(panel.realtimeProfile == "服务 B · 模型二")
     }
 
     @MainActor private static func checkListeningDuringExecution() {

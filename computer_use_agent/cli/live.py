@@ -22,7 +22,8 @@ from uuid import uuid4
 
 from computer_use_native_tools.console import report
 
-from computer_use_agent.cli.config import build, load
+from computer_use_agent.cli.config import build, load, read
+from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_build import panel_executable
 from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 
@@ -145,14 +146,17 @@ async def _panel_channel(*, realtime=False):
             raise RuntimeError("悬浮窗已退出")
 
 
+def _from_realtime(settings):
+    # A realtime launch did not authorize a custom MCP server or global input.
+    return dict(settings, allow_global_input=False, input_mode="default", mcp=None)
+
+
 @asynccontextmanager
 async def _ordinary(settings, send):
     from computer_use_agent import create_agent
 
     if settings is None:
-        # A realtime launch did not authorize global keyboard/mouse input or a custom MCP server.
-        settings = settings_for(argparse.Namespace(config=None))
-        settings.update(allow_global_input=False, input_mode="default", mcp=None)
+        settings = _from_realtime(settings_for(argparse.Namespace(config=None)))
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
     async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
 
@@ -175,46 +179,17 @@ def _send(write, generation, event):
     write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
 
-def _realtime_error():
-    # Validate without opening a socket or requesting microphone or screen access.
-    try:
-        from websockets.asyncio.client import connect  # noqa: F401
-
-        from computer_use_agent.realtime import DashScopeRealtime
-
-        DashScopeRealtime(
-            workspace_id=os.getenv("DASHSCOPE_WORKSPACE_ID", ""),
-            api_key=os.getenv("DASHSCOPE_API_KEY", ""),
-        )
-    except ImportError:
-        return "缺少实时组件，请安装 realtime 后重试。"
-    except ValueError:
-        return "请检查百炼 API Key 和业务空间 ID。"
-    return ""
-
-
-async def _open_mode(stack, mode, normal, send):
-    if mode == "normal":
-        return await stack.enter_async_context(normal(send))
-    from .realtime_ui import Stream
-
-    bridge = Stream(send)
-    stack.push_async_callback(bridge.close)
-    return bridge
-
-
-async def _switch(event, active, normal, write):
-    mode = event.get("mode")
+async def _switch(key, active, open_model, write):
     if active.busy:
         return None, "请等待当前任务和语音处理结束。"
-    if mode == "realtime":
-        error = _realtime_error()
-        if error:
-            return None, error
     generation = uuid4().hex
     async with AsyncExitStack() as stack:
         try:
-            ready = await _open_mode(stack, mode, normal, partial(_send, write, generation))
+            ready = await open_model(stack, key, partial(_send, write, generation))
+            if getattr(ready, "config_error", None):
+                return None, ready.config_error
+        except SelectionError as error:
+            return None, str(error)
         except ImportError:
             return None, "缺少模型或桌面依赖，请检查 agent 和 realtime 组件。"
         except Exception:  # noqa: BLE001 - configuration errors can contain provider secrets
@@ -229,34 +204,60 @@ async def _media_command(active, event, restricted):
         await active.receive(event)
 
 
-async def serve(reader, write, *, normal=None, restricted=False):
-    """Own a single command reader. Each mode keeps its existing task and cancellation logic."""
-    mode = "normal" if normal else "realtime"
-    normal = normal or partial(_ordinary, None)
+async def serve(reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None):
+    """One command reader. Only a successful selection replaces the current Session or Stream."""
+    if catalog:
+        modes = {key: catalog.mode(key) for key in catalog.entries}
+        selected = catalog.select(selected)
+    else:
+        modes = {"normal": "normal", "realtime": "realtime"}
+        selected = "normal" if normal else "realtime"
+        normal = normal or partial(_ordinary, None)
+
+    async def open_model(stack, key, send):
+        if modes[key] == "normal":
+            context = normal(send, key) if catalog else normal(send)
+            return await stack.enter_async_context(context)
+        from .realtime_ui import Stream
+
+        entry = catalog.realtime(key) if catalog else None
+        bridge = Stream.prepare(send, realtime_config, entry=entry)
+        stack.push_async_callback(bridge.close)
+        return bridge
+
+    mode = modes[selected]
     generation = None
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
-        active = await _open_mode(stack, mode, normal, send)
-        configured = mode == "normal" or not _realtime_error()
+        active = await open_model(stack, selected, send)
+        configured = mode == "normal" or not active.config_error
+        fields = catalog.panel(selected) if catalog else {}
         if mode == "normal":
             hint = "请输入或听写指令"
-            send({"type": "status", "busy": False, "text": hint})
+            send({"type": "status", "busy": False, "text": hint, **fields})
         else:
-            send({"type": "config", "configured": configured})
+            send({"type": "config", "configured": configured, **active.configuration, **fields})
         async for event in _commands(reader):
             if event.get("generation") != generation:
                 continue
-            if event.get("action") == "switch_mode":
-                if event.get("mode") not in ("normal", "realtime") or event["mode"] == mode:
-                    continue
-                ready, reason = await _switch(event, active, normal, write)
+            if event.get("action") in ("switch_model", "switch_mode"):
+                # The legacy mode menu can still be visible before the first model list arrives.
+                # Always acknowledge its request so that the panel can leave the pending state.
+                expected = "switch_model" if catalog else "switch_mode"
+                key = event.get("modelId" if catalog else "mode") if event["action"] == expected else None
+                if not isinstance(key, str) or key not in modes or key == selected:
+                    ready, reason = None, "请选择列表中的其他模型。"
+                else:
+                    ready, reason = await _switch(key, active, open_model, write)
                 if ready:
                     previous = stack
                     active, generation, stack = ready
                     await previous.aclose()
-                    mode, configured = event["mode"], True
+                    selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
+                    if catalog:
+                        fields = catalog.panel(selected)
                 send(
                     {
                         "type": "mode",
@@ -265,6 +266,8 @@ async def serve(reader, write, *, normal=None, restricted=False):
                         "configured": configured,
                         "restricted": restricted,
                         "text": reason or _scope_hint(active, mode, restricted),
+                        **(active.configuration if mode == "realtime" else {}),
+                        **fields,
                     }
                 )
             elif mode == "normal":
@@ -289,30 +292,75 @@ def _scope_hint(active, mode, restricted):
 
 
 async def launch(args, settings):
-    normal = partial(_ordinary, settings)
+    catalog = getattr(args, "catalog", None)
+    selected = getattr(args, "model_id", None)
+    realtime = bool(catalog and catalog.mode(selected) == "realtime")
+
+    def normal(send, key=None):
+        if not catalog:
+            return _ordinary(settings, send)
+        value = catalog.ordinary(key)
+        value.setdefault("continuous_observation", True)
+        return _ordinary(_from_realtime(value) if realtime else value, send)
+
     if args.text is not None:
-        async with normal(lambda _: None) as session:
+        async with normal(lambda _: None, selected) as session:
             return await session.run(args.text.strip())
-    async with _panel_channel() as (reader, write):
-        await serve(reader, write, normal=normal)
+    async with _panel_channel(realtime=realtime) as (reader, write):
+        await serve(
+            reader,
+            write,
+            normal=normal,
+            realtime_config=getattr(args, "realtime_config", None),
+            catalog=catalog,
+            selected=selected,
+        )
     return None
 
 
-async def _serve_media():
+async def _serve_media(realtime_config=None):
     async with _panel_channel(realtime=True) as (reader, write):
-        await serve(reader, write)
+        await serve(reader, write, realtime_config=realtime_config)
 
 
-def _realtime_panel():
+def _realtime_panel(realtime_config):
     try:
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            asyncio.run(_serve_media())
+            asyncio.run(_serve_media(realtime_config))
     except KeyboardInterrupt:
         return 130
     except (ImportError, OSError, RuntimeError):
         report("实时悬浮窗启动失败，请检查 macOS 工具链以及 realtime 和 agent 组件。", stream=sys.stderr)
         return 1
     return 0
+
+
+def _select_model(args):
+    if args.realtime and args.text is not None:
+        raise SelectionError("单次实时任务请用 computer-use-realtime。")
+    old_path = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
+    if args.realtime and old_path and not any((args.config, args.model_id)):
+        return None
+    try:
+        catalog = ModelCatalog.parse(read(args.config))
+    except FileNotFoundError:
+        raise SelectionError("找不到指定的模型配置文件。") from None
+    if not catalog:
+        if args.model_id is not None:
+            raise SelectionError("--model-id 需要配置 models。")
+        if args.realtime and args.config is not None:
+            raise SelectionError("旧版实时配置请使用 --realtime-config。")
+        return None
+    if args.realtime_config is not None:
+        raise SelectionError("models 已指定模型，请移除 --realtime-config。")
+    required = None
+    if args.realtime:
+        required = "realtime"
+    elif args.text is not None:
+        required = "normal"
+    args.model_id = catalog.select(args.model_id, mode=required)
+    args.realtime = catalog.mode(args.model_id) == "realtime"
+    return catalog
 
 
 def main(argv=None):
@@ -323,24 +371,27 @@ def main(argv=None):
     parser.add_argument(
         "--realtime", action="store_true", help="实时音视频悬浮窗，录音时原始语音发送给模型，默认只观察"
     )
+    parser.add_argument("--realtime-config", type=Path, help="实时模式专用的模型配置 JSON，进入实时模式时读取")
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")
+    parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
     args = parser.parse_args(argv)
-    if args.realtime:
-        if args.text is not None or args.config is not None:
-            parser.error("实时悬浮窗不接受普通模式的 --config 或 --text。单次实时任务请用 computer-use-realtime。")
-        return _realtime_panel()
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
-        settings = settings_for(args)
+        args.catalog = _select_model(args)
+        if args.realtime and not args.catalog:
+            return _realtime_panel(args.realtime_config)
+        settings = None if args.catalog else settings_for(args)
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = asyncio.run(launch(args, settings))
         if result:
             report(result)
+    except SelectionError as exc:
+        parser.error(str(exc))
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:

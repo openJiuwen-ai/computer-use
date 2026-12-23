@@ -72,7 +72,7 @@ def sessions(monkeypatch):
         result.append(session)
         return session
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", connect)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", connect)
     return result
 
 
@@ -125,7 +125,7 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys, type
     assert stats["first_tool_ms"] >= 0 and stats["frame_ages_ms"][0] >= 0
     assert stats["input_tokens"] is None
     Session.push_frame.assert_awaited_once_with(b"jpeg")
-    expected_audio = [3200] if typed else [3200, 200]
+    expected_audio = [] if typed else [3200, 200]
     assert sessions[0].events == [*expected_audio, "commit", b"new", ("id",), "close"]
     result = {"content": "done", "success": True}
     if typed:
@@ -171,10 +171,10 @@ def test_task_requires_no_audio_file_or_microphone(monkeypatch, sessions, tmp_pa
     Image.new("RGB", (80, 60)).save(path)
     monkeypatch.setattr(wave, "open", MagicMock(side_effect=AssertionError))
     assert realtime.cli(["--task", "图中有什么？", "--instructions", "精简", "--image", str(path)]) == 0
-    assert "图中有什么？" in sessions[0].options["instructions"]
+    assert sessions[0].options["text"] == "图中有什么？"
     assert "精简" in sessions[0].options["instructions"]
     assert sessions[0].options["tools"] == ()
-    assert sessions[0].events == [3200, "JPEG", "commit", "close"]
+    assert sessions[0].events == ["JPEG", "commit", "close"]
 
 
 @pytest.mark.parametrize("argv", [[], ["--task", "  "], ["--task", "hello", "--audio", "-"]])

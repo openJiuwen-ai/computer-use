@@ -10,6 +10,8 @@ import pytest
 
 from computer_use_agent.cli import live
 
+pytestmark = pytest.mark.usefixtures("isolated_realtime")
+
 
 @pytest.mark.parametrize("argv", [[], ["--text", "打开腾讯会议"]])
 @pytest.mark.parametrize("allowed", [True, False])

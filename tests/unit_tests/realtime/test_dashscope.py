@@ -366,3 +366,19 @@ def test_reprompt_never_consumes_inflight_audio_or_bypasses_pending_tool(socket)
 
     asyncio.run(run())
     assert sum(msg["type"] == "session.update" for msg in sent(socket)) == 1
+
+
+def test_typed_input_uses_dashscope_instructions_and_audio_primer(socket):
+    socket.events.extend([ACK, DONE])
+
+    async def run():
+        async with client(instructions="Answer briefly", text="Question") as session:
+            await session.push_frame(image())
+            await session.commit()
+            await run_response(session, on_text=str)
+
+    asyncio.run(run())
+    requests = sent(socket)
+    assert requests[0]["session"]["instructions"] == "Answer briefly\nUser task (typed, no speech): Question"
+    assert b64decode(requests[1]["audio"]) == bytes(3200)
+    assert requests[2]["type"] == "input_image_buffer.append"

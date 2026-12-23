@@ -62,14 +62,14 @@ def test_execution_uses_one_agent_and_checks_the_readback(monkeypatch):
             assert json.loads(results["a"])["result"]["content"] == "Value: confirmed"
             events.append("receipt")
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", Server)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", Server)
     monkeypatch.setattr(ComputerUseAgent, "stream", stream)
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
     metrics = realtime.RealtimeMetrics()
     args = realtime.parse_args(["--task", "read", "--mode", "execute"])
     message = asyncio.run(realtime.run_turn(args, metrics))
     assert "confirmed" in message and metrics.input_tokens == 20
-    assert events == ["audio", "commit", "agent", ("computer_use", "read()"), "receipt", "close"]
+    assert events == ["commit", "agent", ("computer_use", "read()"), "receipt", "close"]
 
 
 @pytest.mark.parametrize("cancel_during_tool", [False, True])
@@ -123,6 +123,6 @@ def test_cancel_never_dispatches_a_late_call(monkeypatch, cancel_during_tool):
         assert stopped.is_set()
         assert calls == (["first"] if cancel_during_tool else [])
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", Server)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", Server)
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
     asyncio.run(run())

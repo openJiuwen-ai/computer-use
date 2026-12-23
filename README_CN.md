@@ -56,7 +56,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
 | macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#jiuwen-cua-悬浮窗macos-13) |
-| 文字任务与实时音视频输入 | **Qwen Omni Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
+| 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
 
@@ -155,7 +155,7 @@ uv run --no-sync jiuwen-cua
 
 首次启动会编译并签名悬浮窗。按系统提示为驱动授予辅助功能和屏幕录制权限，听写还需要麦克风和语音识别权限。离线听写不可用时仍可打字。
 
-**点击顶部标签切换模式。** 普通模式使用本机听写，`--realtime` 直接启动实时模式。空闲且关麦后可以切换。切换成功后新建会话，两种模式分别保留未发送的草稿。切换失败会保留原会话。
+**点顶部模型名即可切换。** 在 [统一配置示例](docs/examples/models.yaml) 中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。启动时可用 `--model-id voice` 临时选择模型。任务空闲且关麦后可直接切换，同一模式也可换模型。切换成功后新建会话，按模型保留草稿，清除窗口选择和实时操作授权。切换失败会保留原会话。
 
 **连续语音默认开启。** 点击麦克风后开始收音。普通模式在本机听写普通话，停顿约 1.2 秒后发送终稿。实时模式在本机检测到人声后，向选中的实时模型发送原始语音。
 
@@ -169,18 +169,20 @@ uv run --no-sync jiuwen-cua
 - Windows 和 Linux 用户可使用通用命令行 `computer-use-agent`。
 - 两个入口都可通过 `--config` 指定 `.yaml`、`.yml` 或 `.json` 文件。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
+- 单模型旧配置继续支持 `API_KEY` 等环境变量和原有的 `realtime.json`，仍可用顶部模式标签。新增多个模型时，将各自的连接配置放到 `models` 中，普通模型用 `api_key_env` 指定密钥变量名。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 仅用于本机回环服务。
+
 普通模式的原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
 
 #### 可选的实时音视频模式
 
-需要让模型直接理解语音时，设置同一业务空间的 `DASHSCOPE_WORKSPACE_ID` 和 `DASHSCOPE_API_KEY`。在上面同一个悬浮窗中启用实时模式，无需修改普通模式的配置。
+下面的示例可在 Qwen4、百炼 Qwen Omni 和 OpenAI Realtime 之间切换。百炼使用 `DASHSCOPE_API_KEY`，实时模型还需同一业务空间的 `DASHSCOPE_WORKSPACE_ID`。OpenAI 实时模型使用 `OPENAI_REALTIME_API_KEY`。仅需配置所选模型的凭据。
 
 ```sh
 uv sync --python 3.12 --no-dev --extra agent --extra realtime
-uv run --no-sync jiuwen-cua --realtime
+uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 
-默认只观察、未共享窗口。共享窗口后，任务期间会发送所选画面。启用桌面操作后，仍由 ComputerUseAgent 和 Harness 调度本地工具，窗口选择仅限制画面共享范围。
+切换到实时模型后，默认只观察、未共享窗口。共享窗口后，任务期间会发送所选画面。启用桌面操作后，仍由 ComputerUseAgent 和 Harness 调度本地工具，窗口选择仅限制画面共享范围。
 
 后续语音通过原任务的实时连接发送，可能产生模型费用。从实时入口切回普通模式时，使用内置 MCP，禁用全局键鼠输入。[实时模式配置和验证](docs/realtime.md)
 

@@ -10,6 +10,7 @@ from contextlib import suppress
 from ..realtime.control import PendingSpeech
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
+from .realtime_config import ProfileError, load_profile, profile_from_settings
 
 
 def catalogue(app):
@@ -26,7 +27,7 @@ def catalogue(app):
         return [name for name, n in counts.items() if name and name.strip() and n == 1]
 
 
-def options(request):
+def options(request, *, profile=None):
     argv = []
     kind = request["kind"]
     if kind == "text" and request["text"].strip():
@@ -44,11 +45,13 @@ def options(request):
         argv.extend(["--mode", "execute"])
         if request.get("globalInput") is True:
             argv.append("--allow-global-input")
-    return realtime.parse_args(argv)
+    return realtime.parse_args(argv, profile=profile)
 
 
 def failure(error):
     # Neither raw SDK exceptions nor provider diagnostics belong in the panel.
+    if isinstance(error, ProfileError):
+        return str(error)
     if isinstance(error, ImportError):
         if error.name == "python_socks" or "python-socks" in str(error):
             return "当前连接使用 SOCKS 代理，缺少 python-socks。请更新 realtime 组件后重启悬浮窗。"
@@ -63,21 +66,41 @@ def failure(error):
         return "没有收到音频，请检查麦克风。"
     if any(s in str(error).lower() for s in ("window", "screen recording", "accessibility")):
         return "无法继续读取窗口，请检查权限、标题和窗口大小，并重新选择。"
-    if isinstance(error, ValueError) and "DASHSCOPE_" in str(error):
-        return "请检查百炼 API Key 和业务空间 ID。"
-    return "会话未完成，请检查百炼配置、网络和本机权限。"
+    return "会话未完成，请检查实时模型配置、网络和本机权限。"
 
 
 class Stream:
     """One active turn. Wait for cancellation and cleanup before accepting the next request."""
 
-    def __init__(self, send):
+    def __init__(self, send, *, profile=None):
         self.send = send
+        self.profile = profile
+        self.config_error = ""
         self.job = None
         self.token = None
         self.queue = None
         self.metrics = None
         self.speech = None
+
+    @classmethod
+    def prepare(cls, send, path, *, entry=None):
+        # Resolve once per mode entry. Never redirect a live task if the file changes.
+        bridge = cls(send)
+        try:
+            from websockets.asyncio.client import connect  # noqa: F401
+
+            bridge.profile = profile_from_settings(entry) if entry is not None else load_profile(path)
+            bridge.profile.session()  # Constructor validation only. No microphone, desktop or socket.
+        except (ImportError, ProfileError) as error:
+            bridge.config_error = failure(error)
+        return bridge
+
+    @property
+    def configuration(self):
+        return {
+            "profile": self.profile.label if self.profile else "",
+            "configError": self.config_error,
+        }
 
     @property
     def busy(self):
@@ -101,7 +124,7 @@ class Stream:
 
     async def _run(self, request, queue):
         try:
-            args = options(request)
+            args = options(request, profile=self.profile)
             args.speech = self.speech
             final = await realtime.run_turn(
                 args,

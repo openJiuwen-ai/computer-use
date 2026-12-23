@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from computer_use_agent.cli import realtime, realtime_ui
+from computer_use_agent.cli import realtime_ui
 from computer_use_agent.realtime import FunctionCall, Response
 
 
@@ -90,7 +90,7 @@ def test_stop_phrase_only_appends_without_a_classification_request(monkeypatch):
         assert main.sent == [({}, (marker,))] and events[-1]["type"] == "done"
         assert panel.metrics.responses == 2
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", connect)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", connect)
 
     run(scenario)
 
@@ -138,7 +138,7 @@ def test_append_during_tool_waits_for_receipt_and_skips_stale_batch(monkeypatch)
         assert json.loads(outputs["first"])["result"]["content"] == "receipt"
 
     monkeypatch.setattr(ComputerUseToolkit, "call", tool)
-    monkeypatch.setattr(realtime, "DashScopeRealtime", lambda **kwargs: main)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", lambda **kwargs: main)
     run(scenario)
 
 
@@ -192,7 +192,7 @@ def test_follow_up_reuses_completed_turn_only_when_requested(monkeypatch, phase)
         assert panel.metrics.responses == (1 if phase == "silence" else 2)
 
     pytest.importorskip("openjiuwen")
-    monkeypatch.setattr(realtime, "DashScopeRealtime", lambda **kw: main)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", lambda **kw: main)
     run(scenario)
 
 
@@ -232,7 +232,7 @@ def test_observe_appends_in_order_and_ignores_stale_or_incomplete_phrases(monkey
         assert [e["utterance"] for e in events if e["type"] == "speech"] == ["x", "y"]
         assert main.sent == [({}, (b"ab", b"ab")), ({}, (b"cd",))]
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", connect)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", connect)
     run(scenario)
 
 
@@ -263,7 +263,7 @@ def test_rejected_phrases_never_dispatch_partial_audio(monkeypatch):
         await panel.job
         assert len(main.sent) == 4 and all(speech == (b"ab",) for _, speech in main.sent)
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", lambda **kw: main)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", lambda **kw: main)
     run(scenario)
 
 
@@ -316,7 +316,7 @@ def test_append_requires_its_own_state_evidence(monkeypatch, timing):
         assert "rejected" in main.sent[2][0]["end-2"]
 
     monkeypatch.setattr(ComputerUseToolkit, "call", read)
-    monkeypatch.setattr(realtime, "DashScopeRealtime", lambda **kw: main)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", lambda **kw: main)
     run(scenario)
 
 
@@ -354,5 +354,5 @@ def test_manual_cancel_preempts_queued_speech_and_joins_in_flight_cleanup(monkey
         assert events[-1]["type"] == "cancelled" and events[-1]["calls"] == 1
 
     monkeypatch.setattr(ComputerUseToolkit, "call", tool)
-    monkeypatch.setattr(realtime, "DashScopeRealtime", lambda **kw: main)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", lambda **kw: main)
     run(scenario)

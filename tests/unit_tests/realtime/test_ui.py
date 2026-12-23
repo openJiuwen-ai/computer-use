@@ -190,7 +190,9 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
         yield b'{"action":"start"}'
 
     asyncio.run(live.serve(incoming(), events.append))
-    assert [json.loads(e) for e in events] == [{"type": "config", "configured": True}]
+    assert [json.loads(e) for e in events] == [
+        {"type": "config", "configured": True, "configError": "", "profile": "百炼 · qwen3.8-omni-flash-realtime"}
+    ]
 
 
 @pytest.mark.parametrize("args", [["--case", "cars", "--realtime"], ["--realtime", "--case", "cars"]])

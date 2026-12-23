@@ -1,0 +1,205 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Exercise the provider boundary without a real account, microphone or network."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+
+import pytest
+
+from computer_use_agent.cli import live, realtime
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "dash-secret")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "workspace")
+    monkeypatch.setenv("OPENAI_REALTIME_API_KEY", "rt-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "ordinary-secret")
+    monkeypatch.setenv("MODEL_NAME", "ordinary-model")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://invalid.example.org")
+    path = tmp_path / ".computer-use" / "agent" / "realtime.json"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def bind_socket(monkeypatch):
+    ws = AsyncMock()
+    ws.recv.side_effect = [
+        json.dumps({"type": "session.created"}),
+        json.dumps({"type": "session.updated"}),
+        json.dumps({"type": "response.output_text.delta", "delta": "done"}),
+        json.dumps({"type": "response.done", "response": {"status": "completed", "output": []}}),
+    ]
+    connect = AsyncMock(return_value=ws)
+    monkeypatch.setattr("websockets.asyncio.client.connect", connect)
+    return connect, ws
+
+
+def test_default_compatibility_and_override_precedence(settings, monkeypatch):
+    args = realtime.parse_args(["--task", "hi"])
+    assert args.model == "qwen3.8-omni-flash-realtime"
+    assert args.profile.provider == "dashscope"
+    settings.write_text('{"model":"profile-model","region":"ap-southeast-1"}')
+    args = realtime.parse_args(["--task", "hi"])
+    assert args.model == "profile-model" and args.region == "ap-southeast-1"
+    other = settings.with_name("alternate.json")
+    other.write_text('{"provider":"openai","model":"other-model"}')
+    monkeypatch.setenv("JIUWEN_CUA_REALTIME_CONFIG", str(other))
+    assert realtime.parse_args(["--task", "hi"]).model == "other-model"
+    args = realtime.parse_args(["--task", "hi", "--realtime-config", str(settings), "--model", "cli-model"])
+    assert args.model == "cli-model" and args.region == "ap-southeast-1"
+    # Switching providers explicitly cannot inherit an incompatible model or region.
+    args = realtime.parse_args(["--task", "hi", "--provider", "dashscope"])
+    assert args.model == "qwen3.8-omni-flash-realtime" and args.region == "cn-beijing"
+
+
+def test_cli_uses_selected_provider_and_native_text(settings, monkeypatch, capsys):
+    settings.write_text('{"provider":"openai","model":"gpt-realtime"}')
+    monkeypatch.delenv("DASHSCOPE_API_KEY")
+    connect, ws = bind_socket(monkeypatch)
+    assert realtime.cli(["--task", "hello", "--model", "gpt-realtime-test"]) == 0
+    assert capsys.readouterr().out == "done\n"
+    assert connect.await_args.args[0] == "wss://api.openai.com/v1/realtime?model=gpt-realtime-test"
+    assert connect.await_args.kwargs["additional_headers"]["Authorization"] == "Bearer rt-secret"
+    sent = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+    assert not any("audio_buffer" in item["type"] for item in sent)
+    assert sent[1]["item"]["content"][0]["text"] == "hello"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "{",
+        "[]",
+        '{"provider":"not-real"}',
+        '{"model":null}',
+        '{"provider":"openai","region":"cn-beijing"}',
+        '{"api_key":"private"}',
+    ],
+)
+def test_invalid_realtime_file_neither_falls_back_nor_exposes_secrets(settings, monkeypatch, invalid):
+    settings.write_text(invalid)
+    connect, _ = bind_socket(monkeypatch)
+    events = []
+
+    async def commands():
+        yield frame(action="start", id="a", kind="text", text="do not send")
+
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data))))
+    assert not events[0]["configured"] and events[0]["configError"]
+    assert "private" not in str(events) and "secret" not in str(events)
+    connect.assert_not_called()
+
+
+def frame(**message):
+    return json.dumps(message).encode() + b"\n"
+
+
+def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, monkeypatch):
+    settings.write_text('{"provider":"openai","model":"chosen-model"}')
+    events = []
+    connect, ws = bind_socket(monkeypatch)
+
+    @asynccontextmanager
+    async def normal(send):
+        from types import SimpleNamespace
+
+        yield SimpleNamespace(busy=False)
+
+    async def commands():
+        yield frame(action="switch_mode", mode="realtime", request="switch")
+        assert events[-1]["mode"] == "realtime" and "chosen-model" in events[-1]["profile"]
+        connect.assert_not_called()
+        settings.write_text('{"provider":"dashscope"}')
+        yield frame(
+            action="start",
+            generation=events[-1]["generation"],
+            kind="text",
+            id="r",
+            text="hello",
+            provider="dashscope",
+            model="untrusted",
+        )
+        async with asyncio.timeout(2):
+            while events[-1]["type"] not in {"done", "error"}:
+                await asyncio.sleep(0)
+
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data)), normal=normal))
+    assert events[-1]["type"] == "done"
+    assert "secret" not in str(events)
+    assert connect.await_count == 1 and connect.await_args.args[0].endswith("?model=chosen-model")
+    ws.close.assert_awaited_once()
+
+
+def test_missing_key_does_not_use_ordinary_key(settings, monkeypatch):
+    settings.write_text('{"provider":"openai"}')
+    monkeypatch.delenv("OPENAI_REALTIME_API_KEY")
+    connect, _ = bind_socket(monkeypatch)
+    events = []
+
+    async def commands():
+        if False:
+            yield
+
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data))))
+    assert not events[0]["configured"] and "OPENAI_REALTIME_API_KEY" in events[0]["configError"]
+    assert "secret" not in str(events)
+    connect.assert_not_called()
+
+
+def test_missing_explicit_file_is_not_a_default_profile(settings, monkeypatch, capsys):
+    connect, _ = bind_socket(monkeypatch)
+    with pytest.raises(SystemExit) as error:
+        realtime.cli(["--task", "hi", "--realtime-config", str(settings)])
+    assert error.value.code == 2
+    assert "实时模型配置" in capsys.readouterr().err
+    connect.assert_not_called()
+
+
+def test_realtime_panel_only_resolves_its_own_file(settings, monkeypatch):
+    other = settings.with_name("private.json")
+    other.write_text('{"provider":"openai"}')
+    settings.write_text('{"provider":"dashscope"}')
+    messages = []
+
+    @asynccontextmanager
+    async def channel(*, realtime):
+        assert realtime
+
+        async def commands():
+            if False:
+                yield
+
+        yield commands(), lambda data: messages.append(json.loads(data))
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    connect, _ = bind_socket(monkeypatch)
+    assert live.main(["--realtime", "--realtime-config", str(other)]) == 0
+    assert messages == [{"type": "config", "profile": "OpenAI · gpt-realtime", "configured": True, "configError": ""}]
+    connect.assert_not_called()
+
+
+def test_realtime_errors_do_not_echo_transport_or_credentials(settings, monkeypatch, capsys):
+    settings.write_text('{"provider":"openai"}')
+    connect, _ = bind_socket(monkeypatch)
+    connect.side_effect = OSError("rt-secret ordinary-secret dash-secret raw audio")
+    assert realtime.cli(["--task", "hello"]) == 1
+    error = capsys.readouterr().err
+    assert "secret" not in error and "raw audio" not in error
+    connect.assert_awaited_once()
+
+
+def test_invalid_shared_yaml_never_uses_legacy_or_echoes_yaml_excerpt(settings, monkeypatch, capsys):
+    settings.write_text('{"provider":"openai"}')
+    shared = settings.with_name("broken.yaml")
+    shared.write_text("protocol: realtime\nmodel: unsafe: private-value\n")
+    monkeypatch.setenv("JIUWEN_CUA_REALTIME_CONFIG", str(settings))
+    connect, _ = bind_socket(monkeypatch)
+    with pytest.raises(SystemExit) as error:
+        realtime.parse_args(["--config", str(shared), "--task", "hi"])
+    assert error.value.code == 2
+    detail = capsys.readouterr().err
+    assert "YAML" in detail and "private-value" not in detail
+    connect.assert_not_called()

@@ -32,6 +32,7 @@ def test_double_click_invokes_panel_without_a_task(tmp_path):
     assert result.stdout.strip() == "-m computer_use_agent.cli.live"
 
 
+@pytest.mark.usefixtures("isolated_realtime")
 @pytest.mark.parametrize("launch_failed", [False, True])
 @pytest.mark.parametrize("realtime", [True, False])
 def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_failed, realtime):
@@ -40,6 +41,7 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
     monkeypatch.setattr(live, "panel_executable", lambda: executable)
     monkeypatch.setenv("API_KEY", "private")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "private")
+    monkeypatch.setenv("OPENAI_REALTIME_API_KEY", "other-private")
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "workspace")
     original = Mock()
     agent = SimpleNamespace(toolkit=SimpleNamespace(on_event=original))
@@ -49,7 +51,9 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
     async def launch(*argv, **options):
         assert argv[0] == "/usr/bin/open" and str(bundle) in argv
         assert "-n" in argv and "-W" in argv and str(executable) not in argv
-        assert not {"API_KEY", "DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"}.intersection(options["env"])
+        assert not {"API_KEY", "DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID", "OPENAI_REALTIME_API_KEY"}.intersection(
+            options["env"]
+        )
         assert ("--realtime" in argv) == realtime
         if realtime:
             assert argv[-2:] == ("--args", "--realtime")
@@ -98,13 +102,23 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
 
     monkeypatch.setattr("computer_use_agent.create_agent", create)
     monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
-    args = Namespace(text=None)
+    args = Namespace(text=None, realtime_config=None)
     run = asyncio.wait_for(live._serve_media() if realtime else live.launch(args, {}), timeout=4)
     if launch_failed:
         with pytest.raises(RuntimeError, match="悬浮窗"):
             asyncio.run(run)
     else:
         asyncio.run(run)
-        assert commands == ([{"type": "config", "configured": True}] if realtime else [False, True, "received"])
+        if realtime:
+            assert commands == [
+                {
+                    "type": "config",
+                    "configured": True,
+                    "profile": "百炼 · qwen3.8-omni-flash-realtime",
+                    "configError": "",
+                }
+            ]
+        else:
+            assert commands == [False, True, "received"]
     assert agent.toolkit.on_event is original
     assert not folders[0].exists()

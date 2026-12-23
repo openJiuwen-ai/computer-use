@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from computer_use_agent.cli import realtime, realtime_ui
+from computer_use_agent.cli import realtime_ui
 from computer_use_agent.realtime import FunctionCall, Response
 
 
@@ -95,7 +95,7 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
             await bridge.receive({"action": "finish", "id": "test"})
         await bridge.job
 
-    monkeypatch.setattr(realtime, "DashScopeRealtime", connect)
+    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", connect)
     asyncio.run(run())
     assert session.closed
     session.events = events
@@ -121,7 +121,8 @@ def test_narration_after_listing_is_not_completion(monkeypatch, voice):
     assert [event["type"] for event in session.events].count("checking") == 1
     assert [list(group) for group in session.sent] == [["a"], ["b"]]
     assert session.commits == 1 and len(session.checks) == 1
-    assert session.audio == ([b"ab"] if voice else [bytes(3200)])
+    assert session.audio == ([b"ab"] if voice else [])
+    assert session.options["text"] == (None if voice else "打开应用并预订会议")
     assert "finish_task" in {t.name for t in session.options["tools"]}
     assert "original" in session.options["instructions"]
 
@@ -271,8 +272,8 @@ def test_cannot_truncate_the_negative_from_observed_state(monkeypatch):
 def test_task_budget_is_not_reset_by_a_correction(monkeypatch):
     options = realtime_ui.options
 
-    def one_call(request):
-        args = options(request)
+    def one_call(request, *, profile):
+        args = options(request, profile=profile)
         args.max_calls = 1
         return args
 

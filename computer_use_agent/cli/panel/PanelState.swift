@@ -76,6 +76,22 @@ struct SharedWindow {
     let title: String
 }
 
+struct PanelModel: Identifiable {
+    let id: String
+    let label: String
+    let realtime: Bool
+    var modeTitle: String { realtime ? "实时模式" : "普通模式" }
+
+    init?(_ item: [String: Any]) {
+        guard let id = item["id"] as? String, !id.isEmpty, let label = item["label"] as? String, !label.isEmpty,
+            let mode = item["mode"] as? String, mode == "normal" || mode == "realtime"
+        else { return nil }
+        self.id = id
+        self.label = label
+        realtime = mode == "realtime"
+    }
+}
+
 @MainActor final class PanelState: ObservableObject {
     enum Phase: String {
         case idle = "就绪"
@@ -103,6 +119,8 @@ struct SharedWindow {
     @Published var picker = false
     @Published var confirm = false
     @Published private(set) var configured = false
+    @Published private(set) var realtimeProfile = ""
+    @Published private(set) var configError = ""
     @Published private(set) var summary = ""
     @Published var target: SharedWindow?
     @Published var execute = false
@@ -125,9 +143,12 @@ struct SharedWindow {
     @Published private(set) var realtime = false
     @Published private(set) var restricted = false
     @Published private(set) var switching: String?
+    @Published private(set) var models = [PanelModel]()
+    @Published private(set) var currentModel: PanelModel?
+    private var requestedModel: PanelModel?
     private var generation: String?
-    private var otherDraft = ""
-    private var otherAutomatic = true
+    private var inputs = [String: (draft: String, automatic: Bool)]()
+    private var inputKey: String { currentModel?.id ?? (realtime ? "realtime" : "normal") }
     private var normalID = ""
     // Session.submit advances once per text or stop, never for a speech append.
     private var minimumRevision = 0
@@ -174,11 +195,14 @@ struct SharedWindow {
     var dictating: Bool { session != nil }
     var canManageResult: Bool { realtime ? !busy : remotePhase == .idle }
     var canStart: Bool { switching == nil && (realtime ? configured && !busy && !loading : !dictating) }
-    var canSwitch: Bool { !busy && !loading && !dictating && monitor == .off && switching == nil }
+    var canSwitch: Bool { !busy && !loading && !dictating && monitor == .off && remaining == nil && switching == nil }
+    var switchTitle: String { models.isEmpty ? "切换模式" : "切换模型" }
     var modeHint: String {
-        if switching != nil { return "正在切换模式，请稍候。" }
-        if dictating || monitor != .off { return "请先关麦并等待任务结束，再切换模式。" }
-        if !canSwitch { return "任务或窗口读取结束后可切换模式。" }
+        if switching != nil { return "正在\(switchTitle)，请稍候。" }
+        if dictating || monitor != .off { return "请先关麦并等待任务结束，再\(switchTitle)。" }
+        if !canSwitch { return "任务或窗口读取结束后可\(switchTitle)。" }
+        if let currentModel { return "\(currentModel.label) · \(currentModel.modeTitle) · 点击切换模型" }
+        if !realtimeProfile.isEmpty { return "\(realtimeProfile) · 点击切换模式" }
         return "切换普通和实时模式"
     }
     var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -211,29 +235,66 @@ struct SharedWindow {
     }
 
     func switchMode(realtime: Bool) {
-        guard canSwitch, self.realtime != realtime else { return }
+        guard canSwitch, models.isEmpty, self.realtime != realtime else { return }
         let id = UUID().uuidString
         switching = id
         send(["action": "switch_mode", "mode": realtime ? "realtime" : "normal", "request": id])
+    }
+
+    func switchModel(_ id: String) {
+        guard canSwitch, currentModel?.id != id, let model = models.first(where: { $0.id == id }) else { return }
+        let request = UUID().uuidString
+        switching = request
+        requestedModel = model
+        send(["action": "switch_model", "modelId": id, "request": request])
+    }
+
+    private func readModels(_ event: [String: Any]) {
+        guard let id = event["modelId"] as? String else { return }
+        let options = (event["models"] as? [[String: Any]])?.compactMap(PanelModel.init) ?? models
+        guard let selected = options.first(where: { $0.id == id && $0.realtime == realtime }) else { return }
+        models = options
+        currentModel = selected
+    }
+
+    private func applyConfiguration(_ event: [String: Any]) {
+        readModels(event)
+        configured = event["configured"] as? Bool == true
+        realtimeProfile = realtime ? event["profile"] as? String ?? "" : ""
+        configError = realtime && !configured ? event["configError"] as? String ?? "" : ""
     }
 
     private func acknowledge(_ event: [String: Any]) {
         guard let switching, event["request"] as? String == switching, let mode = event["mode"] as? String,
             ["normal", "realtime"].contains(mode)
         else { return }
+        let version = event["generation"] as? String
+        let nextRealtime = mode == "realtime"
+        let changed = version != nil && version != generation
+        if let requestedModel {
+            // A failed switch echoes the current model and generation. Never change drafts on failure.
+            let expected = changed ? requestedModel : currentModel
+            guard event["modelId"] as? String == expected?.id, nextRealtime == expected?.realtime,
+                changed || version == generation
+            else { return }
+        } else if changed != (nextRealtime != realtime) {
+            return
+        }
         self.switching = nil
-        let changed = (mode == "realtime") != realtime
-        if changed, let version = event["generation"] as? String {
+        requestedModel = nil
+        if changed {
+            inputs[inputKey] = (draft, automatic)
             generation = version
-            realtime.toggle()
-            configured = event["configured"] as? Bool == true
+            realtime = nextRealtime
+            applyConfiguration(event)
             restricted = event["restricted"] as? Bool == true
-            (draft, otherDraft) = (otherDraft, draft)
-            (automatic, otherAutomatic) = (otherAutomatic, automatic)
+            (draft, automatic) = inputs.removeValue(forKey: inputKey) ?? ("", true)
             execute = false
             globalInput = false
             target = nil
             choices = []
+            catalogApp = ""
+            catalogError = ""
             settings = false
             picker = false
             confirm = false
@@ -243,7 +304,7 @@ struct SharedWindow {
             clearResult()
         }
         if let text = event["text"] as? String, !text.isEmpty {
-            if question.isEmpty { question = changed ? "当前权限范围" : "模式切换失败" }
+            if question.isEmpty { question = changed ? "当前权限范围" : (models.isEmpty ? "模式切换失败" : "模型切换失败") }
             if changed { reply = text } else { notice = text }
         }
     }
@@ -262,6 +323,7 @@ struct SharedWindow {
         guard event["type"] as? String == "status", let running = event["busy"] as? Bool,
             let text = event["text"] as? String
         else { return }
+        if currentModel == nil { readModels(event) }
         if remotePhase == .stopping && running { return }
         if let id = event["id"] as? String {
             guard let revision = Int(id), revision >= minimumRevision else { return }
@@ -771,7 +833,7 @@ extension PanelState {
         guard let kind = event["type"] as? String else { return }
         let text = event["text"] as? String ?? ""
         if kind == "config" {
-            configured = event["configured"] as? Bool == true
+            applyConfiguration(event)
             return
         }
         if kind == "list" {

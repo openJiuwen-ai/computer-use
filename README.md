@@ -56,7 +56,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
 | Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#jiuwen-cua-floating-panel-macos-13) |
-| Text tasks, streaming audio and images | **Qwen Omni Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
+| Text tasks, streaming audio and images | **Qwen Omni Realtime / OpenAI Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
 
@@ -155,7 +155,7 @@ You can also double-click `Jiuwen CUA Live.command` in the checkout. The panel w
 
 The panel builds and signs locally on first use. Grant Accessibility and Screen Recording to the driver when prompted. Dictation also requires Microphone and Speech Recognition. Typing also works without offline dictation.
 
-**Click the top label to switch modes.** Standard mode uses local dictation. Use `--realtime` to start in realtime mode. Switch when idle with the mic off. Switching starts a new session and keeps separate drafts. A failed switch preserves the active session.
+**Click the model name at the top to switch.** The [shared configuration](docs/examples/models.yaml) selects a startup entry with `default_model`. The `protocol` field selects standard mode for `chat_completions` or `responses`, and realtime mode for `realtime`. Use `--model-id voice` to start with another entry. Switch when idle with the mic off, including between two models in the same mode. A successful switch starts a fresh session, restores the selected model’s draft and clears window sharing and realtime permissions. Failed switches keep the current session.
 
 **Continuous voice is enabled by default.** Click the microphone to start. Standard mode sends the completed Mandarin transcript after a pause of about 1.2 seconds. Realtime mode sends the original audio after local speech detection.
 
@@ -169,15 +169,17 @@ The panel builds and signs locally on first use. Grant Accessibility and Screen 
 - On Windows and Linux, use the `computer-use-agent` CLI.
 - Use `--config` with either entry point to select a `.yaml`, `.yml`, or `.json` file. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
+- Legacy flat configurations still support `API_KEY`, a separate `realtime.json` and the mode selector. For multiple models, put each connection under `models` and use `api_key_env` to name the standard model’s credential variable. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+
 In standard mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
 
 #### Optional realtime audio and video
 
-To send speech directly to the model, set `DASHSCOPE_WORKSPACE_ID` and `DASHSCOPE_API_KEY` for the same workspace. Use the existing panel without changing your ordinary Agent configuration.
+The example lets you switch between Qwen4, Qwen Omni and OpenAI Realtime. Model Studio uses `DASHSCOPE_API_KEY` and also needs `DASHSCOPE_WORKSPACE_ID` for realtime. OpenAI Realtime uses `OPENAI_REALTIME_API_KEY`. Only the selected account needs credentials.
 
 ```sh
 uv sync --python 3.12 --no-dev --extra agent --extra realtime
-uv run --no-sync jiuwen-cua --realtime
+uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 
 Realtime starts in observe-only mode with no window shared. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only.

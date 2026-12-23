@@ -6,7 +6,11 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import pytest
+
 from computer_use_agent.cli import live
+
+pytestmark = pytest.mark.usefixtures("isolated_realtime")
 
 
 def frame(**kw):

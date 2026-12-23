@@ -15,23 +15,26 @@ from time import monotonic
 
 from computer_use_native_tools.console import report
 
-from computer_use_agent.realtime import DashScopeRealtime, run_response
-from computer_use_agent.realtime.dashscope_realtime import DEFAULT_MODEL, SILENT_CHUNK
+from computer_use_agent.cli.realtime_config import ADAPTERS, ProfileError, load_profile
+from computer_use_agent.realtime import run_response
 from computer_use_agent.realtime.executor import UserStopped
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.vision import ActionVision, FrameSampler, WindowSource, encode_jpeg
 
 
-def parse_args(argv):
-    parser = argparse.ArgumentParser(
-        description="Give DashScope Realtime a text or audio task. Network usage is billed."
-    )
+def parse_args(argv, *, profile=None):
+    parser = argparse.ArgumentParser(description="Give a realtime model a text or audio task. Network usage is billed.")
     task = parser.add_mutually_exclusive_group(required=True)
-    task.add_argument("--task", help="Text task via session instructions and silent PCM. No microphone required")
+    task.add_argument("--task", help="Text task. No microphone required")
     task.add_argument("--audio", help="16 kHz mono signed 16-bit WAV, or - for raw s16le PCM on stdin")
     parser.add_argument("--instructions", default="", help="Additional instructions for this session")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--region", choices=("cn-beijing", "ap-southeast-1"), default="cn-beijing")
+    source_file = parser.add_mutually_exclusive_group()
+    source_file.add_argument("--config", type=Path, help="Shared Agent and realtime model configuration")
+    source_file.add_argument("--realtime-config", type=Path, help="Legacy realtime model JSON file")
+    parser.add_argument("--model-id", help="Select a realtime model ID from the shared configuration")
+    parser.add_argument("--provider", choices=tuple(ADAPTERS), help="Override the realtime provider")
+    parser.add_argument("--model", help="Override the selected provider's model")
+    parser.add_argument("--region", help="Override the provider region, if supported")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--image", type=Path, help="Share a single local image")
     source.add_argument("--app", help="Share a macOS window at input and during tool execution")
@@ -52,6 +55,8 @@ def parse_args(argv):
     parser.add_argument("--max-calls", type=int, default=40)
     parser.add_argument("--metrics", action="store_true", help="Emit timing and token counts as JSON on stderr")
     args = parser.parse_args(argv)
+    if args.model_id is not None and args.realtime_config is not None:
+        parser.error("--model-id requires the shared configuration, not --realtime-config")
     if args.task is not None and not args.task.strip():
         parser.error("--task must contain a task")
     if (args.app is None) != (args.window is None):
@@ -60,16 +65,23 @@ def parse_args(argv):
         parser.error("--allow-global-input requires --mode execute")
     if args.max_calls <= 0:
         parser.error("--max-calls must be positive")
+    try:
+        args.profile = profile or load_profile(
+            args.realtime_config,
+            unified=args.config,
+            model_id=args.model_id,
+            provider=args.provider,
+            model=args.model,
+            region=args.region,
+        )
+    except ProfileError as error:
+        parser.error(str(error))
+    args.provider, args.model, args.region = args.profile.provider, args.profile.model, args.profile.region
     return args
 
 
 @contextmanager
 def _audio(path):
-    if path is None:
-        # DashScope requires audio before an image and a manual commit, even for typed tasks.
-        chunks = iter((SILENT_CHUNK,))
-        yield lambda: next(chunks, b"")
-        return
     if path == "-":
         if sys.stdin.isatty():
             raise ValueError("Pipe raw PCM to stdin or provide a WAV file")
@@ -99,9 +111,8 @@ async def _read_chunks(read, *, paced: bool) -> AsyncIterator[bytes]:
 
 async def _stream(session, chunks, *, image, vision, metrics):
     """The SDK captures on demand. Never enqueue a backlog of old window images."""
-    first = True
-    async for chunk in chunks:
-        await session.push_audio(chunk)
+
+    async def submit_frame(first):
         if image and first:
             await session.push_frame(image)
             metrics.frame_sent()
@@ -110,6 +121,14 @@ async def _stream(session, chunks, *, image, vision, metrics):
             if frame:
                 await session.push_frame(frame.jpeg)
                 vision.submitted(frame)
+
+    if chunks is None:
+        await submit_frame(True)
+        return
+    first = True
+    async for chunk in chunks:
+        await session.push_audio(chunk)
+        await submit_frame(first)
         first = False
     if first:
         raise ValueError("No audio received")
@@ -149,16 +168,6 @@ async def _run(args):
     return metrics.outcome
 
 
-def open_session(args, **kwargs):
-    return DashScopeRealtime(
-        workspace_id=os.environ.get("DASHSCOPE_WORKSPACE_ID", ""),
-        api_key=os.environ.get("DASHSCOPE_API_KEY", ""),
-        model=args.model,
-        region=args.region,
-        **kwargs,
-    )
-
-
 async def run_turn(
     args,
     metrics,
@@ -195,7 +204,7 @@ async def run_turn(
             on_text(delta)
 
     async with AsyncExitStack() as stack:
-        if audio_chunks is None:
+        if audio_chunks is None and args.audio is not None:
             read = stack.enter_context(_audio(args.audio))
             paced = bool(args.app and args.audio and args.audio != "-")
             audio_chunks = _read_chunks(read, paced=paced)
@@ -206,8 +215,6 @@ async def run_turn(
         vision = executor = turn = None
         check_target = None
         instructions = args.instructions
-        if args.task:
-            instructions = f"{instructions}\nUser task (typed, no speech): {args.task}".strip()
         if args.app is not None:
             from computer_use import Computer
 
@@ -245,7 +252,9 @@ async def run_turn(
                 "Replan using these updates. Verify possible effects before acting again."
             )
         session = await stack.enter_async_context(
-            open_session(args, instructions=instructions, tools=(*executor.tools, FINISH) if executor else ())
+            args.profile.session(
+                text=args.task, instructions=instructions, tools=(*executor.tools, FINISH) if executor else ()
+            )
         )
         try:
             status("ready")
@@ -284,11 +293,8 @@ def cli(argv=None):
         report("Interrupted. Previously dispatched actions may have taken effect.", stream=sys.stderr)
         return 130
     except Exception as error:  # noqa: BLE001 - CLI boundary must redact provider and tool errors
-        message = str(error)
-        for key in ("DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"):
-            value = os.environ.get(key)
-            if value:
-                message = message.replace(value, "***")
+        # Transport exceptions can include request headers and untrusted server text.
+        message = str(error) if isinstance(error, ProfileError) else "Check realtime settings, input and connection."
         report(f"Realtime failed ({type(error).__name__}): {message}", stream=sys.stderr)
         return 1
     return 0
