@@ -8,6 +8,7 @@ from .client.targets import Target
 from .client.touch import TouchGesture
 from .client.visual import VisualElement
 from .errors import ComputerUseError
+from .frames import Frame, FrameStream
 from .visual.model import VisualElementInfo, VisualIndex, VisualRef
 from .types import (
     ActionResult,
@@ -57,6 +58,8 @@ __all__ = [
     "DragFeedback",
     "DragState",
     "Element",
+    "Frame",
+    "FrameStream",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",

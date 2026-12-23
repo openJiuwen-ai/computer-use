@@ -374,6 +374,8 @@ namespace ComputerUse.Windows
             {
                 if (args.Length == 1 && args[0] == "--window-preview")
                     return StreamPreview();
+                if (args.Length == 1 && args[0] == "--frame-stream")
+                    return StreamFrames();
                 string line;
                 while ((line = Console.ReadLine()) != null)
                 {

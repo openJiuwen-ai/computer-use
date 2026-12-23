@@ -18,12 +18,23 @@ namespace ComputerUse.Windows
         readonly NativePointerCaptures captures;
         readonly string desktopScope;
         readonly NativeCaptureWorker worker = new NativeCaptureWorker(NativeWindowPixels.StartWorker);
+        FrameStreamHost frames;
         public void Dispose() { worker.Dispose(); }
         internal NativeCapture(NativeReadStore store, string session, NativePointerCaptures captures = null)
         {
             this.store = store;
             desktopScope = session + ":desktop";
             this.captures = captures;
+        }
+        internal void Attach(FrameStreamHost host)
+        {
+            frames = host;
+        }
+        bool TryLive(string kind, IntPtr window, int maxDimension, Request r, out string png, out NativeCaptureGeometry geometry)
+        {
+            png = null;
+            geometry = null;
+            return frames != null && frames.TryPng(kind, window.ToInt64(), maxDimension, r, out png, out geometry);
         }
 
         static void Check(Request r)
@@ -100,17 +111,20 @@ namespace ComputerUse.Windows
                 var layout = captures == null ? null : new NativePointerLayout();
                 Rectangle physical = Native.Bounds(window.Handle);
                 int dpi = Native.WindowDpi(window.Handle);
-                var windowPixels = NativeWindowPixels.Read(window, maxDimension, visualText, r, worker);
-                var geometry = windowPixels.Geometry;
-                string png = windowPixels.Png;
+                string livePng = null;
+                NativeCaptureGeometry liveGeometry = null;
+                bool live = !visualText && TryLive("window", window.Handle, maxDimension, r, out livePng, out liveGeometry);
+                NativeWindowPixels windowPixels = live ? null : NativeWindowPixels.Read(window, maxDimension, visualText, r, worker);
+                var geometry = live ? liveGeometry : windowPixels.Geometry;
+                string png = live ? livePng : windowPixels.Png;
                 store.Validate(target, r);
                 Check(r);
                 if (Native.Bounds(window.Handle) != physical || Native.IsIconic(window.Handle))
                     throw new Failure("stale_target", "window geometry changed during capture");
                 var windowImage = Image(kind, (string)target["surface"], start, geometry, png);
-                if (windowPixels.VisualText != null)
+                if (!live && windowPixels.VisualText != null)
                     windowImage["visualText"] = windowPixels.VisualText;
-                var imageNotes = windowPixels.Notes;
+                var imageNotes = live ? new string[0] : windowPixels.Notes;
                 if (Native.DetachedDocumentFrame(window.Handle))
                     imageNotes = imageNotes.Concat(new[] {
                         "The background document has no attached rendering window. Pixels may predate the latest input."
@@ -137,7 +151,12 @@ namespace ComputerUse.Windows
             var displaysBefore = Screen.AllScreens.Select(s => new { Name = s.DeviceName, Bounds = s.Bounds }).ToArray();
             if (displaysBefore.Length < 1 || displaysBefore.Length > 32 || displaysBefore.Select(s => s.Name).Distinct().Count() != displaysBefore.Length || displaysBefore.Any(s => shape.Clip(s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height) == null))
                 throw new Failure("observation_unavailable", "display catalogue is incomplete or exceeds the protocol budget");
-            string pixels = DesktopPixels(canvas, shape, r);
+            string liveDesktop = null;
+            NativeCaptureGeometry liveShape = null;
+            bool liveDesktopPixels = !visualText && TryLive("desktop", IntPtr.Zero, maxDimension, r, out liveDesktop, out liveShape);
+            if (liveDesktopPixels && liveShape != null)
+                shape = liveShape;
+            string pixels = liveDesktopPixels ? liveDesktop : DesktopPixels(canvas, shape, r);
             if (SystemInformation.VirtualScreen != canvas || !displaysBefore.Select(s => s.Name + ":" + s.Bounds).SequenceEqual(Screen.AllScreens.Select(s => s.DeviceName + ":" + s.Bounds)))
                 throw new Failure("stale_target", "display geometry changed during capture");
             var notes = new List<string>();

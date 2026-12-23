@@ -302,7 +302,7 @@ namespace ComputerUse.Windows
             {
                 r.Check();
                 if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "reopenApplication",
-                             "execute", "finish", "finishForegroundReturn", "dragState" }.Contains(method))
+                             "execute", "finish", "finishForegroundReturn", "dragState", "frameStream" }.Contains(method))
                     throw new Failure("invalid_request", "method '" + method + "' is not supported by protocol 6");
                 var result = native.Perform(method, p, r);
                 // Units journal cancellation after possible dispatch in their

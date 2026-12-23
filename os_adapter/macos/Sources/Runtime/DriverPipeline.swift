@@ -44,6 +44,7 @@ enum NativeCommandResult {
         launch: NativeLaunchAccess
     ) async throws -> NativeCommandResult {
         switch method {
+        case "frameStream": return try await .fields(FrameStreamHost.shared.run(raw))
         case "dragState": return try .fields(resource.drags.state(raw))
         case "compactActivityScope":
             let fields = try object(raw, keys: ["activityScope", "coveredBy"])

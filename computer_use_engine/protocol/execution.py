@@ -40,6 +40,7 @@ REQUEST_EFFECTS = {
     "capture": _READ,
     "locatePoint": _READ,
     "dragState": _READ,
+    "frameStream": _READ,
     "prepareObservation": LostReply(True, "window preparation is unconfirmed"),
     "reopenApplication": LostReply(True, "application reopen is unconfirmed"),
     "execute": LostReply(True, "command may have partially executed"),
@@ -882,6 +883,16 @@ _schemas = {
             raiseStatus=enum("notRequested", "requested", "unsupported", "unknown"),
             foreground=boolean(),
             redraw=enum("unknown"),
+        )
+    ),
+    "frameStream": obj(
+        dict(
+            name=identity,
+            kind=enum("desktop", "app", "window", "region"),
+            width=number(integer=True, min=1, max=100000),
+            height=number(integer=True, min=1, max=100000),
+            fps=number(integer=True, min=1, max=60),
+            stopped=boolean().optional(),
         )
     ),
     "capture": obj(

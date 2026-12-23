@@ -30,6 +30,8 @@ __all__ = [
     "TouchGesture",
     "DragState",
     "Element",
+    "Frame",
+    "FrameStream",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",
@@ -164,6 +166,32 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # Computer.paste 支持 macOS/Windows；Linux 使用 App/Element.paste。
     def paste(self, text: str) -> ActionResult: ...
+    # 开始桌面实时帧。region 是屏幕像素 (x, y, width, height)。latest() 只返回最新一帧。
+    def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
+
+class Frame:
+    frame_id: str
+    captured_at: float
+    confirmed_at: float
+    changed: bool
+    kind: str
+    window_id: int
+    pid: int
+    width: int
+    height: int
+    origin: tuple[float, float]
+    scale: tuple[float, float]
+    dirty: tuple[tuple[int, int, int, int], ...]
+    pixels: bytes
+    def screen_point(self, x: float, y: float) -> tuple[float, float]: ...
+
+class FrameStream:
+    def latest(self, timeout: float = 1.0) -> Frame: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None: ...
 
 class TouchGesture:
     # 每个手指使用独立时间轴，duration 单位为秒。perform 一次性派发并自动抬起剩余手指。
@@ -258,6 +286,10 @@ class App:
     def type_text(self, text: str, *, window: int | None = None) -> ActionResult: ...
     def paste(self, text: str, *, window: int | None = None) -> ActionResult: ...
     def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
+    # 开始该应用的实时帧。window 使用已观察窗口的编号；region 相对该窗口或应用画面。
+    def watch(
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+    ) -> FrameStream: ...
 
 class Element:
     # Frozen provider state from this capture. None means unknown. No new UI query.

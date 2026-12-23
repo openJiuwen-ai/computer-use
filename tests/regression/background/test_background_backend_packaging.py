@@ -116,8 +116,12 @@ def test_wheel_resources_keep_the_native_event_shim_and_sdist_keeps_the_declared
 
     output = tmp_path / "resources"
     manifest = source_builder["BuildWithResources"].copy_source_resources(output)
-    shim = Path("os_adapter/macos/Sources/AppKitFocusEvent")
-    for relative in (shim / "AppKitFocusEvent.m", shim / "include/AppKitFocusEvent.h"):
+    shims = [
+        Path("os_adapter/macos/Sources") / name / path
+        for name in ("AppKitFocusEvent", "FrameRingBridge")
+        for path in (f"{name}.m", f"include/{name}.h")
+    ]
+    for relative in shims:
         original = (ROOT / relative).read_bytes()
         assert manifest[relative.as_posix()] == hashlib.sha256(original).hexdigest()
         assert (output / relative).read_bytes() == original
@@ -129,6 +133,7 @@ def test_wheel_resources_keep_the_native_event_shim_and_sdist_keeps_the_declared
     test_sources = list((ROOT / "os_adapter/macos/Tests").rglob("*.swift"))
     assert test_sources
     assert all(test.relative_to(ROOT).parts in paths for test in test_sources)
+    assert all(shim.parts in paths for shim in shims)
 
 
 def test_local_release_wheel_preserves_selected_native_artifacts(tmp_path, monkeypatch):

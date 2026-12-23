@@ -65,6 +65,7 @@ import ApplicationServices
         stopObservingClicks("cancelled")
     }
     func shutdown() async {
+        await FrameStreamHost.shared.stop()
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")

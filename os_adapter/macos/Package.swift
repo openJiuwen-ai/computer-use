@@ -8,7 +8,8 @@ let package = Package(
     products: [.executable(name: "computer-use-driver", targets: ["ComputerUseDriver"])],
     targets: [
         .target(name: "AppKitFocusEvent", path: "Sources/AppKitFocusEvent"),
-        .executableTarget(name: "ComputerUseDriver", dependencies: ["AppKitFocusEvent"], path: "Sources",
-                          exclude: ["AppKitFocusEvent"]),
+        .target(name: "FrameRingBridge", path: "Sources/FrameRingBridge"),
+        .executableTarget(name: "ComputerUseDriver", dependencies: ["AppKitFocusEvent", "FrameRingBridge"],
+                          path: "Sources", exclude: ["AppKitFocusEvent", "FrameRingBridge"]),
         .testTarget(name: "ComputerUseDriverTests", dependencies: ["ComputerUseDriver"], path: "Tests"),
     ])
