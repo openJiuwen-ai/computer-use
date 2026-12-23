@@ -101,10 +101,8 @@ class _CollectComponents(Node["ReadRunState", "CollectedAttempt"]):
         if not self.refresh:
             components = Components(state.directory, parts.tree, parts.image, gaps=parts.gaps)
             child = state.plan.feedback_child
-            if (
-                child is not None and parts.image is not None and not parts.image.scope_changed
-                and state.attempt == 0 and state.plan.scope_managed
-            ):
+            has_stable_image = child is not None and parts.image is not None and not parts.image.scope_changed
+            if has_stable_image and state.attempt == 0 and state.plan.scope_managed:
                 # Reserve the observed cost of this directory for the final
                 # reconciliation. Never shorten the primary acquisition.
                 stamp = state.directory["observed"]

@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from computer_use.errors import confirmed_no_requested_input
+from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.progress import aggregate_posts, post_notice, unconfirmed_posts
 from computer_use_mcp.receipts import input_refusal
 
@@ -87,7 +88,7 @@ def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
     if progress:
         for key in ("dispatchCount", "verifiedCount"):
             count = progress.get(key)
-            if type(count) is int and count > 0:
+            if is_exact_type(count, int) and count > 0:
                 return True
         if unconfirmed_posts(progress):
             return True
@@ -231,7 +232,8 @@ def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     raw = data.get("mcp_result")
     if isinstance(raw, Mapping):
         marker = _mcp_marker(raw, progress, prior_dispatch)
-        if posted := _posted_annotation(progress):
+        posted = _posted_annotation(progress)
+        if posted:
             marker = posted if marker == MARKER else marker + posted
     elif progress.get("completion") == "finished" and not progress.get("isError") and not progress.get("failure"):
         # A successful read can contain a verbatim error from another application.

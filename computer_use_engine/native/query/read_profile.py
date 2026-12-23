@@ -112,14 +112,9 @@ def read_fields(request, platform, features, options):
             options["text_content"] = True
     if "nativeRawNodeMetadata" in features:
         fields.extend(RAW_NODE_METADATA_FIELDS[platform])
-    if (
-        platform == "macos"
-        and request.text_page
-        and request.max_nodes == 1
-        and request.children_page is None
-        and request.relation_page is None
-        and {"nativeQueryActionProfile", "nativeParameterizedText"} <= advertised
-    ):
+    single_text_page = platform == "macos" and request.text_page and request.max_nodes == 1
+    text_only = single_text_page and request.children_page is None and request.relation_page is None
+    if text_only and {"nativeQueryActionProfile", "nativeParameterizedText"} <= advertised:
         fields = [key for key in fields if key not in _AX_TEXT_PAGE_OMISSIONS]
         remaining = [key for key in options.pop("advertised_fields", ()) if key in fields]
         if remaining:

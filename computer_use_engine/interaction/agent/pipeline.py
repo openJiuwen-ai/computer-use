@@ -708,9 +708,8 @@ class AgentInterfacePipeline:
                         continue
                     if isinstance(error, UnavailableRelationSlots):
                         describe_published_name_candidates(instance, error)
-                    if not reconciled and not menu_only and (
-                        isinstance(error, QueryRootUnavailable) or error.code == "stale_target"
-                    ):
+                    lost_root = isinstance(error, QueryRootUnavailable) or error.code == "stale_target"
+                    if not reconciled and not menu_only and lost_root:
                         lookup_remaining()
                         if await reconcile_lookup_source(self.controller, ui, owner, context, error, lookup_windows):
                             recovery = error
@@ -856,9 +855,10 @@ class AgentInterfacePipeline:
         """A delivered root needs no child selection. Native input still proves the live boundary."""
         transport = self.controller.transport
         plain_key = isinstance(key, str) and "+" not in key
+        if not native_retained_input(transport) and (not plain_key or getattr(transport, "platform", None) != "macos"):
+            return False
         if (
-            (not native_retained_input(transport) and (not plain_key or getattr(transport, "platform", None) != "macos"))
-            or target != getattr(ui, "_window_identity", None)
+            target != getattr(ui, "_window_identity", None)
             # pylint: disable-next=protected-access
             or ui._input_context != identity
             or not {"nativeWindowScope", "nativeKeyboardIntents"}.issubset(transport.capabilities)
@@ -904,11 +904,9 @@ class AgentInterfacePipeline:
         # The original root still needs current membership and native resolution.
         if evidence is not None and evidence.lifetime is WindowLifetime.RETIRED:
             return fixed
-        if (
-            directory.get("focusedWindow") != fixed.root_window
-            or evidence is None or evidence.lifetime is not WindowLifetime.RETAINED
-            or evidence.membership is not Knowledge.UNKNOWN
-        ):
+        if directory.get("focusedWindow") != fixed.root_window or evidence is None:
+            return None
+        if evidence.lifetime is not WindowLifetime.RETAINED or evidence.membership is not Knowledge.UNKNOWN:
             return None
         # pylint: disable-next=protected-access
         root = ui._instance.members.get(fixed.root_window)
@@ -1004,11 +1002,12 @@ class AgentInterfacePipeline:
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None, observe=True,
     ) -> ActionResult:
-        if intent == "key" and not foreground_enabled(self.controller) and (
-            global_input or self.controller.transport.platform != "macos"
-            or "nativeWindowPointKeyV1" not in self.controller.transport.capabilities
-        ):
-            raise local_failure("the backend cannot position a window key at an image point", "unsupported_operation")
+        if intent == "key" and not foreground_enabled(self.controller):
+            transport = self.controller.transport
+            if global_input or transport.platform != "macos" or "nativeWindowPointKeyV1" not in transport.capabilities:
+                raise local_failure(
+                    "the backend cannot position a window key at an image point", "unsupported_operation"
+                )
         if (
             intent == "click" and "pointerOnly" in options
             and self.controller.transport.platform not in ("macos", "windows")

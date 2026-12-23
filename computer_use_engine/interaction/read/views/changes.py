@@ -278,9 +278,9 @@ class PostwriteChanges:
             # shared. A notification that woke a suspended waiter may itself
             # come from a new window whose workspace activation is in flight.
             # Keep that presentation check and restitution inside the click.
+            immediate = not attempt and overlap and change.get("elapsedMs") == 0
             if (
-                not attempt and overlap and change.get("elapsedMs") == 0
-                and "AXFocusedUIElementChanged" in events
+                immediate and "AXFocusedUIElementChanged" in events
                 and set(events).issubset({"AXFocusedUIElementChanged", "AXSelectedTextChanged"})
             ):
                 response = InputResponse.protected(

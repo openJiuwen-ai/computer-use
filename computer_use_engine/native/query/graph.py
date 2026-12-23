@@ -206,7 +206,8 @@ class NativeGraph:
                 self.edges[key] = relation
                 self.edge_sources[key] = [batch["observed"]["id"]]
 
-    def _page_with_fields(self, previous):
+    @staticmethod
+    def _page_with_fields(previous):
         # An unexpanded edge has no consumed identities to compare.
         return previous.get("cursor") is None
 

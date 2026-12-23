@@ -13,6 +13,8 @@ from copy import deepcopy
 from itertools import chain
 from uuid import uuid4
 
+from computer_use.protocol.primitives import is_exact_type
+
 from .receipts import process_preparation, process_preparation_lines
 
 PROGRESS_HISTORY_LIMIT = 16
@@ -28,7 +30,7 @@ def _retained_receipt(receipt):
     """Retain the bound target and SDK's original control identity only."""
     item = _fields(receipt, {"status": 32, "target": 256, "intent": 64, "detail": 400, "scope_cleanup": 32})
     for key in ("number", "step"):
-        if type(receipt.get(key)) is int:
+        if is_exact_type(receipt.get(key), int):
             item[key] = receipt[key]
     control = receipt.get("observed_control")
     if isinstance(control, dict):
@@ -61,13 +63,12 @@ def _input_posted(impact):
 
 def _returned_post(step, command, value):
     """Keep only positive native submission evidence while the execute reply is outstanding."""
+    if command["completion"] != "unknown" or not isinstance(value, dict):
+        return
+    if value.get("kind") != "input_activity" or value.get("version") != 1 or value.get("phase") != "didReturn":
+        return
     if (
-        command["completion"] != "unknown"
-        or not isinstance(value, dict)
-        or value.get("kind") != "input_activity"
-        or value.get("version") != 1
-        or value.get("phase") != "didReturn"
-        or value.get("nativeInvoked") is not True
+        value.get("nativeInvoked") is not True
         or value.get("device") not in ("keyboard", "mouse")
         or value.get("transport") not in ("process", "globalHID")
     ):
@@ -75,12 +76,8 @@ def _returned_post(step, command, value):
     if value.get("eventRole") != "event":
         # Ending a held drag only posts an up. A rejected move can also
         # release the pair without moving it or confirming the drop.
-        if (
-            value.get("eventRole") == "release"
-            and value.get("stage") == "cleanup"
-            and value["device"] == "mouse"
-            and value.get("intent") in ("drag_end", "drag_move")
-        ):
+        cleanup_release = value.get("eventRole") == "release" and value.get("stage") == "cleanup"
+        if cleanup_release and value["device"] == "mouse" and value.get("intent") in ("drag_end", "drag_move"):
             command["mouseReleasePosted"] = True
         return
     if value.get("stage") == "preparation" and value["transport"] == "process":
@@ -124,7 +121,8 @@ class ExecutionProgress:
                     step["receiptNumber"] = oldest["number"]
                     break
         self.receipts.append(item)
-        if (active := self._draining.get(item.get("step"))) is not None:
+        active = self._draining.get(item.get("step"))
+        if active is not None:
             active.pop("nativeRequest", None)
 
     def record_event(self, event):
@@ -138,14 +136,15 @@ class ExecutionProgress:
                     break
             return
         if kind == "write_start":
-            if type(event.get("step")) is not int or not isinstance(event.get("operationId"), str):
+            if not is_exact_type(event.get("step"), int) or not isinstance(event.get("operationId"), str):
                 return
             self.step_count = event["step"]
             if len(self.steps) == _TAIL:
                 oldest = self.steps[0]
                 if oldest["completion"] == "running":
                     active = {key: oldest[key] for key in ("operationId", "number", "completion")}
-                    if native := _unreceipted_native(oldest, self.receipts):
+                    native = _unreceipted_native(oldest, self.receipts)
+                    if native:
                         active["nativeRequest"] = native
                     self._draining[active["number"]] = active
                 elif oldest.get("failure"):
@@ -153,7 +152,7 @@ class ExecutionProgress:
             self.steps.append(
                 {
                     "number": self.step_count,
-                    "sourceId": event.get("sourceId") if type(event.get("sourceId")) is int else None,
+                    "sourceId": event.get("sourceId") if is_exact_type(event.get("sourceId"), int) else None,
                     "operationId": event["operationId"][:64],
                     "completion": "running",
                 }
@@ -227,13 +226,13 @@ class ExecutionProgress:
         marked = {
             item["index"]: item.get("capturedAfterAction")
             for item in observations
-            if isinstance(item, dict) and type(item.get("index")) is int
+            if isinstance(item, dict) and is_exact_type(item.get("index"), int)
         }
         for index, block in enumerate(content):
             number = marked.get(index)
             if block["type"] == "image":
                 number = block.get("_meta", {}).get("computer-use", {}).get("capturedAfterAction")
-            if type(number) is int and number in receipts:
+            if is_exact_type(number, int) and number in receipts:
                 receipts[number].setdefault("deliveredBlocks", []).append(index)
 
     def _earlier_posts(self):
@@ -258,7 +257,8 @@ class ExecutionProgress:
         }
         if self.verified_count:
             record["verifiedCount"] = self.verified_count
-        if posts := self._earlier_posts():
+        posts = self._earlier_posts()
+        if posts:
             record["omittedStepPosts"] = posts
         if self.steps:
             record["stepCount"] = self.step_count
@@ -305,7 +305,7 @@ class ProgressHistory:
         """Never substitute an unrelated newer execution for a missing record."""
         latest = self.current.snapshot() if self.current is not None else self.latest
         if session_id is not None or execution_id is not None:
-            if session_id != self.session_id or type(execution_id) is not int:
+            if session_id != self.session_id or not is_exact_type(execution_id, int):
                 return {"progress": None}
             if latest is None or latest["executionId"] != execution_id:
                 latest = next((item for item in reversed(self._records) if item["executionId"] == execution_id), None)
@@ -335,11 +335,10 @@ def _unreceipted_native(step, receipts):
     # A receipt for another step says nothing about this request.
     native = step.get("nativeRequest") or {}
     failure = step.get("failure") or {}
+    if not native or (not failure and step.get("completion") not in ("running", "unknown")):
+        return {}
     if (
-        not native
-        or (not failure and step.get("completion") not in ("running", "unknown"))
-        or failure.get("receipt")
-        or type(step.get("receiptNumber")) is int
+        failure.get("receipt") or is_exact_type(step.get("receiptNumber"), int)
         or any(item.get("step") == step.get("number") for item in receipts if isinstance(item, dict))
     ):
         return {}
@@ -400,7 +399,8 @@ def incomplete_steps(steps, receipts, *, brief=False, omitted=None):
     """A later verified release cannot erase an earlier partial move."""
     latest = next((step for step in reversed(steps) if step.get("completion") in ("running", "unknown")), None)
     notices = []
-    if prior := post_notice(omitted, aggregate=True):
+    prior = post_notice(omitted, aggregate=True)
+    if prior:
         notices.append(f"Earlier steps: {prior}")
     for step in steps:
         posts = _step_posts(step, receipts)
@@ -460,11 +460,11 @@ def _execution_notice(earlier, *, lost, previous_turn=False):
         return ""
     receipts = earlier.get("receipts") or ()
     count = earlier.get("receiptCount")
-    amount = str(count) if type(count) is int else f"at least {len(receipts)}"
+    amount = str(count) if is_exact_type(count, int) else f"at least {len(receipts)}"
     suffix = ""
     for key, status in (("dispatchCount", "dispatched"), ("verifiedCount", "verified")):
         total = earlier.get(key)
-        if type(total) is int and total > 0:
+        if is_exact_type(total, int) and total > 0:
             suffix += f" {total} {status}."
     if receipts and isinstance(receipts[-1], dict):
         item = receipts[-1]
@@ -473,13 +473,17 @@ def _execution_notice(earlier, *, lost, previous_turn=False):
     for receipt in receipts:
         if isinstance(receipt, dict) and receipt.get("scope_cleanup") == "unknown":
             number = receipt.get("step")
-            suffix += f" Step #{number} scope cleanup unknown." if type(number) is int else " Scope cleanup unknown."
+            suffix += (
+                f" Step #{number} scope cleanup unknown." if is_exact_type(number, int) else " Scope cleanup unknown."
+            )
     steps = earlier.get("steps", ())
-    if gap := incomplete_steps(steps, receipts, omitted=earlier.get("omittedStepPosts")):
+    gap = incomplete_steps(steps, receipts, omitted=earlier.get("omittedStepPosts"))
+    if gap:
         suffix += " " + gap
     if steps and steps[-1].get("failure") and not _unreceipted_native(steps[-1], receipts):
         last = steps[-1]
-        if note := " ".join(process_preparation_lines(last.get("processPreparation"))):
+        note = " ".join(process_preparation_lines(last.get("processPreparation")))
+        if note:
             suffix += f" Step #{last['number']} failed. {note}"
     noun = "receipt" if count == 1 else "receipts"
     message = f"\n{prefix} {outcome}. Received {amount} action {noun}.{suffix}"
@@ -500,7 +504,8 @@ def interruption_notice(metadata, *, previous_turn=False):
             f"\n{omitted['count']} earlier interrupted replies omitted."
             f" Recorded at least {omitted['dispatchCount']} dispatched, {omitted['verifiedCount']} verified."
         )
-        if posted := post_notice(omitted, aggregate=True):
+        posted = post_notice(omitted, aggregate=True)
+        if posted:
             parts.append(" " + posted)
     prior = metadata.get("earlierInterruptedProgress") or ()
     parts.extend(_execution_notice(item, lost=True, previous_turn=previous_turn) for item in prior)

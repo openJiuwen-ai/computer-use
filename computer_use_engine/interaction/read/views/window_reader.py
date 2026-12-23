@@ -111,10 +111,8 @@ class WindowReader:
                 break
             # An uncertain editor cannot stand in for its host. A complete
             # capture can still satisfy this member's own tree obligation.
-            if (
-                part.tree.roots == (part.target.node,) and not part.gaps
-                and not part.tree.capture.collection_issues() and part.tree.capture.complete_content(root)
-            ):
+            full_root = part.tree.roots == (part.target.node,) and not part.gaps
+            if full_root and not part.tree.capture.collection_issues() and part.tree.capture.complete_content(root):
                 return part
         else:
             return None
@@ -148,7 +146,9 @@ class WindowReader:
             try:
                 async with controller.port.calls.open(
                     replace(target, node=None, capture=None), 30000, window_visibility=True,
-                    **catalogue_options(controller.port, view == "both" and component_budget_ms is None and detail is None),
+                    **catalogue_options(
+                        controller.port, view == "both" and component_budget_ms is None and detail is None
+                    ),
                 ) as prepared:
                     part = await self.member(
                         ui, item, view, max_nodes=max_nodes, component_budget_ms=component_budget_ms,
@@ -301,7 +301,8 @@ async def window_images(controller, ui, request, batch, source, displayed_parts)
                     )
         except Exception as error:  # noqa: BLE001 - image composition must not discard independent text content
             collection_gaps.append(_collection_gap("image", error))
-    if screenshot is None and image_parts and (related is None or request.explicit_read):
+    needs_screenshot = screenshot is None and image_parts
+    if needs_screenshot and (related is None or request.explicit_read):
         desktop, gap = await source.desktop_image(controller, directory, ui)
         if gap is not None:
             collection_gaps.append(gap)

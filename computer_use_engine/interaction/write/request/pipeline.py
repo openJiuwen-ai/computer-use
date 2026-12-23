@@ -133,10 +133,10 @@ def _element_reference(instance, snapshot):
     ref = snapshot.get("source", {}).get("ref")
     if ref is not None:
         current = refs.get(ref)
-        if current is snapshot or (
-            current is not None and current["binding"] == snapshot["binding"]
-            and current.get("window_identity") == snapshot.get("window_identity")
-            and current.get("menu_window_identity") == snapshot.get("menu_window_identity")
+        if current is snapshot:
+            return ref
+        if current is not None and current["binding"] == snapshot["binding"] and all(
+            current.get(key) == snapshot.get(key) for key in ("window_identity", "menu_window_identity")
         ):
             return ref
     return next((number for number, item in refs.items() if item is snapshot), None)

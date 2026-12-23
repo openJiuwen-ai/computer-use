@@ -238,7 +238,8 @@ class Router:
         else:
             success, verdict = _outcome_success(execution.status, check.verdict, validation_error)
         execution = replace(
-            execution, verdict=verdict, detail=f"{execution.detail} {check.detail}".strip(), observation=check.observation
+            execution, verdict=verdict, detail=f"{execution.detail} {check.detail}".strip(),
+            observation=check.observation
         )
         failure = None
         if check.user_stopped:
@@ -419,7 +420,8 @@ class Router:
         if spec is not None and spec.kind == "gui_observe":
             return await self._verify_gui_observe(spec, execution, arguments, notices)
         if script is not None:
-            if not script.success and spec is not None and spec.kind in ("output_contains", "output_regex", "json_field"):
+            checks_output = spec is not None and spec.kind in ("output_contains", "output_regex", "json_field")
+            if not script.success and checks_output:
                 # A diagnostic or a print before failure cannot satisfy the
                 # output contract of the failed script.
                 return _Verification(Verdict.FAIL, "script failed before producing a successful result")

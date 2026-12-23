@@ -17,6 +17,7 @@ from uuid import uuid4
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Cleanup, OperationTarget
 from computer_use.pipeline import Control, Effect
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.operations import current_operation_budget, env_milliseconds
 
 LeaseTarget = TypeVar("LeaseTarget", bound=OperationTarget)
@@ -60,8 +61,7 @@ class OperationLease(Generic[LeaseTarget]):
             A lease with the same target/token and a narrower budget callback.
         """
         # Exact types preserve scalar validation and identity contracts.
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("Invalid observation component budget")
         deadline = time.monotonic() + timeout_ms / 1000
         budget = current_operation_budget()
@@ -126,7 +126,7 @@ class CallLifecycle:
         claim. Cleanup keeps its existing grace; this scope never restarts input
         or cancels an in-flight begin merely because observation time ran out.
         """
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("Invalid observation time budget")
         owner = asyncio.current_task()
         previous = self._limit
@@ -138,6 +138,7 @@ class CallLifecycle:
             deadline = min(deadline, budget.deadline)
         if previous is not None:
             deadline = min(deadline, previous[1])
+
         def available() -> int:
             # Repeated samples and membership refresh share the exact claim
             # deadline. End a local wait at zero, preserving the last sample.
@@ -175,8 +176,7 @@ class CallLifecycle:
 
     @contextmanager
     def claim(self, timeout_ms: int) -> Iterator[Callable[[], int]]:
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 120000:
+        if not is_exact_type(timeout_ms, int) or not 1 <= timeout_ms <= 120000:
             raise ValueError("Invalid native call time budget")
         if self.retired:
             raise RuntimeError("Native session is retired; prior admission or cleanup was unconfirmed")
@@ -261,7 +261,8 @@ class CallLifecycle:
     ) -> AsyncIterator[OperationLease[Any]]:
         with self.claim(timeout_ms) as remaining:
             async with self.operation(
-                target, remaining, window_visibility=window_visibility, window_capture_catalogue=window_capture_catalogue,
+                target, remaining, window_visibility=window_visibility,
+                window_capture_catalogue=window_capture_catalogue,
             ) as read:
                 yield read
 
@@ -290,7 +291,8 @@ class CallLifecycle:
         self.validate_claim(remaining)
         if intent is not None and target is None:
             raise ValueError("A write operation needs an observed target")
-        if (window_visibility or window_capture_catalogue) and (intent is not None or target is None):
+        prepare_window = window_visibility or window_capture_catalogue
+        if prepare_window and (intent is not None or target is None):
             raise ValueError("Window preparation requires an exact read target")
         self._active = True
         operation = None

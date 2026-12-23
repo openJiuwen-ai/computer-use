@@ -83,7 +83,10 @@ def _base_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
             "This is a 3x magnified crop. Its rulers give coordinates on the original screenshot."
         )
         if facts.get("suggestInput", True):
-            preview += " If aligned and no click was sent, click the retained point. To adjust, use p = p.at((x, y)) and preview it again."
+            preview += (
+                " If aligned and no click was sent, click the retained point."
+                " To adjust, use p = p.at((x, y)) and preview it again."
+            )
         return preview
     if kind == "unknown":
         return f"Image: {size} px; source unknown; coordinate mapping=unavailable.\n" + IMAGE_COORDINATE_SPACE

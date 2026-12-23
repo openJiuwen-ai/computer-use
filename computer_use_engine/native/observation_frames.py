@@ -5,6 +5,7 @@
 import base64
 import json
 
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
 
 _LIMIT = 16 << 20
@@ -12,23 +13,23 @@ _MAX_ID = (1 << 53) - 1
 
 
 def _natural(value):
-    return type(value) is int and 0 <= value <= _MAX_ID
+    return is_exact_type(value, int) and 0 <= value <= _MAX_ID
+
+
+def _valid_delta(patch, previous, limit, platform):
+    if not isinstance(patch, dict) or set(patch) != {"base", "copies", "kind", "literal", "size"}:
+        return False
+    if patch["kind"] != platform + "ObservationDelta" or not _natural(patch["base"]) or patch["base"] != previous[0]:
+        return False
+    if not _natural(patch["size"]) or patch["size"] > min(limit, _LIMIT):
+        return False
+    if not isinstance(patch["copies"], list) or len(patch["copies"]) > 8192:
+        return False
+    return isinstance(patch["literal"], str) and len(patch["literal"]) <= 4 * ((patch["size"] + 2) // 3)
 
 
 def _apply_delta(patch, previous, limit, platform):
-    if (
-        not isinstance(patch, dict)
-        or set(patch) != {"base", "copies", "kind", "literal", "size"}
-        or patch["kind"] != platform + "ObservationDelta"
-        or not _natural(patch["base"])
-        or patch["base"] != previous[0]
-        or not _natural(patch["size"])
-        or patch["size"] > min(limit, _LIMIT)
-        or not isinstance(patch["copies"], list)
-        or len(patch["copies"]) > 8192
-        or not isinstance(patch["literal"], str)
-        or len(patch["literal"]) > 4 * ((patch["size"] + 2) // 3)
-    ):
+    if not _valid_delta(patch, previous, limit, platform):
         raise ValueError("protocol: invalid native observation delta")
     source = memoryview(previous[1])
     literal = memoryview(base64.b64decode(patch["literal"], validate=True))
@@ -41,9 +42,11 @@ def _apply_delta(patch, previous, limit, platform):
         take, start, length = item
         end = cursor + take
         copied += length
-        if length == 0 or end > len(literal) or start + length > len(source) or copied + len(literal) > size:
+        stop = start + length
+        invalid_copy = length == 0 or stop > len(source)
+        if invalid_copy or end > len(literal) or copied + len(literal) > size:
             raise ValueError("protocol: invalid native observation span bounds")
-        parts.extend((literal[cursor:end], source[start : start + length]))
+        parts.extend((literal[cursor:end], source[start:stop]))
         cursor = end
     if copied + len(literal) != size:
         raise ValueError("protocol: inconsistent native observation size")
@@ -70,24 +73,16 @@ class ObservationFrames:
             # observations go straight into Rust without a Python JSON tree.
             if body.startswith(b'{"id":') and b',"result":{"base":' in body[:64]:
                 outer = json.loads(body)
-                if (
-                    not previous
-                    or set(outer) != {"id", "session", "version", "result"}
-                    or not _natural(outer["id"])
-                    or outer["session"] != target.session
-                    or not _natural(outer["version"])
-                    or outer["version"] != NATIVE_PROTOCOL_VERSION
-                ):
+                envelope = previous and set(outer) == {"id", "session", "version", "result"}
+                matches = envelope and _natural(outer["id"]) and outer["session"] == target.session
+                if not matches or not _natural(outer["version"]) or outer["version"] != NATIVE_PROTOCOL_VERSION:
                     raise ValueError("protocol: unexpected native observation delta")
                 body = _apply_delta(outer["result"], previous, limit, platform)
             result = decode(body, limit)
-            if outer and (
-                not result
-                or "result" not in result
-                or any(result.get(key) != outer[key] for key in ("id", "session", "version"))
-            ):
+            has_result = result and "result" in result
+            if outer and (not has_result or any(result.get(key) != outer[key] for key in ("id", "session", "version"))):
                 raise ValueError("protocol: mismatched native observation envelope")
-            if result and "result" in result and _natural(result.get("id")) and result.get("session") == target.session:
+            if has_result and _natural(result.get("id")) and result.get("session") == target.session:
                 self._target = (platform, target)
                 self._last = (result["id"], body) if len(body) <= _LIMIT else None
             return result

@@ -70,7 +70,8 @@ class OutputBuffer:
             # PNG base64 needs no JSON escaping. Measure the actual envelope
             # without copying megabytes for each admission or caption change.
             data = block.get("data")
-            if isinstance(data, str) and data.isascii() and data.isprintable() and '"' not in data and "\\" not in data:
+            plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+            if plain_ascii and '"' not in data and "\\" not in data:
                 return len(data) + len(utf8(dumps({**block, "data": ""})))
         return len(utf8(dumps(block)))
 
@@ -130,11 +131,11 @@ class OutputBuffer:
         tail = self.content[-1]
         return self.replace((tail, {**tail, "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
 
-    def reclaim_stdout_for_diagnostic(self, message, reserved=None):
+    def reclaim_stdout_for_diagnostic(self, message, reserved=None) -> bool:
         """Make room on failure by shortening printed text, without changing receipts or images."""
         tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
         if not self._stdout or tail is None or message is None:
-            return
+            return False
         reserved = reserved or OutputReservation()
         suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
         text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
@@ -150,7 +151,7 @@ class OutputBuffer:
             text_short -= len(utf8(removed))
             bytes_short -= self.encoded_size(removed) - 2
         if text_short > 0 or bytes_short > 0:
-            return
+            return False
         cuts.setdefault(id(tail), (tail, []))
         pairs = []
         for block, spans in cuts.values():
@@ -250,7 +251,10 @@ class OutputBuffer:
             reads += 1
         if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
             raise RuntimeError(self.LIMIT_ERROR)
-        return [retained.get(id(block), block) if block == retained.get(id(block)) else block for block in output.content]
+        return [
+            retained.get(id(block), block) if block == retained.get(id(block)) else block
+            for block in output.content
+        ]
 
     def final_content(self, diagnostic=None, *, metadata=None):
         """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""

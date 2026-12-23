@@ -12,6 +12,8 @@ import struct
 import zlib
 from itertools import chain
 
+from computer_use.protocol.primitives import is_exact_type
+
 
 class PNG(bytearray):
     """Image bytes with identity; a registered observer can track bytes()."""
@@ -47,7 +49,7 @@ def decode_png(value) -> PNG:
     # Strict decoding has consumed the alphabet. Only the last (padded)
     # group can encode the same bytes in multiple ways. Keep the exact
     # comparison for str subclasses which may override encode().
-    if type(value) is str:
+    if is_exact_type(value, str):
         tail = len(data) % 3
         if len(value) != 4 * ((len(data) + 2) // 3) or (
             tail and base64.b64encode(data[-tail:]).decode("ascii") != value[-4:]
@@ -157,7 +159,7 @@ def _valid_scanlines(chunks, rows, expected):
     # Keep absolute offsets across IDAT and Adam7 boundaries. Limit input too,
     # since zlib copies unconsumed_tail whenever a block fills the output buffer.
     packed_limit, raw_limit = 64 * 1024, 256 * 1024
-    blocks = (part[i : i + packed_limit] for part in chunks for i in range(0, len(part), packed_limit))
+    blocks = (part[i:i + packed_limit] for part in chunks for i in range(0, len(part), packed_limit))
     inflater = zlib.decompressobj()
     starts = chain.from_iterable(rows)
     row = next(starts)

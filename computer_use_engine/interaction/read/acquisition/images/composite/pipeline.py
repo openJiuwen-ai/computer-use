@@ -616,12 +616,12 @@ class InterfaceImagePipeline:
             # Only actual delivery, never sampling or output omission, can
             # displace the old default. Keep the callback independent of PNG
             # and canvas lifetimes, just like the coverage acknowledgement.
-            unmapped = frozenset(
-                WindowIdentity(piece.window, piece.image.target.surface, piece.image.target.instance)
-                for piece in canvas.pieces
-                if not piece.scope_confirmed and piece.image.target.session == session
-                and piece.image.target.root_window == piece.window
-            )
+            unmapped_windows = set()
+            for piece in canvas.pieces:
+                target = piece.image.target
+                if not piece.scope_confirmed and target.session == session and target.root_window == piece.window:
+                    unmapped_windows.add(WindowIdentity(piece.window, target.surface, target.instance))
+            unmapped = frozenset(unmapped_windows)
             if not unmapped:
                 return
 

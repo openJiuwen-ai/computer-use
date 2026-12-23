@@ -132,9 +132,8 @@ async def global_parameters(port, request, remaining, *, foreground=False):
                     "Computer",
                 )
             return {**request.intent.parameters, "windowPoint": window_locator(binding, point)}
-        if foreground and not points and binding.surface is not None and request.intent.kind in (
-            "scroll", "drag", "drag_begin"
-        ):
+        foreground_window = foreground and not points and binding.surface is not None
+        if foreground_window and request.intent.kind in ("scroll", "drag", "drag_begin"):
             require_foreground(port, request.intent.kind)
             args = dict(request.intent.parameters, windowPoint=window_locator(binding, point))
             if request.intent.kind == "drag":

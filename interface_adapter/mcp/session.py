@@ -12,6 +12,7 @@ from copy import deepcopy
 
 from computer_use.native import driver_exec
 from computer_use.native.preview import is_preview_event
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
@@ -50,11 +51,12 @@ def _blocked_by_reset(result, previous):
     reason = result["content"][0]["text"].removesuffix(interruption_notice(metadata))
     blocked = unsent_script(reason + "\nThe current script was not sent.")
     progress = metadata.get("progress") or {}
-    if (
-        previous and all(progress.get(key) == value for key, value in previous.items())
-        and (progress.get("completion") == "unknown" or progress.get("stopReason") == "user_stopped"
-             or progress.get("replyInterrupted"))
-    ):
+    matching = previous and all(progress.get(key) == value for key, value in previous.items())
+    interrupted = (
+        progress.get("completion") == "unknown" or progress.get("stopReason") == "user_stopped"
+        or progress.get("replyInterrupted")
+    )
+    if matching and interrupted:
         facts = blocked["_meta"]["computer-use"]
         facts["interruptedProgress"] = deepcopy(progress)
         blocked["content"][0]["text"] += interruption_notice(facts)
@@ -85,8 +87,7 @@ class ExecutionSession:
             raise TypeError("allow_global_input must be a boolean")
         if timeout_ms is None:
             timeout_ms = _exec_timeout_ms()
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
         self.input_mode = input_mode
@@ -118,7 +119,8 @@ class ExecutionSession:
         """Read retained evidence without starting, stopping or querying a worker."""
         result = self._history.read(execution_id=execution_id, session_id=session_id)
         pending, progress = self._pending, result["progress"]
-        if pending and pending["userStopped"] and progress and progress["executionId"] == pending["id"]:
+        stopped = pending and pending["userStopped"]
+        if stopped and progress and progress["executionId"] == pending["id"]:
             progress["stopReason"] = "user_stopped"
         return result
 
@@ -226,7 +228,9 @@ class ExecutionSession:
             self._history.start(execution_id, generation)
             # Only a reserved script can claim a progress record. Rejected
             # calls and activity cleanup have no script execution of their own.
-            self._request = (request_id, self._history.session_id, execution_id) if type(request_id) is int else None
+            self._request = (
+                (request_id, self._history.session_id, execution_id) if is_exact_type(request_id, int) else None
+            )
         execution = self._track(
             self._execute(starting, generation, execution_id, code, signal, title, on_progress, activity_scope)
         )
@@ -693,7 +697,8 @@ class ExecutionSession:
                         not is_output(block) for block in message["content"]
                     ):
                         raise ValueError("Execution process returned invalid output.")
-                    if (draining := self._pending.get("draining")) is not None:
+                    draining = self._pending.get("draining")
+                    if draining is not None:
                         # Reset owns this reply. Acknowledge the terminal state but
                         # never publish observations into the next worker generation.
                         draining.set_result(message)
@@ -732,7 +737,8 @@ class ExecutionSession:
     @staticmethod
     def _stopped_output(result, streamed, meta, *, message=USER_STOP_NOTICE):
         """Keep Esc visible without exceeding the same budget as other diagnostics."""
-        if receipts := meta.get("stopReceipts"):
+        receipts = meta.get("stopReceipts")
+        if receipts:
             message += "\n" + receipts
         notice = {"type": "text", "text": message}
         if OutputBuffer().admits(notice, *result["content"]):
@@ -835,19 +841,16 @@ class ExecutionSession:
             {**call, "status": "unknown"} if call["status"] == "running" else call
             for call in pending["experienceCalls"].values()
         ]
+        diagnostic_fields = (
+            "receipts", "failure", "dragResults", "verification", "terminalDiagnostic", "terminalSuffixChars",
+            "captureNotices", "captureFloor", "observationBlocks", "observationContext",
+        )
         result["_meta"] = {
             **result.get("_meta", {}),
             "computer-use": {
                 **self._journal.metadata(),
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
-                **{
-                    key: worker_meta[key]
-                    for key in (
-                        "receipts", "failure", "dragResults", "verification", "terminalDiagnostic",
-                        "terminalSuffixChars", "captureNotices", "captureFloor", "observationBlocks", "observationContext",
-                    )
-                    if key in worker_meta
-                },
+                **{key: worker_meta.get(key) for key in diagnostic_fields if key in worker_meta},
                 **({"experienceCalls": calls} if calls else {}),
                 "executionId": pending["id"],
                 "durationMs": duration,
@@ -857,19 +860,21 @@ class ExecutionSession:
         }
         # A later script error leaves earlier captures in this worker.
         # Interrupted streams and Esc can instead replace or reorder blocks.
-        if not interrupted and not pending["userStopped"] and (omitted := worker_meta.get("omittedObservationBlocks")):
-            result["_meta"]["computer-use"]["omittedObservationBlocks"] = omitted
+        if not interrupted and not pending["userStopped"]:
+            omitted = worker_meta.get("omittedObservationBlocks")
+            if omitted:
+                result["_meta"]["computer-use"]["omittedObservationBlocks"] = omitted
         pending["cleanup"]()
         if not pending["future"].done():
             pending["future"].set_result(result)
 
     def _cancel_write(self, pending):
         """Give an active SDK write a bounded chance to release its input and report it."""
-        if (
-            pending is None or not pending["sent"]
-            or pending["evidence"] is None or not pending["evidence"].writing
-            or self._writer is None or self._child is None or self._child.returncode is not None
-        ):
+        if pending is None or not pending["sent"]:
+            return None
+        if pending["evidence"] is None or not pending["evidence"].writing:
+            return None
+        if self._writer is None or self._child is None or self._child.returncode is not None:
             return None
         # Esc already sent the stop. A concurrent RPC cancellation still
         # needs the same write's release and terminal evidence.

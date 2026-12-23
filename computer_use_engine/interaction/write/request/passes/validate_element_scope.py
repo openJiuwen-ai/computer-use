@@ -25,11 +25,11 @@ def create(*, controller: SessionController):
         """
         if request.snapshot is not None:
             snapshot = request.snapshot
-            if (
+            retained = (
                 request.on_pre_input_directory is None and not request.intent.global_input
                 and native_retained_input(controller.transport)
-                and snapshot["binding"] == request.target and retained_window_node(request.owner, snapshot)
-            ):
+            )
+            if retained and snapshot["binding"] == request.target and retained_window_node(request.owner, snapshot):
                 # No receiver to select here. Validate provenance locally. The
                 # native input query and dispatch each resolve this exact node,
                 # its original window and the current modal boundary.

@@ -24,7 +24,9 @@ def _additional_detail(receipt: Record) -> str:
             intent == "click" and detail == "Click dispatched through the selected native delivery."
         ):
             return ""
-        if intent in ("insert", "replace", "key", "paste") and detail == f"{intent} dispatched to the selected receiver.":
+        if intent in ("insert", "replace", "key", "paste") and detail == (
+            f"{intent} dispatched to the selected receiver."
+        ):
             return "To selected receiver."
         if intent == "replace" and detail == "Target text-value replacement dispatched.":
             return "Via text value."

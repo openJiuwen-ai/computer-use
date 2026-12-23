@@ -105,11 +105,12 @@ class AgentElementReadPipeline:
         # A covered renderer can commit a change while continuing to report its
         # old accessibility tree. Prepare only a fresh explicit window-element
         # read. Paging follows the already selected source and cursor.
-        if (
-            cursor is None and snapshot.get("scope_kind") == "window"
-            and target.instance is not None and target.root_window is not None and target.surface is not None
-            and "nativeElementReadVisibility" in controller.transport.capabilities
-        ):
+        window_read = cursor is None and snapshot.get("scope_kind") == "window"
+        bound_window = (
+            window_read and target.instance is not None
+            and target.root_window is not None and target.surface is not None
+        )
+        if bound_window and "nativeElementReadVisibility" in controller.transport.capabilities:
             options["window_visibility"] = True
         if timeout_ms is not None:
             options["timeout_ms"] = timeout_ms
@@ -168,7 +169,8 @@ class AgentElementReadPipeline:
                 break
             # Do not trade a usable last sample for an already overdue query.
             # Native notifications wake the next check, they do not prove a match.
-            assert available is not None
+            if available is None:
+                break
             reserve = max(25, int((monotonic() - started) * 1500))
             budget = available()
             if budget <= reserve:

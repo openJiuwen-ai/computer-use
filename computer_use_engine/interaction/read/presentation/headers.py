@@ -233,7 +233,8 @@ def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) -> 
             lines.extend(f'\twindow={w.ref} {_quoted(w.title)}{_suffix(_flags(w))}' for w in members)
         else:
             lines.extend(member_heading(w) for w in members if not w.in_scope or not w.expanded)
-    if notice := _duplicate_titles(header):
+    notice = _duplicate_titles(header)
+    if notice:
         lines.append(notice)
     lines.extend("Directory partial: " + reason for reason in header.directory_gaps)
     return "\n".join(lines)

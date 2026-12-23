@@ -64,7 +64,8 @@ def finish_observations(controller, *, closing=False):
     if script is None or script.closed:
         return
     if closing:
-        if queue := script.queues.get(controller):
+        queue = script.queues.get(controller)
+        if queue:
             queue.finish()
         return
     for owner, queue in tuple(script.queues.items()):
@@ -86,10 +87,9 @@ def _selected_modal(directory, target):
     except ComputerUseError:
         return None
     for item in directory["surfaces"]:
-        if (
-            item["modal"] is True and item["surface"] == selected.surface
-            and item["window"] != target.root_window and ancestor(directory, item["window"], target.root_window)
-        ):
+        if item["modal"] is not True or item["surface"] != selected.surface:
+            continue
+        if item["window"] != target.root_window and ancestor(directory, item["window"], target.root_window):
             return Binding(target.session, item["instance"], item["window"], item["surface"], None)
     return None
 
@@ -297,7 +297,10 @@ class ScriptObservations:
             shared_key = (
                 pending is not None and self._response is not None and self._response.capture is pending
                 and isinstance(request, UIKeyboard) and request.target is None and not request.global_input
-                and (self._visual_receiver() or request.window is not None and pending.related.changes.response.presentation)
+                and (
+                    self._visual_receiver()
+                    or request.window is not None and pending.related.changes.response.presentation
+                )
             )
             # A screenshot also needs protection. The read pipeline defers
             # its pixels to the usual boundary under this same writer.
@@ -378,9 +381,9 @@ class ScriptObservations:
         pending = self.pending
         if pending is None:
             return related
+        independent = related is None or related.window_family_only or request.intent.global_input
         if (
-            related is None or related.window_family_only or request.intent.global_input
-            or _app(request.owner) is not pending.app
+            independent or _app(request.owner) is not pending.app
             or window_binding(related.original) != window_binding(pending.related.original)
         ):
             await self.publish()
@@ -492,11 +495,11 @@ class ScriptObservations:
             return
         # A listener may inspect the same receipt on the session loop or in
         # a copied callback context. Never let it wait for its own capture.
-        if (
-            self.pending is None or self.executor.is_owner or self.executor.stopping or host_cancelled()
-            or self._running is not None and self._running is current_operation_budget()
-            or current_observations(self.controller) is not self
-        ):
+        if self.pending is None or self.executor.is_owner or self.executor.stopping:
+            return
+        if host_cancelled() or (self._running is not None and self._running is current_operation_budget()):
+            return
+        if current_observations(self.controller) is not self:
             return
         self.executor.run(lambda: operation(lambda: self._flush(result)))
 
@@ -513,6 +516,7 @@ class ScriptObservations:
 
 class _Script:
     def __init__(self):
+        self._token = None
         self.queues = {}
         self.closed = False
 

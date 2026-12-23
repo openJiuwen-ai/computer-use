@@ -8,6 +8,8 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from computer_use.protocol.primitives import is_exact_type
+
 SOURCES = {"android": "android.accessibility", "ios": "ios.xcui"}
 _NATIVE = {"android": "AccessibilityNodeInfo", "ios": "XCUIElementSnapshot"}
 _REQUIRED = {"version", "mode", "authorization", "device", "osVersion", "display", "orientation", "space"}
@@ -26,23 +28,30 @@ def _finite(value: Any) -> bool:
         return False
 
 
+def _valid_profile(profile: Any, android: bool) -> bool:
+    if not isinstance(profile, Mapping) or not _REQUIRED <= profile.keys():
+        return False
+    if profile.keys() - _REQUIRED - ({"windowToScreen"} if android else {"scene"}):
+        return False
+    if not is_exact_type(profile["version"], int) or profile["version"] != 1 or profile["mode"] != "observationOnly":
+        return False
+    if profile["authorization"] not in (("test", "service") if android else ("ownedAppTest",)):
+        return False
+    if profile["space"] not in (("screen", "window") if android else ("screen",)):
+        return False
+    if not is_exact_type(profile["orientation"], int) or profile["orientation"] not in (0, 90, 180, 270):
+        return False
+    labels = ("device", "osVersion", "display") if android else ("device", "osVersion", "display", "scene")
+    return all(isinstance(profile.get(key), str) and profile[key] for key in labels)
+
+
 def _check_profile(platform: str, profile: Any) -> None:
-    android = platform == "android"
-    if not isinstance(profile, Mapping) or not _REQUIRED <= profile.keys() or (
-        profile.keys() - _REQUIRED - ({"windowToScreen"} if android else {"scene"})
-        or type(profile["version"]) is not int or profile["version"] != 1
-        or profile["mode"] != "observationOnly"
-        or profile["authorization"] not in (("test", "service") if android else ("ownedAppTest",))
-        or profile["space"] not in (("screen", "window") if android else ("screen",))
-        or type(profile["orientation"]) is not int or profile["orientation"] not in (0, 90, 180, 270)
-        or not all(isinstance(profile.get(key), str) and profile[key] for key in ("device", "osVersion", "display"))
-        or not android and (not isinstance(profile.get("scene"), str) or not profile["scene"])
-    ):
+    if not _valid_profile(profile, platform == "android"):
         raise ValueError("driver observation: invalid mobile snapshot profile")
     if "windowToScreen" in profile:
         matrix = profile["windowToScreen"]
-        if (profile["space"] != "window" or not isinstance(matrix, (list, tuple)) or len(matrix) != 6
-                or not all(map(_finite, matrix))):
+        valid_matrix = profile["space"] == "window" and isinstance(matrix, (list, tuple)) and len(matrix) == 6
+        if not valid_matrix or not all(map(_finite, matrix)):
             raise ValueError("driver observation: invalid mobile coordinate transform")
 
 
@@ -50,7 +59,7 @@ def _fields(row: dict) -> list:
     fields = row.get("properties")
     if fields is None:
         return []
-    if type(fields) is not list:
+    if not is_exact_type(fields, list):
         raise ValueError("driver observation: invalid mobile property list")
     return fields
 
@@ -67,7 +76,9 @@ def _protected(fields: list) -> bool:
         _, name = _key(prop)
         payload = prop.get("value")
         data = payload.get("data") if isinstance(payload, dict) else None
-        if (name == "isPassword" and data is True) or (name == "elementType" and data == "secureTextField"):
+        if name == "isPassword" and data is True:
+            return True
+        if name == "elementType" and data == "secureTextField":
             return True
     return False
 
@@ -82,7 +93,9 @@ def _structural_value(name: str, value: Any) -> dict | None:
     if not isinstance(value, dict):
         return None
     data = value.get("data")
-    if (name in _FLAGS and isinstance(data, bool)) or (name in ("className", "elementType") and isinstance(data, str)):
+    if name in _FLAGS and isinstance(data, bool):
+        return _typed(value, data)
+    if name in ("className", "elementType") and isinstance(data, str):
         return _typed(value, data)
     if not isinstance(data, dict):
         return None
@@ -107,6 +120,16 @@ def _structural_value(name: str, value: Any) -> dict | None:
     return None
 
 
+def _valid_detail(key: str, data: Any) -> bool:
+    if key == "relation":
+        return isinstance(data, bool)
+    if key in ("offset", "total", "inspectedCount"):
+        return is_exact_type(data, int)
+    if key == "state":
+        return data in ("complete", "partial", "not_read", "error", "unavailable")
+    return key == "certainty" and data in ("confirmed", "candidate", "unknown")
+
+
 def _edge_read(source: dict) -> dict:
     read = {}
     if isinstance(source.get("complete"), bool):
@@ -117,10 +140,7 @@ def _edge_read(source: dict) -> dict:
             continue
         key, item = pair
         data = item.get("data")
-        if (key == "relation" and isinstance(data, bool)
-                or key in ("offset", "total", "inspectedCount") and type(data) is int
-                or key == "state" and data in ("complete", "partial", "not_read", "error", "unavailable")
-                or key == "certainty" and data in ("confirmed", "candidate", "unknown")):
+        if _valid_detail(key, data):
             details.append([key, _typed(item, data)])
     if details:
         read["details"] = details
@@ -142,11 +162,14 @@ def _protected_property(prop: dict) -> dict:
 
 def protect_snapshot(raw: dict) -> dict:
     """Copy only affected rows. Remove values and auxiliary data before encoding, logging or replay."""
-    if not isinstance(raw, dict) or raw.get("platform") not in ("android", "ios") or not isinstance(raw.get("nodes"), list):
+    if (
+        not isinstance(raw, dict) or raw.get("platform") not in ("android", "ios")
+        or not isinstance(raw.get("nodes"), list)
+    ):
         raise ValueError("expected an Android or iOS observation")
     nodes = []
     for row in raw["nodes"]:
-        if type(row) is not dict:
+        if not is_exact_type(row, dict):
             raise ValueError("driver observation: invalid mobile object")
         fields = _fields(row)
         if _protected(fields):
@@ -167,7 +190,7 @@ def validate_snapshot(platform: str, profile: Any, nodes: Mapping[str, Any]) -> 
             source, name = _key(prop)
             if source != SOURCES[platform] and (source, name) != ("toolkit", "actions"):
                 raise ValueError("driver observation: invalid mobile property source")
-        if _protected(fields) and (
-            "read" in row or "identity" in row or any(prop != _protected_property(prop) for prop in fields)
-        ):
+        if not _protected(fields):
+            continue
+        if "read" in row or "identity" in row or any(prop != _protected_property(prop) for prop in fields):
             raise ValueError("driver observation: protected fields require redaction")

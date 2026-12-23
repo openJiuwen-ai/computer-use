@@ -71,7 +71,9 @@ def bind_visual_delivery(instance, observation, image, epoch, windows):
 
     def delivered():
         index, canvas, references = table(), source(), registry()
-        if index is None or canvas is None or references is None or canvas.delivered != epoch or canvas.expired:
+        if index is None or canvas is None or references is None:
+            return
+        if canvas.delivered != epoch or canvas.expired:
             return
         # Preserve the same map an explicit point would retain. Never apply the
         # table's center to whichever window image another App last displayed.

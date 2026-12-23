@@ -151,12 +151,10 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         before_tree = source.query_snapshot if source is not None else None
         before_target = source.query_target if source is not None else None
         visual_target = None
-        if (
-            prior is not None and prior["platform"] == "macos" and not request.intent.global_input
-            and isinstance(request.target, Binding) and request.target.node is None
-            and (request.intent.kind == "key" or request.target.capture is not None)
-            and prior["session"] == request.target.session
-        ):
+        directed_mac = prior is not None and prior["platform"] == "macos" and not request.intent.global_input
+        window_input = directed_mac and isinstance(request.target, Binding) and request.target.node is None
+        use_image = window_input and (request.intent.kind == "key" or request.target.capture is not None)
+        if use_image and prior["session"] == request.target.session:
             # Remember the delivered scope, never the old pixels. Hidden
             # sampling and a peer's image cannot opt this window into capture.
             image = getattr(instance, "window_images", {}).get(identity)
@@ -281,10 +279,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ),
             ))
         if related is not None and prior["platform"] == "macos" and not request.intent.global_input:
-            if (
-                observe_layout and request.intent.kind == "paste" and input_dispatched(receipt)
-                and "nativeResponseCatalogueV1" in self.controller.port.capabilities
-            ):
+            paste_sent = observe_layout and request.intent.kind == "paste" and input_dispatched(receipt)
+            if paste_sent and "nativeResponseCatalogueV1" in self.controller.port.capabilities:
                 # An editor can consume the temporary text before it opens a sheet.
                 # Keep the response with the final read, so intermediate writes
                 # neither wait here nor acquire a second observation.
@@ -304,12 +300,10 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         outcome = ObservedAction(receipt)
         progress = f"Action already {receipt['status']}: {receipt['detail']}"
         owner = current_return.get()
-        if (
-            observations is not None and current_observations(self.controller) is observations
-            and related is not None
-            and not request.intent.global_input and not related.window_family_only
-            and isinstance(target, Binding) and target.root_window is not None
-        ):
+        can_defer = observations is not None and current_observations(self.controller) is observations
+        directed = can_defer and related is not None and not request.intent.global_input
+        defer_window = directed and not related.window_family_only
+        if defer_window and isinstance(target, Binding) and target.root_window is not None:
             if owner is not None and owner.operation is not None:
                 if owner.separate_cleanup and (owner.receipt is not receipt or not input_dispatched(receipt)):
                     return await self.observe(request, outcome, progress, session_identity, related)
@@ -319,10 +313,9 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 related = watched
             observe = partial(self.observe, request, outcome, progress, session_identity, related)
             pending = observations.defer(request, session_identity, receipt, related, observe)
-            if (
-                owner is not None and owner.operation is not None and related.changes is not None
-                and related.changes.response is not None and owner.receipt is receipt
-            ):
+            has_owner = owner is not None and owner.operation is not None
+            has_changes = has_owner and related.changes is not None
+            if has_changes and related.changes.response is not None and owner.receipt is receipt:
                 # Only a fully released input reaches this handoff. Transfer
                 # restitution once, retaining the original record for impact.
                 owner.deadline = self.controller.port.calls.retained_deadline()
@@ -391,7 +384,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                         # Recheck the exact binding in the same budget.
                         observed = await self.controller.interfaces.read(owner, view, False, None)
             metadata = observation_data(observed) or {}
-            partial = metadata.get("partial", False)
+            is_partial = metadata.get("partial", False)
             directory = metadata.get("directory")
             lifecycle = original_lifecycle(
                 request.target, directory, related.original_window if related is not None else None
@@ -423,7 +416,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             return replace(
                 outcome,
                 observation=observed,
-                observation_status="partial" if partial else "available",
+                observation_status="partial" if is_partial else "available",
                 observation_error=(
                     FrozenRecord(
                         {

@@ -42,9 +42,9 @@ class ObservationGap:
 def require_observation_session(port: NativePort, session: str | None, generation: tuple[int, str] | None) -> None:
     """A successful finish reply can be followed by EOF before its reader resumes."""
     current = port.connection.session_identity
-    if (generation is not None and current != generation) or (
-        session is not None and (current is None or current[1] != session)
-    ):
+    stale_generation = generation is not None and current != generation
+    stale_session = session is not None and (current is None or current[1] != session)
+    if stale_generation or stale_session:
         raise local_failure(
             "The native session changed or ended before this observation could be delivered.",
             "stale_target",
@@ -54,11 +54,10 @@ def require_observation_session(port: NativePort, session: str | None, generatio
 
 def catalogue_options(port: NativePort, combined: bool) -> dict[str, bool]:
     """Overlap metadata only when this same native operation will collect both tree and pixels."""
-    if (
-        combined and "nativeWindowCaptureCatalogueV1" in port.capabilities
-        and "nativeCapture" in port.capabilities and port.platform == "macos"
-        and "nativeReadIsolation" not in port.capabilities
-    ):
+    supports_catalogue = (
+        combined and "nativeWindowCaptureCatalogueV1" in port.capabilities and "nativeCapture" in port.capabilities
+    )
+    if supports_catalogue and port.platform == "macos" and "nativeReadIsolation" not in port.capabilities:
         return {"window_capture_catalogue": True}
     return {}
 
@@ -131,13 +130,13 @@ async def collect_component(
             f"Observation budget exhausted: {error}",
         )
     except ComputerUseError as error:
-        local_failure = (name == "image" and isinstance(error, NativeCaptureAccessUnavailable)) or error.code in (
+        component_failure = (name == "image" and isinstance(error, NativeCaptureAccessUnavailable)) or error.code in (
             "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired", "unsupported_operation",
         )
         if port.connection.session_identity != generation or port.calls.retired:
             if name == "image" and captured_tree is not None:
                 retain_expired_image_trees(error, (captured_tree,))
             raise
-        if error.effect != "none" or not local_failure:
+        if error.effect != "none" or not component_failure:
             raise
         return None, observation_gap(name, error)

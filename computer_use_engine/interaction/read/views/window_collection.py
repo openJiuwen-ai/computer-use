@@ -208,7 +208,8 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     check_response = response is not None and response.wait and (
         response.collecting_early() or "responseRevision" in directory
     )
-    if not request.explicit_read and related is not None and related.seek_editor and principal_error is None:
+    seek_editor = not request.explicit_read and related is not None and related.seek_editor
+    if seek_editor and principal_error is None:
         editor = await reader.related_editor(ui, plan, directory, permitted)
         if editor is not None:
             item = permitted[editor.identity.window]
@@ -378,7 +379,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         identity, member_view, recollecting = work
         key = identity.window
         item = permitted[key]
-        selecting_initial_member = initial and principal_error is None and related is not None and not request.explicit_read
+        selecting_initial_member = (
+            initial and principal_error is None and related is not None and not request.explicit_read
+        )
         if selecting_initial_member and source.selected_member is not None:
             selected = await source.selected_member(reader, ui, related, directory, item, permitted)
             if selected is not None:
@@ -439,7 +442,8 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                 recheck_pending = True
                 continue
         attached_tree = None
-        if part is None and related is not None and member_view == "tree" and not recollecting and len(parts) == 1:
+        needs_tree = part is None and related is not None and member_view == "tree"
+        if needs_tree and not recollecting and len(parts) == 1:
             attached_tree = attached_child(instance, parts[0], directory, item, plan.principal)
         companion_image = "image" in components(member_view) and key not in (window_anchor(ui), plan.principal)
         if part is None and companion_image and identity != plan.menu_origin:
@@ -496,9 +500,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         )
         plan.captured(item, part)
         retain(part)
+        image_only = member_view == "image" and "tree" not in plan.requested[identity] and not part.capture_status
         if (
-            member_view == "image" and "tree" not in plan.requested[identity]
-            and not part.capture_status and identity not in plan.deferred_images
+            image_only and identity not in plan.deferred_images
             and source.supplement_visual_result(part.image, item)
         ):
             visual_supplements.add(identity)

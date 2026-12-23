@@ -136,7 +136,8 @@ class TargetQuery(NativeGraph):
         if title is UNKNOWN or title:
             return title
         value = await self._field(label, "value")
-        if matching and label == token and self.platform == "macos" and value is UNKNOWN:
+        matches_token = matching and label == token
+        if matches_token and self.platform == "macos" and value is UNKNOWN:
             # A self-labelled control may expose its scalar state in AXValue.
             # It cannot supply label text. This says nothing about whether
             # the control is a transparent wrapper for a descendant path.

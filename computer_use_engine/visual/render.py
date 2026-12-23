@@ -7,7 +7,7 @@ from __future__ import annotations
 from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import ref
 
 from computer_use.interaction.read.presentation.formatting import json_string
@@ -56,6 +56,15 @@ def render_legend(index: VisualIndex, *, window=None, marked=True) -> str:
     return "\n".join(lines)
 
 
+class _MarkedRecipe(NamedTuple):
+    kind: str
+    scope: object
+    digest: bytes
+    coordinates: ImageCoordinates
+    badges: tuple
+    unmarked: tuple
+
+
 class MarkedCopy:
     """Copy identical drawn pixels from a still-live view, never its capture or mapping."""
 
@@ -67,7 +76,7 @@ class MarkedCopy:
         # The badge only prints the number. Labels, confidence and frame
         # references always come from the new table, even on a bitmap hit.
         try:
-            return (
+            return _MarkedRecipe(
                 meta["kind"], meta["scope"], sha256(png).digest(), coordinates,
                 tuple((item.ref, item.rect) for item in index.elements),
                 tuple(_unmarked_regions(png, index, coordinates)),
@@ -86,7 +95,9 @@ class MarkedCopy:
 
     def copy(self, recipe):
         held = self._observation()
-        if held is None or self._digest is None or self._recipe != recipe or not isinstance(held.screenshot, PNG):
+        if held is None or self._digest is None or self._recipe != recipe:
+            return None
+        if not isinstance(held.screenshot, PNG):
             return None
         # The host may have refitted the image, or a caller edited it.
         # Verify the private copy itself before returning a fresh object.

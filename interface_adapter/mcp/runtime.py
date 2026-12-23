@@ -52,6 +52,7 @@ from computer_use.identity import Record, WeakIdentityMap
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
+from computer_use.protocol.primitives import required_item
 from computer_use.session.events import input_dispatched, observation_delivered
 from computer_use.session.images import presented_capture
 from computer_use.session.observation import (
@@ -382,7 +383,8 @@ class Runtime:
         if run["cancellation"].cancelled.is_set():
             return
         for observation in run.get("retiredCaptures", ()):
-            if name := self.retain_capture(run, observation):
+            name = self.retain_capture(run, observation)
+            if name:
                 number = observation.get("capturedAfterAction")
                 after = f" after Action #{number}" if number is not None else ""
                 if observation.get("kind") == "retired-read":
@@ -435,7 +437,7 @@ class Runtime:
                 if "capturedAfterAction" in observation:
                     mark["capturedAfterAction"] = observation["capturedAfterAction"]
                 if context:
-                    mark["context"] = {key: context[key] for key in ("id", "mode", "requires")}
+                    mark["context"] = {key: required_item(context, key) for key in ("id", "mode", "requires")}
                 run.setdefault("publishedObservations", {})[id(run["output"].content[-1])] = (text, mark)
                 self.presenter.delivered(observation, context=context)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
@@ -487,10 +489,9 @@ class Runtime:
                     if entry["kind"] != "observation" or entry["pinned"]:
                         break
                     event = entry["observation"]
-                    if (
-                        event.get("write") is not write or event.get("operationBudget") is not budget
-                        or event.get("source") is not write["source"] or "capturedAfterAction" in event
-                    ):
+                    if event.get("write") is not write or event.get("operationBudget") is not budget:
+                        break
+                    if event.get("source") is not write["source"] or "capturedAfterAction" in event:
                         break
                     event["capturedAfterAction"] = number
                     start -= 1
@@ -643,14 +644,14 @@ class Runtime:
             number = run["actions"].number_for(observation.pop("afterReceipt"))
             owner = run["receiptWrites"].get(number)
             shared = observation.pop("sharedRead", False)
-            if (
-                owner is not None and owner["source"] is observation["source"]
-                and (shared or not observation.get("explicitRead"))
-            ):
+            same_source = owner is not None and owner["source"] is observation["source"]
+            if same_source and (shared or not observation.get("explicitRead")):
                 observation["write"] = owner
                 observation["capturedAfterAction"] = number
-        elif action is not None and budget is not None and action[0] is budget and not observation.get("explicitRead"):
-            observation["capturedAfterAction"] = action[1]
+        else:
+            same_action = action is not None and budget is not None and action[0] is budget
+            if same_action and not observation.get("explicitRead"):
+                observation["capturedAfterAction"] = action[1]
         failure = None
         try:
             if budget is not None:
@@ -843,9 +844,10 @@ class Runtime:
         marked = observation_marked(original) if view is None else None
         delivery = self.prepared_image(png, marked=marked, visual=original.get("visual")) if png is not None else None
         coordinates = delivery.coordinates if delivery is not None else None
+        projected_view = view is not None and view.coordinates is not None and coordinates is not None
         if (
-            view is not None and view.coordinates is not None and coordinates is not None
-            and png is observation_marked(original) and coordinates.source_size == view.coordinates.delivered_size
+            projected_view and png is observation_marked(original)
+            and coordinates.source_size == view.coordinates.delivered_size
         ):
             # An overlay drawn on an already delivered view begins in that
             # view's grid, including its rulers. Project the source only once.
@@ -1092,7 +1094,8 @@ class Runtime:
             # The client can retain the image after dropping the observation text.
             # Keep its metadata label self-contained, shorten only the inline caption.
             caption = replace(caption, facts={**caption.facts, "omitContext": True})
-        if run is not None and run["active"] and (previous := run["imageOutputs"].get(output_key)):
+        previous = run["imageOutputs"].get(output_key) if run is not None and run["active"] else None
+        if previous:
             visual = caption.facts.get("visualText")
             prior = previous["caption"].facts.get("visualText")
             if visual and prior and visual != prior:
@@ -1383,7 +1386,8 @@ class Runtime:
         def marks(observed):
             marked = []
             for index, block in enumerate(result["content"]):
-                if not (entry := observed.get(id(block))):
+                entry = observed.get(id(block))
+                if not entry:
                     continue
                 text, mark = entry
                 if block["text"] != text:
@@ -1400,11 +1404,13 @@ class Runtime:
         meta["observationBlocks"] = marks(run.get("publishedObservations", {}))
         contexts = []
         for mark in meta["observationBlocks"]:
-            if context := mark.pop("context", None):
+            context = mark.pop("context", None)
+            if context:
                 contexts.append({"index": mark["index"], "sha256": mark["sha256"], **context})
         if contexts:
             meta["observationContext"] = contexts
-        if omitted := run.get("omittedObservations"):
+        omitted = run.get("omittedObservations")
+        if omitted:
             meta["omittedObservationBlocks"] = marks(omitted)
         completed = self.executor.take_activity_reports()
         if completed:

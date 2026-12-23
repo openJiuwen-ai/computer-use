@@ -8,6 +8,8 @@ from hashlib import sha256
 from itertools import pairwise
 from typing import NamedTuple
 
+from computer_use.protocol.primitives import is_exact_type
+
 from .outcome import strip_annotation
 
 _HISTORY = "computer_use_observations"
@@ -79,15 +81,17 @@ def observation_marks(blocks, marks):
     positions = {}
     if isinstance(marks, list):
         for mark in marks:
-            if isinstance(mark, dict) and type(mark.get("index")) is int:
+            if isinstance(mark, dict) and is_exact_type(mark.get("index"), int):
                 index = mark["index"]
                 positions[index] = mark if index not in positions else None
-    return {
-        index: mark
-        for index, mark in positions.items()
-        if mark and 0 <= index < len(blocks) and blocks[index]["type"] == "text"
-        and mark.get("sha256") == _digest(blocks[index]["text"])
-    }
+    verified = {}
+    for index, mark in positions.items():
+        if not mark or not 0 <= index < len(blocks):
+            continue
+        block = blocks[index]
+        if block["type"] == "text" and mark.get("sha256") == _digest(block["text"]):
+            verified[index] = mark
+    return verified
 
 
 _QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -137,13 +141,17 @@ def _tree_contexts(blocks, metadata, positions):
         parents = row.get("requires")
         token = row.get("id")
         mode = row.get("mode")
-        if (index in positions and isinstance(token, str) and token
-                and mode in ("full", "diff", "unchanged") and isinstance(parents, list)
-                and all(isinstance(item, str) and item and item != token for item in parents)
-                and (mode != "full" or not parents)):
-            contexts[index] = {"id": token, "requires": tuple(parents), "mode": mode}
-            if mode == "unchanged" and parents:
-                contexts[index]["unchanged_digest"] = row["sha256"]
+        if index not in positions or not isinstance(token, str) or not token:
+            continue
+        if mode not in ("full", "diff", "unchanged") or not isinstance(parents, list):
+            continue
+        if mode == "full" and parents:
+            continue
+        if not all(isinstance(item, str) and item and item != token for item in parents):
+            continue
+        contexts[index] = {"id": token, "requires": tuple(parents), "mode": mode}
+        if mode == "unchanged" and parents:
+            contexts[index]["unchanged_digest"] = row["sha256"]
     return contexts
 
 
@@ -187,12 +195,13 @@ def remember_observations(message, result, *, stopped=False):
             identified = _APP_HEADER.match(body)
             marked = "observationBlocks" in metadata
             recorded = index in positions if marked else identified or _ELEMENT_HEADER.match(body)
+            heading = _TREE.search(body) if recorded and index not in contexts else None
             if index in contexts:
                 # A real full tree can start with a bare row. Its text digest
                 # alone cannot substitute another handle's delivery lineage.
                 observations.append((offset, end, None))
                 history.setdefault("contexts", {})[offset] = contexts[index]
-            elif recorded and (heading := _TREE.search(body)):
+            elif heading:
                 # Local Element numbers alone do not identify an app/window.
                 # Trim older subtrees for budget, never cross-deduplicate them.
                 # A provider note can itself contain a verbatim "Tree: full".
@@ -200,7 +209,8 @@ def remember_observations(message, result, *, stopped=False):
                 terminal = not marked and result.get("isError") and block is blocks[-1] and "\n\n" in body
                 if terminal:
                     end = offset + len(body.partition("\n\n")[0])
-                complete = not terminal and identified and heading[1] == "full" and not _TREE.search(body, heading.end())
+                full = not terminal and identified and heading[1] == "full"
+                complete = full and not _TREE.search(body, heading.end())
                 digest = _digest(body) if complete else None
                 observations.append((offset, end, digest))
             elif not marked and not recorded:
@@ -221,10 +231,11 @@ def _observation_history(message):
         # boundaries remain numeric. Use only offsets in the verified spans.
         contexts = history.get("contexts", {})
         if any(isinstance(key, str) for key in contexts):
-            history = {**history, "contexts": {
-                start: contexts.get(start, contexts.get(str(start))) for start, _, _ in history["observations"]
-                if start in contexts or str(start) in contexts
-            }}
+            restored = {}
+            for start, _, _ in history["observations"]:
+                if start in contexts or str(start) in contexts:
+                    restored[start] = contexts.get(start, contexts.get(str(start)))
+            history = {**history, "contexts": restored}
         return history
     return None
 
@@ -369,7 +380,9 @@ def compact_superseded_observations(messages):
         by_message.setdefault(index, {})[start] = summary
     for index, replacements in by_message.items():
         message = messages[index]
-        messages[index] = _replace_observations(message, _observation_history(message), replacements, retain_replaced=True)
+        messages[index] = _replace_observations(
+            message, _observation_history(message), replacements, retain_replaced=True
+        )
         changed = True
     return changed
 
@@ -634,7 +647,8 @@ def _context_gaps(contexts, replacements, histories):
     latest_repeat = {}
     for index, start in reversed(unresolved):
         row = contexts[index, start]
-        if digest := row.get("unchanged_digest"):
+        digest = row.get("unchanged_digest")
+        if digest:
             key = (tuple(row["requires"]), digest)
             if latest_repeat.setdefault(key, index) > index and row["id"] not in referenced:
                 replacements[index][start] = _OMITTED_REPEAT
@@ -663,11 +677,11 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
         return False
     total = sum(len(messages[index].content) for index in indexes)
     histories = {index: _observation_history(messages[index]) for index in indexes}
-    contexts = {
-        (index, start): context
-        for index, history in histories.items() if history
-        for start, context in history.get("contexts", {}).items()
-    }
+    contexts = {}
+    for index, history in histories.items():
+        if history:
+            for start, context in history.get("contexts", {}).items():
+                contexts[index, start] = context
     if total <= budget and not contexts:
         return False
     # Reserve everything that must survive, including receipts in older replies.
@@ -708,5 +722,7 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
         changed = True
     gaps = _context_gaps(contexts, replacements, histories)
     for index in replacements.keys() | gaps.keys():
-        messages[index] = _replace_observations(messages[index], histories[index], replacements[index], gaps=gaps[index])
+        messages[index] = _replace_observations(
+            messages[index], histories[index], replacements[index], gaps=gaps[index]
+        )
     return changed or bool(gaps) or bool(replacements)

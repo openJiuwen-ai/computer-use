@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from computer_use_mcp.progress import (
     cooperative_stop_notice,
@@ -99,7 +100,8 @@ def _route_recovery(meta, stopped, previous_turn):
     warning = "Stopped by the user. Do not continue." if stopped else "Do not replay."
     if not stopped and previous_turn:
         warning = "The user stopped an earlier request. Do not replay."
-    if posted := post_notice(events, aggregate=True):
+    posted = post_notice(events, aggregate=True)
+    if posted:
         warning = f"{posted} {warning}"
     return notice, (
         f"\nInterrupted replies through Execution #{latest['executionId']}: "
@@ -139,7 +141,7 @@ def _route_observation(meta, blocks, captures, worker):
             title, _, instructions = continuation.partition("\n")
             displayed.append(title)
             number = omitted[index].get("capture")
-            if worker and type(number) is int and instructions:
+            if worker and is_exact_type(number, int) and instructions:
                 deferred[index] = title + separator + diagnostic
                 execution = meta["progress"]["executionId"]
                 aliases.append((number, f"\nDeferred observation (Execution #{execution})\n{instructions}"))
@@ -157,11 +159,12 @@ def _route_observation(meta, blocks, captures, worker):
 
 def _route_terminal(meta, blocks):
     """Only the producer identifies the diagnostic inside the printed text."""
-    if diagnostic := meta.get("terminalDiagnostic"):
+    diagnostic = meta.get("terminalDiagnostic")
+    if diagnostic:
         return diagnostic
     chars = meta.get("terminalSuffixChars")
     tail = blocks[-1].get("text", "") if blocks else ""
-    return tail[-chars:] if type(chars) is int and 0 < chars <= len(tail) else ""
+    return tail[-chars:] if is_exact_type(chars, int) and 0 < chars <= len(tail) else ""
 
 
 def _route_diagnostic(meta, terminal):
@@ -625,11 +628,13 @@ class ComputerUseToolkit:
             if not tail.endswith(terminal):
                 data["content"] += "\n\n" + terminal
         interrupted = tool_metadata.get("interruptedProgress") if isinstance(tool_metadata, dict) else None
-        if isinstance(interrupted, dict) and type(interrupted.get("executionId")) is int:
+        if isinstance(interrupted, dict) and is_exact_type(interrupted.get("executionId"), int):
             data["interrupted_progress"] = interrupted
-            if earlier := tool_metadata.get("earlierInterruptedProgress"):
+            earlier = tool_metadata.get("earlierInterruptedProgress")
+            if earlier:
                 data["earlier_interrupted_progress"] = earlier
-            if omitted := tool_metadata.get("omittedInterruptions"):
+            omitted = tool_metadata.get("omittedInterruptions")
+            if omitted:
                 data["omitted_interruptions"] = omitted
             previous = self.connection.previous_turn_stop(interrupted)
             if previous:
@@ -692,7 +697,7 @@ class ComputerUseToolkit:
         notice, recovery = _route_recovery(meta, stop == "recovered", data.get("previous_turn_stop", False))
         progress = meta.get("progress") or {}
         session, generation = progress.get("sessionId"), progress.get("workerGeneration")
-        worker = (session, generation) if session and type(generation) is int else None
+        worker = (session, generation) if session and is_exact_type(generation, int) else None
         captures = _route_captures(meta, blocks, output.success) if worker is not None else ()
         observation, deferred = _route_observation(meta, blocks, captures if output.success else (), worker)
         if deferred:

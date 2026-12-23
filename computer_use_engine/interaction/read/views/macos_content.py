@@ -314,7 +314,10 @@ class MacWindowSource(PreparedWindowSource):
                 # request still delivers no image or visual references.
                 and (
                     member_view in ("both", "image")
-                    or member_view == "tree" and request.explicit_window and item["node"] is not None and not recollecting
+                    or (
+                        member_view == "tree" and request.explicit_window
+                        and item["node"] is not None and not recollecting
+                    )
                 )
                 and "nativeWindowReadVisibility" in controller.port.connection.capabilities
             ),

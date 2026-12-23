@@ -42,7 +42,7 @@ def parser():
     )
     result.add_argument(
         "--input-mode", choices=("default", "foreground"),
-        help="Use foreground to activate the target before App.read() and operate it with the system mouse and keyboard.",
+        help="Use foreground to activate the target before app.read() and use the system mouse and keyboard.",
     )
     result.add_argument("--max-iterations", type=int)
     result.add_argument("--debug", action="store_true")

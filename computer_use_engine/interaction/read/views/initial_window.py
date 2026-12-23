@@ -50,10 +50,11 @@ def _attached_feedback_member(instance, plan, directory, permitted, principal):
     if child in plan.attempted or plan.requested.get(child) != {"tree"}:
         return None
     item = permitted.get(child.window)
-    if (
-        item is not None and item["kind"] == "dialog" and item["modal"] is False and item["parentState"] == "known"
-        and item["parent"] == principal and item.get("node") and directory.get("focusedWindow") != child.window
-    ):
+    if item is None or item["kind"] != "dialog" or item["modal"] is not False:
+        return None
+    if item["parentState"] != "known" or item["parent"] != principal:
+        return None
+    if item.get("node") and directory.get("focusedWindow") != child.window:
         return member_target(instance, item)
     return None
 

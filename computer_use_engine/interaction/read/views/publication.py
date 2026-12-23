@@ -632,10 +632,8 @@ def publish(
             instance_state, captured_lookup, returned_windows, generation, native_session,
             sources=captured_name_sources,
         )
-        if (
-            captured_image is not None and result.visual is not None and result.visual.elements
-            and controller.adapters.image_delivery_required()
-        ):
+        has_visual = captured_image is not None and result.visual is not None and result.visual.elements
+        if has_visual and controller.adapters.image_delivery_required():
             from computer_use.session.visual_continuation import retain_visual_frame
 
             retain_visual_frame(

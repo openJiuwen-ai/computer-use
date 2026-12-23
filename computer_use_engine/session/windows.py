@@ -234,17 +234,17 @@ class WindowReferences:
     def delivered_image(state, view):
         """Pending sampling does not replace a fixed window's delivered view."""
         binding = getattr(view, "_window_identity", None)
+        retained = getattr(view, "_image", None)
         if binding is not None:
             identity = WindowIdentity(binding.root_window, binding.surface, binding.instance)
             image = state.window_images.get(identity)
             if image is not None:
                 return image
             # A fixed handle can still hold the displaced or historical frame.
-            if view._image is not None and view._image.generation <= state.window_image_generations.get(identity, -1):
+            if retained is not None and retained.generation <= state.window_image_generations.get(identity, -1):
                 return None
         # The fixed view owns these delivered pixels; App state may name another view.
-        # pylint: disable-next=protected-access
-        return view._image
+        return retained
 
     def capture_references(self):
         """Live delivered/pending canvas maps, piggybacked on native captures."""

@@ -171,11 +171,9 @@ class CollectionPlan:
         # A new dialog can also change the opener's content. Prioritize
         # the dialog, then finish only the original still-live window.
         early = self.early_tree
-        if (
-            early is not None and early in self.requested and early.window in permitted
-            and WindowIdentity.of(permitted[early.window]) == early
-            and (newly_seen or early not in self.order)
-        ):
+        eligible = early is not None and early in self.requested and early.window in permitted
+        retained = eligible and WindowIdentity.of(permitted[early.window]) == early
+        if retained and (newly_seen or early not in self.order):
             self.order = tuple(identity for identity in self.order if identity != early) + (early,)
         source_window = self.related.original_window if self.related is not None else None
         source_live = (

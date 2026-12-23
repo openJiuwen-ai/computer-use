@@ -156,7 +156,8 @@ class LazyObservation(FrozenRecord):
             # projection but replace the pixels with the marked display copy so
             # the numbered evidence is not silently dropped.
             presentation = ObservationPresentation(
-                prepend(presentation.document), marked if marked is not None else presentation.screenshot, presentation.coordinates
+                prepend(presentation.document), marked if marked is not None else presentation.screenshot,
+                presentation.coordinates,
             )
         object.__setattr__(clone, "_presentation", presentation)
         object.__setattr__(clone, "_rendered_text", None)
@@ -260,10 +261,11 @@ def bind_observation_presentation(
         return previous
     presentation = ObservationPresentation(document, screenshot, coordinates)
     object.__setattr__(state, "_presentation", presentation)
-    if screenshot is not None and state._data.get("marked") is not None:
-        # Replace the full-size draft with the exact output. Keeping both
-        # would retain two different badge layouts after fitting.
-        object.__setattr__(state, "_data", MappingProxyType(dict(state._data, marked=screenshot)))
+    if screenshot is not None and observation_marked(state) is not None:
+        # Read the stored fields directly so binding never renders text or
+        # substitutes the delivered screenshot for the original capture.
+        data = {key: FrozenRecord.__getitem__(state, key) for key in state}
+        object.__setattr__(state, "_data", MappingProxyType(dict(data, marked=screenshot)))
     object.__setattr__(state, "_rendered_text", None)
     # Only the default presentation fallback follows image pixels. Explicit
     # native facts retain screen/AX geometry and are never display-transformed.

@@ -139,7 +139,9 @@ def _line_layout(member, regions, occurrences):
     """Compare a member's visible OCR to AX in its own native screen space."""
     coordinates = member["coordinates"]
     sx, b, c, sy, x0, y0 = coordinates["toNative"]
-    if b or c or sx <= 0 or sy <= 0:
+    if b or c:
+        return None
+    if sx <= 0 or sy <= 0:
         return None
     return coordinates["nativeSpace"], [
         (

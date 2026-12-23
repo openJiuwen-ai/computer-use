@@ -13,6 +13,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 from computer_use.native.contracts import Binding
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.types import ElementState
 
 
@@ -77,7 +78,7 @@ class CapturedElementDetails:
 
     def __call__(self, element: int) -> CapturedElementDocument:
         """Return this number's retained captures, or report an absent or conflicting alias."""
-        if type(element) is not int or element < 0:
+        if not is_exact_type(element, int) or element < 0:
             raise local_failure("details element must be a nonnegative integer")
         reference = str(element)
         sources = self._references.get(reference, ())
@@ -115,7 +116,7 @@ def captured_state(document: object, binding: Binding) -> ElementState:
 
     def same(key, choices=None):
         first = reports[0].get(key)
-        valid = type(first) is bool if choices is None else first in choices
+        valid = isinstance(first, bool) if choices is None else first in choices
         if not valid:
             return None
         for report in reports[1:]:

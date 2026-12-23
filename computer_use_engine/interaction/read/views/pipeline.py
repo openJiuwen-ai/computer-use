@@ -69,9 +69,9 @@ class InterfaceReadPipeline:
             except (ComputerUseError, TimeoutError) as error:
                 raise_unrecoverable_observation_error(controller, related.original.session, generation, error)
             else:
+                ready = complete_surface_directory(sampled) and changes.can_start_tree(sampled)
                 if (
-                    complete_surface_directory(sampled) and changes.can_start_tree(sampled)
-                    and original_lifecycle(related.original, sampled, related.original_window) == "observed"
+                    ready and original_lifecycle(related.original, sampled, related.original_window) == "observed"
                     and not related.new_surfaces(sampled)
                 ):
                     return sampled

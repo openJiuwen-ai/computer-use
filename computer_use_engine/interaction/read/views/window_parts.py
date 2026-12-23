@@ -69,10 +69,12 @@ class WindowPart:
     def recheck_image_after_timeout(self, directory: NativeDirectory) -> None:
         """An already scheduled later directory can confirm the original image alone."""
         source, image = self.source, self.image
+        if source is None or source.scope_confirmed or image is None:
+            return
+        if source.image is not image or self.image_confirmed is not None or image.rechecked_scope is not None:
+            return
         if (
-            source is None or source.scope_confirmed or image is None or source.image is not image
-            or self.image_confirmed is not None or image.rechecked_scope is not None
-            or image.target.root_window != self.identity.window
+            image.target.root_window != self.identity.window
             or not any(gap.component == "directory" for gap in source.gaps)
             or directory["observed"]["id"] == source.directory["observed"]["id"]
         ):

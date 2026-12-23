@@ -297,13 +297,16 @@ async def reconcile_lookup_source(controller, ui, owner, context, error, lookup_
     if failed is None or failed.session != instance.session or instance.owners.get(failed.root_window) is not owner:
         return False
     proxy = isinstance(error, QueryRootUnavailable)
-    if (proxy and error.binding != failed) or error.effect != "none" or error.scope_cleanup is not None:
+    if proxy and error.binding != failed:
+        return False
+    if error.effect != "none" or error.scope_cleanup is not None:
         return False
     # A failed AX proxy alone has no authority to retire a window. An App
     # lookup may recover a delivered primary; the fixed root stays fixed.
     # pylint: disable-next=protected-access
     anchor = ui._anchor
-    if proxy and (anchor is None or error.native_domain == "UIA" and failed.root_window == anchor):
+    refresh_proxy = proxy and (anchor is None or error.native_domain == "UIA" and failed.root_window == anchor)
+    if refresh_proxy:
         controller.state(owner).query_target = None
         await refresh(controller, ui, accessibility=True)
         current = instance.members.get(failed.root_window)

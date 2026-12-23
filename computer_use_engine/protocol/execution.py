@@ -371,17 +371,15 @@ def decode_begin(value):
         explicit_global_write = (
             result["target"]["global"] is True and mode == "write" and intent.get("globalInput") is True
         )
-        if (
-            not explicit_global_write
-            or (
-                intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", "showWindow", *held_drag_intents)
-                and not (
-                    intent["kind"] in ("replace", "focus", "openMenu", "action")
-                    and isinstance(intent["parameters"], dict) and "windowPoint" in intent["parameters"]
-                )
-            )
-            or "clickContract" in result
-        ):
+        primitive_input = intent["kind"] in (
+            "click", "scroll", "drag", "insert", "paste", "key", "showWindow", *held_drag_intents,
+        )
+        window_action = (
+            intent["kind"] in ("replace", "focus", "openMenu", "action")
+            and isinstance(intent["parameters"], dict) and "windowPoint" in intent["parameters"]
+        )
+        allowed_input = primitive_input or window_action
+        if not explicit_global_write or not allowed_input or "clickContract" in result:
             raise ValueError("protocol: global scope requires an explicit primitive input")
     if intent.get("globalInput") and result["target"].get("global") is not True:
         raise ValueError("protocol: explicit global input requires the global session scope")
@@ -420,11 +418,13 @@ def decode_begin(value):
         raise ValueError("protocol: showing a window requires an explicit global window request")
     if intent["kind"] == "read" and parameters:
         target = result["target"]
-        if (
+        invalid_options = (
             set(parameters) - {"windowVisibility", "windowCaptureCatalogue"}
             or any(value is not True for value in parameters.values())
             or ("windowCaptureCatalogue" in parameters and target.get("node") is not None)
-            or any((target.get(key) is None for key in ("instance", "rootWindow", "surface")))
+        )
+        if (
+            invalid_options or any(target.get(key) is None for key in ("instance", "rootWindow", "surface"))
             or target.get("capture") is not None
         ):
             raise ValueError("protocol: window preparation needs an exact window read")

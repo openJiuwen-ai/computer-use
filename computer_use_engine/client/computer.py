@@ -37,7 +37,7 @@ from computer_use.interaction.read.presentation.element_details import captured_
 from computer_use.interaction.requests import ComputerInput
 from computer_use.native.contracts import Intent
 from computer_use.protocol.captures import capture_metadata, discard_visual_text
-from computer_use.protocol.primitives import nonempty
+from computer_use.protocol.primitives import is_exact_type, nonempty
 from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
 from computer_use.session.capture_options import visual_overflow, visual_text_scope
 from computer_use.session.events import drag_result_completed
@@ -590,6 +590,7 @@ class App:
         self._window_title = window_title
         self._catalog_identifier = scope.get("_identifier")
         self._title_window_ref = None
+        self._last_marks = None
         controller.register(self, scope)
         from computer_use.session.interfaces import InstanceState
 
@@ -664,8 +665,7 @@ class App:
         own rules.
         """
         _window(window)
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(timeout_ms) is not int or not 0 <= timeout_ms <= 10000:
+        if not is_exact_type(timeout_ms, int) or not 0 <= timeout_ms <= 10000:
             raise local_failure("timeout_ms must be an integer in 0-10000")
         # pylint: disable-next=unidiomatic-typecheck
         if type(target) is int:
@@ -781,7 +781,8 @@ class App:
                 lambda: self._controller.run(ObserveUI(self, requested, full, menu_path, allow_foreground, window))
             )
 
-        if view == "tree" or visual == "never" or (visual == "auto" and not supported):
+        skip_visual = visual == "never" or (visual == "auto" and not supported)
+        if view == "tree" or skip_visual:
             with visual_text_scope(False):
                 return await observe(view)
 
@@ -817,7 +818,8 @@ class App:
             if result is not prepared:
                 # A controller can supply a direct observation without a host event.
                 result = prepare(result)
-        if (index := getattr(result, "visual", None)) is not None:
+        index = getattr(result, "visual", None)
+        if index is not None:
             self._visual = index
             self._visual_frame = index.frame_id
             self._visual_window = window
@@ -1196,7 +1198,7 @@ class Element:
                 raise local_failure("until_text requires a fresh element read without a cursor")
             if timeout_ms is None:
                 timeout_ms = 2000
-        if timeout_ms is not None and (type(timeout_ms) is not int or not 1 <= timeout_ms <= 30000):
+        if timeout_ms is not None and (not is_exact_type(timeout_ms, int) or not 1 <= timeout_ms <= 30000):
             raise local_failure("timeout_ms must be an integer in 1-30000")
         request = ObserveElement(self._owner, self._snapshot, cursor, until_text, timeout_ms)
         return operation(lambda: self._controller.run(request))

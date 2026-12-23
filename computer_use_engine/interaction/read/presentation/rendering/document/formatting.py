@@ -55,7 +55,8 @@ def format_document(
     used_note_lines = 0
     for position, part in enumerate(document.parts):
         if not isinstance(part, DisplayTree):
-            if incremental and not tree_index and heading is None and part.kind == "tree_heading":
+            first_heading = incremental and not tree_index and heading is None
+            if first_heading and part.kind == "tree_heading":
                 # A later scope refresh may promote unchanged to diff.
                 heading = (position, part)
                 parts.append("")

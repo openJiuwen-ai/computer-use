@@ -4,17 +4,28 @@
 
 import hashlib
 import weakref
+from typing import NamedTuple
 
 from computer_use.identity import WeakIdentityMap
 from computer_use.protocol.captures import bind_capture_metadata
 from computer_use.protocol.png import PNG
 
 
+class _RetainedImage(NamedTuple):
+    fingerprint: bytes
+    delivery: object
+    data: None
+    metadata: object
+    scope: object
+    members: tuple
+
+
 def _retained(prepared):
     # The transport string belongs to one execution. Keep only the PNG, its
     # authority and the exact member structure when a script stores this view.
     fingerprint, delivery, _, metadata, scope, members = prepared
-    return fingerprint, delivery, None, metadata, scope, tuple(_retained(member) for member in members)
+    children = tuple(_retained(member) for member in members)
+    return _RetainedImage(fingerprint, delivery, None, metadata, scope, children)
 
 
 def prepare_reprint(view, deliveries, encode):

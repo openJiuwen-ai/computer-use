@@ -189,10 +189,13 @@ def decode_directory(value):
                 raise ValueError("protocol: window catalogue requires native metadata for the exact instance")
     elif result["kind"] == "applications":
         if "runningHint" in result:
+            scope_fields = (
+                "path", "installation", "scope", "windowTitle", "endedApplications",
+                "launchSelector", "nativeProcessNames",
+            )
             if (
                 result["platform"] != "macos" or result["runningHint"].startswith("/")
-                or any(key in result for key in ("path", "installation", "scope", "windowTitle", "endedApplications",
-                                                 "launchSelector", "nativeProcessNames"))
+                or any(key in result for key in scope_fields)
             ):
                 raise ValueError("protocol: invalid running application hint scope")
         elif "launchSelector" in result:

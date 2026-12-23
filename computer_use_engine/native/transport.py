@@ -371,10 +371,8 @@ class ConnectionPort:
                 "strict window collection requires a supporting Windows driver", "unsupported_operation"
             )
         self._check(operation)
-        if (
-            query["kind"] == "surfaces" and self.platform == "windows" and reading_write_result.get()
-            and "nativeVisualResponseV1" in self.capabilities
-        ):
+        windows_surfaces = query["kind"] == "surfaces" and self.platform == "windows"
+        if windows_surfaces and reading_write_result.get() and "nativeVisualResponseV1" in self.capabilities:
             # Discover newly owned windows after the existing pixel grace.
             # Ordinary discovery and input preparation do not request it.
             query = dict(query, settleVisualInput=True)
@@ -1000,12 +998,10 @@ class ConnectionPort:
                         detail="The continuation is no longer retained for this element and relationship.",
                     )
                 )
-        if (
-            decode_response is not None
-            and ((self.platform == "macos" and focused_element) or (self.platform == "windows" and whole_window))
-            and page is None and request.max_nodes >= 128 and request.max_depth >= 4
-            and "nativeObservationDeltaV1" in self.connection.capabilities
-        ):
+        delta_scope = (self.platform == "macos" and focused_element) or (self.platform == "windows" and whole_window)
+        full_read = decode_response is not None and delta_scope and page is None
+        large_read = full_read and request.max_nodes >= 128 and request.max_depth >= 4
+        if large_read and "nativeObservationDeltaV1" in self.connection.capabilities:
             decode_response = self._observation_frames.decoder(self.platform, target, query, decode_response)
         result = await self.connection.request(
             "inspect",
