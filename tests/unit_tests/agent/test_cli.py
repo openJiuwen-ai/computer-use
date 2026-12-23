@@ -156,7 +156,7 @@ def _wait_for_cli_start(process, home):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            stdout, stderr = process.communicate()
+            stdout, stderr = process.communicate(timeout=5)
             raise AssertionError(f"CLI exited during startup ({process.returncode}): {stdout}{stderr}")
         for journal in runs.glob("*/events.jsonl"):
             with journal.open(encoding="utf-8") as stream:
@@ -192,7 +192,7 @@ def _running_cli(server, home, *args):
     finally:
         if process.poll() is None:
             process.kill()
-            process.communicate()
+            process.communicate(timeout=5)
 
 
 def test_interactive_commands_preserve_execution_session(model_server, tmp_path):
