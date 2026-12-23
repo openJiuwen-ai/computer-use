@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use_browser.controls import interact_node
+from computer_use_browser.disclosure import wait_for_disclosure
 from computer_use_browser.protocols import Attempt, Rejected
 
 
@@ -93,3 +94,43 @@ def test_loading_click_never_renews_an_exhausted_budget(monkeypatch):
     with pytest.raises(Rejected, match="target_obscured"):
         _run(tab, Attempt(monotonic() + 3), AsyncMock())
     assert sent == []
+
+
+def _disclosure_tab(*results):
+    replies = [{"listeners": [{"type": kind, "backendNodeId": node} for kind, node in row]} for row in results]
+    listeners = AsyncMock(side_effect=replies)
+    return SimpleNamespace(last_disclosure=None, session=SimpleNamespace(send=listeners))
+
+
+def test_disclosure_waits_only_for_its_own_new_handler():
+    state = {"state": [None, None, False], "loading": True, "inline": True}
+    early = [("click", 7), ("click", 9), ("focus", 7)]
+    tab = _disclosure_tab(early, [*early, ("click", 7)])
+    probe = AsyncMock(return_value=state)
+    asyncio.run(wait_for_disclosure(tab, "bound", ("doc", 7), state, Attempt(monotonic() + 3), probe))
+    assert tab.session.send.await_count == 2
+    tab.session.send.assert_awaited_with(
+        "DOMDebugger.getEventListeners", {"objectId": "bound", "depth": 1, "pierce": True}
+    )
+    probe.assert_awaited_once()
+
+
+def test_loading_disclosure_preserves_timeout_and_never_replays_unknown():
+    state = {"state": [None, None, False], "loading": True, "inline": False}
+    tab = _disclosure_tab([])
+    probe = AsyncMock()
+    for dispatch in ("partial", "unknown", "dispatched", "notDispatched"):
+        attempt = Attempt(monotonic() + 0.5, dispatch=dispatch)
+        with pytest.raises(Rejected, match="page_not_ready"):
+            asyncio.run(wait_for_disclosure(tab, "bound", ("doc", 7), state, attempt, probe))
+        assert attempt.dispatch == dispatch
+    assert tab.session.send.await_count == 1
+    probe.assert_not_awaited()
+
+
+def test_disclosure_cannot_follow_an_expansion_during_wait():
+    state = {"state": ["false", None, False], "loading": True, "inline": True}
+    tab = _disclosure_tab([("click", 7)])
+    probe = AsyncMock(return_value={**state, "state": ["true", None, True]})
+    with pytest.raises(Rejected, match="target_changed"):
+        asyncio.run(wait_for_disclosure(tab, "bound", ("doc", 7), state, Attempt(monotonic() + 3), probe))

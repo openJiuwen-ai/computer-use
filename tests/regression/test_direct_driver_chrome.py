@@ -183,3 +183,30 @@ def test_ax_owned_outside_button_cannot_escape_named_region(local_url):
             await driver.close()
 
     asyncio.run(exercise())
+
+
+def test_disclosure_guard_uses_node_and_panel_state_across_snapshots(local_url, monkeypatch):
+    html = b"""<!doctype html><title>Disclosures</title>
+    <div><a id="still" href="javascript:;" data-role="collapsible"
+            onclick="counter.textContent+='x'">Unchanged</a></div><section hidden>Closed</section>
+    <div><a id="toggle" href="javascript:void(0)" aria-expanded="false" aria-controls="panel"
+            onclick="panel.hidden=!panel.hidden;this.ariaExpanded=String(!panel.hidden)">Toggle</a></div>
+    <section id="panel" hidden>Gift boxed</section>
+    <output id="counter">Count</output>"""
+    monkeypatch.setitem(globals(), "HTML", html)
+    with BrowserSession(headless=True, backend="cdp") as sdk:
+
+        def call(kind, **fields):
+            return sdk.perform({"kind": kind, **fields}, timeout_ms=30000)
+
+        assert call("navigate", url=local_url)["status"] == "ok"
+        assert call("click", target={"by": "selector", "query": "#still"})["status"] == "ok"
+        view = call("snapshot")["value"]
+        ref = re.search(r"\[(e\d+)\] link Unchanged", view["text"])[1]
+        refused = call("click", target={"by": "ref", "ref": ref, "snapshotId": view["snapshotId"]})
+        assert refused["reason"] == "no_progress"
+        assert [item["dispatch"] for item in refused["attempts"]] == ["notDispatched"]
+        assert call("locate", target={"by": "selector", "query": "#counter"})["value"]["text"] == "Countx"
+        for visible in (True, False):
+            assert call("click", target={"by": "role", "role": "link", "name": "Toggle"})["status"] == "ok"
+            assert ("Gift boxed" in call("snapshot")["value"]["text"]) == visible
