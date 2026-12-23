@@ -201,6 +201,7 @@ async def start_windows_worker(
     env,
     *,
     module="computer_use_mcp.runtime",
+    worker_script=None,
     module_args=(),
     stderr=asyncio.subprocess.DEVNULL,
     on_spawned=None,
@@ -272,8 +273,7 @@ async def start_windows_worker(
         env.pop("COMPUTER_USE_PREVIEW_FD", None)
         child = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-m",
-            module,
+            *([worker_script] if worker_script else ["-m", module]),
             *module_args,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
