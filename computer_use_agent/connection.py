@@ -33,6 +33,8 @@ _DESKTOP_ENV = (
 
 # Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
 interruption = ContextVar("computer_use_interruption", default=None)
+# Final utterances submitted to this turn. The next Agent decision consumes them together.
+turn_updates = ContextVar("computer_use_turn_updates", default=None)
 
 
 class HostActivityTurn:

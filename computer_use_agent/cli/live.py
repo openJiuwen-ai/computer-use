@@ -10,7 +10,6 @@ import sys
 from contextlib import (
     AsyncExitStack,
     ExitStack,
-    aclosing,
     asynccontextmanager,
     nullcontext,
     redirect_stderr,
@@ -25,6 +24,7 @@ from uuid import uuid4
 
 from computer_use_agent.cli.config import build, load
 from computer_use_agent.cli.panel_build import panel_executable
+from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 from computer_use_agent.live.lab import browser, child_environment
 from computer_use_agent.live.scope import WindowScope
 
@@ -32,13 +32,6 @@ EXAMPLES = {
     "cars": "找出日本产的四缸车，按马力从高到低排序，打开第一辆的详情。",
     "studio": "改成露天影展，配色用午夜蓝，标题居中加粗，天空选星芒，再预览作品。",
 }
-_RECOVERY = {
-    "desktop_point": "缺少有效的桌面截图，本次定位未生效。请核对目标窗口。",
-    "repeated_cycle": "检测到重复操作，尚未确认页面变化。请核对目标窗口，避免重复提交。",
-    "still_frame": "目标窗口画面没有变化，操作结果尚未确认。",
-}
-_STOPPED = "已停止。已派发的操作可能生效，请核对窗口。"
-_UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
 
 
 def settings_for(args):
@@ -68,113 +61,6 @@ def settings_for(args):
     return settings
 
 
-class Session:
-    """Keep one conversation and at most one running tool producer across corrections."""
-
-    def __init__(self, agent, publish):
-        self.agent = agent
-        self.publish = publish
-        self.conversation = uuid4().hex
-        self.worker = self.current = self.pending = None
-        self.signal = asyncio.Event()
-        self.closed = False
-        self.revision = 0
-        self.recovery = None
-
-    @property
-    def busy(self):
-        return bool(self.current or self.pending)
-
-    def submit(self, text):
-        if self.closed:
-            return
-        self.revision += 1
-        self.pending = self.revision, text
-        if self.current and not self.current.done() and not self.current.cancelling():
-            self.signal.set()
-            self.current.cancel()
-        if not self.worker or self.worker.done():
-            self.worker = asyncio.create_task(self._consume())
-
-    async def _consume(self):
-        while self.pending and not self.closed:
-            revision, text = self.pending
-            self.pending = None
-            result = _STOPPED
-            if text is not None:
-                self.recovery = None
-                self.publish("正在处理…", True)
-                self.signal = asyncio.Event()
-                self.current = asyncio.create_task(self.run(text, revision))
-                try:
-                    result = await self.current
-                except asyncio.CancelledError:
-                    pass
-                except Exception:  # noqa: BLE001 - model and transport errors are private to the host
-                    result = self.recovery or _UNCONFIRMED
-                finally:
-                    self.current = None
-            if revision == self.revision and not self.closed:
-                self.publish(result, False)
-
-    async def run(self, text, revision=None):
-        from computer_use_agent.connection import interruption
-
-        token = interruption.set(self.signal)
-        try:
-            return await self._stream(text, revision)
-        finally:
-            interruption.reset(token)
-
-    async def _stream(self, text, revision):
-        fragments = []
-        answer = ""
-        async with aclosing(self.agent.stream({"query": text, "conversation_id": self.conversation})) as chunks:
-            async for chunk in chunks:
-                if self.closed or (revision is not None and self.revision != revision):
-                    break
-                payload = getattr(chunk, "payload", None)
-                if not isinstance(payload, dict):
-                    continue
-                content = payload.get("content") or payload.get("output")
-                if chunk.type == "answer" and payload.get("result_type") == "error":
-                    raise RuntimeError(_UNCONFIRMED)
-                if not isinstance(content, str):
-                    continue
-                if chunk.type == "llm_output":
-                    fragments.append(content)
-                    self.publish("".join(fragments), True)
-                elif chunk.type == "answer":
-                    answer = content
-        return answer or "".join(fragments) or self.recovery or _UNCONFIRMED
-
-    def event(self, kind, data):
-        if self.closed or self.pending or not self.current:
-            return
-        if kind == "tool_call":
-            self.publish(data.get("arguments", {}).get("title") or "正在操作…", True)
-        elif kind == "preview_changed" and data["same_target"]:
-            self.publish("画面已更新，正在核对…", True)
-        elif kind == "desktop_recovery" and data.get("reason") in _RECOVERY:
-            self.recovery = _RECOVERY[data["reason"]]
-            self.publish(self.recovery, True)
-        elif kind == "tool_result":
-            result = data.get("result") or {}
-            meta = (result.get("_meta") or {}).get("computer-use") or {}
-            if any(item.get("status") == "verified" for item in meta.get("receipts", ())):
-                self.recovery = None
-            self.publish("正在核对操作结果…", True)
-
-    async def close(self):
-        self.closed = True
-        self.pending = None
-        if self.current and not self.current.done() and not self.current.cancelling():
-            self.signal.set()
-            self.current.cancel()
-        if self.worker:
-            await self.worker
-
-
 async def _commands(reader):
     async for line in reader:
         if len(line) > 65536 or not line.endswith(b"\n"):
@@ -191,6 +77,8 @@ async def _normal_command(session, event):
         session.submit(None)
     elif event.get("type") == "text" and isinstance(text, str) and text.strip():
         session.submit(text.strip())
+    elif event.get("type") == "speech" or event.get("action") == "end_listening":
+        await session.receive(event)
 
 
 @asynccontextmanager
@@ -277,7 +165,7 @@ async def _ordinary(settings, target, send):
         def publish(text, busy):
             send({"type": "status", "id": str(session.revision), "busy": busy, "text": text})
 
-        session = Session(agent, publish)
+        session = Session(agent, publish, report=send)
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
         try:

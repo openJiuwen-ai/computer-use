@@ -18,7 +18,7 @@ from openjiuwen.core.runner.runner import Runner
 
 from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
-from .connection import McpConnection
+from .connection import McpConnection, interruption, turn_updates
 from .live.scope import WindowActions, catalogue
 from .outcome import annotate_result
 from .prompt import system_prompt
@@ -283,6 +283,13 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
+        # A route can bypass MCP entirely. Check the originating turn before entering any dispatch path.
+        stopped = interruption.get()
+        if stopped is not None and stopped.is_set():
+            raise asyncio.CancelledError
+        if turn_updates.get():
+            message = "用户已补充要求，本次调用未派发。请结合已有结果和新要求继续。"
+            return ToolOutput(success=False, data={"content": message}, error=message)
         if self.window_scope is not None and name != "computer_use_reset":
             if name != "computer_use" or not isinstance(inputs, dict) or set(inputs) != {"clicks"}:
                 return ToolOutput(

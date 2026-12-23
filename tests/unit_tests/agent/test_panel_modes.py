@@ -5,34 +5,8 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-
-import pytest
 
 from computer_use_agent.cli import live
-
-
-def test_transcript_classification_is_stateless_text_only():
-    from computer_use_agent.voice import classify, decisions
-
-    async def run():
-        assert decisions(idle=False) == ("ignore", "progress", "append", "correct", "stop")
-        model = SimpleNamespace(invoke=AsyncMock())
-        for label in decisions(idle=True):
-            model.invoke.return_value = SimpleNamespace(content=label, tool_calls=[])
-            assert await classify(model, "听写终稿", idle=True) == label
-            kwargs = model.invoke.await_args.kwargs
-            assert not kwargs["tools"] and len(kwargs["messages"]) == 2
-            assert kwargs["messages"][1] == {"role": "user", "content": "听写终稿"}
-        for answer in ["new_task", "append stop", "STOP", None, "stop\nignore"]:
-            model.invoke.return_value = SimpleNamespace(content=answer, tool_calls=[])
-            with pytest.raises(ValueError):
-                await classify(model, "正在说话", idle=False)
-        model.invoke.return_value = SimpleNamespace(content="stop", tool_calls=[{}])
-        with pytest.raises(ValueError):
-            await classify(model, "含糊回复", idle=False)
-
-    asyncio.run(run())
 
 
 def frame(**kw):
@@ -112,3 +86,54 @@ def test_realtime_launch_loads_ordinary_settings_only_when_requested(monkeypatch
 
     asyncio.run(live.serve(commands(), lambda b: events.append(json.loads(b))))
     assert calls == ["config"] and "private-value" not in str(events)
+
+
+def test_ordinary_voice_followup_reaches_same_conversation_once_without_control_request(monkeypatch):
+    requests, events = [], []
+    closed = asyncio.Event()
+
+    class FakeAgent:
+        toolkit = SimpleNamespace(on_event=None, config=SimpleNamespace(allow_global_input=False))
+
+        async def stream(self, message):
+            requests.append(message)
+            yield SimpleNamespace(type="answer", payload={"content": "任务结果"})
+
+    @asynccontextmanager
+    async def create(model, **kwargs):
+        assert not kwargs["config"].allow_global_input
+        yield FakeAgent()
+        closed.set()
+
+    def build(settings, **kwargs):
+        assert not settings["allow_global_input"] and settings["mcp"] is None
+        return object(), SimpleNamespace(allow_global_input=False)
+
+    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr(live, "build", build)
+    monkeypatch.setattr(live, "settings_for", lambda _: {"allow_global_input": True, "mcp": {"command": "other"}})
+
+    async def wait_for_answer(count):
+        async with asyncio.timeout(2):
+            while len([e for e in events if e.get("busy") is False and e.get("text") == "任务结果"]) < count:
+                await asyncio.sleep(0)
+
+    async def commands():
+        yield frame(action="switch_mode", mode="normal", request="n")
+        token = events[-1]["generation"]
+        assert "禁止全局" in events[-1]["text"]
+        yield frame(type="text", text="打开表单", generation=token)
+        await wait_for_answer(1)
+        task = events[-1]["id"]
+        followup = frame(type="speech", text="先别提交", id=task, utterance="phrase", generation=token)
+        yield followup
+        yield followup
+        yield frame(action="end_listening", id=task, generation=token)
+        await wait_for_answer(2)
+
+    asyncio.run(live.serve(commands(), lambda b: events.append(json.loads(b))))
+    assert closed.is_set()
+    first, second = requests
+    assert first["conversation_id"] == second["conversation_id"]
+    assert second["query"].count("先别提交") == 1
+    assert [e["accepted"] for e in events if e["type"] == "speech"] == [True]

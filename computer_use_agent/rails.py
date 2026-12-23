@@ -8,8 +8,10 @@ import logging
 import re
 
 from computer_use.errors import confirmed_no_requested_input
+from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
+from .connection import turn_updates
 from .history import (
     compact_observations,
     compact_screenshots,
@@ -256,8 +258,14 @@ class ComputerUseRail(AgentRail):
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)
         changed |= publish_state(messages, self._state)
-        if changed:
+        updates = turn_updates.get()
+        if updates:
+            # Preserve the original tool replies and append the input only at a complete model boundary.
+            messages.append(UserMessage(content="用户补充（先核对已有操作，再继续）：\n" + "\n".join(updates)))
+        if changed or updates:
             ctx.context.set_messages(messages)
+            if updates:
+                updates.clear()
         self._model_calls += 1
         # One short line per model call: the only way to tell a run that is
         # merely slow from one that is about to hit the 262k window.  Keeping it
