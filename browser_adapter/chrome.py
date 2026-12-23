@@ -13,25 +13,25 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+def _installation_paths():
+    if sys.platform == "darwin":
+        bundle = Path("Google Chrome.app") / "Contents" / "MacOS" / "Google Chrome"
+        yield Path("/Applications") / bundle
+        yield Path.home() / "Applications" / bundle
+    elif sys.platform == "win32":
+        # 32-bit Python on 64-bit Windows sees the native applications under ProgramW6432.
+        for variable in ("PROGRAMW6432", "PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(variable)
+            if root and Path(root).is_absolute():
+                yield Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+
+
 def chrome_binary(executable: str | None) -> str:
     """Resolve an installed Chrome without a second Playwright browser download."""
     if executable:
         return str(Path(executable).expanduser().resolve(strict=True))
-    if sys.platform == "darwin":
-        candidates = [
-            root / "Google Chrome.app/Contents/MacOS/Google Chrome"
-            for root in (Path("/Applications"), Path.home() / "Applications")
-        ]
-    elif sys.platform == "win32":
-        candidates = [
-            Path(os.environ[name]) / "Google/Chrome/Application/chrome.exe"
-            for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
-            if name in os.environ
-        ]
-    else:
-        candidates = []
-    for candidate in candidates:
-        if candidate.is_file():
+    for candidate in _installation_paths():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     for name in ("google-chrome", "chromium", "chromium-browser"):
         match = shutil.which(name)
