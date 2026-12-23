@@ -3,10 +3,10 @@
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
 
 import asyncio
+import functools
 import json
 import logging
 import time
-from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -692,7 +692,9 @@ class ComputerUseToolkit:
         # The route is sampled as a whole. Other calls on the same toolkit
         # may still be running while this script waits for the connection.
         output = await self._tracked_call(
-            partial(self._call_mcp, sample_gui=False), "computer_use", {"title": "Routed path execution", "code": code}
+            functools.partial(self._call_mcp, sample_gui=False),
+            "computer_use",
+            {"title": "Routed path execution", "code": code},
         )
         data = output.data if isinstance(output.data, dict) else {}
         mcp_result = data.get("mcp_result")
