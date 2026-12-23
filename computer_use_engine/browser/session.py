@@ -65,9 +65,10 @@ class _CancellationPair:
 def _valid_reference(action: dict, target: dict) -> bool:
     """Never reinterpret an invalid reference as a named control or a pixel."""
     destination = action.get("to")
-    if isinstance(destination, dict):
-        if destination.get("by") == "ref" or "ref" in destination or "snapshotId" in destination:
-            return False
+    if isinstance(destination, dict) and (
+        destination.get("by") == "ref" or not destination.keys().isdisjoint(("ref", "snapshotId"))
+    ):
+        return False
     if target.get("by") != "ref":
         return action["kind"] != "inspectImage" and "ref" not in target and "snapshotId" not in target
     return (

@@ -48,7 +48,7 @@ class NativeDirectory:
         return await self._query({"kind": "applications", "windowTitle": title}, 30000)
 
     async def window_catalogue(self, app_name: str, *, focused_process: int | None = None) -> DirectoryFacts:
-        query: Record = dict(kind="windowCatalogue", appName=app_name)
+        query: Record = {"kind": "windowCatalogue", "appName": app_name}
         if focused_process is not None:
             query["focusedProcess"] = focused_process
         return await self._query(query, 30000)
