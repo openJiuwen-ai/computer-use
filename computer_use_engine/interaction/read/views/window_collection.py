@@ -486,6 +486,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     # a window whose scope changed) is collected again on purpose: its retained
                     # batch describes the state before that evidence arrived.
                     capture = tree_cache.forced() if recollecting else nullcontext()
+                    component_budget = 2000 if related is not None and not member_request.explicit_read else None
                     with capture:
                         part = await reader.member(
                             ui,
@@ -494,7 +495,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                             max_nodes=DEFAULT_WINDOW_MAX_NODES
                             if not parts or recollecting or identity == plan.menu_origin
                             else 200,
-                            component_budget_ms=2000 if related is not None and not member_request.explicit_read else None,
+                            component_budget_ms=component_budget,
                             **({"attached_tree": attached_tree} if attached_tree is not None else {}),
                             **source.member_options(controller, ui, member_request, item, member_view, recollecting),
                         )
