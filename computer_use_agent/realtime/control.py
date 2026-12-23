@@ -5,7 +5,7 @@ import asyncio
 import base64
 from collections import deque
 
-_MAX_BYTES = 61 * 32_000  # 16 kHz mono s16le, including the local speech detector's pre-roll.
+MAX_UTTERANCE_BYTES = 61 * 32_000  # 16 kHz mono s16le, including the local speech detector's pre-roll.
 _MAX_PENDING = 4
 
 
@@ -76,7 +76,7 @@ class PendingSpeech:
         except (TypeError, ValueError):
             chunk = b""
         self._size += len(chunk)
-        if not chunk or len(chunk) % 2 or self._size > _MAX_BYTES:
+        if not chunk or len(chunk) % 2 or self._size > MAX_UTTERANCE_BYTES:
             self._reset()
             self._reject(key, "语音无效或过长，本句未发送。")
             return

@@ -7,7 +7,7 @@ import base64
 from collections import Counter
 from contextlib import suppress
 
-from ..realtime.control import PendingSpeech
+from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
@@ -69,6 +69,44 @@ def failure(error):
     return "会话未完成，请检查实时模型配置、网络和本机权限。"
 
 
+class _VoiceInput:
+    """Single panel utterance. EOF and cancellation must never wait for a free audio slot."""
+
+    def __init__(self):
+        self._reader = asyncio.StreamReader()
+        self._size = 0
+        self.uploading = False
+
+    def append(self, encoded):
+        try:
+            pcm = base64.b64decode(encoded, validate=True)
+        except (TypeError, ValueError):
+            pcm = b""
+        if not pcm or len(pcm) % 2:
+            return "语音数据无效，录音已停止。"
+        # Limit the entire utterance by PCM duration regardless of pre-roll and FIFO fragmentation.
+        if self._size + len(pcm) > MAX_UTTERANCE_BYTES:
+            return "单句语音过长，录音已停止。请分句重试。"
+        self._size += len(pcm)
+        self._reader.feed_data(pcm)
+        return None
+
+    def finish(self):
+        self._reader.feed_eof()
+
+    async def chunks(self):
+        # Keep the same 100 ms write size as the CLI while draining any buffered pre-roll.
+        while True:
+            pcm = await self._reader.read(3200)
+            if not pcm:
+                return
+            self.uploading = True
+            yield pcm
+            self.uploading = False
+            # WebSocket sends may complete synchronously. Let the panel reader process stop.
+            await asyncio.sleep(0)
+
+
 class Stream:
     """One active turn. Wait for cancellation and cleanup before accepting the next request."""
 
@@ -78,7 +116,7 @@ class Stream:
         self.config_error = ""
         self.job = None
         self.token = None
-        self.queue = None
+        self._voice = None
         self.metrics = None
         self.speech = None
 
@@ -107,36 +145,31 @@ class Stream:
         return self.job is not None and not self.job.done()
 
     def _finish(self, kind, **fields):
-        self.queue = None
+        self._voice = None
         self.speech = None
         self.send(dict(type=kind, id=self.token, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields))
-
-    @staticmethod
-    async def _audio(queue):
-        while True:
-            pcm = await queue.get()
-            if pcm is None:
-                return
-            yield pcm
 
     def _report(self, kind, **values):
         self.send(dict(type=kind, id=self.token, **values))
 
-    async def _run(self, request, queue):
+    async def _run(self, request, voice):
         try:
             args = options(request, profile=self.profile)
             args.speech = self.speech
             final = await realtime.run_turn(
                 args,
                 self.metrics,
-                audio_chunks=self._audio(queue) if queue is not None else None,
+                audio_chunks=voice.chunks() if voice is not None else None,
                 on_text=lambda text: self._report("text", text=text),
                 on_status=self._report,
             )
         except realtime.UserStopped:
             self._finish("cancelled")
         except Exception as error:  # noqa: BLE001 - sanitize the failure at the UI boundary
-            self._finish("error", text=failure(error))
+            message = failure(error)
+            if isinstance(error, TimeoutError) and voice is not None and voice.uploading:
+                message = "语音输入传输超时，录音已停止。请检查网络及服务。"
+            self._finish("error", text=message)
         else:
             if self.metrics.outcome:
                 self._finish("done", outcome=self.metrics.outcome, text=final, corrections=self.metrics.corrections)
@@ -163,8 +196,8 @@ class Stream:
             self.token = event["id"]
             self.metrics = RealtimeMetrics()
             self.speech = PendingSpeech(self.metrics, self._report, monitoring=event.get("continuous") is True)
-            self.queue = asyncio.Queue(60) if event["kind"] == "voice" else None
-            self.job = asyncio.create_task(self._run(event, self.queue))
+            self._voice = _VoiceInput() if event["kind"] == "voice" else None
+            self.job = asyncio.create_task(self._run(event, self._voice))
         elif action == "list" and not self.busy:
             app = event.get("app", "")
             try:
@@ -180,14 +213,16 @@ class Stream:
                 self.speech.monitor(action == "monitor_on")
             elif action.startswith("speech_"):
                 self.speech.receive(event)
-            elif self.queue is not None:
-                if self.queue.full():
-                    await self._cancel("音频传输积压，录音已停止。")
-                elif action == "audio":
-                    self.queue.put_nowait(base64.b64decode(event["pcm"], validate=True))
-                elif action == "finish":
-                    self.queue.put_nowait(None)
-                    self.queue = None
+            elif self._voice is not None and action == "finish":
+                self._voice.finish()
+                self._voice = None
+            elif self._voice is not None and action == "audio":
+                error = self._voice.append(event.get("pcm"))
+                if error:
+                    await self._cancel(error)
+                else:
+                    # A burst of already buffered panel messages must not starve the uploader.
+                    await asyncio.sleep(0)
 
     async def close(self):
         if self.busy:

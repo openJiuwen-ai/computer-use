@@ -25,10 +25,14 @@ private final class FloatingPanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         let microphone = Microphone()
+        let output = PanelOutput { bytes in
+            try FileHandle.standardOutput.write(contentsOf: bytes)
+        } onFailure: {
+            NSApp.terminate(nil)
+        }
         func send(_ event: [String: Any]) {
-            guard var data = panelFrame(event) else { return }
-            data.append(10)
-            do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
+            guard let frame = panelFrame(event) else { return }
+            output.send(frame)
         }
         let state = PanelState(
             microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)

@@ -5,7 +5,12 @@ import Foundation
 @MainActor private final class TestDetector: VoiceDetector {
     private(set) var stopped = false
     var emit: (@MainActor (VoiceEvent) -> Void)?
-    func append(_ data: Data) { precondition(!stopped) }
+    private(set) var samples = 0
+    func append(_ data: Data) {
+        precondition(!stopped)
+        samples += data.count / 2
+    }
+    func speech() { emit?(.speech(through: samples)) }
     func stop() { stopped = true }
 }
 
@@ -45,23 +50,11 @@ import Foundation
 
 @main struct PanelTests {
     @MainActor static func main() {
-        var pause = RealtimePause()
-        func feed(_ n: Int, _ rms: Float, automatic: Bool = true) -> RealtimePause.Decision {
-            var result = RealtimePause.Decision.listen
-            for _ in 0..<n { result = pause.accept(samples: 1600, rms: rms, automatic: automatic) }
-            return result
-        }
-        precondition(feed(1, 0.1) == .listen)
-        precondition(feed(13, 0) == .listen)
-        precondition(feed(2, 0.08) == .listen)
-        precondition(feed(11, 0.002) == .listen)
-        precondition(feed(1, 0.002) == .submit)
-        pause = RealtimePause()
-        precondition(feed(120, 0) == .discard)
-        pause = RealtimePause()
-        precondition(feed(599, 0.05, automatic: false) == .listen)
-        precondition(feed(1, 0.01, automatic: false) == .submit)
-
+        checkPauseAndLimit()
+        checkNativeEndpoint(delayed: false)
+        checkNativeEndpoint(delayed: true)
+        checkManualNativeEndpoint()
+        checkQuietSpeaker()
         var events: [[String: Any]] = []
         var requests = 0
         let mic = Microphone { _ in requests += 1 }
@@ -101,6 +94,8 @@ import Foundation
         panel.receive(["type": "cancelled", "id": second, "calls": 1])
         precondition(panel.notice.contains("核对") && !panel.busy)
         checkOutcomes(panel) { events.last!["id"] as! String }
+        checkNoisyEndpoint(native: false)
+        checkNoisyEndpoint(native: true)
         checkFirstSpeech()
         checkSilentStart()
         checkStoppedStart()
@@ -111,6 +106,153 @@ import Foundation
         checkNativeActivity()
         checkDeadline()
         checkResultDuringSpeech()
+    }
+
+    @MainActor static func checkPauseAndLimit() {
+        for automatic in [true, false] {
+            let mic = TestMicrophone()
+            var events: [[String: Any]] = []
+            let panel = PanelState(microphone: mic) { events.append($0) }
+            panel.makeVoiceDetector = { _ in nil }
+            panel.automatic = automatic
+            panel.receive(["type": "config", "configured": true])
+            panel.start(voice: true)
+            panel.receive(["type": "ready", "id": events[0]["id"]!])
+            mic.feed(1)
+            mic.feed(0, count: 13)
+            precondition(events.count == 1)
+            mic.feed(1, count: 2)
+            mic.feed(0, count: automatic ? 11 : 596)
+            precondition(panel.phase == .listening)
+            mic.feed(0)
+            precondition(events.last?["action"] as? String == "finish")
+            panel.cancel()
+        }
+    }
+
+    @MainActor static func checkNativeEndpoint(delayed: Bool) {
+        let mic = TestMicrophone()
+        var detectors: [TestDetector] = []
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        panel.makeVoiceDetector = { callback in
+            let detector = TestDetector()
+            detector.emit = callback
+            detectors.append(detector)
+            return detector
+        }
+        panel.receive(["type": "config", "configured": true])
+        panel.start(voice: true)
+        let id = events[0]["id"] as! String
+        panel.receive(["type": "ready", "id": id])
+        mic.feed(1, count: 3)
+        let first = detectors[0]
+        first.speech()
+        mic.feed(0, count: 10)
+        first.speech()  // A quiet continuation resets the pause even at low RMS.
+        mic.feed(0, count: 4)
+        first.emit?(.silence(from: 0, through: first.samples))
+        mic.feed(1)
+        precondition(panel.phase == .listening, "Stale silence must not cut off later words")
+        first.speech()
+        let start = first.samples
+        mic.feed(1, count: 6)
+        first.emit?(.silence(from: start, through: first.samples))
+        mic.feed(1, count: 6)
+        precondition(panel.phase == .listening, "A short non-speech range cannot end the phrase")
+        let end = first.samples
+        if delayed { mic.feed(1) }
+        first.emit?(.silence(from: start + 9600, through: end))
+        precondition(first.stopped && panel.monitor == .armed && events.last?["action"] as? String == "finish")
+        panel.receive(["type": "executing", "id": id])
+        mic.feed(2, count: 3)
+        first.emit?(.speech(through: first.samples + 1600))
+        precondition(panel.monitor == .armed)
+        detectors[1].speech()
+        precondition(panel.hearingFollowup)
+        detectors[1].emit?(.unavailable)
+        for _ in 0..<12 { mic.chunk?(Data(count: 3200), 0.012) }
+        precondition(events.last?["action"] as? String == "speech_finish" && panel.phase == .executing)
+        precondition(events.filter { $0["action"] as? String == "speech_start" }.count == 1)
+        panel.cancel()
+    }
+
+    @MainActor static func checkQuietSpeaker() {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        let detector = TestDetector()
+        panel.makeVoiceDetector = { callback in
+            detector.emit = callback
+            return detector
+        }
+        panel.receive(["type": "config", "configured": true])
+        panel.start(voice: true)
+        panel.receive(["type": "ready", "id": events[0]["id"]!])
+        for _ in 0..<4 { mic.chunk?(Data(count: 3200), 0.04) }
+        detector.speech()
+        for _ in 0..<8 { mic.chunk?(Data(count: 3200), 0.012) }
+        detector.speech()
+        for _ in 0..<11 { mic.chunk?(Data(count: 3200), 0.012) }
+        precondition(panel.phase == .listening, "Continued native speech must postpone submission")
+        mic.chunk?(Data(count: 3200), 0.012)
+        precondition(events.last?["action"] as? String == "finish", "Quiet voice above background never finished")
+        panel.cancel()
+    }
+
+    @MainActor static func checkManualNativeEndpoint() {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        let detector = TestDetector()
+        panel.makeVoiceDetector = { callback in
+            detector.emit = callback
+            return detector
+        }
+        panel.automatic = false
+        panel.receive(["type": "config", "configured": true])
+        panel.start(voice: true)
+        panel.receive(["type": "ready", "id": events[0]["id"]!])
+        mic.feed(1, count: 3)
+        detector.speech()
+        mic.feed(0, count: 13)
+        detector.emit?(.silence(from: 4800, through: detector.samples))
+        precondition(panel.phase == .listening)
+        panel.finishVoice()
+        precondition(events.last?["action"] as? String == "finish")
+        panel.cancel()
+    }
+
+    @MainActor static func checkNoisyEndpoint(native: Bool) {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        let detector = TestDetector()
+        panel.makeVoiceDetector = { callback in
+            guard native else { return nil }
+            detector.emit = callback
+            return detector
+        }
+        panel.receive(["type": "config", "configured": true])
+        panel.start(voice: true)
+        let id = events[0]["id"] as! String
+        panel.receive(["type": "ready", "id": id])
+        mic.feed(1, count: 3)
+        if native {
+            detector.speech()
+            precondition(!detector.stopped, "Voice detection must continue through the end of speech")
+        }
+        for i in 0..<12 {
+            precondition(panel.phase == .listening)
+            mic.chunk?(Data(count: 3200), i == 9 ? 0.015 : 0.012)
+        }
+        precondition(events.last?["action"] as? String == "finish", "Room noise prevented the realtime endpoint")
+        panel.receive(["type": "thinking", "id": id])
+        if !native {
+            for _ in 0..<15 { mic.chunk?(Data(count: 3200), 0.012) }
+            precondition(panel.monitor == .armed, "Room noise must not start another utterance")
+        }
+        panel.cancel()
     }
 
     @MainActor static func checkFirstSpeech() {
@@ -132,10 +274,10 @@ import Foundation
         precondition(events.count == 1, "No audio or finish before first voice detection")
         mic.feed(255, count: 9)
         precondition(events.count == 1)
-        detector.emit?(.speech)
-        precondition(detector.stopped && panel.phase == .listening && events.count > 1)
+        detector.speech()
+        precondition(!detector.stopped && panel.phase == .listening && events.count > 1)
         let count = events.count
-        detector.emit?(.speech)
+        detector.speech()
         mic.feed(7)
         precondition(events.count == count + 1)
         let audio = events.compactMap { $0["pcm"] as? String }.reduce(Data()) { $0 + Data(base64Encoded: $1)! }
@@ -164,7 +306,7 @@ import Foundation
             panel.finishVoice()
             precondition(events.count == 1)
             mic.feed(0)
-            detector.emit?(.speech)
+            detector.speech()
             precondition(events.compactMap { $0["action"] as? String } == ["start", "cancel"])
             precondition(detector.stopped && mic.chunk == nil)
             panel.receive(["type": "cancelled", "id": id])
@@ -192,7 +334,7 @@ import Foundation
         panel.makeVoiceDetector = { _ in nil }
         panel.start(voice: true)
         panel.receive(["type": "ready", "id": events.last!["id"] as! String])
-        stale.emit?(.speech)
+        stale.speech()
         mic.feed(0, count: 4)
         mic.feed(2)
         precondition(events.compactMap { $0["action"] as? String } == ["start", "cancel", "start"])
@@ -366,10 +508,10 @@ import Foundation
         panel.toggleMonitor()
         panel.toggleMonitor()
         mic.feed(0, count: 32)
-        detectors[0].emit?(.speech)
+        detectors[0].speech()
         precondition(events.count == 4 && detectors[0].stopped)
         mic.feed(4, count: 8)
-        detectors[1].emit?(.speech)
+        detectors[1].speech()
         detectors[1].emit?(.unavailable)
         precondition(detectors[1].stopped && events[4]["action"] as? String == "speech_start")
         let audio = events.compactMap { $0["pcm"] as? String }.reduce(Data()) { $0 + Data(base64Encoded: $1)! }
@@ -421,7 +563,7 @@ import Foundation
             time = 5.1
             mic.feed(7)
             panel.refreshListening()
-            detector.emit?(.speech)
+            detector.speech()
             if start < 5 {
                 precondition(panel.hearingFollowup && events[2]["capturedAt"] as? Double == 4.9)
                 time = 8

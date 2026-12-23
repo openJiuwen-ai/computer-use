@@ -3,7 +3,11 @@
 import AVFoundation
 import Speech
 
-enum VoiceEvent { case speech, unavailable }
+enum VoiceEvent {
+    case speech(through: Int)
+    case silence(from: Int, through: Int)
+    case unavailable
+}
 
 @MainActor protocol VoiceDetector: AnyObject {
     func append(_ data: Data)
@@ -66,13 +70,19 @@ typealias VoiceDetectorFactory = @MainActor (@escaping @MainActor (VoiceEvent) -
             let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: true)
             let dictation = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
             let analyzer = SpeechAnalyzer(modules: [detector, dictation])
-            // Current Apple runtimes may only deliver errors on detector.results. Use the first
-            // nonempty, VAD-gated dictation result as activity, never as the instruction.
+            // Some systems emit only errors on detector.results. The companion transcriber
+            // then supplies time ranges for speech activity without retaining any words.
             let events = Task {
                 do {
-                    for try await event in detector.results where event.speechDetected {
-                        if !Task.isCancelled { report(.speech) }
-                        return
+                    for try await event in detector.results {
+                        guard !Task.isCancelled else { return }
+                        let start = sampleOffset(event.range.start)
+                        let end = sampleOffset(event.range.end)
+                        if event.speechDetected {
+                            report(.speech(through: end))
+                        } else {
+                            report(.silence(from: start, through: end))
+                        }
                     }
                 } catch { if !Task.isCancelled { report(.unavailable) } }
             }
@@ -82,9 +92,8 @@ typealias VoiceDetectorFactory = @MainActor (@escaping @MainActor (VoiceEvent) -
                 try Task.checkCancellation()
                 try await analyzer.start(inputSequence: stream)
                 for try await result in dictation.results where !result.text.characters.isEmpty {
-                    if !Task.isCancelled { report(.speech) }
-                    await analyzer.cancelAndFinishNow()
-                    return
+                    guard !Task.isCancelled else { break }
+                    report(.speech(through: sampleOffset(result.range.end)))
                 }
                 if !Task.isCancelled { report(.unavailable) }
             } catch {
@@ -93,70 +102,126 @@ typealias VoiceDetectorFactory = @MainActor (@escaping @MainActor (VoiceEvent) -
             }
             await analyzer.cancelAndFinishNow()
         }
+
+        private static func sampleOffset(_ time: CMTime) -> Int {
+            guard time.isNumeric else { return 0 }
+            return max(0, Int(time.convertScale(16000, method: .roundHalfAwayFromZero).value))
+        }
     }
 #endif
 
-/// One monitor interval. A late callback must never interrupt a different turn.
-@MainActor final class SpeechOnset {
+/// One phrase from pre-roll through the end of speech. Each detector owns a separate PCM timeline.
+@MainActor final class SpeechInterval {
     private var active = true
     private var waitForSilence: Bool
     private var detector: VoiceDetector?
     private var recent = Data()
     private let trimLeadIn: Bool
     private var quietSamples = 0
-    private var energy = RealtimePause()
-    var samples: Int { energy.samples }
+    private var pause: SpeechPause
+    private var uploadedSamples = 0
+    private var lastVoice = 0
+    private var silence: Range<Int>?
     private let notify: (Data) -> Void
+    var onPause: (() -> Void)?
 
-    init(afterSpeech: Bool, trimLeadIn: Bool, makeDetector: VoiceDetectorFactory, notify: @escaping (Data) -> Void) {
+    init(
+        afterSpeech: Bool, trimLeadIn: Bool, makeDetector: VoiceDetectorFactory, pause: SpeechPause = SpeechPause(),
+        notify: @escaping (Data) -> Void
+    ) {
         self.notify = notify
         self.trimLeadIn = trimLeadIn
+        self.pause = pause
         waitForSilence = afterSpeech
         detector = makeDetector { [weak self] event in self?.receive(event) }
     }
 
+    var samples: Int { pause.samples }
+    var endedInSilence: Bool { pause.quiet >= 1600 || nativePause }
+
+    var nextPause: SpeechPause {
+        var next = pause
+        next.reset()
+        return next
+    }
+
+    // A single transition or finalized transcript fragment isn't an utterance boundary.
+    // Require a full non-speech interval and ignore results delayed past a possible new word.
+    private var nativePause: Bool {
+        guard let silence, samples - silence.upperBound <= 1600 else { return false }
+        return silence.upperBound - max(lastVoice, silence.lowerBound) >= SpeechPause.pauseSamples
+    }
+
+    func shouldSubmit(automatic: Bool) -> Bool {
+        guard active, uploadedSamples > 0 else { return false }
+        if uploadedSamples >= 60 * 16000 { return true }
+        guard automatic else { return false }
+        let quiet = min(pause.quiet, samples - lastVoice)
+        return quiet >= SpeechPause.pauseSamples
+    }
+
     func accept(_ data: Data, level: Float) {
         guard active else { return }
-        _ = energy.accept(samples: data.count / 2, rms: level, automatic: false)
+        let count = data.count / 2
+        _ = pause.accept(samples: count, rms: level, nativeActivity: detector != nil && lastVoice > 0)
         if waitForSilence {
-            if energy.endedInSilence {
+            if endedInSilence {
                 waitForSilence = false
-                energy = RealtimePause()
+                pause.reset()
             }
+            return
+        }
+        if uploadedSamples > 0 {
+            uploadedSamples += count
+            detector?.append(data)
             return
         }
         // Trim only the upload copy. The detector must receive the uninterrupted
         // signal, including low-level speech. Keep 100 ms before the new sound.
         if trimLeadIn {
             if level < 0.001 {
-                quietSamples += data.count / 2
+                quietSamples += count
             } else {
-                if quietSamples >= 19200 { recent = Data(recent.suffix(3200)) }
+                if quietSamples >= SpeechPause.pauseSamples { recent = Data(recent.suffix(3200)) }
                 quietSamples = 0
             }
         }
         recent.append(data)
-        // Native callbacks lag the audio. Bound the in-memory pre-roll to three seconds.
         let limit = detector == nil ? 9600 : 96000
         if recent.count > limit { recent.removeFirst(recent.count - limit) }
-        if let detector { detector.append(data) } else if energy.sustained { trigger() }
+        if let detector { detector.append(data) } else if pause.sustainedVoice { trigger() }
     }
 
     private func receive(_ event: VoiceEvent) {
         guard active, let current = detector else { return }
         switch event {
-        case .speech: if !recent.isEmpty { trigger() }
+        case .speech(let end):
+            guard end > lastVoice || uploadedSamples == 0 else { return }
+            lastVoice = end > 0 ? min(samples, end) : samples
+            if uploadedSamples == 0 && !recent.isEmpty { trigger() }
+        case .silence(let start, let end):
+            let through = min(samples, end)
+            guard through > max(lastVoice, start), through > (silence?.upperBound ?? 0) else { return }
+            if let previous = silence, previous.upperBound >= start {
+                silence = previous.lowerBound..<through
+            } else {
+                silence = start..<through
+            }
+            if uploadedSamples > 0 && nativePause { onPause?() }
         case .unavailable:
             detector = nil
             current.stop()
+            silence = nil
+            guard uploadedSamples == 0 else { return }
             recent = Data(recent.suffix(9600))
-            if energy.sustained { trigger() }
+            if pause.sustainedVoice { trigger() }
         }
     }
 
     private func trigger() {
         let audio = recent
-        stop()
+        recent = Data()
+        uploadedSamples = audio.count / 2
         notify(audio)
     }
 

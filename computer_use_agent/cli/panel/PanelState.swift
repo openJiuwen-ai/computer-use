@@ -40,37 +40,6 @@ func panelFrame(_ event: [String: Any]) -> Data? {
     return data
 }
 
-/// Use the PCM clock, independent of window reads and UI animation.
-struct RealtimePause {
-    enum Decision { case listen, submit, discard }
-    private var voiced = 0
-    private var quiet = 0
-    private(set) var samples = 0
-    private(set) var heardSpeech = false
-    var endedInSilence: Bool { quiet >= 1600 }
-    var sustained: Bool { voiced >= 3200 }
-
-    init(detectedSpeechSamples: Int = 0) {
-        samples = detectedSpeechSamples
-        heardSpeech = detectedSpeechSamples > 0
-    }
-
-    mutating func accept(samples count: Int, rms: Float, automatic: Bool) -> Decision {
-        samples += count
-        if rms >= 0.01 {
-            voiced += count
-            quiet = 0
-            if sustained { heardSpeech = true }
-        } else {
-            quiet += count
-            voiced = 0
-        }
-        if automatic && !heardSpeech && samples >= 12 * 16000 { return .discard }
-        if automatic && heardSpeech && quiet >= 19200 { return .submit }
-        return samples >= 60 * 16000 ? .submit : .listen
-    }
-}
-
 struct SharedWindow {
     let app: String
     let title: String
@@ -131,10 +100,9 @@ struct PanelModel: Identifiable {
     @Published private(set) var catalogError = ""
     private var token = ""
     private var voice = false
-    private var pause = RealtimePause()
     enum Monitor { case off, opening, armed, speaking }
     @Published private(set) var monitor = Monitor.off
-    private var onset: SpeechOnset?
+    private var interval: SpeechInterval?
     var makeVoiceDetector: VoiceDetectorFactory = systemVoiceDetector
     private var captureID: UUID?
     var hearingFollowup: Bool { monitor == .speaking }
@@ -671,7 +639,6 @@ extension PanelState {
         phase = .connecting
         question = voice ? "语音任务" : draft
         if !voice { draft = "" }
-        pause = RealtimePause()
         media(event)
     }
 
@@ -698,28 +665,24 @@ extension PanelState {
             phase = .sending
             media(["action": "finish", "id": token])
         }
-        armMonitor(afterSpeech: !pause.endedInSilence)
+        armMonitor(afterSpeech: interval?.endedInSilence == false)
     }
 
     private func accept(_ data: Data, _ level: Float) {
-        if phase == .awaitingSpeech || monitor == .armed {
-            if monitor == .armed {
-                trackOnset(microphone?.capturedAt, audible: level >= 0.001)
-                if let deadline, !eligibleOnset && (microphone?.capturedAt ?? now()) >= deadline { return }
-            }
-            onset?.accept(data, level: level)
-            if phase == .awaitingSpeech, let onset, onset.samples >= (automatic ? 12 : 60) * 16000 {
-                cancelMedia("未检测到说话声，已取消，未上传音频。")
-            }
+        guard let interval else { return }
+        if monitor == .armed {
+            trackOnset(microphone?.capturedAt, audible: level >= 0.001)
+            if let deadline, !eligibleOnset && (microphone?.capturedAt ?? now()) >= deadline { return }
+        } else if hearingFollowup || phase == .listening {
+            sendAudio(data)
+        } else if phase != .awaitingSpeech {
             return
         }
-        guard hearingFollowup || phase == .listening else { return }
-        sendAudio(data)
-        let action = pause.accept(samples: data.count / 2, rms: level, automatic: automatic)
-        switch action {
-        case .discard: cancelMedia("未检测到说话声，已停止录音。")
-        case .submit: submitVoice()
-        case .listen: break
+        interval.accept(data, level: level)
+        if phase == .awaitingSpeech && interval.samples >= (automatic ? 12 : 60) * 16000 {
+            cancelMedia("未检测到说话声，已取消，未上传音频。")
+        } else if interval.shouldSubmit(automatic: automatic) {
+            submitVoice()
         }
     }
 
@@ -735,8 +698,8 @@ extension PanelState {
         clearListening()
         captureID = nil
         monitor = .off
-        onset?.stop()
-        onset = nil
+        interval?.stop()
+        interval = nil
         microphone?.stop()
     }
 
@@ -759,12 +722,12 @@ extension PanelState {
 
     private func armMonitor(afterSpeech: Bool, firstPhrase: Bool = false) {
         onsetTime = nil
-        onset?.stop()
-        onset = SpeechOnset(afterSpeech: afterSpeech, trimLeadIn: firstPhrase, makeDetector: makeVoiceDetector) {
-            [weak self] beginning in
+        let next = interval?.nextPause ?? SpeechPause()
+        interval?.stop()
+        interval = SpeechInterval(
+            afterSpeech: afterSpeech, trimLeadIn: firstPhrase, makeDetector: makeVoiceDetector, pause: next
+        ) { [weak self] beginning in
             guard let self else { return }
-            self.onset = nil
-            self.pause = RealtimePause(detectedSpeechSamples: beginning.count / 2)
             if firstPhrase {
                 self.phase = .listening
             } else {
@@ -778,6 +741,10 @@ extension PanelState {
                 ])
             }
             self.sendBufferedAudio(beginning)
+        }
+        interval?.onPause = { [weak self] in
+            guard let self, self.automatic else { return }
+            self.submitVoice()
         }
         if firstPhrase { phase = .awaitingSpeech } else { monitor = .armed }
     }

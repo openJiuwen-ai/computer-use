@@ -61,7 +61,7 @@ struct PanelView: View {
             if state.hearingFollowup { return "正在听追问" }
             return left > 0 ? "可继续提问 · \(left) 秒" : "正在处理语音"
         }
-        if state.realtime && state.phase == .listening { return "正在上传语音" }
+        if state.realtime && state.phase == .listening { return "正在听 · 上传中" }
         if state.hearingFollowup { return "正在听 · 任务继续" }
         if state.monitor == .armed { return state.phase.rawValue + " · 正在听" }
         if state.monitor == .opening { return "正在打开麦克风" }
@@ -314,9 +314,9 @@ struct PanelView: View {
     private var mediaHint: String {
         if !state.configured { return "请在设置中查看实时模式配置" }
         if state.phase == .awaitingSpeech { return "本机检测中 · 尚未上传音频" }
-        if state.phase == .listening { return "正在发送原始语音 · 发完本句继续听" }
+        if state.phase == .listening { return state.automatic ? "原始语音上传中 · 停顿 1.2 秒自动提交" : "原始语音上传中 · 点 ↑ 提交本句" }
         if state.monitor == .armed { return "自动追加语音 · Esc 停止任务" }
-        if state.hearingFollowup { return "正在发送语音 · 原任务继续" }
+        if state.hearingFollowup { return "正在听补充 · 原任务继续" }
         if state.canMonitor { return "开麦后自动追加语音" }
         return "开麦后持续听 · 检测到人声再上传"
     }

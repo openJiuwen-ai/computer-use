@@ -108,7 +108,8 @@ import Speech
 }
 
 /// Use the PCM clock, independent of window reads and UI animation.
-private struct SpeechPause {
+struct SpeechPause {
+    static let pauseSamples = 19200
     private static let minimum: Float = 0.01
     private var floor = minimum
     private var previous: Float = 0
@@ -116,22 +117,30 @@ private struct SpeechPause {
     private var background: Float = 0
     private var lastPartial = ""
     private var voiced = 0
-    private var quiet = 0
-    private var samples = 0
+    private(set) var quiet = 0
+    private(set) var samples = 0
     private(set) var heardSpeech = false
+    var sustainedVoice: Bool { voiced >= 3200 }
     var atLimit: Bool { samples >= 60 * 16000 }
 
     // Compare the tail with two adjacent speech chunks, not a single loud tap.
     // Cap the adjustment so a loud start does not mask softer words.
-    var threshold: Float { max(floor, min(0.03, sustained * 0.25)) }
+    var threshold: Float { threshold(nativeActivity: false) }
 
-    mutating func accept(samples count: Int, rms: Float) -> Bool {
+    private func threshold(nativeActivity: Bool) -> Float {
+        // Native time ranges protect soft continuations independently of volume. Allow
+        // a smaller drop from the speaker's level in this case, with the same noise cap.
+        let ratio: Float = nativeActivity ? 0.4 : 0.25
+        return max(floor, min(0.03, sustained * ratio))
+    }
+
+    mutating func accept(samples count: Int, rms: Float, nativeActivity: Bool = false) -> Bool {
         samples += count
-        if rms >= threshold {
+        if rms >= threshold(nativeActivity: nativeActivity) {
             voiced += count
             quiet = 0
             background = 0
-            if voiced >= 3200 {
+            if sustainedVoice {
                 heardSpeech = true
                 sustained = max(sustained, min(previous, rms))
             }
@@ -142,7 +151,7 @@ private struct SpeechPause {
             if !heardSpeech && quiet >= 3200 { floor = min(floor, max(Self.minimum, background * 1.25)) }
         }
         previous = rms
-        return heardSpeech && quiet >= 19200
+        return heardSpeech && quiet >= Self.pauseSamples
     }
 
     mutating func notePartial(_ text: String) {
@@ -158,7 +167,7 @@ private struct SpeechPause {
 
     mutating func reset() {
         // Reuse the measured pause to avoid immediately opening another phrase on room noise.
-        let nextFloor = quiet >= 19200 ? max(Self.minimum, min(0.03, background * 1.25)) : floor
+        let nextFloor = quiet >= Self.pauseSamples ? max(Self.minimum, min(0.03, background * 1.25)) : floor
         self = SpeechPause()
         floor = nextFloor
     }
