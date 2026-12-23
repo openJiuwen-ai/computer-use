@@ -193,6 +193,16 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
     assert [json.loads(e) for e in events] == [{"type": "config", "configured": True}]
 
 
+@pytest.mark.parametrize("args", [["--case", "cars", "--realtime"], ["--realtime", "--case", "cars"]])
+def test_explicit_default_case_conflicts_with_realtime_in_either_order(monkeypatch, args):
+    start_panel = MagicMock()
+    monkeypatch.setattr(live, "_realtime_panel", start_panel)
+    with pytest.raises(SystemExit) as error:
+        live.main(args)
+    assert error.value.code == 2
+    start_panel.assert_not_called()
+
+
 def test_explicit_realtime_mode_shares_the_launcher_but_never_loads_normal_settings(monkeypatch):
     from contextlib import asynccontextmanager
 
@@ -212,7 +222,7 @@ def test_explicit_realtime_mode_shares_the_launcher_but_never_loads_normal_setti
     monkeypatch.setattr(live, "settings_for", MagicMock(side_effect=AssertionError))
     assert live.main(["--realtime"]) == 0
     assert calls[0] is True and b'"config"' in calls[1]
-    for opt in (["--desktop"], ["--window", "X", "Y"], ["--case", "cars"], ["--text", "x"], ["--config", "other"]):
+    for opt in (["--desktop"], ["--window", "X", "Y"], ["--case", "studio"], ["--text", "x"], ["--config", "other"]):
         with pytest.raises(SystemExit):
             live.main(["--realtime", *opt])
 
