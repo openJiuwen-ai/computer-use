@@ -34,7 +34,7 @@ class WindowSource:
         return True
 
     @staticmethod
-    def input_member(directory, item, part):
+    def input_member(directory, item):
         return directory.get("focusedWindow") == item["window"]
 
     @staticmethod

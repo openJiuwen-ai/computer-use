@@ -59,16 +59,19 @@ namespace ComputerUse.Windows
                 !NativeWriteOperation.Same(op.Original, contract.Target)) return null;
             var key = Wire.Str(Wire.Object(op.Intent["parameters"]), "key");
             var invoke = provider.PrepareAccelerator(contract, key, request, this);
-            // On a miss, release our menu before revalidating the original
-            // keyboard receiver. A failed cleanup must not be attempted twice.
-            if (invoke == null && CloseFlyout != null)
-            {
-                var close = CloseFlyout;
-                CloseFlyout = null;
-                try { close(); }
-                catch (Exception) { op.Cleanup = "unknown"; throw; }
-            }
+            if (invoke == null) ReleaseFlyout();
             return invoke;
+        }
+
+        // Release our menu before trying another header or the original
+        // keyboard receiver. A failed cleanup must not be attempted twice.
+        internal void ReleaseFlyout()
+        {
+            var close = CloseFlyout;
+            if (close == null) return;
+            CloseFlyout = null;
+            try { close(); }
+            catch (Exception) { op.Cleanup = "unknown"; throw; }
         }
 
         internal void Finish(Dictionary<string, object> result)
@@ -111,7 +114,7 @@ namespace ComputerUse.Windows
             if (expand) request.Check();
             op.CheckOwnership();
             request.Effect = true;
-            if (expand) preparation.Add("menu accelerator");
+            if (expand && !preparation.Contains("menu accelerator")) preparation.Add("menu accelerator");
             last = Wire.Obj("stage", expand ? "preparation" : "cleanup", "device", "element",
                             "transport", "accessibility", "mechanism", expand ? "ExpandCollapse.Expand" : "ExpandCollapse.Collapse",
                             "state", "possible");

@@ -139,7 +139,7 @@ async def finish_window_transition(reader, ui, request, batch, source):
         # App reader's parent scope or a different window's focus.
         observed_context = related is not None or (
             current_identity == WindowIdentity(target.root_window, target.surface, target.instance)
-            and source.input_member(directory, current_member, current_part)
+            and source.input_member(directory, current_member)
         )
         # pylint: disable-next=protected-access
         if principal_error is None and (observed_context or ui._anchor is not None):

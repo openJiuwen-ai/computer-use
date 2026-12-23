@@ -352,6 +352,55 @@ def build_wpf(matrix, fixture):
     )
 
 
+def lazy_menu(matrix):
+    import comtypes.client
+
+    process = matrix.start(build_wpf(matrix, "WindowsLazyMenu"), matrix.folder, matrix.title)
+    path = matrix.folder / "events.txt"
+    wait_until(lambda: path.exists() and "ready" in path.read_text())
+    hwnd = locate_window(lambda title: title == matrix.title)
+    assert hwnd and window_pid(hwnd) == process.pid
+    # Establish the initial test focus only on the disposable window.
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
+    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    root = client.ElementFromHandle(hwnd)
+    editor = root.FindFirst(
+        uia.TreeScope_Descendants, client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_EditControlTypeId)
+    )
+    editor.SetFocus()
+    wait_until(lambda: desktop()[0] == hwnd and editor.CurrentHasKeyboardFocus)
+    app = matrix.computer.app(window_title=matrix.title)
+    app.read(view="tree")
+    matrix.call("navigation", lambda: app.press_key("ctrl+Left"))
+    assert path.read_text().splitlines() == ["ready"]
+    for chord in ("Ctrl+Shift+K", "Ctrl+S"):
+        assert desktop()[0] == hwnd
+        matrix.call(
+            chord, lambda key=chord: app.press_key(key.lower()),
+            lambda key=chord: wait_until(lambda: "execute " + key in path.read_text().splitlines()),
+            foreground_window=hwnd,
+        )
+    matrix.call("ambiguous", lambda: app.press_key("ctrl+j"), foreground_window=hwnd)
+    events = path.read_text().splitlines()
+    assert events[-4:] == ["open Workspace", "close Workspace", "open Tools", "close Tools"]
+    header = root.FindFirst(
+        uia.TreeScope_Descendants,
+        client.CreateAndCondition(
+            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_MenuItemControlTypeId),
+            client.CreatePropertyCondition(uia.UIA_NamePropertyId, "Tools"),
+        ),
+    )
+    menu = header.GetCurrentPattern(uia.UIA_ExpandCollapsePatternId).QueryInterface(
+        uia.IUIAutomationExpandCollapsePattern
+    )
+    menu.Expand()
+    wait_until(lambda: menu.CurrentExpandCollapseState == 1)
+    matrix.call("already-open", lambda: app.press_key("ctrl+s"), foreground_window=hwnd)
+    assert menu.CurrentExpandCollapseState == 1
+    assert path.read_text().splitlines() == [*events, "open Tools"]
+    assert [e for e in events if e.startswith("execute ")] == ["execute Ctrl+Shift+K", "execute Ctrl+S"]
+
+
 def wpf(matrix):
     matrix.start(build_wpf(matrix, "WindowsSharedWindow"), matrix.folder, matrix.title, matrix.report["scenario"])
     path = matrix.folder / "state"
@@ -2142,6 +2191,7 @@ SCENARIOS = {
     "menu-back-key": win32,
     "menu-first": win32,
     "wpf": wpf,
+    "wpf-lazy-menu": lazy_menu,
     "wpf-chords": wpf,
     "wpf-accelerators": wpf,
     "wpf-tab-app": wpf,

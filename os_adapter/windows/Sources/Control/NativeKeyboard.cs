@@ -47,11 +47,16 @@ namespace ComputerUse.Windows
 
         // AcceleratorKey is optional. A provider may use a different
         // spelling or omit the menu entirely. Neither prevents key delivery.
-        internal static string Accelerator(string key)
+        internal static string Accelerator(string key, bool realizeMenu = false)
         {
             if (key.IndexOf('+') < 0) return null;
             var chord = EditorChord.From(Chord(key));
             if (chord == null) return null;
+            // A published accelerator needs no preparation. Only a command
+            // chord can justify opening menus to discover an unpublished one.
+            if (realizeMenu && ((chord.Modifiers & QueueModifiers.Super) != 0 ||
+                !chord.Control && (chord.Modifiers & QueueModifiers.Alt) == 0 ||
+                !EditorChord.IsPrintable(chord.Code) && (chord.Code < 112 || chord.Code > 135))) return null;
             string primary = key.Substring(key.LastIndexOf('+') + 1);
             switch (primary)
             {
