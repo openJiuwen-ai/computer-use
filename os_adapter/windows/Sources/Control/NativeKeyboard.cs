@@ -414,9 +414,10 @@ namespace ComputerUse.Windows
                                                                                 contract.AppMessageLoopKey, r, trace);
                             if (contract.Unit == "clipboard_paste")
                                 NativePaste.SendDirected(clipboard, operation, contract, r, result, preparation);
-                            else NativeWindowKeyboard.Execute(operation, contract, r, result, preparation);
+                            else NativeWindowKeyboard.Execute(operation, contract, r, result, preparation,
+                                accelerator: trace.PrepareCommand(provider as INativeMenuAccelerator, contract));
                         }
-                        finally { trace.Include(result); }
+                        finally { trace.Finish(result); }
                     }
                 }
                 else if (global && contract.Text &&

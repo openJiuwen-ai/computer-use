@@ -256,7 +256,7 @@ class Matrix:
             assert self.samples > 0 and (self.report["quiet"] or self.sent)
             assert exact and not self.errors and not focus_loss and final == baseline, self.report
 
-    def call(self, name, operation, verify=None, *, refusal=False, read=False):
+    def call(self, name, operation, verify=None, *, refusal=False, read=False, foreground_window=None):
         assert not self.errors, self.errors
         self.phase = name
         entry = {"name": name, "read": read, "expectedRefusal": refusal}
@@ -302,7 +302,13 @@ class Matrix:
                 actual = attempt["actual"]
                 assert actual and actual["foreground_changed"] == "no", entry
                 changes = actual["desktop_changes"]
-                assert changes["global_input"] == changes["keyboard_focus"] == changes["cursor"] == "no", changes
+                assert changes["global_input"] == changes["cursor"] == "no", changes
+                if foreground_window is None:
+                    assert changes["keyboard_focus"] == "no", changes
+                else:
+                    # A foreground flyout can focus its own menu items.
+                    assert desktop()[0] == foreground_window
+                    assert all(sample["foreground"] == "target" for sample in actual["observations"])
             if self.report["scenario"] == "wpf":
                 attempt = entry["attempts"][-1]
                 effects = [(e["stage"], e["mechanism"], e["state"]) for e in attempt["actual"]["effects"]]

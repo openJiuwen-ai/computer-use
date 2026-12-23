@@ -21,6 +21,7 @@ namespace ComputerUse.Windows
         internal string[] Actions = new string[0];
         internal NativeExactActionEvidence ExactAction;
         internal NativeSelectionInsertOffer SelectionReplacement;
+        internal Action ExpandMenuContent;
         internal Action<NativeWriteOperation, Request, Dictionary<string, object>> DispatchMenu;
     }
 }

@@ -357,16 +357,22 @@ namespace ComputerUse.Windows
             }
         }
 
-        static void CheckPopup(string button, string fault, bool changed)
+        static void CheckPopup(string button, string fault, bool changed, string role = "ControlType.ComboBox")
         {
-            var popup = new Popup { Fault = fault };
+            var popup = new Popup { Fault = fault, Role = role };
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj("button", button)),
-                                              true, true);
+                                              true, true, actionIntentOffers: role == "ControlType.Button");
             var request = new Request(CancellationToken.None, 5000);
             var execution = new NativeExecution(popup);
             var facts = Wire.Object(execution.Inspect(op, target, new string[0], request));
             var offers = Wire.Array(facts["primitives"]).Select(Wire.Object).ToArray();
+            if (role == "ControlType.Button" && fault != null)
+            {
+                Require(offers.Length == 0 && popup.Probes == 1,
+                        "An ambiguous button cannot prefer Expand without a live collapsed state");
+                return;
+            }
             if (button != "left")
             {
                 Require(offers.Length == 0 && popup.Probes == 0, "An explicit right click cannot use Expand");
@@ -386,10 +392,15 @@ namespace ComputerUse.Windows
         }
 
         sealed class Keyboard : INativeKeyboardProvider, INativeKeyboardTextProvider, INativeClipboardProvider,
-                                INativeWindowKeyboardProvider
+                                INativeWindowKeyboardProvider, INativeMenuAccelerator
         {
             internal NativeKeyboardState State;
             internal Exception Unreadable;
+            internal Func<KeyboardPreparation, Action> Flyout;
+            public Action PrepareAccelerator(NativeInputContract contract, string chord, Request r, KeyboardPreparation trace)
+            {
+                return Flyout == null ? null : Flyout(trace);
+            }
             public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> t, string[] within,
                 string kind, KeyboardSession session, Request r)
             {
@@ -403,6 +414,32 @@ namespace ComputerUse.Windows
             public INativeKeyboardSequence BeginSequence(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public NativeTextSelection Selection(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public void SelectAll(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
+        }
+
+        static void CheckLazyAccelerator(bool missing)
+        {
+            var target = Wire.Obj("node", null, "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+s")),
+                                              intentEvidence: true) { DispatchEvidence = true };
+            var request = new Request(CancellationToken.None, 5000, true);
+            var facts = Wire.Object(NativeWindowKeyboard.Inspect(new WindowKeyboardTests(), op, target, new string[0], request));
+            var unit = Wire.Object(Wire.Array(facts["primitives"]).Single());
+            int closes = 0, invokes = 0;
+            var keyboard = new Keyboard { Flyout = trace => {
+                trace.Menu(true);
+                trace.Acknowledge();
+                trace.CloseFlyout = () => { trace.Menu(false); closes++; trace.Acknowledge(); };
+                if (missing) return null;
+                return () => { invokes++; throw new Failure("input_unavailable", "lost Invoke reply"); };
+            } };
+            var receipt = Wire.Object(new NativeKeyboard(keyboard).Execute(op, Wire.Obj("target", target, "kind",
+                unit["unit"], "primitiveId", unit["id"], "foreground", false), request));
+            var stages = Wire.Array(Wire.Object(receipt["impact"])["effects"]).Select(e => (string)Wire.Object(e)["stage"]);
+            Require(closes == 1 && invokes == (missing ? 0 : 1) &&
+                    Equals(receipt["dispatch"], missing ? "dispatched" : "unknown") &&
+                    stages.SequenceEqual(missing ? new[] { "preparation", "cleanup", "input" }
+                                                 : new[] { "preparation", "input", "cleanup" }),
+                    "Close only our flyout before falling back, never replay a possibly invoked command");
         }
 
         static void CheckIndependentEdit(string kind, Exception failedLookup, bool minimum = false)
@@ -1704,6 +1741,12 @@ namespace ComputerUse.Windows
             CheckPopup("left", "observation_incomplete", false);
             CheckPopup("left", "permission_required", false);
             CheckPopup("right", null, false);
+            CheckPopup("left", null, false, "ControlType.Button");
+            CheckPopup("left", null, true, "ControlType.Button");
+            CheckPopup("left", "observation_incomplete", false, "ControlType.Button");
+            CheckPopup("right", null, false, "ControlType.Button");
+            CheckLazyAccelerator(true);
+            CheckLazyAccelerator(false);
             CheckElementWheel(true, true);
             CheckElementWheel(true, false);
             CheckElementWheel(true, true, failMessage: 1);

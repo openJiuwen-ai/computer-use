@@ -120,6 +120,18 @@ class WindowsWindowSource(WindowSource):
         return False
 
     @staticmethod
+    def input_member(directory, item, part):
+        # The only HWND's own tree also identifies the App receiver when
+        # Windows reports no focus. Never infer uniqueness from a partial list.
+        if directory.get("focusedWindow") is not None:
+            return WindowSource.input_member(directory, item, part)
+        return (
+            part.tree is not None and item["nativeWindow"]
+            and directory.get("rootDiscoveryComplete") is True and not directory["stopReasons"]
+            and len(directory["surfaces"]) == 1
+        )
+
+    @staticmethod
     def use_unselected_members(ui, request):
         return (
             request.related is not None
