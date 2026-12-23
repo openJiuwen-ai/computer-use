@@ -76,16 +76,16 @@ class DesktopExecutor:
     def dispatched(self):
         return self._calls > 0
 
+    def start_follow_up(self):
+        # A conversational follow-up can be answered even if the previous goal
+        # needed tools. Keep dispatch IDs and possible effects for replay checks.
+        self._calls = 0
+
     def new_goal(self):
         # The next completion must be backed by an observation for the updated task.
         self._task = None
         self.readback = ()
         self.can_check_frame = False
-
-    def interrupted(self, call):
-        self.uncertain = True
-        if call.name == "computer_use":
-            self._pending_effects.add(call.arguments["code"].strip())
 
     def would_replay(self, call):
         code = call.arguments.get("code")

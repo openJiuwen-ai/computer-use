@@ -23,13 +23,6 @@ from .session import read_response
 from .task import DesktopTask
 
 _SKIPPED = json.dumps({"success": False, "dispatched": False, "error": "Plan superseded by spoken input."})
-_INTERRUPTED = json.dumps(
-    {
-        "success": False,
-        "dispatched": True,
-        "error": "Interrupted by a correction. Effect unknown. Inspect before acting, never replay to check.",
-    }
-)
 
 
 class _Superseded(Exception):
@@ -74,7 +67,7 @@ class RealtimeTool(Tool):
 
 class RealtimeTurn:
     def __init__(self, args, metrics, vision, check_target, tool_started, checking, text):
-        self.control = getattr(args, "voice_control", None)
+        self.speech = getattr(args, "speech", None)
         self.vision = vision
         self.metrics = metrics
         self.text = text
@@ -84,6 +77,7 @@ class RealtimeTurn:
         self.seen = set()
         self.pending = []
         self.results = {}
+        self.final_results = {}
         self.failure = None
         self.stopped = asyncio.Event()
         self.client_id = uuid4().hex
@@ -124,8 +118,18 @@ class RealtimeTurn:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
 
+    async def resume(self):
+        """Only a submitted follow-up consumes the previous completion's pending calls."""
+        self.stopped = asyncio.Event()
+        self._check_active()
+        self.task = DesktopTask(self.executor, self.task.on_check)
+        self.executor.start_follow_up()
+        results, self.final_results = self.final_results, {}
+        await self._submit(results)
+        await self.run(self.session, None)
+
     def _check_active(self):
-        if self.stopped.is_set() or (self.control and self.control.stopping):
+        if self.stopped.is_set():
             raise asyncio.CancelledError
         if self.failure is not None:
             raise self.failure
@@ -145,13 +149,13 @@ class RealtimeTurn:
 
     @property
     def _updated(self):
-        return bool(self.control and self.control.updates)
+        return bool(self.speech and self.speech.updates)
 
     async def _submit(self, results):
         extra = {}
         if self._updated:
             self.executor.new_goal()
-            extra["speech"] = self.control.take()
+            extra["speech"] = self.speech.take()
         if self.vision:
             await self.vision.submit(self.session, results, **extra)
         else:
@@ -187,6 +191,9 @@ class RealtimeTurn:
             if not handled:
                 break
             if self.task.outcome is not None:
+                accepted = self.task.outcome != "unverified"
+                receipt = json.dumps({"success": accepted, "status": self.task.outcome})
+                self.final_results = {call.call_id: receipt for call in reply.calls}
                 return AssistantMessageChunk(content=self.task.message or "结果未核实。", finish_reason="stop")
         if any(call.name not in {tool.name for tool in self.executor.tools} for call in reply.calls):
             raise ValueError("Unknown realtime desktop tool")
@@ -204,27 +211,6 @@ class RealtimeTurn:
         ]
         return AssistantMessageChunk(content="", tool_calls=calls, finish_reason="tool_calls")
 
-    async def _execute(self, call):
-        if not self.control:
-            return await self.executor.execute(call)
-        before = self.remaining
-        self.control.active_tool = asyncio.create_task(self.executor.execute(call))
-        try:
-            return await self.control.active_tool
-        except _Superseded:
-            self.skipped = _SKIPPED
-            return self.skipped
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling() or not self._updated or self.stopped.is_set():
-                raise
-            self.skipped = _SKIPPED
-            if self.remaining == before:
-                return _SKIPPED
-            self.executor.interrupted(call)
-            return _INTERRUPTED
-        finally:
-            self.control.active_tool = None
-
     async def dispatch(self, name, inputs):
         self._check_active()
         try:
@@ -238,7 +224,10 @@ class RealtimeTurn:
             output = self.skipped
             if output is None:
                 async with self.vision.during_action() if self.vision else nullcontext():
-                    output = await self._execute(call)
+                    try:
+                        output = await self.executor.execute(call)
+                    except _Superseded:
+                        self.skipped = output = _SKIPPED
             self.results[call.call_id] = output
             return ToolOutput(success=not self.skipped, data={"content": output})
         except (Exception, asyncio.CancelledError) as error:

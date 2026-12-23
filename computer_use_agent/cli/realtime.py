@@ -201,7 +201,7 @@ async def run_turn(
         if close is not None:
             stack.push_async_callback(close)
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
-        vision = executor = turn = task = None
+        vision = executor = turn = None
         check_target = None
         instructions = args.instructions
         if args.task:
@@ -223,7 +223,7 @@ async def run_turn(
             turn = RealtimeTurn(args, metrics, vision, check_target, tool_started, checking, text)
             await stack.enter_async_context(turn.agent)
             toolkit = turn.agent.toolkit
-            executor, task = turn.executor, turn.task
+            executor = turn.executor
             feedback = (
                 "Window changes captured during tools follow the tool results in order. "
                 "A single action can produce multiple images. Check the latest one against the tool result. "
@@ -236,8 +236,8 @@ async def run_turn(
                 "Tool results include text only. Use accessibility observations and verify the effect.\n"
                 f"{feedback}{instructions}\n{INSTRUCTIONS}"
             )
-        control = getattr(args, "voice_control", None)
-        if control:
+        speech = getattr(args, "speech", None)
+        if speech:
             instructions += (
                 "\nLater spoken updates refine or supersede the original task and any older task fields. "
                 "Replan using these updates. Verify possible effects before acting again."
@@ -253,16 +253,19 @@ async def run_turn(
             await session.commit()
             if turn:
                 await turn.run(session, args.task)
-            else:
-                while True:
-                    await run_response(session, on_text=text, on_response=metrics.record)
-                    if not control or not control.updates:
-                        break
+                metrics.outcome = turn.task.outcome
+                while speech and await speech.follow_up(turn.task.message):
+                    metrics.outcome = None
                     responding = False
-                    await session.submit_results({}, speech=control.take())
-            if task is not None:
-                metrics.outcome = task.outcome
-                return task.message
+                    await turn.resume()
+                    metrics.outcome = turn.task.outcome
+                return turn.task.message
+            while True:
+                await run_response(session, on_text=text, on_response=metrics.record)
+                if not speech or not await speech.follow_up(None):
+                    break
+                responding = False
+                await session.submit_results({}, speech=speech.take())
         except asyncio.CancelledError:
             with suppress(Exception):
                 await session.interrupt()

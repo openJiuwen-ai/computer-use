@@ -80,7 +80,7 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
         return session
 
     async def run():
-        bridge = realtime_ui.Panel(events.append)
+        bridge = realtime_ui.Stream(events.append)
         await bridge.receive(
             {
                 "action": "start",

@@ -32,7 +32,7 @@ def test_type_and_stream(monkeypatch):
     monkeypatch.setattr(ui.realtime, "run_turn", run)
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start())
         await bridge.job
 
@@ -54,7 +54,7 @@ def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
     monkeypatch.setattr(ui.realtime, "run_turn", run)
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start("voice", app="Editor", window="Report", execute=True, globalInput=True))
         await asyncio.sleep(0)
         await bridge.receive(start(id="duplicate"))
@@ -83,7 +83,7 @@ def test_stop_before_or_during_action_joins_once(monkeypatch, running):
     monkeypatch.setattr(ui.realtime, "run_turn", run)
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start())
         if running:
             await asyncio.sleep(0)
@@ -104,7 +104,7 @@ def test_failure_does_not_expose_input_or_credentials(monkeypatch):
     events = []
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start())
         await bridge.job
 
@@ -147,7 +147,7 @@ def test_finish_before_consumer_scheduled_keeps_audio(monkeypatch):
     monkeypatch.setattr(ui.realtime, "run_turn", run)
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start("voice"))
         await bridge.receive({"action": "audio", "id": "a", "pcm": "YWI="})
         await bridge.receive({"action": "finish", "id": "a"})
@@ -166,7 +166,7 @@ def test_audio_backpressure_cancels_instead_of_dropping_chunks(monkeypatch):
     monkeypatch.setattr(ui.realtime, "run_turn", blocked)
 
     async def scenario():
-        bridge = ui.Panel(events.append)
+        bridge = ui.Stream(events.append)
         await bridge.receive(start("voice"))
         await asyncio.sleep(0)
         for _ in range(61):

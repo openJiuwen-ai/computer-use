@@ -7,7 +7,7 @@ import base64
 from collections import Counter
 from contextlib import suppress
 
-from ..realtime.control import VoiceControl
+from ..realtime.control import PendingSpeech
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
 
@@ -68,7 +68,7 @@ def failure(error):
     return "会话未完成，请检查百炼配置、网络和本机权限。"
 
 
-class Panel:
+class Stream:
     """One active turn. Wait for cancellation and cleanup before accepting the next request."""
 
     def __init__(self, send):
@@ -77,7 +77,7 @@ class Panel:
         self.token = None
         self.queue = None
         self.metrics = None
-        self.control = None
+        self.speech = None
 
     @property
     def busy(self):
@@ -85,6 +85,7 @@ class Panel:
 
     def _finish(self, kind, **fields):
         self.queue = None
+        self.speech = None
         self.send(dict(type=kind, id=self.token, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields))
 
     @staticmethod
@@ -95,34 +96,20 @@ class Panel:
                 return
             yield pcm
 
-    async def _run(self, request, queue):
-        def report(kind, **values):
-            if kind not in ("speech", "text"):
-                self.control.stage = kind
-            self.send(dict(type=kind, id=self.token, **values))
+    def _report(self, kind, **values):
+        self.send(dict(type=kind, id=self.token, **values))
 
+    async def _run(self, request, queue):
         try:
             args = options(request)
-
-            def connect(**kwargs):
-                return realtime.open_session(args, **kwargs)
-
-            self.control = args.voice_control = VoiceControl(connect, self.metrics, report)
-            try:
-                final = await realtime.run_turn(
-                    args,
-                    self.metrics,
-                    audio_chunks=self._audio(queue) if queue is not None else None,
-                    on_text=lambda text: report("text", text=text),
-                    on_status=report,
-                )
-            finally:
-                await args.voice_control.close()
-                self.control = None
-        except asyncio.CancelledError:
-            if not args.voice_control.stopping:
-                raise
-            self._finish("cancelled", text="已按语音要求停止。")
+            args.speech = self.speech
+            final = await realtime.run_turn(
+                args,
+                self.metrics,
+                audio_chunks=self._audio(queue) if queue is not None else None,
+                on_text=lambda text: self._report("text", text=text),
+                on_status=self._report,
+            )
         except realtime.UserStopped:
             self._finish("cancelled")
         except Exception as error:  # noqa: BLE001 - sanitize the failure at the UI boundary
@@ -152,6 +139,7 @@ class Panel:
                 return
             self.token = event["id"]
             self.metrics = RealtimeMetrics()
+            self.speech = PendingSpeech(self.metrics, self._report, monitoring=event.get("continuous") is True)
             self.queue = asyncio.Queue(60) if event["kind"] == "voice" else None
             self.job = asyncio.create_task(self._run(event, self.queue))
         elif action == "list" and not self.busy:
@@ -165,8 +153,10 @@ class Panel:
         elif self.busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()
-            elif action.startswith("speech_") and self.control is not None:
-                self.control.receive(event)
+            elif action in ("monitor_on", "end_listening"):
+                self.speech.monitor(action == "monitor_on")
+            elif action.startswith("speech_"):
+                self.speech.receive(event)
             elif self.queue is not None:
                 if self.queue.full():
                     await self._cancel("音频传输积压，录音已停止。")

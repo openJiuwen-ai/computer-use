@@ -202,9 +202,9 @@ def _realtime_error():
 async def _open_mode(stack, mode, normal, send):
     if mode == "normal":
         return await stack.enter_async_context(normal(send))
-    from .realtime_ui import Panel
+    from .realtime_ui import Stream
 
-    bridge = Panel(send)
+    bridge = Stream(send)
     stack.push_async_callback(bridge.close)
     return bridge
 
