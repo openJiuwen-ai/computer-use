@@ -127,12 +127,15 @@ enum NativeInspectQuery {
         }
     }
 
-    enum ApplicationScope { case all(includeEnded: Bool, windowSummary: Bool = false), path(String), installation(String) }
+    enum ApplicationScope {
+        case all(includeEnded: Bool, windowSummary: Bool = false)
+        case path(String), installation(String), preferringRunning(String)
+    }
     case applications(ApplicationScope)
     case windowCatalogue(appName: String)
     case surfaceBatch(applications: [String], profile: SurfaceProfile)
     case launch
-    case surfaces(application: String, profile: SurfaceProfile)
+    case surfaces(application: String, profile: SurfaceProfile, responseWindow: String? = nil)
     case roots(application: String, applicationContent: Bool)
     case inputContext(
         within: [String], actuator: Actuator?, receiver: Receiver?, basis: [Dependency], currentReceiver: Bool)
@@ -140,7 +143,7 @@ enum NativeInspectQuery {
         fields: [String], maxNodes: Int, maxDepth: Int, childrenPage: ChildrenPage?, relationPage: RelationPage?,
         advertisedFields: [String], followRelations: [String], textContent: Bool, actionDetail: NativeActionDetail,
         focusedElement: Bool, shareAttributeCatalogues: Bool, preserveWindowReadRefresh: Bool,
-        settleResultRowsMs: Int?)
+        settleResultRowsMs: Int?, observationBase: Int?)
     case relation(property: String, cursor: String?, limit: Int)
     case capturedText(ref: String, offset: Int, length: Int)
 
@@ -166,6 +169,13 @@ enum NativeInspectQuery {
                     throw DriverError("application path must be absolute", code: .invalidRequest)
                 }
                 self = .applications(.path(path))
+            } else if keys.contains("runningHint") {
+                let p = try object(raw, keys: ["kind", "runningHint"])
+                let hint = try string(p["runningHint"], label: "runningHint")
+                guard !hint.hasPrefix("/") else {
+                    throw DriverError("absolute applications require path discovery", code: .invalidRequest)
+                }
+                self = .applications(.preferringRunning(hint))
             } else if keys.contains("installation") {
                 let p = try object(raw, keys: ["kind", "installation"])
                 self = .applications(.installation(try string(p["installation"], label: "installation")))
@@ -195,12 +205,18 @@ enum NativeInspectQuery {
                 profile: hasProfile ? .visual : .accessibility)
         case "surfaces":
             let hasProfile = (raw as? [String: Any])?.keys.contains("profile") == true
-            let p = try object(raw, keys: hasProfile ? ["kind", "application", "profile"] : ["kind", "application"])
-            if hasProfile, try string(p["profile"], label: "profile") != "visual" {
+            let response = (raw as? [String: Any])?["profile"] as? String == "response"
+            var keys: Set<String> = ["kind", "application"]
+            if hasProfile { keys.insert("profile") }
+            if response { keys.insert("responseWindow") }
+            let p = try object(raw, keys: keys)
+            let profile = hasProfile ? try string(p["profile"], label: "profile") : nil
+            if let profile, profile != "visual" && profile != "response" {
                 throw DriverError("unsupported surface profile", code: .invalidRequest)
             }
             self = .surfaces(application: try string(p["application"], label: "application"),
-                             profile: hasProfile ? .visual : .accessibility)
+                profile: profile == "visual" ? .visual : .accessibility,
+                responseWindow: response ? try string(p["responseWindow"], label: "responseWindow") : nil)
         case "roots":
             let content = (raw as? [String: Any])?.keys.contains("applicationContent") == true
             let p = try object(raw, keys: content ? ["kind", "application", "applicationContent"] : ["kind", "application"])
@@ -270,6 +286,7 @@ enum NativeInspectQuery {
             if hasActions { keys.insert("actionDetail") }
             if hasFocus { keys.insert("focusedElement") }
             if sharesCatalogues { keys.insert("shareAttributeCatalogues") }
+            if (raw as? [String: Any])?["observationBase"] != nil { keys.insert("observationBase") }
             if hasPreserveRefresh { keys.insert("preserveWindowReadRefresh") }
             if hasResultRowBudget { keys.insert("settleResultRowsMs") }
             let p = try object(raw, keys: keys)
@@ -312,6 +329,9 @@ enum NativeInspectQuery {
                     ? try boolean(p["preserveWindowReadRefresh"], label: "preserveWindowReadRefresh") : false,
                 settleResultRowsMs: try p["settleResultRowsMs"].map {
                     try Self.integer($0, label: "settleResultRowsMs", range: 1...1850)
+                },
+                observationBase: try p["observationBase"].map {
+                    try Self.integer($0, label: "observationBase", range: 0...9_007_199_254_740_991)
                 })
         case "relation":
             let p = try object(raw, keys: ["kind", "property", "cursor", "limit"])

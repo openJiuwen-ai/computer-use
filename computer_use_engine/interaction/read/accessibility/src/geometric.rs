@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
+    delivery_budget::{DeliveryBudget, DeliveryInterrupted},
     diff::{python_str_repr, sha256},
     facts::FactSnapshot,
     geometry::{Box, Geometry},
@@ -19,6 +20,7 @@ pub(super) mod columns;
 mod composition;
 mod compound;
 mod evidence;
+pub(crate) mod footprints;
 mod partition;
 pub(crate) mod order;
 pub(crate) mod decision;
@@ -41,6 +43,11 @@ pub(crate) type Result<T> = std::result::Result<T, GeometryError>;
 pub(crate) enum GeometryError {
     MissingBlock(BlockId),
     Invalid(&'static str),
+    Interrupted,
+}
+
+impl From<DeliveryInterrupted> for GeometryError {
+    fn from(_: DeliveryInterrupted) -> Self { Self::Interrupted }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -131,39 +138,100 @@ pub(crate) enum ParentReport {
     Semantic(Option<NodeId>),
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct AtomSlot {
-    pub(crate) key: String,
-    pub(crate) format: String,
-    pub(crate) value: Value,
-    pub(crate) block: bool,
-    pub(crate) caption: bool,
-    pub(crate) protected: bool,
-    pub(crate) preview: bool,
-    pub(crate) label: Option<&'static str>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct AtomLayoutEvidence {
-    pub(crate) role_label: String,
-    pub(crate) source_description: Option<String>,
-    pub(crate) state_labels: Vec<String>,
-    pub(crate) has_actions: bool,
-    pub(crate) actions_unavailable: bool,
-    pub(crate) declarations: bool,
-    pub(crate) partial: bool,
-    pub(crate) focused: bool,
-    pub(crate) slots: Vec<AtomSlot>,
-}
+mod inputs;
+pub(crate) use inputs::{layout_inputs, LayoutShape};
 
 pub(crate) struct GeometricContext<'a> {
     pub(crate) projection: &'a Projection,
     pub(crate) geometry: &'a Geometry,
     pub(crate) facts: Option<&'a FactSnapshot>,
-    pub(crate) atoms: Option<&'a HashMap<NodeId, AtomLayoutEvidence>>,
+    pub(crate) shapes: Option<&'a HashMap<NodeId, LayoutShape>>,
+}
+
+/// Capture-wide original edges, including objects outside the printed branch.
+/// Only the interpretation of an unsupported caption lookup depends on the
+/// visual owner in a particular projection. The original report never changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SourceRelations {
+    pub(crate) relations: Vec<Relation>,
+    pub(crate) reading_edges: Vec<(NodeId, NodeId)>,
+    caption_relations: Vec<usize>,
+    // Missing queries do not contradict membership. A present None means
+    // an explicit empty answer or incompatible confirmed answers.
+    reported_tables: HashMap<NodeId, Option<NodeId>>,
+    pub(crate) parent_reports: HashMap<NodeId, ParentReport>,
+    caption_index: HashMap<NodeId, Vec<usize>>,
+    children: HashMap<NodeId, Vec<usize>>,
+    linked: HashSet<NodeId>,
+    unsupported_labels: HashSet<usize>,
+}
+
+impl SourceRelations {
+    fn push(&mut self, relation: Relation, unsupported: bool) {
+        if matches!(relation.kind.as_str(), "flows_to" | "flows_from") {
+            if relation.confirmed {
+                for &target in &relation.targets {
+                    let source = relation.source;
+                    if source != target {
+                        self.reading_edges.push(if relation.kind == "flows_from" { (target, source) } else { (source, target) });
+                    }
+                }
+            }
+            self.relations.push(relation);
+            return;
+        }
+        // An empty report still informs label resolution, but it cannot
+        // link two layout blocks. Keep it out of the per-scope scan only.
+        if !relation.targets.is_empty()
+            && matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes")
+        {
+            self.caption_relations.push(self.relations.len());
+        }
+        if relation.kind == "table" && relation.confirmed && relation.complete {
+            let table = match relation.targets.as_slice() {
+                [owner] => Some(*owner),
+                _ => None,
+            };
+            self.reported_tables.entry(relation.source)
+                .and_modify(|existing| { if *existing != table { *existing = None; } })
+                .or_insert(table);
+        }
+        let index = self.relations.len();
+        if unsupported { self.unsupported_labels.insert(index); }
+        if relation.kind == "children" {
+            self.children.entry(relation.source).or_default().push(index);
+        } else if !relation.targets.is_empty() && !matches!(relation.kind.as_str(), "parent" | "window") {
+            self.linked.insert(relation.source);
+            self.linked.extend(&relation.targets);
+        }
+        if matches!(relation.kind.as_str(), "labels" | "labelled_by" | "describes" | "described_by") {
+            self.caption_index.entry(relation.source).or_default().push(index);
+            for &target in &relation.targets {
+                if target != relation.source {
+                    self.caption_index.entry(target).or_default().push(index);
+                }
+            }
+        }
+        self.relations.push(relation);
+    }
+
+    fn relevant(&self, index: usize, context: &GeometricContext<'_>) -> bool {
+        let id = self.relations[index].source;
+        !self.unsupported_labels.contains(&index)
+            || !(evidence::owned_visual_label(context, id).is_some()
+                || context.projection.node(id).and_then(|n| n.parent)
+                    .and_then(|parent| evidence::owned_visual_label(context, parent)) == Some(id))
+    }
+
+    fn captions_at<'a>(&'a self, id: NodeId, context: &'a GeometricContext<'_>) -> impl Iterator<Item = &'a Relation> {
+        self.caption_index.get(&id).into_iter().flatten().copied()
+            .filter(move |&index| self.relevant(index, context))
+            .map(|index| &self.relations[index])
+    }
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct GeometricPlan {
     pub(crate) roots: Vec<BlockId>,
     pub(crate) root_refs: Vec<NodeId>,
@@ -171,48 +239,71 @@ pub(crate) struct GeometricPlan {
     pub(crate) ref_locations: HashMap<NodeId, BlockId>,
     pub(crate) projected_parents: HashMap<NodeId, NodeId>,
     pub(crate) evidence: HashMap<NodeId, NodeEvidence>,
-    pub(crate) relations: Vec<Relation>,
-    pub(crate) reading_edges: Vec<(NodeId, NodeId)>,
-    caption_relations: Vec<usize>,
-    pub(crate) parent_reports: HashMap<NodeId, ParentReport>,
+    pub(crate) native: std::sync::Arc<SourceRelations>,
     reading_scopes: HashMap<NodeId, evidence::ReadingScope>,
     inline_captions: HashSet<NodeId>,
     directions: HashMap<NodeId,evidence::ReadingDirection>,
     pub(crate) geometric_patterns: Vec<patterns::PatternPlan>,
+    pub(crate) footprints: footprints::Footprints,
     pub(crate) decisions: Vec<String>,
     pub(crate) enabled: bool,
     blocks: Vec<Option<Block>>,
     keys: HashMap<String, BlockId>,
     source_blocks: HashMap<NodeId, BlockId>,
+    /// Original text positions under each projected branch. These inform
+    /// visual pattern matching even when they own no independent line.
+    caption_positions: HashMap<NodeId, Vec<NodeId>>,
     regions: regions::RegionMembership,
 }
 
 impl GeometricPlan {
+    #[cfg(test)]
     pub(crate) fn build(context: &GeometricContext<'_>, enabled: bool) -> Result<Self> {
+        Self::build_checked(context, enabled, &mut DeliveryBudget::default())
+    }
+
+    pub(crate) fn build_checked(
+        context: &GeometricContext<'_>, enabled: bool, budget: &mut DeliveryBudget<'_>,
+    ) -> Result<Self> {
+        let projection = context.projection;
+        projection.work.layout_started(projection.root, context.shapes.map_or(0, HashMap::len));
+        projection.work.count(projection.root, "layout_builds", 1);
+        projection.work.count(projection.root, "layout_sources", projection.sources.anchors.len());
         let mut plan = Self::seed(context, enabled)?;
+        let inputs = plan.target_refs.len();
+        budget.batch(inputs)?;
         compound::compose(&mut plan, context)?;
         composition::classify_units(&mut plan, context)?;
         units::compose_control_units(&mut plan, context)?;
-        units::expand_transparent_frontier(&mut plan, context)?;
+        let expanded = units::expand_transparent_frontier(&mut plan, context)?;
         patterns::apply_patterns(&mut plan, context)?;
+        budget.batch(inputs)?;
         let alignment = regions::alignments(&plan, context);
         composition::group_heading_sections(&mut plan, context, &alignment)?;
         regions::canonicalize(&mut plan, context, &alignment)?;
         composition::group_form_bands(&mut plan, context)?;
         composition::associate_field_labels(&mut plan, context)?;
         regions::arrange(&mut plan, context, &alignment)?;
+        budget.batch(inputs)?;
         composition::associate_value_controls(&mut plan, context)?;
         structure::group_radio_options(&mut plan, context)?;
         rows::group_rows(&mut plan, context)?;
         composition::build_records(&mut plan, context)?;
         structure::build_record_blocks(&mut plan, context)?;
         structure::organize_subfields(&mut plan, context)?;
+        budget.batch(inputs)?;
         rows::order_regions(&mut plan, context);
         rows::order_rows(&mut plan, context);
         terminal::plan_record_members(&mut plan, context)?;
         templates::select_templates(&mut plan, context);
         columns::plan_columns(&mut plan, context)?;
-        validation::finish(plan, context)
+        units::restore_tree_branches(&mut plan, context, expanded);
+        budget.batch(inputs)?;
+        let mut plan = validation::finish(plan, context)?;
+        // Only the final, locally recovered structure can grant a display
+        // owner. No field or binding has been removed at this point.
+        plan.footprints = footprints::analyse(&plan, context, budget)?;
+        Ok(plan)
     }
 
     pub(crate) fn seed(context: &GeometricContext<'_>, enabled: bool) -> Result<Self> {
@@ -227,31 +318,32 @@ impl GeometricPlan {
             ref_locations: HashMap::new(),
             projected_parents: HashMap::new(),
             evidence: HashMap::new(),
-            relations: Vec::new(),
-            reading_edges: Vec::new(),
-            caption_relations: Vec::new(),
-            parent_reports: HashMap::new(),
+            native: projection.sources.native.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(SourceRelations::from_context(context))
+            }),
             reading_scopes: HashMap::new(),
             directions: evidence::directions(context),
-            inline_captions: context.atoms.into_iter().flat_map(|atoms| atoms.keys().copied())
+            inline_captions: context.shapes.into_iter().flat_map(|atoms| atoms.keys().copied())
                 .filter(|&id| context.projection.node(id).is_some_and(|n| matches!(role(n), "staticText" | "heading"))
                     && crate::content::record::inline_caption(context, id)).collect(),
             geometric_patterns: Vec::new(),
+            footprints: Default::default(),
             decisions: Vec::new(),
             enabled,
             blocks: Vec::new(),
             keys: HashMap::new(),
             source_blocks: HashMap::new(),
+            caption_positions: HashMap::new(),
             regions: regions::RegionMembership::default(),
         };
-        let (relations, parents) = evidence::capture(context);
-        plan.set_relations(relations);
-        plan.parent_reports = parents;
         if enabled {
             plan.reading_scopes = evidence::reading_scopes(&plan, context);
         }
         for (i, &id) in plan.target_refs.iter().enumerate() {
             plan.source_blocks.insert(id, BlockId(i));
+        }
+        if enabled {
+            plan.index_original_positions(context);
         }
         for index in 0..plan.target_refs.len() {
             let id = plan.target_refs[index];
@@ -349,31 +441,38 @@ impl GeometricPlan {
         output
     }
 
-    fn set_relations(&mut self, relations: Vec<Relation>) {
-        self.reading_edges.clear();
-        self.caption_relations.clear();
-        self.relations.clear();
-        for relation in relations {
-            if matches!(relation.kind.as_str(), "flows_to" | "flows_from") {
-                if relation.confirmed {
-                    for &target in &relation.targets {
-                        let source = relation.source;
-                        if source != target {
-                            self.reading_edges.push(if relation.kind == "flows_from" { (target, source) } else { (source, target) });
-                        }
-                    }
-                }
+    fn index_original_positions(&mut self, context: &GeometricContext<'_>) {
+        let projection = context.projection;
+        let mut owners = HashMap::new();
+        for (&id, anchor) in projection.source_order.iter().zip(&projection.sources.anchors) {
+            if self.source_blocks.contains_key(&id) || !anchor.visible_path || anchor.boundary { continue; }
+            let Some(node) = projection.node(id).filter(|n| !n.fields.is_empty()) else { continue };
+            let (Some(parent), true) = evidence::original_parent(self, id) else { continue };
+            if Some(parent) != node.parent { continue; }
+            let owner = if self.source_blocks.contains_key(&parent) {
+                parent
+            } else if let Some(&owner) = owners.get(&parent) {
+                owner
+            } else {
                 continue;
+            };
+            if projection.node(owner).is_none_or(|n| n.scope != node.scope) { continue; }
+            if !node.native_children.is_empty() { owners.insert(id, owner); }
+            if anchor.caption && context.geometry.contains_key(&id) {
+                self.caption_positions.entry(owner).or_default().push(id);
             }
-            if matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes") {
-                self.caption_relations.push(self.relations.len());
-            }
-            self.relations.push(relation);
         }
     }
 
+    #[cfg(test)]
+    fn set_relations(&mut self, relations: Vec<Relation>) {
+        let mut native = SourceRelations { parent_reports: self.native.parent_reports.clone(), ..Default::default() };
+        for relation in relations { native.push(relation, false); }
+        self.native = std::sync::Arc::new(native);
+    }
+
     fn caption_relations(&self) -> impl Iterator<Item = &Relation> {
-        self.caption_relations.iter().map(|&index| &self.relations[index])
+        self.native.caption_relations.iter().map(|&index| &self.native.relations[index])
     }
 
     pub(crate) fn block_bounds(&self, id: BlockId, geometry: &Geometry) -> Option<Box> {
@@ -402,6 +501,27 @@ impl GeometricPlan {
 
     pub(crate) fn same_region(&self, references: &[NodeId]) -> bool {
         regions::RegionRun::default().extend(&self.regions, references)
+    }
+
+    /// Keep each run inside every enclosing partition. Two neighbours can
+    /// agree individually while an unassigned item bridges conflicting panes.
+    pub(crate) fn region_runs<'a>(&'a self, refs: &'a [NodeId]) -> impl Iterator<Item = &'a [NodeId]> {
+        self.region_runs_by(refs, |id| id)
+    }
+
+    pub(crate) fn record_runs<'a>(&'a self, refs: &'a [NodeId]) -> impl Iterator<Item = &'a [NodeId]> {
+        self.region_runs_by(refs, |id| self.footprints.caption_positions.get(&id).copied().unwrap_or(id))
+    }
+
+    fn region_runs_by<'a>(
+        &'a self, refs: &'a [NodeId], position: impl Fn(NodeId) -> NodeId + 'a,
+    ) -> impl Iterator<Item = &'a [NodeId]> {
+        let mut run = regions::RegionRun::default();
+        refs.chunk_by(move |&left, &right| {
+            let together = run.extend(&self.regions, &[position(left), position(right)]);
+            if !together { run.clear(); }
+            together
+        })
     }
 
     pub(crate) fn same_scope(&self, refs: &[NodeId], context: &GeometricContext<'_>) -> bool {
@@ -485,7 +605,7 @@ impl GeometricPlan {
 
     /// Adapt the frozen native block plan at the existing comparison boundary.
     pub(crate) fn to_value(&self, context: &GeometricContext<'_>) -> Result<Value> {
-        let text = |value: &str| Value::Text(value.to_owned());
+        let text = |value: &str| Value::text(value.to_owned());
         let map = |items: Vec<(&str, Value)>| {
             Value::Map(items.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
         };
@@ -501,8 +621,8 @@ impl GeometricPlan {
                 .map(|node| text(&node.reference))
                 .ok_or(GeometryError::Invalid("missing interface reference"))
         };
-        let keys = |ids: &[BlockId]| Ok(Value::Seq(ids.iter().copied().map(key).collect::<Result<_>>()?));
-        let refs = |ids: &[NodeId]| Ok(Value::Seq(ids.iter().copied().map(reference).collect::<Result<_>>()?));
+        let keys = |ids: &[BlockId]| ids.iter().copied().map(key).collect::<Result<_>>().map(Value::Seq);
+        let refs = |ids: &[NodeId]| ids.iter().copied().map(reference).collect::<Result<_>>().map(Value::Seq);
         let optional_ref = |id: Option<NodeId>| id.map(reference).transpose().map(|value| value.unwrap_or(Value::Null));
         let mut blocks = Vec::new();
         for id in self.active_ids() {
@@ -596,10 +716,6 @@ pub(crate) fn role(node: &ProjectionNode) -> &str {
 }
 
 pub(crate) fn same_prefix(context: &GeometricContext<'_>, first: NodeId, second: NodeId) -> bool {
-    if let Some(atoms) = context.atoms {
-        return matches!((atoms.get(&first), atoms.get(&second)), (Some(a), Some(b))
-            if a.role_label == b.role_label && a.source_description == b.source_description && a.state_labels == b.state_labels);
-    }
     let (Some(a), Some(b)) = (context.projection.node(first), context.projection.node(second)) else {
         return false;
     };
@@ -618,6 +734,11 @@ pub(crate) fn same_prefix(context: &GeometricContext<'_>, first: NodeId, second:
         "required",
         "invalid",
         "busy",
+        "readOnly",
+        "rangeReadOnly",
+        "textReadOnly",
+        "unsaved",
+        "disclosing",
         "modal",
         "expandable",
         "expanded",

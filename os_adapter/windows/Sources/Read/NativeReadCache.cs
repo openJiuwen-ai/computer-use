@@ -13,6 +13,7 @@ namespace ComputerUse.Windows
     internal sealed class NativeReadCache
     {
         readonly UIA.IUIAutomationCacheRequest elementCache;
+        UIA.IUIAutomationCacheRequest parentCache;
         readonly HashSet<int> cachedProperties;
         readonly Action check;
         readonly Action<string> note;
@@ -150,7 +151,53 @@ namespace ComputerUse.Windows
             patterns[id] = result;
             return result;
         }
-        internal NativeReadChildren Children(UiaElement element)
+        // These properties belong only to the proxy returned by this exact
+        // child/parent query. Never use a retained snapshot for input checks.
+        internal IntPtr? RelationHandle(UiaElement member)
+        {
+            check();
+            try
+            {
+                // Use the same UIA default (zero) as Current.NativeWindowHandle.
+                object handle = member.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty);
+                if (handle is int)
+                    return new IntPtr((int)handle);
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+            }
+            return null; // KeepRelated will read the live property.
+        }
+
+        internal UiaElement Parent(UiaElement element, out IntPtr? handle)
+        {
+            // Query the real Raw View parent independently. A combo can expose
+            // a popup under its children whose native parent is elsewhere.
+            check();
+            handle = null;
+            try
+            {
+                if (parentCache == null)
+                    parentCache = UiaClient.Cache(new[] { AutomationElement.NativeWindowHandleProperty.Id });
+                var parent = UiaClient.Wrap(UiaClient.Call(
+                    () => UiaClient.Current.RawViewWalker.GetParentElementBuildCache(element.Native, parentCache)));
+                if (parent != null)
+                    handle = RelationHandle(parent);
+                check();
+                return parent;
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                handle = null;
+                return UiaClient.Parent(element);
+            }
+        }
+
+        internal NativeReadChildren Children(UiaElement element, bool preferSnapshot)
         {
             var route = NativeReadChildRoutes.Inspect(
                 () =>
@@ -178,7 +225,7 @@ namespace ComputerUse.Windows
                 {
                     check();
                     note("UIA children cache unavailable; bounded RawViewWalker used: " + error.Message);
-                });
+                }, preferSnapshot);
             if (route.UseSnapshot)
                 return new NativeReadChildren(CachedChildren(route.Cached), true);
             if (route.ConflictingEmptyCache)

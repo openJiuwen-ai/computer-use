@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    super::{active_text, flag, has_value}, BlockId, CapturedGroupField, Classified, GroupError, GroupRequest, NodeId,
+    super::{active_text, flag, has_value}, BlockId, Classified, GroupError, GroupRequest, NodeId,
     Result, Value,
 };
 use crate::render::atoms::Format;
@@ -14,7 +14,7 @@ pub(super) fn present(value: Option<&Value>) -> bool { value.is_some_and(|value|
 
 impl<'r, 'a> Classified<'r, 'a> {
     pub(super) fn native(&self, id: NodeId) -> Option<&'a Value> {
-        self.request.snapshot.observation.get("nodes")?.get(self.request.tokens.get(id.0)?)
+        self.native_nodes.get(self.request.tokens.get(id.0)?.as_str()).copied()
     }
 
     pub(super) fn reference(&self, id: NodeId) -> Result<&str> {
@@ -34,19 +34,27 @@ impl<'r, 'a> Classified<'r, 'a> {
         Ok(refs)
     }
 
+    fn sources(&self, id: NodeId) -> Result<impl Iterator<Item = NodeId> + use<'_, 'r, 'a>> {
+        let slots = match self.request.atoms.atoms.get(&id) {
+            Some(atom) => atom.slots.as_slice(),
+            None if !self.request.atoms.demand.full(id) => &[],
+            None => return Err(GroupError::MissingSource(id)),
+        };
+        Ok(std::iter::once(id)
+            .chain(self.folded_sources.get(&id).into_iter().flatten().copied())
+            .chain(slots.iter().flat_map(|slot| slot.facts.iter().map(|fact| fact.key.source)))
+            .filter(|id| self.recovery_rank.contains_key(id)))
+    }
+
     pub(super) fn recovery(&self, projected: &[NodeId]) -> Result<Vec<NodeId>> {
-        let mut wanted: HashSet<_> = projected.iter().copied().collect();
-        for (source, owner) in &self.request.projection.folded_into {
-            if wanted.contains(owner) { wanted.insert(*source); }
+        let mut ordered = Vec::with_capacity(projected.len());
+        for &id in projected {
+            ordered.extend(self.sources(id)?);
         }
-        for id in projected {
-            let atom = self.request.atoms.atoms.get(id).ok_or(GroupError::MissingSource(*id))?;
-            wanted.extend(atom.slots.iter().flat_map(|slot| slot.facts.iter().map(|fact| fact.key.source)));
-        }
-        let mut ordered = Vec::new();
-        for id in self.request.projection.source_order.iter().chain(&self.alias_order) {
-            if wanted.remove(id) { ordered.push(*id); }
-        }
+        let projection = self.request.projection;
+        projection.work.count(projection.root, "group_recovery_sources", ordered.len());
+        ordered.sort_unstable_by_key(|id| self.recovery_rank[id]);
+        ordered.dedup();
         Ok(ordered)
     }
 
@@ -182,31 +190,51 @@ pub(super) fn uncertain(snapshot: &Value) -> HashSet<&str> {
     }).collect()
 }
 
-fn block_members(request: &GroupRequest<'_>) -> Result<HashMap<BlockId, Vec<NodeId>>> {
-    let mut members = HashMap::<BlockId, Vec<NodeId>>::new();
-    let mut seen = HashSet::new();
-    let mut pending: Vec<_> = request.interface.roots.iter().rev().map(|root| (*root, false)).collect();
-    while let Some((id, entered)) = pending.pop() {
-        let block = request.interface.block(id).ok_or(GroupError::MissingBlock(id))?;
-        if entered {
-            let mut seen_refs = HashSet::new();
-            let mut refs = Vec::new();
-            for source in &block.source_refs {
-                if seen_refs.insert(*source) { refs.push(*source); }
+/// Each source occurs once in the validated block tree. All descendants
+/// are contiguous in traversal order, even for an unprinted wrapper.
+#[derive(Default)]
+pub(super) struct Membership {
+    members: Vec<NodeId>,
+    ranges: HashMap<BlockId, std::ops::Range<usize>>,
+    protected: Vec<usize>,
+}
+
+impl Membership {
+    fn get(&self, child: &BlockId) -> Option<&[NodeId]> {
+        self.members.get(self.ranges.get(child)?.clone())
+    }
+
+    pub(super) fn safe(&self, child: BlockId) -> Result<bool> {
+        let range = self.ranges.get(&child).ok_or(GroupError::MissingBlock(child))?;
+        Ok(!range.is_empty() && self.protected[range.start] == self.protected[range.end])
+    }
+
+    fn build(classified: &Classified<'_, '_>) -> Result<Self> {
+        let request = classified.request;
+        let mut index = Self::default();
+        index.protected.push(0);
+        let mut protected = 0;
+        let mut pending: Vec<_> = request.interface.roots.iter().rev().map(|root| (*root, false)).collect();
+        while let Some((id, entered)) = pending.pop() {
+            if entered {
+                index.ranges.get_mut(&id).expect("visited block").end = index.members.len();
+                continue;
             }
-            for child in &block.children {
-                for source in members.get(child).ok_or(GroupError::MissingBlock(*child))? {
-                    if seen_refs.insert(*source) { refs.push(*source); }
-                }
+            let block = request.interface.block(id).ok_or(GroupError::MissingBlock(id))?;
+            if index.ranges.insert(id, index.members.len()..0).is_some() { return Err(GroupError::InvalidMembership); }
+            for &source in &block.source_refs {
+                index.members.push(source);
+                if classified.sources(source)?.any(|id| classified.protections.contains_key(&id)) { protected += 1; }
+                index.protected.push(protected);
             }
-            members.insert(id, refs);
-        } else {
-            if !seen.insert(id) { return Err(GroupError::InvalidMembership); }
             pending.push((id, true));
             pending.extend(block.children.iter().rev().map(|child| (*child, false)));
         }
+        let p = request.projection;
+        p.work.count(p.root, "group_members", index.members.len());
+        p.work.count(p.root, "group_recovery_sources", 0);
+        Ok(index)
     }
-    Ok(members)
 }
 
 pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classified<'r, 'a>> {
@@ -214,27 +242,42 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
     let [Some(backend), Some(session), Some(id)] = capture else { return Err(GroupError::MissingCapture) };
     let token_index: HashMap<_, _> = request.tokens.iter().enumerate().map(|(i, token)| (token.as_str(), NodeId(i))).collect();
     let mut aliases = HashMap::new();
-    let mut alias_order = Vec::new();
+    let mut recovery_rank = HashMap::new();
+    for &id in &request.projection.source_order {
+        let next = recovery_rank.len();
+        recovery_rank.entry(id).or_insert(next);
+    }
     let references = request.semantic.get("refs").and_then(Value::as_map).unwrap_or_default();
-    let mut reference_ids = HashMap::with_capacity(references.len());
-    for (reference, token) in references {
+    for (_, token) in references {
         let source = token.as_str().and_then(|token| token_index.get(token).map(|&id| (token, id)));
-        reference_ids.entry(reference.as_str()).or_insert(source.map(|(_, id)| id));
         if let Some((token, id)) = source {
             aliases.insert(token, id);
-            alias_order.push(id);
+            let next = recovery_rank.len();
+            recovery_rank.entry(id).or_insert(next);
         }
     }
+    let nodes = request.snapshot.observation.get("nodes").and_then(Value::as_map).unwrap_or_default();
+    let mut native_nodes = HashMap::with_capacity(nodes.len());
+    for (token, node) in nodes {
+        // Preserve Value::get semantics even when classifying a partial capture.
+        native_nodes.entry(token.as_str()).or_insert(node);
+    }
+    let mut folded_sources = HashMap::<NodeId, Vec<NodeId>>::new();
+    for &(source, owner) in &request.projection.folded_into {
+        folded_sources.entry(owner).or_default().push(source);
+    }
     let mut classified = Classified {
-        request, protections: HashMap::new(), members: block_members(request)?, native_fields: HashMap::new(),
-        capture: [backend, session, id].map(str::to_owned), aliases, alias_order,
+        request, protections: HashMap::new(), members: Membership::default(),
+        native_nodes, native_fields: Default::default(),
+        capture: [backend, session, id].map(str::to_owned), aliases, recovery_rank, folded_sources,
     };
     let uncertain = uncertain(&request.snapshot.observation);
     for id in &request.projection.source_order {
-        let reasons = protections(&classified, *id, &uncertain);
+        let mut reasons = protections(&classified, *id, &uncertain);
+        if !request.atoms.demand.full(*id) { reasons.push("owned-caption"); }
         if !reasons.is_empty() { classified.protections.insert(*id, reasons); }
     }
-    for (_, native) in request.snapshot.observation.get("nodes").and_then(Value::as_map).into_iter().flatten() {
+    for (_, native) in nodes {
         for (_, relation) in native.get("relations").and_then(Value::as_map).into_iter().flatten() {
             if matches!(field(relation, "kind"), Some("children" | "parent" | "window")) { continue; }
             for target in seq(relation.get("targets")).iter().filter_map(Value::as_str) {
@@ -244,6 +287,29 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
             }
         }
     }
+    classified.members = Membership::build(&classified)?;
+    Ok(classified)
+}
+
+pub(super) struct Field<'a> {
+    pub(super) provider: &'a str,
+    pub(super) value: &'a Value,
+    pub(super) normalized: &'a Value,
+}
+
+pub(super) type Fields<'a> = HashMap<(NodeId, &'a str), Vec<Field<'a>>>;
+
+/// Only eligible content or background groups need to bind recovered fields.
+/// Keep capture values borrowed until a slot actually needs an owned copy.
+pub(super) fn fields<'a>(classified: &Classified<'_, 'a>) -> Fields<'a> {
+    let request = classified.request;
+    let references = request.semantic.get("refs").and_then(Value::as_map).unwrap_or_default();
+    let mut reference_ids = HashMap::with_capacity(references.len());
+    for (reference, token) in references {
+        let source = token.as_str().and_then(|token| classified.aliases.get(token)).copied();
+        reference_ids.entry(reference.as_str()).or_insert(source);
+    }
+    let mut fields = Fields::new();
     let records: HashMap<_, _> = seq(request.snapshot.facts.get("nodes")).iter().filter_map(|record|
         field(record, "node").map(|token| (token, record))).collect();
     for row in seq(request.semantic.get("fields")) {
@@ -252,7 +318,7 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
         let Some(source) = reference_ids.get(reference).copied().flatten() else { continue };
         let Some(record) = request.tokens.get(source.0).and_then(|token| records.get(token.as_str()).copied()) else { continue };
         if record.get("observed") == Some(&Value::Bool(false)) || field(field_value, "representation") != Some("field")
-            || !seq(record.get("requestedFields")).iter().any(|key| key.as_str() == Some(provider))
+            || record.get("fieldPaths").and_then(|paths| paths.get(provider)).is_none()
             || record.get("fieldStatus").and_then(|items| items.get(provider))
                 .and_then(|status| field(status, "state")).is_some_and(|state| state != "complete")
         {
@@ -260,10 +326,11 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
         }
         let Some(value) = record.get("values").and_then(|items| items.get(provider)) else { continue };
         let Some(attribute) = field(field_value, "field") else { continue };
-        classified.native_fields.entry((source, attribute.to_owned())).or_default().push(CapturedGroupField {
-            source, native_field: provider.to_owned(), value: value.clone(),
-            normalized: field_value.get("normalized").cloned().unwrap_or(Value::Null), attribute: attribute.to_owned(),
+        #[cfg(test)]
+        super::INDEXED_FIELDS.set(super::INDEXED_FIELDS.get() + 1);
+        fields.entry((source, attribute)).or_default().push(Field {
+            provider, value, normalized: field_value.get("normalized").unwrap_or(&Value::Null),
         });
     }
-    Ok(classified)
+    fields
 }

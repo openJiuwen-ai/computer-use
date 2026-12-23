@@ -13,7 +13,7 @@ import ApplicationServices
             let captured = try await plan.operation.observeBeforePublication { checkDelivery in
                 try scopes.sharing.checkAvailable()
                 return try await CollectNativeWindowPixelsPass.run(
-                    plan.request, scopes: scopes, checkDelivery: checkDelivery)
+                    plan.request, scopes: scopes, catalogue: plan.operation.windowCatalogue, checkDelivery: checkDelivery)
             }
             if plan.request.confirmRetainedWindow { return captured.result }
             return RegisterNativeCapturePointerPass.run(captured, observe: scopes.observePointer)

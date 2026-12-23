@@ -18,6 +18,7 @@ from computer_use.interaction.read.presentation.formatting import json_string
 from computer_use.protocol.png import png_size
 from computer_use.session.images import (
     _source,
+    _source_metadata,
     image_delivered,
     image_delivery_epoch,
     image_delivery_required,
@@ -43,8 +44,11 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from weakref import ReferenceType
+
     from computer_use.interaction.read.presentation.content import DisplayText
     from computer_use.interaction.read.presentation.document import DisplayDocument
+    from computer_use.interaction.read.presentation.headers import ImageHeader
     from computer_use.session.image_coordinates import ImageCoordinates
 
 
@@ -66,6 +70,15 @@ def _context_text(value: str | DisplayDocument | DisplayText | None) -> str | No
     if isinstance(value, DisplayText):
         return render_text(value)
     return value
+
+
+def window_mapping_unavailable(png):
+    """An explicitly historical or non-window image cannot supply App point targets."""
+    known = _source(png)
+    if known is None:
+        return False
+    source = known["source"]
+    return source.get("mappingAvailable") is False or source.get("kind") in {"desktop", "overview"}
 
 
 def image_output_scope(png):
@@ -103,12 +116,35 @@ class ImageCaption:
     facts: dict
     hints: ImagePointHints
     regions: tuple[tuple[int, tuple[int, int, int, int]], ...] = ()
+    history: tuple[ReferenceType[ImageHeader], tuple[DisplayText, ...]] | None = None
+    # Kept even when the paired observation already rendered these samples.
+    window_state: tuple[str, ...] = ()
 
-    def render(self, eligible: set[str] | None = None) -> str:
+    def history_in(self, document: DisplayDocument | None) -> bool:
+        """Only the paired image header and all its generated notes can replace the inline warning."""
+        if not self.history or document is None:
+            return False
+        from computer_use.interaction.read.presentation.content import DisplayText
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        reference, notes = self.history
+        header = reference()
+        return (
+            header is not None
+            and isinstance(document, DisplayDocument)
+            and any(
+                isinstance(part, DisplayText) and part.kind == "image_header" and part.values[0] is header
+                for part in document.parts
+            )
+            and all(note in document.parts for note in notes)
+        )
+
+    def render(self, eligible: set[str] | None = None, *, suggest_input: bool = True) -> str:
         """Optionally narrow the action hints without changing the captured facts."""
         points = tuple(point for point in self.hints.points if eligible is None or point in eligible)
         target = self.hints.target if points and (eligible is None or self.hints.target in eligible) else None
-        caption = render_image_caption(*self.size, dict(self.facts, coordinateTarget=target))
+        facts = dict(self.facts, coordinateTarget=target, suggestInput=suggest_input)
+        caption = render_image_caption(*self.size, facts)
         if not points:
             return caption
         active = {
@@ -121,7 +157,10 @@ class ImageCaption:
         )
         if regions:
             regions += ("Bounds can overlap and include transparent pixels.",)
-        return "\n".join((caption, *regions, *points, "Preview this point: p.preview()", *self.hints.actions))
+        if self.facts.get("kind") == "window" and not self.facts.get("omitWindowReminder"):
+            caption += "\nKeep this window point for clicks. Never pass window pixels to computer.point."
+        commands = (*points, "Preview this point: p.preview()", *self.hints.actions) if suggest_input else ()
+        return "\n".join((caption, *regions, *commands))
 
 
 def _delivered_regions(source, coordinates, size):
@@ -189,6 +228,8 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
         size = {"width": coordinates.delivered_size[0], "height": coordinates.delivered_size[1]}
     known = _source(png)
     source = known["source"] if known is not None else None
+    history = source.get("historical") if source is not None else None
+    state = source.get("windowStateNotes") if source is not None else None
     if source is None:
         facts = dict(kind="unknown")
     elif source["kind"] == "desktop":
@@ -214,17 +255,18 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
             context=context,
             identity=identity,
             stale=stale,
-            omitContext=context_already_shown and not source.get("historical", False),
+            omitContext=context_already_shown and not history,
         )
-    if source is not None and known["metadata"] is not None:
-        facts["stopReasons"] = known["metadata"].get("stopReasons", ())
+    metadata = _source_metadata(known)
+    if source is not None and metadata is not None:
+        facts["stopReasons"] = metadata.get("stopReasons", ())
         # The observation body already carries these sampled window facts.
         if not context_already_shown:
-            if "windowStateNotes" in source:
-                facts["captureState"] = source["windowStateNotes"]
+            if state is not None:
+                facts["captureState"] = state
             else:
-                facts["stopReasons"] += window_state_notes(known["metadata"])
-        facts["visualText"] = known["metadata"].get("visualText")
+                facts["stopReasons"] += window_state_notes(metadata)
+        facts["visualText"] = metadata.get("visualText")
         if coordinates is not None and facts["visualText"] is not None:
             visual = facts["visualText"]
             facts["visualText"] = dict(
@@ -233,7 +275,7 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
             )
     hints = _point_hints(source, facts.get("stale", False))
     regions = _delivered_regions(source, coordinates, size) if hints.windows else ()
-    return ImageCaption((size["width"], size["height"]), facts, hints, regions)
+    return ImageCaption((size["width"], size["height"]), facts, hints, regions, history, state or ())
 
 
 def image_label(png, context_already_shown=False, coordinates: ImageCoordinates | None = None):

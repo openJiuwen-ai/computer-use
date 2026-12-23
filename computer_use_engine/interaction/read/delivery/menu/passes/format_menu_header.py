@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.app import window_summary_content
 from computer_use.interaction.read.delivery.menu.model import PURE, MenuTextDraft
-from computer_use.interaction.read.presentation.content import join, template
+from computer_use.interaction.read.presentation.content import join, template, tree_heading
 from computer_use.interaction.read.presentation.content import json_value as quoted
 from computer_use.pipeline import Contract, Pass
 
@@ -28,7 +28,7 @@ def format_menu_header(value: MenuTextDraft, control: Control) -> MenuTextDraft:
     scope = "application menu" if menu.scope_kind == "applicationMenu" else "working-window menu"
     lines = [
         template("App: {}.", quoted(application["displayName"])),
-        template("Tree: full ({} only)", scope),
+        tree_heading(f"{scope} only"),
         template("Menu: {}", join((quoted(title) for title in path), separator=" > ") if path else "menu bar"),
     ]
     if selection is not None:

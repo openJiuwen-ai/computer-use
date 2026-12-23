@@ -56,6 +56,10 @@ class NativePort(Protocol):
     def capabilities(self) -> frozenset[str]:
         pass
 
+    @property
+    def supports_address_inspection(self) -> bool:
+        pass
+
     async def connect(self, timeout_ms: int) -> Binding:
         pass
 
@@ -64,6 +68,7 @@ class NativePort(Protocol):
 
     async def begin_read(
         self, target: OperationTarget, timeout_ms: int, *, window_visibility: bool = False,
+        window_capture_catalogue: bool = False,
     ) -> OpenedOperation:
         pass
 
@@ -81,6 +86,7 @@ class NativePort(Protocol):
         receiver: SelectedReceiver | None = None,
         basis: tuple[SelectionDependency, ...] = (),
         current_receiver: bool = False,
+        minimum: bool = False,
     ) -> Facts:
         pass
 
@@ -103,6 +109,7 @@ class NativePort(Protocol):
         focused_fields: list[str] | None = None,
         primary_fields: list[str] | None = None,
         text_content: bool | None = None,
+        action_detail: str | None = None,
         focused_element: bool | None = None,
         strict_window: bool = False,
         settle_result_rows_ms: int | None = None,

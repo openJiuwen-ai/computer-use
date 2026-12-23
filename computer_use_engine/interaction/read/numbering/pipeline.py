@@ -3,8 +3,8 @@
 
 """Stable session numbers, allocated in the existing interleaved display order.
 
-Each part is previewed then assigned before the next preview. A later display
-failure must not undo alias touches already made for earlier parts.
+Parts with new objects are previewed then assigned before the next preview.
+A later display failure must not undo aliases assigned to earlier parts.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from computer_use.interaction.read.numbering.passes.rewrite_structured_refs impo
 from computer_use.interaction.read.numbering.passes.snapshots_are_empty import (
     stage as snapshots_are_empty,
 )
+from computer_use.interaction.read.numbering.references import DisplayReferences
 from computer_use.pipeline import Contract, Effect, Pass, Pipeline, Select, Sequence
 from computer_use.pipeline.core import Node
 
@@ -151,11 +152,19 @@ class _PreviewAndAssign(Node["NumberingRun", "NumberingRun"]):
         super().__init__("PreviewAndAssignParts", Contract(NumberingRun, NumberingRun, self.part.contract.effects))
 
     def _run(self, value: NumberingRun, control: Control) -> NumberingRun:
-        return NumberingRun(
-            value.snapshots,
-            value.references,
-            tuple(self.part.run(_PartPreview(snapshot, value.references), control) for snapshot in value.snapshots),
-        )
+        mappings = []
+        for snapshot in value.snapshots:
+            # Only new identities need a visible-first allocation order. Even
+            # with all numbers known, prepare the new facts for presentation.
+            known = None
+            if isinstance(value.references, DisplayReferences):
+                known = value.references.existing_batch(snapshot.surface, snapshot.scope_kind, snapshot.source_tokens)
+            if known is None:
+                known = self.part.run(_PartPreview(snapshot, value.references), control)
+            elif control.remaining is not None:
+                control.remaining()
+            mappings.append(known)
+        return NumberingRun(value.snapshots, value.references, tuple(mappings))
 
     async def _arun(self, value: NumberingRun, control: Control) -> NumberingRun:
         return self._run(value, control)

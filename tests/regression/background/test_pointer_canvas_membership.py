@@ -33,11 +33,11 @@ def _member(key, parent=None):
     }
 
 
-def _part(member, offset, color, *, y=0, scale=1):
+def _part(member, offset, color, *, y=0, scale=1, capture=None):
     buffer = BytesIO()
     Image.new("RGBA", (8, 8), color).save(buffer, format="PNG")
     key = member["window"]
-    binding = Binding("test-session", member["instance"], key, member["surface"], capture=f"capture:{key}")
+    binding = Binding("test-session", member["instance"], key, member["surface"], capture=capture or f"capture:{key}")
     pixels = decode_capture({
         "id": binding.capture, "kind": "window", "scope": binding.surface, "width": 8, "height": 8,
         "startedAt": 3, "completedAt": 4, "png": b64encode(buffer.getvalue()).decode(),
@@ -201,6 +201,26 @@ def test_stale_composite_member_preserves_other_delivered_window_pixels(monkeypa
     with pytest.raises(ComputerUseError):
         app.click(at=original, window=parent_ref)
     write.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_directory_timeout_keeps_the_new_native_capture_for_live_input_only(monkeypatch, ended):
+    window = _member("document")
+    app, _, initial, directory, write = _delivered_app(monkeypatch, [window], (_part(window, 0, "red"),))
+    new = _part(window, 0, "green", capture="recent")
+    new.image = new.image.retain_root(new.target, initial)
+    new.source = SimpleNamespace(scope_confirmed=False, source_directory=initial)
+    canvas, _ = InterfaceImagePipeline(app._controller).run(app, [new])
+    image_delivered(canvas.png)
+    directory.return_value = dict(initial, surfaces=[], endedWindows=[window]) if ended else initial
+    if ended:
+        with pytest.raises(ComputerUseError, match="original window binding changed"):
+            app.click(at=(1, 2))
+        write.assert_not_awaited()
+    else:
+        app.click(at=(1, 2))
+        write.assert_awaited_once()
+        assert write.await_args.args[1] == new.image.target
 
 
 def test_expired_single_window_image_keeps_no_coordinate_authority(monkeypatch):
@@ -532,7 +552,7 @@ def test_windows_read_with_only_desktop_pixels_keeps_original_coordinate_space(m
 
 def test_windows_explicit_preparation_rebinds_original_window_before_capturing_its_pixels(monkeypatch):
     from computer_use.interaction.read.acquisition.images.fixed import FixedWindowImagePipeline
-    from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
+    from computer_use.interaction.read.views.preparation import ObservationPreparationPipeline
 
     member = _member("original")
     part = _part(member, 145, "blue")

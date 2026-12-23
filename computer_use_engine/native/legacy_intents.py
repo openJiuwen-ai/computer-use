@@ -20,7 +20,7 @@ def legacy_text_route(platform, intent, facts, primitive):
     if platform != "windows" or unit not in ("key_sequence", "clipboard_paste"):
         return None
     if role == "ControlType.Text" and intent["kind"] in ("insert", "paste"):
-        return "legacyTextRange"  # Requires a fresh writable TextPattern observation.
+        return "legacyTextRange"  # Bound to the original control through the queue's focus.
     if intent["kind"] != "replace" or unit != "key_sequence":
         return None
     data = facts["input"]

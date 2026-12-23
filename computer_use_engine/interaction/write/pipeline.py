@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, cast
 from computer_use.errors import WINDOW_CLOSE_CONTROL_REPLACED, ComputerUseError
 from computer_use.identity import FrozenRecord, freeze_result
 from computer_use.interaction.control import scope_control
+from computer_use.interaction.write.delivery import record_failure, record_transition
+from computer_use.interaction.write.dispatch import PlanningGap, WriteAttemptPipeline, prefer_address_inspection
 from computer_use.interaction.write.impact import action_impact, invoked_menu_target
 from computer_use.interaction.write.model import OpenedWrite
 from computer_use.interaction.write.passes.complete_empty_input import stage as complete_empty_input
@@ -32,7 +34,7 @@ from computer_use.native.contracts import Dispatch
 from computer_use.pipeline import Done, Repeat, Scope, Select, Sequence
 
 if TYPE_CHECKING:
-    from typing import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from computer_use.interaction.records import ElementPath as LookupPath
     from computer_use.interaction.records import Remaining
@@ -59,7 +61,8 @@ class WritePipeline:
     """
 
     def __init__(self, native: NativePort) -> None:
-        self.native, self.state = native, WriteRunState()
+        self.native = native
+        self.state = WriteRunState()
         self.completed_receipt: Record | None = None
         self.app_change_baseline = None
         self.app_change_input_baseline = None
@@ -85,8 +88,8 @@ class WritePipeline:
                 ),
             },
         )
-        body = Sequence(
-            name="WriteAttemptPipeline",
+        body = WriteAttemptPipeline(
+            self.native, self.state,
             steps=[
                 snapshot_resolution_input(state=self.state),
                 self.resolution,
@@ -154,14 +157,17 @@ class WritePipeline:
             if _control.call_id is None
             else _control.with_remaining(remaining)
         )
-        request = self.intent.run((intent, target, path, query_timeout_ms, forward_current), control)
         try:
+            request = self.intent.run((intent, target, path, query_timeout_ms, forward_current), control)
             result = await self.main.arun(request, control)
             receipt = {**result, "impact": action_impact(self.state, self.native.policy)}
             if self.app_change_baseline is not None:
                 receipt["appChangeBaseline"] = self.app_change_baseline
             if self.app_change_input_baseline is not None:
                 receipt["appChangeInputBaseline"] = self.app_change_input_baseline
+            if intent.kind == "paste" and receipt.get("observeWindowLayout") and self.state.steps:
+                # Charge only the dispatched command, not earlier receiver preparation.
+                receipt["pasteStarted"] = self.state.steps[-1].started
             return receipt
         except BaseException as caught:
             if isinstance(caught, asyncio.CancelledError):
@@ -193,6 +199,7 @@ class WritePipeline:
                     self.state.preparation,
                     minimum_effect="possible" if self.state.native_mutation_possible else "none",
                 )
+            record_failure(self.state, intent, target, error)
             error.impact = freeze_result(action_impact(self.state, self.native.policy))
             if isinstance(error, ComputerUseError) and intent.kind == "openMenu":
                 # Internal dispatch evidence preserves the invoked menu target for failure observation.
@@ -230,9 +237,18 @@ class WritePipeline:
             yield OpenedWrite(request, lease)
 
     def consume_decision(
-        self, outcome: AttemptOutcome, transition: Continue[BoundWrite] | Done[Record], _: object
+        self, outcome: AttemptOutcome | PlanningGap, transition: Continue[BoundWrite] | Done[Record], _: object
     ) -> None:
         """Apply the Gate's transition to this write's shared attempt state."""
+        decision = transition.reason
+        record_transition(self.state, outcome, decision, not isinstance(transition, Done))
+        if decision.error is not None:
+            self.state.terminated = True
+        if isinstance(outcome, PlanningGap):
+            if decision.error is not None:
+                raise decision.error
+            self.state.minimum = True
+            return
         sampled = outcome.step.app_change_input_baseline if outcome.step is not None else None
         if sampled is not None and self.app_change_baseline is not None and all(
             sampled[key] == self.app_change_baseline[key] for key in ("session", "application", "incarnation")
@@ -242,10 +258,11 @@ class WritePipeline:
             # as evidence that this input has already been observed.
             if self.app_change_input_baseline is None:
                 self.app_change_input_baseline = sampled
-        self.state.consume(outcome, transition.reason)
+        self.state.consume(outcome, decision)
+        if decision.action in ("route_unavailable", "refresh_exhausted"):
+            self.state.minimum = (
+                not self.state.checked_address and getattr(self.native, "supports_address_inspection", False)
+                and prefer_address_inspection(outcome, self.state.attempts.unavailable)
+            )
         if isinstance(transition, Done) and self.state.dispatched == Dispatch.DISPATCHED:
             self.completed_receipt = transition.value
-
-
-if TYPE_CHECKING:
-    from typing import Callable

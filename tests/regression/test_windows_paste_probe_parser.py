@@ -38,7 +38,7 @@ def test_continuous_probe_selects_exact_title_from_retained_metadata():
     other = {"ref": 3, "title": target["title"] + " other"}
     metadata = {"windows": [other, target]}
     assert workflow.fixture_window(metadata, target["title"]) == 0
-    catalogue = 'Window 0, App: "CuaPasteFixture"; computer.app("application:test").read(window=0).'
+    catalogue = 'Window 0, App: "CuaPasteFixture"; computer.app(9).read(window=0).'
     result = catalogue + "\nCaptured interface metadata: " + json.dumps(metadata) + "\nMore detail"
     report = {}
     assert workflow.mcp_window(result, target["title"], report) == 0

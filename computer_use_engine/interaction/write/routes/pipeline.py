@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.write.delivery import record_selection
 from computer_use.interaction.write.model import ResolvedWrite, RoutePlan
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.routes.selection.model import SelectionRequest
@@ -52,9 +53,12 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
         # attempt and dispatch state.
         view = self.state.view()
         target, spec = resolved.target, resolved.bound.spec
+        self.state.planning = "selection"
         request = SelectionRequest(
             target.facts, spec.intent, self.native.policy, view.history, target.needs_editing_evidence
         )
+        self.state.planned_facts = target.facts
+        command = None
         try:
             command = super()._run(request, control)
         except ComputerUseError as unavailable:
@@ -71,10 +75,17 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
                     unavailable.code == "input_unavailable" and not target.needs_editing_evidence
                     and target.facts.enabled != Knowledge.NO
                 ):
-                    raise failure(
+                    previous = failure(
                         last.error_code, target.facts.target_label, last.detail, view.dispatched, view.preparation
-                    ) from unavailable
+                    )
+                    # An earlier preparation may have an uncertain outcome
+                    # even when the requested input definitely never ran.
+                    # Let the Gate see this pass's actual selection gap.
+                    self.state.exhaustion_error = previous
             raise
+        finally:
+            record_selection(self.state, resolved, command)
+        self.state.planning = ""
         return RoutePlan(resolved, command.primitive, command.prepare, command.foreground, command.click_selection)
 
     async def _arun(self, resolved: ResolvedWrite, control: Control) -> RoutePlan:

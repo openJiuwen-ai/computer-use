@@ -431,7 +431,7 @@ mod tests {
     use super::*;
 
     fn string(value: &str) -> Value {
-        Value::Text(value.to_owned())
+        Value::text(value.to_owned())
     }
 
     fn map<const N: usize>(items: [(&str, Value); N]) -> Value {

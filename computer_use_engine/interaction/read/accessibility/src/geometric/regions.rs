@@ -14,12 +14,20 @@ use super::{
 /// A source can participate in several nested region partitions. Store only
 /// its memberships so a local check need not scan unrelated partitions.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct RegionMembership {
     owners: HashSet<BlockId>,
     by_source: HashMap<NodeId, Vec<(BlockId, usize)>>,
 }
 
 impl RegionMembership {
+    pub(super) fn same_outside(&self, owner: BlockId, left: NodeId, right: NodeId) -> bool {
+        // Every partition is recorded once for all of its sources. The
+        // vectors therefore have the same order for common ancestors.
+        let paths = |id| self.by_source.get(&id).into_iter().flatten().filter(|(key, _)| *key != owner);
+        paths(left).eq(paths(right))
+    }
+
     pub(super) fn rooted_at(&self, owner: BlockId) -> bool {
         self.owners.contains(&owner)
     }
@@ -55,7 +63,11 @@ impl RegionRun {
 
 pub(super) fn alignments(plan: &GeometricPlan, context: &GeometricContext<'_>) -> HashMap<BlockId, ScopePlan> {
     plan.active_ids()
-        .filter_map(|key| scope_plan(plan, context, key, None).map(|scope| (key, scope)))
+        .filter_map(|key| scope_plan(plan, context, key, None).map(|scope| {
+            let p = context.projection;
+            p.work.count(p.root, "scope_row_visits", scope.alignment().row_visits);
+            (key, scope)
+        }))
         .collect()
 }
 
@@ -260,11 +272,11 @@ pub(super) fn arrange(
         }
     }
     describe_panes(plan, context)?;
-    restore_elided_panes(plan, context)
+    organize_native_panes(plan, context)
 }
 
 fn confirmed_parent(plan: &GeometricPlan, source: NodeId) -> Option<NodeId> {
-    match plan.parent_reports.get(&source)? {
+    match plan.native.parent_reports.get(&source)? {
         ParentReport::Confirmed(parent) => Some(*parent),
         _ => None,
     }
@@ -340,15 +352,21 @@ fn native_pane_member(
     pane
 }
 
-fn restore_elided_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+fn organize_native_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
     let Some(nodes) = context.facts.and_then(|facts| facts.observation.get("nodes")).and_then(Value::as_map) else {
         return Ok(());
     };
     let mut native_owners = HashSet::new();
     let mut owner_cache = HashMap::new();
     let mut projected_owners = HashMap::<(NodeId, BlockId), HashSet<NodeId>>::new();
-    for elision in &context.projection.elisions {
-        let source = elision.source;
+    // The submitted parent edges also include native panes outside the
+    // semantic display branch. A printed pane was handled by describe_panes.
+    for &source in plan.native.children.keys() {
+        if plan.source_block(source).is_some_and(|key| plan.block(key).is_some_and(|b| b.layout != "source-only"))
+            || context.projection.anchor(source).is_some_and(|a| !a.visible_path)
+        {
+            continue;
+        }
         let Some(parent) = confirmed_parent(plan, source).filter(|parent| !native_owners.contains(parent)) else {
             continue;
         };
@@ -569,15 +587,15 @@ mod tests {
     use super::*;
     use crate::{
         facts::FactSnapshot,
-        projection::{Elision, ElisionKind, Projection, ProjectionOptions},
+        projection::{Projection, ProjectionOptions},
         wire::decode_json,
     };
 
     #[test]
-    fn elided_panes_group_contiguous_sources_without_rebinding_or_crossing_unknown_members() {
+    fn original_panes_need_no_elision_log_and_cannot_rebind_or_cross_unknown_members() {
         let value = |text: &str| decode_json(text.as_bytes()).unwrap();
         let aliases = (0..12).map(|id| (id.to_string(), NodeId(id))).collect();
-        let mut projection = Projection::prepare(value(r#"{
+        let projection = Projection::prepare(value(r#"{
             "ref":"0", "role":"window", "children":[
                 {"ref":"5", "role":"group", "name":"Left one", "children":[
                     {"ref":"10", "role":"button", "name":"Inside A", "children":[]},
@@ -590,15 +608,6 @@ mod tests {
                 {"ref":"9", "role":"button", "name":"Ambiguous", "children":[]}
             ]
         }"#), &aliases, ProjectionOptions::default()).unwrap();
-        for (source, destinations) in [(2, vec![5, 6, 8]), (3, vec![7])] {
-            projection.elisions.push(Elision {
-                source: NodeId(source),
-                kind: ElisionKind::Splice,
-                destinations: destinations.into_iter().map(NodeId).collect(),
-                rule: "fixture elision",
-                evidence: Vec::new(),
-            });
-        }
         let snapshot = FactSnapshot {
             observation: value(r#"{"nodes":{
                 "0":{"role":"window"}, "1":{"role":"group"}, "2":{"role":"group"}, "3":{"role":"group"},
@@ -626,14 +635,14 @@ mod tests {
             (NodeId(source), Box { space: "window".into(), x, y, width, height })
         }).collect();
         let context = GeometricContext {
-            projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None,
+            projection: &projection, geometry: &geometry, facts: Some(&snapshot), shapes: None,
         };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let inner = plan.source_block(NodeId(5)).unwrap();
         plan.regions.record(inner, HashMap::from([(NodeId(10), 0), (NodeId(11), 1)]));
         let root = plan.roots[0];
         let original_order = plan.block_sources(root);
-        restore_elided_panes(&mut plan, &context).unwrap();
+        organize_native_panes(&mut plan, &context).unwrap();
         let plan = plan.freeze().unwrap();
         let members = &plan.block(root).unwrap().children;
         assert_eq!(members.len(), 5);
@@ -654,7 +663,7 @@ mod tests {
         let ambiguous = mixed.source_block(NodeId(9)).unwrap();
         mixed.block_mut(left).unwrap().children.push(ambiguous);
         mixed.block_mut(root).unwrap().children.retain(|&child| child != ambiguous);
-        restore_elided_panes(&mut mixed, &context).unwrap();
+        organize_native_panes(&mut mixed, &context).unwrap();
         assert_eq!(mixed.block(root).unwrap().children[0], left);
         assert_eq!(mixed.block_sources(left), [NodeId(5), NodeId(10), NodeId(11), NodeId(9)]);
 
@@ -663,7 +672,7 @@ mod tests {
         let context = GeometricContext { geometry: &overlapping, ..context };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let root = plan.roots[0];
-        restore_elided_panes(&mut plan, &context).unwrap();
+        organize_native_panes(&mut plan, &context).unwrap();
         assert_eq!(plan.block(root).unwrap().children.len(), 6);
         assert_eq!(plan.block_sources(root), original_order);
     }

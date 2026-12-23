@@ -24,10 +24,24 @@ import XCTest
         XCTAssertNil(qualified.document)
         XCTAssertNoThrow(try qualified.requireWindowClosePress())
 
+        // Both requests use the same physical button and retain the same ready
+        // pointer. Only close_window has an independently bound close operation.
+        let point = NativeAddressedPointerReceiver.Qualification.exactLocalElementPoint
+        func prefersMouse(_ control: NativeElementControl.ActionFacts, _ parameters: [String: Bool]) throws -> Bool {
+            let request = try NativeIntent(["kind": "click", "parameters": parameters], mode: "write")
+            XCTAssertTrue(request.isPlainAddressedClick)
+            return point.prefersReadyDirectedClick(ordinaryButton: control.isOrdinaryButton(for: request))
+        }
+        let close = ["windowCloseControl": true]
+        XCTAssertTrue(try prefersMouse(qualified, [:]))
+        XCTAssertFalse(try prefersMouse(qualified, close))
+        XCTAssertFalse(try prefersMouse(qualified, ["windowCloseControl": true, "windowCloseControlRecovery": true]))
+
         for other in [sibling, nil] {
             let unrelated = try facts.resolvingDocument({ fixed }, subrole: { _ in kAXStandardWindowSubrole },
                 closeButton: { _ in other })
             XCTAssertNil(unrelated.windowCloseOwner)
+            XCTAssertTrue(try prefersMouse(unrelated, close))
             XCTAssertNotNil(unrelated.document)
             XCTAssertThrowsError(try unrelated.requireWindowClosePress()) {
                 XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
@@ -36,6 +50,7 @@ import XCTest
         let dialog = try facts.resolvingDocument({ fixed }, subrole: { _ in kAXDialogSubrole },
             closeButton: { _ in original })
         XCTAssertNil(dialog.windowCloseOwner)
+        XCTAssertTrue(try prefersMouse(dialog, close))
     }
 
     func testFinalWindowCloseCheckHonorsLiveEnabledEvidence() throws {

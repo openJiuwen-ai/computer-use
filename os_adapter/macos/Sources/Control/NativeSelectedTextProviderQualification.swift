@@ -2,6 +2,7 @@
 
 import AppKit
 import ApplicationServices
+import Security
 
 /// QUERY-only qualification of one provider's SelectedText content setter.
 /// WebKit's remote text wrapper declares SelectedText writable but forwards it
@@ -24,23 +25,35 @@ enum NativeSelectedTextProviderQualification {
         let presenterPID: pid_t
         let actualPID: pid_t?
         let process: NativeProcessIdentity?
-        let currentProcess: NativeProcessIdentity?
-        let currentActualPID: pid_t?
         let resolvedExecutable: String?
         let runningBundleIdentifier: String?
         let runningBundlePath: String?
         let system: SystemImplementation?
     }
 
+    /// Title presses and keyboard marker preparation use the installed helper.
     struct Proof: Equatable {
         let process: NativeProcessIdentity
         let system: SystemImplementation
+    }
+
+    /// The wrapper's identity can inform optional presenter activity or
+    /// exclude its empty setter. It cannot authorize direct input by itself.
+    struct WebContentIdentity: Equatable {
+        let process: NativeProcessIdentity
+        let system: SystemImplementation
+        let isInstalled: Bool
+
+        var installed: Proof? {
+            isInstalled ? Proof(process: process, system: system) : nil
+        }
 
         var diagnostic: [String: Any] {
             [
                 "kind": "selected_text_candidate_excluded", "attribute": "AXSelectedText",
                 "reason": "known_system_webkit_empty_content_setter", "actualPID": process.pid,
-                "incarnation": process.incarnation, "executable": system.executable,
+                "incarnation": process.incarnation, "executable": process.executable,
+                "providerIdentity": isInstalled ? "installed" : "signedCopy",
                 "bundleIdentifier": system.bundleIdentifier, "systemBundle": system.bundlePath,
                 "providerVersion": system.version as Any? ?? NSNull()
             ]
@@ -113,20 +126,26 @@ enum NativeSelectedTextProviderQualification {
     /// Paths here have already been canonicalized by the query adapter. A
     /// missing redundant running bundle URL is allowed, but a conflicting one
     /// cannot identify the system implementation. Unknown means no exclusion.
-    static func knownEmptySetter(_ facts: Facts) -> Proof? {
+    static func webContentIdentity(
+        _ facts: Facts, matchesSignedCopy: () -> Bool,
+        refresh: () -> (process: NativeProcessIdentity?, actualPID: pid_t?)
+    ) -> WebContentIdentity? {
         guard facts.presenterPID > 0, let actual = facts.actualPID, actual > 0,
-            actual != facts.presenterPID, facts.currentActualPID == actual,
-            let process = facts.process, process.pid == actual, facts.currentProcess == process,
+            actual != facts.presenterPID, let process = facts.process, process.pid == actual,
             let system = facts.system, system.bundleIdentifier == webContentIdentifier,
             facts.runningBundleIdentifier == system.bundleIdentifier,
             !system.bundlePath.isEmpty, !system.executable.isEmpty,
-            facts.resolvedExecutable == system.executable,
+            let executable = facts.resolvedExecutable, !executable.isEmpty,
             facts.runningBundlePath.map({ $0 == system.bundlePath }) != false
         else { return nil }
-        return Proof(process: process, system: system)
+        let installed = executable == system.executable
+        guard installed || matchesSignedCopy() else { return nil }
+        let current = refresh()
+        guard current.process == process, current.actualPID == actual else { return nil }
+        return WebContentIdentity(process: process, system: system, isInstalled: installed)
     }
 
-    static func requireAvailable(_ proof: Proof?) throws(NativeRouteUnavailable) {
+    static func requireAvailable(_ proof: WebContentIdentity?) throws(NativeRouteUnavailable) {
         guard proof != nil else { return }
         throw NativeRouteUnavailable(
             description: "the original provider does not implement the selected AXSelectedText content-edit route")
@@ -150,7 +169,41 @@ enum NativeSelectedTextProviderQualification {
             executable: canonical(executable), version: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
     }
 
+    /// The registered system XPC bundle and its running helper can live on
+    /// different Cryptex mounts. Compare the *live* Apple-signed executable
+    /// with the installed CodeDirectory. A build number alone does not identify
+    /// that executable. No path rewriting or read of an arbitrary helper copy.
+    private static func matchesSignedCopy(pid: pid_t, system: SystemImplementation) -> Bool {
+        var installed: SecStaticCode?
+        var information: CFDictionary?
+        let bundle = URL(fileURLWithPath: system.bundlePath)
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &installed) == errSecSuccess, let installed,
+            SecCodeCopySigningInformation(installed, [], &information) == errSecSuccess,
+            let fields = information as? [String: Any],
+            fields[kSecCodeInfoIdentifier as String] as? String == webContentIdentifier,
+            let digest = fields[kSecCodeInfoUnique as String] as? Data, !digest.isEmpty
+        else { return false }
+        let hash = digest.map { String(format: "%02x", $0) }.joined()
+        let rule = "anchor apple and identifier \"\(webContentIdentifier)\" and cdhash H\"\(hash)\""
+        var requirement: SecRequirement?
+        var guest: SecCode?
+        let attributes = [
+            kSecGuestAttributePid as String: NSNumber(value: pid),
+            kSecGuestAttributeDynamicCode as String: NSNumber(value: true)
+        ] as CFDictionary
+        guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+            SecCodeCopyGuestWithAttributes(nil, attributes, [], &guest) == errSecSuccess, let guest
+        else { return false }
+        return SecCodeCheckValidity(guest, [], requirement) == errSecSuccess
+    }
+
     @MainActor static func sampleSystemWebContent(element: AXUIElement, presenterPID: pid_t) -> Proof? {
+        sampleWebContentIdentity(element: element, presenterPID: presenterPID, includeSignedCopy: false)?.installed
+    }
+
+    @MainActor static func sampleWebContentIdentity(
+        element: AXUIElement, presenterPID: pid_t, includeSignedCopy: Bool = true
+    ) -> WebContentIdentity? {
         // Ordinary native/same-process objects keep their previous contract and
         // do not acquire a process metadata or ancestry prerequisite.
         guard let actual = BackgroundEvents.accessibilityProcessID(element), actual != presenterPID,
@@ -162,15 +215,15 @@ enum NativeSelectedTextProviderQualification {
         let executable = canonical(URL(fileURLWithPath: process.executable))
         let identifier = running.bundleIdentifier
         let bundlePath = running.bundleURL.map(canonical)
-        // Identity refresh closes this local metadata query. A changed remote
-        // object/process cannot inherit the previous implementation proof.
-        let currentProcess = NativeProcessIdentity.read(actual)
-        let currentActualPID = BackgroundEvents.accessibilityProcessID(element)
         let facts = Facts(
             presenterPID: presenterPID, actualPID: actual, process: process,
-            currentProcess: currentProcess, currentActualPID: currentActualPID,
             resolvedExecutable: executable, runningBundleIdentifier: identifier,
             runningBundlePath: bundlePath, system: system)
-        return knownEmptySetter(facts)
+        return webContentIdentity(facts, matchesSignedCopy: {
+            includeSignedCopy && matchesSignedCopy(pid: actual, system: system)
+        }) {
+            // A changed remote object/process cannot inherit the proof.
+            (NativeProcessIdentity.read(actual), BackgroundEvents.accessibilityProcessID(element))
+        }
     }
 }

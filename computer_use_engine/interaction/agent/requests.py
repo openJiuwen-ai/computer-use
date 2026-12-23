@@ -66,11 +66,15 @@ class ObserveElement:
         owner: App/window handle that owns the element reference.
         snapshot: Retained binding and child-continuation source for the element.
         cursor: Child-page continuation token, or None for the first page.
+        until_text: Optional literal that stops repeated fresh sampling of the original subtree.
+        timeout_ms: Total read budget, shared across all samples.
     """
 
     owner: UIHandle
     snapshot: ElementSnapshot
     cursor: str | None
+    until_text: str | None = None
+    timeout_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,7 @@ class ActOnElement:
     intent: str
     parameters: Record
     global_input: bool = False
+    observe: bool = True
 
 
 @dataclass(frozen=True)
@@ -191,6 +196,7 @@ class UIPointer:
     window: int | None = None
     global_input: bool = False
     image: InterfaceImage | None = None
+    observe: bool = True
 
 
 READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText, ObserveDrag)

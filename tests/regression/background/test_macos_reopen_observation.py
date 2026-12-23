@@ -16,6 +16,7 @@ from computer_use.native.contracts import ApplicationBinding, Intent
 from computer_use.native.lifecycle import OperationLease
 from computer_use.native.scopes import RunningApplication
 from computer_use.protocol.directory import decode_directory
+from computer_use.session.events import listen_to_actions
 from computer_use.session.operations import current_operation_budget, operation_budget
 from computer_use.session.state import AppState
 
@@ -126,9 +127,11 @@ def test_public_read_after_application_reopen(monkeypatch, case):
         return
 
     if case == "cancelled":
-        with pytest.raises(asyncio.CancelledError) as interrupted:
+        receipts = []
+        with pytest.raises(asyncio.CancelledError) as interrupted, listen_to_actions(receipts.append):
             app.reopen()
         assert interrupted.value.action_receipt["status"] == "dispatched"
+        assert receipts == [interrupted.value.action_receipt]
         prepare.assert_awaited_once()
         return
 

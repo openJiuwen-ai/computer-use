@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
+from itertools import groupby
 from typing import Literal
 
 from computer_use.interaction.read.delivery.image_caption import window_state_notes
@@ -68,6 +69,7 @@ class InterfaceHeader:
     windows: tuple[MemberHeading, ...]
     directory_gaps: tuple[str, ...]
     directory: Mapping[str, object]
+    application_ref: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "directory", freeze(self.directory))
@@ -124,6 +126,10 @@ def _flags(window: MemberHeading) -> list[str]:
     return flags
 
 
+def _suffix(flags: list[str]) -> str:
+    return f" ({', '.join(flags)})" if flags else ""
+
+
 def member_heading(window: MemberHeading, *, name_in_body: bool = False) -> str:
     """Name a window and its relationships, reusing a proved full-body Name when present."""
     flags = _flags(window)
@@ -131,7 +137,7 @@ def member_heading(window: MemberHeading, *, name_in_body: bool = False) -> str:
         flags.append("App-level supplement" if window.expanded else "outside read scope")
     elif not window.expanded:
         flags.append("not expanded")
-    suffix = " (" + ", ".join(flags) + ")" if flags else ""
+    suffix = _suffix(flags)
     title = "" if name_in_body else " " + _quoted(window.title)
     if window.content_host is not None:
         label = "Menu" if window.content_kind == "menu" else "Popup" if window.content_kind == "popup" else "Content"
@@ -161,6 +167,29 @@ def reported_input_label(ref: int | None, *, observed: bool = True) -> str:
     return str(ref) if ref is not None else "outside this observation (observed focus)"
 
 
+def _window_group(window: MemberHeading) -> str | None:
+    if window.expanded or window.content_kind != "window" or window.content_host is not None:
+        return None
+    return "Windows in read scope, not expanded" if window.in_scope else "Windows outside read scope"
+
+
+def _duplicate_titles(header: InterfaceHeader) -> str:
+    # The scoped title can be printed in the tree, far from its namesakes.
+    # Only addressable window entries count. A menu or a supplement for
+    # the same reference does not introduce a second window.
+    if len(header.windows) < 2:
+        return ""
+    matches: dict[str, set[int]] = {}
+    for member in header.windows:
+        if member.content_kind == "window" and member.content_host is None:
+            matches.setdefault(member.title, set()).add(member.ref)
+    noun = "listed windows" if header.directory_gaps else "windows"
+    duplicates = [
+        f"{_quoted(title)} matches {len(refs)} {noun}" for title, refs in matches.items() if len(refs) > 1
+    ]
+    return "No unique window by title: " + "; ".join(duplicates) + "." if duplicates else ""
+
+
 def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) -> str:
     """Render actual scope and uncertainty, optionally reusing a proved single-window Name."""
     lines: list[str] = []
@@ -172,12 +201,15 @@ def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) -> 
         if header.directory.get("strictWindow"):
             lines.append(heading + ". Reuse the existing App handle for this exact window.")
         else:
-            lines.append(heading + f"; computer.app({header.directory['application']!r}).read(window={single.ref}).")
+            selector = header.application_ref if header.application_ref is not None else header.directory["application"]
+            lines.append(heading + f"; computer.app({selector!r}).read(window={single.ref}).")
         relations = [flag for flag in _flags(single) if flag not in ("main", "current", "reports input")]
         if relations:
             lines.append("Window relation: " + ", ".join(relations))
     else:
-        lines.append(f"App: {_quoted(header.application)}.")
+        ref = header.application_ref
+        handle = f" (computer.app({ref}))" if ref is not None and not header.directory.get("strictWindow") else ""
+        lines.append(f"App: {_quoted(header.application)}{handle}.")
         if header.scope == "window":
             scope = "" if header.directory.get("strictWindow") else " and confirmed descendants"
             lines.append(f"Scope: Window {header.scope_root}{scope}")
@@ -192,9 +224,18 @@ def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) -> 
         )
     elif single is not None and (header.current is None or header.reported_input != header.current):
         lines.append("Reported input window: " + reported_input_label(header.reported_input))
-    for window in header.windows:
-        if not window.in_scope or not window.expanded:
-            lines.append(member_heading(window))
+    # Share the scope only across adjacent unexpanded windows. Expanded
+    # bodies, supplements and other addressing rules break the group.
+    for label, group in groupby(header.windows, _window_group):
+        members = tuple(group)
+        if label is not None and len(members) > 1:
+            lines.append(f"{label} ({len(members)})")
+            lines.extend(f'\twindow={w.ref} {_quoted(w.title)}{_suffix(_flags(w))}' for w in members)
+        else:
+            lines.extend(member_heading(w) for w in members if not w.in_scope or not w.expanded)
+    notice = _duplicate_titles(header)
+    if notice:
+        lines.append(notice)
     lines.extend("Directory partial: " + reason for reason in header.directory_gaps)
     return "\n".join(lines)
 

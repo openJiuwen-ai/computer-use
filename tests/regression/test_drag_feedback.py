@@ -163,10 +163,14 @@ def test_suffix_error_reports_completed_move_effect_and_preserves_both_impacts(m
     failure = local_failure("original read suffix failed", "permission_required", "Editor")
     cause = RuntimeError("original native cause")
     failure.__cause__ = cause
-    move_impact = {"global_input_allowed": True, "attempts": (
+    move_impact = {"global_input_allowed": True, "decisions": (
+        {"stage": "move", "address": "bound", "reason": "submitted"},
+    ), "attempts": (
         {"route": "drag_move", "dispatch": "dispatched", "cleanup": "complete", "actual": None},
     )}
-    suffix_impact = {"global_input_allowed": True, "attempts": (
+    suffix_impact = {"global_input_allowed": True, "decisions": (
+        {"stage": "read", "address": "bound", "reason": "permission_required"},
+    ), "attempts": (
         {"route": "read", "dispatch": "notDispatched", "cleanup": "complete", "actual": None},
     )} if suffix_has_impact else None
     failure.impact = suffix_impact
@@ -194,6 +198,7 @@ def test_suffix_error_reports_completed_move_effect_and_preserves_both_impacts(m
         assert failure.action_receipt.impact == move_impact
         expected = (*move_impact["attempts"], *((suffix_impact or {}).get("attempts", ())))
         assert failure.impact["attempts"] == expected
+        assert failure.impact["decisions"] == (*move_impact["decisions"], *((suffix_impact or {}).get("decisions", ())))
         assert failure.action_receipt.impact["attempts"] == move_impact["attempts"]
         assert inputs(controller) == ["drag_begin", "drag_move"]
         gesture.release()

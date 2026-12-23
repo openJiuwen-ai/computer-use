@@ -2,6 +2,7 @@
 
 """Agent-facing failure summaries and structured evidence for the MCP host."""
 
+import re
 from collections.abc import Mapping
 
 from computer_use.errors import confirmed_no_requested_input, failure_effect_lines
@@ -15,6 +16,8 @@ def receipt_summary(receipt):
         "intent": receipt.get("intent"),
         "detail": receipt["detail"][:400],
     }
+    if receipt.get("scope_cleanup") is not None:
+        summary["scope_cleanup"] = receipt["scope_cleanup"]
     control = receipt.get("observed_control")
     if control:
         summary["observed_control"] = plain(control)
@@ -37,20 +40,65 @@ def receipt_evidence(receipt):
     return evidence
 
 
+def input_refusal(detail):
+    """Classify a failed request's diagnostic only, never observation or receipt text."""
+    if re.match(
+        r"the point is (?:in a gap )?outside the "
+        r"(?:selected window's captured scope|captured windows|confirmed visible)\b", detail, re.IGNORECASE
+    ):
+        return "outsideCapture"
+    if re.search(r";\s*no requested (?:click|input|key|text|pointer input) (?:was )?sent\.?$", detail, re.IGNORECASE):
+        if "outside the bounded preparation; no requested click sent" in detail.lower():
+            return "outsideViewport"
+        return "notDispatched"
+    return None
+
+
 def failure_evidence(error):
     evidence = {"code": error.code, "target": error.target[:256], "effect": error.effect}
     if error.impact is not None:
         evidence["impact"] = plain(error.impact)
     if error.action_receipt is not None:
         evidence["receipt"] = receipt_summary(error.action_receipt)
+    elif error.effect in ("none", "possible"):
+        confirmed = confirmed_no_requested_input(error.impact)
+        if confirmed or not (error.impact or {}).get("attempts"):
+            refusal = input_refusal(error.detail)
+            if refusal or confirmed:
+                evidence["inputRefusal"] = refusal or "notDispatched"
     if error.scope_cleanup is not None:
         evidence["scope_cleanup"] = error.scope_cleanup
     return evidence
 
 
+def process_preparation(impact, previous=None):
+    """Keep positive submission evidence, independent of the requested input and cleanup."""
+    known = dict(previous or {})
+    effects = impact.get("effects") if isinstance(impact, Mapping) else None
+    if not isinstance(effects, (list, tuple)):
+        return known
+    for event in effects:
+        if not isinstance(event, Mapping) or event.get("stage") != "preparation" or event.get("transport") != "process":
+            continue
+        device, state = event.get("device"), event.get("state")
+        if device in ("mouse", "keyboard") and state in ("invoked", "possible") and known.get(device) != "invoked":
+            known[device] = state
+    return known
+
+
+def process_preparation_lines(known):
+    """A process-directed post does not confirm what the application did with it."""
+    for device in ("mouse", "keyboard"):
+        state = known.get(device) if isinstance(known, Mapping) else None
+        if state in ("invoked", "possible"):
+            delivery = "was sent" if state == "invoked" else "may have been sent"
+            yield f"A {device} event {delivery} to the target process during preparation."
+
+
 def _input_and_desktop_effects(error):
     """Project evidence that affects retrying input or using the desktop again."""
     desktop_events = set()
+    preparation = {}
     for attempt in (error.impact or {}).get("attempts", ()):
         dispatch = attempt["dispatch"]
         missing_input_receipt = error.action_receipt is None and attempt.get("preparation_only") is False
@@ -59,6 +107,7 @@ def _input_and_desktop_effects(error):
         if attempt["cleanup"] in ("failed", "unknown"):
             yield f"Input cleanup: {attempt['cleanup']}."
         actual = attempt.get("actual") or {}
+        preparation = process_preparation(actual, preparation)
         desktop_events.update(
             event["state"]
             for event in actual.get("effects", ())
@@ -72,18 +121,21 @@ def _input_and_desktop_effects(error):
                 yield f"{label} restoration: {restored}."
             elif label == "Foreground" and restored == "restored" and actual.get("foreground_changed") == "yes":
                 yield "Foreground restoration: restored."
+    yield from process_preparation_lines(preparation)
     if "invoked" in desktop_events:
         yield "A desktop input event was sent."
     elif "possible" in desktop_events:
         yield "A desktop input event may have been sent."
 
 
-def failure_text(error, *, limit=4096):
+def failure_text(error, *, limit=4096, action_number=None):
     """Keep the reason and the facts that govern recovery within the displayed error budget."""
     state = vars(error)
     facts = failure_effect_lines(state)
     receipt = error.action_receipt
-    if receipt is not None:
+    if action_number is not None:
+        facts.append(f"Related input: action #{action_number}.")
+    elif receipt is not None:
         action = receipt_summary(receipt)
         facts.append(f"Action [{action['status']}]: {action['target']}. {action['detail']}")
     if error.window_lifecycle == "closed":

@@ -148,7 +148,7 @@ def test_member_qualification_depends_on_eligible_alternatives(alternative, prob
 
 
 @pytest.mark.parametrize("with_blocked_action", [False, True])
-def test_click_exhaustion_reports_permission_only_when_it_is_the_only_blocker(with_blocked_action):
+def test_windows_object_click_exhaustion_reports_the_explicit_global_boundary(with_blocked_action):
     facts = button_facts()
     press, pointer = facts.primitives
     pointer = replace(pointer, click=replace(pointer.click, delivery="desktop_pointer"), global_input=Knowledge.YES)
@@ -158,21 +158,21 @@ def test_click_exhaustion_reports_permission_only_when_it_is_the_only_blocker(wi
                     primitives=(press, pointer) if with_blocked_action else (pointer,))
     with pytest.raises(ComputerUseError) as failed:
         choose(facts, Intent("click", {}), HostPolicy(allow_global_input=False), Attempts())
-    assert failed.value.code == ("input_unavailable" if with_blocked_action else "permission_required")
+    assert failed.value.code == "input_unavailable"
     assert "global input" in failed.value.detail
     if with_blocked_action:
         assert press.click.reason in failed.value.detail
 
 
-def test_exhausted_background_geometry_leaves_independently_offered_foreground_preparation():
+def test_windows_object_click_exhaustion_leaves_foreground_preparation_to_computer():
     facts = button_facts()
     _, pointer = facts.primitives
     pointer = replace(
-        pointer, click=replace(pointer.click, route_family="windows.sendInput", delivery="desktop_pointer"),
-        global_input=Knowledge.YES,
+        pointer, click=replace(pointer.click, route_family="windows.directed", delivery="surface_pointer"),
+        global_input=Knowledge.NO,
     )
     facts = replace(facts, platform="windows", primitives=(pointer,))
-    intent, policy, state = Intent("click", {}), HostPolicy(allow_global_input=True), WriteRunState()
+    intent, policy, state = Intent("click", {}), HostPolicy(), WriteRunState()
     resolved = SimpleNamespace(
         target=SimpleNamespace(facts=facts), bound=SimpleNamespace(spec=SimpleNamespace(intent=intent))
     )
@@ -190,8 +190,9 @@ def test_exhausted_background_geometry_leaves_independently_offered_foreground_p
 
     foreground = replace(pointer, click=replace(pointer.click, admission="preparationRequired",
                                                 preparation_options=("foreground",)))
-    command = choose(replace(facts, primitives=(foreground,)), intent, policy, state.attempts)
-    assert command.foreground and command.primitive == foreground
+    with pytest.raises(ComputerUseError) as failed:
+        choose(replace(facts, primitives=(foreground,)), intent, policy, state.attempts)
+    assert (failed.value.code, failed.value.effect) == ("input_unavailable", "none")
 
 
 def test_scope_reselection_tries_a_new_eligible_route_before_repeating_an_older_failure():

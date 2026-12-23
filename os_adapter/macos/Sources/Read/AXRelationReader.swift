@@ -63,7 +63,25 @@ import ApplicationServices
     }
     private let pages = NativeRelationPages<AXUIElement>(equal: { CFEqual($0, $1) })
     private let api: API
+    // Local to one synchronous window collection. Only the request
+    // length is reusable, never a count, child identity, or content.
+    private enum PeerLength { case first, sample(Int), repeated(Int), disabled }
+    private var peerLength = PeerLength.first
     init(api: API = API()) { self.api = api }
+
+    /// Bridging a CFArray to [AXUIElement] accepts unrelated CF objects.
+    /// Check only positions this read will consume. Later slots belong to
+    /// the continuation and cannot erase a valid page before them.
+    private static func elements(_ raw: CFTypeRef?, limit: Int) -> (prefix: [AXUIElement], total: Int)? {
+        guard let raw, CFGetTypeID(raw) == CFArrayGetTypeID(), let values = raw as? [AnyObject] else { return nil }
+        var prefix = [AXUIElement]()
+        prefix.reserveCapacity(min(values.count, limit))
+        for member in values.prefix(limit) {
+            guard CFGetTypeID(member) == AXUIElementGetTypeID() else { return nil }
+            prefix.append(unsafeDowncast(member, to: AXUIElement.self))
+        }
+        return (prefix, values.count)
+    }
 
     func completeArray(
         _ element: AXUIElement, property: String, limit: Int, withinBudget: () throws -> Bool
@@ -85,7 +103,8 @@ import ApplicationServices
 
     func read(
         _ element: AXUIElement, source: String, property: String, limit: Int, cursor: String? = nil,
-        liveBatchValue: AXUIElement? = nil,
+        liveBatchValue: AXRead<AXUIElement>? = nil, liveChildren: AXAttributeReader.Field? = nil,
+        preferPeerLength: Bool = false,
         withinBudget: () throws -> Bool = { true }
     ) throws -> Result {
         let selected = try pages.select(cursor, source: source, property: property)
@@ -115,10 +134,10 @@ import ApplicationServices
                 }
                 return failure(status, raw: raw)
             }
-            if let values = raw as? [AXUIElement] {
-                let length = min(values.count, selected.offset + max(0, limit), pages.maxPrefix)
+            let end = min(selected.offset + max(0, limit), pages.maxPrefix)
+            if let values = Self.elements(raw, limit: end) {
                 return try page(
-                    Array(values.prefix(length)), total: values.count, array: true,
+                    values.prefix, total: values.total, array: true,
                     nativeAPI: "AXUIElementCopyAttributeValue", note: note)
             }
             guard !arrayExpected, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
@@ -129,12 +148,45 @@ import ApplicationServices
                 nativeAPI: "AXUIElementCopyAttributeValue", note: note)
         }
         guard try withinBudget() else { return timedOut() }
+        // A current, typed empty child list is complete on its own.
+        // Even noValue can coexist with a usable count. Populated lists
+        // retain the normal range and consistency checks, including cursors.
+        if let slot = liveChildren, cursor == nil, property == kAXChildrenAttribute, slot.name == property,
+            slot.batchIndex != nil, slot.status == .success, !slot.timedOut, let raw = slot.value,
+            CFGetTypeID(raw) == CFArrayGetTypeID(), CFArrayGetCount(unsafeDowncast(raw, to: CFArray.self)) == 0
+        {
+            RequestDiagnostics.metrics?.count(.readBatchedEmptyChildren)
+            return try page([], total: 0, array: true, nativeAPI: "AXUIElementCopyMultipleAttributeValues")
+        }
         if let liveBatchValue, cursor == nil, Self.singleProperties.contains(property) {
-            return try page(
-                limit > 0 ? [liveBatchValue] : [], total: 1, array: false,
-                nativeAPI: "AXUIElementCopyMultipleAttributeValues")
+            let api = "AXUIElementCopyMultipleAttributeValues"
+            switch liveBatchValue {
+            case .value(let target):
+                return try page(limit > 0 ? [target] : [], total: 1, array: false, nativeAPI: api)
+            case .unavailable(.noValue), .unsupported:
+                let status: AXError = if case .unsupported = liveBatchValue { .attributeUnsupported } else { .noValue }
+                var report = AXFactEncoding.relationFailure(source: source, property: property, error: status)
+                report["nativeAPI"] = api
+                return .failure(report)
+            default:
+                break
+            }
         }
         if Self.singleProperties.contains(property) { return try valuePage(arrayExpected: false) }
+        // Only two matching, complete reads can size a later direct
+        // window-child request. Keep the real count after its fresh range.
+        let peer = preferPeerLength && property == kAXChildrenAttribute && cursor == nil && limit > 0
+        let sample = peer ? peerLength : .disabled
+        if peer { peerLength = .disabled } // Any uncertain read ends the trial for this collection.
+        var observed: [AXUIElement]?
+        if case .repeated(let length) = sample, length <= limit {
+            let (copied, raw) = api.range(element, property, length)
+            guard copied != .invalidUIElement else { return failure(copied, raw: raw) }
+            if copied == .success, let values = Self.elements(raw, limit: length), values.total <= length {
+                observed = values.prefix
+            }
+            guard try withinBudget() else { return timedOut() }
+        }
         let (status, total) = api.count(element, property)
         guard status == .success, total >= 0 else {
             // Unknown attributes can be single-object relations. For known
@@ -148,6 +200,11 @@ import ApplicationServices
                     "AXUIElementGetAttributeValueCount unavailable (AXError \(status.rawValue)); individual getter used"
             )
         }
+        if let observed, observed.count == total {
+            guard try withinBudget() else { return timedOut() }
+            if case .repeated(let length) = sample, length == total { peerLength = sample }
+            return try page(observed, total: total, array: true, nativeAPI: "AXUIElementCopyAttributeValues")
+        }
         try pages.validate(selected, total: total, prefix: selected.prefix)
         let length = min(total, selected.offset + max(0, limit), pages.maxPrefix)
         if length == 0 {
@@ -157,15 +214,15 @@ import ApplicationServices
         // Fetch the consumed prefix with the new page so continuation identity
         // checks still detect insertion/reordering rather than skipping nodes.
         let (copied, raw) = api.range(element, property, length)
-        guard copied == .success, let values = raw as? [AXUIElement] else {
+        guard copied == .success, let values = Self.elements(raw, limit: length) else {
             if copied == .invalidUIElement { return failure(copied, raw: raw) }
+            let reason = copied == .success ? "returned a malformed array" : "unavailable (AXError \(copied.rawValue))"
             return try valuePage(
-                arrayExpected: true,
-                note: "AXUIElementCopyAttributeValues unavailable (AXError \(copied.rawValue)); individual getter used")
+                arrayExpected: true, note: "AXUIElementCopyAttributeValues \(reason); individual getter used")
         }
-        let prefix = Array(values.prefix(length))
+        let prefix = values.prefix
         var issue =
-            values.count == length ? nil : "native relation returned a different page length; captured prefix only"
+            values.total == length ? nil : "native relation returned a different page length; captured prefix only"
         if try withinBudget() {
             let (checked, after) = api.count(element, property)
             if checked != .success || after != total {
@@ -176,6 +233,13 @@ import ApplicationServices
             }
         } else {
             issue = "collection time budget after reading native relation; captured prefix only; read its source again"
+        }
+        if issue == nil, prefix.count == total {
+            switch sample {
+            case .first: peerLength = .sample(total)
+            case .sample(let length) where length == total: peerLength = .repeated(total)
+            default: break
+            }
         }
         return try page(prefix, total: total, array: true, nativeAPI: "AXUIElementCopyAttributeValues", issue: issue)
     }
@@ -234,7 +298,12 @@ import ApplicationServices
         } else if page.offset > 0 {
             value["detail"] = "continuation page; earlier targets belong to the preceding observation"
         }
-        if let issue = page.issue { value["detail"] = issue }
+        if let issue = page.issue {
+            value["detail"] = issue
+            // A normal final continuation is partial, too. Reaching the old
+            // total after a failed consistency check cannot prove uniqueness.
+            if page.offset > 0 && end == page.total { value["certainty"] = "unknown" }
+        }
         if !gaps.isEmpty {
             value["inspectedCount"] = registration.inspectedCount
             value["unavailablePositions"] = gaps

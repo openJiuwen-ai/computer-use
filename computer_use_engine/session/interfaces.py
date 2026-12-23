@@ -56,6 +56,11 @@ class ApplicationReferences:
         self._entries.move_to_end(ref)
         return ref
 
+    def running_reference(self, session: str, selector: str) -> int | None:
+        """Look up an already published instance without allocating a new application number."""
+        ref = self._aliases.get((session, selector))
+        return ref if ref is not None and self._entries[ref].running else None
+
     def resolve(self, ref, session):
         entry = self._entries.get(ref)
         if entry is None or entry.session != session:

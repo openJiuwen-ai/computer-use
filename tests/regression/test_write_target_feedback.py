@@ -133,3 +133,24 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
         assert kwargs["_control"].call_id == "call"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("changed", [None, "node", "window", "session", "missing"])
+def test_retained_label_follows_a_refreshed_snapshot_only_for_the_same_number_and_identity(changed):
+    from dataclasses import replace
+
+    target = Binding("session", "app", "root", "surface", "control")
+    lifetime = WindowIdentity("root", "surface", "app")
+    original = {"binding": target, "source": {"ref": "0"}, "window_identity": lifetime}
+    latest = {**original, "source": {"ref": "0", "observed": 2}}
+    if changed in {"session", "node"}:
+        latest["binding"] = replace(target, **{changed: "replacement"})
+    if changed == "window":
+        latest["window_identity"] = WindowIdentity("root", "replacement", "app")
+    instance = SimpleNamespace(
+        members={"root": {"instance": "app", "surface": "surface"}}, windows={7: "root"},
+        refs={"0": latest} if changed != "missing" else {"3": latest},
+    )
+    request = ExecuteAction(SimpleNamespace(_instance=instance), Intent("click", {}), target, snapshot=original)
+    assert _target_label(request, target) == ("Window 7 / Element 0" if changed is None else "Window 7")
+    assert request.snapshot is original

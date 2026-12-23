@@ -330,6 +330,106 @@ final class NativeKeyboardTitleActivationTests: XCTestCase {
         XCTAssertTrue(try accepts(query, matching: content))
         XCTAssertFalse(try accepts(query, matching: other))
 
+        // A saved document exposes a document proxy and a title-bar menu
+        // alongside the single scroll view. Neither is a competing editor.
+        let proxy = AXUIElementCreateApplication(813)
+        let menu = AXUIElementCreateApplication(814)
+        var document = query
+        document.string = { node, key in
+            if CFEqual(node, self.window), key == kAXDocumentAttribute { return "file:///tmp/test.txt" }
+            if CFEqual(node, menu), key == kAXRoleAttribute { return kAXMenuButtonRole }
+            return query.string(node, key)
+        }
+        document.element = { node, key in
+            if CFEqual(node, self.window), key == kAXProxyAttribute { return proxy }
+            return query.element(node, key)
+        }
+        document.children = { node in
+            if CFEqual(node, self.window) { return [scroll, self.close, menu, proxy, self.title] }
+            return query.children(node)
+        }
+        XCTAssertTrue(try accepts(document))
+        // Once edited, the document menu can expose its separator as a
+        // separate title UI element. A second write still owns the same text.
+        let separator = AXUIElementCreateApplication(815)
+        var edited = document
+        edited.children = { node in
+            if CFEqual(node, self.window) { return [scroll, self.close, menu, separator, proxy, self.title] }
+            return document.children(node)
+        }
+        edited.element = { node, key in
+            if CFEqual(node, menu), key == kAXTitleUIElementAttribute { return separator }
+            return document.element(node, key)
+        }
+        edited.string = { node, key in
+            if CFEqual(node, separator), key == kAXRoleAttribute { return kAXStaticTextRole }
+            return document.string(node, key)
+        }
+        XCTAssertTrue(try accepts(edited))
+        // The edited-status separator is often a direct window child with
+        // no menu relation. Only a passive label on the title row belongs there.
+        var unlinked = edited
+        unlinked.element = { node, key in
+            if CFEqual(node, separator), key == kAXParentAttribute || key == kAXWindowAttribute { return self.window }
+            return document.element(node, key)
+        }
+        unlinked.hint = { _ in
+            XCTFail("a passive child needs only local AX bounds, not a window lookup")
+            return nil
+        }
+        unlinked.frame = { node in
+            if CFEqual(node, separator) { return CGRect(x: 94, y: 892, width: 14, height: 18) }
+            if CFEqual(node, scroll) { return CGRect(x: 45, y: 913, width: 350, height: 129) }
+            return CFEqual(node, self.title) ? self.titleFrame : nil
+        }
+        XCTAssertTrue(try accepts(unlinked))
+        var bodyLabel = unlinked
+        bodyLabel.frame = { node in
+            if CFEqual(node, separator) { return CGRect(x: 94, y: 962, width: 14, height: 18) }
+            return unlinked.frame(node)
+        }
+        XCTAssertFalse(try accepts(bodyLabel))
+        let secondMenu = AXUIElementCreateApplication(816)
+        var labels = edited
+        labels.children = { node in
+            if CFEqual(node, self.window) { return [secondMenu, menu, self.title, proxy, separator, scroll, self.close] }
+            return edited.children(node)
+        }
+        labels.string = { node, key in
+            if CFEqual(node, secondMenu), key == kAXRoleAttribute { return kAXMenuButtonRole }
+            return edited.string(node, key)
+        }
+        XCTAssertTrue(try accepts(labels))
+        var ambiguous = document
+        ambiguous.children = { node in
+            if CFEqual(node, self.window) { return [scroll, self.close, menu, proxy, self.title, self.other] }
+            return query.children(node)
+        }
+        XCTAssertFalse(try accepts(ambiguous))
+        let addressed = try NativeKeyboardTitleActivation.documentEditor(
+            window, pid: mapping.pid, matching: content, query: ambiguous)
+        XCTAssertTrue(addressed.map { CFEqual($0, content) } == true)
+        XCTAssertNil(try NativeKeyboardTitleActivation.documentEditor(
+            window, pid: mapping.pid, matching: verticalBar, query: ambiguous))
+
+        // A bounded window enumeration may be unavailable or too large.
+        // Direct ancestry still qualifies the bound editor, never a guess.
+        var scoped = ambiguous
+        scoped.children = { node in
+            if CFEqual(node, self.window) { return nil }
+            return query.children(node)
+        }
+        XCTAssertFalse(try accepts(scoped))
+        XCTAssertNotNil(try NativeKeyboardTitleActivation.documentEditor(
+            window, pid: mapping.pid, matching: content, query: scoped))
+        var foreign = ambiguous
+        foreign.element = { node, key in
+            if CFEqual(node, scroll), key == kAXParentAttribute { return self.other }
+            return query.element(node, key)
+        }
+        XCTAssertNil(try NativeKeyboardTitleActivation.documentEditor(
+            window, pid: mapping.pid, matching: content, query: foreign))
+
         var variant = query
         variant.children = { element in
             CFEqual(element, scroll) ? [self.content, verticalBar, self.other] : query.children(element)
@@ -353,6 +453,59 @@ final class NativeKeyboardTitleActivationTests: XCTestCase {
         variant = query
         variant.actualPID = { CFEqual($0, self.content) ? self.mapping.pid + 1 : self.mapping.pid }
         XCTAssertFalse(try accepts(variant))
+    }
+
+    func testBoundScrollEditorInsideNativeSplitPanesKeepsItsOwnIdentity() throws {
+        let outer = AXUIElementCreateApplication(811), inner = AXUIElementCreateApplication(812)
+        let scroll = AXUIElementCreateApplication(813), sibling = AXUIElementCreateApplication(814)
+        var query = sample()
+        query.actualPID = { _ in self.mapping.pid }
+        query.string = { node, key in
+            guard key == kAXRoleAttribute else { return nil }
+            if CFEqual(node, scroll) { return kAXScrollAreaRole }
+            if CFEqual(node, self.content) { return kAXTextAreaRole }
+            if CFEqual(node, inner) || CFEqual(node, outer) { return kAXSplitGroupRole }
+            return nil
+        }
+        query.element = { node, key in
+            if key == kAXWindowAttribute { return self.window }
+            guard key == kAXParentAttribute else { return nil }
+            if CFEqual(node, self.content) { return scroll }
+            if CFEqual(node, scroll) { return inner }
+            if CFEqual(node, inner) { return outer }
+            return CFEqual(node, outer) ? self.window : nil
+        }
+        query.scrollContents = { CFEqual($0, scroll) ? [self.content] : nil }
+        query.children = { node in
+            if CFEqual(node, self.content) { return [] }
+            if CFEqual(node, scroll) { return [self.content] }
+            if CFEqual(node, inner) { return [sibling, scroll] }
+            if CFEqual(node, outer) { return [inner] }
+            XCTFail("An addressed document does not depend on unrelated panes or a whole window scan.")
+            return nil
+        }
+        func select(_ q: NativeKeyboardTitleActivation.Query) throws -> AXUIElement? {
+            try NativeKeyboardTitleActivation.documentEditor(window, pid: mapping.pid, matching: content, query: q)
+        }
+        XCTAssertTrue(try select(query).map { CFEqual($0, content) } == true)
+        var changed = query
+        changed.scrollContents = { _ in [sibling] }
+        XCTAssertNil(try select(changed))
+        changed = query
+        changed.element = { node, key in
+            if CFEqual(node, inner), key == kAXWindowAttribute { return self.other }
+            return query.element(node, key)
+        }
+        XCTAssertNil(try select(changed))
+        changed = query
+        changed.actualPID = { self.mapping.pid + (CFEqual($0, outer) ? 1 : 0) }
+        XCTAssertNil(try select(changed))
+        changed = query
+        changed.element = { node, key in
+            if CFEqual(node, outer), key == kAXParentAttribute { return inner }
+            return query.element(node, key)
+        }
+        XCTAssertNil(try select(changed))
     }
 
     func testColdWindowCommandAdmitsAReportedOriginalWindowWithoutAnApplicationFocusObject() {
@@ -423,6 +576,44 @@ final class NativeKeyboardTitleActivationTests: XCTestCase {
             return base.hint(object)
         }
         return query
+    }
+
+    func testKeylessContentPressCanUseOnlyTheBareFrameAboveAlignedWindowButtons() throws {
+        let base = sample()
+        var query = base
+        query.nativeWindowID = { _ in self.mapping.id }
+        query.string = { object, key in
+            if CFEqual(object, self.other) {
+                return key == kAXRoleAttribute ? kAXButtonRole : kAXMinimizeButtonSubrole
+            }
+            return base.string(object, key)
+        }
+        query.element = { object, key in
+            if key == kAXMinimizeButtonAttribute { return self.other }
+            if key == kAXTitleUIElementAttribute { return nil }
+            return base.element(object, key)
+        }
+        query.frame = { object in
+            CGRect(x: CFEqual(object, self.close) ? 53 : 73, y: 893, width: 16, height: 16)
+        }
+        query.hit = { point, _ in point.y > 910 ? self.content : self.window }
+        func resolve(_ query: NativeKeyboardTitleActivation.Query, y: CGFloat = 935) throws -> CGPoint? {
+            try NativeKeyboardTitleActivation.windowFramePoint(
+                element: window, window: mapping, contentPoint: CGPoint(x: 112, y: y), query: query)
+        }
+        XCTAssertEqual(try resolve(query), CGPoint(x: 220, y: 889))
+        XCTAssertNil(try resolve(query, y: 891))
+        var undifferentiated = query
+        undifferentiated.hit = { _, _ in self.window }
+        XCTAssertNil(try resolve(undifferentiated))
+        var overlap = query
+        overlap.frame = { _ in CGRect(x: 53, y: 893, width: 16, height: 16) }
+        XCTAssertNil(try resolve(overlap))
+        for obstruction in [content, other, close, nil] {
+            var covered = query
+            covered.hit = { point, _ in point.y > 910 ? self.content : point.x < 220 ? obstruction : self.window }
+            XCTAssertNil(try resolve(covered))
+        }
     }
 
     func testContentClickCanIdentifyASeparatePassiveTitleWithoutStandardButtons() throws {

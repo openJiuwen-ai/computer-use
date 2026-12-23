@@ -54,3 +54,43 @@ def test_concurrent_typing_checks_both_editors_and_the_exact_overlap(samples):
         assert verify(original, target | mismatch, calls, 80, typing=True) == "backgroundEffectMismatch"
     original["edits"][1].update(downNs=35, editNs=36)
     assert verify(original, target, calls, 80, typing=True) == "markerOutsideClick"
+
+
+@pytest.mark.parametrize("text", ["e\u0301", "🙂", "x👩🏼‍💻", "a", "e"])
+def test_webkit_auto_advance_checks_the_actual_key_release_and_neighbor(monkeypatch, text):
+    manual = Path(__file__).resolve().parents[2] / "manual"
+    monkeypatch.syspath_prepend(str(manual))
+    check = run_path(str(manual / "macos_webkit_edits.py"))["check_case"]
+    parts = ["x", text[1:]] if text.startswith("x") else [text]
+    case = ("Destination", "", [0, 0], True, text, False, text)
+    before = {
+        "values": {"Destination": "", "Reference": "LOCK-7", "Notes": "Other"}, "selection": [0, 0],
+        "initialFront": 1, "pid": 2, "active": "Destination", "events": [], "saves": [],
+        "advanceAt": len(parts), "advances": [], "keyTrace": [], "previews": [],
+    }
+    values = before["values"] | {"Destination": text}
+    events, trace = [], []
+    for i, part in enumerate(parts):
+        for kind in ("keydown", "beforeinput", "input", "keyup"):
+            target = "Reference" if i == len(parts) - 1 and kind == "keyup" else "Destination"
+            trace.append([kind, target, part, "KeyX" if part == "x" else "KeyA", True])
+            if kind in ("beforeinput", "input"):
+                events.append({"name": target, "type": kind, "value": "".join(parts[:i + 1]),
+                               "range": [i, i], "trusted": True})
+    after = {
+        "values": values, "events": events, "frontChanges": [], "saves": [values],
+        "advances": [{"name": "Destination", "value": text, "active": "Reference"}],
+        "keyTrace": trace, "previews": [text] if text in ("a", "e") else [],
+    }
+    check(case, before, after, advance_at=len(parts))
+    for bad in (
+        {"keyTrace": trace[:-1]}, {"keyTrace": trace + [trace[-1]]},
+        {"keyTrace": trace[:-2] + trace[-2:][::-1]},
+        {"keyTrace": trace[:-1] + [["keyup", "Destination", *trace[-1][2:]]]},
+        {"keyTrace": trace[:-1] + [[*trace[-1][:3], "KeyD", True]]},
+        {"keyTrace": trace[:-1] + [[*trace[-1][:4], False]]},
+        {"previews": [] if after["previews"] else ["a"]},
+        {"keyTrace": trace[:-1] + [["keyup", "Reference", "a" if text != "a" else "e", "KeyA", True]]},
+    ):
+        with pytest.raises(AssertionError):
+            check(case, before, after | bad, advance_at=len(parts))

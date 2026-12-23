@@ -75,9 +75,8 @@ impl Projection {
                 && node.field("value").is_none() && same_blocking(node, owner) && !truth(node, "modal")
                 && !matches!(node.field("subrole").and_then(Value::as_str), Some("dialog" | "systemDialog"))
         }) {
-            let targets = self.targets.iter().find(|(label, _)| label == &title.reference).map(|(_, targets)| targets);
             if !title.fields.is_empty() && !truth(title, "incompleteLabelRelation") && same_blocking(title, owner)
-                && targets.is_some_and(|targets| targets.as_slice() == [node.reference.as_str()])
+                && self.sources.labels.exclusive(title.id, node.id)
                 && short_value(title)?
             {
                 return Ok(Some(text_sources(title)));

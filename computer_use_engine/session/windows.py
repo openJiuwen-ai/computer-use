@@ -202,17 +202,49 @@ class WindowReferences:
             state.window_image_generations[identity] = generation
 
     @staticmethod
+    def displace_image(state, identities, generation):
+        """A displayed unconfirmed capture cannot use a previous image's coordinates.
+
+        Keep the per-window acquisition watermark so late output cannot revive
+        an older map. An explicit Target owns its own image and capture.
+        """
+        current = state.delivered_image
+        if current is not None and generation > state.delivered_image_generation and any(
+            piece.scope_confirmed
+            and WindowIdentity(piece.window, piece.image.target.surface, piece.image.target.instance) in identities
+            for piece in current.pieces
+        ):
+            state.delivered_image = None
+            state.delivered_image_generation = generation
+        for identity in identities:
+            evidence = state.evidence.get(identity)
+            if (
+                evidence is None
+                or evidence.lifetime is WindowLifetime.RETIRED
+                or generation <= state.window_image_generations.get(identity, -1)
+            ):
+                continue
+            state.window_images.pop(identity, None)
+            state.window_image_generations[identity] = generation
+            sampled = state.sampled_window_images.get(identity)
+            if sampled is not None and sampled.generation <= generation:
+                state.sampled_window_images.pop(identity)
+
+    @staticmethod
     def delivered_image(state, view):
         """Pending sampling does not replace a fixed window's delivered view."""
         binding = getattr(view, "_window_identity", None)
+        retained = getattr(view, "_image", None)
         if binding is not None:
             identity = WindowIdentity(binding.root_window, binding.surface, binding.instance)
             image = state.window_images.get(identity)
             if image is not None:
                 return image
+            # A fixed handle can still hold the displaced or historical frame.
+            if retained is not None and retained.generation <= state.window_image_generations.get(identity, -1):
+                return None
         # The fixed view owns these delivered pixels; App state may name another view.
-        # pylint: disable-next=protected-access
-        return view._image
+        return retained
 
     def capture_references(self):
         """Live delivered/pending canvas maps, piggybacked on native captures."""

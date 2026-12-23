@@ -27,7 +27,7 @@ class RelatedRead:
 
     Newly discovered windows are observation candidates, not evidence that the
     action created them. The original target remains independent of selection.
-    menu_origin reserves exact tree work after an uncertain native menu invocation.
+    menu_origin reserves the original tree for feedback after a native menu invocation.
     """
 
     original: Binding
@@ -41,6 +41,9 @@ class RelatedRead:
     seek_editor: bool = False
     close_dispatched: bool = False
     close_document_observed: bool = False
+    visual_target: WindowIdentity | None = None
+    result_view: str = "tree"
+    checked: str | None = None
 
     @property
     def window_family_only(self) -> bool:

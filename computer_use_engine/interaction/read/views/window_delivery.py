@@ -13,7 +13,7 @@ from computer_use.interaction.read.accessibility.preparation import (
 )
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
-from computer_use.interaction.read.presentation.content import DisplayText, join, template
+from computer_use.interaction.read.presentation.content import DisplayText, join, template, tree_heading
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.records import instance_state
 from computer_use.session.interfaces import LookupContext, WindowIdentity
@@ -98,9 +98,9 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
     delivered_supplement = ()
     live_name_windows = frozenset()
     presentation_exhausted = any(not part.snapshots_numbered for _, part in displayed_parts)
-    tree_heading = len(lines)
+    heading_index = len(lines)
     if any(part.tree is not None and CLOSED_MENU_GAP not in part.gaps for _, part in displayed_parts):
-        lines.append("Tree: full")
+        lines.append(tree_heading())
     elif window_family_only and not permitted:
         lines.append("Tree: not expanded; directory only.")
     elif any("tree" in requested for requested in plan.requested.values()):
@@ -293,8 +293,8 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
         )
         lines[index] = f"AX: {ax_status}; Image: {image_status}."
     if presentation_exhausted:
-        lines[tree_heading] = (
-            "Tree: partial (presentation budget exhausted; unprepared captured facts not expanded)"
+        lines[heading_index] = tree_heading(
+            "presentation budget exhausted; unprepared captured facts not expanded", partial=True
         )
         prepared_windows = {identity.window for identity in member_trees}
         header = replace(header, windows=tuple(
@@ -311,7 +311,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
         ]
     return RenderedWindowTrees(
         lines, trees, member_trees, delivered_supplement, live_name_windows,
-        tree_heading if not trees and not presentation_exhausted else None,
+        heading_index if not trees and not presentation_exhausted else None,
     )
 
 
@@ -329,7 +329,7 @@ def deliver_windows(controller, ui, request, batch, displayed_parts, pixels, doc
     if content is not None:
         target, tree, app_document, content_owner = content
         if document.empty_tree_heading is not None:
-            lines[document.empty_tree_heading] = "Tree: full"
+            lines[document.empty_tree_heading] = tree_heading()
         trees.append((target, tree))
         lines.extend(("Application content", app_document))
     if content_gap is not None:

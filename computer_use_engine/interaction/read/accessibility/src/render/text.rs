@@ -31,7 +31,13 @@ impl From<DeliveryInterrupted> for TextError {
 type Result<T> = std::result::Result<T, TextError>;
 
 pub(crate) fn write_quoted(output: &mut String, text: &str, format: JsonFormat) {
+    output.reserve(text.len() + 2);
     output.push('"');
+    if text.bytes().all(|byte| matches!(byte, 0x20..=0x7e) && !matches!(byte, b'"' | b'\\')) {
+        output.push_str(text);
+        output.push('"');
+        return;
+    }
     for value in text.chars() {
         match value {
             '"' => output.push_str("\\\""),
@@ -130,4 +136,35 @@ pub(crate) fn json(value: &Value, format: JsonFormat) -> Result<String> {
 
 pub(crate) fn float(value: f64, format: JsonFormat) -> String {
     super::super::value::decimal::float(value, !matches!(format, JsonFormat::Diagnostic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_quoted, JsonFormat};
+
+    #[test]
+    fn unescaped_field_grows_the_existing_json_buffer_for_the_whole_value() {
+        let field = "value".repeat(820);
+        let mut output = String::from("[");
+        write_quoted(&mut output, &field, JsonFormat::Literal);
+        assert_eq!(output, format!("[\"{field}\""));
+        // A byte-at-a-time writer nearly doubles the buffer for this field.
+        assert!(output.capacity() < output.len() + output.len() / 4, "capacity {}", output.capacity());
+    }
+
+    #[test]
+    fn printable_span_does_not_hide_format_specific_escapes() {
+        let source = "a #~\"\\\r\n\t\0\u{7f}\u{85}\u{9f}雪\u{2028}\u{2029}🧭";
+        for (format, suffix) in [
+            (JsonFormat::Plain, "\u{7f}\u{85}\u{9f}雪\u{2028}\u{2029}🧭"),
+            (JsonFormat::Diagnostic, "\u{7f}\\u0085\u{9f}雪\\u2028\\u2029🧭"),
+            (JsonFormat::Literal, "\\u007f\\u0085\\u009f雪\\u2028\\u2029🧭"),
+        ] {
+            let mut output = String::new();
+            for field in ["", "0123/~", source] {
+                write_quoted(&mut output, field, format);
+            }
+            assert_eq!(output, format!("\"\"\"0123/~\"\"a #~\\\"\\\\\\r\\n\\t\\u0000{suffix}\""));
+        }
+    }
 }

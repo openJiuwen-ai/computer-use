@@ -35,12 +35,12 @@ impl RenderedFallback {
             .section
             .nodes
             .iter()
-            .map(|node| Value::Text(node.reference.clone()))
+            .map(|node| Value::text(node.reference.clone()))
             .collect();
         Value::Map(vec![
-            ("text".to_owned(), Value::Text(self.section.text.clone())),
+            ("text".to_owned(), Value::text(self.section.text.clone())),
             ("refs".to_owned(), Value::Seq(refs)),
-            ("presentation".to_owned(), Value::Text("uncompressed".to_owned())),
+            ("presentation".to_owned(), Value::text("uncompressed".to_owned())),
             ("issue".to_owned(), self.issue.clone()),
         ])
     }
@@ -64,9 +64,9 @@ pub(crate) fn render(
         failure.stage == FailureStage::Terminal,
     )?;
     let issue = Value::Map(vec![
-        ("root".to_owned(), Value::Text(root.clone())),
-        ("error".to_owned(), Value::Text(failure.error.to_owned())),
-        ("detail".to_owned(), Value::Text(failure.detail.clone())),
+        ("root".to_owned(), Value::text(root.clone())),
+        ("error".to_owned(), Value::text(failure.error.to_owned())),
+        ("detail".to_owned(), Value::text(failure.detail.clone())),
     ]);
     Ok(RenderedFallback { section, issue })
 }
@@ -88,7 +88,7 @@ fn related_heading(context: &Value) -> Result<String, TextError> {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
             && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        let kind = if identifier { kind.clone() } else { quoted(kind) };
+        let kind = if identifier { kind.as_str().to_owned() } else { quoted(kind) };
         subjects.push(format!("{kind} of {owner}"));
     }
     Ok(format!("Related elements ({}):", subjects.join("; ")))
@@ -96,6 +96,7 @@ fn related_heading(context: &Value) -> Result<String, TextError> {
 
 fn indent_section(section: &mut RenderedSection) {
     section.text = indent(&section.text, 1);
+    for fallback in &mut section.selection_literals { fallback.text.insert(0, '\t'); }
     section.prefix = indent(&section.prefix, 1);
     if let Some(hint) = &mut section.frame_hint { *hint = indent(hint, 1); }
     section.suffix = indent(&section.suffix, 1);
@@ -174,12 +175,12 @@ mod tests {
         let facts = json(
             r#"{
             "nodes":[
-                {"node":"root","requestedFields":["name","role"],"values":{"role":"button","name":"open\u2028more"},
+                {"node":"root","fieldPaths":{"name":["name"],"role":["role"]},"values":{"role":"button","name":"open\u2028more"},
                  "fieldStatus":{"name":{"state":"partial","detail":"preview"}},
                  "actions":{"state":"partial","items":[{"key":"AXPress","kind":"invoke"}]}},
-                {"node":"child","requestedFields":["name"],"values":{"name":"inside"},"fieldStatus":{},
+                {"node":"child","fieldPaths":{"name":["name"]},"values":{"name":"inside"},"fieldStatus":{},
                  "actions":{"state":"complete","items":[]}},
-                {"node":"related","requestedFields":["name"],"values":{"name":"outside"},"fieldStatus":{},
+                {"node":"related","fieldPaths":{"name":["name"]},"values":{"name":"outside"},"fieldStatus":{},
                  "actions":{"state":"complete","items":[]}}
             ],
             "relations":[{"source":"root","property":"AXLinkedUIElements","recordKey":"links",
@@ -237,6 +238,14 @@ mod tests {
         let contexts = json(r#"[["7","related"],["8","display relation"],["9","provider.macos.关联"]]"#);
         let mut parts = Vec::new();
         let section = |text: &str, refresh| RenderedSection {
+            decorations: Default::default(),
+            shared: Vec::new(),
+            selection_literals: Vec::new(),
+            empty_values: Default::default(),
+        retry_details: Default::default(),
+            comparison_keys: Default::default(),
+            record_fields: Vec::new(),
+            local_status: Vec::new(),
             frame_hint: None,
             text: format!("prefix\n{text}\nsuffix"),
             prefix: "prefix".to_owned(),

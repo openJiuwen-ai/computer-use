@@ -2,6 +2,13 @@
 
 import Foundation
 
+/// Quartz uses the same event type for both edges of a modifier key.
+/// Its pair knows when a release belongs to interrupted input.
+enum PairedRelease: Sendable {
+    case normal, cleanup
+    @TaskLocal static var current: PairedRelease?
+}
+
 /// One operation owns its downs and releases. The delivery closure captures
 /// the original route, window, process incarnation and event source.
 @MainActor final class PairedInput<Event> {
@@ -16,10 +23,12 @@ import Foundation
     private var released = false
     private var releaseUnconfirmed = false
 
+    var hasPendingRelease: Bool { !held.isEmpty }
+
     init(
         source: AnyObject? = nil, post: @escaping (Event) -> Void, canRelease: @escaping () -> Bool,
         postRelease: ((Event) -> Void)? = nil, skipped: @escaping () -> Void = {}, settleUnpaired: Bool = false,
-        settle: @escaping () async -> Void = PairedInput.settleDelivery
+        settle: @escaping () async -> Void = { await NativeDirectedInputDelay.settleDelivery() }
     ) {
         self.source = source
         self.post = post
@@ -36,8 +45,16 @@ import Foundation
         post(event)
     }
 
+    /// A checked post may throw only before the native down. Do not send
+    /// the corresponding up if that last synchronous check failed.
+    func press(release: Event, validateAndPost: () throws -> Void) throws {
+        try requireReleaseKnown()
+        try validateAndPost()
+        held.append(release)
+    }
+
     func release() throws {
-        releasePending()
+        releasePending(.normal)
         try requireReleaseKnown()
     }
 
@@ -47,7 +64,7 @@ import Foundation
         }
     }
 
-    private func releasePending() {
+    private func releasePending(_ reason: PairedRelease) {
         let pending = held.reversed()
         held.removeAll()
         for event in pending {
@@ -57,7 +74,7 @@ import Foundation
                 skipped()
                 return
             }
-            postRelease(event)
+            PairedRelease.$current.withValue(reason) { postRelease(event) }
             released = true
         }
     }
@@ -81,7 +98,7 @@ import Foundation
     /// A session-owned gesture may keep its pair between RPCs. Its owner must
     /// call finish on release, cancellation, expiry and connection shutdown.
     func finish() async {
-        releasePending()
+        releasePending(.cleanup)
         // Event posting is asynchronous. Cancellation used to skip the normal
         // post-release interval and let shutdown discard a queued mouse-up.
         // Keep that same bounded interval on both paths, inside the input lease.
@@ -89,14 +106,6 @@ import Foundation
         if released || settleUnpaired {
             released = false
             await settle()
-        }
-    }
-
-    private static func settleDelivery() async {
-        // Task.sleep would immediately throw in a cancelled operation. A timer
-        // keeps cleanup alive through graceful EOF/signal/deadline shutdown.
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30)) { continuation.resume() }
         }
     }
 }

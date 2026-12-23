@@ -13,6 +13,7 @@ from rich.console import Console
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit, RoutingConfig
 from computer_use_agent.cli.terminal import Terminal
+from computer_use_agent.connection import _InterruptedScript
 from computer_use_agent.routing import GUI_FALLBACK_ID, PathKind, RiskClass
 from computer_use_agent.routing.paths import VerifySpec
 
@@ -202,3 +203,81 @@ def test_cli_keeps_route_details_and_reports_tool_errors(tmp_path, monkeypatch, 
         assert "执行返回错误" in text and "route test exception" in text
     else:
         assert "gui://fallback" in text
+
+
+def _sdk_task(toolkit):
+    from computer_use_agent.routing import SdkSpec, TaskPath
+
+    path = TaskPath(
+        id="sdk.save", kind=PathKind.API, app="editor", intent="Save draft",
+        sdk=SdkSpec(code_template="save()"), verify=VerifySpec(kind="output_contains", expect="Saved"),
+    )
+    toolkit.routing.registry.register(path)
+    return {"task": path.intent, "choose": path.id}
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_lost_sdk_reply_preserves_unknown_dispatch_in_model_journal_and_terminal(tmp_path, earlier):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, TextContent
+
+    stream = io.StringIO()
+    terminal = Terminal(debug=True, console=Console(file=stream, color_system=None, width=120))
+    toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)), on_event=terminal.event)
+    inputs = _sdk_task(toolkit)
+    responses = [TimeoutError("Reply lost")]
+    if earlier:
+        responses.insert(0, CallToolResult(content=[TextContent(type="text", text="Saved")]))
+        inputs = {"task": "two drafts", "subtasks": ["Save draft"] * 3}
+    toolkit.connection.call = AsyncMock(side_effect=responses)
+    output, route = invoke(toolkit, inputs)
+    assert toolkit.connection.call.await_count == len(responses)
+    assert route["outcome"]["success"] is None and route["next"]["action"] == "observe"
+    assert route["outcome"]["dispatched"] is (True if earlier else None)
+    assert route["outcome"]["executions"][-1]["dispatched"] is None
+    tool = next(tool for tool in toolkit.tools if tool.card.name == "route_task")
+    assert json.loads(tool.render_for_llm(output)) == route
+    assert '"dispatched": null' in stream.getvalue()
+
+
+@pytest.mark.parametrize("stage", ["pause", "ended_scope", "reset"])
+def test_local_sdk_preflight_reports_no_dispatch_only_for_the_current_script(tmp_path, stage):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, TextContent
+
+    toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)))
+    inputs = _sdk_task(toolkit)
+    connection = toolkit.connection
+    connection.start = AsyncMock()
+    prior = {"executionId": 4, "completion": "finished", "receiptCount": 1, "dispatchCount": 1}
+    reset = CallToolResult(
+        isError=True, content=[TextContent(type="text", text="Native cleanup pending.")],
+        _meta={"computer-use": {"progressRequestId": 8, "progress": prior}},
+    )
+    send = AsyncMock(return_value=reset)
+    connection.session = SimpleNamespace(call_tool=send)
+    if stage == "pause":
+        toolkit._pause = SimpleNamespace(wait=AsyncMock(return_value="This call was not sent."))
+    elif stage == "reset":
+        connection._needs_reset = True
+        connection._interrupted = _InterruptedScript(connection.session, 8)
+    else:
+        async def ended():
+            async with connection.activity_turn() as turn:
+                pass
+            return await turn.run(toolkit.call("route_task", inputs))
+
+        route = asyncio.run(ended()).data["route"]
+    if stage != "ended_scope":
+        _, route = invoke(toolkit, inputs)
+    if stage == "reset":
+        assert [call.args[0] for call in send.await_args_list] == ["computer_use_reset"]
+        assert "Execution #4" in route["outcome"]["executions"][0]["output"]
+    else:
+        send.assert_not_awaited()
+    assert route["outcome"]["dispatched"] is False and route["outcome"]["success"] is None
+    execution = route["outcome"]["executions"][0]
+    assert execution["dispatched"] is False and execution["verdict"] == "unknown"

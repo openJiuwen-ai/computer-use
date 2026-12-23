@@ -5,6 +5,102 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class NativeTextDispatchProgressTests: XCTestCase {
+    func testQueuedStopAfterAModifierReleasesOnlyThePressedPrefix() async {
+        // Sharing stops run on the main queue. A synchronous receiver check
+        // need not yield to that queue, even when declared async.
+        for (stopAt, global) in [(1, false), (2, false), (0, false), (1, true)] {
+            let lifetime = RequestLifetime()
+            var posted = [Int]()
+            let pair = PairedInput<Int>(post: { posted.append($0) }, canRelease: { true }, settle: {})
+            let cancelled = !global && stopAt != 0
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                let started = lifetime.start {
+                    defer { done.resume() }
+                    if global { lifetime.preserveGlobalInputOnSharingStop() }
+                    do {
+                        try await pair.run {
+                            for key in 1...3 {
+                                try await pair.validateKeyDown(notBefore: nil, check: {})
+                                try pair.press(release: -key) {
+                                    posted.append(key)
+                                    if key == stopAt {
+                                        DispatchQueue.main.async { lifetime.cancelActive(.sharingStopped) }
+                                    }
+                                }
+                            }
+                            try pair.release()
+                        }
+                        XCTAssertFalse(cancelled)
+                    } catch {
+                        XCTAssertTrue(error is CancellationError)
+                        XCTAssertTrue(cancelled)
+                    }
+                }
+                if !started {
+                    XCTFail("request was not admitted")
+                    done.resume()
+                }
+            }
+            let prefix = Array(1...(cancelled ? stopAt : 3))
+            XCTAssertEqual(posted, prefix + prefix.reversed().map { -$0 })
+        }
+    }
+
+    func testReplacementProbesBeforeOneFreshFullBoundaryForEveryKey() throws {
+        var order: [String] = []
+        let validate = NativeReplacementUnit.replacementCheck(
+            sample: { order.append("receiver") }, check: { order.append("scope") }, contract: { order.append("contract") })
+        for _ in 0..<3 { try validate() }
+        XCTAssertEqual(order, Array(repeating: ["receiver", "scope", "contract"], count: 3).flatMap { $0 })
+    }
+
+    func testAChangedScopeStillPrecedesAReceiverFailureAndCancellationStopsBeforeAnyProbe() throws {
+        enum Failure: Error { case receiver, modal }
+        for blocked in [true, false] {
+            var probed = false
+            let validate = NativeReplacementUnit.replacementCheck(
+                sample: { probed = true; throw Failure.receiver }, check: { if probed && blocked { throw Failure.modal } },
+                contract: { XCTFail("stale receiver") })
+            XCTAssertThrowsError(try validate()) { error in
+                XCTAssertEqual(error as? Failure, blocked ? .modal : .receiver)
+            }
+        }
+        try RequestDiagnostics.$deadline.withValue(0) {
+            let validate = NativeReplacementUnit.replacementCheck(
+                sample: { XCTFail("cancelled") }, check: { XCTFail("cancelled") }, contract: { XCTFail("cancelled") })
+            XCTAssertThrowsError(try validate()) { XCTAssertTrue($0 is RequestDeadlineExceeded) }
+        }
+    }
+
+    func testNumericSelectionChecksReceiverAndScopeOnceAfterSelectionDependencies() throws {
+        enum Failure: Error { case moved }
+        for move in [false, true] {
+            var order = [String](), current = true
+            let validate = NativeReplacementUnit.replacementCheck(sample: {
+                order.append("receiver")
+                guard current else { throw Failure.moved }
+            }, check: { order.append("scope") }, contract: { order.append("contract") })
+            let result = Result {
+                try NativeSelectionSetter.set(
+                    AXUIElementCreateApplication(101), attribute: kAXSelectedTextRangeAttribute,
+                    value: "fixture" as CFString, check: validate, onDispatch: { final in
+                        order.append("dependencies")
+                        current = !move
+                        try final()
+                        order.append("dispatch")
+                    }, configure: { _ in order.append("configure"); return .success },
+                    invoke: { _, _, _ in order.append("invoke"); return .success })
+            }
+            if move {
+                XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? Failure, .moved) }
+                XCTAssertEqual(order, ["dependencies", "receiver", "scope"])
+            } else {
+                XCTAssertEqual(try result.get(), .success)
+                XCTAssertEqual(order, ["dependencies", "receiver", "scope", "contract", "configure", "dispatch", "invoke"])
+            }
+        }
+    }
+
     func testValueSetterRechecksTheProviderAfterTheLastSelectionQuery() throws {
         let endpoint = AXUIElementCreateApplication(getpid())
         for changesKind in [false, true] {
@@ -61,7 +157,7 @@ import XCTest
             execution.resourceAccess.register(op, NativeSelectionBasis(access: execution.resourceAccess.objects), "write", "key")
             defer { _ = op.finish() }
             let receipt = NativeExecutionReceipt(target: target, onEffect: {})
-            let boundary = try NativeUnitBoundary.make(command, op: op, resolved: .init(contract: contract, binding: (target, [], "field")),
+            let boundary = try NativeUnitBoundary.make(command, op: op, resolved: .init(contract: contract, binding: .init(wire: target, blocked: [], node: "field")),
                                                    receipt: receipt, access: execution.controlAccess)
             var posts = [String](), endpointChecks = 0
             let pair = PairedInput<String>(post: { posts.append($0) }, canRelease: { true }, settle: {})
@@ -105,7 +201,7 @@ import XCTest
                     try await NativeDispatchPipeline.run({
                         try await pair.run {
                             try await Input.sendTextPairs(text) { scalar, notBefore in
-                                try await InputPacing.validate(notBefore: notBefore, check: {})
+                                try await pair.validateKeyDown(notBefore: notBefore, check: {})
                                 receipt.dispatch = "unknown"
                                 try pair.press("down \(scalar)", release: "up \(scalar)")
                                 receipt.recordAccepted()

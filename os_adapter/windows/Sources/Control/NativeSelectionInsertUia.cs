@@ -10,13 +10,14 @@ namespace ComputerUse.Windows
     internal sealed partial class NativeUiaObjects : INativeSelectionInsertProvider
     {
         public NativeSelectionInsertOffer OfferSelectionInsert(Dictionary<string, object> target, string[] within,
-                                                               Request request)
+                                                               Request request, out bool inheritedWindow)
         {
+            inheritedWindow = false;
             if (target["node"] == null)
                 return null; // Element-only first slice.
             try
             {
-                return new NativeUiaKeyboard(store).SelectionInsertOffer(target, within, request);
+                return new NativeUiaKeyboard(store).SelectionInsertOffer(target, within, request, out inheritedWindow);
             }
             catch (COMException)
             {
@@ -37,11 +38,12 @@ namespace ComputerUse.Windows
     internal sealed partial class NativeUiaKeyboard
     {
         internal NativeSelectionInsertOffer SelectionInsertOffer(Dictionary<string, object> binding, string[] within,
-                                                                 Request request)
+                                                                 Request request, out bool inheritedWindow)
         {
             var state = Read(binding, within, request, true);
             request.Check();
             var target = (Target)state.Native;
+            inheritedWindow = target.Editor == null && target.InheritedWindow;
             if (target.Node == null || target.Editor != null || !state.Ready ||
                 state.TextWritable != true)
                 return null;
@@ -69,7 +71,7 @@ namespace ComputerUse.Windows
             NativeSelectionInsertState ReadSelectionInsert(Request request)
             {
                 owner.ValidateTarget(target, request);
-                NativeRoute(request);
+                NativeRecipient(request);
                 var state = new NativeSelectionInsertState();
                 if (element == null || target.Editor != null || multiline ||
                     target.Node == null && pid != target.Window.Native.Pid)
@@ -121,7 +123,7 @@ namespace ComputerUse.Windows
                 ValidateDispatchReceiver(request);
                 owner.RequireExplicitWithin(target, request);
                 ValidateDispatchFocus(request);
-                NativeRoute(request);
+                NativeRecipient(request);
                 state.Ready = true;
                 return state;
             }
@@ -174,7 +176,7 @@ namespace ComputerUse.Windows
                     throw new Failure(
                         "input_unavailable",
                         "the original native selection editor became read-only, disabled or changed mechanism; no edit sent");
-                NativeRoute(request);
+                NativeRecipient(request);
                 request.Check();
             }
             IDisposable INativeSelectionInsertSequence.CreateBuffer(string text)

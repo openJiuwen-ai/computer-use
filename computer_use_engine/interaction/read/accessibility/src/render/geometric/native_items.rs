@@ -8,11 +8,19 @@ use super::{nested, BlockId, Fields, LayoutContext, NodeId, Slot, Writer};
 
 impl Writer<'_> {
     fn displayed_item_text(&self, id: NodeId, slot: &Slot) -> bool {
+        slot.complete_caption && self.full_item_text(id, slot)
+    }
+
+    pub(super) fn full_item_text(&self, id: NodeId, slot: &Slot) -> bool {
+        slot.protection.is_none() && self.displays_full_text(id, slot)
+    }
+
+    pub(super) fn displays_full_text(&self, id: NodeId, slot: &Slot) -> bool {
         let style = self.style(id);
-        matches!(slot.key.as_str(), "name" | "description")
-            && slot.value.as_str().is_some_and(|text| !text.is_empty())
+        slot.value.as_str().is_some_and(|text| !text.is_empty())
             && !slot.has_preview()
-            && slot.protection.is_none()
+            && self.projection.node(id).and_then(|node| node.field("_partialTextValues"))
+                .and_then(|fields| fields.get(&slot.key)).is_none()
             && !style.note_slots.contains(&slot.key)
             && !style.omit_slots.contains(&slot.key)
             && !self
@@ -45,15 +53,43 @@ impl Writer<'_> {
         let (Some(anchor), Some(member)) = (self.atoms.atoms.get(&owner), self.atoms.atoms.get(&child)) else {
             return;
         };
+        // A target can lose or change its own title while the enclosing
+        // item stays the same. Equal spelling does not transfer that title.
+        // A scroll-into-view report alone does not turn a label into
+        // a control. Use the same command distinction as the compact view.
+        if member.actions_unavailable
+            || !member.actions.is_empty()
+            || super::super::lines::standard_click(node)
+            || self.atoms.focused == Some(child)
+            || node.false_flag("enabled")
+            || ["focused", "focusable", "selected", "selectable", "pressable", "editable"]
+                .iter().any(|key| node.flag(key))
+            || node.seq("actions").iter().any(|action| !super::super::lines::defer_compact_action(action))
+        {
+            return;
+        }
+        // Keep local fields together (in particular the combined Name and
+        // value). A repeated caption on its own still needs a visible owner
+        // and field. Silently dropping it hides a later clear or restore.
+        if member.slots.iter().any(|slot| slot.key == "value") {
+            return;
+        }
         for slot in &member.slots {
-            if self.displayed_item_text(child, slot)
-                && anchor
-                    .slots
-                    .iter()
-                    .any(|candidate| candidate.value == slot.value && self.displayed_item_text(owner, candidate))
-            {
-                self.inline_omissions.entry(child).or_default().push(slot.key.clone());
+            if !self.displayed_item_text(child, slot) {
+                continue;
             }
+            let Some(source) = anchor.slots.iter().find(|candidate| {
+                candidate.value == slot.value && self.displayed_item_text(owner, candidate)
+            }) else { continue };
+            let suffix = self.caption_links.entry(child).or_default();
+            if source.key == slot.key {
+                suffix.push_str(&format!(", same {} as {}", slot.key, anchor.reference));
+            } else {
+                let field = super::super::atoms::capitalize_key(&slot.key);
+                let target = super::super::atoms::capitalize_key(&source.key);
+                suffix.push_str(&format!(", {field}: same text as element {}.{target}", anchor.reference));
+            }
+            self.inline_omissions.entry(child).or_default().push(slot.key.clone());
         }
     }
 }
@@ -164,7 +200,7 @@ mod tests {
             projection: &projection,
             geometry: &Default::default(),
             facts: None,
-            atoms: None,
+            shapes: None,
         };
         let plan = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
         render_geometric(&plan, &projection, &atoms, &WriterOptions::default(), &mut Default::default())
@@ -179,14 +215,14 @@ mod tests {
             {"ref":"2","role":"button","name":"Inbox","actions":[{"kind":"invoke","name":"AXPress"}],"children":[]}]},
           {"ref":"3","role":"button","name":"Archive","children":[]}]}"#;
         let section = without_geometry(capture, 4);
-        assert_eq!(section.text.matches("Inbox").count(), 1, "{}", section.text);
+        assert_eq!(section.text.matches("Inbox").count(), 2, "{}", section.text);
         for id in ["1", "2"] {
             let line = section
                 .text
                 .lines()
                 .find(|line| line.trim_start().starts_with(id))
                 .unwrap();
-            assert!(line.contains("AXPress"), "{line}");
+            assert!(line.contains("Inbox") && line.contains("AXPress"), "{line}");
             let record = section.nodes.iter().find(|node| node.reference == id).unwrap();
             assert!(record.content.contains("Inbox"));
         }

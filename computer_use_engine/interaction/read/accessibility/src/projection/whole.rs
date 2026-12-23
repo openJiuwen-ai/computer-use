@@ -7,38 +7,7 @@ use super::{
     ProjectionError, ProjectionNode, Result, Value,
 };
 
-const DESCRIPTIONS: [(&str, &str); 2] = [
-    ("valueDescription", "Value description"),
-    ("rangeDescription", "Range description"),
-];
-
-fn aliases_length(projection: &Projection, facts: &[FactKey]) -> Result<usize> {
-    let mut values = facts.iter().map(|fact| {
-        projection.display_node(fact.source)?.reference.parse::<usize>()
-            .map_err(|_| ProjectionError::Invalid("display alias must be numeric"))
-    }).collect::<Result<Vec<_>>>()?;
-    values.sort_unstable();
-    values.dedup();
-    let mut index = 0;
-    let mut length = 0;
-    while index < values.len() {
-        let mut end = index + 1;
-        while end < values.len() && values[end - 1].checked_add(1) == Some(values[end]) {
-            end += 1;
-        }
-        if length > 0 {
-            length += 2;
-        }
-        length += values[index].to_string().len();
-        if end - index == 2 {
-            length += 2 + values[end - 1].to_string().len();
-        } else if end - index > 2 {
-            length += 1 + values[end - 1].to_string().len();
-        }
-        index = end;
-    }
-    Ok(length)
-}
+const DESCRIPTIONS: [&str; 2] = ["valueDescription", "rangeDescription"];
 
 fn caption_sources(node: &ProjectionNode) -> Option<(&str, HashSet<FactKey>)> {
     let name = node.field("name")?.as_str()?;
@@ -53,27 +22,30 @@ impl Projection {
         if !self.options.compact || !self.options.share_descriptions || self.options.subtree.is_some() {
             return Ok(());
         }
-        let mut groups: Vec<(NodeId, &str, &str, Vec<FactKey>)> = Vec::new();
+        let mut groups: Vec<(NodeId, &str, Vec<FactKey>)> = Vec::new();
+        let mut index = std::collections::HashMap::new();
         for &id in &self.display_order {
             let node = self.display_node(id)?;
             let scope = self.display_node(node.scope)?;
             if !matches!(rules::role(scope), "window" | "sheet" | "menuBar") {
                 continue;
             }
-            for (attribute, label) in DESCRIPTIONS {
+            for attribute in DESCRIPTIONS {
                 let fact = FactKey { source: id, attribute: attribute.to_owned() };
                 if node.field(attribute).and_then(Value::as_str) != Some("") || !evidence.complete_descriptions.contains(&fact) {
                     continue;
                 }
-                if let Some((_, _, _, facts)) = groups.iter_mut().find(|(id, key, _, _)| *id == node.scope && *key == attribute) {
-                    facts.push(fact);
-                } else {
-                    groups.push((node.scope, attribute, label, vec![fact]));
-                }
+                let position = *index.entry((node.scope, attribute)).or_insert_with(|| {
+                    groups.push((node.scope, attribute, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[position].2.push(fact);
             }
         }
-        for (scope, attribute, label, facts) in groups {
-            if facts.len() < 2 || label.len() + 16 + aliases_length(self, &facts)? >= facts.len() * (label.len() + 4) {
+        for (scope, attribute, facts) in groups {
+            // This decision also affects which passive wrappers can fold.
+            // Number width and gaps must never change those source relations.
+            if facts.len() < 2 {
                 continue;
             }
             let scope_ref = self.display_node(scope)?.reference.clone();
@@ -87,10 +59,10 @@ impl Projection {
                 source.shared_description_destinations.push((attribute.to_owned(), scope));
                 let source_ref = source.reference.clone();
                 self.changes.push(Value::Map(vec![
-                    ("sourceRef".to_owned(), Value::Text(source_ref)),
-                    ("kind".to_owned(), Value::Text("shared-description".to_owned())),
-                    ("targetRef".to_owned(), Value::Text(scope_ref.clone())),
-                    ("field".to_owned(), Value::Text(attribute.to_owned())),
+                    ("sourceRef".to_owned(), Value::text(source_ref)),
+                    ("kind".to_owned(), Value::text("shared-description".to_owned())),
+                    ("targetRef".to_owned(), Value::text(scope_ref.clone())),
+                    ("field".to_owned(), Value::text(attribute.to_owned())),
                 ]));
             }
             self.node_mut(scope)?.shared_descriptions.push(FieldDeclaration {
@@ -135,17 +107,17 @@ impl Projection {
                 (reference, fact.attribute)
             }).collect();
             sources.sort_unstable();
-            let caption = Value::Text(caption.to_owned());
+            let caption = Value::text(caption.to_owned());
             let source_values = sources.into_iter().map(|(reference, attribute)| Value::Map(vec![
-                ("sourceRef".to_owned(), Value::Text(reference)),
-                ("attribute".to_owned(), Value::Text(attribute)),
+                ("sourceRef".to_owned(), Value::text(reference)),
+                ("attribute".to_owned(), Value::text(attribute)),
                 ("value".to_owned(), caption.clone()),
             ])).collect();
             let change = Value::Map(vec![
-                ("sourceRef".to_owned(), Value::Text(row.reference.clone())),
-                ("kind".to_owned(), Value::Text("repeatedDerivedName".to_owned())),
-                ("targetRef".to_owned(), Value::Text(cell.reference.clone())),
-                ("field".to_owned(), Value::Text("name".to_owned())),
+                ("sourceRef".to_owned(), Value::text(row.reference.clone())),
+                ("kind".to_owned(), Value::text("repeatedDerivedName".to_owned())),
+                ("targetRef".to_owned(), Value::text(cell.reference.clone())),
+                ("field".to_owned(), Value::text("name".to_owned())),
                 ("sources".to_owned(), Value::Seq(source_values)),
             ]);
             self.suppress(id, "name")?;
@@ -161,8 +133,8 @@ impl Projection {
             let actions = omitted_actions(node)?;
             if !actions.is_empty() {
                 self.changes.push(Value::Map(vec![
-                    ("sourceRef".to_owned(), Value::Text(node.reference.clone())),
-                    ("kind".to_owned(), Value::Text("actions".to_owned())),
+                    ("sourceRef".to_owned(), Value::text(node.reference.clone())),
+                    ("kind".to_owned(), Value::text("actions".to_owned())),
                     ("actions".to_owned(), Value::Seq(actions)),
                 ]));
             }
@@ -189,9 +161,9 @@ impl Projection {
             }
         }
         for (scope, declaration) in groups {
-            let value = Value::Text(declaration.value.clone());
+            let value = Value::text(declaration.value.clone());
             for fact in &declaration.facts {
-                if !self.elisions.iter().any(|elision| elision.source == fact.source) {
+                if self.elision_index(fact.source).is_none() {
                     return Err(ProjectionError::Invalid("source role has no matching folded scoped field"));
                 }
                 self.node_mut(fact.source)?.provenance.push((
@@ -211,7 +183,7 @@ impl Projection {
             let node = self.display_node(id)?;
             let omitted_app = self.options.app_view && self.options.subtree.is_none() && id == self.root
                 && rules::role(node) == "application";
-            if !visible.contains(&id) && !omitted_app && !self.elisions.iter().any(|elision| elision.source == id) {
+            if !visible.contains(&id) && !omitted_app && self.elision_index(id).is_none() {
                 return Err(ProjectionError::Invalid("projection removed an element without recording its source"));
             }
             if visible.contains(&id) {
@@ -238,7 +210,7 @@ impl Projection {
                 for fact in &group.facts {
                     let source = self.display_node(fact.source)?;
                     if !roles.insert(fact.clone()) || visible.contains(&fact.source) || fact.attribute != group.attribute
-                        || source.scope != id || !self.elisions.iter().any(|elision| elision.source == fact.source)
+                        || source.scope != id || self.elision_index(fact.source).is_none()
                         || field(&source.native_fields, &fact.attribute).and_then(Value::as_str) != Some(group.value.as_str())
                     {
                         return Err(ProjectionError::Invalid("source role must retain an exact folded field"));
@@ -260,9 +232,10 @@ impl Projection {
             let Some(parts) = proof.composition.parts.iter().map(|part| part.value.as_str()).collect::<Option<Vec<_>>>() else {
                 return Err(ProjectionError::Invalid("native caption composition has non-text components"));
             };
-            let composed = parts.join(proof.composition.separator.as_deref().unwrap_or(""));
+            let separator = proof.composition.separator.as_deref().unwrap_or("");
             if !visible.contains(&proof.owner) || owner.scope != proof.scope
-                || owner.field(&proof.display_field).and_then(Value::as_str) != Some(&composed)
+                || !owner.field(&proof.display_field).and_then(Value::as_str)
+                    .is_some_and(|title| super::equals_joined(title, parts, separator))
                 || !display.is_some_and(|value| matches!(
                     value.parts.as_slice(), [part] if part.facts.as_slice() == std::slice::from_ref(&proof.anchor)
                 ))
@@ -274,7 +247,7 @@ impl Projection {
                     return Err(ProjectionError::Invalid("native caption component must retain one exact source"));
                 };
                 let original = self.display_node(fact.source)?;
-                if visible.contains(&fact.source) || !self.folded_into.contains(&(fact.source, proof.owner))
+                if visible.contains(&fact.source) || self.folded_owner(fact.source) != Some(proof.owner)
                     || field(&original.native_fields, &fact.attribute) != Some(&part.value)
                 {
                     return Err(ProjectionError::Invalid("native caption composition lost its source or destination"));
@@ -340,6 +313,7 @@ impl Projection {
 
 fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
     let Some(actions) = node.field("actions").and_then(Value::as_seq) else { return Ok(Vec::new()) };
+    let commands = crate::facts::provider::CommandContext::new(actions);
     let caps = rules::capabilities(node);
     let role = rules::role(node);
     let selectable = rules::truth(node, "selectable");
@@ -351,18 +325,15 @@ fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
             || action.get("target").and_then(Value::as_seq).is_some_and(|path| !path.is_empty()) {
             continue;
         }
-        let invoke = kind == "invoke" && !selectable && if caps.is_some() {
+        let invoke = kind == "invoke" && !selectable && !commands.separate_invoke(action)
+            && if caps.is_some() {
             rules::click_available(node)
         } else {
             rules::ordinary_control(node) || menu_item
         };
         let select = kind == "select" && !selectable && caps.is_none() && menu_item;
-        let show_menu = kind == "show_menu" && !selectable && rules::truth(node, "pressable")
-            && matches!(role, "popUpButton" | "menuButton" | "comboBox")
-            && (caps.is_none() || rules::click_available(node))
-            && !actions.iter().map(rules::action_kind).collect::<Result<Vec<_>>>()?.contains(&"invoke");
         let disclose = matches!(kind, "expand" | "collapse") && rules::truth(node, "expandable") && caps.is_none();
-        if invoke || select || show_menu || disclose {
+        if invoke || select || disclose {
             result.push(action.get("name").expect("validated action name").clone());
         }
     }

@@ -50,14 +50,15 @@ import ApplicationServices
             try op.check()
             return .fields(catalogue)
         case .surfaceBatch(let applications, let profile):
-            return try .fields(NativeSurfaceBatchPipeline.collect(
+            return try await .fields(NativeSurfaceBatchPipeline.collect(
                 request, applications: applications, profile: profile, access: access))
         case .capturedText(let ref, let offset, let length):
             return try .fields(ReadCapturedNativeTextPass.run(
                 request, ref: ref, offset: offset, length: length, access: access))
-        case .surfaces(let application, let profile):
-            return try .fields(CollectNativeSurfacesPass.run(
-                request, application: application, profile: profile, access: access))
+        case .surfaces(let application, let profile, let responseWindow):
+            return try await .fields(CollectNativeSurfacesPass.run(
+                    request, application: application, profile: profile, responseWindow: responseWindow, access: access)
+            )
         case .roots(let application, let applicationContent):
             return try .fields(CollectNativeRootsPass.run(
                 request, application: application, applicationContent: applicationContent, access: access))
@@ -71,7 +72,7 @@ import ApplicationServices
         case .nodes(
             let fields, let nodes, let depth, let childrenPage, let relationPage, let advertisedFields,
             let followRelations, let textContent, let actionDetail, let focusedElement, let shareAttributeCatalogues,
-            let preserveWindowReadRefresh, let settleResultRowsMs):
+            let preserveWindowReadRefresh, let settleResultRowsMs, let observationBase):
             try ValidateNativeNodeProfilePass.run(
                 access: access, fields: fields, followRelations: followRelations, relationPage: relationPage)
             let resultRows: NativeResultRowSettling?
@@ -87,16 +88,42 @@ import ApplicationServices
             } else {
                 resultRows = nil
             }
-            let publication = try await NativeNodeQueryPipeline.collectNodes(
+            var publication = try await NativeNodeQueryPipeline.collectNodes(
                 p["target"], op: op, access: access, shareAttributeCatalogues: shareAttributeCatalogues
             ) { node, observedInputWindows in
-                try await access.objects.nativeFacts(
-                    node, session: access.session, fields: fields, maxNodes: nodes, maxDepth: depth,
-                    childrenPage: childrenPage, relationPage: relationPage, advertisedFields: advertisedFields,
-                    followRelations: followRelations, textContent: textContent, actionDetail: actionDetail,
-                    focusedElement: focusedElement, fullWindowRead: !op.writable && focusedElement,
-                    preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: resultRows,
-                    observedInputWindows: observedInputWindows)
+                let startedAt = ProcessInfo.processInfo.systemUptime
+                let fullWindowRead = !op.writable && focusedElement
+                @MainActor func sample(
+                    _ windows: [AXUIElement: ApplicationElements.InputWindowWitness], refreshing: Bool
+                ) async throws -> NativeCollectedObservation {
+                    try await access.objects.nativeFacts(
+                        node, session: access.session, fields: fields, maxNodes: nodes, maxDepth: depth,
+                        childrenPage: childrenPage, relationPage: relationPage, advertisedFields: advertisedFields,
+                        followRelations: followRelations, textContent: textContent, actionDetail: actionDetail,
+                        focusedElement: focusedElement, fullWindowRead: fullWindowRead && !refreshing,
+                        preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: refreshing ? nil : resultRows,
+                        observedInputWindows: windows)
+                }
+                let first = try await sample(observedInputWindows, refreshing: false)
+                guard fullWindowRead, childrenPage == nil, relationPage == nil, !preserveWindowReadRefresh,
+                    let owner = access.directory.surface(first.surface)?.owner
+                else { return first }
+                let deadline = min(op.deadline, RequestDiagnostics.deadline ?? .infinity,
+                                   RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
+                return try await access.accessibilityActivation.settlePendingWebRead(
+                    first, pid: owner.processIdentifier, startedAt: startedAt, deadline: deadline, check: {
+                        try op.check()
+                        try RequestDiagnostics.checkObservationBudget()
+                    }
+                ) {
+                    guard !owner.isTerminated, try access.scopes.observationTarget(p["target"]).node == node else {
+                        throw DriverError("the original web observation has expired", code: .staleTarget)
+                    }
+                    return try await sample(access.directory.observedInputWindows(of: first.surface), refreshing: true)
+                }
+            }
+            if !op.writable, focusedElement, childrenPage == nil, relationPage == nil {
+                publication.observationBase = observationBase
             }
             return .observation(publication)
         case .inputContext(let within, let actuator, let receiver, let basis, let currentReceiver):

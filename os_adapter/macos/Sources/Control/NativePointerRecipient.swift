@@ -26,6 +26,7 @@ import ApplicationServices
     private enum HostEvidence {
         case unconfirmed, confirmed
         case noClickHit(window: AXUIElement?)
+        case localClickHit(AXUIElement)
         case positioningOnly(element: AXUIElement, pid: pid_t)
         case siblingDocument(element: AXUIElement, pid: pid_t)
 
@@ -81,23 +82,31 @@ import ApplicationServices
         var serviceReads: @MainActor (TimeInterval) -> NativeHostedPointerContent.Reads = { .init(deadline: $0) }
         var hostedContent: @MainActor (AXUIElement, CGPoint, pid_t, TimeInterval) throws -> [NativeHostedPointerContent.Hit] = NativeHostedPointerContent.find
 
-        func coarseHostContent(_ hit: AXUIElement, in window: AXUIElement, host: WindowGeometry.WindowMapping,
-                               at point: CGPoint, scrollViewports: Bool = false) throws -> [NativeHostedPointerContent.Hit] {
+        func coarseHostContent(
+            _ hit: AXUIElement, in window: AXUIElement, host: WindowGeometry.WindowMapping, at point: CGPoint,
+            scrollViewports: Bool = false
+        ) throws -> (contents: [NativeHostedPointerContent.Hit], sampledRole: String?) {
             let until = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.2)
+            let reads = serviceReads(until)
+            let sampledRole: String?
             if !CFEqual(hit, window) {
-                // An ordinary local leaf only needs this optional role read.
-                // Qualification, its parent path and the search share one allowance.
-                let reads = serviceReads(until)
-                guard try reads.read(hit, { role(hit) }) == kAXGroupRole else { return [] }
+                // Qualification, the parent path and the hosted search share one
+                // allowance. Retain this hit's role only in the current query.
+                sampledRole = try reads.read(hit) { role(hit) }
+                guard sampledRole == kAXGroupRole else { return ([], sampledRole) }
                 let inWindow = RequestDiagnostics.$deadline.withValue(until) { belongs(hit, window, host) }
                 try RequestDiagnostics.checkCancellation()
-                guard inWindow else { return [] }
-            }
+                guard inWindow else { return ([], nil) }
+            } else if scrollViewports {
+                sampledRole = try reads.value(hit, kAXRoleAttribute) as? String
+            } else { sampledRole = nil }
             if scrollViewports {
-                return try NativeHostedPointerContent.find(hit, at: point, presenter: host.pid, using: serviceReads(until),
-                                                           scrollViewports: true)
+                guard let sampledRole else { return ([], nil) }
+                let hits = try NativeHostedPointerContent.find(
+                    hit, at: point, presenter: host.pid, using: reads, scrollViewports: true, rootRole: sampledRole)
+                return (hits, sampledRole)
             }
-            return try hostedContent(hit, point, host.pid, until)
+            return (try hostedContent(hit, point, host.pid, until), nil)
         }
 
         var endpoint: @MainActor (AXUIElement) throws -> Endpoint? = NativeEventEndpoint.read
@@ -128,6 +137,8 @@ import ApplicationServices
     private let remote: Remote?
     private var sheetControl: NativeHostedPointerContent.SheetControl?
     private var hostedScrollRoot: AXUIElement?
+    private(set) var forwardedWebArea: (element: AXUIElement, pid: pid_t)?
+    private(set) var localDragHit: AXUIElement?
     private var hostEvidence = HostEvidence.unconfirmed
     private var foregroundDragHostProcess: NativeProcessIdentity?
     var isRemote: Bool { remote != nil }
@@ -643,16 +654,22 @@ import ApplicationServices
                 }
             }
         }
-        func hostRoute(_ reason: String, hit: AXUIElement? = nil) -> Self {
+        func hostRoute(_ reason: String, hit: AXUIElement? = nil, sampledRole: String? = nil) -> Self {
             diagnose([
                 "kind": "pointer_recipient_resolution", "presenterPID": host.pid, "hostWindow": host.id,
                 "recipientPID": host.pid, "eventWindow": host.id, "source": source.rawValue, "resolution": reason
             ])
             var result = local
+            result.localDragHit = hit
             if let capturedPositionPhase, let hit,
-                confirmsCapturedLocalPoint(hit, nativeWindow: nativeWindow, host: host, phase: capturedPositionPhase, using: query)
+                confirmsCapturedLocalPoint(hit, nativeWindow: nativeWindow, host: host, phase: capturedPositionPhase,
+                                           sampledRole: sampledRole, using: query)
             {
                 result.hostEvidence = .confirmed
+            } else if singleLeftClick, capturedPositionPhase == nil, let hit {
+                // Retain identity only. A translated point which later names a
+                // service checks this hit's current role and ancestry below.
+                result.hostEvidence = .localClickHit(hit)
             }
             return result
         }
@@ -674,10 +691,13 @@ import ApplicationServices
             }
             return hostRoute("windowTransportWithUnknownContentProcess")
         }
+        var sampledRole: String?
         if singleLeftClick || capturedWheel, element == nil, actual == host.pid, let nativeWindow {
-            let contents = try query.coarseHostContent(target, in: nativeWindow, host: host, at: point, scrollViewports: capturedWheel)
+            let sample = try query.coarseHostContent(
+                target, in: nativeWindow, host: host, at: point, scrollViewports: capturedWheel)
+            sampledRole = sample.sampledRole
             var selected: Self?
-            for content in contents {
+            for content in sample.contents {
                 try RequestDiagnostics.checkCancellation()
                 guard query.belongs(content.element, nativeWindow, host) else {
                     throw DriverError("hosted content moved outside the original window", code: .inputUnavailable)
@@ -701,7 +721,7 @@ import ApplicationServices
                 return selected
             }
         }
-        guard actual != host.pid else { return hostRoute("hostPointProcess", hit: target) }
+        guard actual != host.pid else { return hostRoute("hostPointProcess", hit: target, sampledRole: sampledRole) }
         // A WebContent process may also be prohibited, while its host owns and
         // forwards NSEvents. Reuse the existing proven hosted-view boundary;
         // process activation policy alone cannot distinguish these routes.
@@ -713,7 +733,8 @@ import ApplicationServices
             // The same-window forwarding proof identifies the host as the
             // recipient even when AX reports a non-control leaf at the point.
             var result = hostRoute("hostedWebForwarding")
-            if capturedPositionPhase != nil { result.hostEvidence = .confirmed }
+            result.forwardedWebArea = (area, actual)
+            if capturedPositionPhase != nil || singleLeftClick { result.hostEvidence = .confirmed }
             return result
         }
         // A positive foreign content PID is not the same as absent AX. Silently
@@ -785,9 +806,10 @@ import ApplicationServices
 
     private static func confirmsCapturedLocalPoint(
         _ hit: AXUIElement, nativeWindow: AXUIElement?, host: WindowGeometry.WindowMapping,
-        phase: CapturedPositionPhase, using query: Queries
+        phase: CapturedPositionPhase, sampledRole: String? = nil, using query: Queries
     ) -> Bool {
-        guard let role = query.role(hit) else { return false }
+        // A failed optional read still has the independent lookup below.
+        guard let role = sampledRole ?? query.role(hit) else { return false }
         let control = [kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXTextFieldRole, kAXTextAreaRole,
                        kAXComboBoxRole, kAXSliderRole, kAXPopUpButtonRole, kAXMenuButtonRole, kAXMenuItemRole, "AXLink"]
             .contains(role)
@@ -940,6 +962,11 @@ import ApplicationServices
                 previous.endpoint.kind == next.endpoint.kind
             else { throw changed() }
         } else if hostEvidence.isConfirmed {
+            throw changed()
+        } else if case .localClickHit(let prior) = hostEvidence, query.actualPID(prior) == host.pid,
+            Self.confirmsCapturedLocalPoint(prior, nativeWindow: nativeWindow, host: host,
+                                            phase: .beforePositioning, using: query)
+        {
             throw changed()
         }
         // A finer hit may establish the exact service before the first input;

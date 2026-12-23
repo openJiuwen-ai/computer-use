@@ -21,7 +21,7 @@ use crate::{
     render::atoms::{ClaimKind, Placement},
 };
 
-fn string(value: &str) -> Value { Value::Text(value.to_owned()) }
+fn string(value: &str) -> Value { Value::text(value.to_owned()) }
 
 fn number<T>(value: T) -> Value
 where
@@ -44,19 +44,54 @@ fn optional_reference(projection: &Projection, id: Option<NodeId>) -> Result<Val
     id.map(|id| reference(projection, id).map(string)).transpose().map(|value| value.unwrap_or(Value::Null))
 }
 
-fn block_key(interface: &GeometricPlan, id: BlockId) -> Result<&str> {
-    interface.block(id).map(|block| block.key.as_str())
-        .ok_or(InvalidPreparedComparison::Evidence("comparison layout block"))
+/// Arena keys belong to the capture that first computed this layout. They
+/// are useful for local indexing only. A comparison spans two publications,
+/// where identifiers must follow the current binding and survive ordinal
+/// changes in another capture. Compute synthetic identities bottom-up once.
+fn published_keys(
+    interface: &GeometricPlan, projection: &Projection, budget: &mut DeliveryBudget<'_>,
+) -> Result<HashMap<BlockId, String>> {
+    let mut keys = HashMap::new();
+    let mut active = HashSet::new();
+    let mut pending: Vec<_> = interface.roots.iter().map(|&id| (id, false)).collect();
+    while let Some((id, exiting)) = pending.pop() {
+        let block = interface.block(id).ok_or(InvalidPreparedComparison::Evidence("comparison layout block"))?;
+        if !exiting {
+            budget.step()?;
+            if !active.insert(id) { return Err(InvalidPreparedComparison::Evidence("cyclic comparison layout")); }
+            pending.push((id, true));
+            pending.extend(block.children.iter().map(|&child| (child, false)));
+            continue;
+        }
+        active.remove(&id);
+        let key = if let Some(owner) = block.primary_ref {
+            format!("element:{}", reference(projection, owner)?)
+        } else if block.layout == "logical-records" {
+            // Each row has its own signature. A neighbouring row changing
+            // membership must not invalidate the entire collection.
+            block.layout.to_owned()
+        } else {
+            let members = block.children.iter().map(|child| keys.get(child).map(String::as_str)
+                .ok_or(InvalidPreparedComparison::Evidence("comparison member key"))).collect::<Result<Vec<_>>>()?;
+            crate::geometric::synthetic_key(block.kind, block.layout, &members)
+        };
+        keys.insert(id, key);
+    }
+    Ok(keys)
 }
 
-fn keys(interface: &GeometricPlan, ids: &[BlockId]) -> Result<Value> {
-    Ok(Value::Seq(ids.iter().map(|id| block_key(interface, *id).map(string)).collect::<Result<_>>()?))
+fn keys(published: &HashMap<BlockId, String>, ids: &[BlockId]) -> Result<Value> {
+    Ok(Value::Seq(ids.iter().map(|id| published.get(id).map(|key| string(key))
+        .ok_or(InvalidPreparedComparison::Evidence("comparison layout key"))).collect::<Result<_>>()?))
 }
 
-fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, orders: &mut LayoutOrders, budget: &mut DeliveryBudget<'_>) -> Result<()> {
+fn block_signatures(
+    root: &CompactRoot, out: &mut HashMap<String, Digest>, orders: &mut LayoutOrders, budget: &mut DeliveryBudget<'_>,
+) -> Result<HashMap<BlockId, String>> {
     enum Visit { Enter(BlockId, Option<NodeId>), Exit(BlockId) }
     let interface = &root.interface;
     let projection = &root.projection;
+    let published = published_keys(interface, projection, budget)?;
     let patterns: HashMap<_, _> = interface.geometric_patterns.iter().map(|pattern| (pattern.owner, pattern)).collect();
     let mut path = Vec::new();
     let mut active = HashSet::new();
@@ -90,12 +125,12 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, order
             string(reference(projection, *id)?), string(role),
         ]))).collect::<Result<_>>()?;
         let mut parts = vec![
-            pair("key", if anchored { Value::Null } else { string(&block.key) }),
+            pair("key", if anchored { Value::Null } else { string(&published[&id]) }),
             pair("kind", string(block.kind)),
             pair("layout", string(block.layout)),
             pair("primary_ref", optional_reference(projection, block.primary_ref)?),
             pair("source_refs", references(projection, &block.source_refs)?),
-            pair("children", if synthetic && !anchored && !logical_records { keys(interface, &block.children)? } else { Value::Seq(Vec::new()) }),
+            pair("children", if synthetic && !anchored && !logical_records { keys(&published, &block.children)? } else { Value::Seq(Vec::new()) }),
             pair("origin", string(block.origin)),
             pair("position", block.position.as_deref().map_or(Value::Null, string)),
             pair("label_ref", optional_reference(projection, block.label_ref)?),
@@ -119,12 +154,12 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, order
             ]);
             if pattern.kind != "logical-cells" {
                 let rows = pattern.rows.iter().map(|row| Ok(Value::Seq(vec![
-                    string(&row.key), optional_reference(projection, row.reference)?, keys(interface, &row.members)?,
+                    optional_reference(projection, row.reference)?, keys(&published, &row.members)?,
                     Value::Seq(row.slots.iter().map(|slot| slot.map_or(Value::Null, number)).collect()),
                 ]))).collect::<Result<_>>()?;
                 parts.extend([
                     pair("pattern_rows", Value::Seq(rows)),
-                    pair("pattern_remaining", keys(interface, &pattern.remaining_keys)?),
+                    pair("pattern_remaining", keys(&published, &pattern.remaining_keys)?),
                 ]);
             }
         }
@@ -137,7 +172,7 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, order
         let owner = block.primary_ref.or(owner);
         pending.extend(block.children.iter().rev().map(|child| Visit::Enter(*child, owner)));
     }
-    Ok(())
+    Ok(published)
 }
 
 fn viewport_table_layouts(
@@ -175,7 +210,7 @@ fn viewport_table_layouts(
 fn collection_fields(root: &CompactRoot, evidence: &mut ComparisonEvidence) -> Result<()> {
     for table in root.collections.tables.values() {
         for detail in &table.detail_fields {
-            evidence.collection_details.entry(detail.reference).or_default().insert(detail.slot.key.clone());
+            evidence.collection_details.entry(detail.reference).or_default().insert(detail.key.to_owned());
         }
         for row in &table.rows {
             if let Some(cell) = &row.represented_cell {
@@ -197,7 +232,20 @@ fn collection_fields(root: &CompactRoot, evidence: &mut ComparisonEvidence) -> R
     Ok(())
 }
 
-fn readable_signatures(root: &CompactRoot, out: &mut HashMap<String, Value>, budget: &mut DeliveryBudget<'_>) -> Result<()> {
+fn readable_signatures(
+    root: &CompactRoot, published: &HashMap<BlockId, String>, out: &mut HashMap<String, Value>,
+    budget: &mut DeliveryBudget<'_>,
+) -> Result<()> {
+    let mut by_source = HashMap::<_, Vec<_>>::new();
+    for (index, (key, heading)) in root.readable.headings.iter().enumerate() {
+        let name = published.get(key).ok_or(InvalidPreparedComparison::Evidence("heading key"))?;
+        for &source in std::iter::once(&heading.reference).chain(&heading.sources) {
+            let entries = by_source.entry(source).or_default();
+            if !entries.last().is_some_and(|(_, previous)| *previous == index) {
+                entries.push((name, index));
+            }
+        }
+    }
     for (id, style) in &root.readable.nodes {
         budget.step()?;
         let projection = &root.projection;
@@ -206,19 +254,21 @@ fn readable_signatures(root: &CompactRoot, out: &mut HashMap<String, Value>, bud
             Value::Seq(style.block_slots.iter().map(|key| string(key)).collect()),
             Value::Seq(style.note_actions.iter().copied().map(number).collect()),
             style.toggle_slot.map_or(Value::Null, string),
-            style.glyph.map_or(Value::Null, string),
+            style.toggle.map_or(Value::Null, |toggle| string(toggle.literal())),
             Value::Bool(style.notes_only),
             references(projection, &style.visual_row)?,
         ]);
-        let headings = root.readable.headings.iter().filter(|(_, heading)| heading.reference == *id || heading.sources.contains(id))
-            .map(|(key, heading)| Ok(Value::Seq(vec![
-                string(block_key(&root.interface, *key)?),
+        let headings = by_source.get(id).into_iter().flatten().map(|&(key, index)| {
+            let heading = &root.readable.headings[index].1;
+            Ok(Value::Seq(vec![
+                string(key),
                 string(reference(projection, heading.reference)?),
                 heading.caption.as_ref().map_or(Value::Null, |slot| Value::Seq(vec![string(&slot.key), slot.value.clone()])),
                 references(projection, &heading.sources)?,
                 heading.shared_index.map_or(Value::Null, number),
                 Value::Bool(heading.transparent),
-            ]))).collect::<Result<_>>()?;
+            ]))
+        }).collect::<Result<_>>()?;
         out.insert(reference(projection, *id)?.to_owned(), Value::Seq(vec![style, Value::Seq(headings)]));
     }
     Ok(())
@@ -281,6 +331,12 @@ fn field_signatures(root: &CompactRoot, out: &mut HashMap<String, Value>, budget
                 MemberMode::ActionSource => "action-source",
                 MemberMode::Composed => "composed",
                 MemberMode::CaptionReference => "caption-reference",
+                MemberMode::DisplayText => "display-text",
+                MemberMode::Decoration => "decoration",
+                MemberMode::RepeatedCaption => "repeated-caption",
+                MemberMode::EmptyOffscreen => "empty-offscreen",
+                MemberMode::Template => "template",
+                MemberMode::ContextTitle => "context-title",
             };
             let slots = member.consumed_slots.iter().map(|slot| string(slot)).collect();
             out.insert(reference(&root.projection, member.source)?.to_owned(), Value::Seq(vec![
@@ -325,10 +381,10 @@ pub(crate) fn prepare_compact_comparison(
         evidence.versions.insert(reference_id.to_owned(), version);
         let Some(root) = projected else { continue };
         let projection = &root.projection;
-        block_signatures(root, &mut evidence.layouts, &mut evidence.layout_orders, budget)?;
+        let published = block_signatures(root, &mut evidence.layouts, &mut evidence.layout_orders, budget)?;
         viewport_table_layouts(projection, &root.collections, &mut evidence)?;
         collection_fields(root, &mut evidence)?;
-        readable_signatures(root, &mut evidence.readable_layouts, budget)?;
+        readable_signatures(root, &published, &mut evidence.readable_layouts, budget)?;
         group_signatures(root, &mut evidence.group_layouts, budget)?;
         field_signatures(root, &mut evidence.field_layouts, budget)?;
         evidence.viewport_notes.insert(reference_id.to_owned(), root.viewport_notes.clone());
@@ -392,7 +448,7 @@ mod tests {
         let prepared = capture.prepare(&aliases, ProjectionOptions {
             compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
         }).unwrap();
-        CompactSnapshot::prepare(prepared, None, 0).unwrap()
+        CompactSnapshot::prepare(prepared, None, 0, None).unwrap()
     }
 
     #[test]
@@ -405,7 +461,7 @@ mod tests {
             let atom = root.atoms.atoms.get_mut(&id).unwrap();
             atom.actions = vec![Action {
                 source: id, reference: atom.reference.clone(), name: "Apply".into(), label: "Apply".into(),
-                toolbar_invoke: false, item_invoke: false, catalogue_index: 0,
+                ambiguous: false, toolbar_invoke: false, item_invoke: false, description_alias: false, catalogue_index: 0,
                 record: Value::Map(vec![
                     ("name".into(), string("Apply")), ("kind".into(), string("custom")),
                     ("available".into(), Value::Bool(available)), ("target".into(), Value::Seq(vec![string(target)])),
@@ -438,7 +494,7 @@ mod tests {
         let before = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
         let CompactBranch::Projected(root) = &mut compact.roots[0] else { panic!("fixture loses projection"); };
         let root_id = root.interface.roots[0];
-        let children = &mut root.interface.block_mut(root_id).unwrap().children;
+        let children = &mut std::sync::Arc::make_mut(&mut root.interface).block_mut(root_id).unwrap().children;
         assert_eq!(children.len(), 2);
         children.swap(0, 1);
         let after = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
@@ -462,12 +518,12 @@ mod tests {
         let mut compact = sibling_fixture();
         let CompactBranch::Projected(root) = &mut compact.roots[0] else { panic!("fixture loses projection"); };
         let record_id = root.interface.block(root.interface.roots[0]).unwrap().children[0];
-        let record = root.interface.block_mut(record_id).unwrap();
+        let record = std::sync::Arc::make_mut(&mut root.interface).block_mut(record_id).unwrap();
         record.layout = "visual-record";
         record.record_entry_ref = record.primary_ref;
         let before = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
         let CompactBranch::Projected(root) = &mut compact.roots[0] else { unreachable!(); };
-        root.interface.block_mut(record_id).unwrap().record_entry_ref = None;
+        std::sync::Arc::make_mut(&mut root.interface).block_mut(record_id).unwrap().record_entry_ref = None;
         let after = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
         let refs = HashMap::from_iter(after.comparison.nodes.iter().map(|node| {
             (node.reference.clone(), format!("native-{}", node.reference))
@@ -519,11 +575,11 @@ mod tests {
         let prepared = capture.prepare(&aliases, ProjectionOptions {
             compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
         }).unwrap();
-        let mut compact = CompactSnapshot::prepare(prepared, None, 0).unwrap();
+        let mut compact = CompactSnapshot::prepare(prepared, None, 0, None).unwrap();
         let root = compact.roots[0].projected().unwrap();
         let geometry = capture.geometry();
         let context = GeometricContext {
-            projection: &root.projection, geometry: &geometry, facts: Some(&capture.snapshot), atoms: None,
+            projection: &root.projection, geometry: &geometry, facts: Some(&capture.snapshot), shapes: None,
         };
         let interface = root.interface.to_value(&context).unwrap();
         let mut from_records = HashMap::new();

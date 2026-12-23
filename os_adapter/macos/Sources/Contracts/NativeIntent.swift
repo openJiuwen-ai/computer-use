@@ -6,11 +6,11 @@ import Foundation
 /// step selects a native contract; it cannot replace the payload or the intent.
 /// Unit-specific parameter validation still runs before any preparation/input.
 struct NativeIntent {
-    static let globalInputKinds = ["click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
     let windowVisibility: Bool
+    let windowCaptureCatalogue: Bool
     let windowCloseControl: Bool
     let windowCloseControlRecovery: Bool
 
@@ -26,17 +26,26 @@ struct NativeIntent {
         let value = try object(raw, keys: Set(["kind", "parameters"] + (hasGlobalInput ? ["globalInput"] : [])))
         kind = try string(value["kind"], label: "intent.kind")
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
-        guard !globalInput || mode == "write" && Self.globalInputKinds.contains(kind)
+        guard !globalInput || mode == "write" && NativeGlobalInputKind(rawValue: kind) != nil
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }
         guard var parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
             (mode == "read" && kind == "read")
                 || (mode == "write"
-                    && [
+                    && (globalInput || [
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
                         "launch", "reopen", "drag_begin", "drag_move", "drag_end"
-                    ].contains(kind)),
-            !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
+                    ].contains(kind))),
+            kind != "showWindow" || globalInput && Set(parameters.keys) == ["window"],
+            !globalInput || NativeGlobalInputKind(rawValue: kind)?.requiresWindowPoint != true || parameters["windowPoint"] is [String: Any],
+            globalInput || !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
+        if let marker = parameters.removeValue(forKey: "windowCaptureCatalogue") {
+            guard kind == "read", try boolean(marker, label: "windowCaptureCatalogue")
+            else { throw DriverError("invalid window capture preparation", code: .invalidRequest) }
+            windowCaptureCatalogue = true
+        } else {
+            windowCaptureCatalogue = false
+        }
         if kind == "read", !parameters.isEmpty {
             guard Set(parameters.keys) == ["windowVisibility"],
                 try boolean(parameters["windowVisibility"], label: "windowVisibility")
@@ -106,11 +115,11 @@ struct NativeBeginRequest {
         guard activityScope == nil || mode == "write" && !globalScope else {
             throw DriverError("application activity requires a directed write", code: .invalidRequest)
         }
-        if intent.windowVisibility {
+        if intent.windowVisibility || intent.windowCaptureCatalogue {
             let target = try NativeTarget(value["target"])
             guard target.instance != nil, target.rootWindow != nil, target.surface != nil,
-                target.node == nil, target.capture == nil
-            else { throw DriverError("visibility preparation requires an exact window read", code: .invalidRequest) }
+                target.capture == nil, !intent.windowCaptureCatalogue || target.node == nil
+            else { throw DriverError("preparation requires an exact window read", code: .invalidRequest) }
         }
         if intent.windowCloseControl {
             let target = try NativeTarget(value["target"])
@@ -120,7 +129,7 @@ struct NativeBeginRequest {
         }
         guard !intent.globalInput || globalScope,
             !globalScope || mode == "write" && intent.globalInput && clickContract == nil
-                && NativeIntent.globalInputKinds.contains(intent.kind)
+                && NativeGlobalInputKind(rawValue: intent.kind) != nil
         else { throw DriverError("global input requires an explicit global scope and primitive intent", code: .invalidRequest) }
     }
 }

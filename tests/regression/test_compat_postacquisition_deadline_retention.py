@@ -70,7 +70,17 @@ def test_expired_numbering_retains_exact_raw_source_without_public_aliases(monke
     assert observed.tree.capture.node_view("search", ["name"]) == {"name": "Search"}
     assert observed.target.root_window == "A" and observed.target.surface == "surface:A"
     assert observed.source_directory is current and observed.directory is current
-    assert observed.image is (image if with_image else None)
+    if with_image:
+        # A deferred directory check annotates the immutable wrapper. It
+        # must preserve the exact capture, pixels and coordinate transform.
+        assert observed.image.image is image.image
+        assert observed.image.coordinates is image.coordinates
+        assert observed.image.observed is image.observed
+        assert observed.image.target == image.target
+        assert observed.image.retained_scope == image.member_scope(current) is not None
+        assert observed.image.rechecked_scope is None and not observed.scope_confirmed
+    else:
+        assert observed.image is None
     assert not observed.snapshots_numbered and not observed.refs
     assert "Search" not in observed.text
     assert any(gap.component == "presentation" for gap in observed.gaps)

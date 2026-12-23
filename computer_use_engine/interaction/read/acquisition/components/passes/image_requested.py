@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 def execute(value: ComponentLease, control: Control) -> bool:
     """Select image collection when the component request includes pixels."""
-    return value.request.include_image
+    return value.wants_image()
 
 
 stage = Pass.define(

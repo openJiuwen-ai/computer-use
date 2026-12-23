@@ -13,9 +13,25 @@ namespace ComputerUse.Windows
 
     internal sealed partial class NativePointer
     {
+        internal INativeForegroundWindow ForegroundWindow { get { return provider as INativeForegroundWindow; } }
+
         internal NativePointerPoint Locate(Dictionary<string, object> target, object pixel, Request r)
         {
             return ((INativeGlobalPointer)provider).Locate(target, pixel, r);
+        }
+
+        internal void PositionCursor(NativePointerPoint point, Request r, List<string> preparation)
+        {
+            var plan = new NativePointerPlan { Points = new[] { point } };
+            provider.RequireIdle(r);
+            plan.Screen = ((INativeGlobalPointer)provider).ScreenFor(plan.Points, r);
+            var move = plan.Move(0);
+            r.Check();
+            if (r.SystemInput.Send("preparation", 1, () => provider.Send(new[] { move })) != 1)
+                throw new Failure("input_unavailable", "system cursor movement failed");
+            r.Effect = true;
+            preparation.Add("move system cursor to requested point");
+            r.Wait(15);
         }
 
         internal object ExecuteGlobal(NativeWriteOperation op, Request r)
@@ -51,11 +67,11 @@ namespace ComputerUse.Windows
                     bool prior = down;
                     foreach (var e in events)
                         if ((e.Flags & plan.Down) != 0) down = true;
-                    int count = provider.Send(events);
+                    int count = r.SystemInput.Send("input", events.Length, () => provider.Send(events));
                     if (count < 0 || count > events.Length)
                         throw new Failure("execution_unknown", "SendInput returned an invalid event count");
                     inFlight = false;
-                    if (kind == "scroll" && count == 0)
+                    if (count == 0)
                     {
                         r.Effect = priorEffect;
                         r.Dispatched = priorRequestInput;
@@ -71,11 +87,12 @@ namespace ComputerUse.Windows
                         throw new Failure(submitted == 0 ? "input_unavailable" : "execution_unknown",
                                           "SendInput accepted only " + count + " of " + events.Length + " events");
                 };
+                if (op.CheckReceiver != null) op.CheckReceiver();
                 op.Indicate(start, kind != "scroll", plan.Count, kind == "drag");
                 if (kind == "scroll")
                 {
                     PrepareWheelPoint(plan, preparation, r, effects: effects);
-                    send(new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) });
+                    foreach (var wheel in plan.WheelEvents()) send(new[] { wheel });
                 }
                 else if (kind == "click")
                     for (int i = 0; i < plan.Count; i++)
@@ -110,11 +127,18 @@ namespace ComputerUse.Windows
                 if (entered)
                     effects.Add(Wire.Obj("stage", "input", "device", "mouse", "transport", "globalHID",
                                          "mechanism", "SendInput", "state", inFlight && submitted == 0 ? "possible"
-                                                    : plan.Kind == "scroll" && submitted == 0 ? "notInvoked" : "invoked"));
+                                                    : submitted == 0 ? "notInvoked" : "invoked"));
                 if (down)
                 {
                     string state = "invoked";
-                    try { if (provider.Send(new[] { new NativePointerEvent(plan.Up) }) != 1) op.Cleanup = "failed"; }
+                    try
+                    {
+                        if (r.SystemInput.Send("cleanup", 1, () => provider.Send(new[] { new NativePointerEvent(plan.Up) })) != 1)
+                        {
+                            op.Cleanup = "failed";
+                            state = "notInvoked";
+                        }
+                    }
                     catch { op.Cleanup = "failed"; state = "possible"; }
                     effects.Add(Wire.Obj("stage", "cleanup", "device", "mouse", "transport", "globalHID",
                                          "mechanism", "SendInput", "state", state));

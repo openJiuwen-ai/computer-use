@@ -488,11 +488,13 @@ def action_for_intent(
         # These are actual UIA pattern methods, not actions inferred from a
         # control type. A selectable item's ordinary click selects it; Invoke
         # may instead open the item. Other actions remain explicitly callable.
-        if not complete:
-            return None
+        # Completeness is about omitted methods, not the meaning of a
+        # published UIA method. Repeated implementations keep that meaning.
         normalized = role_name(platform, role)
         if intent == "openMenu":
-            names = ("ExpandCollapse.Expand",) if normalized in ("comboBox", "menuButton", "menuItem") else ()
+            # Match the negotiated native menu offers. Expanding a tree
+            # branch is a different action. An absent role is not a conflict.
+            names = () if role in ("TreeItem", "ControlType.TreeItem") else ("ExpandCollapse.Expand",)
         elif intent == "click":
             if normalized in ("comboBox", "menuItem"):
                 names = ("ExpandCollapse.Expand", "Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select")
@@ -512,7 +514,7 @@ def action_for_intent(
             return None
         for name in names:
             if name in actions:
-                return name if sum(action == name for action in actions) == 1 else None
+                return name
         return None
     if platform == "linux":
         # AT-SPI names are provider-defined, not positional default-action IDs.
@@ -737,6 +739,20 @@ def composite_editor_owner(role, values, *, platform=None):
     return platform == "linux" or values.get("editable") is not False
 
 
+def _windows_editable_group(raw_role, values):
+    # Some document editors expose only a Group and a writable text
+    # range. Keep their own binding, without inferring full replacement.
+    patterns = values["interfaces"]
+    return (
+        raw_role in ("ControlType.Group", "Group")
+        and values["focusWritable"] is True
+        and values["textReadOnly"] is False
+        and values["readOnly"] is not True
+        and isinstance(patterns, tuple)
+        and "TextPatternIdentifiers.Pattern" in patterns
+    )
+
+
 def input_container(platform: str, node: Mapping[str, Any]) -> bool:
     """Classify the observed target using the established native input contract.
 
@@ -755,6 +771,7 @@ def input_container(platform: str, node: Mapping[str, Any]) -> bool:
     return (
         isinstance(role, str)
         and role_name(platform, role) in LAYOUT_ROLES | {"window"}
+        and not (platform == "windows" and _windows_editable_group(role, control_values(platform, node)))
         and not any(field_value(platform, node, key) is True for key in ("editable", "valueWritable", "textWritable"))
     )
 
@@ -791,6 +808,9 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
             return {key: "unavailable" for key in caps}
     values = control_values(platform, node)
     if values["enabled"] is False:
+        if platform == "windows":
+            # Keep IsEnabled as observation. The directed route can still dispatch.
+            return caps
         return {key: "unavailable" for key in caps}
     raw_role = field_value(platform, node, "role")
     role = UNKNOWN if raw_role is UNKNOWN else role_name(platform, raw_role)
@@ -874,22 +894,24 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
         patterns = values["interfaces"]
         if "nativeKeyboardIntents" in driver_features and values["focusWritable"] is True:
             caps["focus"] = "available"
-        if (
-            "nativeTextInput" in driver_features
-            and values["focusWritable"] is True
-            and editing_evidence(role, values, platform=platform) is True
-        ):
+        editable_group = _windows_editable_group(raw_role, values)
+        writable_focus = "nativeTextInput" in driver_features and values["focusWritable"] is True
+        if writable_focus and (editable_group or editing_evidence(role, values, platform=platform) is True):
             caps["typeText"] = "available"
-            if (
+            selectable_text = (
                 isinstance(patterns, tuple)
                 and "TextPatternIdentifiers.Pattern" in patterns
                 and field_value(platform, node, "textSelection") in ("Single", "Multiple")
-            ):
+            )
+            if selectable_text and (not editable_group or "nativeTextReplacement" in driver_features):
                 caps["replaceText"] = "available"
+        # A provider's edit restrictions apply to its patterns. It cannot
+        # report the outcome of delivering input to the addressed receiver.
+        restricted = "unknown" if "nativeTextInput" in driver_features else "unavailable"
         if values.get("textReadOnly") is True:
-            caps["typeText"] = "unavailable"
+            caps["typeText"] = restricted
         if values["readOnly"] is True:
-            caps["typeText"] = caps["replaceText"] = "unavailable"
+            caps["typeText"] = caps["replaceText"] = restricted
         else:
             supports_value_replacement = (
                 True

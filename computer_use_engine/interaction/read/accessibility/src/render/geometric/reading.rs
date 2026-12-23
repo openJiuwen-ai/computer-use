@@ -267,7 +267,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn reading_constraints(&self) -> Vec<(usize, usize)> {
-        if self.plan.reading_edges.is_empty() {
+        if self.plan.native.reading_edges.is_empty() {
             return Vec::new();
         }
         let hidden = self.reading_hidden();
@@ -280,7 +280,7 @@ impl Writer<'_> {
             .collect();
         let mut edges: Vec<_> = self
             .plan
-            .reading_edges
+            .native.reading_edges
             .iter()
             .filter_map(|(a, b)| Some((*positions.get(a)?, *positions.get(b)?)))
             .collect();
@@ -340,7 +340,7 @@ impl Writer<'_> {
                 if !hidden.contains(&id) {
                     let node = &self.nodes[i];
                     if let Some(cell) = self.flow.grid_cells.get(&id) {
-                        let fragment = format!("C{} {}", cell.column + 1, cell.text);
+                        let fragment = format!("Column {}: {}", cell.column + 1, cell.text);
                         if previous == Some((cell.owner, cell.column, text.len())) {
                             let row = text.last_mut().expect("preceding inline cell");
                             row.push_str(" | ");

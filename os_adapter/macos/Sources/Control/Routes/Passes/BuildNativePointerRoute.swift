@@ -24,6 +24,20 @@ import ApplicationServices
         }
     }
 
+    static func queryGuard(
+        for kind: NativePointerIntent.Kind, operation: NativeOperation,
+        checkTarget: @escaping @MainActor () throws -> Void
+    ) -> @MainActor () throws -> Void {
+        // Wheel queries do not post. Guard the operation first and retain
+        // the full window, modal and recipient checks after readiness and
+        // each event's queries, for both retained elements and image points.
+        guard kind == .scroll else { return checkTarget }
+        return {
+            try operation.check(write: true)
+            try RequestDiagnostics.checkCancellation()
+        }
+    }
+
     static func run(_ context: NativeRouteContext, expected: NativePointerIntent.Kind) throws -> SelectedNativeRoute {
         let contract = context.resolved.contract
         let op = context.operation
@@ -47,9 +61,10 @@ import ApplicationServices
             for: pointer.kind, actuator: contract.actuator, boundary: context.boundary, operation: op)
         let captured =
             try (bound["capture"] is String)
-            ? NativePointerUnit(capture: context.access.captures.input(bound)) : nil
+            ? NativePointerUnit(capture: context.resolved.binding.unit.resolveCapture(context.access.captures.input)) : nil
         let element =
-            try captured == nil ? context.access.units.elementPointerUnit(bound, actuator: contract.actuator) : nil
+            try captured == nil
+            ? context.access.units.elementPointerUnit(context.resolved.binding.unit, actuator: contract.actuator) : nil
         let addressed = try element.map { unit in
             try op.wheelPointHandoff?.apply(to: unit, binding: bound, actuator: contract.actuator) ?? unit
         }
@@ -70,6 +85,7 @@ import ApplicationServices
                 receipt.confirmation = "confirmed"
             }
         }
+        let checkBeforeQuery = queryGuard(for: pointer.kind, operation: op, checkTarget: checkBoundary)
         return .dispatch {
             let willPostPointerPreparation: (String) throws -> Void = { step in
                 try context.boundary.checkSelection()
@@ -80,7 +96,7 @@ import ApplicationServices
                 let deliver: @MainActor () async throws -> Void = {
                     try await captured.deliver(
                         pointer, check: checkBoundary, checkHeldCapturedDrag: context.boundary.checkHeldCapturedDrag,
-                        guardOperation: checkBoundary,
+                        guardOperation: checkBeforeQuery,
                         onDispatch: {
                             if pointer.kind == .drag, !op.inputStarted {
                                 NativeForegroundRestorationScope.current?.willDispatchInput()
@@ -98,16 +114,38 @@ import ApplicationServices
                         onCleanupUnknown: receipt.recordCleanupUnknown, afterInput: true, inputState: {
                             receipt.dispatch == "notDispatched" ? .notDispatched
                                 : receipt.dispatch == "dispatched" ? .completed : .uncertain
-                        }, body: deliver)
+                        }, body: {
+                            if !foreground, let pixel = pointer.start {
+                                try await NativePointerVisibility.deliver(
+                                    .drag(captured, .point(pixel)), sharing: context.access.sharing, operation: op.token,
+                                    receipt: receipt, check: checkBoundary, input: deliver)
+                            } else {
+                                try await deliver()
+                            }
+                        })
+                } else if !foreground, pointer.kind == .scroll, let pixel = pointer.start {
+                    try await NativePointerVisibility.deliver(
+                        .image(captured, pixel: pixel), sharing: context.access.sharing, operation: op.token,
+                        receipt: receipt, check: checkBoundary, input: deliver)
                 } else {
                     try await deliver()
                 }
             } else if let element = addressed {
-                try await element.deliver(
-                    pointer, check: checkBoundary, guardOperation: checkBoundary,
-                    onDispatch: markDispatch, onPosted: receipt.recordAccepted,
-                    onCleanupUnknown: receipt.recordCleanupUnknown,
-                    willPostPointerPreparation: willPostPointerPreparation)
+                @MainActor func deliver() async throws {
+                    try await element.deliver(
+                        pointer, check: checkBoundary,
+                        guardOperation: checkBeforeQuery,
+                        onDispatch: markDispatch, onPosted: receipt.recordAccepted,
+                        onCleanupUnknown: receipt.recordCleanupUnknown,
+                        willPostPointerPreparation: willPostPointerPreparation)
+                }
+                if !foreground, pointer.kind == .scroll, contract.actuator?.relation == "scrollPointer" {
+                    try await NativePointerVisibility.deliver(
+                        .element(element), sharing: context.access.sharing, operation: op.token, receipt: receipt,
+                        check: checkBoundary, input: deliver)
+                } else {
+                    try await deliver()
+                }
             }
             receipt.detail = "\(intentKind) pointer sequence dispatched."
             return false

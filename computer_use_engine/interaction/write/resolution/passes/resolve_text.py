@@ -40,8 +40,6 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         capabilities = getattr(native, "capabilities", ())
         facts = await inspect_target(native, frame, **frame.scope)
 
-        if has_direct_keyboard_route(facts, intent, native.policy, frame.request.history):
-            return replace(frame, facts=facts)
         # Native insertion may address the object and its own known selection
         # directly. Do not require an unrelated keyboard/editor tree for that
         # contract. Candidate filtering preserves paste/key/focus semantics.
@@ -49,6 +47,8 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
             facts, intent, frame.request.history
         ):
             return replace(frame, facts=facts, needs_editing_evidence=True)
+        if has_direct_keyboard_route(facts, intent, native.policy, frame.request.history):
+            return replace(frame, facts=facts)
         focused_routes = set()
         if (
             intent.kind in ("insert", "paste")

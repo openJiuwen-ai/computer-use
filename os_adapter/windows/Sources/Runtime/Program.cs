@@ -12,7 +12,7 @@ namespace ComputerUse.Windows
         static NativeReadStore workerStore;
         static NativeReadBackend workerReader;
         static NativePointerCaptures workerCaptures;
-        static INativeHeldDrag heldDrag;
+        static NativeDragProxy heldDrag;
         static object[] checkpoint = new object[0];
         static object[] capturesCheckpoint = new object[0];
         static NativeRuntime CreateRuntime(string session, bool globalInputAllowed)
@@ -25,17 +25,20 @@ namespace ComputerUse.Windows
             foreach (object raw in capturesCheckpoint)
                 captures.Retain(NativePointerCapture.Restore(raw, session));
             workerCaptures = captures;
-            var pointerProvider = new NativeWindowsPointer(reader.Store, captures, globalInputAllowed);
+            var objects = new NativeUiaObjects(reader.Store, heldDrag.Pair);
+            var pointerProvider = new NativeWindowsPointer(reader.Store, captures, globalInputAllowed, heldDrag.Pair, objects);
             var pointer = new NativePointer(pointerProvider);
-            var clipboard = new NativeWindowsClipboard();
-            var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pointer, allowGlobalInput: globalInputAllowed), clipboard);
+            var clipboard = new NativeWindowsClipboard(heldDrag.Pair);
+            var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pair: heldDrag.Pair), clipboard);
             var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard);
-            var execution = new NativeExecution(new NativeUiaObjects(reader.Store), keyboard, pointer,
+            var execution = new NativeExecution(objects, keyboard, pointer,
                                                 new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard,
                                                 new NativeUiaCurrentReceiver(reader.Store), heldDrag,
                                                 new NativeAppDragEndpoints(reader.Store, pointerProvider));
             return new NativeRuntime(session, reader, execution, new NativeCapture(reader.Store, session, captures),
-                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store), heldDrag);
+                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store), heldDrag,
+                                     target => NativeDesktopEvents.ObserveOwner(reader.Store.RetainedHandle(target)),
+                                     reader.NoteVisualInput);
         }
 
         [MTAThread]
@@ -49,16 +52,24 @@ namespace ComputerUse.Windows
                 return NativeApplicationNames.RunWorker();
             try
             {
-                if (args.Length == 1 && args[0] == "--mcp-activity-banner")
-                    return McpActivityBanner.Run();
-                Native.Initialize();
-                if (args.Contains("--check-permissions") || args.Contains("--request-permissions"))
+                bool owner = args.Length == 2 && args[0] == "--directed-input-owner";
+                bool guard = args.Length == 1 && args[0] == "--directed-input-guard";
+                DirectedInputGuard.ReadEndpoint();
+                // The stable driver needs its own passive capture-end evidence
+                // to recover a held pair after the input owner exits.
+                bool worker = args.Contains("--native-worker");
+                bool permissions = args.Contains("--check-permissions") || args.Contains("--request-permissions");
+                Native.Initialize(worker, !worker && !permissions);
+                if (guard) return DirectedInputGuard.Run();
+                if (owner)
+                    return new DirectedInputHost().Run(Int32.Parse(args[1]));
+                if (permissions)
                 {
                     Console.WriteLine(Wire.Json(NativeInputAccess.Permissions()));
                     return 0;
                 }
 
-                if (args.Contains("--native-worker"))
+                if (worker)
                 {
                     string line = Console.ReadLine();
                     if (line == null)

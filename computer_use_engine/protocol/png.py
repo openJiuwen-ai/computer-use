@@ -10,6 +10,9 @@ import math
 import re
 import struct
 import zlib
+from itertools import chain
+
+from computer_use.protocol.primitives import is_exact_type
 
 
 class PNG(bytearray):
@@ -32,29 +35,48 @@ _DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 
 _CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-def decode_png(value) -> PNG:
-    def fail():
-        raise ValueError("protocol: invalid PNG Base64 or corrupt PNG data")
+def _invalid_png():
+    raise ValueError("protocol: invalid PNG Base64 or corrupt PNG data")
 
+
+def decode_png(value) -> PNG:
     if not isinstance(value, str) or not value or len(value) > 64 * 1024 * 1024:
-        fail()
+        _invalid_png()
     try:
         data = base64.b64decode(value, validate=True)
     except ValueError:
-        fail()
-    if base64.b64encode(data).decode("ascii") != value or data[:8] != _SIGNATURE:
-        fail()
+        _invalid_png()
+    # Strict decoding has consumed the alphabet. Only the last (padded)
+    # group can encode the same bytes in multiple ways. Keep the exact
+    # comparison for str subclasses which may override encode().
+    if is_exact_type(value, str):
+        tail = len(data) % 3
+        if len(value) != 4 * ((len(data) + 2) // 3) or (
+            tail and base64.b64encode(data[-tail:]).decode("ascii") != value[-4:]
+        ):
+            _invalid_png()
+    elif base64.b64encode(data).decode("ascii") != value:
+        _invalid_png()
+    validate_png(data)
+    return PNG(data)
+
+
+def validate_png(encoded: bytes) -> tuple[int, int]:
+    """Validate a PNG snapshot directly, under the same wire byte and pixel bounds."""
+    data = memoryview(encoded)
+    if len(data) > 48 * 1024 * 1024 or data[:8] != _SIGNATURE:
+        _invalid_png()
     offset = 8
     width = height = depth = color = interlace = 0
     ended_value = palette_value = data_ended = False
     chunks = []
     while offset < len(data):
         if offset + 12 > len(data):
-            fail()
+            _invalid_png()
         length = struct.unpack_from(">I", data, offset)[0]
         end = offset + length + 12
         if end > len(data) or ended_value:
-            fail()
+            _invalid_png()
         # Buffer.toString('ascii') masks the high bit in the existing decoder.
         kind = bytes(v & 127 for v in data[slice(offset + 4, offset + 8)]).decode("ascii")
         payload = data[slice(offset + 8, end - 4)]
@@ -62,12 +84,12 @@ def decode_png(value) -> PNG:
             re.fullmatch(r"[A-Za-z]{4}", kind) is None
             or zlib.crc32(data[slice(offset + 4, end - 4)]) != struct.unpack_from(">I", data, end - 4)[0]
         ):
-            fail()
+            _invalid_png()
         if offset == 8 and kind != "IHDR":
-            fail()
+            _invalid_png()
         if kind == "IHDR":
             if offset != 8 or length != 13:
-                fail()
+                _invalid_png()
             width, height = struct.unpack_from(">II", payload)
             depth, color, interlace = payload[8], payload[9], payload[12]
             matches_width = (
@@ -85,7 +107,7 @@ def decode_png(value) -> PNG:
                 else False
             )
             if matches_width:
-                fail()
+                _invalid_png()
         elif kind == "PLTE":
             matches_palette_value = (
                 True
@@ -93,23 +115,23 @@ def decode_png(value) -> PNG:
                 else False
             )
             if matches_palette_value:
-                fail()
+                _invalid_png()
             palette_value = True
         elif kind == "IDAT":
             if data_ended or (color == 3 and not palette_value):
-                fail()
+                _invalid_png()
             chunks.append(payload)
         elif kind == "IEND":
             if length or not chunks:
-                fail()
+                _invalid_png()
             ended_value = True
         elif kind[0] == kind[0].upper():
-            fail()
+            _invalid_png()
         if chunks and kind != "IDAT":
             data_ended = True
         offset = end
     if not ended_value:
-        fail()
+        _invalid_png()
     passes = (
         [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
         if interlace
@@ -121,24 +143,50 @@ def decode_png(value) -> PNG:
         if not w or not h:
             continue
         size = 1 + math.ceil(w * _CHANNELS[color] * depth / 8)
+        rows.append(range(expected, expected + size * h, size))
         expected += size * h
-        rows.append((h, size))
     if expected > 256 * 1024 * 1024:
-        fail()
+        _invalid_png()
     try:
-        inflater = zlib.decompressobj()
-        raw = inflater.decompress(b"".join(chunks), expected + 1)
-        if len(raw) != expected or not inflater.eof:
-            fail()
+        if not _valid_scanlines(chunks, rows, expected):
+            _invalid_png()
     except zlib.error:
-        fail()
+        _invalid_png()
+    return width, height
+
+
+def _valid_scanlines(chunks, rows, expected):
+    # Keep absolute offsets across IDAT and Adam7 boundaries. Limit input too,
+    # since zlib copies unconsumed_tail whenever a block fills the output buffer.
+    packed_limit, raw_limit = 64 * 1024, 256 * 1024
+    blocks = (part[i:i + packed_limit] for part in chunks for i in range(0, len(part), packed_limit))
+    inflater = zlib.decompressobj()
+    starts = chain.from_iterable(rows)
+    row = next(starts)
     offset = 0
-    for count, size in rows:
-        for _ in range(count):
-            if raw[offset] > 4:
-                fail()
-            offset += size
-    return PNG(data)
+    filters_valid = True
+    for packed in blocks:
+        while packed:
+            raw = inflater.decompress(packed, min(raw_limit, expected - offset))
+            end = offset + len(raw)
+            while row < end:
+                if raw[row - offset] > 4:
+                    # Finish inflating to preserve a later zlib error in the exception context.
+                    filters_valid = False
+                row = next(starts, expected)
+            if inflater.eof:
+                return filters_valid and end == expected
+            offset = end
+            packed = inflater.unconsumed_tail
+            if offset == expected:
+                # A split trailer can still contain a checksum failure. Keep the
+                # original one-byte overflow check on the remaining compressed tail.
+                tail = bytearray(packed)
+                for part in blocks:
+                    tail.extend(part)
+                extra = inflater.decompress(tail, 1)
+                return filters_valid and not extra and inflater.eof
+    return False
 
 
 def png_size(png) -> dict[str, int]:

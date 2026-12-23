@@ -75,8 +75,8 @@ def _fit(size, margins, budget):
     return max(1, int(width * scale)), max(1, int(height * scale))
 
 
-def prepare_pixels(png, *, budget=None):
-    """Fit content once, then draw rulers in the final pixel space of known screenshots."""
+def screenshot_coordinates(png, *, budget=None):
+    """Fit the content and its margins before drawing any visual references."""
     size = png_size(png)
     source = size["width"], size["height"]
     margins = MARGINS if is_coordinate_screenshot(png) else (0, 0)
@@ -88,7 +88,12 @@ def prepare_pixels(png, *, budget=None):
     else:
         fitted = source
     canvas = fitted[0] + margins[0], fitted[1] + margins[1]
-    coordinates = ImageCoordinates(source, canvas, margins)
+    return ImageCoordinates(source, canvas, margins)
+
+
+def prepare_pixels(png, *, budget=None):
+    """Fit content once, then draw rulers in the final pixel space of known screenshots."""
+    coordinates = screenshot_coordinates(png, budget=budget)
     return render_screenshot(png, coordinates), coordinates
 
 

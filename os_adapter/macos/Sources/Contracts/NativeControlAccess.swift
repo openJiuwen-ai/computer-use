@@ -16,6 +16,8 @@ import ApplicationServices
     let drags: NativeDragSession
     let recordEffect: () -> Void
     var windowReads: NativeChromiumWindowRead? = nil
+    var observeField: NativeAppObserver.ObserveField?
+    var waitAfterLatestChange: (@MainActor (NSRunningApplication, NativeAppObserver.Stamp, Int) async -> [String])?
 
     func settlePendingWebPress(
         _ target: [String: Any], action: String, check: @MainActor () throws -> Void

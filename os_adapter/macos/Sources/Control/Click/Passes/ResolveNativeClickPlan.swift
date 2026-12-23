@@ -101,7 +101,8 @@ import ApplicationServices
                     throw DriverError("captured point requirement needs window-directed delivery", code: .invalidRequest)
                 }
                 var unit = NativePointerUnit(
-                    capture: try access.captures.input(command.target), pointerRequirement: offer.pointerRequirement)
+                    capture: try resolved.binding.unit.resolveCapture(access.captures.input),
+                    pointerRequirement: offer.pointerRequirement)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 try unit.validateParameters(request)
                 target = .captured(unit)
@@ -109,7 +110,7 @@ import ApplicationServices
                 guard offer.permitsElementPointer(hasActuator: contract.actuator != nil) else {
                     throw DriverError("original element point requirement needs its window-directed route", code: .invalidRequest)
                 }
-                var unit = try access.units.elementPointerUnit(command.target, actuator: contract.actuator)
+                var unit = try access.units.elementPointerUnit(resolved.binding.unit, actuator: contract.actuator)
                     .requiring(
                         offer.pointerRequirement, foregroundGeometry: offer.requiresForegroundGeometry,
                         exactElementHit: offer.requiresExactElementHit)
@@ -118,6 +119,7 @@ import ApplicationServices
                 if offer.clippedLeaf != nil || continuesReveal { unit = unit.requiringRevealedControlHit() }
                 unit.requiresPassiveCellMember = offer.requiresPassiveCellMember
                 unit.textGroupPoint = offer.textGroupPoint
+                unit.comboList = offer.comboList
                 unit.interiorCandidate = offer.interiorCandidate
                 unit.exposedButtonCandidate = offer.exposedButtonCandidate
                 if let original = offer.qtComboChoice {
@@ -138,10 +140,11 @@ import ApplicationServices
         if offer.actionRequirement == .windowCloseButton || offer == .presentedPopupPress { return plan }
         if case .action(let node, let name, _) = target, name == kAXPressAction || name == kAXShowMenuAction {
             let facts = try access.objects.nativeActionFacts(node).resolvingDocument {
-                try access.scopes.fixedInputWindow(command.target)
+                try access.scopes.fixedInputWindow(resolved.binding.unit)
             }
             plan.qtPopupOpener = facts.qtPopupOpener.flatMap { $0.applies(action: name) ? $0 : nil }
             if name == kAXPressAction {
+                plan.buttonMenu = facts.buttonMenu
                 let documentScope = NativeActionDocumentContexts.Scope(
                     node: node, surface: try string(resolved.binding.wire["surface"], label: "surface"),
                     within: contract.within, actuator: contract.actuator, receiver: contract.receiver)
@@ -158,6 +161,8 @@ import ApplicationServices
                 || plan.qtPopupOpener != nil
             {
                 plan.actionContext = try access.units.actionContextUnit(command.target, action: name)
+            } else if name == kAXPressAction, let dialog = facts.dialogContext {
+                plan.actionContext = dialog
             }
         }
         return plan

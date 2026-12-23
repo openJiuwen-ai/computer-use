@@ -12,6 +12,7 @@ import CoreGraphics
         state: state, session: session, cancelActive: { [weak self] in self?.requests.cancelActive() },
         cancelForSharingStop: { [weak self] in self?.requests.cancelActive(.sharingStopped) })
     private let ledger = RequestLedger()
+    private let observationDelta = NativeObservationDelta()
     private var activeID: Int64?
     private let requests = RequestLifetime()
     private let state: NativeDesktopState
@@ -37,6 +38,10 @@ import CoreGraphics
             "accessibility": AXIsProcessTrusted(), "screenCapture": CGPreflightScreenCaptureAccess(),
             "input": CGPreflightPostEventAccess(), "executable": Bundle.main.executablePath ?? CommandLine.arguments[0]
         ]
+    }
+
+    nonisolated func inputClosed() {
+        requests.inputClosed { self.shutdown(code: 0) }
     }
 
     func shutdown(code: Int32) {
@@ -77,7 +82,8 @@ import CoreGraphics
     private func reply(_ id: Int64, observation: NativeObservationEncoding.Publication) {
         do {
             let line = NativeMetrics.measureDiagnostic(.observationLineEncoding) {
-                NativeObservationLine.encode(observation, id: id, session: session, version: wireVersion)
+                NativeObservationLine.encode(
+                    observation, id: id, session: session, version: wireVersion, delta: observationDelta)
             }
             if let line {
                 try send(id, line, remember: true)
@@ -159,27 +165,29 @@ import CoreGraphics
                         "result": [
                             "platform": "macos", "globalInputAllowed": globalInputAllowed, "maxTimeoutMs": 120_000,
                             "capabilities": [
-                                "nativeWindowPreviewV1",
+                                "nativeWindowPreviewV1", "nativeFrameStreamV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
-                                "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
-                                "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
+                                "nativeInputActivityV1", "nativeCancelledExecuteReply", "nativeBoundContracts", "nativeUnitReadinessV2",
+                                "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath", "nativeRunningApplicationHint",
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
+                                "nativeWindowCaptureCatalogueV1",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
-                                "nativeVisualText",
+                                "nativeVisualText", "nativeVisualTextConfidence",
+                                "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
-                                "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
-                                "nativeGlobalInput:key", "nativeGlobalInput:insert", "nativeGlobalInput:paste",
-                                "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
+                                "nativeForegroundInputV1", "nativeObservationPreparation",
                                 "nativeHeldDragStateV1",
                                 "nativeAppHeldDragV1", "nativeAppInput:drag_begin", "nativeAppInput:drag_move", "nativeAppInput:drag_end",
-                                "nativeWindowReadVisibility", "nativeBackgroundApplicationReopen",
+                                "nativeWindowReadVisibility", "nativeElementReadVisibility",
+                                "nativeWindowKeyProviderV1", "nativeRetainedInputScopeV1", "nativeResponseCatalogueV1",
+                                "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
-                                "nativeResultRowSettling",
+                                "nativeResultRowSettling", "nativeObservationDeltaV1",
                                 "nativeRelations", "nativeNodePages", "nativeNodeDepthBudget", "nativeRelationPages",
                                 "nativeOptionalObservationBudgetV1",
                                 "nativeCapturedText", "nativeParameterizedText", "nativeRawNodeMetadata",
@@ -194,7 +202,8 @@ import CoreGraphics
                                 "nativeControlParts", "nativeTableFacts", "nativeBusyFacts", "nativeVirtualFocus",
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
-                            ] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
+                            ] + NativeGlobalInputKind.capabilities
+                                + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
                         ]
                     ])
                 return
@@ -316,7 +325,7 @@ import CoreGraphics
             {
                 status = "error"
             }
-            if !requests.stopping {
+            if requests.canReply(to: method) {
                 switch result {
                 case .fields(let fields): reply(id, ["result": fields], remember: true)
                 case .observation(let observation): reply(id, observation: observation)
@@ -325,9 +334,7 @@ import CoreGraphics
 
         } catch {
             status = "error"
-            // The connection may already be closed. Cleanup in the operation
-            // must finish without writing another response or restarting work.
-            guard !requests.stopping else { return }
+            guard requests.canReply(to: method) else { return }
             // Keep facts and recovery separate on the wire. Application labels
             // may contain arbitrary prose, including "Effect:" and "Next:".
             let projected = Self.requestFailure(

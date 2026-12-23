@@ -68,9 +68,16 @@ import ApplicationServices
                 }
                 @MainActor func observeBeforeInput() {
                     if let scope = NativeForegroundRestorationScope.current {
+                        let input: NativeForegroundRestorationScope.DirectedInput
+                        if let context = plan.actionContext as? NativeApplicationContextUnit,
+                           case .dialog = context.use, let window = context.commandWindow {
+                            input = .dialogPress(window)
+                        } else {
+                            input = .click(window: preparation?.pointer.window.id)
+                        }
                         scope.willDispatchInput(preparedServicePID: presentationService?.pid,
-                                                observeDirectedClick: plan.offer.delivery == .windowDirected)
-                        if plan.offer.delivery == .windowDirected { operation.clickForegroundScope = scope }
+                                                directed: plan.command.foreground ? nil : input)
+                        if !plan.command.foreground { operation.clickForegroundScope = scope }
                     }
                     if presentationService == nil, NativeForegroundRestorationScope.current?.shouldInspectBackgroundResult == true {
                         switch plan.target {
@@ -123,10 +130,10 @@ import ApplicationServices
                     try await NativeClickEvidence.$pointerTransport.withValue(evidence) {
                         try await DispatchNativeClickPass.run(
                             plan, boundary: boundary, receipt: receipt, evidence: evidence, objects: access.objects,
-                            resolveWindow: { try access.scopes.fixedInputWindow(command.target) },
+                            resolveWindow: { try access.scopes.fixedInputWindow(.live(command.target)) },
                             preparation: preparation,
                             clickRead: (command.target["surface"] as? String).flatMap { scope in
-                                access.windowReads.map { (scope, $0) }
+                                access.windowReads.map { .init(scope: scope, updates: $0, operation: operation) }
                             },
                             retainedWindowReadInput: access.scopes.retainedWindowReadInput,
                             resolveCapture: { try access.captures.input(command.target) })

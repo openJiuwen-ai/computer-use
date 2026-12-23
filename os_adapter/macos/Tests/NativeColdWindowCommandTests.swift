@@ -59,6 +59,33 @@ import XCTest
         }) { XCTAssertTrue($0 is RequestDeadlineExceeded) }
     }
 
+    func testHandbackDoesNotReplayAnActivityPostButCanRecoverAWindowSelection() async throws {
+        let target = BackgroundTarget(.current)
+        let window = WindowGeometry.WindowMapping(
+            id: 91, pid: target.application.processIdentifier, frame: .zero, title: nil, width: 0, height: 0)
+        let request = NativeFocusRequest(target: target, window: window, element: nil, needsKeyWindow: true,
+            check: {}, onPreparation: { _ in }, onCleanupUnknown: {})
+        for firstPost in [true, false] {
+            var returned = false, attempts = 0, posts = 0
+            let stages = NativeFocusStages(begin: { _ in }, applicationContext: { request in
+                attempts += 1
+                if firstPost || returned {
+                    posts += 1
+                    request.onNativePreparation(.init(kind: .focusNotification, phase: .returned,
+                                                        detail: "local activity", window: nil))
+                }
+            }, sample: { _ in
+                .init(foreground: false, reportedActive: !returned, focusedWindow: firstPost ? 91 : 92, prepared: false)
+            }, notify: { _ in XCTFail() }, selectWindow: { _ in XCTAssertFalse(firstPost) },
+               settle: { _ in }, confirm: { _ in XCTAssertTrue(returned) },
+               finishPreparation: { _ in returned = true; return true })
+            let result = try await NativeFocusPipeline.run(request, observeOutcome: false, stages: stages)
+            XCTAssertEqual(posts, 1)
+            XCTAssertEqual(attempts, firstPost ? 1 : 2)
+            XCTAssertEqual(result.final.reportedActive, false)
+        }
+    }
+
     func testPreparedDocumentDoesNotSendProcessActivationWhileApplicationStillReportsInactive() async throws {
         let target = BackgroundTarget(.current)
         let window = WindowGeometry.WindowMapping(

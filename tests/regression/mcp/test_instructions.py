@@ -90,6 +90,15 @@ def test_documented_visual_types_match_the_public_interface():
     assert visual_shapes(reference) == visual_shapes(public)
 
 
+def test_native_press_and_window_order_are_distinct_from_click_delivery():
+    # A compact button can omit its native press. The full catalogue is still
+    # available from the captured element without another live read.
+    action_help = DESCRIPTION.split("def open_menu(", 1)[1].split("def perform_action(", 1)[0]
+    assert "read_details" in action_help
+    assert "AXPress" in action_help and "click" in action_help
+    assert re.search(r"raise a window.*active app", " ".join(DESCRIPTION.split()))
+
+
 def test_mcp_tool_list_delivers_the_api_reference():
     server = ComputerUseServer()
     handler = server.server.request_handlers[types.ListToolsRequest]
@@ -116,7 +125,8 @@ def test_named_window_example_reads_only_the_identified_window(count, stops):
     computer.list_windows.assert_called_once_with(app_name="Editor")
     if count == 1 and not stops:
         computer.app.assert_called_once_with(3)
-        computer.app.return_value.read.assert_called_once_with(window=7, view="tree", full=True)
+        # The first read is full. Let later reads of this target use the delivered baseline.
+        computer.app.return_value.read.assert_called_once_with(window=7, view="tree")
     else:
         computer.app.assert_not_called()
 

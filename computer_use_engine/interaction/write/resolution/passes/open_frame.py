@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 def open_frame(request: ResolutionInput, _: object) -> ResolutionFrame:
     """Start a resolution frame with the retained ancestor constraints."""
     within = request.memory.within
+    if request.minimum:
+        return ResolutionFrame(request, {"minimum": True, "within": within or request.bound.spec.within})
     return ResolutionFrame(request, {"within": within} if within else {})
 
 

@@ -4,7 +4,7 @@
 
 use super::{
     role,
-    structure::{child_relations, confirmed_children},
+    structure::confirmed_children,
     GeometricContext, GeometricPlan, GeometryError, NodeId, Result,
 };
 
@@ -22,10 +22,11 @@ pub(super) fn plan_record_members(plan: &mut GeometricPlan, context: &GeometricC
         .filter(|block| block.layout == "record-blocks")
         .flat_map(|block| block.children.iter().copied())
         .collect();
-    let relation_index = child_relations(&plan.relations);
+    let native = std::sync::Arc::clone(&plan.native);
+    let relation_index = &native.children;
     // Native row membership can be confirmed locally even when additional
     // columns or auxiliary children preclude a whole-table presentation.
-    if let Some(atoms) = context.atoms {
+    if let Some(atoms) = context.shapes {
         let chain_edge = |key, left_role, right_roles: &[&str]| {
             let block = plan.block(key)?;
             let id = block.primary_ref?;
@@ -37,7 +38,7 @@ pub(super) fn plan_record_members(plan: &mut GeometricPlan, context: &GeometricC
                 && node.children == [target] && child_node.parent == Some(id)
                 && right_roles.contains(&role(child_node)) && !atoms.get(&id)?.partial
                 && !atoms.get(&target)?.partial && plan.same_scope(&[id, target], context)
-                && confirmed_children(&plan.relations, &relation_index, id, &[target])).then_some(*child)
+                && confirmed_children(&plan.native.relations, relation_index, id, &[target])).then_some(*child)
         };
         let chains: Vec<_> = plan.active_ids().filter_map(|row| {
             let cell = chain_edge(row, "row", &["cell"])?;
@@ -91,7 +92,7 @@ pub(super) fn plan_record_members(plan: &mut GeometricPlan, context: &GeometricC
                 .projection
                 .node(target)
                 .is_none_or(|node| node.parent != Some(id))
-            || !confirmed_children(&plan.relations, &relation_index, id, &[target])
+            || !confirmed_children(&plan.native.relations, relation_index, id, &[target])
             || !plan.same_scope(&[id, target], context)
         {
             continue;

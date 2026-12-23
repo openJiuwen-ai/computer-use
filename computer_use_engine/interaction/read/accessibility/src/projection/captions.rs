@@ -32,7 +32,7 @@ struct Candidate<'a> {
     owner: &'a ProjectionNode,
     evidence: &'a CompressionEvidence,
     visible: &'a HashSet<NodeId>,
-    referenced: &'a HashSet<String>,
+    referenced: &'a HashSet<NodeId>,
     visited: HashSet<NodeId>,
     parts: Vec<ValuePart>,
 }
@@ -64,7 +64,7 @@ impl Candidate<'_> {
                     || !rules::same_blocking(node, self.owner) || !self.evidence.complete_text.contains(&fact)
                     || !complete_text(&source.value)
                     || INDEPENDENT_CAPTION_FIELDS.iter().any(|key| rules::truth(node, key))
-                    || self.referenced.contains(&node.reference)
+                    || self.referenced.contains(&node.id)
                     || rules::independent_actions(node)?
                     || source.reported_windows.iter().any(|(member, target)| {
                         (*member == id || source.ancestors[..=through_owner].contains(member)) && *target != Some(self.owner.scope)
@@ -98,7 +98,7 @@ impl Candidate<'_> {
                 {
                     return Ok(false);
                 }
-                self.parts.push(ValuePart { value: Value::Text(source.value.clone()), facts: vec![fact] });
+                self.parts.push(ValuePart { value: Value::text(source.value.clone()), facts: vec![fact] });
                 continue;
             }
             if role == Some("image") {
@@ -123,7 +123,7 @@ impl Candidate<'_> {
 
 impl Projection {
     fn caption_equivalence(
-        &self, owner: &ProjectionNode, evidence: &CompressionEvidence, visible: &HashSet<NodeId>, referenced: &HashSet<String>,
+        &self, owner: &ProjectionNode, evidence: &CompressionEvidence, visible: &HashSet<NodeId>, referenced: &HashSet<NodeId>,
     ) -> Result<Option<CaptionEquivalence>> {
         let role = rules::role(owner);
         if !matches!(role, "link" | "button")
@@ -159,9 +159,8 @@ impl Projection {
                 return Ok(None);
             }
         }
-        if candidate.parts.len() < 2 || candidate.parts.iter()
-            .map(|part| part.value.as_str().expect("complete caption part")).collect::<Vec<_>>().join(" ") != caption
-        {
+        let values = candidate.parts.iter().map(|part| part.value.as_str().expect("complete caption part"));
+        if candidate.parts.len() < 2 || !super::equals_joined(caption, values, " ") {
             return Ok(None);
         }
         Ok(Some(CaptionEquivalence {
@@ -184,7 +183,7 @@ impl Projection {
             pending.extend_from_slice(&self.display_node(id)?.children);
         }
         let mut visible: HashSet<_> = order.iter().copied().collect();
-        let referenced: HashSet<_> = self.targets.iter().flat_map(|(_, refs)| refs.iter().cloned()).collect();
+        let referenced: HashSet<_> = self.sources.labels.by_target.keys().copied().collect();
         for id in order {
             let owner = self.display_node(id)?;
             let Some(proof) = self.caption_equivalence(owner, evidence, &visible, &referenced)? else { continue };
@@ -197,26 +196,26 @@ impl Projection {
                 let fact = &part.facts[0];
                 let source = self.display_node(fact.source)?;
                 Ok(Value::Map(vec![
-                    ("sourceRef".to_owned(), Value::Text(source.reference.clone())),
-                    ("attribute".to_owned(), Value::Text(fact.attribute.clone())),
+                    ("sourceRef".to_owned(), Value::text(source.reference.clone())),
+                    ("attribute".to_owned(), Value::text(fact.attribute.clone())),
                     ("value".to_owned(), part.value.clone()),
-                    ("detailField".to_owned(), Value::Text("control_value.value".to_owned())),
+                    ("detailField".to_owned(), Value::text("control_value.value".to_owned())),
                 ]))
             }).collect::<Result<Vec<_>>>()?;
             let caption = owner.field(&proof.display_field).cloned()
                 .ok_or(ProjectionError::Invalid("caption anchor disappeared"))?;
-            let reference = Value::Text(owner.reference.clone());
+            let reference = Value::text(owner.reference.clone());
             let event = Value::Map(vec![
                 ("sourceRef".to_owned(), reference.clone()),
-                ("kind".to_owned(), Value::Text("native-caption-components".to_owned())),
-                ("scope".to_owned(), Value::Text(self.display_node(proof.scope)?.reference.clone())),
-                ("field".to_owned(), Value::Text(proof.display_field.clone())),
+                ("kind".to_owned(), Value::text("native-caption-components".to_owned())),
+                ("scope".to_owned(), Value::text(self.display_node(proof.scope)?.reference.clone())),
+                ("field".to_owned(), Value::text(proof.display_field.clone())),
                 ("anchor".to_owned(), Value::Map(vec![
                     ("sourceRef".to_owned(), reference),
-                    ("attribute".to_owned(), Value::Text(proof.anchor.attribute.clone())),
+                    ("attribute".to_owned(), Value::text(proof.anchor.attribute.clone())),
                     ("value".to_owned(), caption),
                 ])),
-                ("separator".to_owned(), Value::Text(" ".to_owned())),
+                ("separator".to_owned(), Value::text(" ".to_owned())),
                 ("components".to_owned(), Value::Seq(components)),
             ]);
             for source in refs {

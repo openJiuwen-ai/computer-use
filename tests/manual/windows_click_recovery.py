@@ -3,6 +3,8 @@
 """Exercise element and captured clicks on an isolated Windows desktop fixture."""
 
 import argparse
+import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import struct
@@ -27,9 +29,14 @@ def run(output, case):
     title = "Click recovery " + uuid.uuid4().hex
     process = subprocess.Popen([program, output, title])
     evidence = {}
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.SetProcessDpiAwarenessContext(wt.HANDLE(-4))
+    user.GetForegroundWindow.restype = wt.HWND
+    original = wt.POINT()
+    assert user.GetCursorPos(ctypes.byref(original))
     try:
         read_state(output, lambda state: state["checks"] == 0, timeout=15)
-        with Computer(allow_global_input=case in ("minimized", "resized")) as computer:
+        with Computer() as computer:
             app = computer.app(program.stem)
             ref = published_window(str(app.read().text), title)
             if case == "smoke":
@@ -54,7 +61,7 @@ def run(output, case):
                 (output / "minimize").touch()
                 evidence["before"] = read_state(output, lambda state: state["minimized"])
                 try:
-                    result = app.click(at=point, force_pointer=True)
+                    result = computer.click(target=point)
                 except ComputerUseError as error:
                     evidence["failure"] = {"code": error.code, "effect": error.effect, "detail": error.detail}
                     if case != "resized" or error.code != "snapshot_expired":
@@ -71,6 +78,16 @@ def run(output, case):
             evidence["status"] = result.status
             state = read_state(output, lambda state: state["checks"] == 1)
             assert state["coverInputs"] == 0 and not state["minimized"]
+            assert result.impact["global_input_allowed"]
+            attempt = result.impact["attempts"][-1]
+            moved = attempt["actual"]["desktop_changes"]["global_input"]
+            assert moved == ("yes" if case == "minimized" else "no")
+            current = wt.POINT()
+            assert user.GetCursorPos(ctypes.byref(current))
+            if case == "covered":
+                assert (current.x, current.y) == (original.x, original.y)
+            elif user.GetForegroundWindow() == state["hwnd"] and [current.x, current.y] == state["clickPosition"]:
+                assert user.SetCursorPos(original.x, original.y)
     finally:
         evidence["actual"] = read_state(output, lambda _: True)
         (output / "result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

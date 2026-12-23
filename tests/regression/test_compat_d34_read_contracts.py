@@ -51,7 +51,7 @@ class UI(SimpleNamespace):
         return self._instance.window_contexts[WindowIdentity(fixed.root_window, fixed.surface, fixed.instance)].input
 
     @property
-    def _lookup_context(self):
+    def lookup_context(self):
         fixed = self._window_identity
         return self._instance.window_contexts[WindowIdentity(fixed.root_window, fixed.surface, fixed.instance)].lookup
 
@@ -256,7 +256,8 @@ def test_window_reads_and_related_diffs_publish_the_confirmed_ax_focus(monkeypat
 
 
 @pytest.mark.parametrize("focused", ["Sheet", "Other", None])
-def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, native_read):
+@pytest.mark.parametrize("keystroke", ["Tab", "super+shift+g"])
+def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, native_read, keystroke):
     from computer_use.interaction.read.model import AppObservation
     from computer_use.interaction.read.presentation.document import DisplayDocument
     from computer_use.pipeline.core import Control
@@ -290,7 +291,7 @@ def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, n
         assert state.refs[tree.aliases[target.node]]["window_identity"] == WindowIdentity.of(sheet)
         assert state.input_context is None
         observation_delivered(result)
-        key = controller.interfaces.keyboard(app, "press_key", {"key": "super+shift+g"}, Control())
+        key = controller.interfaces.keyboard(app, "press_key", {"key": keystroke}, Control())
         if focused == "Sheet":
             asyncio.run(key)
             assert state.input_context == WindowIdentity.of(sheet)
@@ -554,8 +555,8 @@ def test_related_window_lookup_resets_menu_mode_and_excludes_unrelated_menus():
         controller.state(owner).menu_window_identity = WindowIdentity.of(state.members[key])
     app._menu_only, app._lookup_scopes = False, (menu_a, menu_b)
     publish(controller, app, "A after menu dismissed", directory=current, context_owner=weakref.ref(fixed))
-    assert not fixed._lookup_context.menu_only
-    assert fixed._lookup_context.menus == (menu_a,)
+    assert not fixed.lookup_context.menu_only
+    assert fixed.lookup_context.menus == (menu_a,)
     assert state.lookup_context.menus == (menu_a, menu_b)
 
 

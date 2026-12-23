@@ -19,6 +19,15 @@ import ApplicationServices
                 receipt.cleanup == "complete", op.cleanup == "complete"
             else { return }
         }
+        if kind == "clipboard_paste", error is PasteboardTransaction.OwnershipChanged || receipt.clipboardOwnershipLost {
+            // Another copy is not permission to reacquire the board. Retire
+            // this mechanism, including any newly discovered receiver.
+            op.clipboardInterrupted = true
+            if receipt.errorCode == .inputUnavailable, receipt.dispatch == "notDispatched", !op.inputStarted,
+                receipt.cleanup == "complete", op.cleanup == "complete"
+            { receipt.retryReason = "routeUnavailable" }
+            return
+        }
         let changedIntentEvidence = error as? NativeTextValuePreconditionChanged
         if changedIntentEvidence != nil || error is NativeRouteUnavailable {
             // Both outcomes precede input. Only temporary loss of text

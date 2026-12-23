@@ -28,6 +28,7 @@ import ApplicationServices
 /// Addressed control capabilities. These never select another route or editor.
 @MainActor protocol NativeControlObjectAccess: AnyObject {
     func retainNode(_ ref: String) -> (() -> Void)?
+    func observedWindowDocument(_ ref: String, matching window: AXUIElement) -> String?
     func nativeActionFacts(_ ref: String) throws -> NativeElementControl.ActionFacts
     func nativeExplicitActionFacts(_ ref: String, request: String) throws -> NativeElementControl.ActionFacts
     func executeNativeExplicitAction(

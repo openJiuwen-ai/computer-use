@@ -16,9 +16,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from .paths import ExecutionStatus, RouteExecution, TaskPath
+
+
+class ObservationOutput(NamedTuple):
+    """Current read blocks for display and contiguous script text for verification."""
+
+    blocks: tuple[str, ...]
+    searchable: tuple[tuple[str | None, str], ...]  # (source block or None for stdout, contiguous evidence)
+    incomplete: bool
+    captures: tuple[tuple[int, str], ...] = ()
 
 
 class CodeOutcome(NamedTuple):
@@ -27,6 +36,16 @@ class CodeOutcome(NamedTuple):
     success: bool
     output: str
     receipts: tuple[dict, ...] = ()  # structured action receipts from the session, in dispatch order
+    display: str | None = None  # Agent-facing text can include guidance or prior recovery reports.
+    stop: Literal["current", "recovered"] | None = None
+    recovery: str = ""  # Recovery attached to a confirmation read must also reach the caller.
+    effect_unknown: bool = False
+    dispatched: bool | None = True
+    diagnostic: str = ""  # Current script failure, identified independently of prints and UI text.
+    captures: tuple[tuple[int, str], ...] = ()
+    capture_floor: int = 0
+    worker: tuple[str, int] | None = None  # Automatic observation variables live in one worker.
+    observation: ObservationOutput | None = None
 
 
 CodeRunner = Callable[[str], Awaitable[CodeOutcome]]
@@ -216,7 +235,10 @@ async def execute_cli(path: TaskPath, arguments: dict[str, Any]) -> RouteExecuti
     )
 
 
-async def execute_sdk(path: TaskPath, arguments: dict[str, Any], run_code: CodeRunner) -> RouteExecution:
+async def execute_sdk(
+    path: TaskPath, arguments: dict[str, Any], run_code: CodeRunner
+) -> tuple[RouteExecution, CodeOutcome | None]:
+    """Keep the complete in-memory reply available to verification only."""
     if path.sdk is None:
         raise ValueError(f"path {path.id} has no sdk spec")
     started = time.monotonic()
@@ -229,18 +251,30 @@ async def execute_sdk(path: TaskPath, arguments: dict[str, Any], run_code: CodeR
         return RouteExecution(
             path_id=path.id,
             status=ExecutionStatus.EFFECT_UNKNOWN,
-            dispatched=False,
+            dispatched=None,
             latency_s=time.monotonic() - started,
             error=str(error),
             detail="session failure; previous actions may have executed",
-        )
+        ), None
     status = ExecutionStatus.COMPLETED if outcome.success else ExecutionStatus.FAILED
+    error = "" if outcome.success else "computer_use reported failure"
+    if outcome.stop == "current":
+        status = ExecutionStatus.CANCELLED
+        error = "Execution stopped by the user."
+    elif outcome.dispatched is False:
+        error = "SDK script was not sent."
+    elif outcome.dispatched is None:
+        status = ExecutionStatus.EFFECT_UNKNOWN
+        error = "SDK script dispatch unknown. Check the effects before retrying."
+    elif outcome.effect_unknown:
+        status = ExecutionStatus.EFFECT_UNKNOWN
+        error = "Script failed after possible input. Check the effects before retrying."
     return RouteExecution(
         path_id=path.id,
         status=status,
-        dispatched=True,
+        dispatched=outcome.dispatched,
         latency_s=time.monotonic() - started,
-        output=outcome.output[:4096],
-        error="" if outcome.success else "computer_use reported failure",
+        output=(outcome.display if outcome.display is not None else outcome.output)[:4096],
+        error=error,
         detail=json.dumps({"output": outcome.output[:4096], "receipts": list(outcome.receipts)}),
-    )
+    ), outcome

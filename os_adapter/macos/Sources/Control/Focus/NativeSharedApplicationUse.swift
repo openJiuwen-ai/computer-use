@@ -123,13 +123,17 @@ import Security
 
     // Keep the fixed-size ticket separate from the activity epoch and from cleanup rights.
     private func activationTicket(_ form: NativeActivationPost, epoch: UUID) -> [UInt8] {
-        let tag = form == .process ? "app:" : "win:"
+        let tag = switch form {
+        case .process: "app:"
+        case .focusedWindow: "key:"
+        case .window: "win:"
+        }
         return Array((tag + generation.uuidString.replacingOccurrences(of: "-", with: "") + epoch.uuidString).utf8)
     }
 
     @discardableResult func recordActivationPost(_ form: NativeActivationPost, during epoch: UUID) -> Bool {
         guard submissionEpoch == epoch else { return false }
-        if form == .window && currentActivationPost == .process { return submissionEpoch == epoch }
+        if form != .process && currentActivationPost == .process { return submissionEpoch == epoch }
         let bytes = activationTicket(form, epoch: epoch)
         return pwrite(ticketDescriptor, bytes, bytes.count, 0) == bytes.count && submissionEpoch == epoch
     }
@@ -139,6 +143,7 @@ import Security
         var bytes = [UInt8](repeating: 0, count: 2 * Self.uuidSize)
         guard pread(ticketDescriptor, &bytes, bytes.count, 0) == bytes.count, submissionEpoch == epoch else { return nil }
         if bytes == activationTicket(.process, epoch: epoch) { return .process }
+        if bytes == activationTicket(.focusedWindow, epoch: epoch) { return .focusedWindow }
         // Older drivers recorded both forms in one untyped slot.
         if bytes == activationTicket(.window, epoch: epoch) || bytes.elementsEqual((generation.uuidString + epoch.uuidString).utf8) {
             return .window

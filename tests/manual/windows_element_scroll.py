@@ -59,7 +59,7 @@ def run(output, wheel_only=False, start_on_target=False, start_outside=False, ro
     evidence = {"route": route}
     try:
         evidence["initial"] = read_state(output, lambda state: state["inner"] == state["outer"] == 0)
-        with Computer(allow_global_input=wheel_only) as computer:
+        with Computer() as computer:
             if not wheel_only or route != "computer":
                 app = computer.app(program.stem)
                 view = str(app.read().text)
@@ -80,6 +80,8 @@ def run(output, wheel_only=False, start_on_target=False, start_outside=False, ro
                     (output / "start-on-target").touch()
                 if start_outside:
                     (output / "start-outside").touch()
+                if route == "computer":
+                    (output / "global-wheel").touch()
                 (output / "focus-wheel").touch()
                 initial_hover = "startOutside" if start_outside else "over" if start_on_target else "startOverList"
                 evidence["before_wheel"] = read_state(output, lambda state: state["wheelFocused"] and state[initial_hover])
@@ -114,10 +116,21 @@ def run(output, wheel_only=False, start_on_target=False, start_outside=False, ro
                         assert attempt["dispatch"] == "notDispatched" and attempt["preparation"] == ("pointerPosition",), attempt
                         return
                     assert not (deadline_ms or cancel), "a wheel was submitted after the intended deadline/cancellation"
-                elif route == "app":
-                    result = app.scroll("down", at=point, window=ref)
                 else:
-                    result = button.scroll("down")
+                    try:
+                        result = (app.scroll("down", at=point, window=ref) if route == "app"
+                                  else button.scroll("down"))
+                    except ComputerUseError as exc:
+                        assert not start_on_target and (exc.code, exc.effect) == ("input_unavailable", "none"), exc
+                        evidence["rejection"] = {"code": exc.code, "effect": exc.effect, "detail": exc.detail}
+                        (output / "settle").touch()
+                        actual = read_state(output, lambda state: state["settled"])
+                        assert actual["rawWheel"] == actual["windowWheel"] == actual["auxiliaryWheels"] == 0, actual
+                        assert actual["inner"] == actual["outer"] == actual["wheelMessages"] == 0, actual
+                        assert actual[initial_hover], actual
+                        return
+                    assert start_on_target, "WPF forwards a wheel to the hovered control without a usable pattern"
+                    assert result.impact["attempts"][-1]["actual"]["desktop_changes"]["global_input"] == "no"
                 evidence["call_end_qpc_ns"] = time.perf_counter_ns()
                 evidence["status"] = result.status
                 evidence["detail"] = result.detail

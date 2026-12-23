@@ -1,10 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashSet, num::NonZeroUsize};
 
 use super::{
     field, put, text, Elision, ElisionKind, FactKey, NodeId, PresentedValue, Projection, ProjectionError, Result,
-    TextSource, Value, ValuePart, DISPLAY_FIELDS,
+    Resolution, TextSource, Value, ValuePart, DISPLAY_FIELDS,
 };
 
 impl Projection {
@@ -30,7 +30,8 @@ impl Projection {
             // editor's new fields and then its independently added annotations.
             let added_fields = node.fields[node.source_display_size..].iter()
                 .take_while(|(key, _)| DISPLAY_FIELDS.contains(&key.as_str())).count();
-            node.fields.insert(node.source_display_size + added_fields, (name.to_owned(), value));
+            let position = node.source_display_size + added_fields;
+            node.fields.insert(position, (name.to_owned(), value));
         }
         if let Some((_, current)) = node.provenance.iter_mut().find(|(key, _)| key == name) {
             *current = provenance;
@@ -44,7 +45,7 @@ impl Projection {
         self.set_presented(
             id,
             name,
-            Value::Text(String::new()),
+            Value::text(String::new()),
             PresentedValue { parts: Vec::new(), separator: Some(String::new()) },
         )
     }
@@ -119,10 +120,28 @@ impl Projection {
             }
             grouped
         };
-        let values = sources.iter().map(|part| {
-            text(&part.value).ok_or(ProjectionError::Invalid("presentation text composition requires string values"))
-        }).collect::<Result<Vec<_>>>()?;
-        let value = Value::Text(values.join(separator));
+        // A single title already has the right bytes. Keep its shared
+        // backing, even when several equivalent fields contributed facts.
+        let value = if let [ValuePart { value: source @ Value::Text(_), .. }] = sources.as_slice() {
+            let adopted = source.clone();
+            if self.work.enabled() {
+                let original = source.as_str().expect("text pattern");
+                let shared = std::ptr::eq(original, adopted.as_str().expect("text clone"));
+                self.work.count(self.root, "adopted_text_bytes", original.len());
+                self.work.count(self.root, "composed_text_bytes", if shared { 0 } else { original.len() });
+            }
+            adopted
+        } else {
+            let values = sources.iter().map(|part| {
+                text(&part.value).ok_or(ProjectionError::Invalid("presentation text composition requires string values"))
+            }).collect::<Result<Vec<_>>>()?;
+            let joined = values.join(separator);
+            if self.work.enabled() {
+                self.work.count(self.root, "adopted_text_bytes", values.iter().map(|value| value.len()).sum());
+                self.work.count(self.root, "composed_text_bytes", joined.len());
+            }
+            Value::text(joined)
+        };
         if let Some(index) = self.active_stage {
             let current = self.display_node(id)?;
             if current.field(name) != Some(&value) {
@@ -154,7 +173,7 @@ impl Projection {
         let mut change = self.source_change(source, event)?;
         if let Some(target) = target {
             let target = self.node(target).ok_or(ProjectionError::Invalid("unknown presentation target"))?;
-            put(&mut change, "targetRef", Value::Text(target.reference.clone()));
+            put(&mut change, "targetRef", Value::text(target.reference.clone()));
         }
         let next = Elision {
             source,
@@ -162,12 +181,16 @@ impl Projection {
             destinations,
             rule,
             evidence: vec![FactKey { source, attribute: "children".to_owned() }],
+            resolution: Resolution::Pending,
         };
-        if let Some(old) = self.elisions.iter_mut().find(|old| old.source == source) {
-            *old = next;
+        let anchor = &mut self.sources.anchors[self.indexes[&source]];
+        if let Some(index) = anchor.elision_index {
+            self.elisions[index.get() - 1] = next;
         } else {
             self.elisions.push(next);
+            anchor.elision_index = NonZeroUsize::new(self.elisions.len());
         }
+        self.work.count(self.root, "elision_writes", 1);
         self.changes.push(Value::Map(change));
         Ok(())
     }
@@ -175,8 +198,8 @@ impl Projection {
     fn source_change(&self, id: NodeId, kind: &str) -> Result<super::Fields> {
         let source = self.node(id).ok_or(ProjectionError::Invalid("unknown presentation source"))?;
         Ok(vec![
-            ("sourceRef".to_owned(), Value::Text(source.reference.clone())),
-            ("kind".to_owned(), Value::Text(kind.to_owned())),
+            ("sourceRef".to_owned(), Value::text(source.reference.clone())),
+            ("kind".to_owned(), Value::text(kind.to_owned())),
         ])
     }
 
@@ -195,10 +218,12 @@ impl Projection {
         } else {
             None
         };
-        if let Some((_, current)) = self.folded_into.iter_mut().find(|(id, _)| *id == source) {
-            *current = owner;
+        let anchor = &mut self.sources.anchors[self.indexes[&source]];
+        if let Some(index) = anchor.fold_index {
+            self.folded_into[index.get() - 1].1 = owner;
         } else {
             self.folded_into.push((source, owner));
+            anchor.fold_index = NonZeroUsize::new(self.folded_into.len());
         }
         let target = self.node_mut(owner)?;
         for id in sources {
@@ -216,68 +241,88 @@ impl Projection {
     }
 
     pub(super) fn finalize_folds(&mut self) -> Result<()> {
-        let mut folds: HashMap<_, _> = self.folded_into.iter().copied().collect();
-        for (source, owner) in &mut self.folded_into {
-            let mut seen = HashSet::from([*source]);
-            let mut target = *owner;
-            while let Some(next) = folds.get(&target) {
-                if !seen.insert(target) {
+        self.resolve_owners()?;
+        self.resolve_elisions()
+    }
+
+    /// Resolve every link once. Keep the original insertion order, including
+    /// when a child was folded before its own owner acquired a destination.
+    fn resolve_owners(&mut self) -> Result<()> {
+        let mut complete = vec![false; self.folded_into.len()];
+        let mut path = Vec::new();
+        for start in 0..self.folded_into.len() {
+            if complete[start] { continue; }
+            let mut slot = start;
+            let owner = loop {
+                let target = self.folded_into[slot].1;
+                if complete[slot] { break target; }
+                if path.len() == self.folded_into.len() {
                     return Err(ProjectionError::Invalid("projection fold contains a cycle"));
                 }
-                target = *next;
+                path.push(slot);
+                let Some(next) = self.anchor(target).and_then(|anchor| anchor.fold_index) else { break target };
+                slot = next.get() - 1;
+            };
+            for slot in path.drain(..) {
+                complete[slot] = true;
+                self.folded_into[slot].1 = owner;
             }
-            *owner = target;
-            folds.insert(*source, target);
         }
-        let elisions = self.elisions.iter().map(|elision| (elision.source, elision)).collect();
-        let mut resolved = HashMap::new();
-        let mut result = Vec::new();
-        let mut active = HashSet::new();
-        for elision in &self.elisions {
-            resolve(elision.source, &elisions, &mut resolved, &mut result, &mut active)?;
-        }
-        self.resolved_elisions = result;
         Ok(())
     }
-}
 
-fn resolve(
-    source: NodeId,
-    elisions: &HashMap<NodeId, &Elision>,
-    resolved: &mut HashMap<NodeId, Vec<NodeId>>,
-    order: &mut Vec<(NodeId, Vec<NodeId>)>,
-    active: &mut HashSet<NodeId>,
-) -> Result<()> {
-    if resolved.contains_key(&source) || !elisions.contains_key(&source) {
-        return Ok(());
-    }
-    active.insert(source);
-    let mut pending = vec![(source, 0usize, Vec::new())];
-    while let Some((source, position, targets)) = pending.last_mut() {
-        let elision = elisions[source];
-        if let Some(&child) = elision.destinations.get(*position) {
-            if let Some(children) = resolved.get(&child) {
-                for &target in children {
-                    if !targets.contains(&target) {
-                        targets.push(target);
+    /// The source anchor indexes the original edge and its eventual result.
+    /// Traverse dependencies iteratively so a deep hierarchy cannot overflow
+    /// the reader's stack. Direct unique lists need no second allocation.
+    fn resolve_elisions(&mut self) -> Result<()> {
+        let mut stack = Vec::new();
+        let (mut visits, mut edges, mut outputs) = (0, 0, 0);
+        for entry in &mut self.elisions { entry.resolution = Resolution::Pending; }
+        for start in 0..self.elisions.len() {
+            if self.elisions[start].resolved().is_some() { continue; }
+            self.elisions[start].resolution = Resolution::Visiting;
+            stack.push((start, 0, false));
+            while let Some((index, cursor, indirect)) = stack.last_mut() {
+                let entry = &self.elisions[*index];
+                if let Some(&child) = entry.destinations.get(*cursor) {
+                    *cursor += 1;
+                    edges += 1;
+                    let Some(next) = self.elision_index(child) else { continue };
+                    *indirect = true;
+                    match self.elisions[next].resolution {
+                        Resolution::Pending => {
+                            self.elisions[next].resolution = Resolution::Visiting;
+                            stack.push((next, 0, false));
+                        }
+                        Resolution::Visiting => return Err(ProjectionError::Invalid("projection elision contains a cycle")),
+                        _ => {}
                     }
+                    continue;
                 }
-            } else if elisions.contains_key(&child) {
-                if !active.insert(child) {
-                    return Err(ProjectionError::Invalid("projection elision contains a cycle"));
-                }
-                pending.push((child, 0, Vec::new()));
-                continue;
-            } else if !targets.contains(&child) {
-                targets.push(child);
+                let original = &entry.destinations;
+                let direct = !*indirect && original.len() <= 8
+                    && original.iter().enumerate().all(|(i, id)| !original[..i].contains(id));
+                let result = if direct {
+                    outputs += original.len();
+                    Resolution::Direct
+                } else {
+                    let mut seen = HashSet::new();
+                    let mut targets = Vec::new();
+                    for id in original {
+                        let branch = self.resolved_elision(*id).unwrap_or_else(|| std::slice::from_ref(id));
+                        targets.extend(branch.iter().copied().filter(|id| seen.insert(*id)));
+                    }
+                    outputs += targets.len();
+                    if targets == *original { Resolution::Direct } else { Resolution::Expanded(targets) }
+                };
+                visits += 1;
+                self.elisions[*index].resolution = result;
+                stack.pop();
             }
-            *position += 1;
-        } else {
-            let (source, _, targets) = pending.pop().expect("current elision frame");
-            active.remove(&source);
-            resolved.insert(source, targets.clone());
-            order.push((source, targets));
         }
+        self.work.count(self.root, "elision_visits", visits);
+        self.work.count(self.root, "elision_edges", edges);
+        self.work.count(self.root, "elision_outputs", outputs);
+        Ok(())
     }
-    Ok(())
 }

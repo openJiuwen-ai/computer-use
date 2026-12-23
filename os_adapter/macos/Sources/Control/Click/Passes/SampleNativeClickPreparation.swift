@@ -14,16 +14,32 @@ struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvert
 
 /// QUERY: sample geometry and readiness of the selected pointer delivery only.
 @MainActor enum SampleNativeClickPreparationPass {
+    enum Stage {
+        case initial, sameWindow(NativeElementViewport), afterPreparation
+
+        /// No input, focus preparation or wheel movement intervened in
+        /// sameWindow. Still resample the exact live point below. The next
+        /// preparation and the actual event use their own live boundaries.
+        func check(scope: () throws -> Void, operation: () throws -> Void) throws {
+            if case .sameWindow = self { try operation() } else { try scope() }
+        }
+    }
+
     static func needed(_ offer: NativeClickContract, pointerReady: Bool, foreground: Bool) -> Bool {
         !pointerReady || offer.requiresForegroundGeometry && !foreground
     }
 
-    static func run(_ plan: NativeClickPlan, boundary: NativeUnitBoundary, afterPreparation: Bool = false) throws
+    static func run(_ plan: NativeClickPlan, boundary: NativeUnitBoundary, stage: Stage = .initial) throws
         -> NativeClickWindowPreparation?
     {
         let metric = RequestDiagnostics.metrics?.start(.clickTargetValidation)
         defer { metric?.end() }
-        try boundary.checkConditions()
+        try stage.check(
+            scope: boundary.checkConditions,
+            operation: {
+                try plan.operation.check(write: true)
+                try RequestDiagnostics.checkCancellation()
+            })
         let pointer: NativePointerUnit, point: CGPoint
         var kind: NativePointerIntent.Kind = .click
         var elementGeometry: NativeElementPointerUnit.Geometry?
@@ -32,7 +48,8 @@ struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvert
             pointer = try unit.resolvingCaptureTranslation()
             point = try pointer.point(plan.pointer!.start!)
         case .element(let unit):
-            let viewport = try afterPreparation ? nil : unit.viewport()
+            let viewport: NativeElementViewport?
+            if case .initial = stage { viewport = try unit.viewport() } else { viewport = nil }
             if let viewport, plan.offer.admission == .ready, plan.offer.routeFamily == "macos.windowDirected.v1",
                 unit.member == nil, unit.logicalWindow == nil, unit.qtComboChoice == nil,
                 unit.exposedButtonCandidate == nil, unit.textGroupPoint == nil, unit.interiorCandidate == nil,
@@ -52,7 +69,14 @@ struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvert
                 // receiver is prepared only after the target becomes visible.
                 kind = .scroll
             } else {
-                let geometry = try viewport.map { try unit.preparationGeometry(in: $0) } ?? unit.geometry()
+                let geometry: NativeElementPointerUnit.Geometry
+                if let viewport {
+                    geometry = try unit.preparationGeometry(in: viewport)
+                } else if case .sameWindow(let current) = stage {
+                    geometry = try unit.geometryWithHit(in: current).geometry
+                } else {
+                    geometry = try unit.geometry()
+                }
                 pointer = unit.pointerUnit(mapping: geometry.mapping)
                 point = geometry.point
                 elementGeometry = geometry
@@ -71,6 +95,7 @@ struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvert
         // The selected preparation/event checks its own live boundary next.
         try RequestDiagnostics.checkCancellation()
         return NativeClickWindowPreparation(
-            pointer: pointer, point: point, needed: needed, kind: kind, elementGeometry: elementGeometry)
+            pointer: pointer, point: point, needed: needed, backgroundButtonPress: plan.offer.backgroundButtonPress,
+            kind: kind, elementGeometry: elementGeometry)
     }
 }

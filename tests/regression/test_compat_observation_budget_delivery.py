@@ -306,7 +306,8 @@ def test_postcapture_unconfirmed_window_keeps_its_exact_facts_pixels_and_interva
 
 @pytest.mark.parametrize("later_evidence", [
     "same", "replaced", "ended", "unknown_parent", "timeout", "native_timeout", "capture_scope_changed",
-    "final_parent_changed",
+    "final_parent_changed", "timeout_then_replaced", "timeout_then_changed", "timeout_then_ended",
+    "timeout_event_then_replaced", "timeout_event_then_ended", "timeout_event_then_reparented",
 ])
 def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, later_evidence):
     clock = SimpleNamespace(now=100.0)
@@ -330,10 +331,11 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     selected = WorkingWindow("application", "Fixture", root)
     image = replace(
         captured_part("A").image, target=replace(root, capture="capture-A"),
-        scope_changed=later_evidence == "capture_scope_changed",
+        scope_changed=later_evidence in {"capture_scope_changed", "timeout_then_changed"}
+        or later_evidence.startswith("timeout_event"),
     )
     reader.images.collect = AsyncMock(return_value=image)
-    if later_evidence == "timeout":
+    if later_evidence.startswith("timeout"):
         reader._discover = AsyncMock(side_effect=TimeoutError("recheck deadline"))
     elif later_evidence == "native_timeout":
         reader._discover = AsyncMock(side_effect=failure_error(
@@ -351,6 +353,12 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     assert observed.image.image is image.image and not observed.scope_confirmed
     assert observed.directory["stopReasons"] == list(reasons)
     final_directory, source = observed.directory, observed
+    if later_evidence in {"timeout_then_replaced", "timeout_event_then_replaced"}:
+        final_directory = directory({**latest, "instance": "other"}, owner, focused="A")
+    if later_evidence in {"timeout_then_ended", "timeout_event_then_ended"}:
+        final_directory = directory(latest, owner, focused="A", ended=(latest,))
+    if later_evidence == "timeout_event_then_reparented":
+        final_directory = directory({**latest, "parent": "Owner", "parentState": "known"}, owner, focused="A")
     if later_evidence == "final_parent_changed":
         final_directory = directory({**latest, "parent": "Owner", "parentState": "known"}, owner, focused="A")
         # A later tree upgrade can replace the source without replacing the pixels.
@@ -359,9 +367,12 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     part = WindowPart(observed.target, image=observed.image, source=source)
     canvas, notes = InterfaceImagePipeline(controller).run(app, [part])
     assert canvas.png is image.image
-    assert notes[-1].values[0].mapping_available == (later_evidence == "same")
-    assert ("Image point for window=" in image_label(canvas.png)) == (later_evidence == "same")
-    if later_evidence == "same":
+    # A menu or unrelated child changing in the application is reason
+    # to reconcile, but does not establish a change to this native root.
+    can_map = later_evidence in {"same", "timeout", "native_timeout", "capture_scope_changed", "timeout_then_changed"}
+    assert notes[-1].values[0].mapping_available == can_map
+    assert ("Image point for window=" in image_label(canvas.png)) == can_map
+    if can_map:
         assert canvas.for_window("A").hit((20, 30))[0].image.target == image.target
     else:
         assert canvas.for_window("A") is None
@@ -468,3 +479,68 @@ def test_component_recovery_does_not_hide_cancellation_or_lost_generation(failur
     with pytest.raises(type(error)) as caught:
         asyncio.run(collect_component(port, "image", collect))
     assert caught.value is error
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("case", ["canvas", "rich", "peer", "partial", "denied", "no_prior_image", "refused"])
+def test_canvas_feedback_shares_the_fresh_tree_recheck(monkeypatch, isolated, case):
+    """Only the original image-first window may need conditional pixels on a tree follow-up."""
+    from computer_use.interaction.read.views.collection import CollectionPlan
+    from computer_use.interaction.read.views.initial_window import read_initial_window
+    from computer_use.interaction.read.views.related import RelatedRead
+    from computer_use.interaction.read.views.source import observation_source
+    from computer_use.session.interfaces import WindowIdentity
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr("computer_use.native.lifecycle.time.monotonic", lambda: clock.now)
+    port = Port(clock, isolated=isolated, expired_at="none", partial=False)
+    initial = directory(window("A"), focused="A")
+    final = directory(window("A"), focused="A", reasons=["peer incomplete"] if case == "partial" else [])
+    final["rootDiscoveryComplete"] = True
+    controller, app, _ = setup(initial)
+    controller.reader = reader = NativeAppReader(port)
+    target = Binding("session", "instance:A", "A", "surface:A")
+    origin = replace(target, surface="old") if case == "peer" else target
+    identity = WindowIdentity(origin.root_window, origin.surface, origin.instance)
+    related = RelatedRead(origin, (identity,), visual_target=None if case == "no_prior_image" else identity)
+    plan = CollectionPlan("A", "tree", related=related)
+    plan.capture_access_unavailable = case == "refused"
+    plan.update(initial, {"A": initial["surfaces"][0]})
+    assert plan.next()[1] == "tree"
+    steps = []
+
+    async def nodes(_token, selected, *_args, **_options):
+        steps.append("tree")
+        root = element(selected.node, "AXWindow", "Scene")
+        items = [root]
+        if case == "rich":
+            root["properties"].append(children(["field"]))
+            items.append(element("field", "AXTextField", "Project"))
+        return NativeReadCapture(snapshot(selected, nodes=items, scope="window").capture)
+
+    async def capture(_read, **_options):
+        steps.append("image")
+        if case == "denied":
+            raise TimeoutError("capture budget")
+        return replace(captured_part("A").image, target=replace(target, capture="new"))
+
+    async def discover(*_args, **_options):
+        steps.append("recheck")
+        return app._instance.anchor, final
+
+    port.nodes = nodes
+    reader.images.collect = capture
+    reader._discover = discover
+    parts = []
+    asyncio.run(read_initial_window(
+        controller, app, plan, initial, "tree", None, parts, observation_source("macos"), lambda _: None,
+    ))
+    needs_pixels = case in {"canvas", "partial", "denied"}
+    assert steps == (["tree", "image", "recheck"] if needs_pixels else ["tree", "recheck"])
+    assert len(parts) == 1 and parts[0].tree is not None
+    assert (parts[0].image is not None) == (case in {"canvas", "partial"})
+    if case == "partial":
+        assert parts[0].image.rechecked_scope is not None
+    if case == "denied":
+        assert any(gap.component == "image" for gap in parts[0].gaps)
+    assert plan.next() is None

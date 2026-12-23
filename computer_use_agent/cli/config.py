@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """CLI configuration; model objects use openJiuwen's native configuration."""
@@ -10,23 +9,46 @@ from pathlib import Path
 
 
 def config_path() -> Path:
-    return Path.home() / ".computer-use" / "agent" / "config.json"
+    default = Path.home() / ".computer-use" / "agent" / "config.yaml"
+    legacy = default.with_suffix(".json")
+    # Initialization must not hide an existing configuration behind an empty template.
+    return legacy if not default.exists() and legacy.exists() else default
+
+
+def _is_yaml(path: Path) -> bool:
+    return path.suffix.lower() in {".yaml", ".yml"}
 
 
 def initialize(path: Path):
+    template = files("computer_use_agent.cli").joinpath("config.example.yaml").read_text(encoding="utf-8")
+    if not _is_yaml(path):
+        template = json.dumps(_parse_yaml(template, "config.example.yaml"), indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with path.open("x", encoding="utf-8") as stream:
         path.chmod(0o600)
-        stream.write(files("computer_use_agent.cli").joinpath("config.example.json").read_text(encoding="utf-8"))
+        stream.write(template)
+
+
+def _parse_yaml(text: str, path: Path | str):
+    import yaml
+
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        # Parser excerpts may contain credentials before CLI redaction is available.
+        mark = getattr(error, "problem_mark", None)
+        location = f"{path}:{mark.line + 1}:{mark.column + 1}" if mark else str(path)
+        raise ValueError(f"Invalid YAML configuration at {location}") from None
 
 
 def load(path: Path | None = None, *, overrides=None):
     selected = path or config_path()
-    value = json.loads(selected.read_text(encoding="utf-8")) if selected.exists() else {}
-    if path is not None and not path.exists():
-        raise FileNotFoundError(path)
+    value = {}
+    if path is not None or selected.exists():
+        text = selected.read_text(encoding="utf-8")
+        value = _parse_yaml(text, selected) if _is_yaml(selected) else json.loads(text)
     if not isinstance(value, dict):
-        raise TypeError("Agent configuration must be a JSON object.")
+        raise TypeError("Agent configuration must be a mapping.")
     environment = {
         "model": os.getenv("MODEL_NAME") or os.getenv("OPENAI_MODEL"),
         "provider": os.getenv("MODEL_PROVIDER"),
@@ -103,7 +125,9 @@ def build(value, *, workspace):
     routing = value.get("routing")
     config = AgentConfig(
         allow_global_input=value.get("allow_global_input", True),
+        input_mode=value.get("input_mode", "default"),
         check_desktop=value.get("check_desktop", False),
+        continuous_observation=value.get("continuous_observation", False),
         pause_on_user_input=value.get("pause_on_user_input", False),
         max_iterations=value.get("max_iterations", 40),
         context_window=value.get("context_window", 1_000_000),

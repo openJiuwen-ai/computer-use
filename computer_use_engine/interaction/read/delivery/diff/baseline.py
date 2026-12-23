@@ -37,6 +37,8 @@ class ComparisonTree:
             baseline = cls(tree.scope, current.baseline())
             cached[used_note_lines] = baseline
             _comparison_trees.set(tree, cached)
+        elif checkpoint is not None:
+            checkpoint()
         return baseline
 
     def to_data(self):
@@ -44,11 +46,11 @@ class ComparisonTree:
 
 
 def native_current_tree(tree: DisplayTree, *, checkpoint=None, used_note_lines=0):
+    if checkpoint is not None:
+        checkpoint()
     cached = _current_trees.get(tree) or {}
     current = cached.get(used_note_lines)
     if current is None:
-        if checkpoint is not None:
-            checkpoint()
         options = {"used_note_lines": used_note_lines} if used_note_lines else {}
         current = tree.prepared.handle.comparison(
             tree.scope, tree.indent, tree.details, checkpoint=checkpoint, **options

@@ -25,6 +25,7 @@ import AppKit
     private let sharing: WindowSharing
     private let sendEvent: ([String: Any]) -> Void
     private let queue = DispatchQueue(label: "computer-use.paste-frames")
+    private let starts = ScreenCaptureReply.Starts()
     private var subscription: Subscription?
     private var closing = false
 
@@ -49,10 +50,28 @@ import AppKit
                     return ["started": false]
                 }
                 sub.expiry?.cancel()
-                sub.start = Task { try await ScreenCaptureReply.start(sub.source.stream) }
+                let start = Task { @MainActor [self, sub] in
+                    do {
+                        try await starts.start(sub.source.stream, onLateFailure: { [weak self] failure in
+                            await self?.sharing.previewInterrupted(failure)
+                        }, onEnd: { [weak self, weak sub] in
+                            if let sub { self?.retire(sub) }
+                        })
+                    } catch {
+                        if starts.isEmpty, subscription === sub {
+                            retire(sub)
+                            // The driver's first-frame wait can end before this
+                            // RPC. Its receiver no longer observes this reply.
+                            await sharing.previewInterrupted(error as NSError)
+                        }
+                        throw error
+                    }
+                }
+                sub.start = start
+                try await withTaskCancellationHandler { try await start.value } onCancel: { start.cancel() }
+            } else {
+                try await sub.start?.value
             }
-            do { try await sub.start?.value }
-            catch { retire(sub); throw error }
             return ["started": subscription === sub]
         case "paste.stop":
             if let sub = subscription, sub.id == id { try await stop(sub) }
@@ -79,6 +98,7 @@ import AppKit
             }, onStop: { [weak self] error in
                 Task { @MainActor in
                     guard let self, let sub = self.subscription, sub.id == id else { return }
+                    self.starts.ended(sub.source.stream)
                     self.retire(sub)
                     let failure = error as NSError
                     self.sendEvent(["kind": "paste.ended", "id": id, "domain": failure.domain, "code": failure.code])
@@ -86,15 +106,21 @@ import AppKit
                 }
             })
         try RequestDiagnostics.checkCancellation()
-        guard !closing, let source, ProcessInfo.processInfo.systemUptime < cutoff else { return false }
+        guard let source else { return false }
+        return try install(id, source, until: cutoff) {
+            PasteVisibilityCapture.matchesCoveredWindow(window, owner: owner)
+        }
+    }
+
+    func install(_ id: String, _ source: PasteVisibilityLease.Source, until cutoff: TimeInterval,
+                 stillCovered: @escaping @MainActor () -> Bool) throws -> Bool {
+        guard !closing, ProcessInfo.processInfo.systemUptime < cutoff else { return false }
         try sharing.checkAvailable()
         if let previous = subscription {
             guard previous.start == nil else { return false }
             retire(previous)
         }
-        let sub = Subscription(id, source, until: cutoff) {
-            PasteVisibilityCapture.matchesCoveredWindow(window, owner: owner)
-        }
+        let sub = Subscription(id, source, until: cutoff, stillCovered: stillCovered)
         subscription = sub
         sub.expiry = Task { [weak self, weak sub] in
             do { try await Task.sleep(for: .seconds(max(0, cutoff - ProcessInfo.processInfo.systemUptime))) } catch { return }
@@ -111,12 +137,12 @@ import AppKit
     }
 
     private func stop(_ sub: Subscription) async throws {
-        if let stop = sub.stop { return try await stop.value }
         guard let start = sub.start else { retire(sub); return }
+        if case .failure = await start.result { return try await starts.stop(sub.source.stream) }
+        if let stop = sub.stop { return try await stop.value }
         let stop = Task { @MainActor in
-            // A start submitted before a disconnect may still complete. Only stop this peer's stream.
-            guard (try? await start.value) != nil, subscription === sub else { return }
-            try await ScreenCaptureReply.stop(sub.source.stream)
+            guard subscription === sub else { return }
+            try await sub.source.stop()
             retire(sub)
         }
         sub.stop = stop
@@ -127,6 +153,7 @@ import AppKit
     func close() async -> Bool {
         closing = true
         guard let sub = subscription else { return true }
+        if let start = sub.start, case .failure = await start.result { return await starts.finish() }
         do { try await stop(sub); return true } catch { return false }
     }
 }
@@ -146,6 +173,7 @@ import AppKit
     static func source(
         _ window: WindowGeometry.WindowMapping, owner: NativeProcessIdentity, deadline: TimeInterval,
         channel: CaptureServiceChannel = .shared,
+        onChange: @escaping @MainActor () -> Void = {},
         stopped: @escaping @MainActor @Sendable (Error) async -> Void
     ) async throws -> PasteVisibilityLease.Source? {
         guard let connection = try await channel.connectionForPreparation(until: deadline) else { return nil }
@@ -162,7 +190,9 @@ import AppKit
             return nil
         }
         channel.observe("paste.frame", owner: stream) { [weak stream] event in
-            if let stream, event["id"] as? String == stream.id { stream.ready = true }
+            guard let stream, event["id"] as? String == stream.id else { return }
+            stream.ready = true
+            onChange()
         }
         channel.observe("paste.ended", owner: stream) { [weak stream] event in
             guard let stream, event["id"] as? String == stream.id, let domain = event["domain"] as? String,
@@ -171,9 +201,14 @@ import AppKit
             stream.startUnconfirmed = false
             Task { await stopped(NSError(domain: domain, code: code)) }
         }
-        channel.observe("disconnected", owner: stream) { [weak stream] _ in stream?.ready = false }
-        return .init(stream: stream, isReady: { stream.ready }, invalidate: { stream.ready = false },
-                     startUnconfirmed: { stream.startUnconfirmed })
+        // Losing the original connection ends the frame wait. It cannot
+        // acknowledge a native stop, even if a new service is available.
+        channel.observe("disconnected", owner: stream) { _ in onChange() }
+        return .init(
+            stream: stream, isReady: {
+                try channel.requireCurrent(connection)
+                return stream.ready
+            }, invalidate: { stream.ready = false }, owner: .service(startUnconfirmed: { stream.startUnconfirmed }))
     }
 
     func startCapture() async throws {

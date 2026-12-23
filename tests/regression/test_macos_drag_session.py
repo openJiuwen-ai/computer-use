@@ -29,6 +29,7 @@ def test_native_drag_session_keeps_pair_across_observation_and_cleans_up(tmp_pat
         native / "Contracts/NativePointerIntent.swift",
         native / "Control/PairedInput.swift",
         native / "Control/NativeDragPair.swift",
+        native / "Control/NativeDirectedInputDelay.swift",
         native / "Control/NativeDragSession.swift",
         native / "Control/NativeAppDragEvents.swift",
         root / "tests/native/NativeDragSessionTest.swift",
@@ -93,7 +94,9 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
             "Runtime/NativeMetrics.swift",
             "Runtime/ObservationBudget.swift",
             "Runtime/Driver.swift",
+            "Contracts/NativeGlobalInputKind.swift",
             "Control/NativeDragPair.swift",
+            "Control/NativeDirectedInputDelay.swift",
             "Control/NativeDragSession.swift",
         ]
     ]
@@ -118,6 +121,12 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
         "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
     }
     assert hellos and all(expected <= set(reply["result"]["capabilities"]) for reply in hellos)
+    operations = {
+        "showWindow", "click", "scroll", "drag", "key", "insert", "paste", "drag_begin", "drag_move", "drag_end",
+    }
+    for reply in hellos:
+        advertised = [cap for cap in reply["result"]["capabilities"] if cap.startswith("nativeGlobalInput:")]
+        assert sorted(advertised) == sorted("nativeGlobalInput:" + name for name in operations)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native operation seal")
@@ -145,7 +154,7 @@ def test_app_drag_release_matches_actual_dispatch_and_operation_seal(tmp_path):
     sources = [native / name for name in [
         "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLedger.swift",
         "Runtime/RequestLifetime.swift", "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift",
-        "Control/NativeDragPair.swift", "Control/NativeDragSession.swift",
+        "Control/NativeDragPair.swift", "Control/NativeDirectedInputDelay.swift", "Control/NativeDragSession.swift",
     ]]
     sources += [root / "tests/native/NativeAppDragReleaseReceiptTest.swift", generated]
     executable = tmp_path / "native-app-drag-release-receipt"

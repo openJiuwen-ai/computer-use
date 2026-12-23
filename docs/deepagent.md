@@ -1,6 +1,6 @@
 # DeepAgent：从源码构建、安装与接入
 
-[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md)
+[返回 README](../README_CN.md) | [English](deepagent.en.md) | [MCP 接入](mcp.md) | [实时多模态上下文（实验）](realtime-context.md)
 
 将 Computer Use DeepAgent 集成到应用中，或为已有 openJiuwen DeepAgent 增加电脑操作工具。
 
@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. 直接使用 CLI
 
-同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.json` 中填写 `model`、`provider`、`api_base`、`api_key`，随后进入对话或执行单次任务：
+同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.yaml` 中填写 `model`、`provider`、`api_base`、`api_key`。如果已有 `config.json` 且没有 `config.yaml`，则继续使用原配置。随后进入对话或执行单次任务：
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent
@@ -114,8 +114,9 @@ uv run --python 3.12 --no-sync computer-use-agent "打开预定会议表单，�
 
 命令行选项可通过 `uv run --python 3.12 --no-sync computer-use-agent --help` 查看。
 
-模型历史按观察范围保留截图。新截图与同一范围的现有截图完全相同时，引用已有图片；截图像素和坐标保持原样。
-文字历史只折叠完全相同的完整树，保留不同的完整树、diff 和操作回执。
+模型历史按观察范围保留截图。新截图与同一范围的现有截图完全相同时，引用已有图片；截图像素和坐标保持原样。最新一批截图保持完整；更早的工具提示、点预览、坐标已失效的画面，以及同一应用后来的读取已经不再列出的窗口截图，会从历史里拿掉。
+文字历史折叠完全相同的完整树。同一应用窗口再次出现后，较早的完整树和 diff 只保留窗口标题和关键事实；最新一次回复和最新一份完整树仍保持完整。同一应用后来的读取如果已经不再列出某个对话框或旧窗口，那份旧树也会收成标题和关键事实。窗口按应用名和窗口编号识别，保存或改名导致标题变化时仍视为同一窗口。模型打印或结果标注把窗口树夹在回执后面时，仍按树内的窗口标题登记和压缩。
+每次模型调用前会附上一份任务状态板，记录任务原文、点名的路径和文件、这些目标的进展、文档内容和选中项、最近操作回执，以及各窗口的最新标题和文档内容。
 
 Agent 在需要时获取应用目录。用 `--desktop-check` 或 `AgentConfig(check_desktop=True)` 可在首次模型请求前
 额外检查一次应用目录。诊断失败会记录原因，其他操作仍按各自需要的能力执行。

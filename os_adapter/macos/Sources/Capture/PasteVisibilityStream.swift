@@ -72,20 +72,39 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
 /// streams. A pending native start can finish after its caller's cutoff.
 @MainActor final class PasteVisibilityLease {
     struct Source {
+        enum Owner {
+            case local
+            case service(startUnconfirmed: @MainActor () -> Bool)
+        }
+
         let stream: any WindowSharingStream
-        let isReady: @MainActor () -> Bool
+        let isReady: @MainActor () throws -> Bool
         let invalidate: @MainActor () -> Void
-        var startUnconfirmed: @MainActor () -> Bool = { false }
+        var owner: Owner = .local
+
+        @MainActor var startUnconfirmed: Bool {
+            guard case .service(let check) = owner else { return false }
+            return check()
+        }
+
+        @MainActor func stop() async throws {
+            // Only the process holding the started stream can retire it.
+            // An RPC error cannot acknowledge the peer's subscription.
+            if case .service = owner { return try await stream.stopCapture() }
+            try await ScreenCaptureReply.stopOwned(stream)
+        }
     }
 
     private var source: Source?
     private var pending = false
     private var started = false
+    private(set) var didStart = false
     private var released = false
     private var stopping = false
     private var ended = false
     private var retired = false
     private var failure: Error?
+    private var waits = Set<Task<Void, Never>>()
     private let onEnd: @MainActor (PasteVisibilityLease) -> Void
     private let onEvent: @MainActor (String, NSError?) -> Void
 
@@ -97,39 +116,77 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         self.onEnd = onEnd
     }
 
-    var isActive: Bool { started && !released && !ended && source?.isReady() == true }
+    private func checkActive() throws -> Bool {
+        guard started, !released, !ended else { return false }
+        return try source?.isReady() == true
+    }
 
-    func begin(_ build: @escaping @MainActor () async throws -> Source?) {
+    var isActive: Bool { (try? checkActive()) == true }
+
+    // Start, first frame and stop are independent replies. A notification
+    // only wakes a waiter. The lease and the original source decide readiness.
+    func stateChanged() {
+        for wait in waits { wait.cancel() }
+    }
+
+    private func waitForChange(until deadline: ContinuousClock.Instant) async {
+        // Install the wakeup on the main actor before yielding. Each waiter
+        // owns its deadline and cancellation, including concurrent cleanup.
+        let timer = Task<Void, Never> {
+            try? await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous)
+        }
+        waits.insert(timer)
+        defer { waits.remove(timer) }
+        await withTaskCancellationHandler { await timer.value } onCancel: { timer.cancel() }
+    }
+
+    func begin(
+        onStart: @escaping @MainActor () -> Void = {},
+        stopped: @escaping @MainActor (Error) async -> Void = { _ in },
+        _ build: @escaping @MainActor () async throws -> Source?
+    ) {
         pending = true
         Task { @MainActor in
             defer {
                 pending = false
                 if released || !started { drain() }
+                stateChanged()
             }
             do {
                 guard let prepared = try await build(), !released else { return }
                 source = prepared
+                // The requested stream can affect the application's visibility
+                // even when its first usable frame misses the deadline.
+                onStart()
                 try await NativeMetrics.measureDiagnosticAsync(.sharingStreamStart) {
                     try await prepared.stream.startCapture()
                 }
                 if !ended {
                     started = true
+                    didStart = true
                     onEvent("paste_visibility_started", nil)
                 }
             } catch {
                 failure = error
+                if !ended, let source, case .local = source.owner, WindowSharing.isUserStop(error as NSError) {
+                    // A released lease no longer has a first-frame waiter. The
+                    // owner can drain synchronously now that start has replied.
+                    pending = false
+                    await stopped(error)
+                }
             }
         }
     }
 
     func waitForFrame(until deadline: TimeInterval) async throws -> Bool {
+        let cutoff = min(deadline, RequestDiagnostics.deadline ?? .infinity)
         while true {
             try RequestDiagnostics.checkCancellation()
             if let failure { throw failure }
-            if isActive { return true }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if try checkActive() { return true }
+            let remaining = cutoff - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, !released, !ended, pending || started else { return false }
-            try await Task.sleep(for: .seconds(min(remaining, 0.012)))
+            await waitForChange(until: .now.advanced(by: .seconds(remaining)))
         }
     }
 
@@ -140,6 +197,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         ended = true
         source?.invalidate()
         if !pending && !stopping { complete() }
+        stateChanged()
     }
 
     /// Late starts are drained by their own completion. A failed stop leaves
@@ -148,17 +206,25 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         released = true
         source?.invalidate()
         drain()
+        stateChanged()
     }
 
     @discardableResult func stop() async -> Bool {
+        // A missed frame hands an installed, pending start to its owner.
+        // Only the final cleanup waits for that start and its stop together.
+        let handedOff = released && pending && source != nil
         release()
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(120))
-        while stopping && ContinuousClock.now < deadline && !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(10))
+        var deadline = ContinuousClock.now.advanced(by: .milliseconds(120))
+        if handedOff, let cutoff = RequestDiagnostics.deadline, cutoff.isFinite {
+            let remaining = max(0, cutoff - ProcessInfo.processInfo.systemUptime)
+            deadline = min(deadline, .now.advanced(by: .seconds(remaining)))
+        }
+        while (stopping || (handedOff && pending)) && ContinuousClock.now < deadline && !Task.isCancelled {
+            await waitForChange(until: deadline)
         }
         // A released catalogue lookup can never reach native start. Once a
         // source is installed, a pending start may still need to be drained.
-        return !started && !stopping && source?.startUnconfirmed() != true && (!pending || source == nil)
+        return !started && !stopping && source?.startUnconfirmed != true && (!pending || source == nil)
     }
 
     func stopAfterUnavailable(
@@ -171,18 +237,19 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
 
     private func drain() {
         guard !pending, !stopping else { return }
-        guard let source, started || source.startUnconfirmed() else { complete(); return }
+        guard let source, started || source.startUnconfirmed else { complete(); return }
         stopping = true
         Task { @MainActor in
             do {
-                try await source.stream.stopCapture()
+                try await source.stop()
                 started = false
                 onEvent("paste_visibility_stopped", nil)
             } catch {
                 onEvent("paste_visibility_stop_failed", error as NSError)
             }
             stopping = false
-            if !started && !source.startUnconfirmed() { complete() }
+            if !started && !source.startUnconfirmed { complete() }
+            stateChanged()
         }
     }
 
@@ -280,7 +347,8 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     static func hasOpaqueCover(
-        _ rows: [[String: Any]], window: CGWindowID, owner: pid_t, frame: CGRect
+        _ rows: [[String: Any]], window: CGWindowID, owner: pid_t, frame: CGRect,
+        isDecoration: @MainActor ([String: Any]) -> Bool = AgentPointer.isDecoration
     ) -> Bool {
         func bounds(_ row: [String: Any]) -> CGRect? {
             guard let raw = row[kCGWindowBounds as String] as? [String: Any] else { return nil }
@@ -292,13 +360,34 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
             (rows[target][kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
             bounds(rows[target]) == frame
         else { return false }
-        return rows[..<target].contains { row in
+        var tiles = [CGRect]()
+        for row in rows[..<target] {
             guard let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 1, pid != owner,
                 (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
                 (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 1,
-                let cover = bounds(row)
-            else { return false }
-            return cover.contains(frame)
+                let cover = bounds(row), cover.intersects(frame), !isDecoration(row)
+            else { continue }
+            // A clear agent pointer panel tracks the entire host frame
+            // with window alpha 1. Its process can also own a real preview.
+            if cover.contains(frame) { return true }
+            tiles.append(cover.intersection(frame))
         }
+        guard tiles.count > 1 else { return false }
+        // Between consecutive x edges the covering windows cannot change.
+        // Require continuous vertical coverage in each strip, including at
+        // fractional display coordinates. Overlap cannot fill an unrelated gap.
+        tiles.sort { $0.minY < $1.minY }
+        let edges = Set(tiles.flatMap { [$0.minX, $0.maxX] }).sorted()
+        guard edges.first == frame.minX, edges.last == frame.maxX else { return false }
+        for (left, right) in zip(edges, edges.dropFirst()) {
+            var bottom = frame.minY
+            for tile in tiles where tile.minX <= left && tile.maxX >= right {
+                guard tile.minY <= bottom else { return false }
+                bottom = max(bottom, tile.maxY)
+                if bottom >= frame.maxY { break }
+            }
+            guard bottom >= frame.maxY else { return false }
+        }
+        return true
     }
 }

@@ -121,7 +121,7 @@ pub(crate) fn run_with_geometry(projection: &Projection, facts: &FactSnapshot, g
         projection,
         geometry,
         facts: Some(facts),
-        atoms: None,
+        shapes: None,
     };
     let interface = GeometricPlan::seed(&context, true).unwrap();
     let atoms = plan_atoms(
@@ -133,7 +133,7 @@ pub(crate) fn run_with_geometry(projection: &Projection, facts: &FactSnapshot, g
         },
     )
     .unwrap();
-    prepare(&interface, projection, &atoms, facts, geometry).unwrap()
+    select(&interface, projection, &mut Default::default(), facts, geometry).finish(&atoms, geometry).unwrap()
 }
 
 pub(crate) fn viewport_fixture(repeated_selection: bool) -> (Projection, FactSnapshot, Geometry) {
@@ -309,10 +309,10 @@ fn viewport_table_renders_source_references_and_values_in_their_bound_columns() 
         projection: &projection,
         geometry: &geometry,
         facts: Some(&facts),
-        atoms: None,
+        shapes: None,
     }, true).unwrap();
     let atoms = plan_atoms(&projection, &AtomOptions::default()).unwrap();
-    let collections = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let collections = select(&interface, &projection, &mut Default::default(), &facts, &geometry).finish(&atoms, &geometry).unwrap();
     let mut options = WriterOptions::default();
     options.collections = Some(&collections);
     let rendered = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
@@ -366,7 +366,7 @@ fn native_table_moves_matching_cell_rows_to_the_record_without_geometry() {
     let document = run(&projection, &facts);
     let table = &document.tables[&NodeId(0)];
     assert_eq!(table.layout, "table");
-    assert_eq!(table.detail_fields.iter().filter(|field| field.slot.key == "rowRange")
+    assert_eq!(table.detail_fields.iter().filter(|field| field.key == "rowRange")
         .map(|field| field.reference).collect::<Vec<_>>(), [NodeId(2), NodeId(4), NodeId(6)]);
 }
 
@@ -381,7 +381,7 @@ fn simple_outline_defers_only_exact_original_fields_and_removes_shared_deferred_
         table
             .detail_fields
             .iter()
-            .map(|item| (item.reference, item.slot.key.as_str()))
+            .map(|item| (item.reference, item.key))
             .collect::<Vec<_>>(),
         [
             (NodeId(1), "index"),
@@ -412,15 +412,15 @@ fn mixed_outline_reports_contiguous_levels_once_in_full_and_member_records() {
         &projection,
         &AtomOptions { compact: true, captured_details: true, ..AtomOptions::default() },
     ).unwrap();
-    let atom_evidence = atoms.layout_evidence();
+    let atom_evidence = crate::geometric::layout_inputs(&projection);
     let context = GeometricContext {
         projection: &projection,
         geometry: &geometry,
         facts: Some(&facts),
-        atoms: Some(&atom_evidence),
+        shapes: Some(&atom_evidence),
     };
     let interface = GeometricPlan::build(&context, true).unwrap();
-    let document = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let document = select(&interface, &projection, &mut Default::default(), &facts, &geometry).finish(&atoms, &geometry).unwrap();
     let mut options = WriterOptions::from_plans(&interface, &atoms, None, None, None, None).unwrap();
     options.collections = Some(&document);
     let section = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
@@ -447,7 +447,7 @@ fn unavailable_suffix_can_keep_complete_prefix_but_unproved_or_overlapping_exten
     assert_eq!(table.layout, "table");
     assert_eq!(table.rows.len(), 2);
     assert_eq!(table.remaining_refs, [NodeId(5)]);
-    assert_eq!(table.detail_fields.iter().map(|field| (field.reference, field.slot.key.as_str()))
+    assert_eq!(table.detail_fields.iter().map(|field| (field.reference, field.key))
         .collect::<Vec<_>>(), [(NodeId(2), "rowRange"), (NodeId(4), "rowRange")]);
 
     let (projection, facts) = fixture(true, 3, false, true, false);
@@ -502,7 +502,8 @@ fn compact_outline_delivers_the_row_and_retains_independent_cells() {
             "children":{"kind":"children","targets":[],"positions":[],"total":0}}}
     },"issues":[]}"#);
     let aliases = (0..7).map(|id| (id.to_string(), NodeId(id))).collect();
-    let projection = Projection::prepare(projected, &aliases, ProjectionOptions { compact: true, ..Default::default() }).unwrap();
+    let mut projection = Projection::prepare(projected, &aliases, ProjectionOptions { compact: true, ..Default::default() }).unwrap();
+    projection.work = crate::work::Work::traced(7);
     let facts = FactSnapshot { observation, facts: Value::Null, metadata: Value::Null, query: Value::Null };
     let geometry = (0..7).map(|id| (NodeId(id), crate::geometry::Box {
         space: "screen".to_owned(),
@@ -511,12 +512,24 @@ fn compact_outline_delivers_the_row_and_retains_independent_cells() {
         width: 100.0,
         height: 20.0,
     })).collect();
-    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..AtomOptions::default() }).unwrap();
-    let atom_evidence = atoms.layout_evidence();
+    let atom_evidence = crate::geometric::layout_inputs(&projection);
     let interface = GeometricPlan::build(&GeometricContext {
-        projection: &projection, geometry: &geometry, facts: Some(&facts), atoms: Some(&atom_evidence),
+        projection: &projection, geometry: &geometry, facts: Some(&facts), shapes: Some(&atom_evidence),
     }, true).unwrap();
-    let mut collections = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let mut demand = crate::content::DisplayDemand::select(&projection, &interface, &Default::default(), false).unwrap();
+    let selected = select(&interface, &projection, &mut demand, &facts, &geometry);
+    let options = AtomOptions { compact: true, ..AtomOptions::default() };
+    let mut budget = Default::default();
+    let selection = crate::render::atoms::select_fields(
+        &projection, &options, demand, &Default::default(), &mut budget,
+    ).unwrap();
+    let atoms = crate::render::atoms::selected_atoms(&projection, &options, selection, &mut budget).unwrap();
+    let mut collections = selected.finish(&atoms, &geometry).unwrap();
+    let work = || {
+        let result = projection.work.report(&["outline".to_owned()], false);
+        result.get("roots").unwrap().get("outline").unwrap().clone()
+    };
+    assert_eq!(work().get("unused_atoms"), Some(&Value::Int(7)));
     let mut options = WriterOptions::default();
     options.collections = Some(&collections);
     let section = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
@@ -527,6 +540,9 @@ fn compact_outline_delivers_the_row_and_retains_independent_cells() {
     assert!(section.nodes.iter().any(|row| row.reference == "6"));
     assert!(section.text.lines().any(|line| line.trim_start().starts_with("6 ") && line.contains("Edit")), "{}", section.text);
     assert_eq!(collections.folded_outline_members().collect::<Vec<_>>(), [NodeId(2), NodeId(4)]);
+    assert!(section.text.contains("Cells [cell (reports focus)]"));
+    assert_eq!(work().get("unused_atoms"), Some(&Value::Int(0)));
+    assert_eq!(work().get("prefix_only_atoms"), Some(&Value::Int(2)));
     assert_eq!(projection.by_reference("2").unwrap().reference, "2");
     assert_eq!(projection.by_reference("4").unwrap().reference, "4");
     collections.retain_unclaimed_representatives(|id| id == NodeId(3));
@@ -566,8 +582,8 @@ fn consecutive_unread_rows_publish_indices_and_stop_at_selection_or_a_different_
     let geometry = Geometry::new();
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..Default::default() }).unwrap();
     let interface = GeometricPlan::build(&GeometricContext { projection: &projection, geometry: &geometry,
-        facts: Some(&facts), atoms: None }, false).unwrap();
-    let document = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+        facts: Some(&facts), shapes: None }, false).unwrap();
+    let document = select(&interface, &projection, &mut Default::default(), &facts, &geometry).finish(&atoms, &geometry).unwrap();
     let mut options = WriterOptions::default();
     options.collections = Some(&document);
     let rendered = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;

@@ -8,12 +8,14 @@ from .client.targets import Target
 from .client.touch import TouchGesture
 from .client.visual import VisualElement
 from .errors import ComputerUseError
+from .frames import Frame, FrameStream
 from .visual.model import VisualElementInfo, VisualIndex, VisualRef
 from .types import (
     ActionResult,
     ActionImpact,
     ActualInputImpact,
     InputAttempt,
+    InputProgress,
     InputEffect,
     PreparationImpact,
     AppInfo,
@@ -25,6 +27,7 @@ from .types import (
     ElementMatch,
     ElementPath,
     ElementSelector,
+    ElementState,
     Observation,
     ObservationError,
     Point,
@@ -40,6 +43,7 @@ __all__ = [
     "ActionImpact",
     "ActualInputImpact",
     "InputAttempt",
+    "InputProgress",
     "InputEffect",
     "PreparationImpact",
     "App",
@@ -54,9 +58,12 @@ __all__ = [
     "DragFeedback",
     "DragState",
     "Element",
+    "Frame",
+    "FrameStream",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",
+    "ElementState",
     "Observation",
     "ObservationError",
     "Point",

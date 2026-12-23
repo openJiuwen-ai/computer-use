@@ -128,6 +128,26 @@ fn carries_value(node: &ProjectionNode) -> bool {
         || (role(node) == "cell" && truth(node, "name"))
 }
 
+impl ProjectionNode {
+    // Editable describes the group itself, even when it contains other controls.
+    // Focus alone can belong to a wrapper. Check original children before pruning.
+    fn unnamed_input(&self) -> bool {
+        if role(self) != "group" || !truth(self, "_factBacked")
+            || truth(self, "name") || truth(self, "description")
+        {
+            return false;
+        }
+        let Some(caps) = capabilities(self) else { return false };
+        let allowed = |name| caps.get(name).and_then(Value::as_str) != Some("unavailable");
+        truth(self, "editable") && (allowed("typeText") || allowed("replaceText"))
+            || self.native_children.is_empty() && (cap(self, "focus") || truth(self, "focusable") && allowed("focus"))
+    }
+
+    pub(crate) fn input_only_content(&self) -> Result<bool> {
+        Ok(self.unnamed_input() && !has_display_value(self) && !independent(self, false)?)
+    }
+}
+
 fn independent(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
     let role = role(node);
     let fact_backed = truth(node, "_factBacked");
@@ -179,6 +199,7 @@ fn layout(node: &ProjectionNode, ignore_preserve_group: bool, ignore_focus: bool
         && !truth(node, "description")
         && !has_display_value(node)
         && !independent(node, ignore_preserve_group)?
+        && !node.unnamed_input()
         && !truth(node, "pressable")
         && !truth(node, "selectable")
         && !explicit_false(node, "enabled")
@@ -189,7 +210,7 @@ fn layout(node: &ProjectionNode, ignore_preserve_group: bool, ignore_focus: bool
         && !node.disclosure_state().is_some())
 }
 
-fn anonymous(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
+pub(super) fn anonymous(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
     Ok(layout(node, ignore_preserve_group, false, false)?
         && !truth(node, "identifier")
         && !explicit_false(node, "visible")
@@ -254,6 +275,11 @@ pub(super) fn display_boundaries(
         || truth(node, "shortcut")
         || truth(node, "submenu");
     let state = focused == Some(node.id)
+        // A partial or conflicting report replaces the ordinary flag. Its
+        // owner still has state to display even when the caption repeats.
+        || node.fields.iter().any(|(name, _)| matches!(name.as_str(),
+            "selectionReport" | "enabledReport" | "toggleReport" | "focusReport" | "busyReport" | "expansionReport"
+        ))
         || ["focused", "selected", "focusable", "offscreen", "busy", "modal"]
             .iter().any(|name| node.field(name).and_then(Value::as_bool) == Some(true))
         || ["enabled", "visible", "showing"].iter().any(|name| explicit_false(node, name))
@@ -360,6 +386,7 @@ impl Projection {
     }
 
     pub(super) fn keep(&self, id: NodeId) -> bool {
+        if self.sources.labels.separate.contains(&id) || self.sources.bands.contains_key(&id) { return true; }
         let Some(subtree) = self.options.subtree else { return false };
         if subtree == id {
             return true;
@@ -397,6 +424,7 @@ impl Projection {
             && !truth(node, "valueExpected")
             && !protected_content(node)?
             && !truth(node, "incompleteLabelRelation")
+            && node.field("itemStatus") == target.field("itemStatus")
             && !capabilities(node).and_then(Value::as_map).is_some_and(|caps| {
                 caps.iter().any(|(_, value)| value.as_str() == Some("available"))
             })
@@ -569,8 +597,14 @@ impl Projection {
         {
             removable = anonymous(node, true)?;
         }
-        let raw_layout = truth(node, "_factBacked") && role(node) == "group"
-            && explicit_false(node, "isControlElement") && explicit_false(node, "isContentElement");
+        // A provider's raw-view flags say nothing about a card boundary.
+        // Only drop the heading of a passive group filling its parent's
+        // exact viewport. The source and its children stay in the layout.
+        let raw_layout = compact && role(node) == "group" && parent == node.parent
+            && self.anchor(id).is_some_and(|anchor| anchor.fills_parent && !anchor.boundary && !anchor.independent)
+            && evidence.reports.get(id.0).is_some_and(|report| report.non_content() && report.passive())
+            && !evidence.contested_sources.contains(&id) && !evidence.independent_endpoints.contains(&id)
+            && !evidence.incomplete_children.contains(&id);
         if !self.keep(id) && Some(id) != self.options.focused && removable
             && (!in_table || !matches!(role(node), "cell" | "column"))
             && (node.children.len() <= 1 || sole_wrapper || raw_layout)
@@ -582,7 +616,7 @@ impl Projection {
         Ok(None)
     }
 
-    fn complete_caption<'a>(
+    pub(crate) fn complete_caption<'a>(
         &self, node: &'a ProjectionNode, name: &str, evidence: &CompressionEvidence,
     ) -> Option<&'a str> {
         let (_, presented) = node.provenance.iter().find(|(key, _)| key == name)?;
@@ -608,12 +642,32 @@ impl Projection {
         Some(text)
     }
 
+    /// A matching title on a passive wrapper describes its control. Retain
+    /// both sources so layout can share just the title, if they stay together.
+    pub(crate) fn wrapper_title(
+        &self, wrapper: &ProjectionNode, control: &ProjectionNode, evidence: &CompressionEvidence,
+    ) -> bool {
+        if role(wrapper) != "group" || !truth(wrapper, "_factBacked")
+            || control.parent != Some(wrapper.id) || wrapper.scope != control.scope
+            || !same_blocking(wrapper, control)
+            || !matches!(super::field(&wrapper.native_fields, "actions").and_then(Value::as_seq), Some([]))
+            || !matches!(display_boundaries(wrapper, evidence, self.options.focused, true), Ok(0))
+            || ["linkedLabel", "titleRef", "labelTargets", "incompleteLabelRelation"].iter().any(|key| truth(wrapper, key))
+            || evidence.contested_sources.contains(&control.id) || evidence.incomplete_content.contains(&control.id)
+            || evidence.complete_children.get(&wrapper.id).map(Vec::as_slice) != Some(&[control.id])
+        {
+            return false;
+        }
+        self.complete_caption(wrapper, "name", evidence)
+            .is_some_and(|title| self.complete_caption(control, "name", evidence) == Some(title))
+    }
+
     fn covered_caption(
         &self, node: &ProjectionNode, child: &ProjectionNode, evidence: &CompressionEvidence, geometry: &Geometry,
     ) -> bool {
         if !self.options.native_facts
             || ["linkedLabel", "titleRef", "incompleteLabelRelation"].iter().any(|key| truth(node, key))
-            || self.targets.iter().any(|(_, targets)| targets.contains(&node.reference))
+            || self.sources.labels.by_target.contains_key(&node.id)
             || evidence.incomplete_content.contains(&child.id)
             || !geometry.get(&node.id).is_some_and(|bounds| geometry.get(&child.id) == Some(bounds))
         {
@@ -686,7 +740,9 @@ impl Projection {
             current = *following;
         }
         let named = ["name", "description"].iter().any(|key| !empty_content(node.field(key)));
-        if named && !self.covered_caption(node, child, evidence, geometry) {
+        if named && (!self.covered_caption(node, child, evidence, geometry)
+            || ordinary_control(child) && self.wrapper_title(node, child, evidence))
+        {
             return Ok(None);
         }
         let child = child.id;
@@ -788,9 +844,9 @@ impl Projection {
                 self.node_mut(parent)?.children.push(child);
                 put(&mut self.node_mut(child)?.fields, "outlineDepth", Value::Int(depth));
                 self.changes.push(Value::Map(vec![
-                    ("sourceRef".to_owned(), Value::Text(row_reference.clone())),
-                    ("kind".to_owned(), Value::Text("outline".to_owned())),
-                    ("targetRef".to_owned(), Value::Text(parent_ref)),
+                    ("sourceRef".to_owned(), Value::text(row_reference.clone())),
+                    ("kind".to_owned(), Value::text("outline".to_owned())),
+                    ("targetRef".to_owned(), Value::text(parent_ref)),
                 ]));
                 stack.truncate(index + 1);
             } else {

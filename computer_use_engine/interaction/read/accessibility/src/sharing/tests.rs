@@ -1,12 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use super::*;
+use super::{slices::TextSliceMode, *};
 use crate::{
     facts::FactSnapshot, geometric::GeometricContext, projection::ProjectionOptions,
     render::atoms::{plan_atoms, AtomOptions}, wire::decode_json,
 };
 
-fn value(source: &str) -> Value { Value::Text(source.to_owned()) }
+fn value(source: &str) -> Value { Value::text(source.to_owned()) }
 fn json(source: &str) -> Value { decode_json(source.as_bytes()).unwrap() }
 fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
@@ -58,7 +58,7 @@ fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..AtomOptions::default() }).unwrap();
     let geometry = HashMap::new();
     let interface = GeometricPlan::build(&GeometricContext {
-        projection: &projection, geometry: &geometry, facts: None, atoms: None,
+        projection: &projection, geometry: &geometry, facts: None, shapes: None,
     }, false).unwrap();
     let excluded = HashSet::new();
     let plan = |snapshot: &FactSnapshot| {
@@ -130,6 +130,12 @@ fn text_reuse_requires_original_ancestry_and_keeps_exact_unicode_ranges() {
     assert_eq!(excerpt.fragments[0].start, 0);
     assert_eq!(excerpt.fragments[1].end, child.chars().count());
     let destination = selected.destinations().next().unwrap();
+    let original = snapshot.observation.get("nodes").unwrap();
+    let body = original.get("leaf").unwrap().get("control_value").unwrap().get("value").unwrap().as_str().unwrap();
+    let title = original.get("root").unwrap().get("name").unwrap().as_str().unwrap();
+    assert_eq!(body.as_ptr(), excerpt.source.value.as_ptr());
+    assert_eq!(title.as_ptr(), excerpt.anchor.value.as_ptr());
+    assert_eq!(body.as_ptr(), destination.get("value").unwrap().as_str().unwrap().as_ptr());
     assert_eq!(destination.get("scope"), Some(&Value::Seq(vec![value("session"), value("capture"), value("1")])));
     assert!(destination.get("statement").and_then(Value::as_str).unwrap().ends_with("captured details: element 2]"));
     assert_eq!(atoms.atoms[&NodeId(1)].slots.iter().find(|slot| slot.key == "value").unwrap().value, value(&child));
@@ -137,4 +143,82 @@ fn text_reuse_requires_original_ancestry_and_keeps_exact_unicode_ranges() {
     *snapshot.observation.get_mut("nodes").unwrap().get_mut("leaf").unwrap().get_mut("relations").unwrap()
         = json(r#"{"parent":{"kind":"parent","targets":["other"],"evidence":"reported"}}"#);
     assert!(plan(&snapshot).plans.is_empty());
+}
+
+#[test]
+fn complete_mirror_preserves_original_range_and_never_crosses_field_declarations() {
+    let body = "開場🧪\r\n".repeat(30);
+    let projection = projection(map([
+        ("ref", value("7")), ("role", value("textArea")), ("value", value(&body)),
+        ("children", Value::Seq(vec![map([
+            ("ref", value("32")), ("role", value("staticText")), ("value", value(&body)),
+            ("children", Value::Seq(Vec::new())),
+        ])])),
+    ]), &["7", "32"]);
+    let control = || map([("value", value(&body))]);
+    let snapshot = FactSnapshot {
+        observation: map([("session", value("session")), ("id", value("capture")), ("nodes", map([
+            ("editor", map([
+                ("control_value", control()),
+                ("relations", json(r#"{"children":{"kind":"children","targets":["display"]}}"#)),
+            ])),
+            ("display", map([("control_value", control())])),
+        ]))]),
+        facts: Value::Null, metadata: Value::Null, query: Value::Null,
+    };
+    let atoms = plan_atoms(&projection, &AtomOptions::default()).unwrap();
+    let sources = HashSet::new();
+    let plan = |slots: &HashSet<_>| {
+        plan_text_slices(TextSliceRequest {
+            projection: &projection, atoms: &atoms, snapshot: &snapshot, value_fields: None,
+            disclosure: None, excluded_sources: &sources, excluded_slots: slots,
+        }).unwrap()
+    };
+    let selected = plan(&HashSet::new());
+    let exact = selected.get(NodeId(1), "value").unwrap();
+    assert_eq!(exact.mode, TextSliceMode::Same);
+    assert_eq!((exact.start_utf16, exact.end_utf16), (0, body.encode_utf16().count()));
+    assert_eq!(exact.statement(), "same text as element 7.Value");
+    let destination = exact.destination();
+    assert_eq!(destination.get("native"), Some(&value("display")));
+    assert_eq!(destination.get("anchorNative"), Some(&value("editor")));
+    assert_eq!(destination.get("value"), Some(&value(&body)));
+    for id in [NodeId(0), NodeId(1)] {
+        assert!(plan(&HashSet::from([(id, "value".to_owned())])).plans.is_empty());
+    }
+}
+
+#[test]
+fn unavailable_peer_command_keeps_its_qualification_on_the_control() {
+    let members = ["1", "2", "3", "4", "5"];
+    for available in [false, true] {
+        let command = map([
+            ("name", value("Invoke.Invoke")), ("kind", value("invoke")), ("available", Value::Bool(available))
+        ]);
+        let buttons = members.iter().map(|reference| map([
+            ("ref", value(reference)), ("role", value("button")), ("name", value(reference)),
+            ("capabilities", map([("click", value("unknown"))])),
+            ("children", Value::Seq(Vec::new())), ("actions", Value::Seq(vec![command.clone()])),
+        ])).collect();
+        let projection = projection(map([
+            ("ref", value("0")), ("role", value("window")), ("children", Value::Seq(buttons)),
+        ]), &["0", "1", "2", "3", "4", "5"]);
+        let atoms = plan_atoms(&projection, &AtomOptions {
+            compact: true, captured_details: true, ..AtomOptions::default()
+        }).unwrap();
+        let interface = GeometricPlan::build(&GeometricContext {
+            projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None,
+        }, false).unwrap();
+        let mut evidence = SharingEvidence::default();
+        for id in 1..=members.len() {
+            evidence.actions.insert(NodeId(id), ActionCatalogue {
+                names: vec!["Invoke.Invoke".into()], keys: vec![command.clone()],
+            });
+        }
+        let plan = plan_sharing(SharingRequest {
+            projection: &projection, interface: &interface, atoms: &atoms, evidence: &evidence,
+            compression: None, disclosure: None, excluded_sources: &HashSet::new(),
+        }).unwrap();
+        assert_eq!(plan.omitted_actions.len(), if available { members.len() } else { 0 });
+    }
 }

@@ -52,6 +52,7 @@ namespace ComputerUse.Windows
                 // checks this fresh state and pinned native identity, then no
                 // further provider query separates that guard from dispatch.
                 ValidateSelectionInsertFinalPass.Run(sequence, state, request);
+                operation.CheckOwnership();
                 SendSelectionInsertPass.Run(sequence, buffer, operation, request, result);
                 if (replacement != null)
                     result["detail"] = "Native full-selection text edit dispatched to the original Edit.";
@@ -99,6 +100,15 @@ namespace ComputerUse.Windows
                     }
                 }
             }
+            if (operation.VirtualKeyboard && (operation.Dispatched || primary != null))
+            {
+                // EM_REPLACESEL is one indivisible call. The acknowledgement
+                // covers the entire buffer but says nothing about filtering.
+                bool accepted = Equals(result["dispatch"], "dispatched");
+                int count = Math.Max(1, text.Length);
+                InputProgress.Record(operation, result, text.Length == 0 ? "command" : "utf16", count,
+                                     accepted ? count : 0, operation.Dispatched && !accepted, primary);
+            }
             if (primary != null)
                 ExceptionDispatchInfo.Capture(primary).Throw();
         }
@@ -114,9 +124,10 @@ namespace ComputerUse.Windows
         {
             replacement.ValidateSelectionTarget(request);
             request.Check();
+            operation.CheckOwnership();
             int timeout = (int)Math.Max(1, Math.Min(100, request.Deadline - Wire.Now));
             result["preparation"] = new[] { "nativeSelection" };
-            operation.SelectionPreparationStarted = true;
+            operation.BeginSelection();
             request.Effect = true;
             NativeSelectionInsertSendResult selected;
             try
@@ -130,6 +141,7 @@ namespace ComputerUse.Windows
             if (selected == null || !selected.Completed)
                 throw new Failure("execution_unknown", selected == null ? "the native selection preparation is uncertain"
                                                                          : selected.Detail ?? "the native selection preparation is uncertain");
+            operation.SelectionReturned();
         }
     }
 }

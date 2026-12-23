@@ -18,8 +18,8 @@ fn overlapping_collection_issues_cannot_prove_exact_cell_placement() {
         let mut fields = facts.observation.as_map().unwrap().to_vec();
         let (_, issuer) = fields.iter_mut().find(|(key, _)| key == "issues").unwrap();
         *issuer = Value::Seq(vec![Value::Map(vec![
-            ("state".to_owned(), Value::Text(state.to_owned())),
-            ("path".to_owned(), Value::Seq(path.into_iter().map(|field| Value::Text(field.to_owned())).collect())),
+            ("state".to_owned(), Value::text(state.to_owned())),
+            ("path".to_owned(), Value::Seq(path.into_iter().map(|field| Value::text(field.to_owned())).collect())),
         ])]);
         let candidate = FactSnapshot {
             observation: Value::Map(fields),
@@ -67,5 +67,26 @@ fn viewport_header_inference_distinguishes_unknown_and_declared_membership() {
             }
             assert_eq!(run_with_geometry(&projection, &facts, &geometry).tables[&NodeId(1)].layout, "table");
         }
+    }
+}
+
+#[test]
+fn dense_enumeration_does_not_require_a_redundant_position_vector() {
+    for (extra, complete) in [
+        ("", true),
+        (r#","inspected_count":1"#, true),
+        (r#","inspected_count":2"#, false),
+        (r#","offset":1"#, false),
+        (r#","positions":[1]"#, false),
+        (r#","positions":[]"#, false),
+        (r#","unavailable_positions":[0]"#, false),
+    ] {
+        let (projection, mut facts) = fixture(false, 1, false, false, false);
+        let rows = facts.observation.get_mut("nodes").unwrap().get_mut("table").unwrap();
+        let children = rows.get_mut("relations").unwrap().get_mut("children").unwrap();
+        *children = decode(&format!(
+            r#"{{"kind":"children","targets":["row1"],"total":1,"evidence":"reported","enumeration":"enumerated"{extra}}}"#
+        ));
+        assert_eq!(run(&projection, &facts).tables.contains_key(&NodeId(0)), complete, "{extra}");
     }
 }

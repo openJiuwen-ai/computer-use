@@ -13,8 +13,8 @@ use super::{
     numbering::NodeId,
     projection::Projection,
     render::{
-        atoms::{AtomPlan, Claim, ClaimKind},
-        details::DetailSource,
+        atoms::{policy, AtomPlan, Claim, ClaimKind},
+        details::render_issues,
         lines::reference_set,
         text::{json, JsonFormat},
         TextError,
@@ -63,6 +63,7 @@ impl<'a> AccountingPart<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct AccountingRequest<'a> {
     pub(crate) snapshot: &'a FactSnapshot,
     pub(crate) semantic: &'a Value,
@@ -87,7 +88,7 @@ pub(crate) struct AccountingPlan {
     pub(crate) uncovered: Vec<&'static str>,
 }
 
-fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+fn text(value: impl Into<crate::value::TextValue>) -> Value { Value::Text(value.into()) }
 
 fn map<K: Into<String>>(items: impl IntoIterator<Item = (K, Value)>) -> Value {
     Value::Map(items.into_iter().map(|(key, value)| (key.into(), value)).collect())
@@ -118,7 +119,8 @@ fn exact(a: &Value, b: &Value) -> bool {
 
 fn scalar(value: &Value) -> String {
     match value {
-        Value::Text(value) | Value::BigInt(value) => value.clone(),
+        Value::Text(value) => value.as_str().to_owned(),
+        Value::BigInt(value) => value.clone(),
         Value::Int(value) => value.to_string(),
         Value::Float(value) => super::value::decimal::float(*value, true),
         Value::Bool(value) => if *value { "True".into() } else { "False".into() },
@@ -146,33 +148,44 @@ impl<K: Clone + Eq + std::hash::Hash, V> Groups<K, V> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SOURCE_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Sources<'a> {
-    request: &'a AccountingRequest<'a>,
+    request: AccountingRequest<'a>,
     aliases: HashMap<&'a str, &'a str>,
     refs: HashMap<&'a str, &'a str>,
     facts: HashMap<&'a str, &'a Value>,
-    fields: HashMap<(&'a str, &'a str), &'a Value>,
 }
 
 impl<'a> Sources<'a> {
-    fn new(request: &'a AccountingRequest<'a>) -> Result<Self> {
-        let mut aliases = HashMap::new();
-        let mut refs = HashMap::new();
-        for (reference, token) in entries(request.semantic.get("refs")) {
+    fn new(request: &AccountingRequest<'a>) -> Result<Self> {
+        #[cfg(test)]
+        SOURCE_INDEX_BUILDS.set(SOURCE_INDEX_BUILDS.get() + 1);
+        let captured = entries(request.semantic.get("refs"));
+        let mut aliases = HashMap::with_capacity(captured.len());
+        let mut refs = HashMap::with_capacity(captured.len());
+        for (reference, token) in captured {
             let token = token.as_str().ok_or(TextError::Invalid("captured alias"))?;
             if aliases.insert(token, reference.as_str()).is_some() || refs.insert(reference.as_str(), token).is_some() {
                 return Err(TextError::Invalid("duplicate captured alias"));
             }
         }
-        let mut facts = HashMap::new();
-        for row in seq(request.snapshot.facts.get("nodes")) {
+        let nodes = seq(request.snapshot.facts.get("nodes"));
+        let mut facts = HashMap::with_capacity(nodes.len());
+        for row in nodes {
             let token = field(row, "node").ok_or(TextError::Invalid("captured fact node"))?;
             if !aliases.contains_key(token) { return Err(TextError::Invalid("captured fact alias")); }
             facts.insert(token, row);
         }
-        let fields = seq(request.semantic.get("fields")).iter().filter_map(|row|
-            Some(((field(row, "ref")?, field(row, "key")?), row.get("value")?))).collect();
-        Ok(Self { request, aliases, refs, facts, fields })
+        Ok(Self { request: *request, aliases, refs, facts })
+    }
+
+    fn field_values(&self) -> HashMap<(&'a str, &'a str), &'a Value> {
+        seq(self.request.semantic.get("fields")).iter().filter_map(|row|
+            Some(((field(row, "ref")?, field(row, "key")?), row.get("value")?))).collect()
     }
 
     fn alias(&self, token: &str) -> Result<&'a str> {
@@ -196,7 +209,7 @@ fn claim_kind(part: &AccountingPart<'_>, claim: &Claim) -> &'static str {
     let source = claim.target;
     let attribute = claim.fact.attribute.as_str();
     if part.collections.is_some_and(|collections| collections.tables.values().any(|table|
-        table.detail_fields.iter().any(|item| item.reference == source && item.slot.key == attribute)))
+        table.detail_fields.iter().any(|item| item.reference == source && item.key == attribute)))
     {
         "details"
     } else if part.groups.is_some_and(|groups| groups.groups.iter().any(|group|
@@ -320,7 +333,8 @@ fn verify_deferred(
 }
 
 fn fields(
-    sources: &Sources<'_>, part: &AccountingPart<'_>, supplements: &mut Groups<String, String>,
+    sources: &Sources<'_>, part: &AccountingPart<'_>, values: &HashMap<(&str, &str), &Value>,
+    supplements: &mut Groups<String, String>,
 ) -> Result<Value> {
     if part.uncompressed { return Ok(Value::Map(Vec::new())); }
     let mut deferred = deferred_fields(part)?;
@@ -335,7 +349,7 @@ fn fields(
         let reference = sources.alias(token)?;
         let native = sources.facts.get(token).ok_or(TextError::Invalid("source fact inventory"))?;
         for (key, raw) in entries(native.get("values")) {
-            let source = sources.fields.get(&(reference, key.as_str())).ok_or(TextError::Invalid("missing source field"))?;
+            let source = values.get(&(reference, key.as_str())).ok_or(TextError::Invalid("missing source field"))?;
             let representation = field(source, "representation").ok_or(TextError::Invalid("source representation"))?;
             if representation == "raw" { continue; }
             let mut row = vec![("ref".to_owned(), text(reference)), ("property".to_owned(), text(key))];
@@ -403,35 +417,11 @@ fn fields(
     Ok(map([("values", Value::Seq(destinations)), ("actions", Value::Seq(actions))]))
 }
 
-pub(crate) fn selection_summary_refs(
-    snapshot: &FactSnapshot, semantic: &Value, projection: &Projection, tokens: &[String],
-) -> Result<HashSet<NodeId>> {
-    let request = AccountingRequest {
-        snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true,
-    };
-    let source = Sources::new(&request)?;
-    let selections = summaries::selection_plan(&source)?;
-    let mut output = HashSet::new();
-    for entry in &selections {
-        let Some(node) = projection.by_reference(&entry.reference) else { continue; };
-        if node.field("selectionRange").is_some_and(|inline| summaries::summarized_interval(entry, inline)) {
-            output.insert(node.id);
-        }
-    }
-    Ok(output)
-}
-
-pub(crate) fn inactive_selection_intervals(
-    snapshot: &FactSnapshot, semantic: &Value, tokens: &[String],
-) -> Result<HashMap<String, (Value, Value)>> {
-    let request = AccountingRequest {
-        snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true,
-    };
-    let sources = Sources::new(&request)?;
-    Ok(summaries::selection_plan(&sources)?.into_iter().filter_map(|entry| {
-        let (location, length) = entry.inactive_interval()?;
-        Some((entry.reference, (Value::Int(location), Value::Int(length))))
-    }).collect())
+/// Selection summaries, deferred actions and agent notes all use the same
+/// captured identities. Only the projected destinations vary between roots.
+pub(crate) struct ModelSources<'a> {
+    source: Sources<'a>,
+    selections: Vec<summaries::Selection>,
 }
 
 #[derive(Default)]
@@ -440,26 +430,56 @@ pub(crate) struct ActionDeferrals {
     pub(crate) projected: HashSet<(NodeId, usize)>,
 }
 
-pub(crate) fn deferred_actions(
-    snapshot: &FactSnapshot, semantic: &Value, projection: &Projection, tokens: &[String],
-) -> Result<ActionDeferrals> {
-    if !projection.options.compact || !projection.options.public_api || !projection.options.share_descriptions
-        || projection.options.subtree.is_some()
-    {
-        return Ok(ActionDeferrals::default());
+impl<'a> ModelSources<'a> {
+    pub(crate) fn new(snapshot: &'a FactSnapshot, semantic: &'a Value, tokens: &'a [String]) -> Result<Self> {
+        let source = Sources::new(&AccountingRequest {
+            snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true,
+        })?;
+        let selections = summaries::selection_plan(&source)?;
+        Ok(Self { source, selections })
     }
-    let request = AccountingRequest {
-        snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true,
-    };
-    let source = Sources::new(&request)?;
-    let native = actions::mechanisms(&source, projection)?;
-    let projected = actions::projected_mechanisms(&source, projection, &native)?;
-    Ok(ActionDeferrals { native, projected })
+
+    pub(crate) fn atom_sources(&self) -> policy::Captured<'_> {
+        policy::Captured::new(
+            self.source.request.snapshot, self.source.request.semantic, &self.source.refs, &self.source.facts,
+        )
+    }
+
+    pub(crate) fn selection_summary_refs(&self, projection: &Projection) -> HashSet<NodeId> {
+        let mut output = HashSet::new();
+        for entry in &self.selections {
+            let Some(node) = projection.by_reference(&entry.reference) else { continue; };
+            if node.field("selectionRange").is_some_and(|inline| summaries::summarized_interval(entry, inline)) {
+                output.insert(node.id);
+            }
+        }
+        output
+    }
+
+    pub(crate) fn deferred_actions(&self, projection: &Projection) -> Result<ActionDeferrals> {
+        if !projection.options.compact || !projection.options.public_api || !projection.options.share_descriptions
+            || projection.options.subtree.is_some()
+        {
+            return Ok(ActionDeferrals::default());
+        }
+        let native = actions::mechanisms(&self.source, projection)?;
+        let projected = actions::projected_mechanisms(&self.source, projection, &native)?;
+        Ok(ActionDeferrals { native, projected })
+    }
+
+    pub(crate) fn model_notes(&self) -> Result<Vec<(String, String)>> {
+        summaries::model_notes(&self.source, &self.selections)
+    }
 }
 
-pub(crate) fn model_notes(snapshot: &FactSnapshot, semantic: &Value, tokens: &[String]) -> Result<Vec<(String, String)>> {
-    let request = AccountingRequest { snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true };
-    summaries::model_notes(&Sources::new(&request)?)
+pub(crate) fn inactive_selection_intervals(
+    snapshot: &FactSnapshot, semantic: &Value, tokens: &[String],
+) -> Result<HashMap<String, (Value, Value)>> {
+    let model = ModelSources::new(snapshot, semantic, tokens)?;
+    Ok(model.selections.into_iter().filter_map(|entry| {
+        let (location, length) = entry.inactive_interval()?;
+        Some((entry.reference, (Value::Int(location), Value::Int(length))))
+    }).collect())
 }
 
 fn compact_notes_for_sources(
@@ -502,11 +522,14 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
     let mut residual = relations::Residual::default();
     let mut action_accounting = actions::ActionAccounting::default();
     let concise = request.public_api && request.share_descriptions;
+    // Only the detailed accounting pass needs every semantic field value.
+    let values = sources.field_values();
     for part in request.parts {
-        let mut accounted = fields(&sources, part, &mut supplements)?;
+        let mut accounted = fields(&sources, part, &values, &mut supplements)?;
         relations::account(&sources, part, &mut residual, &mut output.relation_sources)?;
         if let Some(disclosure) = part.disclosure {
-            let mut rendered = Vec::new();
+            let mut rendered = [Vec::new(), Vec::new()];
+            let descriptions = ["Captured full text", "Captured partial text"];
             let mut records = Vec::new();
             for (owner, excerpt) in disclosure.entries() {
                 if part.groups.is_some_and(|groups| groups.groups.iter().any(|group|
@@ -517,17 +540,22 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
                 }
                 let reference = sources.reference(owner)?;
                 let field_name = &excerpt.source.native_field;
-                rendered.push(format!("\t{reference} {field_name}: {}", quoted(&excerpt.source.value)?));
+                let index = usize::from(excerpt.source.partial);
+                rendered[index].push(format!("\t{reference} {field_name}: {}", quoted(&excerpt.source.value)?));
                 records.push(map([
                     ("ref", text(reference)), ("field", text(field_name)), ("attribute", text(&excerpt.source.attribute)),
-                    ("value", text(&excerpt.source.value)), ("ranges", Value::Seq(excerpt.fragments.iter().map(|item|
+                    ("value", Value::Text(excerpt.source.value.clone())), ("ranges", Value::Seq(excerpt.fragments.iter().map(|item|
                         Value::Seq(vec![Value::Int(item.start as i64), Value::Int(item.end as i64)])).collect())),
                     ("native", text(sources.token(owner)?)),
-                    ("visibility", text("details")), ("representation", text("Captured full text")), ("target", text(reference)),
+                    ("visibility", text("details")), ("representation", text(descriptions[index])), ("target", text(reference)),
                 ]));
             }
-            if !rendered.is_empty() {
-                output.diagnostic_prefixes.push(format!("Captured full text (excerpted in the interface):\n{}", rendered.join("\n")));
+            for (description, lines) in descriptions.into_iter().zip(rendered) {
+                if !lines.is_empty() {
+                    output.diagnostic_prefixes.push(format!("{description} (excerpted in the interface):\n{}", lines.join("\n")));
+                }
+            }
+            if !records.is_empty() {
                 if let Value::Map(fields) = &mut accounted { fields.push(("capturedTextExcerpts".to_owned(), Value::Seq(records))); }
             }
         }
@@ -576,11 +604,10 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
     }
     let issues = seq(request.snapshot.observation.get("issues"));
     if !issues.is_empty() {
-        let native = DetailSource::new(
-            sources.capture("backend")?, sources.capture("session")?, sources.capture("id")?, &[],
-            &request.snapshot.facts, issues, sources.refs.iter().map(|(reference, token)| (*reference, *token)),
-        )?.with_typed_alternatives(request.snapshot.metadata.get("issue_alternatives"));
-        let (rendered, records) = native.read_issues(None)?;
+        let (rendered, records) = render_issues(
+            sources.capture("session")?, sources.capture("id")?, request.snapshot.metadata.get("issue_alternatives"),
+            None, issues.iter().enumerate(), |token| sources.aliases.get(token).copied().map(text),
+        )?;
         if !rendered.is_empty() { output.diagnostic_prefixes.push(rendered); }
         for record in records {
             let Value::Map(mut record) = record else { return Err(TextError::Invalid("native issue record")); };
@@ -640,7 +667,8 @@ mod tests {
         let tokens = ["editor".to_owned()];
         let aliases = HashMap::from([("0".to_owned(), NodeId(0))]);
         let projection = Projection::prepare(seq(semantic.get("roots"))[0].clone(), &aliases, Default::default()).unwrap();
-        assert_eq!(selection_summary_refs(&snapshot, &semantic, &projection, &tokens).unwrap(), HashSet::from([NodeId(0)]));
+        let model = ModelSources::new(&snapshot, &semantic, &tokens).unwrap();
+        assert_eq!(model.selection_summary_refs(&projection), HashSet::from([NodeId(0)]));
         let request = AccountingRequest {
             snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &[],
             compact: true, public_api: true, share_descriptions: true,
@@ -665,7 +693,8 @@ mod tests {
         let options = ProjectionOptions { compact: true, public_api: true, share_descriptions: true, ..Default::default() };
         let mut projection = Projection::prepare(seq(semantic.get("roots"))[0].clone(), &aliases, options).unwrap();
         projection.roots = vec![NodeId(1)];
-        let deferred = deferred_actions(&snapshot, &semantic, &projection, &tokens).unwrap();
+        let model = ModelSources::new(&snapshot, &semantic, &tokens).unwrap();
+        let deferred = model.deferred_actions(&projection).unwrap();
         assert_eq!(deferred.native, HashSet::from([(NodeId(1), 1)]));
         assert_eq!(deferred.projected, HashSet::from([(NodeId(1), 0)]));
         let members = [NodeId(0), NodeId(1), NodeId(2)];
@@ -688,11 +717,12 @@ mod tests {
         assert_eq!(field(&capabilities[0], "native"), Some("hidden"));
         assert_eq!(field(&capabilities[0], "target"), Some("2"));
         assert_eq!(plan.diagnostic_prefixes, [
-            "Supporting actions [elements 1]: \"AXCancel\"; availability unknown",
+            "Supporting actions [elements 1]: Cancel [name: \"AXCancel\"]; availability unknown",
             "Native capabilities (reported; no performAction name):\n  [elements 2]: focus unavailable",
         ]);
         let Value::Map(values) = &mut snapshot.observation else { unreachable!() };
         values.iter_mut().find(|(key, _)| key == "issues").unwrap().1 = json(r#"[{"path":["nodes","menu","role"],"state":"partial"}]"#);
-        assert!(deferred_actions(&snapshot, &semantic, &projection, &tokens).unwrap().native.is_empty());
+        let model = ModelSources::new(&snapshot, &semantic, &tokens).unwrap();
+        assert!(model.deferred_actions(&projection).unwrap().native.is_empty());
     }
 }

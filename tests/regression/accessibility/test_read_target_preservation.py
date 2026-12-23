@@ -89,7 +89,8 @@ def test_row_selection_from_its_collection(native_read, reported, partial, expec
     snapshot, doc = document(native_read, collection_row(reported, partial=partial))
     states = snapshot.capture.node_view("row")["states"]
     assert states.get("selectable") is True and states.get("selected") is expected
-    assert f"{snapshot.aliases['row']} row ({'selected' if expected else 'selectable'})" in doc.text
+    label = {True: "selected", False: "selectable", None: "selectable, selection unknown"}[expected]
+    assert f"{snapshot.aliases['row']} row ({label})" in doc.text
 
 
 def test_row_selection_respects_local_state_and_evidence(native_read):
@@ -128,8 +129,8 @@ def test_explicitly_collapsed_menu_is_distinct_from_unknown(native_read, role):
 
 
 @pytest.mark.parametrize(("literal", "actions", "fields"), [
-    ('Actions: "AXShowMenu"', ["AXShowMenu"], []),
-    ('Secondary Actions: "Inspect"', ["Inspect"], []),
+    ("Actions: AXShowMenu", ["AXShowMenu"], []),
+    ("Secondary Actions: Inspect", ["Inspect"], []),
     ("Value: North", [], [("AXValue", "North")]),
 ])
 def test_literal_title_cannot_impersonate_a_field(native_read, literal, actions, fields):
@@ -233,3 +234,24 @@ def test_readonly_selection_beyond_relation_note_limit(native_read):
     assert f"{north} row (selected) North" in old[1].text
     assert f"{north} row North" in change and f"{south} row (selected) South" in change
     assert "selectable" not in new[1].text
+
+
+@pytest.mark.parametrize(("local", "expected"), [
+    (0, False), (1, True), (0.0, False), (1.0, True), (False, False), (True, True),
+])
+def test_local_row_selection_has_the_same_priority_for_ax_numbers_and_flags(native_read, local, expected):
+    raw = collection_row([] if expected else ["row"], local=local)
+    snapshot, _ = document(native_read, raw)
+    assert snapshot.capture.node_view("row")["states"]["selected"] is expected
+
+
+@pytest.mark.parametrize("disabled", ["row", "root"])
+@pytest.mark.parametrize("flag", [0, False])
+def test_numeric_and_boolean_disabled_flags_do_not_make_an_ax_row_selectable(native_read, disabled, flag):
+    raw = collection_row(["row"])
+    props = next(row for row in raw["nodes"] if row["id"] == disabled)["properties"]
+    props[:] = [prop for prop in props if prop["key"][-1] != "AXEnabled"]
+    props.append(ax_field("AXEnabled", flag))
+    snapshot, _ = document(native_read, raw)
+    fields = snapshot.capture.node_view("row")["states"]
+    assert fields["selected"] is True and fields.get("selectable") is not True

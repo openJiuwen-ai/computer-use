@@ -12,10 +12,10 @@ namespace ComputerUse.Windows
         internal static void Validate(string text)
         {
             if (Encoding.UTF8.GetByteCount(text) > 1024 * 1024 ||
-                text.Any(c => Char.IsControl(c) || c == '\u2028' || c == '\u2029'))
+                text.Any(c => Char.IsControl(c) && c != '\r' && c != '\n' || c == '\u2028' || c == '\u2029'))
                 throw new Failure(
                     "invalid_request",
-                    "typing requires at most 1 MiB of single-line text; use explicit paste for multiline content");
+                    "typing requires at most 1 MiB of text with optional line breaks, without other control characters");
             for (int n = 0; n < text.Length; n++)
             {
                 if (Char.IsHighSurrogate(text[n]))
@@ -67,11 +67,6 @@ namespace ComputerUse.Windows
         INativeKeyboardSequence BeginSequence(NativeKeyboardState state, Request request);
         NativeTextSelection Selection(NativeKeyboardState state, Request request);
         void SelectAll(NativeKeyboardState state, Request request);
-    }
-
-    internal interface INativePasteClipboardSequence
-    {
-        bool FinalParagraph(Request request);
     }
 
     internal sealed class NativeTextSegment

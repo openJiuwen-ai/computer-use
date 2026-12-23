@@ -55,6 +55,7 @@ import Foundation
     )
     sources = [
         native / "Runtime/ObservationBudget.swift",
+        native / "Objects/AXRead.swift",
         native / "Read/AXAttributeReader.swift",
         root / "tests/native/NativeReadProbeBudgetTest.swift",
         fixture,

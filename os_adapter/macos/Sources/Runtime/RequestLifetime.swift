@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import Foundation
+import os
 
 /// Own one native operation so disconnects cancel it before process shutdown.
 /// The operation's defer blocks run before the returned task finishes.
@@ -22,7 +23,11 @@ import Foundation
         }
     }
 
-    private var active: Task<Void, Never>?
+    // The reader can see EOF while the main actor is inside a synchronous
+    // AX call. Share only the request handle, never desktop or driver state.
+    private let connection = OSAllocatedUnfairLock(initialState: (closed: false, active: Task<Void, Never>?.none))
+    var disconnected: Bool { connection.withLock { $0.closed } }
+    private var active: Task<Void, Never>? { connection.withLock { $0.active } }
     private var deadline: Task<Void, Never>?
     private let waitForDeadline: @MainActor (Int) async throws -> Void
     private var performingGlobalInput = false
@@ -35,24 +40,46 @@ import Foundation
         self.waitForDeadline = waitForDeadline
     }
 
+    nonisolated func inputClosed(shutdown: @escaping @MainActor @Sendable () -> Void) {
+        let task = connection.withLock {
+            $0.closed = true
+            return $0.active
+        }
+        // Cancellation handlers can run synchronously. Keep them outside the
+        // lock. Paired releases and shutdown still belong to the main actor.
+        task?.cancel()
+        DispatchQueue.main.async(execute: shutdown)
+    }
+
+    // On explicit input cancellation the SDK closes its write side at
+    // once, interrupting even a synchronous AX validation. It can still
+    // accept this command's cleanup receipt. Ordinary disconnects stay silent.
+    func canReply(to method: String) -> Bool {
+        if !stopping { return true }
+        guard method == "execute", disconnected, case .caller = cancellation else { return false }
+        return true
+    }
+
     func start(
         timeoutMs: Int? = nil,
         onTimeout: @escaping @MainActor () -> Void = {},
         _ operation: @escaping @MainActor () async -> Void
     ) -> Bool {
-        guard !stopping, active == nil else { return false }
+        guard !stopping, connection.withLock({ !$0.closed && $0.active == nil }) else { return false }
         cancellation = nil
-        active = Task { @MainActor in
+        let task = Task { @MainActor in
             defer {
                 self.deadline?.cancel()
                 self.deadline = nil
-                self.active = nil
+                self.connection.withLock { $0.active = nil }
                 self.cancellation = nil
                 self.performingGlobalInput = false
             }
-            guard !self.stopping else { return }
+            // EOF may have arrived between admission and publishing this task.
+            guard !self.stopping, !self.disconnected else { return }
             await operation()
         }
+        connection.withLock { $0.active = task }
         if let timeoutMs {
             deadline = Task { @MainActor in
                 do { try await self.waitForDeadline(timeoutMs) } catch { return }

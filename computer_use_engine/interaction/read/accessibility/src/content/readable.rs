@@ -31,13 +31,25 @@ pub(crate) trait Sharing {
     fn omitted(&self, source: NodeId, key: &str) -> bool;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Toggle {
+    Glyph(&'static str),
+    State(&'static str),
+}
+
+impl Toggle {
+    pub(crate) fn literal(self) -> &'static str {
+        match self { Self::Glyph(value) | Self::State(value) => value }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ReadableNode {
     pub(crate) note_slots: Vec<String>,
     pub(crate) block_slots: Vec<String>,
     pub(crate) note_actions: Vec<usize>,
     pub(crate) toggle_slot: Option<&'static str>,
-    pub(crate) glyph: Option<&'static str>,
+    pub(crate) toggle: Option<Toggle>,
     pub(crate) notes_only: bool,
     pub(crate) zero_width_space: bool,
     pub(crate) visual_row: Vec<NodeId>,
@@ -90,23 +102,15 @@ fn identifier(value: &Value) -> bool {
         && matches!(suffix, "title" | "label" | "lable" | "name" | "widget" | "button" | "desc" | "line")
 }
 
-fn glyph(role: &str, value: &Value) -> Option<&'static str> {
-    if !matches!(role, "checkBox" | "switch" | "radioButton") { return None; }
-    if role == "checkBox" && value.as_str() == Some("mixed") { return Some("[-]"); }
-    let enabled = match value {
-        Value::Bool(value) => *value,
-        Value::Int(1) => true,
-        Value::Int(0) => false,
-        Value::Text(value) if matches!(value.as_str(), "on" | "true" | "1") => true,
-        Value::Text(value) if matches!(value.as_str(), "off" | "false" | "0") => false,
-        _ => return None,
-    };
-    Some(match (role, enabled) {
-        ("radioButton", true) => "(*)",
-        ("radioButton", false) => "( )",
-        (_, true) => "[x]",
-        (_, false) => "[ ]",
-    })
+fn glyph(role: &str, state: &str) -> Option<&'static str> {
+    match (role, state) {
+        ("checkBox", "mixed") => Some("[-]"),
+        ("checkBox" | "switch", "on") => Some("[x]"),
+        ("checkBox" | "switch", "off") => Some("[ ]"),
+        ("radioButton", "on") => Some("(*)"),
+        ("radioButton", "off") => Some("( )"),
+        _ => None,
+    }
 }
 
 fn passive(atom: &Atom, node: &ProjectionNode, keys: &[String]) -> bool {
@@ -142,7 +146,7 @@ fn form_refs(projection: &Projection, interface: &GeometricPlan) -> Result<HashS
     Ok(refs)
 }
 
-fn zero_width_space(atom: &Atom, node: &ProjectionNode) -> bool {
+pub(crate) fn zero_width_space(atom: &Atom, node: &ProjectionNode) -> bool {
     let [slot] = atom.slots.as_slice() else { return false };
     role(node) == "staticText" && node.children.is_empty() && atom.states.is_empty()
         && !atom.actions_unavailable && !atom.coverage.partial() && !atom.coverage.unexpanded_menu
@@ -193,7 +197,17 @@ fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomP
         let atom = atom(atoms, *reference)?;
         let node = node(projection, *reference)?;
         let role = role(node);
-        let glyph = atom.slots.iter().find(|slot| slot.key == "value").and_then(|slot| glyph(crate::render::lines::value_role(node), &slot.value));
+        let toggle = crate::render::lines::binary_value(node)
+            .filter(|state| atom.slots.iter().any(|slot| slot.key == "value" && slot.value.as_str() == Some(state)))
+            // Verbal states survive wrapping and don't require decoding
+            // which of two similar glyphs indicates the current choice.
+            .and_then(|state| match (atoms.demand.radio_choices.contains(reference)
+                || atoms.demand.toolbar_strips.contains_key(reference), state) {
+                (true, "on") => Some(Toggle::State("on")),
+                (true, "off") => Some(Toggle::State("off")),
+                (true, "mixed") => Some(Toggle::State("mixed")),
+                _ => glyph(crate::render::lines::value_role(node), state).map(Toggle::Glyph),
+            });
         let mut note_slots: Vec<_> = atom.slots.iter().filter(|slot| form.contains(reference)
             && matches!(slot.key.as_str(), "name" | "value") && matches!(role, "staticText" | "image")
             && identifier(&slot.value)).map(|slot| slot.key.clone()).collect();
@@ -209,12 +223,18 @@ fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomP
             && matches!(action.record.get("kind").and_then(Value::as_str), Some("raise" | "increment" | "decrement")))
             .map(|action| action.catalogue_index).collect();
         let zero_width_space = atoms.focused != Some(*reference) && zero_width_space(atom, node);
-        if note_slots.is_empty() && block_slots.is_empty() && note_actions.is_empty() && glyph.is_none()
-            && !zero_width_space { continue; }
-        let notes_only = captions && passive(atom, node, &note_slots);
+        // Only after the exact, complete empty value was placed in details.
+        // Any remaining information, including an action or warning, wins.
+        let blank = role == "staticText" && atoms.demand.incidental_empty_values.contains(reference)
+            && atom.slots.is_empty() && atom.states.is_empty() && atom.actions.is_empty()
+            && !atom.actions_unavailable && atom.declarations.is_empty() && !atom.coverage.partial()
+            && !atom.coverage.unexpanded_menu && !atom.coverage.observation_only;
+        if note_slots.is_empty() && block_slots.is_empty() && note_actions.is_empty() && toggle.is_none()
+            && !zero_width_space && !blank { continue; }
+        let notes_only = blank || captions && passive(atom, node, &note_slots);
         *output.style(*reference) = ReadableNode {
-            note_slots, block_slots, note_actions, toggle_slot: glyph.map(|_| "value"),
-            glyph, notes_only, zero_width_space, visual_row: Vec::new(),
+            note_slots, block_slots, note_actions, toggle_slot: toggle.map(|_| "value"),
+            toggle, notes_only, zero_width_space, visual_row: Vec::new(),
         };
     }
     Ok(output)
@@ -371,14 +391,14 @@ mod tests {
     #[test]
     fn identifiers_and_toggle_symbols_are_exact() {
         for value in ["Title", "_Title", "A_title", "Title_lable", "Field__label"] {
-            assert!(identifier(&Value::Text(value.to_owned())));
+            assert!(identifier(&Value::text(value.to_owned())));
         }
         for value in ["title", "__Title", "A_Label", "你_title", "an ordinary title"] {
-            assert!(!identifier(&Value::Text(value.to_owned())));
+            assert!(!identifier(&Value::text(value.to_owned())));
         }
-        assert_eq!(glyph("checkBox", &Value::Text("mixed".to_owned())), Some("[-]"));
-        assert_eq!(glyph("radioButton", &Value::Bool(true)), Some("(*)"));
-        assert_eq!(glyph("radioButton", &Value::Text("mixed".to_owned())), None);
-        assert_eq!(glyph("checkBox", &Value::Float(1.0)), None);
+        assert_eq!(glyph("checkBox", "mixed"), Some("[-]"));
+        assert_eq!(glyph("radioButton", "on"), Some("(*)"));
+        assert_eq!(glyph("radioButton", "mixed"), None);
+        assert_eq!(glyph("checkBox", "1"), None);
     }
 }
