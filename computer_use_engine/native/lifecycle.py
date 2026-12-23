@@ -344,7 +344,7 @@ class CallLifecycle:
                 self.retired = True
                 if primary_error is None:
                     raise
-                if isinstance(primary_error, ComputerUseError):
+                if isinstance(primary_error, (ComputerUseError, asyncio.CancelledError)):
                     primary_error.scope_cleanup = "unknown"
                 primary_error.add_note("Native operation cleanup unconfirmed: " + str(error))
             finally:

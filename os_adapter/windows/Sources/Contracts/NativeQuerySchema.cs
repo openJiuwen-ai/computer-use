@@ -38,6 +38,10 @@ namespace ComputerUse.Windows
             string kind = Wire.Str(query, "kind");
             switch (kind)
             {
+            case "windowCatalogue":
+                Wire.Keys(query, "kind,appName");
+                Wire.Str(query, "appName");
+                break;
             case "applications":
                 Wire.Keys(query, "kind", "windowTitle,launchSelector,installation,windowSummary");
                 if (query.Count > 2)
@@ -109,7 +113,10 @@ namespace ComputerUse.Windows
                 Wire.Num(query, "limit", 1, 2000, true);
                 break;
             case "inputContext":
-                Wire.Keys(query, "kind,within", "currentReceiver");
+                Wire.Keys(query, "kind,within", "currentReceiver,minimum");
+                if (query.ContainsKey("minimum") &&
+                    (!Wire.Bool(query, "minimum") || query.ContainsKey("currentReceiver")))
+                    throw new Failure("invalid_request", "invalid original-address inspection");
                 var within = Wire.Array(query["within"]);
                 if (within.Length > 16 || within.Any(x => !(x is string) || String.IsNullOrWhiteSpace((string)x)) ||
                     within.Distinct().Count() != within.Length)

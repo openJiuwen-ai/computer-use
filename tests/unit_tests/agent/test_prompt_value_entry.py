@@ -32,7 +32,8 @@ COMPOSER = [
     "send control, never with Return",
     "in a composer Return is a line break",
     "trailing whitespace is stored as content",
-    "select all, delete it, and enter it again",
+    "Text remaining in the editor is not proof of failed delivery",
+    "check the destination entry first",
 ]
 
 VERBATIM_AND_COPY = [
@@ -92,9 +93,10 @@ STORED_RECORD = [
     "from the record the app lists, not from the editor",
 ]
 
-REFUSED_SUBMIT = [
-    "A submit that takes the click and changes nothing",
-    "instead of scrolling for the button or clicking it again",
+UNCONFIRMED_SUBMIT = [
+    "If a submit leaves the same screen",
+    "A delayed response is not a refusal",
+    "do not submit again to test it",
 ]
 
 
@@ -102,16 +104,16 @@ REFUSED_SUBMIT = [
     "phrase",
     CLEAR_BEFORE_TYPING + COMPOSER + VERBATIM_AND_COPY + LOOKUP_AS_FORMULA
     + PICTURE_IDENTITY + STEPS_ARE_DELIVERABLES + ONE_AUTHORING_ROUTE + READ_BACK
-    + EVENT_COUNT + NAMED_VARIANT + STORED_RECORD + REFUSED_SUBMIT,
+    + EVENT_COUNT + NAMED_VARIANT + STORED_RECORD + UNCONFIRMED_SUBMIT,
 )
 def test_value_entry_contract_keeps_every_case(phrase):
     assert phrase in INSTRUCTIONS
 
 
-def test_a_refused_submit_stays_in_the_form_paragraph():
+def test_an_unconfirmed_submit_stays_in_the_form_paragraph():
     form = INSTRUCTIONS.index("Never leave a form you are filling")
-    refused = INSTRUCTIONS.index("A submit that takes the click")
-    assert form < refused < form + 1400
+    unconfirmed = INSTRUCTIONS.index("If a submit leaves the same screen")
+    assert form < unconfirmed < form + 1400
 
 
 def test_the_stored_record_rule_stays_in_the_read_back_paragraph():

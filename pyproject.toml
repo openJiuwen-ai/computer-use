@@ -32,6 +32,7 @@ agent = [
 
 [dependency-groups]
 test = [
+    "filelock>=3.25,<4",
     "mcp>=1.30,<2",
     "pytest>=8.3.5",
     "pytest-html>=4.1.1",
@@ -43,6 +44,8 @@ lint = [
 ]
 build = [
     "build>=1.2.2",
+    "packaging>=24",
+    "pip>=23.1",
     "setuptools>=68",
     "wheel>=0.41.2",
 ]
@@ -68,7 +71,7 @@ computer_use = ["*.pyi", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests"]
+pythonpath = ["tests", "."]
 addopts = ["-v", "--html=outputs/unit_test_report.html", "--self-contained-html", "--ignore=build"]
 
 [tool.coverage.run]

@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from computer_use.interaction.write.model import AttemptOutcome, RecordedStep
+from computer_use.interaction.write.progress import failure
+from computer_use.native.contracts import Dispatch
 
 if TYPE_CHECKING:
     from computer_use.interaction.write.model import NativeInvocation
@@ -43,6 +46,17 @@ async def send_native_unit(invocation: NativeInvocation, native: NativePort, sta
     try:
         step = await native.execute(bound.operation, len(state.steps), command, budget)
     except BaseException as error:
+        if isinstance(error, asyncio.CancelledError) and "_terminal_reply" in vars(error):
+            step = vars(error).pop("_terminal_reply")
+            if step is not None:
+                return AttemptOutcome(plan.resolved, command, step, interruption=error)
+            error.input_failure = failure(
+                "cancelled",
+                plan.resolved.target.facts.target_label,
+                "Input interrupted without a valid terminal receipt. Check the target before sending more input.",
+                Dispatch.UNKNOWN,
+                state.preparation,
+            )
         state.steps[-1] = replace(state.steps[-1], failure_effect=getattr(error, "effect", "possible"))
         raise
     return AttemptOutcome(plan.resolved, command, step)

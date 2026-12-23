@@ -34,6 +34,7 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_ELEMENT_HEADER = re.compile(r"^Element \d+:\nTree: ")
 _TREE = re.compile(r"^Tree: ", re.MULTILINE)
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
@@ -60,12 +61,18 @@ def remember_observations(message, result):
     for block in blocks:
         if block["type"] == "text":
             body = block["text"]
-            end = offset + len(body)
-            if _APP_HEADER.match(body) and _TREE.search(body):
-                # Diffs can be trimmed for budget, but never deduplicated as a baseline.
-                digest = _digest(body) if _FULL_TREE.search(body) else None
-                observations.append((offset, end, digest))
-            offset = end + 2
+            # When the block limit is reached, MCP can append a diagnostic to
+            # the last tree. Only the text before the first separator is safe
+            # to trim. A prefix cannot replace a full baseline.
+            terminal = result.get("isError") and block is blocks[-1]
+            tree = body.partition("\n\n")[0] if terminal else body
+            scoped_tree = _APP_HEADER.match(tree) and _TREE.search(tree)
+            if scoped_tree or _ELEMENT_HEADER.match(tree):
+                # Element headers lack window/session identity. Like diffs,
+                # they can be trimmed but never deduplicated across replies.
+                full = scoped_tree and tree == body and _FULL_TREE.search(tree)
+                observations.append((offset, offset + len(tree), _digest(tree) if full else None))
+            offset += len(body) + 2
     # A matched MCP reply with no trees still has known evidence boundaries.
     # Its receipts/errors must not fall back to whole-message truncation.
     message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}

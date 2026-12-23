@@ -223,7 +223,7 @@ enum NativeAnchoredWheelHit {
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var readsSystemCursor = false
     var requiresForegroundGeometry = false
-    private var hitRequirement: HitRequirement = .ordinary
+    private(set) var hitRequirement: HitRequirement = .ordinary
     var scrollAnchorRequired = false
     var scrollPageHost: AXUIElement? = nil
     var scrollOrigin: AXUIElement? = nil
@@ -605,7 +605,8 @@ enum NativeAnchoredWheelHit {
             return ProcessInfo.processInfo.systemUptime < deadline
         }
         return try NativeOwnedElementHit.matches(
-            element, hit: hit, frame: frame, plainClick: singleLeftClick && kind == .click, same: CFEqual,
+            element, hit: hit, frame: frame,
+            click: kind == .click ? (singleLeftClick ? .plain : .other) : .none, same: CFEqual,
             role: { try check() ? AXAccess.read($0, kAXRoleAttribute).value as? String : nil },
             parent: { try check() ? AXAccess.element($0, kAXParentAttribute) : nil },
             inWindow: { try check() && inOriginalWindow($0, pid: mapping.pid) },

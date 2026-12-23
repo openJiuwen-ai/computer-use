@@ -147,12 +147,17 @@ def recovery_run(error, *, control=CURRENT, outcome=None, retired=False):
 @pytest.mark.parametrize("at", ["inspect", "execute"])
 def test_current_close_control_finishes_original_window_once(at):
     first = replacement_failure(at)
+    first.impact["decisions"] = ({"stage": at},)
     pressed = {"dispatch": "dispatched", "preparation": (), "cleanup": "complete"}
     result = {"status": "performed", "impact": {"global_input_allowed": False, "attempts": (pressed,)}}
+    result["impact"]["decisions"] = ({"stage": "execution", "attempt": 1},)
     run, dispatch, query = recovery_run(first, outcome=result)
     receipt = asyncio.run(run)
     assert receipt["intent"] == "closeWindow"
     assert receipt["impact"]["attempts"] == (*first.impact["attempts"], pressed)
+    assert receipt["impact"]["decisions"] == (
+        {"stage": at}, {"stage": "execution", "attempt": len(first.impact["attempts"]) + 1},
+    )
     query.assert_awaited_once_with("read", ROOT, "AXCloseButton", None, 1, 700)
     assert [call.args[1] for call in dispatch.await_args_list] == [ORIGINAL, CURRENT]
 
@@ -277,6 +282,7 @@ def test_public_macos_close_queries_retained_native_root_after_directory_omissio
             assert params["target"] == native_root
             assert params["query"] == {"kind": "relation", "property": "AXCloseButton", "cursor": None, "limit": 1}
             assert not closed
+            details = {"relation": True, "certainty": "confirmed", "state": "complete", "offset": 0, "total": 1}
             return {
                 "kind": "observation", "session": ROOT.session, "platform": "macos", "roots": [ROOT.node],
                 "nodes": [
@@ -286,8 +292,7 @@ def test_public_macos_close_queries_retained_native_root_after_directory_omissio
                          "value": {"nativeType": "AXUIElement", "data": {"ref": ORIGINAL.node}},
                          "read": {"complete": True, "details": [
                              [key, {"nativeType": "provider", "data": value}]
-                             for key, value in {"relation": True, "certainty": "confirmed", "state": "complete",
-                                                "offset": 0, "total": 1}.items()
+                             for key, value in details.items()
                          ]},
                      }]},
                     {"id": ORIGINAL.node, "kind": "element", "nativeType": "AXUIElement",

@@ -6,7 +6,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from computer_use import App, Computer, Element
+from computer_use import App, Computer, Element, TouchGesture
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
 from computer_use.errors import ComputerUseError
@@ -141,7 +141,8 @@ def test_operation_error_propagates_at_the_call_and_closed_handles_do_not_execut
     ("+", "literal-plus"), ("super++", "super+literal-plus"), ("ctrl+shift++", "ctrl+shift+literal-plus"),
     ("?", "?"), ("alt+?", "alt+?"),
 ])
-def test_public_key_methods_canonicalize_named_keys_without_changing_the_scope(key, canonical):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_public_key_methods_canonicalize_named_keys_without_changing_the_scope(key, canonical, platform):
     class RecordingController(Controller):
         async def run(self, request):
             if isinstance(request, ComputerInput):
@@ -153,16 +154,24 @@ def test_public_key_methods_canonicalize_named_keys_without_changing_the_scope(k
             return await super().run(request)
 
     controller = RecordingController()
-    controller.transport.platform = "macos"
+    controller.transport.platform = platform
+    if platform == "windows":
+        canonical = {
+            "+": "shift+=", "super++": "super+shift+=", "ctrl+shift++": "ctrl+shift+=",
+            "?": "shift+/", "alt+?": "alt+shift+/",
+        }.get(key, canonical)
     with computer_for_controller(controller) as computer:
         app = computer.app("Editor")
         field = app.element("Field")
         for target in (computer, app, field):
             target.press_key(key)
-            for invalid in (
-                "ctrl+ctrl+Backspace", "Super+tab", "ctrl+A", "super+tabs", "literal-plus", "super+literal-plus",
+            invalid_keys = (
+                "ctrl+ctrl+Backspace", "super+tabs", "literal-plus", "super+literal-plus",
                 "question", "++", "super+", "super+++", "shift+shift++", "ctrl++?",
-            ):
+            )
+            if platform == "macos":
+                invalid_keys += ("Super+tab", "ctrl+A")
+            for invalid in invalid_keys:
                 with pytest.raises(ComputerUseError) as error:
                     target.press_key(invalid)
                 assert error.value.code == "invalid_request" and error.value.effect == "none"
@@ -182,10 +191,9 @@ def test_literal_shortcut_uses_macos_platform_before_native_connection(monkeypat
     assert controller.actions == [(controller.current, "key", {"key": "literal-plus"})]
 
 
-@pytest.mark.parametrize("platform", ["windows", "linux"])
-def test_literal_shortcuts_do_not_dispatch_on_other_platforms(platform):
+def test_literal_shortcuts_do_not_dispatch_on_linux():
     controller = Controller()
-    controller.transport.platform = platform
+    controller.transport.platform = "linux"
     with computer_for_controller(controller) as computer:
         app = computer.app("Editor")
         for target in (computer, app, app.element("Field")):
@@ -197,7 +205,7 @@ def test_literal_shortcuts_do_not_dispatch_on_other_platforms(platform):
 
 
 def test_all_model_methods_are_synchronous_including_retained_details():
-    for cls in (Computer, App, Element):
+    for cls in (Computer, App, Element, TouchGesture):
         for name, method in inspect.getmembers(cls, inspect.isfunction):
             if not name.startswith("_"):
                 assert not inspect.iscoroutinefunction(method), (cls.__name__, name)

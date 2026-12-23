@@ -75,13 +75,6 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                 query = request.query
                 if request.application_selector is not None:
                     query = applications_query(request.application_selector, capabilities=port.connection.capabilities)
-                elif query["kind"] == "windowCatalogue" and (
-                    port.connection.platform != "macos" or "nativeWindowCatalogue" not in port.connection.capabilities
-                ):
-                    raise local_failure(
-                        "this backend does not provide a metadata-only visible window catalogue",
-                        "unsupported_operation",
-                    )
                 elif "focusedProcess" in query and "nativeFocusedProcessCatalogue" not in port.connection.capabilities:
                     raise local_failure("Focused process lookup is unavailable", "unsupported_operation")
                 elif query["kind"] == "applications":

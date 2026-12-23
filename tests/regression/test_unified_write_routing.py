@@ -107,17 +107,17 @@ def test_unavailable_addressed_route_requires_explicit_global_input(admission):
         choose(facts(directed, pointer), replace(CLICK, global_input=True), HostPolicy(), Attempts())
 
 
-def test_failed_addressed_route_keeps_macos_scope_and_preserves_other_platform_defaults():
+def test_failed_addressed_click_keeps_macos_and_windows_scope():
     directed, pointer = (
         click_route("surface_pointer", "preparationRequired", ("background",)),
         click_route("desktop_pointer"),
     )
     attempts = Attempts()
     attempts.unavailable.add(route_key(UnitCommand(directed, TARGET, CLICK)))
-    with pytest.raises(ComputerUseError, match="explicit Computer"):
-        choose(facts(directed, pointer), CLICK, HostPolicy(), attempts)
-    for platform in ("windows", "linux"):
-        assert choose(facts(directed, pointer, platform=platform), CLICK, HostPolicy(), attempts).primitive == pointer
+    for platform in ("macos", "windows"):
+        with pytest.raises(ComputerUseError, match="explicit Computer"):
+            choose(facts(directed, pointer, platform=platform), CLICK, HostPolicy(), attempts)
+    assert choose(facts(directed, pointer, platform="linux"), CLICK, HostPolicy(), attempts).primitive == pointer
 
 
 @pytest.mark.parametrize(
@@ -242,7 +242,7 @@ async def test_only_confirmed_original_viewport_progress_can_continue_an_unreque
         ClickContinuation("stop", TARGET, directed.click.route_family),
     )
     port = RecordingPort(
-        [facts(directed, platform="windows")],
+        [facts(directed, platform="linux")],
         [
             StepResult(
                 TARGET,
@@ -364,6 +364,11 @@ def test_same_object_editor_preparation_remains_available(foreground):
         ("foreground",) if foreground else ("selection",),
         Knowledge.NO if foreground else Knowledge.YES,
     )
+    if foreground:
+        with pytest.raises(ComputerUseError) as error:
+            choose(facts(editor, platform="windows"), Intent("insert", {"text": "text"}), HostPolicy(), Attempts())
+        assert error.value.code == "input_unavailable"
+        return
     command = choose(facts(editor, platform="windows"), Intent("insert", {"text": "text"}), HostPolicy(), Attempts())
     assert command.prepare and command.foreground == foreground
 
@@ -385,7 +390,7 @@ async def test_missing_object_selection_prepares_declared_keyboard_then_refreshe
             StepResult(TARGET, Dispatch.DISPATCHED, "text sent"),
         ],
     )
-    if platform == "macos":
+    if platform in ("macos", "windows"):
         with pytest.raises(ComputerUseError) as failure:
             await Engine(port).execute(Intent("insert", {"text": "text"}), TARGET)
         assert failure.value.code == "input_unavailable" and not port.commands

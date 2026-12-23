@@ -1,0 +1,200 @@
+--- a/Commands/FBElementCommands.m
++++ b/Commands/FBElementCommands.m
+@@ -18,4 +18,5 @@
+ #import "FBRunLoopSpinner.h"
+ #import "FBElementCache.h"
++#import "../CUAReceiver.h"
+ #import "FBErrorBuilder.h"
+ #import "FBSession.h"
+@@ -144,5 +145,5 @@
+   FBElementCache *elementCache = request.session.elementCache;
+   XCUIElement *element = [elementCache elementForUUID:(NSString *)request.parameters[@"uuid"]];
+-  return FBResponseWithObject(element.wdRect);
++  return FBResponseWithObject([FBXCElementSnapshotWrapper ensureWrapped:element.fb_nativeSnapshot].wdRect);
+ }
+
+@@ -152,4 +153,7 @@
+   NSString *attributeName = request.parameters[@"name"];
+   XCUIElement *element = [elementCache elementForUUID:(NSString *)request.parameters[@"uuid"]];
++  if ([attributeName isEqualToString:@"cuaInputVersion"]) {
++    return FBResponseWithObject(@"1");
++  }
+   id attributeValue = [element fb_valueForWDAttributeName:attributeName];
+   return FBResponseWithObject(attributeValue ?: [NSNull null]);
+@@ -204,4 +208,8 @@
+ + (id<FBResponsePayload>)handleSetValue:(FBRouteRequest *)request
+ {
++  NSString *uuid = request.parameters[@"uuid"];
++  if ([uuid hasPrefix:@"cua-focus-"]) {
++    return [self handleKeys:request];
++  }
+   FBElementCache *elementCache = request.session.elementCache;
+   XCUIElement *element = [elementCache elementForUUID:(NSString *)request.parameters[@"uuid"]
+@@ -250,4 +258,9 @@
+   XCUIElement *element = [elementCache elementForUUID:(NSString *)request.parameters[@"uuid"] checkStaleness:YES];
+ #if !TARGET_OS_TV
++  XCUICoordinate *tap = CUAAdjustedTap(element, NO);
++  if (tap) {
++    [tap tap];
++    return FBResponseWithOK();
++  }
+   return [self tapElement:element offset:nil];
+ #else
+@@ -313,4 +326,7 @@
+                                                                        traceback:nil]);
+   }
++  if (request.parameters[@"uuid"] && [target isKindOfClass:XCUIElement.class]) {
++    target = CUAAdjustedTap(target, NO) ?: target;
++  }
+   [target doubleTap];
+   return FBResponseWithOK();
+@@ -585,4 +601,14 @@
+   }
+ #endif
++  // The app-scoped handle targets only the current recipient. Recheck
++  // after any keyboard wait, without tapping or clearing a different field.
++  NSString *uuid = request.parameters[@"uuid"];
++  if ([uuid hasPrefix:@"cua-focus-"]) {
++    XCUIApplication *app = request.session.activeApplication;
++    if (!app || ![uuid isEqualToString:CUAFocusTarget(app)] || !CUAHasKeyboardRecipient(app) ||
++        ![uuid isEqualToString:CUAFocusTarget(request.session.activeApplication)]) {
++      CUARejectInput(NO, @"No keyboard recipient in the expected foreground application.");
++    }
++  }
+   if (!FBTypeText(textToType, frequency, &error)) {
+     return FBResponseWithStatus([FBCommandStatus invalidElementStateErrorWithMessage:error.description
+--- a/Categories/XCUIElement+FBTyping.m
++++ b/Categories/XCUIElement+FBTyping.m
+@@ -10,4 +10,6 @@
+
+ #import "FBConfiguration.h"
++#import "../CUAReceiver.h"
++#import "FBRunLoopSpinner.h"
+ #import "FBErrorBuilder.h"
+ #import "FBKeyboard.h"
+@@ -91,4 +93,15 @@
+
+
++static void CUARequireFocus(XCUIElement *element, BOOL started, BOOL acquiring) {
++  BOOL (^focused)(void) = ^BOOL {
++    return [FBXCElementSnapshotWrapper ensureWrapped:element.fb_standardSnapshot].fb_hasKeyboardFocus;
++  };
++  // Only a fresh focus tap may still be settling. Do not tap again or wait
++  // through a change of recipient in the middle of an edit.
++  if (!(acquiring ? [[[[FBRunLoopSpinner new] timeout:0.8] interval:0.05] spinUntilTrue:focused] : focused())) {
++    CUARejectInput(started, @"The target and its descendants do not have keyboard focus.");
++  }
++}
++
+ @implementation XCUIElement (FBTyping)
+
+@@ -103,11 +116,9 @@
+ #if !TARGET_OS_TV
+   [FBLogger logFmt:@"Trying to tap the \"%@\" element to have it focused", snapshot.fb_description];
+-  [self tap];
++  [(CUAAdjustedTap(self, NO) ?: (id)self) tap];
+ #if TARGET_OS_WATCH
+   // watchOS presents a full-screen keyboard sheet (a modal transition) - wait for it.
+   [self fb_waitUntilStableWithTimeout:2.0];
+ #endif
+-  // It might take some time to update the UI
+-  [self fb_standardSnapshot];
+ #endif
+ }
+@@ -159,4 +170,5 @@
+     FBWaitForHittableKey(self.application, keyboardWait);
+   }
++  CUARequireFocus(self, !wrapped.fb_hasKeyboardFocus || shouldClear, !wrapped.fb_hasKeyboardFocus && !shouldClear);
+   return FBTypeText(text, frequency, error);
+ #else
+@@ -216,4 +228,5 @@
+     }
+
++    CUARequireFocus(self, retry > 0 || !snapshot.fb_hasKeyboardFocus, retry == 0 && !snapshot.fb_hasKeyboardFocus);
+     if (retry == 0 && FBConfiguration.sharedInstance.useClearTextShortcut) {
+       // 1st attempt is via the IOHIDEvent as the fastest operation
+@@ -225,5 +238,9 @@
+     } else if (retry >= MAX_CLEAR_RETRIES - 1) {
+       // Last chance retry. Tripple-tap the field to select its content
++      if (CUAAdjustedTap(self, YES)) {
++        CUARejectInput(YES, @"The final triple tap requires an element in screen coordinates.");
++      }
+       [self tapWithNumberOfTaps:3 numberOfTouches:1];
++      CUARequireFocus(self, YES, NO);
+       return FBTypeText(backspaceDeleteSequence, FBConfiguration.sharedInstance.defaultTypingFrequency, error);
+     } else if (!FBTypeText(backspacesToType, FBConfiguration.sharedInstance.defaultTypingFrequency, error)) {
+--- a/Commands/FBCustomCommands.m
++++ b/Commands/FBCustomCommands.m
+@@ -8,4 +8,5 @@
+
+ #import "FBCustomCommands.h"
++#import "../CUAReceiver.h"
+
+ #if TARGET_OS_WATCH
+@@ -278,4 +279,9 @@
+     @"bundleId": app.bundleID,
+     @"name": name,
++    @"cuaFocus": CUAFocusTarget(app),
++    @"cuaSnapshot": @YES,
++    @"cuaTouch": @1,
++    @"cuaOrientation": @(app.interfaceOrientation),
++    @"cuaLocked": @([XCUIDevice sharedDevice].fb_isScreenLocked),
+     @"processArguments": [self processArguments:app],
+   });
+--- a/Commands/FBFindElementCommands.m
++++ b/Commands/FBFindElementCommands.m
+@@ -12,4 +12,5 @@
+ #import "FBConfiguration.h"
+ #import "FBElementCache.h"
++#import "../CUASnapshot.h"
+ #import "FBExceptions.h"
+ #import "FBMacros.h"
+@@ -169,4 +170,7 @@
+                          shouldReturnAfterFirstMatch:shouldReturnAfterFirstMatch];
+   } else if ([usingText isEqualToString:@"predicate string"]) {
++    if (!shouldReturnAfterFirstMatch && [value hasPrefix:@"cua:"]) {
++      return CUASnapshotElements(element, [value substringFromIndex:4]);
++    }
+     return [element fb_descendantsMatchingPredicate:[NSPredicate predicateWithFormat:value]
+                         shouldReturnAfterFirstMatch:shouldReturnAfterFirstMatch];
+--- a/Categories/XCUIElement+FBWebDriverAttributes.m
++++ b/Categories/XCUIElement+FBWebDriverAttributes.m
+@@ -11,4 +11,5 @@
+ #import "FBConfiguration.h"
+ #import "FBDisplayGeometry.h"
++#import "../CUAGeometry.h"
+ #import "FBElementTypeTransformer.h"
+ #import "FBElementHelpers.h"
+@@ -167,4 +168,10 @@
+ {
+   CGRect frame = FBFrameForDisplayGeometry(self.snapshot);
++  CGFloat scale = CUAContentScale(self.snapshot);
++  if (scale != 1) {
++    // Avoid expanding a whole-point edge by one due to floating-point roundoff.
++    frame = CGRectApplyAffineTransform(frame, CGAffineTransformMakeScale(scale, scale));
++    frame = CGRectInset(frame, 1e-7, 1e-7);
++  }
+   // It is mandatory to replace all Infinity values with numbers to avoid JSON parsing
+   // exceptions like https://github.com/facebook/WebDriverAgent/issues/639#issuecomment-314421206
+--- a/Commands/FBTouchActionCommands.m
++++ b/Commands/FBTouchActionCommands.m
+@@ -13,4 +13,5 @@
+ #import "FBSession.h"
+ #import "XCUIApplication+FBTouchAction.h"
+-
++#import "../CUATouch.h"
++
+ @implementation FBTouchActionCommands
+@@ -33,4 +34,12 @@
+   NSArray *actions = (NSArray *)request.arguments[@"actions"];
+   NSError *error;
++  NSString *source = actions.firstObject[@"id"];
++  if ([source isKindOfClass:NSString.class] && [source hasPrefix:@"cua-touch:"] &&
++      [source componentsSeparatedByString:@":"].count == 5) {
++    if (!CUAPerformTouch(request.session, actions, &error)) {
++      return FBResponseWithUnknownError(error);
++    }
++    return FBResponseWithOK();
++  }
+   if (![application fb_performW3CActions:actions elementCache:request.session.elementCache error:&error]) {
+     return FBResponseWithUnknownError(error);

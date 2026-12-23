@@ -213,5 +213,5 @@ fn named_actions_keep_field_and_availability_on_their_owner() {
     let projection = Projection::prepare(raw, &ids, Default::default()).unwrap();
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, captured_details: true, ..Default::default() }).unwrap();
     let lines = atom_lines(&atoms.atoms[&NodeId(0)], &AtomStyle::default(), &atoms).unwrap();
-    assert!(lines[0].contains("Apply (name), Apply (unavailable) (value)"), "{lines:?}");
+    assert!(lines[0].contains(r#""Apply" (name), "Apply" (unavailable) (value)"#), "{lines:?}");
 }

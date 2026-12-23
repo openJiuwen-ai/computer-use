@@ -15,6 +15,7 @@ __all__ = [
     "ActionImpact",
     "ActualInputImpact",
     "InputAttempt",
+    "InputProgress",
     "InputEffect",
     "PreparationImpact",
     "App",
@@ -26,6 +27,7 @@ __all__ = [
     "Direction",
     "DragFeedback",
     "DragGesture",
+    "TouchGesture",
     "DragState",
     "Element",
     "ElementMatch",
@@ -87,6 +89,7 @@ ElementPath = list[str | ElementMatch]
 ElementSelector = int | str | ElementPath | VisualRef
 
 class Computer:
+    # 打印并返回指定主题的 SDK 指南。
     @staticmethod
     def document(topic: Literal["compile"]) -> str: ...
     def __init__(
@@ -97,7 +100,9 @@ class Computer:
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None: ...
+    # 打印并返回应用列表。
     def list_apps(self) -> list[AppInfo]: ...
+    # 打印并返回指定应用的窗口目录。
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
     @overload
     def app(self, selector: int | str, *, app_class: None = None) -> App: ...
@@ -107,7 +112,10 @@ class Computer:
     def app(self, *, window_title: str, app_class: type[_AppT]) -> _AppT: ...
     @overload
     def app(self, *, window_title: str, app_class: None = None) -> App: ...
-    def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
+    # 自动展示桌面观察，tree 视图列出应用。桌面读取在所有 visual 模式下均跳过 OCR。
+    def read(
+        self, *, view: View = "both", full: bool = False, visual: Literal["auto", "always", "never"] = "never",
+    ) -> Observation: ...
 
     # 所有截图取点均使用显示图片像素，左上角为原点，无需换算：
     # p = computer.point((x, y)); computer.click(target=p)。macOS 和 Windows 点击应用截图点或元素时会按需置前目标窗口。
@@ -129,6 +137,8 @@ class Computer:
         pages: float = 1,
     ) -> ActionResult: ...
     def drag(self, start: Point | Element | Target, end: Point | Element | Target) -> ActionResult: ...
+    # 触屏设备。构建期间不派发输入。start 相当于手指 0 按下。
+    def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # 支持持按能力的桌面驱动：显式全局拖动。可 read/move_to；timeout 从按下起算，限 1..60 秒。
     def begin_drag(self, start: Point | Element | Target, *, timeout: float = 30) -> DragGesture: ...
 
@@ -138,13 +148,24 @@ class Computer:
     # Computer.paste 支持 macOS/Windows；Linux 使用 App/Element.paste。
     def paste(self, text: str) -> ActionResult: ...
 
+class TouchGesture:
+    # 每个手指使用独立时间轴，duration 单位为秒。perform 一次性派发并自动抬起剩余手指。
+    def finger(self, index: int) -> TouchGesture: ...
+    def down(self, target: Point | Element | Target) -> TouchGesture: ...
+    def move_to(self, target: Point | Element | Target, *, duration: float = 0.3) -> TouchGesture: ...
+    def hold(self, duration: float) -> TouchGesture: ...
+    def up(self) -> TouchGesture: ...
+    def perform(self) -> ActionResult: ...
+
 class DragGesture:
     # 由 Computer/App.begin_drag 创建；目标表示鼠标落点，不是控件最终位置。
     # App 创建的手势固定原窗口；move_and_observe 可省略 app/window。
     def move_to(self, target: Point | Element | Target) -> ActionResult: ...
+    # 自动展示移动回执、观察和原生状态，并返回反馈对象。
     def move_and_observe(
         self, target: Point | Element | Target, *, app: App | None = None, window: int | None = None,
     ) -> DragFeedback: ...
+    # 打印并返回采样时的手势状态。
     def status(self) -> DragState: ...
     def release(self) -> ActionResult: ...
     def __enter__(self) -> DragGesture: ...
@@ -190,6 +211,7 @@ class App:
     def element(
         self, target: ElementSelector, *, timeout_ms: int = 3000, window: int | None = None, fresh: bool = False
     ) -> Element | VisualElement: ...
+    # 自动展示当前应用或窗口的观察，并返回观察对象。
     def read(
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
         allow_foreground: bool = False, window: int | None = None,
@@ -202,7 +224,11 @@ class App:
         window: int | None = None, force_pointer: bool = False,
     ) -> ActionResult: ...
     def scroll(self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None) -> ActionResult: ...
-    def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    def drag(
+        self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
+    ) -> ActionResult: ...
+    # 触屏设备。构建期间不派发输入。start 相当于手指 0 按下。
+    def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # 驱动支持时定向持按；不回退全局输入，不改变系统全局按钮状态。
     def begin_drag(
         self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
@@ -218,7 +244,9 @@ class App:
 class Element:
     @property
     def target(self) -> Target: ...
+    # 自动展示并返回控件子树，可通过游标继续读取。
     def read(self, *, cursor: str | None = None) -> Observation: ...
+    # 打印并返回捕获的文本页，后续游标随页展示。
     def read_text(self, *, cursor: str | None = None, length: int = 4096) -> TextPage: ...
 
     # 操作这个控件；不转发给碰巧获得焦点的另一个控件。
@@ -249,12 +277,14 @@ class VisualElement:
     def target(self) -> Target: ...
     def click(self, options: ClickOption | None = None) -> ActionResult: ...
     def scroll(self, direction: Direction, *, pages: float = 1) -> ActionResult: ...
+    # 打印并返回该区域识别到的文字。
     def read_text(self, *, length: int = 4096) -> TextPage: ...
     # 视觉引用只有指针语义；键盘输入需要先点击并升级到 AX 接收者。
 
 # 以下是只读返回数据，不是模型需要创建的操作对象。
 class Observation:
     # 原始 native/AX 详情的几何保留其声明的 screen/AX 坐标系，不等同截图像素。
+    # 打印并返回这一观察的详情页，后续游标随页展示。
     def read_details(
         self, *, element: int | None = None, cursor: str | None = None, length: int = 4096
     ) -> TextPage: ...
@@ -317,11 +347,28 @@ class ActualInputImpact:
     coverage: Literal["complete", "partial"]
     effects: tuple[InputEffect, ...]
     foreground_changed: Literal["yes", "no", "unknown"]
+    desktop_changes: Mapping[str, Literal["yes", "no", "unknown"]] | None
     clipboard_restoration: Literal["notUsed", "restored", "ownershipLost", "failed", "unknown"]
     foreground_restoration: Literal[
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Additional observations are present on negotiated Windows receipts.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
+
+class InputProgress:
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: Literal[
+        "userTakeover", "recipientChanged", "cancelled", "deadline", "transport", "observation", "unavailable", "cleanup"
+    ] | None
+    held: tuple[Literal["key"], ...]
 
 class InputAttempt:
     route: str
@@ -333,10 +380,14 @@ class InputAttempt:
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
+    mechanism_family: str | None
+    input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 class ActionImpact:
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 class ObservationError:
     code: str

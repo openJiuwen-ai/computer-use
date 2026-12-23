@@ -45,6 +45,13 @@ namespace ComputerUse.Windows
         {
             if (handle == IntPtr.Zero || !Native.IsWindow(handle) || !Native.IsWindowVisible(handle) || DesktopDecorationWindow.IsDecoration(handle))
                 return false;
+            // USER creates a second, ownerless HWND for the drop shadow
+            // of each popup. Treating this transparent tool as a document
+            // makes a one-window App ambiguous as soon as a menu opens.
+            const long transparentTool = 0x20 | 0x80;
+            if (Native.Class(handle) == "SysShadow" &&
+                (Native.GetWindowLongPtr(handle, -20).ToInt64() & transparentTool) == transparentTool)
+                return false;
             int cloaked;
             return Native.DwmGetWindowAttribute(handle, 14, out cloaked, 4) != 0 || cloaked == 0;
         }

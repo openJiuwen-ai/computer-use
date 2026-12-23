@@ -9,6 +9,14 @@ import XCTest
     private let point = CGPoint(x: 24, y: 36)
     private let windowID: CGWindowID = 827
 
+    func testOnlyThePreparedCopyRequiresAnExactElementHit() {
+        let element = AXUIElementCreateApplication(71), window = AXUIElementCreateApplication(72)
+        let original = NativeElementPointerUnit(application: .current, window: window, element: element)
+        let prepared = original.requiring(.contentReceiver, exactElementHit: true)
+        XCTAssertEqual(original.hitRequirement, .ordinary)
+        XCTAssertEqual(prepared.hitRequirement, .exactElement)
+    }
+
     func testDirectPressCanRejectAChangedReceiverBeforeAnyBusinessEvent() async throws {
         let sequence = try click(positionBeforeGesture: false)
         var events = [CGEventType]()

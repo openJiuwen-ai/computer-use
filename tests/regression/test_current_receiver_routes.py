@@ -66,7 +66,7 @@ class ReceiverPort:
         primitives = ()
         if not options.get("current_receiver"):
             primitives = (
-                Primitive("keys", "key_sequence", Channel.KEYBOARD, self.route_supported, Knowledge.YES),
+                Primitive("keys", "key_sequence", Channel.KEYBOARD, self.route_supported, Knowledge.YES, global_input=Knowledge.NO),
                 Primitive(
                     "focus",
                     "prepare_receiver",

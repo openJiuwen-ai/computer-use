@@ -58,6 +58,7 @@ namespace ComputerUse.Windows
                 return exitConfirmed || !started;
             }
         }
+        internal bool Exited { get { return started && !disposed && process.HasExited; } }
         internal int ProcessId
         {
             get {

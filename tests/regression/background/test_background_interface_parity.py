@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from copy import deepcopy
 from importlib.resources import files
 from itertools import chain
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import computer_use as sdk
@@ -44,7 +43,7 @@ def test_public_sdk_declarations_and_exports(stub):
             assert getattr(sdk, name) == eval(ast.unparse(item.value), scope), name
 
 
-@pytest.mark.parametrize("name", ("Computer", "App", "Element", "Target", "Observation"))
+@pytest.mark.parametrize("name", ("Computer", "App", "Element", "Target", "Observation", "TouchGesture"))
 def test_sync_handle_methods_and_defaults_match_declarations(stub, name):
     cls = getattr(sdk, name)
     declaration = next(item for item in stub.body if isinstance(item, ast.ClassDef) and item.name == name)
@@ -99,6 +98,7 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
         "InputEffect",
         "ActualInputImpact",
         "InputAttempt",
+        "InputProgress",
         "ActionImpact",
         "ObservationError",
         "TextPage",
@@ -146,10 +146,13 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
 def test_mcp_preloaded_namespace():
     # Exercise the real namespace builder without starting the worker or opening a driver.
     handle = object()
-    host = SimpleNamespace(computer_factory=lambda: handle, print=print, print_image=object())
-    scope = Runtime.namespace(host)
+    host = object.__new__(Runtime)
+    host.computer_factory = lambda: handle
+    scope = host.namespace()
     assert {name: value for name, value in scope.items() if not name.startswith("__")} == {
         "computer": handle,
+        "ClickOption": sdk.ClickOption,
+        "ComputerUseError": sdk.ComputerUseError,
         "print": host.print,
         "print_image": host.print_image,
     }
@@ -161,14 +164,17 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     source = block.partition("\n```")[0]
     documented = {cls.name: cls for cls in ast.parse(source).body if isinstance(cls, ast.ClassDef)}
     # This is the tool's chosen surface. Other SDK methods may serve embedding hosts.
-    pointer = {"click", "scroll", "drag"}
+    pointer = {"click", "scroll", "drag", "gesture"}
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
-        "Computer": {"document", "list_apps", "list_windows", "app", "read", "point", "begin_drag"} | pointer | keyboard,
+        "Computer": {"document", "list_apps", "list_windows", "app", "read", "point", "begin_drag"}
+        | pointer
+        | keyboard,
         "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
         "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
+        "TouchGesture": {"finger", "down", "move_to", "hold", "up", "perform"},
         "DragGesture": {"move_to", "move_and_observe", "status", "release"},
         "VisualIndex": {"element"},
         "VisualElementInfo": {"center"},
@@ -290,7 +296,13 @@ def test_mcp_advertised_tool_contracts_and_reset_result():
     description = use.pop("description")
     assert description == DESCRIPTION
     assert [line for line in description.splitlines() if line.startswith("## ")] == [
-        "## API", "## Workflow", "## Output and continuation", "## Dragging with visual feedback", "## Visual references", "## Using the API",
+        "## API",
+        "## Workflow",
+        "## Output and continuation",
+        "## Touch on iOS, Android and HarmonyOS",
+        "## Dragging with visual feedback",
+        "## Visual references",
+        "## Using the API",
     ]
     click_help = description.split("def point(self, at: Point) -> Target: ...", 1)[1].split("def click(", 1)[0]
     for phrase in ("App image point or Element", "window forward", "in the same call", "desktop image point"):
@@ -307,7 +319,8 @@ def test_mcp_advertised_tool_contracts_and_reset_result():
     ):
         assert example in description, example
     assert 'app.read(view="both", allow_foreground=True)' not in description
-    assert "Execution stopped by the user (Esc)." in description
+    assert "Execution stopped by the user (Esc)." not in description
+    assert "If the user explicitly asks you to stop" in description
     reset_description = reset.pop("description")
     assert "Python execution session" in reset_description and "completed actions persist" in reset_description
     assert use == {
@@ -327,7 +340,10 @@ def test_mcp_advertised_tool_contracts_and_reset_result():
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 65536,
-                    "description": "Synchronous Python code. Observations, images and action receipts are presented automatically.",
+                    "description": (
+                        "Synchronous Python code. The tool automatically displays read results, "
+                        "images and action receipts."
+                    ),
                 },
             },
         },

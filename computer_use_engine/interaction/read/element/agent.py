@@ -138,7 +138,7 @@ class AgentElementReadPipeline:
             else:
                 content_owner = source_owner
         lookup_context = LookupContext(identity, menu_only, menus, content_owner)
-        return publish(
+        result = publish(
             self.controller,
             ui,
             document,
@@ -149,6 +149,14 @@ class AgentElementReadPipeline:
             lookup_context=lookup_context,
             on_observation=explicit_observation_completed if cursor is None else None,
         )
+        # The caller may keep using this exact Element. Only its root's
+        # commands were refreshed, irrespective of display numbering.
+        if fresh["binding"] == snapshot["binding"]:
+            if "action_aliases" in fresh:
+                snapshot["action_aliases"] = fresh["action_aliases"]
+            else:
+                snapshot.pop("action_aliases", None)
+        return result
 
 
 if TYPE_CHECKING:

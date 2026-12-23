@@ -217,7 +217,7 @@ class TextInputExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_known_foreground_requirement_prepares_before_text(self):
         focus = replace(FOCUS, pending=("foreground",), background_preparation=Knowledge.NO)
         port = RecordingPort(
-            [observed(focus, platform="windows"), observed(EDITOR, platform="windows")],
+            [observed(focus, platform="linux"), observed(EDITOR, platform="linux")],
             [
                 StepResult(TARGET, Dispatch.NOT_DISPATCHED, "foreground focus"),
                 StepResult(TARGET, Dispatch.DISPATCHED, "text sent"),

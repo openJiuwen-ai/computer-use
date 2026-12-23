@@ -210,6 +210,7 @@ pub(crate) struct ElementBinding<'a> {
     pub(crate) target: Binding<'a>,
     pub(crate) container: bool,
     pub(crate) outside_window: bool,
+    pub(crate) action_aliases: HashMap<String, &'a str>,
     pub(crate) scope_kind: Option<&'a str>,
     pub(crate) observed: &'a Value,
     pub(crate) text: Option<CapturedText<'a>>,
@@ -415,8 +416,11 @@ pub(crate) fn retain_bindings<'a>(
                     item.get("key").and_then(Value::as_str) == Some("observation_scope")
                         && item.get("value").and_then(|value| value.get("ownership")).and_then(Value::as_str) == Some("outside")
                 });
+        let action_aliases = native.get(token).and_then(|row| row.get("actions"))
+            .map(crate::action_keys::bindings).unwrap_or_default();
         elements.push(ElementBinding {
             reference,
+            action_aliases,
             target: target.with_node(token),
             scope_kind,
             observed,

@@ -101,8 +101,85 @@ raise error
     assert "Observe the affected state before retrying" in json.dumps(server.requests[1]["messages"])
 
 
+@pytest.mark.parametrize("coverage", ["complete", "partial"])
+def test_agent_uses_full_failure_evidence_for_preparation_only_input(model_server, tmp_path, coverage):
+    code = f"""
+from computer_use.errors import ComputerUseError
+error = ComputerUseError(dict(code='input_unavailable', target='Editor', effect='possible', detail='Editor not ready'))
+actual = dict(coverage={coverage!r}, omitted_effects=0, effects=[
+    dict(stage='preparation', device='mouse', transport='globalHID', state='invoked')
+])
+error.impact = dict(attempts=[dict(dispatch='notDispatched', cleanup='complete', actual=actual)])
+raise error
+"""
+    server = model_server([tool_call(code), answer("I will inspect the editor.")])
+
+    async def run():
+        config = AgentConfig(workspace=str(tmp_path), check_desktop=False)
+        async with create_agent(server.model(), config=config) as agent:
+            await agent.invoke({"query": "Enter text in the editor."})
+
+    asyncio.run(run())
+    (reply,) = [message["content"] for message in server.requests[1]["messages"] if message["role"] == "tool"]
+    assert "Effect: possible" in reply
+    if coverage == "complete":
+        assert "Requested input was not dispatched." in reply
+        assert reply.startswith("NOT SENT.") and "may already have been delivered" not in reply
+    else:
+        assert reply.startswith("OUTCOME: unconfirmed") and "NOT SENT" not in reply
+
+
 def _mcp_text(*texts, is_error=False):
     return CallToolResult(isError=is_error, content=[TextContent(type="text", text=text) for text in texts])
+
+
+@pytest.mark.parametrize("status", ["verified", "dispatched"])
+def test_model_receives_unchanged_pixels_without_losing_action_evidence(model_server, tmp_path, status):
+    import base64
+    from io import BytesIO
+
+    from mcp.types import ImageContent
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buffer, format="PNG")
+    pixels = base64.b64encode(buffer.getvalue()).decode()
+
+    def result(after_action):
+        scope = {"observationScope": "editor-window"}
+        receipts = []
+        text = "Editor is visible"
+        if after_action:
+            scope["capturedAfterAction"] = 1
+            receipts = [{"number": 1, "status": status, "target": "Editor", "intent": "key"}]
+            text = f"Action [{status}]: Save input"
+        return CallToolResult(
+            content=[TextContent(type="text", text=text), ImageContent(
+                type="image", mimeType="image/png", data=pixels, **{"_meta": {"computer-use": scope}},
+            )],
+            **{"_meta": {"computer-use": {"progress": {
+                "executionId": 2 if after_action else 1, "completion": "finished", "receipts": receipts,
+            }}}},
+        )
+
+    server = model_server([tool_call("observe()"), tool_call("save()"), answer("I will inspect the saved result.")])
+    events = []
+
+    async def run():
+        async with create_agent(
+            server.model(), config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
+            on_event=lambda kind, data: events.append((kind, data)),
+        ) as agent:
+            agent.toolkit.connection.call = AsyncMock(side_effect=[result(False), result(True)])
+            await agent.invoke({"query": "Save the document."})
+
+    asyncio.run(run())
+    delivered = "\n".join(message["content"] for message in server.requests[2]["messages"] if message["role"] == "tool")
+    assert f"Action [{status}]: Save input" in delivered
+    assert "This does not establish that the action had no effect" in delivered
+    assert "click moved nothing" not in delivered
+    raw = [data["result"] for kind, data in events if kind == "tool_result"][-1]
+    assert raw["_meta"]["computer-use"]["progress"]["receipts"][0]["status"] == status
 
 
 def test_agent_keeps_distinct_tree_baselines_and_diffs(model_server, tmp_path):

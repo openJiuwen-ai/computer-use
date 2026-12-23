@@ -7,7 +7,7 @@
 openJiuwen 的跨平台桌面好帮手。<br>
 看清界面，动手操作，再确认结果。
 
-[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [English](README.md)
+[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [Benchmark](#benchmark) &nbsp; · &nbsp; [English](README.md)
 
 | Baba Is You · 解谜操作 | Blender · 场景编辑 |
 | :---: | :---: |
@@ -26,7 +26,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 **读取。** 获取应用的无障碍树和截图，通过控件名称、观察中的编号或图上的坐标定位。
 
-**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 的 App / Element 操作优先使用后台或定向路线，减少前台干扰。
+**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 和 Windows 的 App / Element 操作优先使用后台或定向路线，减少前台干扰。
 
 **确认。** 保留动作回执，再读取一次界面。输入已经派发、任务已经完成，是两件事。
 
@@ -297,6 +297,25 @@ CUA
     </tr>
   </tbody>
 </table>
+
+## Benchmark
+
+Jiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
+
+### OS-Omni v1
+
+OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备任务。下表选取了[官方榜单](https://os-copilot.github.io/OS-Omni-Home/#leaderboard)中 4 个模型的成绩和人类参考成绩，最后一行为本项目实测结果。
+
+| 评测对象 | 平均 | Windows | Linux | macOS | iOS | Android | Web | 跨设备 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
+| GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
+| Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
+| DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
+| Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+
+在单独的 macOS 评测中，Jiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
 
 ## 参与贡献
 

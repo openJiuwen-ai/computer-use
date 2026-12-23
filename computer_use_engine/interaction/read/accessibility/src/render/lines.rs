@@ -695,6 +695,7 @@ pub(crate) fn actions(
     let mut labels = Vec::new();
     let mut native = Vec::new();
     let mut pairs = Vec::new();
+    let keys = crate::action_keys::aliases(node.seq("actions"));
     for action in secondary_actions(node) {
         native.push(action.clone());
         let name = action.text("name").ok_or(TextError::Invalid("action name"))?;
@@ -706,19 +707,7 @@ pub(crate) fn actions(
         {
             continue;
         }
-        let label = action
-            .text("description")
-            .filter(|label| !label.is_empty())
-            .unwrap_or(name);
-        let ambiguous = node.seq("actions").iter().any(|other| {
-            other.text("name") != Some(name)
-                && (other.text("name") == Some(label) || other.text("description") == Some(label))
-        });
-        let label = if ambiguous {
-            format!("{} [name: {}]", field(label), quoted(name))
-        } else {
-            field(label)
-        };
+        let label = super::atoms::action_caption(keys.get(name).map(String::as_str).unwrap_or(name), action);
         pairs.push((name.to_owned(), label.clone()));
         if !labels.contains(&label) {
             labels.push(label);

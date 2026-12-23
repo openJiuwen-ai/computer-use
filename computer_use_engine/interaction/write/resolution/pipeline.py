@@ -13,6 +13,7 @@ from computer_use.interaction.write.resolution.passes.ensure_facts import stage 
 from computer_use.interaction.write.resolution.passes.open_frame import stage as open_frame
 from computer_use.interaction.write.resolution.passes.refine_pointer import stage as refine_pointer
 from computer_use.interaction.write.resolution.passes.refine_scroll import stage as refine_scroll
+from computer_use.interaction.write.resolution.passes.resolution_mode import stage as resolution_mode
 from computer_use.interaction.write.resolution.passes.resolve_menu import stage as resolve_menu
 from computer_use.interaction.write.resolution.passes.resolve_replacement import stage as resolve_replacement
 from computer_use.interaction.write.resolution.passes.resolve_scroll import stage as resolve_scroll
@@ -58,17 +59,28 @@ class TargetResolutionPipeline(Pipeline["ResolutionInput", "ResolvedWrite"]):
                 "text": resolve_text(native=self.native),
             },
         )
+        normal = Sequence(
+            name="ResolveInputRelations",
+            steps=[
+                initial,
+                ensure_facts(native=self.native),
+                enrich_focus(native=self.native),
+                refine_pointer(native=self.native),
+                refine_scroll(native=self.native),
+                resolve_menu(native=self.native),
+            ],
+        )
         return Sequence(
             name="TargetResolutionPipeline",
             steps=[
                 open_frame(),
-                initial,
-                ensure_facts(native=self.native),
-                enrich_focus(native=self.native),
+                Select(
+                    name="ResolveOrInspectAddress", selector=resolution_mode(),
+                    branches={"normal": normal, "address": ensure_facts(native=self.native)},
+                ),
+                # The addressed route keeps the original receiver and its
+                # containing scope. A focus change cannot retarget the write.
                 validate_current_receiver(native=self.native),
-                refine_pointer(native=self.native),
-                refine_scroll(native=self.native),
-                resolve_menu(native=self.native),
                 seal(),
             ],
         )

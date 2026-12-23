@@ -7,6 +7,7 @@ import base64
 import inspect
 import json
 from io import BytesIO
+from textwrap import dedent
 
 import pytest
 from computer_use_mcp.instructions import DESCRIPTION
@@ -53,6 +54,24 @@ def run_script(server, tmp_path):
         json.dumps([event for event in events if event["kind"] == "tool_result"], ensure_ascii=False, indent=2)
     )
     return request
+
+
+def test_model_receives_catalogue_and_multiline_visual_text_from_bare_reads(model_server, tmp_path):
+    script = dedent("""
+        from unittest.mock import AsyncMock
+        from computer_use.client.visual import VisualElement
+        from computer_use.identity import FrozenRecord
+        from computer_use.visual.model import VisualElementInfo
+
+        controller = computer._controller
+        controller.run = AsyncMock(return_value=[FrozenRecord({"id": 7}, display="app=7 'Editor'")])
+        apps = computer.list_apps()
+        assert apps[0].id == 7
+        region = VisualElementInfo(ref=1, label="Export\\nMenu", rect=(0, 0, 20, 10))
+        VisualElement(controller, computer.app("Editor"), region, _internal=True).read_text()
+    """)
+    server = model_server([tool_call(script), answer("Read the catalogue and menu")])
+    assert tool_messages(run_script(server, tmp_path)) == ["[app=7 'Editor']\nExport\nMenu"]
 
 
 @pytest.mark.parametrize("failure", [None, "tree"])

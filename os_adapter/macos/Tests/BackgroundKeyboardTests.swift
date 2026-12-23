@@ -101,7 +101,7 @@ import XCTest
         }
     }
 
-    private func asciiLayout(_ text: String) -> Input.LayoutText? {
+    private let asciiLayout: @MainActor (String) -> Input.LayoutText? = { text in
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
         return Input.LayoutText.plan(text, source: Input.LayoutText.Source.read(source))
     }

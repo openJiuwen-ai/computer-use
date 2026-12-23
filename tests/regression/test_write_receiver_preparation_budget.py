@@ -75,6 +75,20 @@ async def test_third_resolved_pair_can_dispatch_its_ready_endpoint(endpoint):
 
 
 @pytest.mark.anyio
+async def test_windows_can_prepare_an_independent_last_receiver_of_the_same_target():
+    local = replace(FOCUS, global_input=Knowledge.NO, preparation_options=("background",))
+    addressed = replace(KEYS, global_input=Knowledge.NO, preparation_options=())
+    port = RecordingPort(
+        [pair(i, local, platform="windows") for i in range(3)] + [pair(2, addressed, platform="windows")],
+        [prepared(), prepared(), prepared(), StepResult(TARGET, Dispatch.DISPATCHED, "one requested edit")],
+    )
+    result = await run(port)
+    assert result["status"] == "dispatched"
+    assert [command.prepare for command in port.commands] == [True, True, True, False]
+    assert all(command.target == TARGET for command in port.commands)
+
+
+@pytest.mark.anyio
 async def test_continually_new_pairs_cannot_keep_starting_preparation():
     port = RecordingPort([pair(i, FOCUS) for i in range(5)], [prepared() for _ in range(5)])
     with pytest.raises(ComputerUseError) as caught:
@@ -100,9 +114,9 @@ async def test_exhausted_new_pair_preparation_keeps_ready_whole_value_route():
 
 @pytest.mark.anyio
 async def test_same_pair_keeps_background_then_foreground_before_another_pair_prepares():
-    cold = pair(0, FOCUS, platform="windows")
+    cold = pair(0, FOCUS, platform="linux")
     port = RecordingPort(
-        [cold, cold, pair(1, FOCUS, platform="windows"), pair(2, EDIT, platform="windows")],
+        [cold, cold, pair(1, FOCUS, platform="linux"), pair(2, EDIT, platform="linux")],
         [
             StepResult(
                 TARGET,

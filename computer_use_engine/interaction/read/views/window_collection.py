@@ -185,6 +185,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     ui._lookup_scopes, ui._menu_only = (), False
     initial = True
     recheck_pending = False
+    checked_roots = False
     reconciled_captures = None
     change_waited = False
     visibility_attempted = False
@@ -208,7 +209,14 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     while True:
         plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(parts, permitted)
-        work = plan.next()
+        # A timed-out worker can invalidate the pending siblings' AX
+        # references together. Bring one directory recheck forward before
+        # spending the rest of this call on the old references.
+        check_roots = recheck_pending and source.replaceable_tree_roots and not checked_roots and any(
+            part.tree is None and part.target.node is not None
+            and any(gap.component == "tree" for gap in part.gaps) for part in parts
+        )
+        work = None if check_roots else plan.next()
         if work is None:
             can_wait_for_change = not recheck_pending and not change_waited and related is not None
             has_change_baseline = (
@@ -288,6 +296,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             # not once for every child toolbar/tree/image. Any new member
             # or newly available AX root becomes concrete missing work.
             recheck_pending = False
+            checked_roots = checked_roots or check_roots
             if capture_recheck:
                 reconciled_captures = capture_changes
             try:
@@ -297,6 +306,8 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             except Exception as error:  # noqa: BLE001 - optional recheck cannot erase captured content
                 await source.reconcile_close(controller, related, directory, error)
                 collection_gaps.append(_collection_gap("directory", error))
+                if check_roots:
+                    continue
                 break
             continue
         identity, member_view, recollecting = work

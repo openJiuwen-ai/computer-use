@@ -19,16 +19,14 @@ from .history import (
 )
 
 _ADVISE_AFTER = 3
-# A frame that comes back byte-identical to the one before the action is the
-# only in-turn proof that a click reported as dispatched moved nothing. Say it
-# on the first occurrence, then only when the streak keeps growing: a run that
-# keeps clicking dead pixels needs one line every few turns, not one per turn.
+# Identical captures establish a visual fact, not the outcome of an input.
+# Report the first repetition, then only occasional reminders during a streak.
 _STILL_ON = (1, 4, 8)
 _STILL_MARKER = (
-    "Still frame: this window's pixels are identical to the frame before the action, so the "
-    "click moved nothing here. Either the control is disabled, covered or not the one the point "
-    "names, or the effect is in another window. Read the control's own state or its tree entry "
-    "instead of clicking the same point again.\n"
+    "Still frame: this window's pixels match its last captured frame. This does not establish "
+    "that the action had no effect: saved data, another window or a pending result may differ. "
+    "Keep the action receipt; if the requested outcome is still uncertain, inspect the relevant "
+    "state before deciding whether another input is needed.\n"
 )
 # Image payloads are billed per tile, not per base64 character, so they must be
 # counted apart from text or the estimate is off by two orders of magnitude.
@@ -123,18 +121,21 @@ class ComputerUseRail(AgentRail):
             remember_observations(inputs.tool_msg, raw)
 
     def _frame_advisory(self, data):
-        """Say it when a captured window is unchanged after an action.
+        """Report unchanged pixels without contradicting the action receipt.
 
-        A receipt can only report that the input was dispatched. Whether the
-        window it aimed at moved is in the pixels, and a run that never hears
-        that difference keeps clicking dead points (driver_ops spent 87 turns
-        on one window, 37 of them scrolling, none of them reading its tree).
+        A save or a change elsewhere can leave this window visually unchanged.
         Only frames captured after a specific action are judged, and only against
         that action's own receipt — an unrelated window's still pixels must not
         contradict a verified change elsewhere in the same call.
         """
         progress = data.get("execution_progress") or {}
-        receipts = [item for item in progress.get("receipts") or () if isinstance(item, dict)]
+        # Progress retains only the last eight receipts. Captions use absolute
+        # action numbers even after the first receipts have fallen out.
+        receipts = {
+            item.get("number", position): item
+            for position, item in enumerate(progress.get("receipts") or (), 1)
+            if isinstance(item, dict)
+        }
         repeated = False
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
@@ -150,7 +151,7 @@ class ComputerUseRail(AgentRail):
             if match is None:
                 continue
             action = int(match.group(1))
-            receipt = receipts[action - 1] if 1 <= action <= len(receipts) else None
+            receipt = receipts.get(action)
             status = str((receipt or {}).get("status") or "")
             if status not in ("dispatched", "verified") or before is None:
                 continue

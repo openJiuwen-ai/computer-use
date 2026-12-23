@@ -59,8 +59,10 @@ catch {
     diagnose(["kind": "picker_setup", "status": "failed", "reason": String(describing: error)])
     exit(1)
 }
-// A picker grant belongs to its presenting process. Bundled drivers have their own TCC identity.
-CaptureServiceChannel.isAvailable = Bundle.main.bundleURL.pathExtension != "app" && !pickerStartup.enabled
+// An embedding host can execute the signed binary directly and retain TCC responsibility.
+// A picker grant always belongs to its presenting process.
+let parentAuthorized = arguments == ["--parent-stdio"] || Bundle.main.bundleURL.pathExtension != "app"
+CaptureServiceChannel.isAvailable = parentAuthorized && !pickerStartup.enabled
 let driver = Driver(pickerOnly: pickerStartup.enabled)
 
 // Terminal/session hangup must drain input cleanup just like cancellation or

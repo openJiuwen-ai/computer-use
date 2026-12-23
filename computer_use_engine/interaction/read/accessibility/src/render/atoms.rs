@@ -94,7 +94,6 @@ pub(crate) struct Action {
     pub(crate) reference: String,
     pub(crate) name: String,
     pub(crate) label: String,
-    pub(crate) ambiguous: bool,
     pub(crate) toolbar_invoke: bool,
     pub(crate) item_invoke: bool,
     pub(crate) catalogue_index: usize,
@@ -608,6 +607,7 @@ pub(crate) fn actions(
         let disabled = options.compact && options.captured_details
             && source.false_flag("enabled") && !super::lines::click_deferred(source);
         let selected = secondary_actions(source);
+        let keys = crate::action_keys::aliases(source.seq("actions"));
         for (index, action) in source.seq("actions").iter().enumerate() {
             if disabled && action.seq("target").is_empty() && !action.false_flag("available") {
                 continue;
@@ -627,21 +627,11 @@ pub(crate) fn actions(
             {
                 continue;
             }
-            let label = if named_command {
-                name
-            } else {
-                action.text("description").filter(|label| !label.is_empty()).unwrap_or(name)
-            };
-            let ambiguous = source.seq("actions").iter().any(|other| {
-                other.text("name") != Some(name)
-                    && (other.text("name") == Some(label) || other.text("description") == Some(label))
-            });
             result.push(Action {
                 source: owner,
                 reference: source.reference.clone(),
                 name: name.to_owned(),
-                label: label.to_owned(),
-                ambiguous,
+                label: keys.get(name).cloned().unwrap_or_else(|| name.to_owned()),
                 toolbar_invoke: named_command,
                 item_invoke,
                 catalogue_index: index,
@@ -1368,8 +1358,8 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) include_native_notes: bool,
 }
 
-fn standard_ax_command(action: &Action) -> bool {
-    matches!((action.name.as_str(), action.record.text("kind")),
+fn standard_ax_command(action: &Value) -> bool {
+    matches!((action.text("name").unwrap_or_default(), action.text("kind")),
         ("AXShowMenu", Some("show_menu")) | ("AXPress", Some("invoke"))
         | ("AXConfirm", Some("confirm")) | ("AXCancel", Some("cancel"))
         | ("AXRaise", Some("raise")) | ("AXIncrement", Some("increment"))
@@ -1377,12 +1367,18 @@ fn standard_ax_command(action: &Action) -> bool {
     )
 }
 
-fn action_spelling(action: &Action, compact: bool) -> String {
-    let key_only = compact && standard_ax_command(action) && !action.ambiguous;
-    let mut text = field(if key_only { &action.name } else { &action.label });
-    if !key_only && (action.ambiguous || action.label != action.name) {
-        text.push_str(&format!(" [name: {}]", quoted(&action.name)));
+pub(super) fn action_caption(key: &str, record: &Value) -> String {
+    let label = quoted(key);
+    if standard_ax_command(record) { return label; }
+    let Some(description) = crate::action_keys::explanation(record, key) else { return label };
+    if let Some((end, _)) = description.char_indices().nth(80) {
+        return format!("{label} ({}… see details)", quoted(&description[..end]));
     }
+    format!("{label} ({})", quoted(description))
+}
+
+pub(super) fn action_spelling(action: &Action) -> String {
+    let mut text = action_caption(&action.label, &action.record);
     if action.record.get("available").and_then(Value::as_bool) == Some(false) {
         text.push_str(" (unavailable)");
     }
@@ -1405,7 +1401,7 @@ fn action_summary(mut group: Vec<&Action>, partial: bool, captured_details: bool
     group.dedup_by(|later, earlier| later.record == earlier.record);
     let limit = if captured_details { 2 } else { group.len() };
     let (shown, rest) = group.split_at(limit.min(group.len()));
-    let mut visible: Vec<_> = shown.iter().map(|a| action_spelling(a, captured_details)).collect();
+    let mut visible: Vec<_> = shown.iter().map(|a| action_spelling(a)).collect();
     if !rest.is_empty() {
         let complete = !partial && rest.iter().all(|a| a.record.get("available").and_then(Value::as_bool) != Some(false));
         let count = if complete { format!("{} more actions", rest.len()) } else { "more action details".to_owned() };
@@ -1438,7 +1434,7 @@ pub(crate) fn atom_notes(
             style.note_actions.contains(&action.catalogue_index)
                 && !style.note_omit_actions.contains(&action.catalogue_index)
         })
-        .map(|action| action_spelling(action, true))
+        .map(|action| action_spelling(action))
         .collect();
     if !actions.is_empty() {
         fields.push(format!("Secondary Actions: {}", actions.join(", ")));
@@ -1552,11 +1548,11 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
             continue;
         }
         if action.toolbar_invoke && action.reference == atom.reference {
-            inline.push(format!("Activate: perform_action({})", super::quoted(&action.name)));
+            inline.push(format!("Activate: perform_action({})", super::quoted(&action.label)));
             continue;
         }
         if action.item_invoke && action.reference == atom.reference {
-            inline.push(field(&action.name));
+            inline.push(field(&action.label));
             continue;
         }
         if let Some((_, group)) = actions
@@ -1570,7 +1566,7 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     }
     for (owner, actions) in actions {
         let label = if owner == atom.reference {
-            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(a)) {
+            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(&a.record)) {
                 "Actions".to_owned()
             } else {
                 "Secondary Actions".to_owned()
