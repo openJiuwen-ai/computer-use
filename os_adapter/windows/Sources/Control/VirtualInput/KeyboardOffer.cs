@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Windows.Automation;
 
 namespace ComputerUse.Windows
 {
@@ -58,9 +60,24 @@ namespace ComputerUse.Windows
             if (provider == null || !contract.AppMessageLoopKey || contract.WindowCommand != null ||
                 !NativeWriteOperation.Same(op.Original, contract.Target)) return null;
             var key = Wire.Str(Wire.Object(op.Intent["parameters"]), "key");
-            var invoke = provider.PrepareAccelerator(contract, key, request, this);
-            if (invoke == null) ReleaseFlyout();
-            return invoke;
+            try
+            {
+                var invoke = provider.PrepareAccelerator(contract, key, request, this);
+                if (invoke != null) return invoke;
+            }
+            catch (Exception error)
+            {
+                // A lost Expand reply or a stale menu item can leave preparation
+                // effects, but the command itself is invoked only after this returns.
+                request.Check();
+                op.CheckOwnership();
+                if (op.InputTerminated || request.Dispatched ||
+                    !(error is ElementNotAvailableException || error is COMException ||
+                      NativePointerProperty.ProbeFailure(error))) throw;
+            }
+            // Cleanup must succeed before the original receiver is revalidated.
+            ReleaseFlyout();
+            return null;
         }
 
         // Release our menu before trying another header or the original

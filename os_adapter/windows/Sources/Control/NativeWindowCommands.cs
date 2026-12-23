@@ -198,7 +198,7 @@ namespace ComputerUse.Windows
             if (Wire.Now >= until || Native.GetForegroundWindow() != frame.Handle) return null;
             using (UiaClient.TransactionBudget(250))
             {
-                var headers = NativePointerProperty.Optional(() => MenuHeaders(frame, accelerator, r, until), r);
+                var headers = MenuHeaders(frame, accelerator, r, until);
                 if (headers == null) return null;
                 foreach (var item in headers)
                 {

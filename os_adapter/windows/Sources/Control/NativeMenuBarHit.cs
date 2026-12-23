@@ -17,9 +17,9 @@ namespace ComputerUse.Windows
         internal static Action ContentExpansion(UiaElement button, string label, Request r)
         {
             r.Check();
-            if (button.Accessible != null || String.IsNullOrEmpty(label) ||
+            if (button.Accessible != null || String.IsNullOrEmpty(label) || button.Native.CurrentFrameworkId != "XAML" ||
                 button.Native.CurrentIsControlElement != 0 || button.Native.CurrentIsKeyboardFocusable != 0 ||
-                button.Native.CurrentFrameworkId != "XAML" || button.Native.CurrentNativeWindowHandle != IntPtr.Zero)
+                button.Native.CurrentNativeWindowHandle != IntPtr.Zero)
                 return null;
             var owner = UiaClient.Parent(button);
             if (owner == null || owner.Native.CurrentControlType != ControlType.MenuItem.Id ||
