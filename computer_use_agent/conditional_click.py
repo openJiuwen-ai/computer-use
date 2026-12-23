@@ -75,9 +75,10 @@ def guidance(text):
     if not pending and not _repeated_button(text):
         return ""
     return (
-        "SDK hint: For a requested action on one named record in a list, use the click_when_ready "
-        "tool instead of picking a repeated button by number or coordinates. Supply the observed "
-        "app_id, window, exact stable field(s) such as a name or ID, and the button caption. "
-        "Omit status and role markers. It handles ready and pending buttons. "
+        "SDK hint: For a requested button on one named record, prefer the click_when_ready tool "
+        "with app_id, window, labels and button. Use exact stable field text, without status or roles. "
+        "Inside a computer_use Python script the equivalent is "
+        "app.click_when_ready(window=window_ref, labels=[field_text], button=caption). "
+        "The app is already bound. Do not pass app_id to the method or call a bare function. "
         "For standalone buttons use app.element(...).click(). Never repeat a dispatched action."
     )

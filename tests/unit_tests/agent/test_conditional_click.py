@@ -121,7 +121,9 @@ def test_hint_recognizes_repeated_row_controls_without_copying_screen_text():
         "4 container\n 5 text B\n  6 button (disabled, collapsed) Open, Actions: something"
     )
     hint = guidance(header + rows)
-    assert "click_when_ready" in hint and "Open" not in hint
+    assert "click_when_ready tool with app_id" in hint and "Open" not in hint
+    assert "app.click_when_ready(window=window_ref, labels=[field_text], button=caption)" in hint
+    assert "app.click_when_ready(app_id" not in hint
     assert not guidance(rows)
     assert not guidance(header + rows.replace("6 button", "3 button"))
     assert not guidance(header + rows.replace("Open, Actions", "Save, Actions"))
