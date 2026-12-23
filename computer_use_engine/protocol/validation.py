@@ -84,6 +84,9 @@ _CANONICAL_KEY_NAMES.update(
 _PUNCTUATION = "-=[]\\;',./`"
 
 
+_MACOS_KEYS = (*_NAMED_KEYS, "ForwardDelete")
+_MACOS_ALIASES = {**_CANONICAL_KEY_NAMES, "forwarddelete": "ForwardDelete"}
+
 _WINDOWS_KEYS = (*_NAMED_KEYS, "Insert", "Apps", *[f"F{i}" for i in range(13, 25)])
 _WINDOWS_ALIASES = {
     **_CANONICAL_KEY_NAMES,
@@ -129,8 +132,11 @@ def normalize_key(value, *, macos=False, windows=False):
         *parts, name = value.split("+")
     if macos:
         parts = ["super" if modifier == "cmd" else modifier for modifier in parts]
-    key = _CANONICAL_KEY_NAMES.get(name.lower(), name)
-    names = _WINDOWS_KEYS if windows else _NAMED_KEYS
+        names, aliases = _MACOS_KEYS, _MACOS_ALIASES
+    else:
+        names = _WINDOWS_KEYS if windows else _NAMED_KEYS
+        aliases = _CANONICAL_KEY_NAMES
+    key = aliases.get(name.lower(), name)
     if (
         not (
             key in names

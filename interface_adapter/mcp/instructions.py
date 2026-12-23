@@ -576,8 +576,9 @@ multiline content or tabs where paste behavior fits. It inserts at the current s
 Windows Computer.paste leaves its clipboard payload in place. Check the effect before publishing another.
 Keys include 'super+a', 'Return', 'Escape'; modifiers are super, ctrl, alt, shift.
 Windows accepts Enter, Esc, Del, Ins, Win and case-insensitive chords such as Ctrl+Shift+N.
-On macOS, '+' and '?' can be final keys, such as 'super++'. Click toggles only when the
-observed state differs from the requested state. Use app.read(menu_path=['Edit'], window=ref)
+On macOS, '+' and '?' can be final keys, such as 'super++'. Delete and BackSpace both
+send ⌫. Use ForwardDelete for ⌦. Click toggles only when the observed state differs
+from the requested state. Use app.read(menu_path=['Edit'], window=ref)
 with exact visible menu titles. Choose an enabled item and use
 app.element(item_ref).click() on the same App. If the receipt confirms no command was
 dispatched and the displayed shortcut invokes that command in the window's current context,
