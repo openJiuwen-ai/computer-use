@@ -453,22 +453,34 @@ async def observe_application(controller, ui, selector, view, *, source_applicat
             else RunningApplication(scope.application, scope.name, scope.root.session)
         )
 
+    platform = getattr(getattr(controller.reader, "port", None), "platform", None) or getattr(
+        getattr(controller, "port", None), "platform", None
+    )
     try:
-        read = controller.reader.read
-        observed = await read(
-            selector, view=view, overview=False, on_scope=remember, source_applications=source_applications,
-            allow_launch=allow_launch,
-        )
+        if platform == "windows":
+            # UIA reads each HWND strictly. Launch and directory adoption are
+            # enough here; member collection performs the one window read.
+            prepared = await controller.reader.prepare_scope(
+                selector, view=view, on_scope=remember, source_applications=source_applications,
+                allow_launch=allow_launch, overview=False,
+            )
+            observed_directory, observed_selection, observed = prepared.directory, prepared.selection, prepared.launch
+        else:
+            observed = await controller.reader.read(
+                selector, view=view, overview=False, on_scope=remember, source_applications=source_applications,
+                allow_launch=allow_launch,
+            )
+            observed_directory, observed_selection = observed.directory, observed.selection
     except WindowSelectionRequired as choices:
         state.running = RunningApplication(choices.application, choices.display_name, choices.directory["session"])
         adopt(controller, ui, choices.directory)
         # pylint: disable-next=protected-access
         ui._instance.anchor = display_selection(controller, ui._instance, choices.directory)
         return choices.directory, choices.launch
-    adopt(controller, ui, observed.directory, observed.selection)
+    adopt(controller, ui, observed_directory, observed_selection)
     # pylint: disable-next=protected-access
-    ui._instance.anchor = display_selection(controller, ui._instance, observed.directory)
-    return observed.directory, observed
+    ui._instance.anchor = display_selection(controller, ui._instance, observed_directory)
+    return observed_directory, observed
 
 
 def allowed(ui):

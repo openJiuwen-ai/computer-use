@@ -384,7 +384,16 @@ namespace ComputerUse.Windows
                     {
                         var parameters = Wire.Object(Wire.Serializer().DeserializeObject(line));
                         id = (long)Wire.Num(parameters, "id", 1, 9007199254740991, true);
-                        var output = Wire.Object(Capture(parameters));
+                        System.Collections.Generic.Dictionary<string, object> output;
+                        if (parameters.ContainsKey("route") && Equals(parameters["route"], "ocr"))
+                        {
+                            var png = Convert.FromBase64String((string)parameters["png"]);
+                            output = Wire.Object(Wire.Obj(
+                                "visualText",
+                                CaptureOcr.Read(png, Convert.ToInt32(parameters["width"]), Convert.ToInt32(parameters["height"]))));
+                        }
+                        else
+                            output = Wire.Object(Capture(parameters));
                         output["id"] = id;
                         Console.WriteLine(Wire.Json(output));
                         Console.Out.Flush();

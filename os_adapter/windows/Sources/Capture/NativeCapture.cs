@@ -37,6 +37,23 @@ namespace ComputerUse.Windows
             return frames != null && frames.TryPng(kind, window.ToInt64(), maxDimension, r, out png, out geometry);
         }
 
+        object Recognize(string png, int width, int height, Request r)
+        {
+            try
+            {
+                var result = worker.Exchange(Wire.Obj("route", "ocr", "png", png, "width", width, "height", height), r, 1200);
+                return result.ContainsKey("visualText") ? result["visualText"] : null;
+            }
+            catch (Failure error)
+            {
+                if (error.Code == "cancelled" || error.Code == "deadline_exceeded")
+                    throw;
+                return Wire.Obj(
+                    "source", "windowsOCR", "status", "unavailable", "language", null, "lines", new object[0],
+                    "truncated", false, "reason", error.Message);
+            }
+        }
+
         static void Check(Request r)
         {
             r.Check();
@@ -113,7 +130,7 @@ namespace ComputerUse.Windows
                 int dpi = Native.WindowDpi(window.Handle);
                 string livePng = null;
                 NativeCaptureGeometry liveGeometry = null;
-                bool live = !visualText && TryLive("window", window.Handle, maxDimension, r, out livePng, out liveGeometry);
+                bool live = TryLive("window", window.Handle, maxDimension, r, out livePng, out liveGeometry);
                 NativeWindowPixels windowPixels = live ? null : NativeWindowPixels.Read(window, maxDimension, visualText, r, worker);
                 var geometry = live ? liveGeometry : windowPixels.Geometry;
                 string png = live ? livePng : windowPixels.Png;
@@ -122,8 +139,11 @@ namespace ComputerUse.Windows
                 if (Native.Bounds(window.Handle) != physical || Native.IsIconic(window.Handle))
                     throw new Failure("stale_target", "window geometry changed during capture");
                 var windowImage = Image(kind, (string)target["surface"], start, geometry, png);
-                if (!live && windowPixels.VisualText != null)
-                    windowImage["visualText"] = windowPixels.VisualText;
+                object visual = live && visualText
+                    ? Recognize(png, geometry.Width, geometry.Height, r)
+                    : (!live ? windowPixels.VisualText : null);
+                if (visual != null)
+                    windowImage["visualText"] = visual;
                 var imageNotes = live ? new string[0] : windowPixels.Notes;
                 if (Native.DetachedDocumentFrame(window.Handle))
                     imageNotes = imageNotes.Concat(new[] {
@@ -153,7 +173,7 @@ namespace ComputerUse.Windows
                 throw new Failure("observation_unavailable", "display catalogue is incomplete or exceeds the protocol budget");
             string liveDesktop = null;
             NativeCaptureGeometry liveShape = null;
-            bool liveDesktopPixels = !visualText && TryLive("desktop", IntPtr.Zero, maxDimension, r, out liveDesktop, out liveShape);
+            bool liveDesktopPixels = TryLive("desktop", IntPtr.Zero, maxDimension, r, out liveDesktop, out liveShape);
             if (liveDesktopPixels && liveShape != null)
                 shape = liveShape;
             string pixels = liveDesktopPixels ? liveDesktop : DesktopPixels(canvas, shape, r);
