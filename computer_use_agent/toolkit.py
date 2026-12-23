@@ -24,6 +24,7 @@ from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_con
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.runner.runner import Runner
 
+from . import conditional_click
 from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
@@ -370,6 +371,11 @@ class ComputerUseToolkit:
                 )
             ]
             return
+        worker = self.config.mcp_config()
+        bundled = AgentConfig(
+            allow_global_input=self.config.allow_global_input, input_mode=self.config.input_mode,
+        ).mcp_config()
+        self._row_hints = (worker.command, worker.args) == (bundled.command, bundled.args)
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -548,6 +554,12 @@ class ComputerUseToolkit:
             return output
         output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use")
         if watch and isinstance(output.data, dict):
+            content = output.data.get("content")
+            if self._row_hints and output.success and isinstance(content, str):
+                hint = conditional_click.guidance(content)
+                if hint and "click_when_ready" not in code:
+                    output.data["content"] += "\n\n" + hint
+                    self.emit("conditional_click_hint", {"method": "app.click_when_ready"})
             advisory = self.recovery.observe(code, output.data.get("execution_progress"))
             if advisory:
                 reason, guidance = advisory

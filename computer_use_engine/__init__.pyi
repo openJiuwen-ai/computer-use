@@ -263,6 +263,18 @@ class App:
         visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 
+    # 只等同一行按钮稳定启用，返回最后一次观察。
+    def wait_for_button(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
+    ) -> Observation: ...
+
+    # 等待同一行按钮稳定启用，复核后点击一次。
+    def click_when_ready(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
+    ) -> ActionResult: ...
+
     # 位置来自指定窗口最近交付的截图，或 App 最近交付的截图，可包含相关弹窗。
     # observe=False 仅跳过成功后的自动观察。需要自行核验操作效果。
     def click(

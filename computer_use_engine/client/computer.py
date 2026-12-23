@@ -997,6 +997,32 @@ class App:
                 count += 1
         return count
 
+    @synchronous
+    async def _sample_button(self, *, labels, button, window, timeout, for_click):
+        from computer_use.visual.tracking.wait import sample_button
+
+        return await sample_button(
+            lambda: self._read(view="tree", full=True, window=window),
+            labels=labels, button=button, timeout=timeout, for_click=for_click,
+        )
+
+    @_on_bound_app
+    @displayed_read
+    def wait_for_button(self, *, labels, button, window=None, timeout=20):
+        """Return the final observation of a stably enabled row button without clicking."""
+        return self._sample_button(labels=labels, button=button, window=window, timeout=timeout, for_click=False)
+
+    @_on_bound_app
+    def click_when_ready(self, *, labels, button, window=None, timeout=20):
+        """Wait for and click the enabled button of a uniquely labelled row exactly once.
+
+        Supply persistent, exact cell texts and a button name from the same group.
+        A fresh observation must confirm membership before the normal element click.
+        Timeout (seconds) bounds sampling, not input. Verify the effect from the result.
+        """
+        ref = self._sample_button(labels=labels, button=button, window=window, timeout=timeout, for_click=True)
+        return self.element(ref, window=window).click()
+
     @_on_bound_app
     @synchronous
     def click(self, options=None, *, at, window=None, force_pointer=False, observe=True):

@@ -170,9 +170,13 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
         "Computer": {"document", "list_apps", "list_windows", "show_window", "app", "read", "point", "begin_drag"}
+        | {"watch"}
         | pointer
         | keyboard,
-        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
+        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"}
+        | {"watch", "wait_for_button", "click_when_ready"}
+        | pointer
+        | keyboard,
         "Element": {"state_in", "target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},

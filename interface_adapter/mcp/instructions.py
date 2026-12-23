@@ -29,6 +29,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
 
+from computer_use import FrameStream
+
 _AppT = TypeVar("_AppT", bound="App")
 
 Point = tuple[float, float]
@@ -130,6 +132,8 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # macOS/Windows; Linux uses App/Element.paste. Windows leaves the payload on the clipboard.
     def paste(self, text: str) -> ActionResult: ...
+    # Desktop capture requires desktop scope. Close the stream after use.
+    def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
 class TouchGesture:
     # Phones only. Each finger has its own timeline in seconds.
@@ -204,6 +208,16 @@ class App:
         visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 
+    def wait_for_button(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
+    ) -> Observation: ...
+
+    def click_when_ready(
+        self, *, labels: list[str] | tuple[str, ...], button: str,
+        window: int | None = None, timeout: float = 20,
+    ) -> ActionResult: ...
+
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
     # force_pointer=True requests a mouse sequence on macOS and Windows.
     def click(
@@ -233,6 +247,10 @@ class App:
     # in a delivered window image. This sends a local hover and keeps the system pointer in place.
     # Omit at for Cmd shortcuts.
     def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
+    # For frame capture within the authorized app or window. Row buttons need no stream.
+    def watch(
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+    ) -> FrameStream: ...
 
 class Element:
     # Frozen provider state from this capture. None means unknown. No new UI query.
@@ -394,6 +412,19 @@ writes in one script. Use result.status for the receipt. If the next step depend
 use result.observation or request the needed view with app.read() before continuing. Accessing
 observation fields, including choices and observation_status, captures that moment. An earlier
 step with no separate capture keeps its receipt and has observation=None. Check toggles first.
+
+Click a standalone button directly with app.element(ref, window=window_ref).click().
+Only for a requested action inside a specific row, use click_when_ready. It waits,
+rechecks the record on a fresh tree and clicks once. Pass stable texts from that row,
+including its ID if present. Exclude the button and changing status from labels.
+
+```python
+result = app.click_when_ready(labels=["A12", "Print job"], button="Preview", window=window_ref, timeout=30)
+```
+
+Check the resulting observation. Never click again just because this call returned.
+On ambiguity or timeout, inspect the current state. To wait without clicking,
+use app.wait_for_button with the same arguments.
 
 When a known button has a specific expected effect, test it with the task's check and refresh only as needed.
 

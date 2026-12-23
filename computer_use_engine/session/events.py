@@ -10,6 +10,7 @@ from computer_use.identity import FrozenRecord, WeakIdentityMap
 
 _observation_deliveries = WeakIdentityMap()
 _after_receipt = ContextVar("computer_use_after_receipt", default=None)
+_tree_delivery = ContextVar("computer_use_tree_delivery", default=None)
 _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
 
@@ -163,10 +164,40 @@ def observation_completed(observation):
         present_sdk_screenshot(observation["state"])
 
 
+@contextmanager
+def final_tree_delivery():
+    """Deliver only the successful final tree of one composed read.
+
+    Intermediate samples never commit input references. Cancellation, timeout and
+    ambiguity discard the pending delivery. Other tasks, non-tree events and
+    reads shared with a previous input retain their ordinary handlers.
+    """
+    slot = []
+    token = _tree_delivery.set(slot)
+    try:
+        yield
+    finally:
+        _tree_delivery.reset(token)
+    if slot:
+        observation_completed(slot[0])
+
+
 def explicit_observation_completed(observation):
     """Preserve the capture position requested by one explicit read."""
     read_completed("ui.read")
-    observation_completed({**observation, "explicitRead": True})
+    event = {**observation, "explicitRead": True}
+    slot = _tree_delivery.get()
+    # A previous write can own this explicit read too. Deliver inside its
+    # receipt context before a later sample can replace the evidence.
+    if slot is None or _after_receipt.get() is not None:
+        observation_completed(event)
+        return
+    # The native publisher identifies the receiver ("window"), not the
+    # requested App.read mode ("tree"). Never defer a delivered image.
+    if observation["view"] == "window" and observation["state"].screenshot is None:
+        slot[:] = [event]
+    else:
+        observation_completed(event)
 
 
 def action_observation_completed(result):
