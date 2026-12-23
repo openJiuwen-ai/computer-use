@@ -4,6 +4,8 @@
 from dataclasses import dataclass
 from io import BytesIO
 
+from computer_use.client.computer import computer_for_controller
+from computer_use.client.execution import execution_scope, session_executor
 from computer_use.diagnostics import local_failure
 from computer_use.interaction.agent.requests import ObserveUI, UIPointer
 from computer_use.interaction.write.routes.native_unit.dispatch import before_native_send
@@ -25,29 +27,61 @@ class Frame:
     png: bytes
 
 
-async def _focused(controller, identity):
-    if not identity.get("visible") or not identity.get("focused"):
-        raise Blocked("tab_not_foreground")
-    if not all(identity.get(key) for key in ("pid", "windowId", "contextId", "targetId", "documentId", "bounds")):
-        raise Blocked("incomplete_identity")
-    catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
-    if len(catalogue.windows) != 1 or catalogue.windows[0].app_is_foreground is not True:
-        raise Blocked("window_not_foreground")
-    window = catalogue.windows[0]
-    return controller.transport.session_identity, window.app_id, window.window_ref
+class BrowserDesktop:
+    """Run browser work and directed native input on the same desktop session."""
+
+    def __init__(self):
+        from computer_use.client.factory import session_controller
+
+        self._executor = session_executor()
+
+        def create():
+            # The existing handle factory registers this controller on the active executor.
+            with execution_scope(self._executor):
+                controller = session_controller(allow_global_input=False)
+                return controller, computer_for_controller(controller)
+
+        try:
+            self._controller, self._desktop = self._executor.call(create)
+        except BaseException:
+            self._executor.close_if_owned()
+            raise
+
+    def close(self):
+        self._desktop.close()
+
+    def app(self, selector):
+        return self._desktop.app(selector)
+
+    def run_on_session(self, operation):
+        return self._executor.run(operation)
+
+    def submit(self, request):
+        return self._controller.run(request)
+
+    async def focused_window(self, identity):
+        controller = self._controller
+        if not identity.get("visible") or not identity.get("focused"):
+            raise Blocked("tab_not_foreground")
+        if not all(identity.get(key) for key in ("pid", "windowId", "contextId", "targetId", "documentId", "bounds")):
+            raise Blocked("incomplete_identity")
+        catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
+        if len(catalogue.windows) != 1 or catalogue.windows[0].app_is_foreground is not True:
+            raise Blocked("window_not_foreground")
+        window = catalogue.windows[0]
+        return controller.transport.session_identity, window.app_id, window.window_ref
 
 
-async def capture(computer, adapter, expected=None):
-    controller = computer._controller
+async def capture(computer: BrowserDesktop, adapter, expected=None):
     identity = await adapter.identity()
     if expected is not None and identity != expected:
         raise Blocked("page_changed")
-    binding = await _focused(controller, identity)
+    binding = await computer.focused_window(identity)
     app = computer.app(binding[1])
-    observation = await controller.run(ObserveUI(app, "image", False, None, window=binding[2]))
+    observation = await computer.submit(ObserveUI(app, "image", False, None, window=binding[2]))
     if not observation.screenshot:
         raise Blocked("image_unavailable")
-    if await _focused(controller, identity) != binding or await adapter.identity() != identity:
+    if await computer.focused_window(identity) != binding or await adapter.identity() != identity:
         raise Blocked("page_changed")
     return Frame(identity, binding, app, bytes(observation.screenshot))
 
@@ -115,7 +149,7 @@ async def dispatch(computer, adapter, previous, kind, source, destination, attem
         raise Blocked("window_changed")
     _check_pixels(previous, current, points)
     _check_viewport(current, await adapter.viewport_png(), points)
-    if await _focused(computer._controller, current.identity) != current.binding:
+    if await computer.focused_window(current.identity) != current.binding:
         raise Blocked("window_changed")
 
     async def recheck():
@@ -137,7 +171,7 @@ async def dispatch(computer, adapter, previous, kind, source, destination, attem
     request = UIPointer(current.app, kind, points, options, current.binding[2])
     try:
         with before_native_send(recheck), listen_to_actions(retain):
-            result = await computer._controller.run(request)
+            result = await computer.submit(request)
     except BaseException as error:
         if getattr(error, "action_receipt", None):
             retain(error.action_receipt)

@@ -12,11 +12,10 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from computer_use.client.computer import Computer
 from computer_use.interaction.requests import BrowserAction
 from computer_use.session.operations import cancellation_scope, current_operation_budget, operation_budget
 
-from .native import Blocked, Frame, capture, dispatch
+from .native import Blocked, BrowserDesktop, Frame, capture, dispatch
 
 if TYPE_CHECKING:
     from computer_use_browser.browser_driver import BrowserDriver, WebFrame
@@ -90,10 +89,12 @@ class BrowserSession:
         self._config = {"headless": headless, "executable": executable, "endpoint": endpoint, "target_id": target_id}
         self._native = native and not headless
         self._lock = threading.Lock()
-        self._computer = Computer(allow_global_input=False)
+        self._computer = BrowserDesktop()
         self._adapter: BrowserDriver | None = None
         self._web_uncertain = False
         self._pending = None
+        self._previous: Pending | None = None
+        self._cancel: threading.Event | _CancellationPair | None = None
         self._used = set()
         self._handoff: _Handoff | None = None
         self._closed = self._cleanup_uncertain = False
@@ -114,7 +115,7 @@ class BrowserSession:
             self._pending = None
             try:
                 if self._adapter is not None:
-                    self._computer._executor.run(self._adapter.close)
+                    self._computer.run_on_session(self._adapter.close)
             finally:
                 self._computer.close()
 
@@ -135,7 +136,7 @@ class BrowserSession:
                 return {"status": "blocked", "reason": "session_paused"}
             # Verify ownership before handing over. Never read the page's form or screenshot here.
             try:
-                current = self._computer._executor.run(lambda: asyncio.wait_for(self._adapter.identity(), timeout=5))
+                current = self._computer.run_on_session(lambda: asyncio.wait_for(self._adapter.identity(), timeout=5))
             except (Exception, asyncio.CancelledError):  # noqa: BLE001 - keep page details out of diagnostics.
                 return {"status": "blocked", "reason": "identity_unavailable"}
             if current.get("targetId") != target_id or current.get("documentId") != document_id:
@@ -166,7 +167,7 @@ class BrowserSession:
             action = {"kind": "snapshot", "targetId": handoff.target, "documentId": handoff.document}
             self._cancel = cancel
             self._used.add(receipt["actionId"])
-            result = self._computer._executor.run(lambda: self._run(action, receipt, deadline))
+            result = self._computer.run_on_session(lambda: self._run(action, receipt, deadline))
             if result["status"] != "ok":
                 return result
             if cancel is not None and cancel.is_set():
@@ -278,7 +279,7 @@ class BrowserSession:
             self._pending = None
             self._used.add(receipt["actionId"])
             self._previous, self._cancel = pending, cancel
-            result = self._computer._executor.run(lambda: self._run(action, receipt, deadline))
+            result = self._computer.run_on_session(lambda: self._run(action, receipt, deadline))
             result["remainingMs"] = max(0, int((deadline - monotonic()) * 1000))
             return result
         finally:
@@ -294,7 +295,7 @@ class BrowserSession:
             with cancellation_scope(cancel.is_set if cancel else None), operation_budget(remaining) as budget:
                 budget.checkpoint()
                 request = BrowserAction(self, action, receipt)
-                task = asyncio.create_task(self._computer._controller.run(request))
+                task = asyncio.create_task(self._computer.submit(request))
                 try:
                     while not task.done():
                         await asyncio.wait([task], timeout=min(0.05, budget.remaining() / 1000))
@@ -344,12 +345,8 @@ class BrowserSession:
                     raise Blocked("page_changed")
             return await self._observe(kind, receipt, original)
         scoped = target.get("by") == "intent"
-        fallback = (
-            kind in {"click", "drag"}
-            and target.get("by") != "ref"
-            and (scoped or self._native)
-            and action.get("mode") != "dom"
-        )
+        visual_allowed = action.get("mode") != "dom" and (scoped or self._native)
+        fallback = kind in {"click", "drag"} and target.get("by") != "ref" and visual_allowed
         original = None
         if fallback:
             try:
