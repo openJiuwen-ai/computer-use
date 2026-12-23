@@ -11,26 +11,43 @@ import pytest
 from computer_use_agent.cli import live
 
 
-def test_desktop_and_demo_share_settings_but_demo_is_bounded(monkeypatch):
-    monkeypatch.setattr(
-        live, "load", lambda _: {"model": "demo", "mcp": {"command": "other"}, "allow_global_input": True}
-    )
-    args = Namespace(config="config.json", desktop=True)
-    assert live.settings_for(args)["allow_global_input"]
-    assert live.settings_for(args)["mcp"]
-    args.desktop = False
-    settings = live.settings_for(args)
-    assert settings["continuous_observation"] and not settings["allow_global_input"]
-    assert settings["mcp"] is None and not settings["routing"]["enabled"]
+@pytest.mark.parametrize("argv", [[], ["--text", "打开腾讯会议"]])
+@pytest.mark.parametrize("allowed", [True, False])
+def test_panel_and_text_keep_configured_desktop_permissions(monkeypatch, argv, allowed):
+    configured = {
+        "model": "demo",
+        "mcp": {"command": "custom"},
+        "routing": {"enabled": True},
+        "allow_global_input": allowed,
+        "check_desktop": True,
+    }
+    monkeypatch.delenv("QWEN_BASE_URL", raising=False)
+    monkeypatch.setattr(live, "load", lambda _: configured.copy())
+    launch = AsyncMock(return_value=None)
+    monkeypatch.setattr(live, "launch", launch)
+    assert live.main(argv) == 0
+    args, settings = launch.await_args.args
+    assert vars(args) == {"config": None, "text": argv[-1] if argv else None}
+    assert settings == {**configured, "continuous_observation": True}
 
 
-def test_provider_error_is_private_and_text_preserves_case(monkeypatch, capsys):
+@pytest.mark.parametrize("flags", [["--desktop"], ["--window", "App", "Title"], ["--case", "cars"], ["--case=studio"]])
+def test_unsupported_modes_exit_before_accessing_desktop(monkeypatch, flags):
+    settings = Mock(side_effect=AssertionError("must reject before reading settings"))
+    monkeypatch.setattr(live, "settings_for", settings)
+    with pytest.raises(SystemExit) as error:
+        live.main([*flags, "--text", "打开腾讯会议"])
+    assert error.value.code == 2
+    settings.assert_not_called()
+
+
+def test_provider_error_is_private(monkeypatch, capsys):
     monkeypatch.setattr(live, "settings_for", lambda _: {"model": "test"})
     launch = AsyncMock(side_effect=RuntimeError("private-key"))
     monkeypatch.setattr(live, "launch", launch)
-    assert live.main(["--text", "预览", "--case", "studio"]) == 1
+    assert live.main(["--text", "预览"]) == 1
     assert "private-key" not in str(capsys.readouterr())
-    assert launch.await_args.args[0].case == "studio"
+    assert launch.await_args.args[0].text == "预览"
 
 
 def test_panel_only_accepts_complete_commands():
@@ -69,7 +86,7 @@ def test_never_forward_legacy_loopback_key_to_remote(monkeypatch, url):
     monkeypatch.setenv("QWEN_BASE_URL", url)
     monkeypatch.setenv("QWEN_API_KEY", "mock")
     with pytest.raises(ValueError):
-        live.settings_for(Namespace(config=None, desktop=False))
+        live.settings_for(Namespace(config=None))
 
 
 def test_panel_reports_recovery_instead_of_provider_error():

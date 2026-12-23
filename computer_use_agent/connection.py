@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from anyio import fail_after
 from anyio.abc import ObjectSendStream
+from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.progress import PROGRESS_HISTORY_LIMIT, interruption_notice, unconfirmed_posts, without_delivery
 from mcp import ClientSession, McpError, StdioServerParameters, types
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -56,12 +57,12 @@ class _RequestStream(ObjectSendStream):
 def _interrupted_progress(meta, request_id):
     """Keep old hosts' unknown-completion evidence. Never guess a finished script."""
     record = meta.get("progress")
-    if not isinstance(record, dict) or type(record.get("executionId")) is not int:
+    if not isinstance(record, dict) or not is_exact_type(record.get("executionId"), int):
         return None
     if record.get("completion") not in ("unknown", "finished"):
         return None
     if "progressRequestId" in meta:
-        if type(meta["progressRequestId"]) is not int or meta["progressRequestId"] != request_id:
+        if not is_exact_type(meta["progressRequestId"], int) or meta["progressRequestId"] != request_id:
             return None
     elif record["completion"] != "unknown":
         return None
@@ -93,7 +94,7 @@ class _Recoveries:
             self.omitted["count"] += 1
             self.omitted.update(unconfirmed_posts(old))
             for key in ("dispatchCount", "verifiedCount"):
-                if type(old.get(key)) is int:
+                if is_exact_type(old.get(key), int):
                     self.omitted[key] += old[key]
             if old.get("stopReason") == "user_stopped":
                 self.omitted["userStopped"] = True
@@ -189,6 +190,11 @@ class McpConnection:
         self._closed = False
         self._needs_reset = False
         self._turn = ContextVar("computer_use_host_turn", default=None)
+        self._baseline_clear = None
+
+    def require_full_tree(self):
+        """Request a new comparison base without retiring the execution session."""
+        self._baseline_clear = object()
 
     @property
     def turn_stopped(self):
@@ -367,16 +373,23 @@ class McpConnection:
 
     async def _invoke(self, name, arguments, *, turn=None, meta=None, before_dispatch=None):
         script = name == "computer_use" and "code" in arguments
+        capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
             if turn.inactive:
                 return turn.rejected_call()
             if script and turn.stopped:
                 return turn.rejected_call(stopped=True)
-            capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
             if name == "computer_use" and capabilities.get(_ACTIVITY_SCOPE) == {"version": 1}:
                 meta = {_ACTIVITY_SCOPE: {"id": turn.id}}
         metadata = {"meta": meta} if meta is not None else {}
+        # Decide under the connection lock. Other scripts may have run while
+        # the route waited for the desktop or for a prior call to finish.
+        pending = self._baseline_clear
+        negotiated = capabilities.get("computer-use-observation-history") == {"version": 1}
+        clear = script and pending is not None and negotiated
+        if clear:
+            metadata.setdefault("meta", {})["computer-use-clear-baselines"] = True
         session = self.session
         requests = self._requests if script else None
 
@@ -400,9 +413,11 @@ class McpConnection:
         self._active = asyncio.create_task(send())
         try:
             result = await self._active
+            if clear and pending is self._baseline_clear and not result.isError:
+                self._baseline_clear = None
             if turn is not None and script:
                 progress = (result.meta or {}).get("computer-use", {}).get("progress") or {}
-                if type(progress.get("executionId")) is int and progress.get("stopReason") == "user_stopped":
+                if is_exact_type(progress.get("executionId"), int) and progress.get("stopReason") == "user_stopped":
                     turn.stopped = True
             if name == "computer_use_reset" and not result.isError:
                 self._interrupted, self._needs_reset = None, False
@@ -416,6 +431,9 @@ class McpConnection:
             if requests is not None:
                 self._needs_reset = requests.request_id is not None
                 if self._needs_reset:
+                    # An unread reply may have advanced the host's tree baseline.
+                    # The reset and scope cleanup do not deliver those observations.
+                    self.require_full_tree()
                     self._interrupted = _InterruptedScript(session, requests.request_id, turn)
                     await self._notify_cancel(session, requests.request_id)
             raise

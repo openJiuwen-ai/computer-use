@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Start one native frame stream and open its local ring."""
@@ -12,6 +11,7 @@ from contextvars import ContextVar
 from computer_use.diagnostics import local_failure
 from computer_use.frames.ring import FrameRing, new_ring_name
 from computer_use.frames.stream import FrameStream
+from computer_use.protocol.primitives import is_exact_type
 
 _active = {}
 _controller = ContextVar("computer_use_frame_controller", default=None)
@@ -30,7 +30,7 @@ def frame_controller(controller):
 def _valid_region(region):
     if not isinstance(region, tuple) or len(region) != 4:
         return False
-    if any(type(value) is not int for value in region):
+    if any(not is_exact_type(value, int) for value in region):
         return False
     if any(value < -2147483648 or value > 2147483647 for value in region):
         return False
@@ -41,7 +41,7 @@ def _valid_region(region):
 
 
 async def watch(controller, *, kind, selector=None, title=None, region=None, fps=60):
-    if type(fps) is not int or not 1 <= fps <= 60:
+    if not is_exact_type(fps, int) or not 1 <= fps <= 60:
         raise local_failure("fps must be an integer from 1 to 60")
     if region is not None:
         if not _valid_region(region):
@@ -56,7 +56,11 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
     if previous is not None:
         await _close_stream(controller, previous["stream"])
     name = new_ring_name()
-    params = {"action": "start", "kind": kind, "name": name, "fps": fps}
+    # Darwin's shm_open distinguishes "name" and "/name". SharedMemory adds
+    # the slash on attach, so give the native producer that exact POSIX name.
+    macos = getattr(transport, "platform", None) == "macos"
+    native_name = "/" + name if macos else name
+    params = {"action": "start", "kind": kind, "name": native_name, "fps": fps}
     if selector:
         params["selector"] = selector
     if title:
@@ -67,7 +71,7 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
     stream = None
     try:
         await transport.request("frameStream", params, {"timeoutMs": 15000})
-        ring = FrameRing.open(name)
+        ring = FrameRing.open(name, track=False) if macos else FrameRing.open(name)
 
         def stop():
             current = _active.get(id(controller))
@@ -218,9 +222,7 @@ def _covers(current, spec):
         return current["kind"] == spec["kind"] == "desktop"
     if current["selector"] != spec["selector"]:
         return False
-    if current["title"] and spec["title"] and current["title"] != spec["title"]:
-        return False
-    return True
+    return not current["title"] or not spec["title"] or current["title"] == spec["title"]
 
 
 async def _ensure_spec(controller, spec):
@@ -228,6 +230,15 @@ async def _ensure_spec(controller, spec):
     if current is not None and _covers(current, spec):
         return
     try:
+        # The host owns the continuous preview. Its per-window image reads
+        # still collect fresh pixels through capture; starting a second producer
+        # here would switch streams for every panel and displace explicit watch().
+        transport = controller.transport
+        if getattr(transport, "preview_targets", None) is not None:
+            if not transport.capabilities:
+                await transport.connect()
+            if "nativeWindowPreviewV1" in transport.capabilities:
+                return
         await watch(controller, kind=spec["kind"], selector=spec["selector"], title=spec["title"])
     except Exception:
         logging.getLogger(__name__).debug("live observation frames stayed on the existing capture", exc_info=True)

@@ -41,6 +41,22 @@ struct ApplicationPreviewLayout: Equatable {
     }
 }
 
+struct ApplicationPreviewTarget: Equatable {
+    enum Change { case none, updateFilter, replaceStreams }
+
+    let layout: ApplicationPreviewLayout?
+    let members: [CGWindowID: NativeProcessIdentity]
+
+    func change(from previous: Self?, interrupted: Bool) -> Change {
+        if interrupted || layout != previous?.layout { return .replaceStreams }
+        // Starting capture can itself make a temporary window appear inside the viewport.
+        // Restarting for that window would make it disappear and immediately trigger another restart.
+        guard let layout, members != previous?.members else { return .none }
+        // A multi-display canvas needs a coherent first frame from every tile.
+        return layout.tiles.count == 1 ? .updateFilter : .replaceStreams
+    }
+}
+
 /// One application-only stream per occupied display. WindowServer composites the actual z-order,
 /// including occluded windows. The streams survive changes of keyboard focus or SDK window target.
 @MainActor final class ApplicationPreviewCapture {
@@ -49,6 +65,7 @@ struct ApplicationPreviewLayout: Equatable {
     private let maxDimension: Int
     private var streams = [(stream: SCStream, sink: ApplicationPreviewScreen)]()
     private var canvas: ApplicationPreviewCanvas?
+    private var applied: ApplicationPreviewTarget?
     private var interrupted = false
 
     init(output: PreviewFrames, maxDimension: Int, lifetimes: PreviewStreamLifetimes) {
@@ -67,10 +84,13 @@ struct ApplicationPreviewLayout: Equatable {
             lifetimes.stop(stream)
         }
         streams.removeAll()
+        applied = nil
+        interrupted = false
     }
 
     func follow(_ app: NSRunningApplication) async {
-        var current: ApplicationPreviewLayout?, members = [CGWindowID: NativeProcessIdentity]()
+        var observed: ApplicationPreviewTarget?
+        var retries = 0
         var delay = 400
         defer { stop() }
         while !Task.isCancelled && !app.isTerminated {
@@ -89,18 +109,20 @@ struct ApplicationPreviewLayout: Equatable {
                 }
                 let layout = ApplicationPreviewLayout(windows: windows.map(\.mapping.frame), displays: displays,
                                                       maxDimension: maxDimension)
-                if layout != current || identities != members || interrupted {
-                    stop()
-                    interrupted = false
+                let target = ApplicationPreviewTarget(layout: layout, members: identities)
+                // WindowServer can report a popup before ScreenCaptureKit lists it. Check
+                // again on the next two ticks without polling forever for unshareable windows.
+                let changed = observed != target || interrupted
+                if changed || (layout != nil && applied != target && retries > 0) {
                     do {
-                        if let layout { try await start(layout, members: identities, app: app) }
+                        if let layout { try await apply(layout, members: identities, app: app) }
+                        else { stop() }
                         delay = 400
-                        current = layout
-                        members = identities
+                        retries = changed ? 2 : retries - 1
+                        observed = target
                     } catch {
                         stop()
-                        current = nil
-                        members = [:]
+                        observed = nil
                         delay = min(delay * 2, 4000)
                         if WindowSharing.isUserStop(error as NSError) {
                             output.captureStopped(error)
@@ -113,7 +135,7 @@ struct ApplicationPreviewLayout: Equatable {
         }
     }
 
-    private func start(_ layout: ApplicationPreviewLayout, members: [CGWindowID: NativeProcessIdentity],
+    private func apply(_ layout: ApplicationPreviewLayout, members: [CGWindowID: NativeProcessIdentity],
                        app: NSRunningApplication) async throws {
         let content = try await ScreenCaptureReply.catalogue(true, onScreenWindowsOnly: true)
         try Task.checkCancellation()
@@ -126,12 +148,34 @@ struct ApplicationPreviewLayout: Equatable {
             return NativeProcessIdentity.read(owner.pid) == owner
         }
         guard !windows.isEmpty else { throw CancellationError() }
-        let canvas = ApplicationPreviewCanvas(layout: layout, output: output, windows: windows.map(\.windowID))
-        self.canvas = canvas
-        for (index, tile) in layout.tiles.enumerated() {
-            guard let display = content.displays.first(where: { $0.displayID == tile.display }) else { throw CancellationError() }
+        let ids = windows.map(\.windowID)
+        let selection = Set(ids)
+        let verified = ApplicationPreviewTarget(layout: layout, members: members.filter { selection.contains($0.key) })
+        let change = verified.change(from: applied, interrupted: interrupted)
+        guard change != .none else { return }
+        let filters = try layout.tiles.map { tile in
+            guard let display = content.displays.first(where: { $0.displayID == tile.display })
+            else { throw CancellationError() }
             let filter = SCContentFilter(display: display, including: windows)
             if #available(macOS 14.2, *) { filter.includeMenuBar = false }
+            return filter
+        }
+        if change == .updateFilter, let canvas, let entry = streams.first, let filter = filters.first {
+            output.queue.async { canvas.replaceWindows(ids) }
+            try await ScreenCaptureReply.update(entry.stream, filter: filter)
+            try Task.checkCancellation()
+        } else {
+            stop()
+            let canvas = ApplicationPreviewCanvas(layout: layout, output: output, windows: ids)
+            self.canvas = canvas
+            try await start(canvas, filters: filters)
+        }
+        applied = verified
+    }
+
+    private func start(_ canvas: ApplicationPreviewCanvas, filters: [SCContentFilter]) async throws {
+        for (index, filter) in filters.enumerated() {
+            let tile = canvas.layout.tiles[index]
             let config = SCStreamConfiguration()
             config.sourceRect = tile.source
             config.width = Int(tile.destination.width)
@@ -168,7 +212,7 @@ private final class ApplicationPreviewCanvas: @unchecked Sendable {
     var active = true  // Accessed on the serial media queue.
     let layout: ApplicationPreviewLayout
     let output: PreviewFrames
-    private let windows: [CGWindowID]
+    private var windows: [CGWindowID]
     private var images = [Int: CIImage]()
     private var sampled = Set<Int>()
     private var opacities = [Int: [CGWindowID: Double]]()
@@ -177,6 +221,13 @@ private final class ApplicationPreviewCanvas: @unchecked Sendable {
         self.windows = windows
         self.layout = layout
         self.output = output
+    }
+
+    func replaceWindows(_ ids: [CGWindowID]) {
+        windows = ids
+        images.removeAll()
+        sampled.removeAll()
+        opacities.removeAll()
     }
 
     private func hasVisibleContent(on index: Int) -> Bool {

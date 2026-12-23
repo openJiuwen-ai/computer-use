@@ -85,3 +85,26 @@ def test_agent_delivers_the_replan_and_allows_window_inspection(model_server, tm
     assert "Replan" in str(server.requests[6]["messages"])
     assert "not dispatched" in str(server.requests[7]["messages"])
     assert "New form visible" in str(server.requests[-1]["messages"])
+
+
+def test_changed_preview_only_guides_actual_stale_input():
+    async def run():
+        stale = response(failure={"code": "stale_target", "target": "Window 3", "effect": "none"})
+        verified = response(receipts=[{"status": "verified", "intent": "click", "target": "Window 3"}])
+        async with ComputerUseToolkit(AgentConfig(continuous_observation=True)) as toolkit:
+            toolkit.connection.call = AsyncMock(side_effect=[verified, stale, stale, stale])
+            for same_target, hint in [(True, False), (True, True), (None, False), (False, False)]:
+                if same_target is not None:
+                    toolkit.emit("preview_changed", {"same_target": same_target})
+                result = await toolkit.call("computer_use", {"code": CLICK})
+                assert ("preview changed" in result.data["content"]) is hint
+            assert toolkit.connection.call.await_count == 4
+
+    asyncio.run(run())
+
+
+def test_general_prompt_batches_with_local_readback_and_stops_at_unknown_state():
+    prompt = ComputerUseToolkit(AgentConfig(continuous_observation=True)).system_prompt
+    assert "result.observation" in prompt and "observe=False" in prompt
+    assert "already matches" in prompt and "dialog" in prompt
+    assert "field.read_text()" in prompt and "page.next is None" in prompt
