@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
+from computer_use.interaction.agent.observations import current_observations
+from computer_use.interaction.global_input import foreground_enabled, foreground_write
 from computer_use.interaction.operation import HostOperation
 from computer_use.interaction.query.pipeline import AppScopeReconciliation
 from computer_use.interaction.write.request.model import ActionPlan
@@ -26,7 +28,7 @@ from computer_use.interaction.write.request.window_close import execute_window_c
 from computer_use.native.contracts import Binding
 from computer_use.pipeline import Contract, Effect, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
-from computer_use.session.events import observations_before_write, publish_cancelled_action
+from computer_use.session.events import input_dispatched, observations_before_write, publish_cancelled_action
 from computer_use.session.observed_lookup import captured_control
 
 if TYPE_CHECKING:
@@ -60,6 +62,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
     async def _arun(self, plan: ActionPlan, control: Control) -> Record:
         """Execute the action using either its reconciled call claim or a new engine claim."""
         (engine, request) = (self.controller.engine, plan.request)
+        observations = current_observations(self.controller)
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
         identity: Record = {"target": label} if label else {}
@@ -73,6 +76,13 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
             options["forward_current"] = True
 
         async def dispatch(target):
+            if foreground_enabled(self.controller) and request.owner is not None and isinstance(target, Binding):
+                port = self.controller.port
+                if self.borrowed:
+                    return await foreground_write(port, target, intent, plan.remaining)
+                with port.calls.claim(30000) as remaining:
+                    await port.connect(remaining())
+                    return await foreground_write(port, target, intent, remaining)
             if self.borrowed:
                 return await engine.execute_in_call(intent, target, cast("Remaining", plan.remaining), **options)
             return await engine.execute(intent, target, **options)
@@ -84,6 +94,8 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                 else await dispatch(cast("OperationTarget", plan.target))
             )
             receipt.update(identity, intent=request.intent.kind)
+            if observations is not None and input_dispatched(receipt):
+                observations.supersede()
             return receipt
         except (ComputerUseError, asyncio.CancelledError) as error:
             if isinstance(error, ComputerUseError):
@@ -94,8 +106,16 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                     error.target = f"{label} / {error.target}"
             receipt = getattr(error, "action_receipt", None)
             if receipt is not None:
+                # Preserve the receipt even when it is printed later,
+                # outside the original exception and the host's progress log.
+                cancelled = isinstance(error, asyncio.CancelledError)
+                cleanup = "unknown" if cancelled else error.scope_cleanup
+                if cleanup is not None:
+                    identity["scope_cleanup"] = cleanup
                 bound = FrozenRecord({**receipt, **identity, "intent": request.intent.kind})
-                if isinstance(error, asyncio.CancelledError):
+                if observations is not None:
+                    observations.supersede()
+                if cancelled:
                     publish_cancelled_action(error, bound)
                 else:
                     error.action_receipt = bound
@@ -105,6 +125,21 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
 
     def _run(self, value: ActionPlan, control: Control) -> Record:
         raise TypeError("Writes require arun()")
+
+
+def _element_reference(instance, snapshot):
+    """A reread can replace the record while preserving its exact numbered binding."""
+    refs = getattr(instance, "refs", {})
+    ref = snapshot.get("source", {}).get("ref")
+    if ref is not None:
+        current = refs.get(ref)
+        if current is snapshot:
+            return ref
+        if current is not None and current["binding"] == snapshot["binding"] and all(
+            current.get(key) == snapshot.get(key) for key in ("window_identity", "menu_window_identity")
+        ):
+            return ref
+    return next((number for number, item in refs.items() if item is snapshot), None)
 
 
 def _target_label(request: ExecuteAction, target: OperationTarget | None) -> str | None:
@@ -130,9 +165,7 @@ def _target_label(request: ExecuteAction, target: OperationTarget | None) -> str
         return None
     parts = [f"Window {window}"]
     if request.snapshot is not None:
-        element = next(
-            (ref for ref, snapshot in getattr(instance, "refs", {}).items() if snapshot is request.snapshot), None
-        )
+        element = _element_reference(instance, request.snapshot)
         if element is not None:
             parts.append(f"Element {element}")
     return " / ".join(parts)

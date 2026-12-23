@@ -4,11 +4,10 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from computer_use.interaction.read.presentation.content import render_text
+from computer_use.interaction.read.presentation.content import DisplayText, render_text, render_tree_heading
 from computer_use.interaction.read.presentation.delta import RustDeltaPlan
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 from computer_use.interaction.read.presentation.rendering.document.details import detail_footer, separate_details
@@ -17,15 +16,6 @@ from computer_use.interaction.read.presentation.rendering.document.model import 
 
 if TYPE_CHECKING:
     from computer_use.interaction.read.presentation.delta import DeltaPlan
-
-
-def _header(text: str, mode: str) -> str:
-    title = f"Tree: {mode}"
-    if re.search(r"^Tree: ", text, re.MULTILINE):
-        return re.sub(r"^Tree: .*$", lambda _: title, text, count=1, flags=re.MULTILINE)
-    lines = text.split("\n") if text else []
-    lines.insert(min(1, len(lines)), title)
-    return "\n".join(lines)
 
 
 def format_document(
@@ -46,8 +36,8 @@ def format_document(
     Returns:
         Full text or a contextual diff with bounded compact notes and continuation hints.
     """
-    full_parts: list[str] = []
-    diff_parts: list[str] = []
+    parts: list[str] = []
+    heading = None
     detail_roots: list[str] = []
     incremental = plan is not None and plan.mode != "full"
     refreshed = False
@@ -65,13 +55,20 @@ def format_document(
     used_note_lines = 0
     for position, part in enumerate(document.parts):
         if not isinstance(part, DisplayTree):
+            first_heading = incremental and not tree_index and heading is None
+            if first_heading and part.kind == "tree_heading":
+                # A later scope refresh may promote unchanged to diff.
+                heading = (position, part)
+                parts.append("")
+                continue
             retained, roots = separate_details(part, snapshots)
             detail_roots.extend(roots)
             value = render_text(retained, snapshots=snapshots)
             if not incremental:
                 shortened = full_header_text(document, position, snapshots)
-                full_parts.append(value if shortened is None else shortened)
-            diff_parts.append(value)
+                if shortened is not None:
+                    value = shortened
+            parts.append(value)
             continue
         rendered = snapshots[id(part.prepared)]
         if incremental and not isinstance(plan, RustDeltaPlan):
@@ -80,12 +77,22 @@ def format_document(
         output, part_refreshed, used_note_lines = rendered.handle.part(
             part.indent, part.details, handle, tree_index, used_note_lines
         )
-        (diff_parts if incremental else full_parts).append(output)
+        parts.append(output)
         refreshed |= part_refreshed
         tree_index += 1
     footer = detail_footer(detail_roots)
-    full_text = ("\n\n".join((*directories, *payloads)) + "\n\n" if directories else "") + "".join(full_parts) + footer
     if not incremental:
-        return full_text
-    diff_text = _header("".join(diff_parts) + footer, "diff" if refreshed else plan.mode)
-    return diff_text
+        prefix = "\n\n".join((*directories, *payloads)) + "\n\n" if directories else ""
+        return prefix + "".join(parts) + footer
+    mode = "diff" if refreshed else plan.mode
+    if heading is not None:
+        position, field = heading
+        parts[position] = render_tree_heading(field, mode)
+    elif parts and isinstance(document.parts[0], DisplayText) and document.parts[0].kind == "interface_header":
+        # A menu can supply a multi-line App directory without a mode field.
+        parts[0] += f"\nTree: {mode}"
+    else:
+        # Never split a bare row, record, or application note to add a title.
+        body = "".join(parts) + footer
+        return f"Tree: {mode}\n{body}" if body else f"Tree: {mode}"
+    return "".join(parts) + footer

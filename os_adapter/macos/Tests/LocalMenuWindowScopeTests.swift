@@ -19,6 +19,27 @@ import XCTest
         XCTAssertThrowsError(try validate(actual: nil, action: false))
     }
 
+    func testMenuOwnerLookupRequiresAPossibleSecondPhysicalWindowAndAnObservedPath() {
+        let original = AXUIElementCreateApplication(1101), other = AXUIElementCreateApplication(1102)
+        let leaf = AXUIElementCreateApplication(1103)
+        let owner = NativeApplicationReader.Window(ref: "doc", title: "", element: original)
+        var popup = NativeApplicationReader.Window(ref: "popup", title: "", element: other, modal: true)
+        var reads = 0
+        func resolve(_ windows: [NativeApplicationReader.Window], path: [AXUIElement]) -> AXUIElement? {
+            NativeScopeResolver.attachedMenuWindow(
+                in: windows, owner: owner, leaf: leaf, ancestors: path,
+                currentWindow: { reads += 1; return other }, modal: { _ in false },
+                role: { _ in nil }, children: { _ in [] })
+        }
+        XCTAssertNil(resolve([owner], path: [original]))
+        XCTAssertNil(resolve([owner, popup], path: [original]))
+        popup.modal = false
+        XCTAssertNil(resolve([owner, popup], path: []))
+        XCTAssertEqual(reads, 0)
+        XCTAssertNil(resolve([owner, popup], path: [original]))
+        XCTAssertEqual(reads, 1)
+    }
+
     func testCrossWindowChoiceUsesActualOwnerOrSamePublishedList() {
         let original = AXUIElementCreateApplication(1101), popup = AXUIElementCreateApplication(1102)
         let opener = AXUIElementCreateApplication(1103), choices = AXUIElementCreateApplication(1104)
@@ -30,8 +51,10 @@ import XCTest
                      choices: kAXListRole, leaf: kAXStaticTextRole]
         var edges = [original: [opener], opener: [choices], choices: [leaf], popup: [sibling]]
         func qualifies() -> Bool {
-            NativeScopeResolver.confirmsMenuWindow(popup: candidate, owner: owner, leaf: leaf,
-                ancestors: [original, opener, choices], role: { roles[$0] }, children: { edges[$0] ?? [] })
+            NativeScopeResolver.attachedMenuWindow(
+                in: [owner, candidate], owner: owner, leaf: leaf, ancestors: [original, opener, choices],
+                currentWindow: { popup }, modal: { _ in false }, role: { roles[$0] },
+                children: { edges[$0] ?? [] }) == popup
         }
         candidate.parent = "doc"
         XCTAssertTrue(qualifies(), "a confirmed child window can present the original control")

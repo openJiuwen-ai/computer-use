@@ -173,7 +173,7 @@ class ContentPages:
                     if concise and compact:
                         lines.append(
                             template(
-                                "{1} [{0}]: cursor={2} (live order)",
+                                "{1} [{0}]: app.element({0}).read(cursor={2}) (live order)",
                                 ref,
                                 "Children" if label == "children" else label,
                                 json_value(alias),

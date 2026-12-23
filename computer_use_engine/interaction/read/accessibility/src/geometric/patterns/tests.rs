@@ -24,7 +24,7 @@ fn logical_table_selects_ordered_source_cells_and_leaves_unrelated_children() {
           {"ref":"6","role":"cell","rowRange":{"location":1,"length":1},"columnRange":{"location":2,"length":1},"children":[]}]},
         {"ref":"7","role":"button","children":[]}] }"#, 8);
     let geometry = Geometry::new();
-    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let owner = plan.roots[0];
     let original = plan.block(owner).unwrap().children.clone();
@@ -53,7 +53,7 @@ fn measured_grid_keeps_positions_with_a_conflicting_reading_order() {
         (NodeId(3), Box { space: "window".to_owned(), x: 0.0, y: 30.0, width: 10.0, height: 10.0 }),
         (NodeId(4), Box { space: "window".to_owned(), x: 40.0, y: 30.0, width: 10.0, height: 10.0 }),
     ]);
-    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let original = plan.block(plan.roots[0]).unwrap().children.clone();
     apply_patterns(&mut plan, &context).unwrap();
@@ -85,7 +85,7 @@ fn flat_logical_cells_keep_sparse_rows_and_leave_conflicting_extents_local() {
         {"ref":"1","role":"columnHeader","name":"Column header","children":[]},
         {"ref":"10","role":"cell","children":[]}]}"#, 11);
     let geometry = Geometry::new();
-    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
     let plan = GeometricPlan::build(&context, true).unwrap();
     assert!(pattern_issues(&plan, &context).is_empty());
     let pattern = plan.geometric_patterns.first().expect("table cell coordinates define records without geometry");
@@ -144,7 +144,7 @@ fn merged_native_cell_keeps_one_primary_position_and_reported_extents() {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let pattern = &plan.geometric_patterns[0];
@@ -188,7 +188,7 @@ fn two_measured_grids_preserve_the_unmeasured_sibling_between_them() {
         projection: &p,
         geometry: &g,
         facts: None,
-        atoms: None,
+        shapes: None,
     };
     let plan = GeometricPlan::build(&cx, true).unwrap();
     let owner = plan.block(plan.roots[0]).unwrap();

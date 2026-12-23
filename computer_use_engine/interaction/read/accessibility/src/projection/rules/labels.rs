@@ -2,59 +2,33 @@
 
 use super::{put, role, short_value, text_sources, truth, HashMap, HashSet, NodeId, Projection, ProjectionError, Result, Value};
 
-fn add(targets: &mut Vec<(String, Vec<String>)>, label: &str, target: &str) {
-    if let Some((_, items)) = targets.iter_mut().find(|(key, _)| key == label) {
-        if !items.iter().any(|item| item == target) {
-            items.push(target.to_owned());
-        }
-    } else {
-        targets.push((label.to_owned(), vec![target.to_owned()]));
-    }
-}
-
 impl Projection {
-    /// Associate native label edges in source order before local compression.
+    /// Resolve display ownership only after every original anchor and directed
+    /// native label edge has participated in the source layout.
     pub(crate) fn associate_labels(&mut self) -> Result<()> {
-        let order = self.display_order.clone();
-        let mut targets = Vec::new();
-        for &id in &order {
-            let node = self.display_node(id)?;
-            if role(node) == "staticText" {
-                if let Some(values) = node.field("labelTargets") {
-                    let refs = values.as_seq().ok_or(ProjectionError::Invalid("label targets must be ordered"))?;
-                    for target in refs {
-                        let target = target.as_str().ok_or(ProjectionError::Invalid("label target must be text"))?;
-                        add(&mut targets, &node.reference, target);
-                    }
-                }
-            }
-            if let Some(title) = node.field("titleRef").and_then(Value::as_str) {
-                if self.by_reference(title).is_some_and(|title| !title.fields.is_empty() && role(title) == "staticText") {
-                    add(&mut targets, title, &node.reference);
-                }
+        for (label, owner) in self.sources.labels.groups.clone() {
+            let target = Value::text(self.display_node(owner)?.reference.clone());
+            let fields = &mut self.node_mut(label)?.fields;
+            if let Some((_, Value::Seq(items))) = fields.iter_mut().find(|(key, _)| key == "labelTargets") {
+                if !items.contains(&target) { items.push(target); }
+            } else {
+                put(fields, "labelTargets", Value::Seq(vec![target]));
             }
         }
-        let mut labels: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-        for (label, ids) in &targets {
-            let Some(source) = self.by_reference(label).filter(|node| !node.fields.is_empty()) else { continue };
-            let source_id = source.id;
-            let source_scope = source.scope;
-            let refs = Value::Seq(ids.iter().cloned().map(Value::Text).collect());
-            put(&mut self.node_mut(source_id)?.fields, "labelTargets", refs);
-            for target in ids {
-                let Some(node) = self.by_reference(target).filter(|node| !node.fields.is_empty()) else { continue };
-                if node.id != source_id && node.scope == source_scope
-                    && !matches!(role(node), "staticText" | "application" | "window" | "sheet" | "menuBar")
-                {
-                    labels.entry(node.id).or_default().push(source_id);
-                }
+        for source in self.sources.labels.order.clone() {
+            let mut refs = self.display_node(source)?.field("labelTargets").and_then(Value::as_seq)
+                .unwrap_or_default().to_vec();
+            let mut existing: HashSet<_> = refs.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            for &id in &self.sources.labels.by_label[&source] {
+                let reference = &self.display_node(id)?.reference;
+                if existing.insert(reference.clone()) { refs.push(Value::text(reference.clone())); }
             }
+            put(&mut self.node_mut(source)?.fields, "labelTargets", Value::Seq(refs));
         }
-        self.targets = targets;
         let mut consumed = HashSet::new();
         let mut additions: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-        for id in order {
-            let Some(linked) = labels.get(&id) else { continue };
+        for id in self.display_order.clone() {
+            let Some(linked) = self.sources.labels.by_target.get(&id).cloned() else { continue };
             let target = self.display_node(id)?;
             let primary = target.field("titleRef").and_then(Value::as_str)
                 .and_then(|title| self.by_reference(title)).map(|title| title.id)
@@ -63,7 +37,7 @@ impl Projection {
             if !truth(target, "name") && short_value(primary)? {
                 self.adopt(id, &text_sources(primary), "name", " ", false)?;
             }
-            for &label in linked {
+            for &label in &linked {
                 let node = self.display_node(label)?;
                 if short_value(node)? {
                     let target = self.display_node(id)?;
@@ -76,11 +50,10 @@ impl Projection {
                 }
             }
             put(&mut self.node_mut(id)?.fields, "linkedLabel", Value::Bool(true));
-            for &label in linked {
+            for &label in &linked {
                 let source = self.display_node(label)?;
                 let target = self.display_node(id)?;
-                let exclusive = self.targets.iter().find(|(reference, _)| reference == &source.reference)
-                    .is_some_and(|(_, ids)| ids.len() == 1);
+                let exclusive = self.sources.labels.exclusive(label, id);
                 let parts = text_sources(source);
                 if exclusive && !self.ancestor_of(label, id) && self.passive_caption(source, target, &parts)?
                     && parts.iter().all(|part| target.text_sources.iter().any(|known| known.text == part.text))

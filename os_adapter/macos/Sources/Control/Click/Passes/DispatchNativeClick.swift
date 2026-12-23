@@ -34,8 +34,11 @@ import ApplicationServices
             try RequestDiagnostics.checkCancellation()
         }
         @MainActor func actionBoundary() throws {
-            try boundary.checkConditions()
+            // The document query is read-only. beforeDispatch samples live
+            // scope after it, immediately before the action. Only the close
+            // control consumes the checked relation during the query itself.
             if plan.offer.actionRequirement == .windowCloseButton {
+                try boundary.checkConditions()
                 guard case .action(let node, kAXPressAction, _) = plan.target else {
                     throw DriverError("the selected window close route has no AXPress", code: .invalidRequest)
                 }
@@ -47,6 +50,8 @@ import ApplicationServices
                 } else {
                     try facts.resolvingDocument(resolveWindow).requireWindowClosePress()
                 }
+            } else {
+                try guardOperation()
             }
             var retained = plan.actionDocument
             if retained == nil, let scope = plan.documentScope, case .action(let node, let name, _) = plan.target,
@@ -110,7 +115,7 @@ import ApplicationServices
                 throw DriverError("coordinate menu Press returned AX error \(status.rawValue); effect unknown, not retried",
                                   code: .executionUnknown, effect: .possible)
             }
-            try await CompleteNativeCoordinateMenuPressPass.run(
+            try await CompleteNativeMenuPressPass.run(
                 windowID: press.windowID, pid: press.application.processIdentifier,
                 receipt: receipt, evidence: evidence, deadline: plan.operation.deadline, check: guardOperation)
             if plan.operation.clickContract == "v3" { receipt.observeWindowLayout = true }
@@ -121,6 +126,9 @@ import ApplicationServices
                 ? popup?.window : nil
             var original: NativeChromiumWindowRead.Input?
             let ordinary = plan.operation.actionIntentOffers && plan.offer != .presentedPopupPress
+            // Preparation may change menu tracking. Keep only the physical
+            // presentation still observed immediately before this press.
+            let menu = plan.buttonMenu?()
             try objects.executeNativeAction(
                 node, action: name, description: description,
                 requirement: plan.offer.actionRequirement ?? (ordinary ? .ordinaryElementClick : nil), diagnosticWindow: diagnosticWindow,
@@ -138,6 +146,11 @@ import ApplicationServices
                 })
             if name == kAXPressAction, plan.operation.clickContract == "v3" {
                 receipt.observeWindowLayout = true
+            }
+            if let menu {
+                try await CompleteNativeMenuPressPass.run(
+                    windowID: menu.id, pid: menu.pid, receipt: receipt, evidence: evidence,
+                    deadline: plan.operation.deadline, check: guardOperation)
             }
             // The completed press may precede publication of the renderer's new tree.
             if let reads, let original { reads.updates.record(original, scope: reads.scope) }

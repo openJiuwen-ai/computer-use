@@ -14,6 +14,10 @@ import Foundation
         timeouts[ObjectIdentifier(element)] = timeout
         return .success
     }
+
+    static func optionalObservation<T>(_ element: AXUIElement, unavailable: T, _ request: () -> T) -> T {
+        preconditionFailure("The probe must use the supplied AXAttributeReader API")
+    }
 }
 
 struct ProbeResult {

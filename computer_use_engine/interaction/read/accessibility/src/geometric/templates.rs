@@ -3,19 +3,19 @@
 use super::{
     role,
     rows::{inline_unit_refs, row_unit},
-    AtomLayoutEvidence, Block, GeometricContext, GeometricPlan, NodeId,
+    LayoutShape, Block, GeometricContext, GeometricPlan, NodeId,
 };
 
 fn caption_label(context: &GeometricContext<'_>, id: NodeId) -> bool {
     let Some(node) = context.projection.node(id) else {
         return false;
     };
-    let Some(atom) = context.atoms.and_then(|atoms| atoms.get(&id)) else {
+    let Some(atom) = context.shapes.and_then(|atoms| atoms.get(&id)) else {
         return false;
     };
     if role(node) != "staticText"
         || !node.children.is_empty()
-        || !atom.state_labels.is_empty()
+        || atom.state
         || atom.has_actions
         || atom.actions_unavailable
         || atom.declarations
@@ -24,27 +24,15 @@ fn caption_label(context: &GeometricContext<'_>, id: NodeId) -> bool {
     {
         return false;
     }
-    let [slot] = atom.slots.as_slice() else {
-        return false;
-    };
-    matches!(slot.key.as_str(), "name" | "value" | "description")
-        && slot.format == "text"
-        && slot
-            .value
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty() && !value.contains(['\r', '\n', '\t']))
+    atom.sole_text.is_some()
 }
 
-fn inline_atom(atom: &AtomLayoutEvidence) -> bool {
-    !atom.declarations
-        && atom
-            .slots
-            .iter()
-            .all(|slot| !slot.block && slot.value.as_str().is_none_or(|value| !value.contains(['\n', '\r'])))
+fn inline_shape(shape: &LayoutShape) -> bool {
+    !shape.declarations && !shape.multiline
 }
 
 fn inline_field(plan: &GeometricPlan, context: &GeometricContext<'_>, block: &Block, label_ref: NodeId) -> bool {
-    let Some(atoms) = context.atoms else {
+    let Some(atoms) = context.shapes else {
         return false;
     };
     let Some(label) = context.geometry.get(&label_ref) else {
@@ -80,7 +68,7 @@ fn inline_field(plan: &GeometricPlan, context: &GeometricContext<'_>, block: &Bl
         &std::iter::once(label_ref)
             .chain(refs.iter().copied())
             .collect::<Vec<_>>(),
-    ) || !atoms.get(&label_ref).is_some_and(inline_atom)
+    ) || !atoms.get(&label_ref).is_some_and(inline_shape)
     {
         return false;
     }
@@ -94,7 +82,7 @@ fn inline_field(plan: &GeometricPlan, context: &GeometricContext<'_>, block: &Bl
     }) {
         return false;
     }
-    refs.iter().all(|id| atoms.get(id).is_some_and(inline_atom))
+    refs.iter().all(|id| atoms.get(id).is_some_and(inline_shape))
 }
 
 pub(super) fn select_templates(plan: &mut GeometricPlan, context: &GeometricContext<'_>) {
@@ -121,11 +109,11 @@ pub(super) fn select_templates(plan: &mut GeometricPlan, context: &GeometricCont
         };
         if block.visual_unit
             && block.field_target_ref.is_some()
-            && context.atoms.is_some_and(|atoms| {
+            && context.shapes.is_some_and(|atoms| {
                 block
                     .member_roles
                     .iter()
-                    .all(|(id, _)| atoms.get(id).is_some_and(inline_atom))
+                    .all(|(id, _)| atoms.get(id).is_some_and(inline_shape))
             })
         {
             layout = "control-unit";

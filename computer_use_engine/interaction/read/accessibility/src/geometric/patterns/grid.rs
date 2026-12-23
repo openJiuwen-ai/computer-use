@@ -6,6 +6,7 @@ use super::super::{
     alignment::{analyze, LayoutItem},
     block_key,
     columns::project_columns,
+    source_partition,
     Block, BlockId, GeometricContext, GeometricPlan, Result,
 };
 use super::{source, PatternPlan, PatternRow};
@@ -29,7 +30,12 @@ pub(super) fn select(
     let mut current = Vec::new();
     for &key in &block.children {
         if let (Some(chain), Some(bounds)) = (
-            source::inline_chain(plan, context, key),
+            source::inline_chain(plan, context, key).filter(|_| {
+                // The eventual visual row requires a common source partition.
+                // An unresolved item breaks this run, not the whole collection.
+                plan.block(key).and_then(|block| block.primary_ref)
+                    .and_then(|id| source_partition(plan, context, id)).is_some()
+            }),
             source::item_box(plan, context, key),
         ) {
             chains.insert(key, chain);
@@ -124,7 +130,7 @@ fn segment(
     let Some(alignment) = analyze(&items) else {
         return Ok(None);
     };
-    let Some(columns) = project_columns(&alignment) else {
+    let Some(columns) = project_columns(&alignment, Some(context.projection)) else {
         return Ok(None);
     };
     if columns.rows.len() < 2

@@ -20,6 +20,8 @@ import ApplicationServices
     private struct ProcessObserver {
         let observer: AXObserver
         let process: NativeProcessIdentity
+        var activation = NativeLocalActivationObservation.idle
+        var activationEpoch: UUID?
     }
     private var observers: [pid_t: ProcessObserver] = [:]
     private let workspaceNotifications: NotificationCenter
@@ -150,8 +152,13 @@ import ApplicationServices
         let front = foregroundPID()
         // A direct sample can see the user take over before the workspace
         // notification arrives. A later switch away cannot restore the old right.
-        if front == process.pid { sharedUses[process]?.invalidateObservation() }
+        if front == process.pid { invalidateActivity(process) }
         return front
+    }
+
+    private func invalidateActivity(_ process: NativeProcessIdentity) {
+        if observers[process.pid]?.process == process { observers[process.pid]?.activation = .idle }
+        sharedUses[process]?.invalidateObservation()
     }
 
     func finish(_ use: NativeApplicationUse) {
@@ -321,8 +328,25 @@ import ApplicationServices
         if let previous = localActivations.recordPosted(process, form: form), previous != process {
             diagnoseLease(previous, trigger: "recordPosted", outcome: "dropped", reason: "processChanged")
         }
+        if observers[process.pid]?.process == process {
+            observers[process.pid]?.activationEpoch = epoch
+            observers[process.pid]?.activation = .awaitingNotification
+        }
         diagnoseLease(process, trigger: "recordPosted", outcome: "retained", reason: "activationPosted",
                       effect: "unconfirmed")
+    }
+
+    /// Independent writes only. Never derives a key window, receiver or
+    /// permission to undo focus from a process activation notification.
+    func localActivity(_ reported: Bool?, for target: BackgroundTarget, afterPost: Bool) -> Bool? {
+        guard let process = target.capturedProcessIdentity, canRememberPreparation,
+              let registered = observers[process.pid], registered.process == process,
+              registered.activation != .idle else { return reported }
+        // A peer can observe deactivation and submit again before this
+        // driver's notification arrives. That later post is not our witness.
+        let hasPost = reported != false || registered.activation == .awaitingNotification
+            || (registered.activationEpoch == submissionEpoch(process) && currentActivationPost(target) != nil)
+        return observers[process.pid]?.activation.activity(reported, afterPost: afterPost, hasPost: hasPost) ?? reported
     }
 
     func isCurrent(_ target: BackgroundTarget, window: WindowGeometry.WindowMapping, needsKeyWindow: Bool = false)
@@ -424,13 +448,13 @@ import ApplicationServices
         guard
             AXObserverCreate(
                 pid,
-                { observer, element, _, context in
+                { observer, element, notification, context in
                     guard let context else { return }
                     MainActor.assumeIsolated {
                         var pid: pid_t = 0
                         if AXUIElementGetPid(element, &pid) == .success {
-                            Unmanaged<SyntheticFocusCoordinator>.fromOpaque(context).takeUnretainedValue()
-                                .applicationDeactivated(pid, observer: observer)
+                            let coordinator = Unmanaged<SyntheticFocusCoordinator>.fromOpaque(context).takeUnretainedValue()
+                            coordinator.applicationActivityChanged(pid, observer: observer, notification: notification)
                         }
                     }
                 }, &observer) == .success, let observer
@@ -443,13 +467,19 @@ import ApplicationServices
             AXObserverAddNotification(observer, root, kAXApplicationDeactivatedNotification as CFString, context)
                 == .success
         else { return }
+        _ = AXObserverAddNotification(observer, root, kAXApplicationActivatedNotification as CFString, context)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         observers[pid] = ProcessObserver(observer: observer, process: process)
     }
 
-    private func applicationDeactivated(_ pid: pid_t, observer: AXObserver) {
+    private func applicationActivityChanged(_ pid: pid_t, observer: AXObserver, notification: CFString) {
         guard let registered = observers[pid], CFEqual(registered.observer, observer) else { return }
-        sharedUses[registered.process]?.invalidateObservation()
+        if notification as String == kAXApplicationActivatedNotification {
+            observers[pid]?.activation.didActivate()
+            return
+        }
+        guard notification as String == kAXApplicationDeactivatedNotification else { return }
+        invalidateActivity(registered.process)
         prepared.removeValue(forKey: pid)
         // The provider already reported deactivation. End ownership without
         // sending another notification or affecting a newly foreground app.
@@ -478,7 +508,7 @@ import ApplicationServices
             sharedUses[process]?.invalidateCleanup()
             return
         }
-        sharedUses[process]?.invalidateObservation()
+        invalidateActivity(process)
         if prepared[process.pid]?.process == process {
             prepared.removeValue(forKey: process.pid)
         }

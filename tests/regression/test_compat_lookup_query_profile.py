@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding, HostPolicy
+from computer_use.native.query.graph import NativeGraph
 from computer_use.native.query.path import TargetQuery, resolve_path
 from computer_use.native.transport import ConnectionPort
 from computer_use.protocol.execution import decode_inspect_query
@@ -611,3 +612,77 @@ async def test_path_uses_complete_sibling_relation_from_same_native_page(scenari
             dependency.observed == "nodes-2" and dependency.node == "table" and "AXVisibleRows" in dependency.relations
             for dependency in query.basis
         )
+
+
+class WidePathPort(PagedPathPort):
+    """A native child cursor with one consumed identity and one remaining slot."""
+
+    def __init__(self, scenario):
+        super().__init__({}, ["first", "last"] if scenario == "duplicate" else ["first"])
+        self.scenario = scenario
+        self.probes = 0
+
+    async def query_relation(self, operation, target, relation, cursor, limit, timeout):
+        self.probes += 1
+        assert cursor == "after-first"
+        self.children["root"] = ["last"]
+        edge = dict(self._children_edge("root", True), state="partial", offset=1, total=2)
+        return {
+            "session": target.session,
+            "platform": self.platform,
+            "surface": target.surface,
+            "observed": {"id": "identities"},
+            "relation": edge,
+        }
+
+    async def query_nodes(self, operation, target, fields, max_nodes, depth, timeout, **options):
+        page = options.pop("relation_page", None)
+        self.children["root"] = ["last" if page else "first"]
+        batch = await super().query_nodes(operation, target, fields, max_nodes, depth, timeout, **options)
+        edge = batch["relations"][0]
+        edge.update(state="partial", total=2)
+        if page is None:
+            edge.update(cursor="after-first")
+            return batch
+        assert page == {"property": "AXChildren", "cursor": "after-first", "limit": 1}
+        assert (max_nodes, depth) == (2, 1)
+        edge.update(offset=1)
+        if self.scenario == "offset":
+            edge["offset"] = 0
+        if self.scenario == "total":
+            edge["total"] = 3
+        if self.scenario == "inconsistent":
+            edge["certainty"] = "unknown"
+        if self.scenario == "gap":
+            edge.update(targets=[], unavailablePositions=[1], inspectedCount=1)
+        return batch
+
+
+@pytest.mark.anyio
+async def test_path_reads_the_last_child_identity_and_fields_together_with_the_consumed_cursor():
+    port = WidePathPort("stable")
+    query = port.query()
+    assert (await query.resolve(["Find me"])).node == "first"
+    assert port.probes == 0
+    assert {d.observed for d in query.basis if d.node == "root" and "AXChildren" in d.relations} == {
+        "nodes-1", "nodes-2"
+    }
+    assert any(d.observed == "nodes-2" and d.node == "last" and "AXTitle" in d.fields for d in query.basis)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["duplicate", "offset", "total", "inconsistent", "gap"])
+async def test_unverified_or_duplicate_last_child_prevents_unique_path(scenario):
+    port = WidePathPort(scenario)
+    with pytest.raises(ComputerUseError) as failure:
+        await port.query().resolve(["Find me"])
+    assert failure.value.code == ("ambiguous_target" if scenario == "duplicate" else "observation_incomplete")
+    assert failure.value.effect == "none"
+
+
+@pytest.mark.anyio
+async def test_non_path_queries_still_compare_the_identities_before_using_new_child_facts():
+    port = WidePathPort("stable")
+    query = NativeGraph(port, "lease", port.target, lambda: 1000, fields=("role",))
+    assert await query._relation("root", "children") == ["first", "last"]
+    assert port.probes == 1

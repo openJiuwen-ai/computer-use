@@ -15,6 +15,7 @@ namespace ComputerUse.Windows
         internal const string Effects = "RESOURCE";
         internal static void Run(NativeWriteOperation operation, Request r, Dictionary<string, object> result)
         {
+            operation.CheckOwnership();
             if (operation.ClickV1)
                 operation.Click.BeginCall(r, "UIA", 0);
             else

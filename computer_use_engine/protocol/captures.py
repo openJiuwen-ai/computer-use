@@ -32,6 +32,7 @@ _visual_text = obj(
             obj(
                 dict(
                     text=string(nonblank=True, max=256),
+                    confidence=number(min=0, max=1).optional(),
                     rect=obj(
                         dict(
                             x=number(min=0),

@@ -7,81 +7,26 @@ use super::{
     alignment::{analyze, cmp, Alignment, LayoutItem},
     evidence::{reading_scope, row_direction, ReadingDirection},
     regions::RegionRun,
-    field_text, role, seq, truth, BlockId, Box, GeometricContext, GeometricPlan, NodeId, Value,
+    field_text, role, seq, BlockId, Box, GeometricContext, GeometricPlan, NodeId, Value,
 };
 
 pub(crate) use super::order::stable_order;
 
-fn original_role<'a>(context: &'a GeometricContext<'_>, id: NodeId) -> Option<&'a str> {
-    let node = context.projection.node(id)?;
-    node.native_fields
-        .iter()
-        .find_map(|(key, value)| (key == "role").then(|| value.as_str()).flatten())
-}
-
-fn unwrap_source(context: &GeometricContext<'_>, mut id: NodeId) -> Option<NodeId> {
-    let mut seen = HashSet::new();
-    while seen.insert(id) {
-        let node = context.projection.node(id)?;
-        let field = |name| {
-            node.native_fields
-                .iter()
-                .find_map(|(key, value)| (key == name).then_some(value))
-        };
-        if !matches!(original_role(context, id)?, "group" | "webArea")
-            || node.native_children.len() != 1
-            || ["actions", "selected", "editable"]
-                .iter()
-                .any(|name| truth(field(name)))
-        {
-            return Some(id);
-        }
-        id = node.native_children[0];
+fn first_source(plan: &GeometricPlan, key: BlockId) -> Option<NodeId> {
+    let mut pending = vec![key];
+    while let Some(id) = pending.pop() {
+        let Some(block) = plan.block(id) else { continue };
+        if let Some(&primary) = block.source_refs.first() { return Some(primary); }
+        pending.extend(block.children.iter().rev().copied());
     }
     None
 }
 
-fn declares_prose(context: &GeometricContext<'_>, id: NodeId) -> bool {
-    let Some(node) = unwrap_source(context, id).and_then(|id| context.projection.node(id)) else {
-        return false;
-    };
-    let mut headings = 0;
-    let mut body = false;
-    for role in node
-        .native_children
-        .iter()
-        .filter_map(|&child| unwrap_source(context, child).and_then(|id| original_role(context, id)))
-    {
-        match role {
-            "heading" => headings += 1,
-            "staticText" | "paragraph" | "list" | "code" => body = true,
-            "group" => {}
-            _ => return false,
-        }
-    }
-    headings >= 2 && body
-}
-
 pub(crate) fn document_flow_scope(plan: &GeometricPlan, context: &GeometricContext<'_>, key: BlockId) -> bool {
     let Some(block) = plan.block(key) else { return false };
-    let mut current = block
-        .primary_ref
-        .or(block.label_ref)
-        .or_else(|| plan.block_sources(key).first().copied());
-    let mut seen = HashSet::new();
-    while let Some(id) = current.filter(|id| seen.insert(*id)) {
-        let Some(role) = original_role(context, id) else {
-            return false;
-        };
-        if role == "document" || declares_prose(context, id) {
-            return true;
-        }
-        if matches!(role, "window" | "sheet") {
-            return false;
-        }
-        current = context.projection.node(id).and_then(|node| node.parent);
-    }
-    false
+    block.primary_ref.or(block.label_ref).or_else(|| first_source(plan, key))
+        .and_then(|source| context.projection.anchor(source))
+        .is_some_and(|anchor| anchor.document_flow)
 }
 
 fn measure_units(
@@ -94,7 +39,7 @@ fn measure_units(
         let Some(block) = plan.block(key).filter(|block| block.layout != "source-only") else {
             continue;
         };
-        let Some(anchor) = block.primary_ref.or_else(|| plan.block_sources(key).first().copied()) else {
+        let Some(anchor) = block.primary_ref.or_else(|| first_source(plan, key)) else {
             continue;
         };
         let Some(node) = context.projection.node(anchor) else {

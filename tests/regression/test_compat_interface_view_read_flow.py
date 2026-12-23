@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.read.views import macos_content, windows_content
+from computer_use.interaction.read.views import macos_content
 from computer_use.interaction.read.views import pipeline as views
+from computer_use.interaction.read.views import preparation as window_preparation
 from computer_use.native.contracts import Binding
 
 ORIGINAL = Binding("session", "instance", "window", "surface")
@@ -73,11 +74,11 @@ def test_interface_read_prepares_the_refreshed_fixed_target_in_the_caller(monkey
             return result
 
         monkeypatch.setattr(views, "resolve", resolve)
-        monkeypatch.setattr(windows_content, "allowed", lambda _ui: {"window": member})
-        monkeypatch.setattr(windows_content, "select_surface", select)
-        monkeypatch.setattr(windows_content, "member_target", member_target)
+        monkeypatch.setattr(window_preparation, "allowed", lambda _ui: {"window": member})
+        monkeypatch.setattr(window_preparation, "select_surface", select)
+        monkeypatch.setattr(window_preparation, "member_target", member_target)
         monkeypatch.setattr(
-            windows_content, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
+            window_preparation, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
         )
         reader.collect_resolved = collect
         assert await reader.run(ui, "both", True, menu_path, allow_foreground=foreground, on_observation=callback) is result
@@ -152,13 +153,13 @@ def test_prepared_collect_can_replace_an_error_with_its_original_cause(monkeypat
             return annotated_error
 
         monkeypatch.setattr(views, "resolve", resolve)
-        monkeypatch.setattr(windows_content, "allowed", lambda _ui: {"window": member})
-        monkeypatch.setattr(windows_content, "select_surface", lambda *_a, **_kw: SimpleNamespace(surface="surface"))
-        monkeypatch.setattr(windows_content, "member_target", lambda *_: ORIGINAL)
+        monkeypatch.setattr(window_preparation, "allowed", lambda _ui: {"window": member})
+        monkeypatch.setattr(window_preparation, "select_surface", lambda *_a, **_kw: SimpleNamespace(surface="surface"))
+        monkeypatch.setattr(window_preparation, "member_target", lambda *_: ORIGINAL)
         monkeypatch.setattr(
-            windows_content, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
+            window_preparation, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
         )
-        monkeypatch.setattr(windows_content, "annotate_preparation_failure", annotate)
+        monkeypatch.setattr(window_preparation, "annotate_preparation_failure", annotate)
         reader = views.InterfaceReadPipeline(
             SimpleNamespace(port=object(), transport=SimpleNamespace(platform="windows"))
         )

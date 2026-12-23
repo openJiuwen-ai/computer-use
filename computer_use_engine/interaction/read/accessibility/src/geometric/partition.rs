@@ -206,6 +206,36 @@ fn gutter_boundaries(alignment: &Alignment, items: &Items<'_>, scale: f64) -> Ve
     boundaries
 }
 
+/// A horizontal cut can reveal a gutter only if another item straddles
+/// both inner edges of that gutter. Reject the whole family of small cuts
+/// when this necessary condition fails, e.g. a long uniformly aligned list.
+fn can_span_gutter(items: &[&LayoutItem], scale: f64) -> bool {
+    let mut starts = items.iter().map(|i| i.bounds.x).collect::<Vec<_>>();
+    let mut ends = items.iter().map(|i| i.bounds.right()).collect::<Vec<_>>();
+    starts.sort_unstable_by(|&a, &b| cmp(a, b));
+    ends.sort_unstable_by(|&a, &b| cmp(a, b));
+    items.iter().any(|item| {
+        let Some(&left) = ends.get(ends.partition_point(|&end| end <= item.bounds.x)) else { return false; };
+        let right = starts.partition_point(|&start| start < item.bounds.right());
+        right > 0 && starts[right - 1] - left >= 0.25 * scale
+    })
+}
+
+#[test]
+fn only_a_crossing_item_can_support_a_spanning_gutter() {
+    let item = |i, x, width| LayoutItem {
+        key: BlockId(i),
+        bounds: super::Box { space: "test".into(), x, y: 0., width, height: 20. },
+    };
+    let columns = [item(0, -40., 26.), item(1, -9., 13.), item(2, 20., 50.)];
+    let mut items: Vec<_> = columns.iter().collect();
+    assert!(!can_span_gutter(&items, 20.));
+    let heading = item(3, -21., 18.);
+    items.push(&heading);
+    assert!(can_span_gutter(&items, 20.));
+    assert!(!can_span_gutter(&items, 21.));
+}
+
 fn spanning_boundary(
     first: &[BlockId],
     second: &[BlockId],
@@ -322,13 +352,10 @@ impl Partition<'_> {
         } else {
             1.5 * scale
         };
-        // If all boxes admit one common x coordinate, every subset does
-        // too. None of the horizontal cuts can expose a vertical gutter.
-        let can_span = local.iter().map(|item| item.bounds.x).reduce(f64::max).unwrap()
-            > local.iter().map(|item| item.bounds.right()).reduce(f64::min).unwrap();
+        let can_span = !horizontal.is_empty() && can_span_gutter(&local, scale);
         let width = local.iter().map(|item| item.bounds.right()).reduce(f64::max).unwrap()
             - local.iter().map(|item| item.bounds.x).reduce(f64::min).unwrap();
-        let local_boundaries = gutter_boundaries(alignment, &self.items, scale);
+        let local_boundaries = if can_span { gutter_boundaries(alignment, &self.items, scale) } else { Vec::new() };
         let key_set: HashSet<_> = keys.iter().copied().collect();
         let cuts = vertical
             .iter()

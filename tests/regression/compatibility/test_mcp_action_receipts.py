@@ -71,6 +71,90 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def set_step_error(self, detail="The second target is no longer available."):
+        self.runtime.task_namespace["failure"] = ComputerUseError(
+            {"code": "stale_target", "target": "Control B", "effect": "none", "detail": detail}
+        )
+
+    async def test_reopen_links_only_its_own_automatic_window_observation(self):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock
+
+        from compat_application_fixtures import directory, setup, surface
+        from computer_use.client.execution import execution_scope
+        from computer_use.interaction.read.model import AppObservation
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+        from computer_use.native.lifecycle import OperationLease
+
+        with execution_scope(self.runtime.executor):
+            controller, app = setup()
+        controller.transport.capabilities = ("nativeBackgroundApplicationReopen",)
+        visible = directory(surface("a"))
+        controller.reader.directory.scoped_surfaces = AsyncMock(side_effect=(directory(), visible, visible, visible))
+
+        async def read_window(selection, *, source_directory, **kwargs):
+            return AppObservation(
+                selection=selection, target=selection.root, applications=None, source_directory=source_directory,
+                directory=source_directory, tree=None, image=None, document=DisplayDocument(()),
+                refs={}, windows={}, gaps=(), scope_confirmed=True,
+            )
+
+        @asynccontextmanager
+        async def start(target, remaining, *, intent):
+            yield OperationLease("reopen", target, lambda: 2000)
+
+        controller.reader.read = read_window
+        controller.port.calls.operation = start
+        controller.port.reopen_application = AsyncMock(return_value={"dispatch": "dispatched"})
+        self.runtime.task_namespace["app"] = app
+        for execution, code, status in (
+            (1, "app.reopen()", "dispatched"),
+            (2, "app.read()", None),
+            (3, "app.reopen()", "verified"),
+        ):
+            result = await self.runtime.execute({"executionId": execution, "code": code})
+            self.assertFalse(result.get("isError"), result)
+            meta = result["_meta"]["computer-use"]
+            self.assertEqual([item["status"] for item in meta["receipts"]], [status] if status else [])
+            (mark,) = meta["observationBlocks"]
+            self.assertIn("same title", result["content"][mark["index"]]["text"])
+            self.assertEqual(mark.get("capturedAfterAction"), 1 if status == "dispatched" else None)
+        controller.port.reopen_application.assert_awaited_once()
+
+    async def test_step_effect_is_scoped_if_an_earlier_action_was_dispatched(self):
+        self.set_step_error()
+        result = await self.execute("emit_receipt(receipts[0])\nraise failure")
+        meta = result["_meta"]["computer-use"]
+        self.assertEqual([x["status"] for x in meta["receipts"]], ["dispatched"])
+        self.assertEqual(meta["failure"]["effect"], "none")
+        text = result["content"][-1]["text"]
+        self.assertIn("Effect: none", text)
+        self.assertIn("This effect applies to the failed operation only.", text)
+        self.assertIn("Check 1 dispatched action in this call before retrying.", text)
+
+    async def test_step_effect_with_image_and_long_failure(self):
+        self.set_step_error("Detail" * 900)
+        result = await self.execute("emit_receipt(receipts[0])\nemit_image()\nemit_receipt(receipts[1])\nraise failure")
+        self.assertEqual(len(result["_meta"]["computer-use"]["receipts"]), 2)
+        self.assertEqual(sum(item["type"] == "image" for item in result["content"]), 1)
+        text = result["content"][-1]["text"]
+        self.assertLessEqual(len(text) - text.index("ComputerUseError:"), 4096)
+        self.assertIn("Check 2 dispatched actions in this call before retrying.", text)
+
+    async def test_step_effect_ignores_printed_actions_and_the_previous_call(self):
+        self.set_step_error()
+        await self.execute("emit_receipt(receipts[0])")
+        result = await self.execute('print("Action [dispatched]: #1 Fixture.")\nraise failure')
+        self.assertFalse(result["_meta"]["computer-use"]["receipts"])
+        self.assertIn("Effect: none", result["content"][-1]["text"])
+        self.assertNotIn("before retrying", result["content"][-1]["text"])
+
+    async def test_step_effect_does_not_count_other_receipts_as_dispatched(self):
+        self.set_step_error()
+        result = await self.execute("emit_receipt(dict(receipts[0], status='verified'))\nraise failure")
+        self.assertEqual(result["_meta"]["computer-use"]["receipts"][0]["status"], "verified")
+        self.assertNotIn("before retrying", result["content"][-1]["text"])
+
     async def test_many_receipts_fit_without_losing_actions_or_stopping_the_suffix(self):
         result = await self.execute("for receipt in receipts:\n    emit_receipt(receipt)\nprint('suffix reached')")
         self.assertFalse(result.get("isError"), result)
@@ -379,3 +463,187 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("AX error -25204", text)
             self.assertIn("Effect: possible", text)
             self.assertEqual("Use its menu elements in Window 7." in text, delivered_state is state)
+
+    async def _deferred_outcome(self, *, explicit=False, other=False, past=False):
+        from computer_use.session.events import observations_before_write
+        from computer_use.session.operations import operation_budget
+
+        source = Record()
+        observation = {
+            "source": Record() if other else source,
+            "scope": "fixture",
+            "view": "window",
+            "state": Record(text="Visible state after save"),
+            "refs": {},
+            "full": False,
+            "explicitRead": explicit,
+        }
+
+        def run():
+            with operation_budget():
+                observations_before_write(source)
+                observation_completed(observation)
+                if not past:
+                    self.runtime.action({"target": "Save", "status": "dispatched", "detail": ""})
+            if past:
+                with operation_budget():
+                    self.runtime.action({"target": "Save", "status": "dispatched", "detail": ""})
+
+        self.runtime.task_namespace["invoke"] = partial(self.runtime.executor.call, run)
+        result = await self.execute("invoke()")
+        self.assertFalse(result.get("isError"), result)
+        text = "\n".join(block["text"] for block in result["content"])
+        self.assertEqual(text.count("Action [dispatched]"), 1, text)
+        self.assertEqual(text.count("Visible state after save"), 1, text)
+        (mark,) = result["_meta"]["computer-use"]["observationBlocks"]
+        self.assertIn("Visible state after save", result["content"][mark["index"]]["text"])
+        self.assertEqual(mark.get("capturedAfterAction"), None if explicit or other or past else 1)
+        return text.index("Action [") < text.index("Visible state after save")
+
+    async def test_deferred_receipt_precedes_its_own_postwrite_observation(self):
+        self.assertTrue(await self._deferred_outcome())
+
+    async def test_deferred_receipt_does_not_move_a_requested_read(self):
+        self.assertFalse(await self._deferred_outcome(explicit=True))
+
+    async def test_deferred_receipt_does_not_move_another_sources_result(self):
+        self.assertFalse(await self._deferred_outcome(other=True))
+
+    async def test_deferred_receipt_does_not_move_the_previous_operation(self):
+        self.assertFalse(await self._deferred_outcome(past=True))
+
+    async def test_explicit_read_inside_the_write_budget_is_not_an_automatic_result(self):
+        from computer_use.session.events import observations_before_write
+        from computer_use.session.operations import operation_budget
+
+        def run():
+            source = Record()
+            with operation_budget():
+                observations_before_write(source)
+                self.runtime.action({"target": "Save", "status": "dispatched", "detail": ""})
+                for explicit in (True, False):
+                    observation_completed(
+                        {
+                            "source": source,
+                            "scope": "fixture",
+                            "view": "window",
+                            "state": Record(text="Visible after save"),
+                            "refs": {},
+                            "full": False,
+                            "explicitRead": explicit,
+                        }
+                    )
+
+        self.runtime.task_namespace["invoke"] = partial(self.runtime.executor.call, run)
+        result = await self.execute("invoke()")
+        explicit, automatic = result["_meta"]["computer-use"]["observationBlocks"]
+        self.assertNotIn("capturedAfterAction", explicit)
+        self.assertEqual(automatic["capturedAfterAction"], 1)
+
+    async def test_deferred_capture_uses_only_its_own_run_receipt_and_source(self):
+        from computer_use.session.events import observations_before_write
+        from computer_use.session.operations import operation_budget
+
+        source = Record()
+
+        def run(*, refusal=False, explicit=False, other=False, copy=False, earlier=None, verified=None):
+            receipt = {"target": "Save", "status": "dispatched", "detail": ""}
+            if verified is not None:
+                receipt.update(status="verified", impact={"attempts": [{"dispatch": verified}]})
+            with operation_budget():
+                observations_before_write(source)
+                self.runtime.action(receipt)
+            if refusal:
+                with operation_budget():
+                    observations_before_write(source)
+            with operation_budget():
+                observation_completed(
+                    {
+                        "source": Record() if other else source,
+                        "scope": "fixture",
+                        "view": "window",
+                        "state": Record(text="Captured after script"),
+                        "refs": {},
+                        "full": False,
+                        "explicitRead": explicit,
+                        "afterReceipt": earlier or (dict(receipt) if copy else receipt),
+                    }
+                )
+            return receipt
+
+        self.runtime.task_namespace["run"] = partial(self.runtime.executor.call, run)
+        for args, expected in (
+            ("", 1),
+            ("refusal=True", 1),
+            ("verified='dispatched'", 1),
+            ("verified='notDispatched'", None),
+            ("explicit=True", None),
+            ("other=True", None),
+            ("copy=True", None),
+            ("earlier=previous", None),
+        ):
+            with self.subTest(args=args):
+                result = await self.execute(f"previous = run({args})")
+                self.assertFalse(result.get("isError"), result)
+                (mark,) = result["_meta"]["computer-use"]["observationBlocks"]
+                self.assertEqual(mark.get("capturedAfterAction"), expected)
+                self.assertNotIn("afterReceipt", str(result))
+
+    async def test_interleaved_operations_do_not_borrow_the_latest_write(self):
+        from contextvars import copy_context
+
+        from computer_use.session.events import observations_before_write
+        from computer_use.session.operations import operation_budget
+
+        def run():
+            def begin(source):
+                budget = operation_budget()
+                budget.__enter__()
+                observations_before_write(source)
+                return budget
+
+            def complete(source, label):
+                self.runtime.action({"target": label, "status": "dispatched", "detail": ""})
+                observation_completed(
+                    {
+                        "source": source,
+                        "scope": "fixture",
+                        "view": "window",
+                        "state": Record(text=label + " saved"),
+                        "refs": {},
+                        "full": False,
+                    }
+                )
+
+            # Interleave two real operation contexts on the same worker loop.
+            first, second = copy_context(), copy_context()
+            a, b = Record(), Record()
+            x = first.run(begin, a)
+            y = second.run(begin, b)
+            try:
+                first.run(complete, a, "A")
+                second.run(complete, b, "B")
+            finally:
+                first.run(x.__exit__, None, None, None)
+                second.run(y.__exit__, None, None, None)
+
+        self.runtime.task_namespace["invoke"] = partial(self.runtime.executor.call, run)
+        result = await self.execute("invoke()")
+        self.assertFalse(result.get("isError"), result)
+        marks = result["_meta"]["computer-use"]["observationBlocks"]
+        self.assertEqual([mark.get("capturedAfterAction") for mark in marks], [1, 2])
+        self.assertEqual([e["receipt"].get("step") for e in self.events if "receipt" in e], [1, 2])
+
+    async def test_optional_source_tracking_cannot_block_receipt_publication(self):
+        from computer_use.session.events import observations_before_write
+        from computer_use.session.operations import operation_budget
+
+        def run():
+            with operation_budget():
+                observations_before_write(object())
+                self.runtime.action({"target": "Original target", "status": "dispatched", "detail": ""})
+
+        self.runtime.task_namespace["invoke"] = partial(self.runtime.executor.call, run)
+        result = await self.execute("invoke()")
+        self.assertFalse(result.get("isError"), result)
+        self.assertIn("Action [dispatched]", result["content"][0]["text"])

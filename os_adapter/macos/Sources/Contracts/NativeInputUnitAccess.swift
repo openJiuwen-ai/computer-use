@@ -15,13 +15,13 @@ import ApplicationServices
     ) throws
     func actionContextUnit(_ binding: [String: Any], action: String) throws -> (any NativeApplicationContextInput)?
     func keyboardUnit(
-        _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
+        _ source: NativeUnitTarget, actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
     ) throws -> NativeKeyboardUnit
     func applicationKeyboardUnit(_ binding: [String: Any]) throws -> NativeApplicationKeyboardUnit?
     func selectedTextUnit(
-        _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
+        _ source: NativeUnitTarget, actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
     ) throws -> NativeSelectedTextUnit
-    func elementPointerUnit(_ binding: [String: Any], actuator: NativeInspectQuery.Actuator?) throws
+    func elementPointerUnit(_ source: NativeUnitTarget, actuator: NativeInspectQuery.Actuator?) throws
         -> NativeElementPointerUnit
     func popupPointerUnit(_ binding: [String: Any], qualification: NativePopupPointerQualification) throws
         -> any NativePopupPointerInput
@@ -41,9 +41,9 @@ extension NativeInputUnitAccess {
     func applicationKeyboardUnit(_ binding: [String: Any]) throws -> NativeApplicationKeyboardUnit? { nil }
     func popupPointerUnit(_ binding: [String: Any], qualification: NativePopupPointerQualification) throws
         -> any NativePopupPointerInput
-    { NativePopupPointerUnit(element: try elementPointerUnit(binding, actuator: nil), qualification: qualification) }
-    func elementPointerUnit(_ binding: [String: Any]) throws -> NativeElementPointerUnit {
-        try elementPointerUnit(binding, actuator: nil)
+    { NativePopupPointerUnit(element: try elementPointerUnit(.live(binding), actuator: nil), qualification: qualification) }
+    func elementPointerUnit(_ source: NativeUnitTarget) throws -> NativeElementPointerUnit {
+        try elementPointerUnit(source, actuator: nil)
     }
     func menuUnit(_ binding: [String: Any]) throws -> NativeMenuUnit { try menuUnit(binding, within: []) }
 }

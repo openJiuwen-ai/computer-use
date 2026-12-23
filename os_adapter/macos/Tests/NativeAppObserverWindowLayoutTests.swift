@@ -7,6 +7,90 @@ import XCTest
 
 @MainActor
 final class NativeAppObserverWindowLayoutTests: XCTestCase {
+    func testArmedValueObservationOnlyTracksTheExactPendingField() throws {
+        let owner = NSRunningApplication.current
+        let process = NativeProcessIdentity(pid: owner.processIdentifier, parent: 1,
+                                            seconds: 1, microseconds: 0, executable: "/fixture")
+        var services = NativeAppObserver.Services()
+        services.process = { _ in process }
+        services.register = { _, _ in
+            .init(observer: nil, notifications: ["AXValueChanged", "AXLayoutChanged"], stop: {})
+        }
+        let observer = NativeAppObserver(services: services, watchTermination: false)
+        let field = AXUIElementCreateApplication(102)
+        let sibling = AXUIElementCreateApplication(103)
+        XCTAssertNil(observer.observeField(owner, field))
+        let stamp = try XCTUnwrap(observer.status(
+            owner: owner, application: "app", session: "test", expected: process).stamp)
+        let watch = try XCTUnwrap(observer.observeField(owner, field))
+        XCTAssertNil(watch.changedAt)
+        for (name, target) in [("AXValueChanged", sibling), ("AXLayoutChanged", field)] {
+            observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation, name: name, element: target)
+        }
+        XCTAssertNil(watch.changedAt)
+        observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation, name: "AXValueChanged", element: field)
+        let matched = try XCTUnwrap(watch.changedAt)
+        observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation, name: "AXValueChanged", element: sibling)
+        XCTAssertEqual(watch.changedAt, matched)
+        XCTAssertTrue(watch.active)
+        observer.stop()
+        XCTAssertFalse(watch.active)
+        XCTAssertNil(observer.observeField(owner, field))
+    }
+
+    func testHeldDragRechecksAnObservedWindowChangeBeforeTheNextMoveAndReleasesOnce() async throws {
+        enum Case: CaseIterable { case sheet, sibling, layout }
+        let owner = NSRunningApplication.current
+        let process = NativeProcessIdentity(pid: owner.processIdentifier, parent: 1,
+                                            seconds: 1, microseconds: 0, executable: "/fixture")
+        for scenario in Case.allCases {
+            var services = NativeAppObserver.Services()
+            services.process = { _ in process }
+            services.register = { _, _ in
+                .init(observer: nil, notifications: ["AXLayoutChanged", "AXWindowCreated", "AXSheetCreated"], stop: {})
+            }
+            let observer = NativeAppObserver(services: services, watchTermination: false)
+            defer { observer.stop() }
+            let armed = try XCTUnwrap(observer.status(owner: owner, application: "app", session: "s", expected: process).stamp)
+            let scope = NativeDragSession.Scope(session: "s", instance: "i", rootWindow: "root", surface: "surface")
+            let session = NativeDragSession()
+            let id = UUID().uuidString
+            var events = [CGEventType](), positions = [CGPoint](), checks = 0, leases = 0
+            try await session.begin(
+                parameters: ["gestureId": id, "timeoutMs": 5_000, "x": 100, "y": 120],
+                source: Input.source(), takeDesktop: { { leases += 1 } }, check: {}, onDispatch: {},
+                post: { event in
+                    events.append(event.type)
+                    if event.type == .leftMouseDragged {
+                        positions.append(event.location)
+                        if positions.count == 3 {
+                            let name = scenario == .sheet ? "AXSheetCreated" :
+                                scenario == .sibling ? "AXWindowCreated" : "AXLayoutChanged"
+                            observer.recordEvent(pid: process.pid, incarnation: armed.incarnation, name: name)
+                        }
+                    }
+                    if event.type == .leftMouseUp { XCTAssertEqual(positions.last, event.location) }
+                }, postRelease: { _ in XCTFail("unexpected deadline release") }, onPosted: {}, scope: scope, windowID: 72)
+            let boundary = NativeScopeResolver.heldDragBoundary(
+                sample: { observer.windowScopeEpoch(owner: owner, session: "s") },
+                blockers: { checks += 1; return scenario == .sheet ? ["sheet"] : [] })
+            var failure: FailureCode?
+            do {
+                try await session.move(
+                    parameters: ["gestureId": id, "x": 148, "y": 120], check: { try boundary?() }, onDispatch: {},
+                    onPosted: {}, scope: scope, windowID: 72)
+            } catch let error as DriverError { failure = error.code }
+            let explicit = try await session.end(parameters: ["gestureId": id], onDispatch: {}, onPosted: {}, scope: scope)
+            XCTAssertEqual(explicit, scenario != .sheet)
+            XCTAssertEqual(checks, scenario == .layout ? 0 : 1)
+            XCTAssertEqual(failure, scenario == .sheet ? .blockedByModal : nil)
+            XCTAssertEqual(positions.count, scenario == .sheet ? 3 : 7)
+            XCTAssertEqual(events.filter { $0 == .leftMouseDown }.count, 1)
+            XCTAssertEqual(events.filter { $0 == .leftMouseUp }.count, 1)
+            XCTAssertEqual(leases, 1)
+        }
+    }
+
     func testLayoutTokenRequiresTheExactTrackedRootAndAppStamp() throws {
         let owner = NSRunningApplication.current
         let process = NativeProcessIdentity(pid: owner.processIdentifier, parent: 1,

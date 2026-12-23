@@ -6,28 +6,34 @@ import ApplicationServices
 /// Encode AX query results without mistaking malformed data for an empty UI.
 /// Provider failures belong to their field/branch, not the whole protocol frame.
 enum AXFactEncoding {
-    /// A successful value getter may still be an AppKit default for an
-    /// undeclared attribute. Retain the declaration result separately from a
-    /// legitimate zero/empty value; a failed catalogue is unknown, not absent.
-    static func advertisedFieldFailures(_ fields: [String], status: AXError, names: CFArray?) -> [String: [String: Any]]
-    {
-        guard status == .success, let names = names as? [String], !names.contains(where: { $0.isEmpty }) else {
-            return Dictionary(
-                uniqueKeysWithValues: fields.map {
-                    (
-                        $0,
-                        [
-                            "state": "error",
-                            "detail": "native attribute catalogue unavailable (AXError \(status.rawValue))"
-                        ]
-                    )
-                })
+    /// Index one object's declarations once. Publication still uses the
+    /// original array, including its order, duplicates and malformed values.
+    struct AttributeCatalogue {
+        let status: AXError
+        let raw: CFArray?
+        let declared: Set<String>?
+
+        init(status: AXError, raw: CFArray?) {
+            self.status = status
+            self.raw = raw
+            declared = status == .success ? (raw as? [String]).map(Set.init) : nil
         }
-        let declared = Set(names)
-        return Dictionary(
-            uniqueKeysWithValues: fields.filter { !declared.contains($0) }.map {
-                ($0, ["state": "unsupported", "detail": "not advertised by the accessibility provider"])
-            })
+
+        /// Even a successful getter may be an AppKit default. Only a
+        /// complete declaration can identify an unsupported field.
+        func failures(_ fields: [String]) -> [String: [String: Any]] {
+            guard let declared, !declared.contains("") else {
+                let failure: [String: Any] = [
+                    "state": "error", "detail": "native attribute catalogue unavailable (AXError \(status.rawValue))"
+                ]
+                return Dictionary(uniqueKeysWithValues: fields.map { ($0, failure) })
+            }
+            let unsupported: [String: Any] = [
+                "state": "unsupported", "detail": "not advertised by the accessibility provider"
+            ]
+            return Dictionary(
+                uniqueKeysWithValues: fields.filter { !declared.contains($0) }.map { ($0, unsupported) })
+        }
     }
 
     static func status(_ error: AXError) -> [String: Any] {

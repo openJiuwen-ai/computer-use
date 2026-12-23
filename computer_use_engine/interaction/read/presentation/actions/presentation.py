@@ -16,12 +16,20 @@ if TYPE_CHECKING:
 
 def _additional_detail(receipt: Record) -> str:
     detail = receipt["detail"]
-    # These native defaults repeat the status already printed in the heading.
+    # Match whole native defaults only. Keep the receiver or mechanism, and
+    # never elide qualifications about dispatch, verification or cleanup.
     if receipt["status"] == "dispatched":
+        intent = receipt.get("intent")
         if detail == "Native action dispatched." or (
-            receipt.get("intent") == "click" and detail == "Click dispatched through the selected native delivery."
+            intent == "click" and detail == "Click dispatched through the selected native delivery."
         ):
             return ""
+        if intent in ("insert", "replace", "key", "paste") and detail == (
+            f"{intent} dispatched to the selected receiver."
+        ):
+            return "To selected receiver."
+        if intent == "replace" and detail == "Target text-value replacement dispatched.":
+            return "Via text value."
     return detail
 
 
@@ -47,6 +55,11 @@ class ActionPresentation:
         entry = self._receipts.get(id(receipt))
         return entry[0] if entry is not None else None
 
+    @staticmethod
+    def for_notice(receipt: Record, number: int) -> str:
+        """A numbered receipt that cannot rely on other entries having been displayed."""
+        return _receipt_text(receipt, _additional_detail(receipt), number)
+
     def for_print(self, receipt: Record, *, standalone: bool) -> str | None:
         number = self.number_for(receipt)
         if number is None:
@@ -68,7 +81,9 @@ class ActionPresentation:
         previous = self._details.get(original)
         new_desktop = None
         if previous is not None:
-            detail = f"Result detail: same as action #{previous}."
+            reference = f"Result detail: same as action #{previous}."
+            if len(reference) < len(detail):
+                detail = reference
         elif detail:
             suffix = []
             for statement in ("Original pointer restored.", "Foreground input used."):

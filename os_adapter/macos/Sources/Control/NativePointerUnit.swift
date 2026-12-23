@@ -143,6 +143,10 @@ enum NativePointerDeliveryPolicy {
 /// One selected native window route. No target search, foreground fallback,
 /// screenshot refresh, AXPress substitution or post-dispatch retry lives here.
 @MainActor struct NativePointerUnit {
+    /// Supplied only by the Element route after checking its binding and
+    /// selecting a point. Refreshability is a separate property of the hit.
+    struct ElementPoint { let refresh: (() throws -> NativeElementPointerUnit.Geometry)? }
+
     let application: NSRunningApplication
     let window: WindowGeometry.WindowMapping
     let nativeWindow: AXUIElement?
@@ -228,7 +232,8 @@ enum NativePointerDeliveryPolicy {
     }
 
     var clickApplicationContext: NativeApplicationContextUnit {
-        var context = NativeApplicationContextUnit(application: application, commandWindow: window.id)
+        var context = NativeApplicationContextUnit(
+            application: application, commandWindow: window.id, use: pointerRequirement == .addressedWindow ? .addressedPointer : .ordinary)
         if let capturedImage {
             context.allowsObjectPost = {
                 try NativePointerRecipient.withdrawnClickSurface(
@@ -236,6 +241,29 @@ enum NativePointerDeliveryPolicy {
             }
         }
         return context
+    }
+
+    /// A named destination has no screenshot. Preserve its own declared
+    /// document for this movement only. A later move may explicitly target
+    /// another document in the same window. Missing replies prove no change.
+    static func pendingElementDocument(
+        _ node: String?, window: AXUIElement?,
+        observed: (String, AXUIElement) -> String?,
+        read: @escaping @MainActor (AXUIElement) -> AXRead<String> = { WindowGeometry.documentIdentity($0) }
+    ) -> (@MainActor () throws -> Void)? {
+        guard let node, let window, let expected = observed(node, window) else { return nil }
+        return {
+            try RequestDiagnostics.checkCancellation()
+            if case .value(let current) = read(window), current != expected {
+                throw DriverError("the drag destination now belongs to another document", code: .staleTarget)
+            }
+        }
+    }
+
+    /// A staged image retains its own document through the pending step.
+    /// Once pressed, lack of a reply does not by itself break a held pair.
+    func validateDragDocument(continuing: Bool) throws {
+        try capturedImage?.screen.validateInputScope(continuingDrag: continuing)
     }
 
     func validateWindowIdentity() throws {
@@ -543,6 +571,19 @@ enum NativePointerDeliveryPolicy {
         return readiness.ready
     }
 
+    func followsImageAfterHover(
+        _ request: NativePointerIntent, preparedOrRemote: Bool
+    ) -> Bool {
+        guard let capturedImage, recipientElement == nil, pointerRequirement == .addressedWindow else { return false }
+        if request.kind == .drag { return request.addressedDrag == nil }
+        // A prepared receiver, a tracked menu or a physical cursor qualifies
+        // its specific point. Only the ordinary image has a movable basis.
+        guard !preparedOrRemote, !readsSystemCursor, !request.screen, !NativeInputAuthorization.globalInputRequested,
+              capturedImage.surface.native?.level != Int(CGWindowLevelForKey(.popUpMenuWindow))
+        else { return false }
+        return request.kind == .scroll || request.kind == .click && request.button == "left" && request.count == 1
+    }
+
     enum WindowPreparationOutcome: Equatable { case alreadyReady, contextPrepared }
 
     /// Prepare only the retained window context. An element caller must refresh
@@ -642,6 +683,24 @@ enum NativePointerDeliveryPolicy {
         }
     }
 
+    func checkedCapture(
+        _ request: NativePointerIntent, preparedClick: NativePointerRecipient.PreparedClick?,
+        check: @escaping @MainActor () throws -> Void, guardOperation: @escaping @MainActor () throws -> Void
+    ) throws -> (unit: Self, afterReadiness: @MainActor (Bool) throws -> Void) {
+        try check()
+        let current = try resolvingCaptureTranslation()
+        try current.validateParameters(request)
+        // This directed image click has one synchronous scope check for
+        // translation and readiness. A prepared receiver needs its own check.
+        // Keep the full target boundary before any preparation or event.
+        let imagePoint = capturedImage != nil && pointerRequirement == .addressedWindow && preparedClick == nil
+        let singleLeft = request.kind == .click && request.button == "left" && request.count == 1
+        return (current, { ready in
+            if ready, imagePoint, singleLeft { try guardOperation() }
+            else { try check() }
+        })
+    }
+
     func deliver(
         _ request: NativePointerIntent, check: @escaping @MainActor () throws -> Void,
         checkHeldCapturedDrag: (@MainActor () throws -> Void)? = nil,
@@ -654,9 +713,9 @@ enum NativePointerDeliveryPolicy {
         clickRead: NativeChromiumWindowRead.ClickScope? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil
     ) async throws {
-        try check()
-        let current = try resolvingCaptureTranslation()
-        try current.validateParameters(request)
+        let captured = try checkedCapture(
+            request, preparedClick: clickPreparation?.preparedClick, check: check, guardOperation: guardOperation)
+        let current = captured.unit
         let sampleGeometry: @MainActor (WindowGeometry.WindowMapping, Bool) throws -> WindowGeometry.WindowMapping = {
             mapping, continuingDrag in
             guard let image = current.capturedImage else { return mapping }
@@ -665,7 +724,8 @@ enum NativePointerDeliveryPolicy {
         try await current.deliver(
             request, from: current.point(request.start!), to: request.end.map(current.point),
             viewport: current.window.frame.size, check: check, guardOperation: guardOperation,
-            captureGeometry: sampleGeometry, checkHeldCapturedDrag: checkHeldCapturedDrag,
+            captureGeometry: sampleGeometry, afterCaptureReadiness: captured.afterReadiness,
+            checkHeldCapturedDrag: checkHeldCapturedDrag,
             onDispatch: onDispatch, onPosted: onPosted, onCleanupUnknown: onCleanupUnknown, delivery: delivery,
             onPreparation: onPreparation, onNativePreparation: onNativePreparation,
             clickPreparation: clickPreparation, willPostPointerPreparation: willPostPointerPreparation,
@@ -679,6 +739,7 @@ enum NativePointerDeliveryPolicy {
         check: @escaping @MainActor () throws -> Void,
         guardOperation: @escaping @MainActor () throws -> Void,
         captureGeometry: (@MainActor (WindowGeometry.WindowMapping, Bool) throws -> WindowGeometry.WindowMapping)? = nil,
+        afterCaptureReadiness: (@MainActor (Bool) throws -> Void)? = nil,
         checkHeldCapturedDrag: (@MainActor () throws -> Void)? = nil,
         onDispatch: () throws -> Void, onPosted: () -> Void,
         onCleanupUnknown: @escaping @MainActor () -> Void, delivery: NativeClickDelivery? = nil,
@@ -691,12 +752,19 @@ enum NativePointerDeliveryPolicy {
         clickPreparation: NativeClickWindowPreparation? = nil,
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         liveWheelGeometry: (() throws -> NativePointerEvents.WheelGeometry)? = nil,
-        checkPositionedElementClick: (() throws -> WindowGeometry.WindowMapping)? = nil,
-        checkPositionedDrag: (() throws -> Void)? = nil,
+        elementPoint: ElementPoint? = nil,
+        checkPositionedDrag: ((_ canRefresh: Bool) throws -> NativeAddressedDrag.Position?)? = nil,
         clickRead: NativeChromiumWindowRead.ClickScope? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil
     ) async throws {
-        try check()
+        // Wheel and single Element clicks checked scope when selecting
+        // their point, captured clicks when translating their image. Validate
+        // the selected target after readiness and before any preparation or post.
+        let checkPositionedElement = elementPoint?.refresh
+        let selectedElement = request.count == 1 && elementPoint != nil
+        if request.kind == .scroll || request.kind == .click && (afterCaptureReadiness != nil || selectedElement) {
+            try guardOperation()
+        } else { try check() }
         try target.validate(input: true)
         try validateWindowIdentity()
         let selected = resolvedDelivery(delivery)
@@ -704,15 +772,16 @@ enum NativePointerDeliveryPolicy {
         let requirement = pointerRequirement
         let preparedClick = clickPreparation?.preparedClick
         let initial = sampleReadiness(at: initialStart, kind: request.kind, delivery: selected, requirement: requirement)
-        try check()
+        if let afterCaptureReadiness { try afterCaptureReadiness(initial.ready) }
+        else { try check() }
         guard initial.ready else { throw DriverError("pointer route changed before dispatch", code: .inputUnavailable) }
         // The object gesture remains addressed after activation. Actual global
         // input has no window unit, receiver selection or object boundary.
         let source = try Input.source()
         let capturedDrag = capturedImage != nil && request.kind == .drag
         let windowBoundDrag = request.bindsDragToWindow(hasCapture: capturedImage != nil)
-        // Foreground preparation can translate the original capture before
-        // input. Once the sequence is built, only event addressing follows it.
+        // Preparation or the directed hover may translate the original
+        // image before down. Held motion keeps its resolved screen path.
         var gestureWindow = window
         var start = initialStart
         var end = initialEnd
@@ -791,8 +860,9 @@ enum NativePointerDeliveryPolicy {
         var capturedInputPoint: CGPoint?
         var preparedPress: CGPoint?
         var fileAtFirstPress: NativePointerRecipient.FileAtPress?
-        let refreshesLocalClick = checkPositionedElementClick != nil && !recipient.isRemote
-        var firstPositionedPress = false
+        let refreshesLocalElement = checkPositionedElement != nil && !recipient.isRemote
+        var positionedInput = false
+        var positionedElementPoint: CGPoint?
         var entry: CGEvent?
         if requirement != .addressedWindow {
             // Some existing content mechanisms prepare AppKit tracking areas explicitly.
@@ -805,7 +875,12 @@ enum NativePointerDeliveryPolicy {
             else { throw DriverError("cannot allocate pointer entry event", code: .inputUnavailable) }
             entry = event
         }
-        func post(_ event: CGEvent, point: CGPoint) {
+        let followsImage = confirmedService == nil && followsImageAfterHover(
+            request, preparedOrRemote: clickPreparation?.hasFixedPressPoint == true
+                || recipient.isRemote || eventWindow.id != window.id)
+        var positionedImage = WindowCapture.PositionedImage()
+        func post(_ event: CGEvent, point planned: CGPoint) {
+            let point = positionedElementPoint ?? positionedImage.point(planned)
             AgentPointer.current?.move(
                 to: point, window: hostEventWindow,
                 pulse: request.kind == .click
@@ -820,7 +895,21 @@ enum NativePointerDeliveryPolicy {
             guard NativeProcessIdentity.read(window.pid) == process else {
                 throw DriverError("pointer recipient changed", code: .staleTarget)
             }
-            if let captureGeometry { hostEventWindow = try captureGeometry(gestureWindow, continuingDrag) }
+            if let captureGeometry {
+                if !continuingDrag, followsImage, !foregroundRecoveredDrag, let positioned = capturedInputPoint,
+                    let capturedImage
+                {
+                    let previous = gestureWindow
+                    gestureWindow = try positionedImage.confirm(previous, screen: capturedImage.screen)
+                    hostEventWindow = gestureWindow
+                    // Wheel and drag already resample on every hover. For a local
+                    // image click this extra hit is needed only after translation.
+                    capturedInputPoint = singleLeftClick && gestureWindow.frame == previous.frame
+                        ? nil : positionedImage.point(positioned)
+                } else {
+                    hostEventWindow = try captureGeometry(gestureWindow, continuingDrag)
+                }
+            }
             var resolvedCapturePoint: CGPoint?
             if foregroundRecoveredDrag, !continuingDrag {
                 recipient = try recipient.recheckCapturedForegroundDrag(
@@ -837,7 +926,7 @@ enum NativePointerDeliveryPolicy {
                 if hadFileAtPoint { fileAtFirstPress = recipient.fileAtPress }
             }
             eventWindow = try recipient.validate(host: hostEventWindow, continuingDrag: continuingDrag,
-                                                  pressPoint: capturedWheel ? start : pressPoint,
+                                                  pressPoint: (capturedWheel ? start : pressPoint).map(positionedImage.point),
                                                   onServiceWindow: { serviceWindowPubliclyListed = $0 })
             if pressPoint != nil, let point = preparedPress, let original = preparedClick {
                 if let file = try original.recheck(recipient, host: hostEventWindow, at: point,
@@ -852,13 +941,13 @@ enum NativePointerDeliveryPolicy {
         func validate(_ point: CGPoint, held: Bool) throws {
             let continuingDrag = windowBoundDrag && held
             var readiness: Readiness?
-            var checkedClickWindow: WindowGeometry.WindowMapping?
+            var checkedElement: NativeElementPointerUnit.Geometry?
             try ValidateNativePointerEventPass.run(
                 kind: request.kind, continuingDrag: continuingDrag,
                 guardOperation: guardOperation, checkTarget: {
                     if continuingDrag, let checkHeldCapturedDrag { try checkHeldCapturedDrag() }
-                    else if firstPositionedPress, let checkPositionedElementClick {
-                        checkedClickWindow = try checkPositionedElementClick()
+                    else if positionedInput, let checkPositionedElement {
+                        checkedElement = try checkPositionedElement()
                     } else { try check() }
                 },
                 queryRecipient: {
@@ -894,11 +983,12 @@ enum NativePointerDeliveryPolicy {
                     { return missing }
                     return DriverError("background pointer route changed", code: .inputUnavailable)
                 })
-            if let checkedClickWindow {
-                // A final exact hit can preserve the screen point through a host translation.
-                // The same local window receives the press and paired release at its new offset.
-                hostEventWindow = checkedClickWindow
-                eventWindow = checkedClickWindow
+            if let checkedElement {
+                // Commit the final point and its original local window together.
+                // The wheel or both click packets use that same transform.
+                positionedElementPoint = checkedElement.point
+                hostEventWindow = checkedElement.mapping
+                eventWindow = checkedElement.mapping
             }
             // Recovery can suspend after the recipient query. Consume its
             // first-press check only when the entire validation succeeds.
@@ -922,7 +1012,7 @@ enum NativePointerDeliveryPolicy {
                           "replayedPointerEvents": 0,
                           "foregroundPID": NSWorkspace.shared.frontmostApplication?.processIdentifier as Any? ?? NSNull()])
             }
-            let active = try await NativeApplicationContextUnit(application: application).prepare(
+            let active = try await NativeApplicationContextUnit(application: application, commandWindow: window.id).prepare(
                 requirement: .activeWhenKnownInactive, check: checkOriginal,
                 onPreparation: onPreparation, onCleanupUnknown: { onCleanupUnknown() },
                 onNativePreparation: { event in
@@ -977,17 +1067,17 @@ enum NativePointerDeliveryPolicy {
         else { secondDown = nil }
         let recheckServiceClick = capturedImage != nil && recipientElement == nil && recipient.isRemote
             && request.kind == .click && request.button == "left" && request.count == 1
+        let checksAfterHover = rechecksCapturedPosition || followsImage
         let recheckBeforeInput: ((CGPoint, Bool) throws -> Void)?
-        if preparedClick != nil || recheckServiceClick || rechecksCapturedPosition || refreshesLocalClick || checkPositionedDrag != nil {
+        if preparedClick != nil || recheckServiceClick || checksAfterHover || refreshesLocalElement {
             recheckBeforeInput = { point, positioned in
                 // There is a queue delay even for a press that required no move.
                 // A live old endpoint does not prove that it still covers the point.
                 if recheckServiceClick { capturedInputPoint = point }
                 if preparedClick != nil { preparedPress = point }
                 guard positioned else { return }
-                try checkPositionedDrag?()
-                if rechecksCapturedPosition && !foregroundRecoveredDrag { capturedInputPoint = point }
-                firstPositionedPress = refreshesLocalClick
+                if checksAfterHover && !foregroundRecoveredDrag { capturedInputPoint = point }
+                positionedInput = refreshesLocalElement
             }
         } else { recheckBeforeInput = nil }
         var waitForCoveredDragArming = false
@@ -999,7 +1089,7 @@ enum NativePointerDeliveryPolicy {
             let sourceWindow = dragActivitySourceWindow(at: start, host: hostEventWindow, foreground: foreground),
             let root = coldDragApplication(hostEventWindow, destination: end, foreground: foreground)
         {
-            try checkPositionedDrag?()
+            _ = try checkPositionedDrag?(false)
             let checkOriginal: @MainActor () throws -> Void = {
                 try guardOperation()
                 try queryRecipient(continuingDrag: false)
@@ -1024,7 +1114,8 @@ enum NativePointerDeliveryPolicy {
             }
             let activity: NativeApplicationContextUnit.Outcome
             do {
-                activity = try await NativeApplicationContextUnit(application: application).prepare(
+                activity = try await NativeApplicationContextUnit(
+                    application: application, commandWindow: hostEventWindow.id).prepare(
                     requirement: .activeWhenKnownInactive, check: {
                         try checkOriginal()
                         guard activityPosted || (
@@ -1052,6 +1143,17 @@ enum NativePointerDeliveryPolicy {
             }
             try checkOriginal()
             waitForCoveredDragArming = activityPosted && sourceWindow != hostEventWindow.id
+        } else if windowBoundDrag, requirement == .addressedWindow, !initial.foreground,
+                  recipient.forwardedWebArea != nil {
+            _ = try checkPositionedDrag?(false)
+            try await recipient.prepareWebContentDrag(
+                host: hostEventWindow,
+                activity: NativeApplicationContextUnit(application: application, commandWindow: hostEventWindow.id),
+                check: {
+                    try queryRecipient(continuingDrag: false)
+                    try check()
+                }, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,
+                onNativePreparation: onNativePreparation)
         }
         if capturedDrag, requirement == .addressedWindow, !recipient.isRemote,
             let willPostPointerPreparation, let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -1090,17 +1192,42 @@ enum NativePointerDeliveryPolicy {
             pairedDelivery = {
                 onPairedGestureDelivered?()
                 clickRead.updates.recordPairedClick(
-                    request, input: .init(process: process, window: window.id), scope: clickRead.scope,
-                    recipientPID: eventWindow.pid, recipientWindow: eventWindow.id, remote: recipient.isRemote)
+                    request, input: .init(process: process, window: window.id, pairedClick: clickRead.operation),
+                    scope: clickRead.scope, recipientPID: eventWindow.pid, recipientWindow: eventWindow.id,
+                    remote: recipient.isRemote)
             }
         }
         var trackingExitUnconfirmed = false
+        var fileDrag = windowBoundDrag ? NativeFileDrag(recipient, host: hostEventWindow, nativeWindow: nativeWindow) : nil
         func deliverSequence() async throws {
             // Some controls select their press target from the last hover.
             // Position the window-local pointer before delivering the click.
-            let sequence = try NativePointerEvents(
-                request: request, from: start, to: end, viewport: viewport, source: source, windowID: eventWindow.id,
-                capturedDrag: capturedDrag)
+            func events() throws -> NativePointerEvents {
+                try NativePointerEvents(
+                    request: request, from: start, to: end, viewport: viewport, source: source, windowID: eventWindow.id,
+                    capturedDrag: capturedDrag, backgroundButtonPress: !initial.foreground && clickPreparation?.backgroundButtonPress == true
+                        && preparedClick == nil && !recipient.isRemote && recipient.forwardedWebArea == nil
+                        && eventWindow.id == window.id)
+            }
+            let sequence = try events()
+            let recheck: (() throws -> NativePointerEvents?)?
+            if let checkPositionedDrag {
+                recheck = {
+                    let canRefresh = request.addressedDrag != nil && !recipient.isRemote && eventWindow.id == window.id
+                    guard let fresh = try checkPositionedDrag(canRefresh) else { return nil }
+                    let current = try NativePointerRecipient.resolve(
+                        fresh.window, nativeWindow: nativeWindow, element: recipientElement, at: fresh.start)
+                    guard !current.isRemote, current.eventWindow.id == eventWindow.id,
+                          current.eventWindow.pid == eventWindow.pid else {
+                        throw DriverError("the original drag recipient changed on hover", code: .staleTarget)
+                    }
+                    recipient = current
+                    gestureWindow = fresh.window
+                    start = fresh.start
+                    end = fresh.end
+                    return try events()
+                }
+            } else { recheck = nil }
             let beginTracking: ((TimeInterval) throws -> NativePointerEvents.TrackingPreparation?)?
             if windowBoundDrag, !foregroundRecoveredDrag, requirement == .addressedWindow, !recipient.isRemote,
                 eventWindow.id == window.id, let willPostPointerPreparation
@@ -1138,10 +1265,21 @@ enum NativePointerDeliveryPolicy {
                 willPostPointerPreparation: willPostPointerPreparation,
                 onNativePreparation: onNativePreparation, liveWheelGeometry: liveWheelGeometry,
                 preparePointerContext: clickPreparation?.preparePointerContext, beforeFirstInput: recheckBeforeInput,
-                onPairedGestureDelivered: pairedDelivery,
+                recheckAddressedDrag: recheck, onPairedGestureDelivered: pairedDelivery,
                 beginTracking: beginTracking, onUnconfirmedTrackingExit: {
                     trackingExitUnconfirmed = true
                     onCleanupUnknown()
+                }, checkFileDrag: { planned, pressing in
+                    guard windowBoundDrag else { return }
+                    let point = positionedImage.point(planned)
+                    if pressing {
+                        if fileDrag == nil {
+                            fileDrag = NativeFileDrag(recipient, host: hostEventWindow, nativeWindow: nativeWindow)
+                        }
+                        try fileDrag?.requireSource(recipient, at: point)
+                        if let end { try fileDrag?.require(positionedImage.point(end)) }
+                        fileDrag?.willPress()
+                    } else { try fileDrag?.require(point) }
                 }, dragImages: dragImages, waitForCoveredDragArming: waitForCoveredDragArming,
                 physicalPointer: { CGEvent(source: nil)?.location },
                 physicalMotion: {
@@ -1150,22 +1288,32 @@ enum NativePointerDeliveryPolicy {
                     }
                 })
         }
-        if !foregroundRecoveredDrag, let sampleForegroundDrag {
-            try await NativePointerRecipient.deliverWithCapturedDragRecovery(
-                nativeWindow: nativeWindow, sampleForeground: sampleForegroundDrag,
-                hasUnsubmittedTrackingExit: { trackingExitUnconfirmed }
-            ) { recovered in
-                if let recovered {
-                    recipient = recovered
-                    foregroundRecoveredDrag = true
-                    hostEventWindow = gestureWindow
-                    eventWindow = recovered.eventWindow
+        do {
+            try await fileDrag?.prepare(
+                application, start: start, end: end, held: false, check: check, onPreparation: onPreparation,
+                onCleanupUnknown: onCleanupUnknown)
+            if !foregroundRecoveredDrag, let sampleForegroundDrag {
+                try await NativePointerRecipient.deliverWithCapturedDragRecovery(
+                    nativeWindow: nativeWindow, sampleForeground: sampleForegroundDrag,
+                    hasUnsubmittedTrackingExit: { trackingExitUnconfirmed }
+                ) { recovered in
+                    if let recovered {
+                        recipient = recovered
+                        positionedImage = .init()
+                        foregroundRecoveredDrag = true
+                        hostEventWindow = gestureWindow
+                        eventWindow = recovered.eventWindow
+                    }
+                    try await deliverSequence()
                 }
+            } else {
                 try await deliverSequence()
             }
-        } else {
-            try await deliverSequence()
+        } catch {
+            if let fileDrag, !(await fileDrag.finish()) { onCleanupUnknown() }
+            throw error
         }
+        if let fileDrag, !(await fileDrag.finish()) { onCleanupUnknown() }
     }
 }
 
@@ -1192,10 +1340,24 @@ enum NativePointerDeliveryPolicy {
     private let source: CGEventSource
     private let settleUnpaired: Bool
     private let isClick: Bool
+    private let singleLeft: Bool
     private let trackingWindow: CGWindowID?
     private let doubleClickInterval: TimeInterval?
     private let preparesWindowTracking: Bool
     private let wheel: WheelGeometry?
+
+    /// A nested preparation and global input each keep their own timing.
+    private var directedInput: Bool {
+        trackingWindow != nil && NativeInputActivity.stage == .input && !NativeInputAuthorization.globalInputRequested
+    }
+
+    func settleDelivery(
+        requested: Bool, waitPrecisely: @MainActor (Int) async throws -> Void = {
+            try await NativeDirectedInputDelay.wait($0)
+        }
+    ) async {
+        await NativeDirectedInputDelay.settleDelivery(prompt: requested && directedInput, waitPrecisely: waitPrecisely)
+    }
 
     struct DragImages: Equatable {
         let visible: Set<CGWindowID>
@@ -1263,9 +1425,41 @@ enum NativePointerDeliveryPolicy {
         return event
     }
 
+    /// The initial window-addressed move for a drag or a positioned key has no press state.
+    static func windowPosition(_ point: CGPoint, windowID: CGWindowID) throws -> CGEvent {
+        try mouseEvent(.mouseMoved, at: point, source: nil, windowID: windowID, eventNumber: 0,
+                       count: 0, button: .left, pressed: false)
+    }
+
+    private static func mouseEvent(
+        _ type: CGEventType, at point: CGPoint, source: CGEventSource?, windowID: CGWindowID?,
+        eventNumber: Int64, count: Int, button: CGMouseButton, pressed: Bool
+    ) throws -> CGEvent {
+        let event: CGEvent
+        if let windowID {
+            event = try NativeWindowMouseEvent.make(type, at: point, window: windowID, button: button,
+                                                     number: eventNumber, count: count, pressed: pressed)
+        } else {
+            guard let global = CGEvent(mouseEventSource: source, mouseType: type,
+                                       mouseCursorPosition: point, mouseButton: button) else {
+                throw DriverError("cannot allocate pointer event", code: .inputUnavailable)
+            }
+            event = global
+            // Position, down and up must not inherit the source's last motion.
+            event.setIntegerValueField(.mouseEventDeltaX, value: 0)
+            event.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        }
+        event.flags = []
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+        event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        event.setDoubleValueField(.mouseEventPressure, value: pressed ? 1 : 0)
+        return event
+    }
+
     init(
         request: NativePointerIntent, from: CGPoint, to: CGPoint?, viewport: CGSize, source: CGEventSource,
         windowID: CGWindowID? = nil, positionBeforeGesture: Bool = true, capturedDrag: Bool = false,
+        backgroundButtonPress: Bool = false,
         doubleClickInterval: @autoclosure () -> TimeInterval = NSEvent.doubleClickInterval
     ) throws {
         let points = [from] + (to.map { [$0] } ?? [])
@@ -1275,50 +1469,34 @@ enum NativePointerDeliveryPolicy {
         self.source = source
         settleUnpaired = request.kind == .scroll
         isClick = request.kind == .click
+        singleLeft = isClick && request.button == "left" && request.count == 1
         trackingWindow = request.screen ? nil : windowID
         preparesWindowTracking = windowID != nil && (request.kind == .scroll || request.kind == .drag)
         usesBoundTracking = request.bindsDragToWindow(hasCapture: capturedDrag)
         self.doubleClickInterval = isClick && request.count == 2 ? doubleClickInterval() : nil
         wheel = request.kind == .scroll ? (request.direction!, request.pages!, viewport) : nil
-        // A fabricated event number on a window-addressed left press can
-        // raise its window. Use Cocoa's default for the entire sequence.
-        let usesDefaultEventNumber = windowID != nil && request.button == "left"
-            && (request.kind == .click || request.kind == .drag)
         let preparesAddressedDrag = windowID != nil && request.kind == .drag
-        // Explicit sequence numbers must fit NSEvent's signed 16-bit field.
-        let group = usesDefaultEventNumber ? 0 : Int64.random(in: 1...Int64(Int16.max))
+        let group: Int64
+        if windowID != nil, request.button == "left", request.kind == .click || request.kind == .drag {
+            // Zero can raise a covered window. A negative event number changes
+            // text selection, so use it only for the original local button.
+            // Its positioning, down and up must share that number.
+            let local = backgroundButtonPress && request.kind == .click && request.count == 1 && request.start == nil
+                && NativeInputActivity.stage == .input && !request.screen && !NativeInputAuthorization.globalInputRequested
+            group = local ? -1 : 0
+        } else {
+            // Explicit sequence numbers must fit NSEvent's signed 16-bit field.
+            group = Int64.random(in: 1...Int64(Int16.max))
+        }
         let button: CGMouseButton = request.button == "right" ? .right : request.button == "middle" ? .center : .left
         let down: CGEventType =
             request.button == "right" ? .rightMouseDown : request.button == "middle" ? .otherMouseDown : .leftMouseDown
         let up: CGEventType =
             request.button == "right" ? .rightMouseUp : request.button == "middle" ? .otherMouseUp : .leftMouseUp
         func mouse(_ type: CGEventType, at point: CGPoint, count: Int = 1) throws -> CGEvent {
-            let encoded: CGEvent?
-            let eventNumber = preparesAddressedDrag && type == .mouseMoved ? 0 : group
-            if let windowID, let nativeType = NSEvent.EventType(rawValue: UInt(type.rawValue)) {
-                encoded = NSEvent.mouseEvent(
-                    with: nativeType, location: point, modifierFlags: [], timestamp: 0,
-                    windowNumber: Int(windowID), context: nil, eventNumber: Int(eventNumber),
-                    clickCount: count, pressure: type == down || type == .leftMouseDragged ? 1 : 0)?.cgEvent
-            } else {
-                encoded = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
-            }
-            guard let event = encoded else { throw DriverError("cannot allocate pointer event", code: .inputUnavailable) }
-            if windowID != nil {
-                event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
-                // Keep the window-routed mouse subtype from the addressed
-                // transport. The NSEvent bridge alone leaves this field zero.
-                event.setIntegerValueField(.mouseEventSubtype, value: 3)
-            }
-            event.flags = []
-            // Down/up and the initial positioning event carry no relative
-            // motion. Do not inherit a previous event source's delta.
-            event.setIntegerValueField(.mouseEventDeltaX, value: 0)
-            event.setIntegerValueField(.mouseEventDeltaY, value: 0)
-            event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
-            event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
-            event.setDoubleValueField(.mouseEventPressure, value: type == down || type == .leftMouseDragged ? 1 : 0)
-            return event
+            try Self.mouseEvent(type, at: point, source: source, windowID: windowID,
+                                eventNumber: preparesAddressedDrag && type == .mouseMoved ? 0 : group,
+                                count: count, button: button, pressed: type == down || type == .leftMouseDragged)
         }
         var result = [Item]()
         if positionBeforeGesture || preparesAddressedDrag {
@@ -1396,21 +1574,27 @@ enum NativePointerDeliveryPolicy {
         liveWheelGeometry: (() throws -> WheelGeometry)? = nil,
         preparePointerContext: (() async throws -> Void)? = nil,
         beforeFirstInput: ((CGPoint, Bool) throws -> Void)? = nil,
+        recheckAddressedDrag: (() throws -> NativePointerEvents?)? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil,
         beginTracking: ((TimeInterval) throws -> TrackingPreparation?)? = nil,
         onUnconfirmedTrackingExit: (() -> Void)? = nil,
+        checkFileDrag: ((_ point: CGPoint, _ pressing: Bool) throws -> Void)? = nil,
         dragImages: (() -> DragImages?)? = nil,
         waitForCoveredDragArming: Bool = false,
         physicalPointer: () -> CGPoint? = { nil },
         physicalMotion: () -> UInt32 = { 0 },
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        waitPrecisely: @MainActor (Int) async throws -> Void = { try await NativeDirectedInputDelay.wait($0) },
+        sleep customSleep: (@MainActor (Duration) async throws -> Void)? = nil
     ) async throws {
+        let sleep: @MainActor (Duration) async throws -> Void = customSleep ?? { try await Task.sleep(for: $0) }
         // Only the requested click's window route journals each tracking
         // event separately. Editor/menu activation still owns its whole gesture.
         let clickTrackingWindow = isClick && willPostPointerPreparation != nil ? trackingWindow : nil
+        let preciseClick = singleLeft && willPostPointerPreparation != nil && directedInput
         let clickTransport = isClick && NativeInputActivity.stage == .input ? NativeClickEvidence.pointerTransport : nil
         clickTransport?.expectPointerPackets(items.count(where: { $0.release != nil }) * 2)
+        var items = self.items
         var lastPoint = items[0].point
         let tracking: TrackingPreparation?
         if usesBoundTracking, let beginTracking {
@@ -1430,7 +1614,7 @@ enum NativePointerDeliveryPolicy {
         var localActivityRecoveryAttempted = false
         var secondDownDeadline: TimeInterval?
         var firstPressCheckDuration: TimeInterval?
-        let finalRequiredEvent: Int?
+        var finalRequiredEvent: Int?
         if onPairedGestureDelivered == nil { finalRequiredEvent = nil }
         else if isClick { finalRequiredEvent = items.lastIndex { $0.release != nil } }
         else { finalRequiredEvent = items.lastIndex { $0.event?.type == .leftMouseDragged } }
@@ -1438,7 +1622,6 @@ enum NativePointerDeliveryPolicy {
         let armingIndex = dragImages != nil && trackingWindow != nil
             ? items.firstIndex { $0.event?.type == .leftMouseDragged } : nil
         var existingDragImages: Set<CGWindowID>?
-        var activeDragImage: CGWindowID?
         // Time the existing release eligibility + post/skip path. Its bounded
         // settling interval remains included in the enclosing clickDispatch.
         func endReleaseMetric() {
@@ -1464,7 +1647,9 @@ enum NativePointerDeliveryPolicy {
             skipped: {
                 defer { endReleaseMetric() }
                 skipped()
-            }, settleUnpaired: settleUnpaired)
+            }, settleUnpaired: settleUnpaired, settle: {
+                await settleDelivery(requested: willPostPointerPreparation != nil)
+            })
         func validate(_ point: CGPoint, _ held: Bool) throws {
             let metric = isClick ? RequestDiagnostics.metrics?.start(.clickTargetValidation) : nil
             defer { metric?.end() }
@@ -1515,9 +1700,37 @@ enum NativePointerDeliveryPolicy {
                     onPosted()
                 }
             }
-            for (index, item) in items.enumerated() {
-                if item.delayMs > 0 { try await sleep(.milliseconds(item.delayMs)) }
+            var index = 0
+            while index < items.count {
+                defer { index += 1 }
+                var item = items[index]
+                if item.delayMs > 0 {
+                    // Keep the planned hover and hold intervals. The target is
+                    // checked after waking, before its first requested press.
+                    let track = held && usesBoundTracking && trackingWindow != nil && item.event?.type == .leftMouseDragged
+                    let press = positioned && !held && item.release != nil
+                    let release = held && item.event == nil
+                    if customSleep == nil, track || preciseClick && (press || release) {
+                        try await waitPrecisely(item.delayMs)
+                    } else { try await sleep(.milliseconds(item.delayMs)) }
+                }
                 try Task.checkCancellation()
+                // A named drag may move its own source on hover. Keep the
+                // submitted hover and its elapsed wait. Only replace the
+                // unsent press, tracking, trajectory and paired release.
+                if usesBoundTracking, positioned, !requestedMouseDownAttempted,
+                    item.release != nil, let current = try recheckAddressedDrag?()
+                {
+                    guard current.trackingWindow == trackingWindow, current.usesBoundTracking,
+                          current.items.firstIndex(where: { $0.release != nil }) == index else {
+                        throw DriverError("the original drag window changed", code: .staleTarget)
+                    }
+                    items = current.items
+                    item = items[index]
+                    if finalRequiredEvent != nil {
+                        finalRequiredEvent = items.lastIndex { $0.event?.type == .leftMouseDragged }
+                    }
+                }
                 // Mouse-up belongs to the original event route, even when the
                 // down closed its window. Do not require post-action UI state.
                 guard var event = item.event else {
@@ -1589,58 +1802,34 @@ enum NativePointerDeliveryPolicy {
                                                viewport: current.viewport, source: source, at: item.point)
                 }
                 var point = item.point
+                var releaseAtDestination = false
                 if held, let armingIndex, let dragImages, let trackingWindow, event.type == .leftMouseDragged {
                     if index == armingIndex {
                         existingDragImages = dragImages()?.visible
-                    } else if let destination = items.last?.point {
-                        if activeDragImage != nil {
-                            // A replacement image may still represent the held session.
-                            if dragImages()?.visible.isEmpty == true {
-                                try pair.release()
-                                break
+                    } else if let destination = items.last?.point, let baseline = existingDragImages {
+                        var current = dragImages()?.spanningDisplays
+                        if waitForCoveredDragArming, index == armingIndex + 1, baseline.isEmpty,
+                            current?.isEmpty == true
+                        {
+                            // The arming packet can start AppKit's session before its drag image is visible.
+                            // Keep the first displacement available for the endpoint without sending another packet.
+                            let remainingMs = items.dropFirst(index + 1).reduce(0) { $0 + $1.delayMs }
+                            if uptime() + Double(remainingMs + 16) / 1_000 < (RequestDiagnostics.deadline ?? .infinity) {
+                                try await sleep(.milliseconds(16))
+                                try Task.checkCancellation()
+                                try validate(item.point, held)
+                                current = dragImages()?.spanningDisplays
                             }
-                            guard let endpointEvent = event.copy() else {
-                                try pair.release()
-                                break
-                            }
-                            endpointEvent.setIntegerValueField(.mouseEventDeltaX, value: 0)
-                            endpointEvent.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                        }
+                        if let current, current.count == 1, let image = current.first, !baseline.contains(image) {
+                            // After a native handoff the next addressed motion can
+                            // itself commit the drop. Let AppKit update the destination
+                            // and conclude the session on the same paired release.
                             point = destination
-                            event = endpointEvent
-                        } else if let baseline = existingDragImages {
-                            var current = dragImages()?.spanningDisplays
-                            if waitForCoveredDragArming, index == armingIndex + 1, baseline.isEmpty,
-                                current?.isEmpty == true
-                            {
-                                // The arming packet can start AppKit's session before its drag image is visible.
-                                // Keep the first displacement available for the endpoint without sending another packet.
-                                let remainingMs = items.dropFirst(index + 1).reduce(0) { $0 + $1.delayMs }
-                                if uptime() + Double(remainingMs + 16) / 1_000 < (RequestDiagnostics.deadline ?? .infinity) {
-                                    try await sleep(.milliseconds(16))
-                                    try Task.checkCancellation()
-                                    try validate(item.point, held)
-                                    current = dragImages()?.spanningDisplays
-                                }
-                            }
-                            if let current, current.count == 1, let image = current.first, !baseline.contains(image) {
-                                let origin = items[armingIndex].point
-                                let dx = (destination.x - origin.x).rounded() - (lastPoint.x - origin.x).rounded()
-                                let dy = (destination.y - origin.y).rounded() - (lastPoint.y - origin.y).rounded()
-                                if let deltaX = Int64(exactly: dx), let deltaY = Int64(exactly: dy),
-                                   let endpointEvent = event.copy()
-                                {
-                                    // The addressed route already checked the original endpoint before
-                                    // pressing and just revalidated the held receiver.
-                                    endpointEvent.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
-                                    endpointEvent.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
-                                    point = destination
-                                    event = endpointEvent
-                                    activeDragImage = image
-                                    diagnose(["kind": "addressed_drag_session", "window": trackingWindow,
-                                              "dragImageWindow": image, "precedingDisplacements": index - armingIndex - 1,
-                                              "outcome": "selectedOriginalEndpoint"])
-                                }
-                            }
+                            releaseAtDestination = true
+                            diagnose(["kind": "addressed_drag_session", "window": trackingWindow,
+                                      "dragImageWindow": image, "precedingDisplacements": index - armingIndex - 1,
+                                      "outcome": "selectedOriginalEndpoint", "endpointPacket": "mouseUp"])
                         }
                     }
                 }
@@ -1650,7 +1839,19 @@ enum NativePointerDeliveryPolicy {
                     // the physical pointer ends up at its original coordinates.
                     if cursorChanged || physicalMotion() != hover.motion {
                         try postPreparation(hover.event, at: point, step: "refresh window-directed hover")
+                        // The refreshed hover can open a sheet or move the hit.
+                        // Consume the fresh single press check only once, without
+                        // reopening hover or local activity recovery.
+                        if event.type == .leftMouseDown, doubleClickInterval == nil {
+                            try Task.checkCancellation()
+                            try beforeFirstInput?(point, positioned)
+                            try validate(point, held)
+                        }
                     }
+                }
+                // Check the actual file destination, including a substituted release point.
+                if event.type == .leftMouseDown || event.type == .leftMouseDragged {
+                    try checkFileDrag?(point, event.type == .leftMouseDown)
                 }
                 try onDispatch()
                 // Recheck after final receiver and dispatch checks. Only an
@@ -1671,13 +1872,19 @@ enum NativePointerDeliveryPolicy {
                 }
                 // Cleanup releases at the last submitted point if a later dispatch guard throws.
                 lastPoint = point
+                if releaseAtDestination {
+                    finalRequiredEventPosted = true
+                    try pair.release()
+                    onPosted()
+                    break
+                }
                 if let release = item.release {
                     try pair.press(event, release: release)
                     held = true
                 } else {
                     post(event, lastPoint)
                 }
-                if index == finalRequiredEvent || activeDragImage != nil { finalRequiredEventPosted = true }
+                if index == finalRequiredEvent { finalRequiredEventPosted = true }
                 onPosted()
             }
         }

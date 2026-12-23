@@ -10,6 +10,7 @@ from computer_use.interaction.read.model import AppObservation
 class WindowSource:
     foreground_read_warning = None
     selected_member = None
+    replaceable_tree_roots = False
 
     @staticmethod
     def claim_layout_recovery(controller, changes, original, member, baseline, directory):
@@ -39,6 +40,14 @@ class WindowSource:
     @staticmethod
     def preserve_visual_view(view):
         return False
+
+    @staticmethod
+    def supplement_visual_result(image, member):
+        return False
+
+    @staticmethod
+    def owned_window_notice(anchor, surfaces):
+        return None
 
     @staticmethod
     def launch_receipt(first):

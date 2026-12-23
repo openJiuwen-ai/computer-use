@@ -157,3 +157,16 @@ raise ComputerUseError(dict(code='input_unavailable', target='Test window', effe
     assert _ADVISORY in final_messages
     assert "Trying again" in final_messages
     assert sum(kind == "tool_result" and data["name"] == "computer_use" for kind, data in events) == len(scripts)
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_unreceipted_input_resets_no_effect_counts_without_counting_preparation(posted):
+    rail = ComputerUseRail(None)
+    assert _failure(rail) is None
+    assert _failure(rail) is None
+    native = {"inputEventPosted": True} if posted else {"dispatch": "notDispatched"}
+    step = {"number": 1, "completion": "finished", "failure": {"effect": "possible"}, "nativeRequest": native}
+    failure = {"code": "input_unavailable", "target": "Test window", "effect": "none"}
+    note = _progress(rail, steps=[step], isError=True, failure=failure)
+    assert (_ADVISORY in (note or "")) is not posted
+    assert _failure(rail) is None

@@ -22,9 +22,15 @@ impl<'a> DeliveryBudget<'a> {
     }
 
     pub(crate) fn step(&mut self) -> Result<(), DeliveryInterrupted> {
+        self.batch(1)
+    }
+
+    /// Some passes expose their input size only at a phase boundary.
+    /// Poll once there for a large batch, never replay missed polls.
+    pub(crate) fn batch(&mut self, items: usize) -> Result<(), DeliveryInterrupted> {
         if let Some(checkpoint) = &mut self.checkpoint {
-            self.completed += 1;
-            if self.completed == 128 {
+            self.completed += items.min(128);
+            if self.completed >= 128 {
                 self.completed = 0;
                 checkpoint()?;
             }

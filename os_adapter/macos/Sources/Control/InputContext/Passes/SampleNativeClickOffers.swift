@@ -6,6 +6,21 @@ import ApplicationServices
 /// QUERY/RESOURCE: publish fixed-delivery click offers without preparing any
 /// route. All facts remain bound to the existing operation and target.
 @MainActor enum SampleNativeClickOffersPass {
+    // A renderer button can own the passive caption at its center. Its
+    // qualification already proves that relationship. A window address
+    // alone does not distinguish a button press from text selection.
+    static func backgroundButtonPress(
+        _ receiver: NativeAddressedPointerReceiver.Qualification?, _ facts: NativeElementControl.ActionFacts
+    ) -> Bool {
+        guard !facts.foreground, facts.enabled == true, !facts.applicationMenuContext,
+            facts.windowCloseCandidate == nil, facts.ordinaryClickAction == kAXPressAction else { return false }
+        switch receiver {
+        case .exactLocalElementPoint: return facts.role == kAXButtonRole || facts.role == kAXCheckBoxRole
+        case .rendererButtonPoint: return facts.role == kAXButtonRole
+        default: return false
+        }
+    }
+
     /// Only the read-only pointer probe can lose these facts while the original AX action remains usable.
     static func missingPointerObservation(_ error: Error) -> String? {
         if let error = error as? DriverError,
@@ -41,14 +56,17 @@ import ApplicationServices
         var enabled: Bool?, foreground = false, role: String?, complete = false, menu = false
         var gridCell: NativeVCLGridCell?
         var modeledRowHasPointer = false
+        var ordinaryButton = false
         @discardableResult func pointerOffers(
             _ pointer: NativePointerUnit, at point: CGPoint, exposure: Bool = false,
             addressedReceiver: NativeAddressedPointerReceiver.Qualification? = nil,
             foregroundHitRequired: Bool = false, captured: Bool = false,
             requiresExactElementHit: Bool = false, requiresPassiveCellMember: Bool = false,
-            qtComboChoice: NativeQtComboChoice? = nil, prefersListPointer: Bool = false,
+            qtComboChoice: NativeQtComboChoice? = nil, comboList: NativeComboListChoice? = nil,
+            prefersListPointer: Bool = false,
             interiorCandidate: NativeElementHitSelection.Candidate? = nil, exposedButtonCandidate: NativeElementHitSelection.Candidate? = nil,
-            textGroupPoint: NativeTextGroupPoint? = nil
+            textGroupPoint: NativeTextGroupPoint? = nil, backgroundButtonPress: Bool = false,
+            dialogButton: Bool = false
         ) throws -> Bool {
             try pointer.validateWindowIdentity()
             if let gridCell, gridCell.windowID != pointer.window.id || !NativeVCLGridCell.mouseIsAt(CGEvent(source: nil)?.location, point: point) {
@@ -93,11 +111,13 @@ import ApplicationServices
             offer.readsSystemCursor = gridCell != nil
             offer.interiorCandidate = interiorCandidate
             offer.exposedButtonCandidate = exposedButtonCandidate
+            offer.backgroundButtonPress = backgroundButtonPress
             offer.qtComboChoice = qtComboChoice
+            offer.comboList = comboList
             if transport, (ready || !preparationOptions.isEmpty), qtComboChoice?.prefersChoicePointer == true {
                 modeledRowHasPointer = true
             }
-            offer.prefersReadyWindowDirected = receiver.prefersReadyDirectedClick(ordinaryButton: role == kAXButtonRole)
+            offer.prefersReadyWindowDirected = !dialogButton && receiver.prefersReadyDirectedClick(ordinaryButton: ordinaryButton)
                 || modeledRowHasPointer || prefersListPointer
             if !captured, role == kAXCellRole, op.request.isPlainAddressedClick, plan.actuator?.relation == "controlPart",
                 !offer.permitsElementPointer(hasActuator: true)
@@ -109,7 +129,7 @@ import ApplicationServices
             return ready
         }
         if binding.wire["capture"] is String {
-            let captured = try access.captures.input(binding.wire)
+            let captured = try binding.unit.resolveCapture(access.captures.input)
             let pointer = NativePointerUnit(capture: captured)
             let request = try NativePointerIntent(
                 unit: "pointer_sequence", kind: "click", parameters: op.request.parameters, foreground: false)
@@ -150,8 +170,9 @@ import ApplicationServices
             try pointerOffers(pointer, at: point, addressedReceiver: receiver, captured: true, qtComboChoice: choice)
         } else if let node = binding.node {
             let facts = try access.objects.nativeActionFacts(node).resolvingDocument {
-                try access.scopes.fixedInputWindow(binding.wire)
+                try access.scopes.fixedInputWindow(binding.unit)
             }
+            ordinaryButton = facts.isOrdinaryButton(for: op.request)
             enabled = facts.enabled
             foreground = facts.foreground
             role = facts.role.flatMap { $0.isEmpty ? nil : $0 }
@@ -167,6 +188,8 @@ import ApplicationServices
                     enabled: facts.enabled, focusWritable: facts.focusWritable, actions: facts.actions,
                     same: { CFEqual($0, $1) })
             }
+            let backgroundToggle = plan.receiver == nil && NativeToggleClickPolicy.prefersBackgroundPress(
+                facts, plainClick: op.request.isPlainAddressedClick)
             let actionOffers: @MainActor (Bool) throws -> Void = { preferOpaqueRowPointer in
                 guard plan.actuator == nil else { return }
                 let isMenu = applicationRoot == .menuBar
@@ -227,7 +250,8 @@ import ApplicationServices
                         offer: NativePopupClickPolicy.actionOffer(
                             NativeToggleClickPolicy.actionOffer(
                                 offer, action: action.name, role: role, tabGroup: facts.tabGroup,
-                                supportsFallback: op.actionIntentOffers),
+                                supportsFallback: op.actionIntentOffers,
+                                backgroundToggle: backgroundToggle),
                             requiresPointer: popupChoice || modeledRowHasPointer && action.name == kAXPressAction),
                         actionDocument: document, ordinaryElementClick: facts.ordinaryClickAction == action.name)
                 }
@@ -245,7 +269,7 @@ import ApplicationServices
                     role == kAXRowRole || permitsPopupSelection || permitsTabSelection
                         || role == kAXTextFieldRole && plan.receiver == nil && NativeTabSelection.permits(op.request),
                     let selection = try access.objects.nativeSelectionContract(node, originalWindow: {
-                        try access.scopes.fixedInputWindow(binding.wire)
+                            try access.scopes.fixedInputWindow(binding.unit)
                     })
                 {
                     declarations.declareClick(
@@ -256,7 +280,7 @@ import ApplicationServices
                     if case .aquaCell(let cell) = selection { gridCell = cell }
                 }
                 let sampleElementPointer: @MainActor () async throws -> Bool = {
-                    var unit = try access.units.elementPointerUnit(binding.wire, actuator: plan.actuator)
+                    var unit = try access.units.elementPointerUnit(binding.unit, actuator: plan.actuator)
                     unit.singleLeftClick = op.request.isPlainAddressedClick
                     unit.requiresPassiveCellMember = unit.singleLeftClick && role == kAXCellRole
                         && plan.actuator?.relation == "controlPart" && facts.popupContext == nil
@@ -286,7 +310,17 @@ import ApplicationServices
                         declarations.declareClick(.pointer(.click), offer: NativeClickClippedLeaf.continuationOffer(ready: ready))
                         return false
                     }
+                    if plan.actuator == nil, plan.receiver == nil, role == kAXTextFieldRole, facts.popupContext == nil {
+                        unit.comboList = NativeComboListChoice.query(unit, ancestors: facts.choiceAncestors)
+                    }
                     let viewport = try unit.viewport()
+                    if role == kAXMenuItemRole, unit.singleLeftClick, plan.receiver == nil, plan.actuator == nil,
+                        !popupChoice, facts.qtComboChoice == nil, facts.permitsAction(kAXPressAction),
+                        facts.ordinaryClickAction == kAXPressAction, let menu = facts.buttonMenu?(),
+                        menu.pid == viewport.mapping.pid, menu.id != viewport.mapping.id
+                    {
+                        throw DriverError("the menu is tracking input outside the document window", code: .inputUnavailable)
+                    }
                     if let exposure = viewport.exposure {
                         if popupChoice {
                             throw DriverError(
@@ -303,19 +337,22 @@ import ApplicationServices
                         }
                         let receiver: NativeAddressedPointerReceiver.Qualification?
                         if plan.actuator == nil, unit.member == nil {
-                            receiver = unit.qtComboChoice != nil ? .declaredInteraction
-                                : NativeAddressedPointerReceiver.query(
-                                    unit.element, role: role, actions: facts.actions?.map { $0.name },
-                                    focusWritable: facts.focusWritable).exposureQualification
+                            if unit.comboList != nil {
+                                receiver = .originalElementNeedsExposure
+                            } else {
+                                receiver = unit.qtComboChoice != nil ? .declaredInteraction
+                                    : NativeAddressedPointerReceiver.query(
+                                        unit.element, role: role, actions: facts.actions?.map { $0.name },
+                                        focusWritable: facts.focusWritable).exposureQualification
+                            }
                         } else { receiver = nil }
                         // The viewport center receives preparation wheels; it
                         // need not advertise the original target's click. The
                         // selected element unit rechecks that target after the
                         // scroll, including an exact hit for undeclared content.
                         try pointerOffers(
-                            NativePointerUnit(
-                                application: unit.application, window: exposure.mapping, nativeWindow: unit.window),
-                            at: exposure.point, exposure: true, addressedReceiver: receiver, qtComboChoice: unit.qtComboChoice)
+                            unit.pointerUnit(mapping: exposure.mapping), at: exposure.point, exposure: true,
+                            addressedReceiver: receiver, qtComboChoice: unit.qtComboChoice, comboList: unit.comboList)
                         return false
                     }
                     let checkCoveredButton = plan.actuator == nil && plan.receiver == nil && unit.member == nil
@@ -342,6 +379,9 @@ import ApplicationServices
                     }
                     if plan.actuator?.relation == "controlPart", sampled.basis != .exactHit {
                         throw DriverError("the current point does not hit the selected control part", code: .inputUnavailable)
+                    }
+                    if unit.comboList != nil, sampled.basis != .exactHit, sampled.basis != .localChildRegion {
+                        throw DriverError("the presented combo row has no confirmed point", code: .inputUnavailable)
                     }
                     input["geometryCurrent"] = "yes"
                     if plan.actuator == nil, plan.receiver == nil, facts.popupContext == nil,
@@ -392,8 +432,7 @@ import ApplicationServices
                             code: .inputUnavailable)
                     }
                     let geometry = sampled.geometry
-                    let pointer = NativePointerUnit(
-                        application: unit.application, window: geometry.mapping, nativeWindow: unit.window)
+                    let pointer = unit.pointerUnit(mapping: geometry.mapping)
                     if popupChoice, let context = facts.popupContext {
                         // Use the existing readiness sample and its physical hit.
                         try pointer.validateWindowIdentity()
@@ -478,15 +517,20 @@ import ApplicationServices
                                     return proof?.actualPID == geometry.mapping.pid
                                 }
                         } else { addressedReceiver = nil }
+                        let button = backgroundButtonPress(addressedReceiver, facts)
                         let ready = try pointerOffers(
                             pointer, at: geometry.point, addressedReceiver: addressedReceiver,
                             foregroundHitRequired: sampled.preparation == .foreground,
                             requiresExactElementHit: exactPopupChoice || directListItem || opaqueRowContent || addressedReceiver == .exposedButtonPoint
                                 || addressedReceiver == .exactLocalElementPoint,
                             requiresPassiveCellMember: unit.requiresPassiveCellMember,
-                            qtComboChoice: unit.qtComboChoice, prefersListPointer: directListItem,
+                            qtComboChoice: unit.qtComboChoice, comboList: unit.comboList, prefersListPointer: directListItem,
                             interiorCandidate: geometry.candidate.isInterior ? geometry.candidate : nil,
-                            exposedButtonCandidate: addressedReceiver == .exposedButtonPoint ? geometry.candidate : nil)
+                            exposedButtonCandidate: addressedReceiver == .exposedButtonPoint ? geometry.candidate : nil,
+                            backgroundButtonPress: button,
+                            dialogButton: button && role == kAXButtonRole && op.request.isPlainAddressedClick
+                                && plan.receiver == nil && facts.popupContext == nil
+                                && facts.dialogContext != nil)
                         return ready && opaqueRowContent
                     }
                     return false

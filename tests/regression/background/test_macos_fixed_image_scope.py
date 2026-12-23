@@ -29,9 +29,9 @@ from computer_use.interaction.read.views.changes import PostwriteChanges
 from computer_use.interaction.read.views.close_transition import wait_for_close_transition
 from computer_use.interaction.read.views.collection import CollectionPlan
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.preparation import ObservationPreparationPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.window_parts import WindowPart
-from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
 from computer_use.interaction.write.request.observation import WriteWithObservation
 from computer_use.native.contracts import Binding
 from computer_use.native.lifecycle import OperationLease
@@ -113,8 +113,40 @@ def _scenario(monkeypatch, *, observed, ended=False, replaced=False, controller=
     return InterfaceReadPipeline(controller), scope, expected, requested
 
 
-@pytest.mark.parametrize(("view", "expected_steps"), [("both", ("tree", "image")), ("image", ("image",))])
-def test_explicit_window_image_holds_one_exact_native_read(monkeypatch, view, expected_steps):
+@pytest.mark.parametrize("view", ["tree", "both"])
+def test_explicit_ax_window_can_publish_covered_content_on_the_first_read(monkeypatch, view):
+    from computer_use.interaction.read.views.macos_content import MacWindowSource
+
+    pipeline, scope, _, _ = _scenario(monkeypatch, observed=True)
+    controller = pipeline.controller
+    item, = controller.reader.directory.scoped_surfaces.return_value["surfaces"]
+    item = {**item, "node": "window-root", "accessibility": True}
+    request = SimpleNamespace(explicit_read=True, explicit_window=True, related=None, full=False, preparation=None)
+
+    def visibility(target=item):
+        return MacWindowSource.member_options(controller, scope, request, target, view, False).get("window_visibility")
+
+    assert not visibility()
+    controller.transport._hello["capabilities"].append("nativeWindowReadVisibility")
+    assert visibility()
+    assert not visibility({**item, "window": "other"})
+    assert not visibility({**item, "nativeWindow": False})
+    if view == "tree":
+        assert not visibility({**item, "node": None})
+    request.explicit_read = False
+    assert not visibility()
+    request.related = object()
+    assert not visibility()
+    # A pending action cannot reduce the fixed, explicit read's coverage.
+    request.explicit_read = True
+    assert visibility()
+    assert not visibility({**item, "window": "unrequested companion"})
+
+
+@pytest.mark.parametrize(
+    ("view", "expected_steps"), [("tree", ("tree",)), ("both", ("tree", "image")), ("image", ("image",))]
+)
+def test_explicit_window_holds_one_exact_native_read(monkeypatch, view, expected_steps):
     pipeline, scope, expected, _ = _scenario(monkeypatch, observed=True)
     controller = pipeline.controller
     item, = controller.reader.directory.scoped_surfaces.return_value["surfaces"]
@@ -148,6 +180,87 @@ def test_explicit_window_image_holds_one_exact_native_read(monkeypatch, view, ex
     result = asyncio.run(pipeline.windows.member(scope, item, view, window_visibility=True))
     assert result.target == expected
     assert steps == ["ready", *expected_steps, "stopped"]
+
+
+def prepared_window_read(monkeypatch, finish):
+    from computer_use.interaction.read.accessibility._native import require_read_engine
+    from computer_use.native.contracts import Cleanup
+
+    from regression.test_migrated_read_projection import ax_field, macos_node
+    from regression.test_migrated_read_provider_facts import observation, open_capture
+
+    pipeline, scope, expected, _ = _scenario(monkeypatch, observed=True)
+    controller = pipeline.controller
+    port = controller.port
+    item, = controller.reader.directory.scoped_surfaces.return_value["surfaces"]
+    raw = observation("macos")
+    raw["session"] = expected.session
+    status = macos_node("opaque-token", "AXStaticText", "")
+    status["properties"].append(ax_field("AXValue", "Saved entry 173"))
+    secure = macos_node("old-node", "AXTextField", "private title")
+    secure["properties"].append(ax_field("AXSubrole", "AXSecureTextField"))
+    for key in ("AXValue", "AXDescription", "AXSelectedText", "AXHelp"):
+        secure["properties"].append(ax_field(key, "private " + key))
+    raw["nodes"] = [
+        macos_node("root", "AXWindow", "Form", children=["opaque-token", "old-node"]), status, secure,
+    ]
+    capture = open_capture(require_read_engine(), raw)
+    assert capture.node_view("old-node")["states"]["protected"]
+    tree = NativeSnapshot.number(capture, {key: str(i) for i, key in enumerate(capture.source_tokens)})
+    if finish == "projection_error":
+        tree = SimpleNamespace(capture=None)
+    collect = AsyncMock(return_value=tree if finish != "no_tree" else None)
+    monkeypatch.setattr(controller.reader.reader, "collect", collect)
+    monkeypatch.setattr(controller.reader, "number_snapshots", lambda trees, **_: trees)
+    opened = SimpleNamespace(token="lease", target=expected, app_change_baseline=None, window_visibility_prepared=True)
+    begin = AsyncMock(return_value=opened)
+    cleanup = AsyncMock(return_value=Cleanup.COMPLETE if finish == "complete" else Cleanup.UNKNOWN)
+    if finish == "cancel":
+        cleanup.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(port, "begin_read", begin)
+    monkeypatch.setattr(port, "finish", cleanup)
+
+    async def observe():
+        with port.calls.public_call():
+            return await pipeline.windows.member(scope, item, "tree", window_visibility=True)
+
+    return controller, observe, tree, (begin, collect, cleanup)
+
+
+@pytest.mark.usefixtures("native_read")
+@pytest.mark.parametrize("finish", ["complete", "unknown", "no_tree", "cancel", "projection_error"])
+def test_explicit_window_keeps_only_captured_text_when_cleanup_is_unknown(monkeypatch, finish):
+    controller, observe, tree, (begin, collect, cleanup) = prepared_window_read(monkeypatch, finish)
+    port = controller.port
+    delivered = []
+    monkeypatch.setattr(events, "_observation_handler", delivered.append)
+    if finish == "complete":
+        assert asyncio.run(observe()).tree is tree
+        assert not port.calls.retired and controller.transport.session_identity is not None
+        assert not delivered
+    else:
+        if finish == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                asyncio.run(observe())
+        else:
+            with pytest.raises(RuntimeError, match="Native operation cleanup is unconfirmed") as caught:
+                asyncio.run(observe())
+            if finish == "unknown":
+                notes = "\n".join(getattr(caught.value, "__notes__", ()))
+                assert "Saved entry 173" in notes and "private" not in notes
+        assert port.calls.retired and controller.transport.session_identity is None
+        assert delivered[-1]["kind"] == "invalidate"
+        if finish == "unknown":
+            capture, _ = delivered
+            assert capture["kind"] == "retired-read"
+            facts = capture["state"].read_details().text
+            assert "Saved entry 173" in facts and "old-node" not in facts and "opaque-token" not in facts
+            assert "private" not in facts and capture["state"].screenshot is None
+        else:
+            assert len(delivered) == 1
+    begin.assert_awaited_once()
+    collect.assert_awaited_once()
+    cleanup.assert_awaited_once_with("lease")
 
 
 @pytest.mark.parametrize(
@@ -298,8 +411,8 @@ def test_document_close_wait_preserves_exact_original_observation(monkeypatch, s
     monkeypatch.setattr(controller.port, "app_changes", app_changes)
     monkeypatch.setattr(pipeline.windows, "member", member)
     if fast_collection:
-        async def wait_after_fast_collection(*args, collection_ms):
-            return await wait_for_close_transition(*args, collection_ms=3)
+        async def wait_after_fast_collection(*args, collection_ms, initial_directory):
+            return await wait_for_close_transition(*args, initial_directory=initial_directory, collection_ms=3)
 
         monkeypatch.setattr("computer_use.interaction.read.views.window_collection.wait_for_close_transition",
                             wait_after_fast_collection)
@@ -952,6 +1065,82 @@ def test_fixed_read_keeps_new_child_pixels_unless_the_exact_sharing_control_is_i
     assert composited_windows == pixel_requests
     probe_fields = None if full else list(SHARING_CONTROL_FIELDS)
     assert tree_fields == ([probe_fields] if sharing_control else [probe_fields, None])
+
+
+@pytest.mark.parametrize(
+    ("case", "pixels"),
+    [
+        ("window_key", True), ("image_click", True), ("missing_tree", True), ("rich", False),
+        ("element", False), ("global", False), ("expired", False), ("undelivered", False),
+        ("other_session", False), ("other_lifetime", False), ("refused", False),
+    ],
+)
+def test_only_the_delivered_canvas_recovers_pixels_after_input(monkeypatch, native_read, case, pixels):
+    from computer_use.interaction.requests import ExecuteAction
+    from computer_use.native.contracts import Intent
+
+    from regression.test_migrated_read_projection import ax_field, ax_relation, macos_node
+    from regression.test_migrated_read_provider_facts import observation
+
+    pipeline, scope, target, _ = _scenario(monkeypatch, observed=True)
+    controller = pipeline.controller
+    directory = controller.reader.directory.scoped_surfaces.return_value
+    instance = scope._instance
+    instance.directory = directory
+    item, = directory["surfaces"]
+    identity = WindowIdentity.of(item)
+    image = SimpleNamespace(
+        expired=case == "expired", delivered=None if case == "undelivered" else controller.adapters.image_delivery_epoch(),
+    )
+    instance.window_images[identity] = image
+    if case == "other_session":
+        target = replace(target, session="other")
+    elif case == "element":
+        target = replace(target, node="canvas")
+    elif case == "image_click":
+        target = replace(target, capture="previous-image")
+    intent = (
+        Intent("click", {"x": 4, "y": 4}) if case == "image_click"
+        else Intent("key", {"key": "A"}, case == "global")
+    )
+    body = SimpleNamespace(
+        contract=SimpleNamespace(effects=set()),
+        arun=AsyncMock(return_value={"status": "dispatched", "detail": "delivered"}),
+    )
+    write = WriteWithObservation(controller, body)
+    observe = AsyncMock()
+    monkeypatch.setattr(write, "observe", observe)
+    asyncio.run(write.run_observed(ExecuteAction(scope, intent, target), None))
+    related = observe.await_args.args[-1]
+
+    # AX can expose the title, document icon and window buttons but no viewport.
+    raw = observation("macos")
+    root = macos_node("root", "AXWindow", "Sketch", children=["title", "icon", "close", "content"])
+    root["properties"].append(ax_relation("AXTitleUIElement", ["title"]))
+    close = macos_node("close", "AXButton", "")
+    close["properties"].append(ax_field("AXSubrole", "AXCloseButton"))
+    content = macos_node("content", "AXGroup", "")
+    if case == "rich":
+        content = macos_node("content", "AXStaticText", "One selected")
+    raw["nodes"] = [
+        root, macos_node("title", "AXStaticText", "Sketch"), macos_node("icon", "AXImage", "Sketch"), close, content,
+    ]
+    data = json.dumps(raw).encode()
+    capture = native_read.open_read_frame("json", data, len(data)).capture("window", ["nativeActionIntents"])
+    tree = NativeSnapshot.number(capture, {key: str(i) for i, key in enumerate(capture.source_tokens)})
+    if case == "missing_tree":
+        tree = None
+    if case == "other_lifetime":
+        item = {**item, "instance": "replacement"}
+        identity = WindowIdentity.of(item)
+    plan = CollectionPlan(identity.window, "tree", related=related, order=(identity,))
+    plan.requested[identity] = frozenset({"tree"})
+    assert plan.next() == (identity, "tree", False)
+    plan.capture_access_unavailable = case == "refused"
+    plan.captured(item, SimpleNamespace(tree=tree, image=None, gaps=()))
+    assert plan.next() == ((identity, "image", False) if pixels else None)
+    assert plan.next() is None
+    body.arun.assert_awaited_once()
 
 
 def test_related_read_adds_pixels_when_a_child_tree_has_no_exposed_content():

@@ -13,7 +13,7 @@ from computer_use.interaction.read.model import (
     AppObservation,
     MenuAppObservation,
 )
-from computer_use.interaction.read.presentation.content import DisplayText, template
+from computer_use.interaction.read.presentation.content import DisplayText, template, tree_heading
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.records import instance_state
 from computer_use.session.operations import OperationDeadlineExceeded
@@ -81,7 +81,7 @@ async def read_unselected(controller, ui, request, directory, first, render, pre
             lines = [
                 DisplayText("interface_header", (capture_header(controller, ui, directory, parts=()),)),
                 "Application content",
-                "Tree: full",
+                tree_heading(),
                 document,
             ]
             if view == "both":

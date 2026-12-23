@@ -19,6 +19,8 @@ use super::DisclosurePlan;
 mod evidence;
 mod background;
 
+pub(crate) use background::needs_background_records;
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum GroupError {
     InvalidPolicy,
@@ -164,14 +166,21 @@ pub(crate) struct GroupDisclosurePlan {
     pub(crate) assessments: Vec<Assessment>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static INDEXED_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Classified<'r, 'a> {
     request: &'r GroupRequest<'a>,
     protections: HashMap<NodeId, Vec<&'static str>>,
-    members: HashMap<BlockId, Vec<NodeId>>,
-    native_fields: HashMap<(NodeId, String), Vec<CapturedGroupField>>,
+    members: evidence::Membership,
+    native_nodes: HashMap<&'a str, &'a Value>,
+    native_fields: std::cell::OnceCell<evidence::Fields<'a>>,
     capture: [String; 3],
     aliases: HashMap<&'a str, NodeId>,
-    alias_order: Vec<NodeId>,
+    recovery_rank: HashMap<NodeId, usize>,
+    folded_sources: HashMap<NodeId, Vec<NodeId>>,
 }
 
 fn units(value: &str) -> usize { value.len().div_ceil(4) }
@@ -185,7 +194,7 @@ fn python_repr(value: &Value, nested: bool) -> String {
         Value::Float(value) if value.is_nan() => "nan".to_owned(),
         Value::Float(value) if value.is_infinite() => (if value.is_sign_negative() { "-inf" } else { "inf" }).to_owned(),
         Value::Float(value) => decimal::float(*value, true),
-        Value::Text(value) => if nested { python_str_repr(value) } else { value.clone() },
+        Value::Text(value) => if nested { python_str_repr(value) } else { value.as_str().to_owned() },
         Value::Seq(values) => {
             let mut result = values.iter().map(|item| python_repr(item, true)).collect::<Vec<_>>().join(", ");
             if values.len() == 1 { result.push(','); }
@@ -223,12 +232,18 @@ fn section_key(prefix: &str, capture: &[String; 3], first: &str) -> String {
 }
 
 fn capture_entries(classified: &Classified<'_, '_>, refs: &[NodeId]) -> Result<Vec<GroupEntry>> {
+    let native_fields = classified.native_fields.get_or_init(|| evidence::fields(classified));
     refs.iter().map(|id| {
         let atom = classified.request.atoms.atoms.get(id).ok_or(GroupError::MissingSource(*id))?;
         let fields = atom.slots.iter().map(|slot| {
             let sources = slot.facts.iter().flat_map(|fact|
-                classified.native_fields.get(&(fact.key.source, fact.key.attribute.clone())).into_iter().flatten()
-                    .filter(|original| original.normalized == fact.value).cloned()
+                native_fields.get(&(fact.key.source, fact.key.attribute.as_str())).into_iter().flatten()
+                    .filter(|original| *original.normalized == fact.value)
+                    .map(|original| CapturedGroupField {
+                        source: fact.key.source, native_field: original.provider.to_owned(),
+                        attribute: fact.key.attribute.clone(), value: original.value.clone(),
+                        normalized: original.normalized.clone(),
+                    })
             ).collect();
             GroupField { source: *id, slot: slot.clone(), sources }
         }).collect();
@@ -359,11 +374,6 @@ fn candidate(
     }), "beneficial-complete-passive-run"))
 }
 
-fn safe(classified: &Classified<'_, '_>, child: BlockId) -> Result<bool> {
-    let members = classified.members.get(&child).ok_or(GroupError::MissingBlock(child))?;
-    Ok(!members.is_empty() && !classified.recovery(members)?.iter().any(|id| classified.protections.contains_key(id)))
-}
-
 fn freeze(classified: Classified<'_, '_>, mut selected: GroupDisclosurePlan) -> Result<GroupDisclosurePlan> {
     let request = classified.request;
     let mut seen = HashSet::new();
@@ -465,7 +475,7 @@ pub(crate) fn plan(request: &GroupRequest<'_>) -> Result<GroupDisclosurePlan> {
             let block = request.interface.block(parent).ok_or(GroupError::MissingBlock(parent))?;
             if start == block.children.len() { continue; }
             let mut end = start;
-            while end < block.children.len() && safe(&classified, block.children[end])? { end += 1; }
+            while end < block.children.len() && classified.members.safe(block.children[end])? { end += 1; }
             if end == start {
                 pending.push((parent, start + 1));
                 pending.push((block.children[start], 0));
@@ -495,7 +505,7 @@ mod tests {
         Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
     }
 
-    fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+    fn text(value: impl Into<String>) -> Value { Value::text(value.into()) }
 
     #[test]
     fn exact_passive_groups_keep_capture_aliases_and_drop_uncertain_members() {
@@ -511,7 +521,7 @@ mod tests {
             fact_rows.push(map([
                 ("node", text(token)), ("observed", Value::Bool(true)),
                 ("values", map([("name", text(&name))])),
-                ("requestedFields", Value::Seq(vec![text("name")])),
+                ("fieldPaths", map([("name", Value::Seq(vec![text("name")]))])),
             ]));
             semantic_nodes.push(map([
                 ("ref", text(&reference)), ("role", text("staticText")), ("name", text(&name)),
@@ -536,7 +546,7 @@ mod tests {
             ("ref", text("0")), ("role", text("window")), ("children", Value::Seq(semantic_nodes)),
         ]), &aliases, Default::default()).unwrap();
         let atoms = plan_atoms(&projection, &Default::default()).unwrap();
-        let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None };
         let interface = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
         let semantic = map([
             ("refs", Value::Map(tokens.iter().enumerate().map(|(id, token)| (id.to_string(), text(token))).collect())),
@@ -547,7 +557,9 @@ mod tests {
             enabled: true, policy: Default::default(), window: None, field_disclosure: None, deferred_actions: None,
             recovery_prefix_units: 0,
         }).unwrap();
+        INDEXED_FIELDS.set(0);
         let accepted = plan_for(&capture);
+        assert_eq!(INDEXED_FIELDS.get(), 3);
         assert_eq!(accepted.groups.len(), 1);
         let group = &accepted.groups[0];
         assert_eq!(group.section_key, "content:macos:session%3A%2F%E4%BD%A0:capture%3A%3F:1");
@@ -561,7 +573,11 @@ mod tests {
             ("path", Value::Seq(vec![text("nodes"), text(&tokens[2]), text("name")])),
             ("state", text("partial")),
         ])])));
+        INDEXED_FIELDS.set(0);
         let protected = plan_for(&capture);
+        // An uncertain member splits the run. Neither remaining fragment
+        // requires the native field index or a copy of its recovery data.
+        assert_eq!(INDEXED_FIELDS.get(), 0);
         assert!(protected.groups.is_empty());
         assert!(protected.protected_refs[&NodeId(2)].contains(&"native-uncertainty"));
     }

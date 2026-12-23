@@ -31,7 +31,7 @@ def create(*, services: NativeAppReader) -> Callable[[ComponentLease, Control], 
         enclosing deadline and retain capture-state notes with the image result.
         """
         request, parts = value.request, value.parts
-        if not request.include_image:
+        if not value.wants_image():
             return value
         if "nativeCapture" not in services.port.capabilities:
             gap = ObservationGap(

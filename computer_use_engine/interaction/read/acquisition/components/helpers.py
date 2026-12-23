@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from computer_use.interaction.read.acquisition.components.model import ComponentLease
-from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.components.support import ObservationGap, catalogue_options
 from computer_use.protocol.captures import capture_metadata
 
 if TYPE_CHECKING:
@@ -51,7 +51,12 @@ def native_lease(
     @asynccontextmanager
     async def factory(request: ComponentRequest, control: Control) -> AsyncIterator[ComponentLease]:
         target = replace(request.target, node=None, capture=None)
-        async with services.port.calls.operation(target, cast("Callable[[], int]", control.remaining)) as read:
+        async with services.port.calls.operation(
+            target, cast("Callable[[], int]", control.remaining),
+            **catalogue_options(
+                services.port, request.include_image and request.include_tree and target.root_window is not None,
+            ),
+        ) as read:
             yield ComponentLease(request, read)
 
     return factory

@@ -12,12 +12,14 @@ struct NativeCaptureRequest {
     let maxDimension: Int
     let retainedCaptures: Set<String>?
     let visualText: Bool
+    let visualTextConfidence: Bool
     let confirmRetainedWindow: Bool
 
     init(_ raw: Any?) throws {
         var keys: Set<String> = ["operation", "target", "kind", "maxDimension"]
         if (raw as? [String: Any])?["retainedCaptures"] != nil { keys.insert("retainedCaptures") }
         if (raw as? [String: Any])?["visualText"] != nil { keys.insert("visualText") }
+        if (raw as? [String: Any])?["visualTextConfidence"] != nil { keys.insert("visualTextConfidence") }
         if (raw as? [String: Any])?["confirmRetainedWindow"] != nil { keys.insert("confirmRetainedWindow") }
         let p = try object(raw, keys: keys)
         if let value = p["visualText"] {
@@ -25,6 +27,9 @@ struct NativeCaptureRequest {
         } else {
             visualText = false
         }
+        visualTextConfidence = try p["visualTextConfidence"].map {
+            try boolean($0, label: "visualTextConfidence")
+        } ?? false
         if let values = p["retainedCaptures"] {
             guard let values = values as? [Any] else {
                 throw DriverError("retainedCaptures must be an array of image references", code: .invalidRequest)

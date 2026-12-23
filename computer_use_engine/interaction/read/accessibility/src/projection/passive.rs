@@ -24,7 +24,7 @@ fn caption(node: &ProjectionNode, evidence: &CompressionEvidence) -> Option<Text
                     && part.value.as_str() == Some(text)
                     && field(&node.native_fields, name).and_then(Value::as_str) == Some(text)
                 {
-                    return Some(TextSource { fact, field: "name".to_owned(), text: Value::Text(text.to_owned()) });
+                    return Some(TextSource { fact, field: "name".to_owned(), text: Value::text(text.to_owned()) });
                 }
             }
         }
@@ -69,7 +69,7 @@ impl Projection {
         while let Some(id) = pending.pop() {
             let owner = self.display_node(id)?;
             pending.extend(owner.children.iter().rev().copied());
-            if self.folded_into.iter().any(|(folded, _)| *folded == id)
+            if self.folded_owner(id).is_some()
                 || rules::role(owner) != "group" || !rules::truth(owner, "_factBacked")
                 || self.keep(id) || owner.children.len() < 2
             {
@@ -114,7 +114,7 @@ impl Projection {
                 let (Some(part), Some(bounds)) = (caption(child, evidence), geometry.get(&child_id)) else { break };
                 parts.push(part);
                 boxes.push(bounds);
-                let reference = Value::Text(child.reference.clone());
+                let reference = Value::text(child.reference.clone());
                 members.push(reference.clone());
                 if let Some(position) = child.field("spatialPosition").filter(|value| super::truthy(value)) {
                     positions.push(Value::Map(vec![
@@ -133,8 +133,8 @@ impl Projection {
             }
             self.node_mut(id)?.children.clear();
             let mut event = vec![
-                ("sourceRef".to_owned(), Value::Text(owner_ref)),
-                ("kind".to_owned(), Value::Text("composed-passive-text-line".to_owned())),
+                ("sourceRef".to_owned(), Value::text(owner_ref)),
+                ("kind".to_owned(), Value::text("composed-passive-text-line".to_owned())),
                 ("members".to_owned(), Value::Seq(members)),
             ];
             if !positions.is_empty() {

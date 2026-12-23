@@ -8,11 +8,13 @@ import Foundation
     enum PreviousKey {
         case local(CGWindowID)
         case pointerWindow(CGWindowID)
+        case noKeyWindow
         case hosted(NativeHostedKeyboardFocus)
 
-        var id: CGWindowID {
+        var id: CGWindowID? {
             switch self {
             case .local(let id), .pointerWindow(let id): return id
+            case .noKeyWindow: return nil
             case .hosted(let focus): return focus.window.id
             }
         }
@@ -75,6 +77,7 @@ import Foundation
         var element: @MainActor (AXUIElement, String) -> AXUIElement? = AXAccess.element
         var proxy: (AXUIElement) -> AXRead<CFTypeRef> = { AXAccess.read($0, kAXProxyAttribute) }
         var hint: @MainActor (AXUIElement) -> WindowSelection.Hint? = WindowGeometry.hint
+        var frame: @MainActor (AXUIElement) -> CGRect? = AXAccess.frame
         var actions: (AXUIElement) -> [String]? = { element in
             var raw: CFArray?
             guard AXUIElementCopyActionNames(element, &raw) == .success else { return nil }
@@ -120,10 +123,81 @@ import Foundation
             try RequestDiagnostics.checkCancellation()
             return available
         }
-        guard let children = query.children(window) else { return false }
-        let chrome = ([kAXTitleUIElementAttribute] + windowControls.map { $0.0 }).compactMap { query.element(window, $0) }
+        guard let editor = try documentEditor(window, pid: pid, query: query) else { return false }
+        let hasSelection = query.nativeTextSelection(editor)
+        try RequestDiagnostics.checkCancellation()
+        return hasSelection
+    }
+
+    private static func contentRoot(
+        _ window: AXUIElement, pid: pid_t, matching expected: AXUIElement?, query: Query
+    ) throws -> AXUIElement? {
+        if let expected {
+            // The original editor has an identity. Follow its direct owners
+            // without enumerating unrelated controls in a possibly large window.
+            guard let parent = query.element(expected, kAXParentAttribute) else { return nil }
+            if CFEqual(parent, window) { return expected }
+            guard var owner = query.element(parent, kAXParentAttribute) else {
+                return query.children(window)?.contains(where: { CFEqual($0, parent) }) == true ? parent : nil
+            }
+            if CFEqual(owner, window) { return parent }
+
+            // A split view lays out native scroll editors without changing
+            // which document owns the addressed leaf. This never discovers
+            // an editor for a window command by choosing a pane.
+            guard query.string(parent, kAXRoleAttribute) == kAXScrollAreaRole else { return nil }
+            var visited = Set<AXUIElement>()
+            while visited.count < 16 {
+                try RequestDiagnostics.checkCancellation()
+                guard visited.insert(owner).inserted, query.string(owner, kAXRoleAttribute) == kAXSplitGroupRole,
+                    query.actualPID(owner) == pid,
+                    query.element(owner, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    let next = query.element(owner, kAXParentAttribute)
+                else { return nil }
+                if CFEqual(next, window) { return parent }
+                owner = next
+            }
+            return nil
+        }
+        guard let children = query.children(window) else { return nil }
+        let chrome = ([kAXTitleUIElementAttribute, kAXProxyAttribute] + windowControls.map { $0.0 })
+            .compactMap { query.element(window, $0) }
         let content = children.filter { child in !chrome.contains { CFEqual(child, $0) } }
-        guard content.count == 1, let contentRoot = content.first else { return false }
+        if content.count == 1 { return content.first }
+
+        // Status menus can expose a title either by relation or as a
+        // separate passive label on the title row. Neither its wording nor
+        // the number/order of controls identifies the document.
+        guard query.string(window, kAXDocumentAttribute)?.isEmpty == false else { return nil }
+        let menus = content.filter { query.string($0, kAXRoleAttribute) == kAXMenuButtonRole }
+        let labels = menus.compactMap { query.element($0, kAXTitleUIElementAttribute) }
+            .filter { query.string($0, kAXRoleAttribute) == kAXStaticTextRole }
+        let decorations = menus + labels
+        let body = content.filter { candidate in !decorations.contains { CFEqual($0, candidate) } }
+        guard let root = body.first(where: { query.string($0, kAXRoleAttribute) == kAXScrollAreaRole })
+        else { return nil }
+        if body.count == 1 { return root }
+        guard let title = query.element(window, kAXTitleUIElementAttribute),
+            let titleFrame = query.frame(title), !titleFrame.isEmpty,
+            let textFrame = query.frame(root), !textFrame.isEmpty, titleFrame.maxY <= textFrame.minY
+        else { return nil }
+        for extra in body where !CFEqual(extra, root) {
+            guard query.string(extra, kAXRoleAttribute) == kAXStaticTextRole,
+                query.element(extra, kAXParentAttribute).map({ CFEqual($0, window) }) == true,
+                let label = query.frame(extra), !label.isEmpty, label.maxY <= textFrame.minY,
+                label.midY >= titleFrame.minY, label.midY < titleFrame.maxY
+            else { return nil }
+        }
+        return root
+    }
+
+    /// A keyboard preparation and a direct document edit establish their own
+    /// text and receiver requirements after resolving the original editor.
+    static func documentEditor(
+        _ window: AXUIElement, pid: pid_t, matching expected: AXUIElement? = nil, query: Query = Query()
+    ) throws -> AXUIElement? {
+        try RequestDiagnostics.checkCancellation()
+        guard let contentRoot = try contentRoot(window, pid: pid, matching: expected, query: query) else { return nil }
         let editor: AXUIElement
         if query.string(contentRoot, kAXRoleAttribute) == kAXScrollAreaRole {
             // Standard AppKit scroll views include their scrollers in Children
@@ -133,25 +207,75 @@ import Foundation
                 let contents = query.scrollContents(contentRoot), contents.count == 1, let candidate = contents.first,
                 let children = query.children(contentRoot), children.filter({ CFEqual($0, candidate) }).count == 1,
                 query.element(candidate, kAXParentAttribute).map({ CFEqual($0, contentRoot) }) == true
-            else { return false }
+            else { return nil }
             let bars = [kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute].compactMap {
                 query.element(contentRoot, $0)
             }
             guard children.allSatisfy({ child in
                 CFEqual(child, candidate) || (bars.contains { CFEqual(child, $0) }
                     && query.string(child, kAXRoleAttribute) == kAXScrollBarRole)
-            }) else { return false }
+            }) else { return nil }
             editor = candidate
         } else {
             editor = contentRoot
         }
-        guard query.actualPID(editor) == pid,
+        guard expected.map({ CFEqual(editor, $0) }) ?? true, query.actualPID(editor) == pid,
             query.element(editor, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
             query.children(editor)?.isEmpty == true
-        else { return false }
-        let hasSelection = query.nativeTextSelection(editor)
+        else { return nil }
         try RequestDiagnostics.checkCancellation()
-        return hasSelection
+        return editor
+    }
+
+    /// A dismissed dialog can leave a locally active application without
+    /// any key window. An AX timeout or a different document is insufficient
+    /// evidence for an additional title press.
+    static func keylessPoint(
+        element: AXUIElement, window: WindowGeometry.WindowMapping, contentPoint: CGPoint
+    ) throws -> CGPoint? {
+        let root = AXUIElementCreateApplication(window.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.035) == .success,
+            AXAccess.read(root, kAXFrontmostAttribute).value as? Bool == true,
+            case .unavailable(.noValue) = AXAccess.read(root, kAXFocusedWindowAttribute),
+            let main = AXAccess.element(root, kAXMainWindowAttribute), CFEqual(main, element),
+            let receiver = AXAccess.element(root, kAXFocusedUIElementAttribute),
+            BackgroundEvents.nativeWindowID(receiver) == window.id else { return nil }
+        let query = Query()
+        if query.element(element, kAXTitleUIElementAttribute) != nil {
+            return try point(element: element, window: window, contentPoint: contentPoint, query: query)
+        }
+        return try windowFramePoint(element: element, window: window, contentPoint: contentPoint, query: query)
+    }
+
+    /// With a custom title bar, only the bare window frame above the
+    /// standard buttons can qualify. Never click the web or group content
+    /// behind it, a caption control or a sibling sharing the same location.
+    static func windowFramePoint(
+        element: AXUIElement, window: WindowGeometry.WindowMapping, contentPoint: CGPoint, query: Query
+    ) throws -> CGPoint? {
+        let frame = window.frame
+        guard window.id != 0, query.pid(element) == window.pid, query.nativeWindowID(element) == window.id,
+            query.string(element, kAXRoleAttribute) == kAXWindowRole,
+            query.string(element, kAXSubroleAttribute) == kAXStandardWindowSubrole,
+            frame.contains(contentPoint), let content = query.hit(contentPoint, window.pid),
+            !CFEqual(content, element), query.nativeWindowID(content) == window.id else { return nil }
+        func button(_ key: String, _ role: String) -> CGRect? {
+            guard let control = query.element(element, key), query.pid(control) == window.pid,
+                query.string(control, kAXRoleAttribute) == kAXButtonRole, query.string(control, kAXSubroleAttribute) == role,
+                let bounds = query.frame(control), !bounds.isEmpty, frame.contains(bounds) else { return nil }
+            return bounds
+        }
+        guard let close = button(kAXCloseButtonAttribute, kAXCloseButtonSubrole),
+            let minimize = button(kAXMinimizeButtonAttribute, kAXMinimizeButtonSubrole),
+            close.minY == minimize.minY, close.maxY == minimize.maxY, !close.intersects(minimize),
+            close.maxY < frame.midY, contentPoint.y > close.maxY, close.minY > frame.minY
+        else { return nil }
+        let point = CGPoint(x: frame.midX, y: (frame.minY + close.minY) / 2)
+        for x in [point.x - close.width / 2, point.x + close.width / 2, point.x] {
+            try RequestDiagnostics.checkCancellation()
+            guard let hit = query.hit(CGPoint(x: x, y: point.y), window.pid), CFEqual(hit, element) else { return nil }
+        }
+        return point
     }
 
     static func point(

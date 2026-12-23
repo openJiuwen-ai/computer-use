@@ -3,7 +3,7 @@
 import AppKit
 import ApplicationServices
 
-/// A destination retained for one explicit global click. WindowServer still routes the physical events.
+/// A destination retained for one foreground input. WindowServer still routes the physical events.
 @MainActor final class NativeGlobalClickTarget {
     private let application: NSRunningApplication
     private let window: CGWindowID?
@@ -59,21 +59,186 @@ import ApplicationServices
         return AXAccess.elements(root, kAXWindowsAttribute, limit: 256)?.first { BackgroundEvents.nativeWindowID($0) == id }
     }
 
+    private func windowExposure() -> Exposure {
+        guard let window else { return .target }
+        guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else { return .unresolved }
+        if let windowElement, CFEqual(windowElement, focused.element) { return .target }
+        return Exposure(window: window, hit: focused.id)
+    }
+
+    private var focused: Bool {
+        guard let element else { return true }
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        if let current = AXAccess.element(root, kAXFocusedUIElementAttribute), CFEqual(current, element) { return true }
+        return AXAccess.read(element, kAXFocusedAttribute).value as? Bool == true
+    }
+
+    func checkReceiver(requireFocus: Bool = true) throws {
+        guard BackgroundTarget(application).isForeground else {
+            throw DriverError("the application lost the foreground before keyboard delivery", code: .inputUnavailable)
+        }
+        guard windowExposure() == .target else {
+            throw DriverError("the original window does not have keyboard focus", code: .inputUnavailable)
+        }
+        if requireFocus && !focused {
+            throw DriverError("the requested control does not have keyboard focus", code: .inputUnavailable)
+        }
+    }
+
+    /// A focus click is only appropriate on an editor, never on an arbitrary
+    /// focusable control (which could submit a form or toggle a setting).
+    private func editorPoint(_ editor: AXUIElement) throws -> CGPoint {
+        let at = try exposedPoint()
+        if let hit = NativeInputWindowQuery.pointHit(at: at).element, !CFEqual(hit, editor) {
+            let role = AXAccess.read(hit, kAXRoleAttribute).value as? String
+            guard role == kAXStaticTextRole, let parent = AXAccess.element(hit, kAXParentAttribute),
+                  CFEqual(parent, editor) else {
+                throw DriverError("another control receives the editor focus click", code: .inputUnavailable)
+            }
+        }
+        return at
+    }
+
+    private func clickEditor(_ editor: AXUIElement, at start: CGPoint, intent: NativeKeyboardIntent.Kind,
+                             receipt: NativeExecutionReceipt, check: @escaping @MainActor () throws -> Void) async throws {
+        let guardWindow: @MainActor () throws -> Void = {
+            try check()
+            try self.checkReceiver(requireFocus: false)
+        }
+        let access = NativePointerFocusUnit.PreparationAccess(
+            ready: { self.focused }, selection: { NativePointerFocusUnit.selection(of: editor) },
+            preparePointer: {}, clickPointer: {
+                try await NativeGlobalInputUnit.clickToFocus(at: start, receipt: receipt) {
+                    try guardWindow()
+                    try NativePointerFocusUnit.stopIfFocused(self.focused)
+                    return try self.editorPoint(editor)
+                }
+            }, receives: {
+                // The editor and key window can publish their focus changes on
+                // different turns. Re-sample both without posting a second down.
+                self.focused && self.windowExposure() == .target && BackgroundTarget(self.application).isForeground
+            },
+            selectionWritable: { AXAccess.writable(editor, kAXSelectedTextRangeAttribute).value == true },
+            restoreSelection: { range in
+                var original = range
+                guard let value = AXValueCreate(.cfRange, &original) else {
+                    throw DriverError("cannot encode the editor selection", code: .inputUnavailable)
+                }
+                try check()
+                try self.checkReceiver()
+                return AXMessaging.setAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, value) {
+                    receipt.recordPreparation("restore original caret after focus click")
+                }
+            })
+        try await NativePointerFocusUnit.prepareEditor(
+            preservesSelection: [.insert, .paste, .key].contains(intent), access: access, check: check,
+            wait: { try await Task.sleep(for: .milliseconds(20)) })
+    }
+
+    func prepareReceiver(receipt: NativeExecutionReceipt, check: @escaping @MainActor () throws -> Void,
+                         intent: NativeKeyboardIntent.Kind?) async throws {
+        _ = try await prepare(at: .zero, receipt: receipt, check: check, keyboard: true)
+        if let intent, let element, !focused {
+            try await NativeInputActivity.$stage.withValue(.preparation) {
+                let role = AXAccess.read(element, kAXRoleAttribute).value as? String
+                let editor = (role == kAXTextFieldRole || role == kAXTextAreaRole)
+                    && AXAccess.enabled(element) != false && AXAccess.read(element, "AXEditable").value as? Bool != false
+                // Replacement owns the entire value. A physical click can position
+                // the caret anywhere before select-all, without a separate AX wait.
+                var mayClick = editor
+                if editor, intent == .replace, let at = try? editorPoint(element) {
+                    mayClick = false
+                    do {
+                        try await clickEditor(element, at: at, intent: intent, receipt: receipt, check: check)
+                        return
+                    } catch is NativePreparationUnavailable {
+                        // Some controls require an explicit focus request even after a click.
+                        try checkReceiver(requireFocus: false)
+                    }
+                }
+                try check()
+                _ = AXMessaging.setAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue,
+                                                  window: window, timeout: 0.15) {
+                    receipt.recordPreparation("focus requested control")
+                }
+                let started = ProcessInfo.processInfo.systemUptime
+                let deadline = min(RequestDiagnostics.deadline ?? .infinity, started + 0.4)
+                while !focused && ProcessInfo.processInfo.systemUptime < deadline {
+                    try check()
+                    if mayClick, ProcessInfo.processInfo.systemUptime - started >= 0.035 {
+                        mayClick = false
+                        if let at = try? editorPoint(element) {
+                            try await clickEditor(element, at: at, intent: intent, receipt: receipt, check: check)
+                            return
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(12))
+                }
+            }
+        }
+        try checkReceiver(requireFocus: intent != nil)
+    }
+
+    func perform(_ request: NativeObjectIntent, dispatch: () throws -> Void) throws {
+        guard let element else { throw DriverError("action requires a control", code: .invalidRequest) }
+        var raw: CFArray?
+        guard AXUIElementCopyActionNames(element, &raw) == .success, let actions = raw as? [String] else {
+            throw DriverError("could not read the control's actions", code: .inputUnavailable)
+        }
+        var name = request.value ?? kAXShowMenuAction
+        if request.kind == "openMenu", !actions.contains(name), actions.contains(kAXPressAction),
+           NativeMenuCommandPolicy.hasSubmenu(element) == true {
+            name = kAXPressAction
+        }
+        guard actions.contains(name) else {
+            throw DriverError("the control does not offer the requested action", code: .inputUnavailable)
+        }
+        try checkReceiver(requireFocus: false)
+        try dispatch()
+        let status = AXMessaging.performAction(element, name as CFString, window: window)
+        guard status == .success else {
+            throw DriverError("foreground action returned AX error \(status.rawValue)", code: .inputUnavailable)
+        }
+    }
+
+    enum WindowChange: String {
+        case activate = "request target application foreground"
+        case activateAX = "request target application foreground through accessibility"
+        case restore = "restore minimized target window"
+        case raise = "raise target window"
+        case select = "select target document"
+    }
+
     func prepare(at initial: CGPoint, receipt: NativeExecutionReceipt,
-                 check: @escaping @MainActor () throws -> Void) async throws -> CGPoint {
+                 check: @escaping @MainActor () throws -> Void, keyboard: Bool = false) async throws -> CGPoint {
+        try await prepareWindow(at: initial, keyboard: keyboard, check: check,
+                                onCleanupUnknown: receipt.recordCleanupUnknown) {
+            receipt.recordPreparation($0.rawValue)
+        }
+    }
+
+    /// Window preparation alone never changes the selected control or posts input.
+    func prepareWindow(at initial: CGPoint, keyboard: Bool, check: @escaping @MainActor () throws -> Void,
+                       onCleanupUnknown: @escaping @MainActor () -> Void,
+                       record: (WindowChange) -> Void) async throws -> CGPoint {
+        func location() throws -> CGPoint { keyboard ? initial : try point() }
+        func receiver(at point: CGPoint) -> Exposure { keyboard ? windowExposure() : exposure(at: point) }
         try check()
         let target = BackgroundTarget(application)
         try target.validate(input: true)
         let regularWindow = window != nil && application.activationPolicy == .regular
         var at = initial
-        var hit = exposure(at: at)
-        if !regularWindow, hit == .target { return at }
+        var hit = receiver(at: at)
+        if !keyboard, !regularWindow, hit == .target { return at }
+        var recovery: ForegroundActivation.Recovery?
+        defer { recovery?.stop() }
         if !target.isForeground {
-            _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: receipt.recordCleanupUnknown,
+            if regularWindow { recovery = .watchingPrevious(for: application) }
+            _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: onCleanupUnknown,
                                                        stage: .preparation)
-            receipt.recordPreparation("request target application foreground")
-            at = try point()
-            hit = exposure(at: at)
+            record(.activate)
+            at = try location()
+            hit = receiver(at: at)
         }
         if let window {
             // An exposed document can still spend the first mouse-down selecting itself.
@@ -81,14 +246,14 @@ import ApplicationServices
             let focused = regularWindow ? NativeForegroundWindow.focused(application.processIdentifier)?.id : nil
             if hit != .target || (focused != nil && focused != window), let original = originalWindow(window) {
                 try NativeForegroundWindow(element: original, id: window).restoreIfMinimized(
-                    check: check, onPreparation: receipt.recordPreparation)
+                    check: check, onPreparation: { _ in record(.restore) })
                 let siblingIsKey = focused != nil && focused != window
                 let select = siblingIsKey && AXAccess.read(original, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
                 if hit != .target || select {
                     try check()
                     NativeInputActivity.$stage.withValue(.preparation) {
                         _ = AXMessaging.performAction(original, kAXRaiseAction as CFString, window: window, timeout: 0.15) {
-                            receipt.recordPreparation("raise target window")
+                            record(.raise)
                         }
                     }
                     if select, NativeForegroundWindow.focused(application.processIdentifier)?.id != window,
@@ -97,26 +262,40 @@ import ApplicationServices
                         NativeInputActivity.$stage.withValue(.preparation) {
                             _ = AXMessaging.setAttributeValue(original, kAXMainAttribute as CFString, kCFBooleanTrue,
                                                               window: window, timeout: 0.15) {
-                                receipt.recordPreparation("select target document")
+                                record(.select)
                             }
                         }
                     }
-                    at = try point()
-                    hit = exposure(at: at)
+                    at = try location()
+                    hit = receiver(at: at)
                 }
             }
         }
-        let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.9)
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = min(RequestDiagnostics.deadline ?? .infinity, started + 0.9)
+        lazy var applicationAX = AXUIElementCreateApplication(application.processIdentifier)
         while true {
             try check()
             let foreground = target.isForeground
-            if hit == .target, foreground || !regularWindow { return at }
+            if hit == .target, foreground || (!keyboard && !regularWindow) { return at }
             if ProcessInfo.processInfo.systemUptime >= deadline {
-                throw DriverError(hit.failure, code: .inputUnavailable)
+                throw DriverError(keyboard ? "the original window did not acquire keyboard focus" : hit.failure,
+                                  code: .inputUnavailable)
             }
-            try await Task.sleep(for: .milliseconds(12))
-            at = try point()
-            hit = exposure(at: at)
+            if try recovery?.prepareForeground(
+                started: started, deadline: deadline, application: applicationAX, window: window,
+                validate: {
+                    try check()
+                    try target.validate(input: true)
+                    _ = try location()
+                    try check()
+                }, record: {
+                    record(.activateAX)
+                }) != true {
+                try await Task.sleep(for: .milliseconds(12))
+            }
+            at = try location()
+            hit = receiver(at: at)
         }
     }
 

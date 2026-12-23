@@ -17,9 +17,21 @@
 - executions 保存真实 `{path_id, status, dispatched, verdict, latency_s, error, output}`，未知效果不得直接按未执行重放。异常丢失完整结果时 dispatched 为 null。
 - subtasks 保存每个子任务的 index、task、decision、selection、candidates、subtasks、reason；计划存在不代表已全部执行。
 
+SDK 路线的 `executions[i].dispatched` 指脚本是否已发往执行进程。已发送为 `true`，确认未发为 `false`，连接中断且缺少派发证据时为 `null`。是否向应用派发了业务输入要看脚本内的动作回执。子任务中有任一已发，`outcome.dispatched` 即为 `true`。其余情况下，存在未知或因异常丢失结果则为 `null`，明确全部未发或仅选路时为 `false`。
+
+Python 的 `RouteExecution.dispatched` 类型为 `bool | None`。原先用 `not execution.dispatched` 判断未发送的调用者应改用 `execution.dispatched is False`。遇到 `None` 时先核实原目标状态与中断记录，避免重复派发。
+
 `ToolOutput.data.content` 是 route 的紧凑 JSON 序列化，`data.route` 是同一结构化对象。journal 的 result 为 `{success, route, diagnostics, error}`，不再另存重复的 content；CLI debug 直接显示 route。`ToolOutput.success` 是路由工具返回状态，不能用于代替 `outcome.success`。
 
-diagnostics 按候选 id 和子任务 index 保存 score/breakdown。这些数值来自先验与历史样本，用于候选排序和诊断；本次任务的实际结果由 outcome 表达。排名、执行器、验证器和权限算法不变；旧 `render_plan` 文本协议删除，不保留双轨输出。
+diagnostics 按候选 id 和子任务 index 保存 score/breakdown。这些数值来自先验与历史样本，用于候选排序和诊断。本次任务的实际结果由 outcome 表达。统计文件不可用时记录告警，单次结果和取消仍照常返回。加载历史时逐行处理，损坏的样本不会算作成功或失败。
+
+**参考客户端如何核实 SDK 脚本。** 验证器读取这次 MCP 实际交付的全部文本块与对应回执。客户端给模型的建议和上次中断的恢复提示另行展示。先验收再节选，否则第 4,096 个字符可能被正则表达式当成正文结尾，末尾的凭证也可能丢失。这里的完整文本限于服务器实际交付的部分，不含仍待续取的内容。
+
+脚本已派发输入、随后读取或清理失败时，早先回执继续有效。即使部分输出匹配验证条件，也保留未确认状态，先核对受影响的对象。明确未发送的当前脚本和恢复出的旧脚本单独记账。用户已停止操作时，不再自动跟读或执行后续任务。
+
+交给模型的单次执行 `output` 最多 2,000 字符。超限时，节选会给出缩短提示及可用的末尾 8 条动作摘要，沿用原编号，保留清理未知的标记。输入已经派发但结果不确定时，先读原目标的当前状态。见[路由与实际 MCP 证据回归](../../tests/unit_tests/agent/test_route_mcp_evidence.py)。
+
+验证器收到无效的正则表达式或超出解析能力的嵌套内容时，执行号和动作回执仍保留。此时校验结果未知。字段确实不匹配时，摘要说明字段和期望值，实际内容留在原证据中。验证失败不能据此认定输入未发生。
 
 | 场景 | next.action | next.tool |
 | --- | --- | --- |
@@ -27,7 +39,7 @@ diagnostics 按候选 id 和子任务 index 保存 score/breakdown。这些数�
 | 已知失败或派发前参数错误 | replan | route_task |
 | 效果/验证未知或路由异常 | observe | computer_use |
 | 未执行的 GUI fallback | continue | computer_use |
-| 正常拒绝 | ask_user | null |
+| 正常拒绝、用户已停止本次操作或恢复记录中有未处理的用户停止 | ask_user | null |
 | 路由关闭 | configure_routing | null |
 
 GUI fallback 示例：

@@ -38,6 +38,10 @@ namespace ComputerUse.Windows
             string kind = Wire.Str(query, "kind");
             switch (kind)
             {
+            case "windowCatalogue":
+                Wire.Keys(query, "kind,appName");
+                Wire.Str(query, "appName");
+                break;
             case "applications":
                 Wire.Keys(query, "kind", "windowTitle,launchSelector,installation,windowSummary");
                 if (query.Count > 2)
@@ -52,8 +56,10 @@ namespace ComputerUse.Windows
                     Wire.Str(query, "installation");
                 break;
             case "surfaces":
-                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow");
+                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow,settleVisualInput");
                 Wire.Str(query, "application");
+                if (query.ContainsKey("settleVisualInput"))
+                    Wire.Bool(query, "settleVisualInput");
                 if (query.ContainsKey("includeAccessibility"))
                     Wire.Bool(query, "includeAccessibility");
                 if (query.ContainsKey("rootWindow"))
@@ -61,7 +67,9 @@ namespace ComputerUse.Windows
                 break;
             case "nodes":
                 Wire.Keys(query, "kind,fields,maxNodes,maxDepth",
-                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,poolReadMetadata,poolProperties");
+                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,poolReadMetadata,poolProperties,observationBase");
+                if (query.ContainsKey("observationBase"))
+                    Wire.Num(query, "observationBase", 0, 9007199254740991L, true);
                 if (query.ContainsKey("strictWindow"))
                     Wire.Bool(query, "strictWindow");
                 if (query.ContainsKey("poolReadMetadata"))
@@ -109,7 +117,10 @@ namespace ComputerUse.Windows
                 Wire.Num(query, "limit", 1, 2000, true);
                 break;
             case "inputContext":
-                Wire.Keys(query, "kind,within", "currentReceiver");
+                Wire.Keys(query, "kind,within", "currentReceiver,minimum");
+                if (query.ContainsKey("minimum") &&
+                    (!Wire.Bool(query, "minimum") || query.ContainsKey("currentReceiver")))
+                    throw new Failure("invalid_request", "invalid original-address inspection");
                 var within = Wire.Array(query["within"]);
                 if (within.Length > 16 || within.Any(x => !(x is string) || String.IsNullOrWhiteSpace((string)x)) ||
                     within.Distinct().Count() != within.Length)

@@ -2,7 +2,7 @@
 
 //! Evidence used to advertise UIA and AT-SPI input routes.
 
-use super::{field, Capabilities, Field, Support, Value};
+use super::{disputed, field, Capabilities, Field, Support, Value};
 use crate::facts::provider::reference_scope;
 
 fn role(platform: &str, raw: Field<'_>) -> Option<String> {
@@ -49,6 +49,26 @@ fn role(platform: &str, raw: Field<'_>) -> Option<String> {
     })
 }
 
+fn interfaces(items: Field<'_>) -> &[Value] {
+    match items {
+        Field::Value(value) => crate::facts::provider::operation_interfaces(value),
+        _ => &[],
+    }
+}
+
+// Some editable document regions are UIA Groups. Preserve the exact
+// peer only when its own text range declares that it can be edited.
+// This conveys neither a replacement contract nor a way to place a caret.
+fn editable_group(values: &Value, states: &Value) -> bool {
+    let get = |name| field(values, states, name);
+    matches!(get("ControlType"), Field::Value(value)
+        if matches!(value.as_str(), Some("ControlType.Group" | "Group")))
+        && get("IsKeyboardFocusable").flag() == Some(true)
+        && get("Text.IsReadOnly").flag() == Some(false)
+        && get("Value.IsReadOnly").flag() != Some(true)
+        && interfaces(get("SupportedPatterns")).iter().any(|item| item.as_str() == Some("TextPatternIdentifiers.Pattern"))
+}
+
 pub(super) fn input_container(platform: &str, node: &Value) -> Option<bool> {
     let values = node.get("values")?;
     let states = node.get("fieldStatus")?;
@@ -56,11 +76,13 @@ pub(super) fn input_container(platform: &str, node: &Value) -> Option<bool> {
     let raw = field(values, states, name);
     Some(matches!(&raw, Field::Value(Value::Text(_)))
         && matches!(role(platform, raw).as_deref(), Some("window" | "group" | "unknown"))
+        && !(platform == "windows" && editable_group(values, states))
         && !(platform == "linux" && field(values, states, "editable").flag() == Some(true)))
 }
 
 fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
-    if actions.get("state").and_then(Value::as_str) != Some("complete") {
+    let state = actions.get("state").and_then(Value::as_str);
+    if state != Some("complete") && !(platform == "windows" && state == Some("partial")) {
         return false;
     }
     let rows = actions.get("items").and_then(Value::as_seq).unwrap_or_default();
@@ -75,7 +97,7 @@ fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
             Some("menuButton") => &["Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select", "ExpandCollapse.Expand"],
             _ => &["Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select"],
         };
-        return names.iter().map(|name| count(name)).find(|count| *count > 0) == Some(1);
+        return names.iter().any(|name| count(name) > 0);
     }
     match role {
         Some("button" | "menuButton" | "menuItem" | "link" | "tab") => {
@@ -89,7 +111,9 @@ fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
     }
 }
 
-pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], scope: Option<&str>) -> Option<Capabilities> {
+pub(super) fn capabilities(
+    platform: &str, node: &Value, features: &[String], scope: Option<&str>, conflicts: &[Value],
+) -> Option<Capabilities> {
     use Support::{Available, Unavailable, Unknown};
 
     let values = node.get("values")?;
@@ -109,46 +133,50 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
     let outside = windows && states.get("UIA.ReferenceScopeEvidence").is_none()
         && values.get("UIA.ReferenceScopeEvidence").is_some_and(|scope|
             reference_scope(scope) && scope.get("input").and_then(Value::as_str) == Some("observationOnly"));
-    if scope == Some("applicationContent") || enabled == Some(false) || outside {
+    if scope == Some("applicationContent") || outside {
         return Some(Capabilities::all(Unavailable));
+    }
+    if enabled == Some(false) && !disputed(conflicts, "states.enabled") {
+        let status = if windows { Unknown } else { Unavailable };
+        return Some(Capabilities::all(status));
     }
     let role_field = if windows { "ControlType" } else { "role" };
     let name = role(platform, get(role_field));
     let role = name.as_deref();
-    let editable = if windows { None } else { get("editable").flag() };
-    let focusable = get(if windows { "IsKeyboardFocusable" } else { "focusable" }).flag() == Some(true);
-    let read_only = get(if windows { "Value.IsReadOnly" } else { "readOnly" }).flag();
-    let items = get(if windows { "SupportedPatterns" } else { "interfaces" });
-    let interfaces = match items {
-        Field::Value(value) => value.as_seq().filter(|items| items.len() <= 64 &&
-            items.iter().all(|item| item.as_str().is_some_and(|item| !item.is_empty()))).unwrap_or_default(),
-        _ => &[],
-    };
-    let uses = |item| interfaces.iter().any(|value| value.as_str() == Some(item));
+    let editable = if windows || disputed(conflicts, "states.editable") { None } else { get("editable").flag() };
+    let focusable = !disputed(conflicts, "states.focusable")
+        && get(if windows { "IsKeyboardFocusable" } else { "focusable" }).flag() == Some(true);
+    let read_only = if disputed(conflicts, "control_value.read_only") { None }
+        else { get(if windows { "Value.IsReadOnly" } else { "readOnly" }).flag() };
+    let interfaces = interfaces(get(if windows { "SupportedPatterns" } else { "interfaces" }));
+    let uses = |item| !disputed(conflicts, item) && interfaces.iter().any(|value| value.as_str() == Some(item));
     let editor = matches!(role, Some("textField" | "textArea" | "document" | "webArea" | "incrementor" | "comboBox" | "unknown"));
     let mut result = Capabilities::all(Unknown);
     if has("nativeActionIntents") && click(platform, role, node.get("actions")?) {
         result.click = Available;
     }
     if windows {
-        let text_read_only = get("Text.IsReadOnly").flag();
+        let text_read_only = if disputed(conflicts, "text.read_only") { None } else { get("Text.IsReadOnly").flag() };
         let can_focus = has("nativeKeyboardIntents") && focusable;
         let editing = editor && read_only != Some(true) && text_read_only != Some(true)
             && (uses("ValuePatternIdentifiers.Pattern") && read_only == Some(false)
                 || uses("TextPatternIdentifiers.Pattern") && text_read_only == Some(false));
         if can_focus { result.focus = Available; }
-        if has("nativeTextInput") && focusable && editing {
+        let group = editable_group(values, states) && text_read_only == Some(false)
+            && uses("TextPatternIdentifiers.Pattern");
+        if has("nativeTextInput") && focusable && (editing || group) {
             result.type_text = Available;
             let selection = get("Text.SupportedTextSelection");
-            if uses("TextPatternIdentifiers.Pattern") && matches!(selection, Field::Value(value)
-                if matches!(value.as_str(), Some("Single" | "Multiple"))) {
+            if (!group || has("nativeTextReplacement")) && uses("TextPatternIdentifiers.Pattern")
+                && matches!(selection, Field::Value(value) if matches!(value.as_str(), Some("Single" | "Multiple"))) {
                 result.replace_text = Available;
             }
         }
-        if text_read_only == Some(true) { result.type_text = Unavailable; }
+        let restricted = if has("nativeTextInput") { Unknown } else { Unavailable };
+        if text_read_only == Some(true) { result.type_text = restricted; }
         if read_only == Some(true) {
-            result.type_text = Unavailable;
-            result.replace_text = Unavailable;
+            result.type_text = restricted;
+            result.replace_text = restricted;
         } else if read_only == Some(false) && uses("ValuePatternIdentifiers.Pattern") && has("nativeTextReplacement") {
             result.replace_text = Available;
         }
@@ -162,6 +190,7 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
         let keyboard = has("nativeKeyboardIntents") && component;
         let raw = values.get(role_field).and_then(Value::as_str);
         let editing = editor && editable == Some(true) && read_only != Some(true) && raw != Some("password text")
+            && !(read_only.is_none() && values.get("readOnly").is_some())
             && (uses("EditableText") || component && (uses("Text")
                 || matches!(role, Some("textField" | "textArea" | "webArea" | "document" | "incrementor"))));
         if editing {

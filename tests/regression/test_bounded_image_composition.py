@@ -5,6 +5,8 @@
 
 import asyncio
 import base64
+import json
+import math
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
@@ -22,7 +24,7 @@ from computer_use.native.contracts import Binding
 from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.interface_images import signature
-from computer_use.session.interfaces import InstanceState, WindowIdentity
+from computer_use.session.interfaces import ApplicationReferences, InstanceState, WindowIdentity
 from computer_use.session.operations import OperationBudget
 from computer_use.session.windows import WindowReferences
 from computer_use.visual.index import build_visual_index
@@ -40,9 +42,11 @@ def member(window, parent=None):
     )
 
 
-def captured_part(window, *, x=0, on_screen=None, visual=None, color="white"):
+def captured_part(window, *, x=0, on_screen=None, visual=None, color="white", stripe=None):
     buffer = BytesIO()
     with Image.new("RGBA", (100, 80), color) as image:
+        if stripe is not None:
+            image.paste((255, 255, 255, 9), stripe)
         image.save(buffer, format="PNG")
     target = Binding("session", "application", window, "surface-" + window, capture="capture-" + window)
     png = decode_capture(
@@ -84,7 +88,7 @@ def fixture(*, fixed=False):
     controller = Record(
         transport=Record(session="session"),
         port=Record(capture_references=frozenset()),
-        interfaces=SimpleNamespace(windows=WindowReferences()),
+        interfaces=SimpleNamespace(windows=WindowReferences(), references=ApplicationReferences()),
         adapters=SimpleNamespace(register_image=register_image, image_delivery_epoch=image_delivery_epoch),
     )
     return ui, controller, InterfaceImagePipeline(controller)
@@ -116,6 +120,38 @@ def test_composite_ocr_keeps_only_text_visible_at_its_original_receiver(overlay,
         piece, point = canvas.hit(item.center)
         actual.append((item.label, piece.window, point))
     assert actual == expected
+
+
+@pytest.mark.parametrize(("scale", "offset", "x", "width", "stripe", "pixel"), [
+    (1.02, 40, 38, 24, (50, 5, 56, 13), 51),
+    (1, 40, math.nextafter(23, 0) - 20, 40, (17, 5, 23, 13), 22),
+    (1.14, 0, 19, 62, (50, 5, 56, 13), 57),
+    (1.14, 0, math.nextafter(50, 0) - 31, 62, (44, 5, 50, 13), 56),
+])
+def test_composite_ocr_center_uses_the_projected_source_pixel(scale, offset, x, width, stripe, pixel):
+    ui, _, pipeline = fixture()
+    visual = recognized(("Apply", x))
+    visual["lines"][0]["rect"]["width"] = width
+    child = captured_part("child", visual=visual, color=(0, 0, 0, 0), stripe=stripe)
+    child.image.coordinates["toNative"] = (scale, 0, 0, 1, offset, 0)
+    canvas, _ = pipeline.run(ui, [captured_part("root"), child])
+    item, = build_visual_index(canvas.png).elements
+    assert canvas.hit(item.center)[0].image.target == child.image.target
+    assert int(item.center[0]) == offset + pixel
+
+
+def test_composite_ocr_center_near_the_right_edge_keeps_the_full_image():
+    ui, _, pipeline = fixture()
+    # Accepted at the source, within the coordinate tolerance of the right edge.
+    visual = recognized(("Apply", 56.14034999999999))
+    visual["lines"][0]["rect"]["width"] = 43.859650877193005
+    child = captured_part("child", visual=visual)
+    child.image.coordinates["toNative"] = (1.14, 0, 0, 1, 1, 0)
+    canvas, _ = pipeline.run(ui, [captured_part("root"), child])
+    assert len(canvas.pieces) == 2
+    item, = build_visual_index(canvas.png).elements
+    assert int(item.center[0]) == 90
+    assert item.rect[0] + item.rect[2] <= 115
 
 
 def test_composite_ocr_uses_final_pixel_scale_and_logical_window_layout():
@@ -439,3 +475,94 @@ def test_shared_physical_source_uses_host_pixels_without_fabricating_a_gap():
     assert len(canvas.pieces) == 1
     view = canvas.for_window("child")
     assert view is not None and view.hit((20, 30))[0].image is root.image
+
+
+def test_composite_ocr_keeps_measured_confidence_and_explicitly_partial_coverage():
+    ui, _, pipeline = fixture()
+    identified = recognized(("Badge", 4))
+    identified["lines"][0]["confidence"] = 0.33
+    child = captured_part("child", x=110, visual=identified)
+    canvas, _ = pipeline.run(ui, [captured_part("root"), child])
+    index = build_visual_index(canvas.png)
+    assert index.truncated
+    (item,) = index.elements
+    assert item.confidence == 0.33
+    assert item.frame_id == capture_metadata(canvas.png)["id"]
+    assert canvas.hit(item.center)[0].image.target == child.image.target
+
+
+@pytest.mark.parametrize("include_child", [False, True])
+def test_unavailable_auto_ocr_preserves_native_reason_in_details_and_image_caption(include_child):
+    from functools import partial
+
+    from computer_use.client.computer import App
+    from computer_use.interaction.read.views.publication import publish
+    from computer_use.session.capture_options import visual_text_scope
+
+    ui, controller, pipeline = fixture()
+    failed = dict(recognized(), status="unavailable", reason="recognition exceeded 800 ms")
+    members = [captured_part("root", visual=failed)]
+    if include_child:
+        members.append(captured_part("child", x=110))
+    canvas, notes = pipeline.run(ui, members)
+    app = object.__new__(App)
+    prepare = partial(app._visual_observation, visual="auto", supported=True, per_window=True, window=0)
+    events = []
+    with visual_text_scope(None, prepare=prepare):
+        observed = publish(
+            controller, None, DisplayDocument.join(notes), canvas.png, view="both", on_observation=events.append
+        )
+
+    assert events[0]["state"] is observed
+    assert observed.visual is None
+    assert observed.screenshot is canvas.png
+    assert "Visual elements" not in observed.text
+    details = observed.read_details(length=16384).text
+    metadata = json.loads(details.partition("Captured image metadata: ")[2].splitlines()[0])
+    visual = metadata["canvas"]["visualText"]
+    assert visual["status"] == "unavailable"
+    assert visual["reason"] == failed["reason"]
+    assert image_label(observed.screenshot).count(failed["reason"]) == 1
+
+
+def test_composite_ocr_budget_never_exports_the_private_tail_in_captured_details():
+    from contextvars import copy_context
+
+    from computer_use.interaction.read.presentation.headers import captured_metadata
+    from computer_use.session.capture_options import visual_overflow, visual_text_scope
+
+    ui, _, pipeline = fixture()
+    root = captured_part("root", visual=recognized(*[("Sheet", 2)] * 64))
+    peer = captured_part("child", x=110, visual=recognized(("Apply", 4)))
+    with pytest.raises(asyncio.CancelledError), visual_text_scope(True, prepare=lambda state: state):
+        canvas, notes = pipeline.run(ui, [root, peer])
+        header = next(note.values[0] for note in notes if note.kind == "image_header")
+        assert len(capture_metadata(canvas.png)["visualText"]["lines"]) == 64
+        assert captured_metadata(header).count("Apply") == 1
+        inherited = copy_context()
+        assert len(visual_overflow(canvas.png)) == 1
+        assert not visual_overflow(bytes(canvas.png))
+        raise asyncio.CancelledError
+    assert not visual_overflow(canvas.png)
+    assert not inherited.run(visual_overflow, canvas.png)
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize(("size", "start", "edge", "before"), [(206, 264, 103, False), (224, 180, 63, True)])
+@pytest.mark.parametrize(("overlap", "alpha", "visible"), [(0, 255, True), (0.00001, 255, False), (1, 0, True)])
+def test_projected_ocr_occlusion_uses_both_source_edges(vertical, size, start, edge, before, overlap, alpha, visible):
+    from computer_use.interaction.read.acquisition.images.composite.visual_text import CanvasText
+
+    visual = recognized(("Apply", 0))
+    x = start - overlap if before else start + overlap
+    visual["lines"][0]["rect"] = {"x": 10 if vertical else x, "y": x if vertical else 10, "width": 56, "height": 56}
+    canvas = CanvasText()
+    with Image.new("RGBA", (size, size), "white") as pixels:
+        canvas.draw(
+            SimpleNamespace(box=(0, 0, size, size), scope_confirmed=True),
+            {"width": 640, "height": 640, "visualText": visual}, pixels,
+        )
+    left, width = (0, edge) if before else (edge, size - edge)
+    box = (0, left, size, width) if vertical else (left, 0, width, size)
+    with Image.new("RGBA", box[2:], (0, 0, 0, alpha)) as overlay:
+        canvas.draw(SimpleNamespace(box=box, scope_confirmed=True), {}, overlay)
+    assert bool(canvas.metadata()["visualText"]["lines"]) is visible

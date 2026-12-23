@@ -57,13 +57,19 @@ import ApplicationServices
             let point = contentPoint.map {
                 CGPoint(x: $0.x + mapping.frame.minX - window.frame.minX, y: $0.y + mapping.frame.minY - window.frame.minY)
             }
+            if case .noKeyWindow = previousKeyWindow {
+                guard let point, !target.isForeground else { return nil }
+                return try NativeKeyboardTitleActivation.keylessPoint(element: element, window: mapping, contentPoint: point)
+            }
             return try NativeKeyboardTitleActivation.point(
                 element: element, window: mapping, coveringWindow: previousKeyWindow?.id, contentPoint: point)
         }
         func reportedKeyWindow() throws -> CGWindowID? {
-            if case .pointerWindow = previousKeyWindow {
+            switch previousKeyWindow {
+            case .pointerWindow, .noKeyWindow:
                 return NativeKeyboardTitleActivation.reportedPointerWindow(
                     AXUIElementCreateApplication(window.pid), original: element, mapping: window)
+            default: break
             }
             let state = try NativeReceiverSnapshot.read(application: target.application, window: element)
             let local = state.localKeyWindowID(pid: window.pid)
@@ -128,11 +134,19 @@ import ApplicationServices
                     canRelease: { NativeProcessIdentity.read(current.pid) == process }, skipped: onCleanupUnknown,
                     onDispatch: {
                         onNonRepeatablePreparation(detail)
-                        onNativePreparation(.init(kind: .passiveTitle, phase: .willSend, detail: detail, window: current.id))
+                        // A warm sibling switch posts no activation. The title
+                        // itself can trigger one, before the content down.
+                        let effect = NativePreparationEffect(
+                            kind: .passiveTitle, phase: .willSend, detail: detail, window: current.id)
+                        NativeForegroundRestorationScope.current?.record(effect)
+                        onNativePreparation(effect)
                     }, onPosted: {})
             }
             if try await NativeForegroundRestorationScope.current?.finish() == true {
-                return .foregroundRestored
+                // A pointer must re-hit the original row. A keyboard route
+                // can continue if the same window is still the local key
+                // window, subject to its normal receiver checks below.
+                guard contentPoint == nil, try reportedKeyWindow() == current.id else { return .foregroundRestored }
             }
             try check()
             if let previousKeyWindow {
@@ -144,6 +158,7 @@ import ApplicationServices
                     if let observed, observed != previousKeyWindow.id { break }
                     if attempt < 3 { try await Task.sleep(for: .milliseconds(15)) }
                 }
+                if !confirmed, case .noKeyWindow = previousKeyWindow { return .unavailable }
                 guard confirmed else {
                     throw NativePreparationUnavailable(description: "the selected title press did not confirm the new key window")
                 }
@@ -161,7 +176,7 @@ import ApplicationServices
         beforeAction: @escaping @MainActor () throws -> Void = {},
         onNativePreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
         observeOutcome: Bool = false, preparesApplicationActivity: Bool = true, preparesWindowCommand: Bool = false,
-        coldCommand: NativeChromiumColdCommand? = nil
+        coldCommand: NativeChromiumColdCommand? = nil, planUsingApplicationState: Bool = false
     ) async throws -> NativeFocusOutcome {
         let request = NativeFocusRequest(
             target: target, window: window, element: nativeWindow, needsKeyWindow: needsKeyWindow, check: beforeAction,
@@ -191,7 +206,8 @@ import ApplicationServices
                 settle: { _ in try await Task.sleep(for: .milliseconds(30)) }, confirm: ConfirmFocusPreparationPass.run,
                 prepareColdCommand: { try await coldCommand?.prepare($0) ?? false },
                 restoreCommandResponder: NativeChromiumDocumentFocus.restoreCommandResponder,
-                finishPreparation: { _ in try await NativeForegroundRestorationScope.current?.finish() ?? false })
+                finishPreparation: { _ in try await NativeForegroundRestorationScope.current?.finish() ?? false },
+                sampleAfterApplicationContext: planUsingApplicationState ? SampleFocusStatePass.applicationState : nil)
           )
         }
     }
@@ -204,8 +220,23 @@ import ApplicationServices
         try stages.begin(request)
         let preparedDocument = try await request.preparesWindowCommand && request.preparesApplicationActivity
             ? stages.prepareColdCommand(request) : false
-        if request.preparesApplicationActivity && !preparedDocument { try await stages.applicationContext(request) }
-        let state = try stages.sample(request)
+        var postedActivity = false
+        if request.preparesApplicationActivity && !preparedDocument {
+            var activity = request
+            activity.onNativePreparation = { event in
+                if event.kind == .focusNotification, event.phase == .returned { postedActivity = true }
+                request.onNativePreparation(event)
+            }
+            try await stages.applicationContext(activity)
+        }
+        // The optional context checked this window on exit. The planning read
+        // needs the application only. Notifications, selection, any later
+        // post-restoration sample and confirmation keep the live window check.
+        let state: NativeFocusSnapshot
+        if request.preparesApplicationActivity, !request.preparesWindowCommand,
+            let sample = stages.sampleAfterApplicationContext
+        { state = try sample(request) }
+        else { state = try stages.sample(request) }
         if !preparedDocument {
             let plan = PlanFocusPreparationPass.run(state, window: request.window.id, needsKeyWindow: request.needsKeyWindow)
             if plan.notify { try stages.notify(request) }
@@ -221,10 +252,10 @@ import ApplicationServices
         // deactivation may change the key/main receiver and invalidate receipts.
         let restored = try await stages.finishPreparation(request)
         var restoredState = restored ? try stages.sample(request) : nil
-        if request.preparesApplicationActivity, let state = restoredState, !state.foreground && state.reportedActive == false {
-            // Returning the user's foreground can deactivate the target after
-            // selection. Reestablish local activity once, then use fresh facts:
-            // its notification may itself change the app's key window.
+        if request.preparesApplicationActivity, !postedActivity, let state = restoredState,
+            !state.foreground && state.reportedActive == false {
+            // A selection alone may still need application activity. Repeating
+            // an activation just returned to the user can steal focus again.
             try await stages.applicationContext(request)
             restoredState = try stages.sample(request)
         }

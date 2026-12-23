@@ -59,6 +59,18 @@ class ReadPlan:
     profile: SurfaceReadProfile
     scope_managed: bool = False
     include_menus: bool = True
+    feedback_window: Binding | None = None
+    feedback_child: Binding | None = None
+
+
+@dataclass(frozen=True)
+class AttachedTree:
+    """A scheduled child read held until the shared directory recheck."""
+
+    target: Binding
+    tree: ReadSnapshot | None
+    gaps: tuple[ObservationGap, ...]
+    directory: DirectoryFacts
 
 
 @dataclass(frozen=True)
@@ -82,6 +94,7 @@ class Components:
     overview: WindowOverview | None = None
     gaps: tuple[ObservationGap, ...] = ()
     image_precedes_tree: bool = False
+    attached_tree: AttachedTree | None = None
 
 
 @dataclass(frozen=True)

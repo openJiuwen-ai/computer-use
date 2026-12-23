@@ -30,6 +30,37 @@ final class AddressedPointerTests: XCTestCase {
             exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
     }
 
+    @MainActor func testHeldDragUsesOneForegroundSampleOnlyForImageRecipientResolution() throws {
+        let window: CGWindowID = 36
+        let leaf = AXUIElementCreateApplication(21)
+        let local = NativeInputWindowHit(windowServer: .failed(1), accessibility: .window(window),
+                                         accessibilityElement: leaf)
+        let other = NativeInputWindowHit(windowServer: .window(37), accessibility: nil)
+        var reads = 0, frontReads = 0
+        func resolve(_ element: AXUIElement? = nil, foreground: pid_t? = 20) -> NativeInputWindowHit? {
+            NativeAppDragUnit.foregroundHit(application: 20, window: window, element: element, front: {
+                frontReads += 1
+                return foreground
+            }) {
+                reads += 1
+                return reads == 1 ? local : other
+            }
+        }
+        XCTAssertNil(resolve(leaf))
+        XCTAssertEqual(frontReads, 0)
+        XCTAssertNil(resolve(foreground: 31))
+        XCTAssertNil(resolve(foreground: nil))
+        XCTAssertEqual(reads, 0)
+        reads = 0
+        let first = try XCTUnwrap(resolve())
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(first.windowID, window)
+        XCTAssertTrue(first.accessibilityElement.map { CFEqual($0, leaf) } == true)
+        // A later check must see the new window at this same point.
+        XCTAssertNil(resolve())
+        XCTAssertEqual(reads, 2)
+    }
+
     @MainActor func testOptionalDragActivityKeepsUnrelatedWindowsOutsideItsScope() {
         let hostFrame = CGRect(x: -420, y: 30, width: 400, height: 240)
         let host = WindowGeometry.WindowMapping(
@@ -277,6 +308,53 @@ final class AddressedPointerTests: XCTestCase {
             XCTAssertEqual(e.getIntegerValueField(.mouseEventButtonNumber), 1)
             XCTAssertEqual(e.getIntegerValueField(.mouseEventSubtype), 3)
             XCTAssertTrue(e.flags.isEmpty)
+        }
+    }
+
+    @MainActor func testOnlyQualifiedLocalButtonsUseTheCoveredPressSequence() throws {
+        func qualifies(_ hit: NativeAddressedPointerReceiver.Qualification? = .exactLocalElementPoint,
+                       role: String = kAXButtonRole, action: String? = kAXPressAction, enabled: Bool? = true,
+                       foreground: Bool = false) -> Bool {
+            let facts = NativeElementControl.ActionFacts(
+                role: role, actions: action.map { [.init(name: $0, description: nil)] },
+                enabled: enabled, applicationMenuContext: false, foreground: foreground)
+            return SampleNativeClickOffersPass.backgroundButtonPress(hit, facts)
+        }
+        XCTAssertTrue(qualifies())
+        XCTAssertTrue(qualifies(role: kAXCheckBoxRole))
+        XCTAssertFalse(qualifies(role: kAXCheckBoxRole, action: kAXShowMenuAction))
+        XCTAssertFalse(qualifies(role: kAXCheckBoxRole, foreground: true))
+        XCTAssertFalse(qualifies(.originalElementPoint, role: kAXCheckBoxRole))
+        XCTAssertFalse(qualifies(nil))
+        XCTAssertFalse(qualifies(.rendererButtonPoint, role: kAXCheckBoxRole))
+        XCTAssertFalse(qualifies(.exposedButtonPoint))
+        XCTAssertFalse(qualifies(role: kAXStaticTextRole))
+        XCTAssertFalse(qualifies(role: kAXTextFieldRole))
+        XCTAssertFalse(qualifies(action: nil))
+        XCTAssertFalse(qualifies(enabled: nil))
+        XCTAssertFalse(qualifies(enabled: false))
+        XCTAssertFalse(qualifies(foreground: true))
+
+        func numbers(_ button: Bool, image: Bool = false, count: Int = 1) throws -> [Int64] {
+            let point = CGPoint(x: 24, y: 36)
+            var options: [String: Any] = ["count": count]
+            if image { options["x"] = point.x; options["y"] = point.y }
+            let request = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: options,
+                                                  foreground: false, element: !image)
+            let sequence = try NativePointerEvents(
+                request: request, from: point, to: nil, viewport: CGSize(width: 100, height: 80),
+                source: Input.source(), windowID: 827, backgroundButtonPress: button)
+            return sequence.items.flatMap { [$0.event, $0.release].compactMap { $0?.getIntegerValueField(.mouseEventNumber) } }
+        }
+        XCTAssertEqual(try numbers(qualifies()), [-1, -1, -1])
+        XCTAssertEqual(try numbers(false), [0, 0, 0])
+        XCTAssertEqual(try numbers(true, image: true), [0, 0, 0])
+        XCTAssertEqual(try numbers(true, count: 2), [0, 0, 0, 0, 0])
+        try NativeInputActivity.$stage.withValue(.preparation) {
+            XCTAssertEqual(try numbers(true), [0, 0, 0])
+        }
+        try NativeInputAuthorization.$globalInputRequested.withValue(true) {
+            XCTAssertEqual(try numbers(true), [0, 0, 0])
         }
     }
 
@@ -1034,6 +1112,200 @@ final class AddressedPointerTests: XCTestCase {
         ] }
     }
 
+    @MainActor func testOnlyOriginalMovedDragElementsCanRefreshOnceBeforePress() throws {
+        let window = AXUIElementCreateApplication(101)
+        let grip = AXUIElementCreateApplication(102), dock = AXUIElementCreateApplication(103)
+        let changed = DriverError("moved", code: .inputUnavailable)
+        let blocked = DriverError("sheet", code: .blockedByModal)
+        func endpoint(
+            _ node: AXUIElement, _ x: CGFloat, id: CGWindowID = 827, owner: pid_t = 101,
+            offset: CGFloat = 0, issue: Error? = nil
+        ) -> NativeAddressedDrag.Endpoint {
+            let mapping = WindowGeometry.WindowMapping(id: id, pid: owner,
+                frame: CGRect(x: offset, y: 0, width: 640, height: 480), title: nil, width: 640, height: 480)
+            let element = NativeElementPointerUnit(application: .current, window: window, element: node)
+            return .init(point: CGPoint(x: x, y: 240), mapping: mapping, unit: element,
+                         bounds: CGRect(x: x - 8, y: 232, width: 16, height: 16), recheck: {
+                             if let issue { throw issue }
+                         })
+        }
+        let start = endpoint(grip, 120), end = endpoint(dock, 440)
+        let moved = endpoint(grip, 120, issue: changed)
+        for (from, to, canRefresh) in [
+            (start, end, true), (moved, end, false), (endpoint(grip, 120, issue: blocked), end, true),
+        ] {
+            do {
+                let result = try NativeAddressedDrag.positioned(from: from, to: to, canRefresh: canRefresh) {
+                    XCTFail("unexpected second sample")
+                    return (start, end)
+                }
+                XCTAssertNil(result)
+                XCTAssertTrue(canRefresh)
+            } catch let error as DriverError {
+                XCTAssertEqual(error.code, canRefresh ? .blockedByModal : .inputUnavailable)
+            }
+        }
+        let local = endpoint(grip, 216), shifted = endpoint(grip, 216, offset: 96)
+        let shiftedEnd = endpoint(dock, 536, offset: 96)
+        let movedEnd = endpoint(dock, 536)
+        var differentHitOnly = local
+        differentHitOnly.bounds = start.bounds
+        for (from, to, accepted) in [
+            (local, end, true), (shifted, shiftedEnd, true),
+            (start, end, false), (endpoint(dock, 216), end, false),
+            (differentHitOnly, movedEnd, false),
+            (endpoint(grip, 216, id: 828), endpoint(dock, 440, id: 828), false),
+            (endpoint(grip, 216, owner: 202), endpoint(dock, 440, owner: 202), false),
+            (shifted, end, false), (local, endpoint(dock, 216), false),
+            (endpoint(grip, 216, issue: changed), end, false),
+        ] {
+            var samples = 0
+            do {
+                let result = try NativeAddressedDrag.positioned(from: moved, to: end, canRefresh: true) {
+                    samples += 1
+                    return (from, to)
+                }
+                XCTAssertTrue(accepted)
+                XCTAssertEqual(result?.start, from.point)
+                XCTAssertEqual(result?.end, to.point)
+            } catch {
+                XCTAssertFalse(accepted, String(describing: error))
+            }
+            XCTAssertEqual(samples, 1)
+        }
+        let oldEnd = endpoint(dock, 440, issue: ObservationChanged("dock moved"))
+        let updated = try NativeAddressedDrag.positioned(from: start, to: oldEnd, canRefresh: true) {
+            (start, movedEnd)
+        }
+        XCTAssertEqual(updated?.start, start.point)
+        XCTAssertEqual(updated?.end, movedEnd.point)
+    }
+
+    @MainActor func testOriginalMixedDragUsesTheMovedFrameOfTheSameCapturedPixel() throws {
+        let window = AXUIElementCreateApplication(101), grip = AXUIElementCreateApplication(102)
+        let element = NativeElementPointerUnit(application: .current, window: window, element: grip)
+        typealias Endpoint = NativeAddressedDrag.Endpoint
+        func mapping(_ x: CGFloat, owner: pid_t = 101, width: CGFloat = 640) -> WindowGeometry.WindowMapping {
+            .init(id: 827, pid: owner, frame: CGRect(x: x, y: -32, width: width, height: 480),
+                  title: nil, width: 1280, height: 720)
+        }
+        func node(_ x: CGFloat, shifted: Bool, changed: Bool = false) -> Endpoint {
+            .init(point: CGPoint(x: x, y: 202), mapping: mapping(shifted ? -96 : -192), unit: element,
+                  bounds: CGRect(x: x - 8, y: 194, width: 16, height: 16), recheck: {
+                      if changed { throw ObservationChanged("hover moved original member") }
+                  })
+        }
+        let source = node(-72, shifted: false, changed: true)
+        let pixel = CGPoint(x: 881, y: 361)
+        func image(_ x: CGFloat, width: CGFloat = 640, owner: pid_t = 101, dx: CGFloat = 0) throws -> Endpoint {
+            let plan = NativeCapturedPointerPlan(mapping: mapping(x, owner: owner, width: width))
+            let current = CGPoint(x: pixel.x + dx, y: pixel.y)
+            return Endpoint(point: try plan.point(current), mapping: plan.mapping, unit: nil, pixel: current)
+        }
+        let original = try image(-192), moved = try image(-96)
+        let same = node(24, shifted: false), updated = node(24, shifted: true)
+        for (member, picture, accepted) in [
+            (same, original, true), (updated, moved, true), (updated, original, false),
+            (updated, try image(-96, width: 720), false), (updated, try image(-96, owner: 202), false),
+            (updated, try image(-96, dx: 1), false),
+        ] {
+            for fromImage in [true, false] {
+                var samples = 0
+                do {
+                    let position = try NativeAddressedDrag.positioned(
+                        from: fromImage ? original : source, to: fromImage ? source : original, canRefresh: true
+                    ) {
+                        samples += 1
+                        return fromImage ? (picture, member) : (member, picture)
+                    }
+                    XCTAssertTrue(accepted)
+                    XCTAssertEqual(position?.start, fromImage ? picture.point : member.point)
+                    XCTAssertEqual(position?.end, fromImage ? member.point : picture.point)
+                } catch {
+                    XCTAssertFalse(accepted, String(describing: error))
+                }
+                XCTAssertEqual(samples, 1)
+            }
+        }
+        let stale = DriverError("the original document was replaced", code: .staleTarget)
+        XCTAssertThrowsError(try NativeAddressedDrag.positioned(from: source, to: original, canRefresh: true) {
+            throw stale
+        }) { XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget) }
+        XCTAssertThrowsError(try NativeAddressedDrag.positioned(from: source, to: original, canRefresh: false) {
+            XCTFail("a remote receiver cannot be resampled")
+            return (updated, moved)
+        })
+    }
+
+    @MainActor func testChangedElementDragRebuildsOnlyTheUnsentPressAndPath() async throws {
+        let source = NativeTargetFixture.element
+        var destination = source
+        destination["node"] = "dock"
+        let intent = try NativePointerIntent(unit: "pointer_sequence", kind: "drag", parameters: [
+            "from": ["element": source], "to": ["element": destination],
+        ], foreground: false)
+        let size = CGSize(width: 680, height: 432)
+        let original = CGPoint(x: 121, y: 240), moved = CGPoint(x: 217, y: 180)
+        let end = CGPoint(x: 401, y: 240)
+        func sequence(_ from: CGPoint, _ to: CGPoint, window: CGWindowID = 827) throws -> NativePointerEvents {
+            try NativePointerEvents(request: intent, from: from, to: to, viewport: size,
+                                    source: Input.source(), windowID: window)
+        }
+        enum Change { case source, window, stable, longer, lost, blocked, otherWindow }
+        for change in [Change.source, .window, .stable, .longer, .lost, .blocked, .otherWindow] {
+            let first = try sequence(original, end)
+            let start = change == .stable ? original : moved
+            let stop = change == .window ? CGPoint(x: 497, y: 180)
+                : change == .longer ? CGPoint(x: 624, y: 397) : end
+            var events = [CGEventType](), points = [CGPoint](), checks = [CGPoint]()
+            var dx: Int64 = 0, dy: Int64 = 0, adjustments = 0, completed = 0
+            let fails = change == .lost || change == .blocked || change == .otherWindow
+            do {
+                try await first.deliver(check: { at, held in
+                    if !held { checks.append(at) }
+                    if adjustments > 0, change == .blocked {
+                        throw DriverError("new sheet", code: .blockedByModal)
+                    }
+                }, post: { event, point in
+                    events.append(event.type)
+                    points.append(point)
+                    dx += event.getIntegerValueField(.mouseEventDeltaX)
+                    dy += event.getIntegerValueField(.mouseEventDeltaY)
+                }, canRelease: { true }, skipped: { XCTFail() }, onDispatch: {}, onPosted: {},
+                willPostPointerPreparation: { _ in }, recheckAddressedDrag: {
+                    XCTAssertEqual(events, [.mouseMoved])
+                    adjustments += 1
+                    if change == .lost { throw ObservationChanged("the original drag source disappeared") }
+                    return change == .stable ? nil : try sequence(start, stop, window: change == .otherWindow ? 828 : 827)
+                }, onPairedGestureDelivered: { completed += 1 }, sleep: { _ in })
+                XCTAssertFalse(fails)
+            } catch is ObservationChanged {
+                XCTAssertEqual(change, .lost)
+            } catch let error as DriverError {
+                XCTAssertTrue(change == .blocked || change == .otherWindow)
+                XCTAssertEqual(error.code, change == .blocked ? .blockedByModal : .staleTarget)
+            }
+            XCTAssertEqual(adjustments, 1)
+            XCTAssertEqual(completed, fails ? 0 : 1)
+            XCTAssertEqual(points.first, original)
+            if fails {
+                XCTAssertEqual(events.count, 1)
+                continue
+            }
+            XCTAssertEqual(checks, [original, start])
+            XCTAssertEqual(Array(events.prefix(3)), [.mouseMoved, .leftMouseDown, .leftMouseDragged])
+            XCTAssertEqual(events.filter { $0 == .mouseMoved }.count, 1)
+            XCTAssertEqual(events.filter { $0 == .leftMouseDown }.count, 1)
+            XCTAssertEqual(events.filter { $0 == .leftMouseUp }.count, 1)
+            XCTAssertEqual(events.last, .leftMouseUp)
+            XCTAssertEqual(Array(points.dropFirst().prefix(2)), [start, start])
+            XCTAssertEqual(points.last, stop)
+            XCTAssertEqual(dx, Int64(stop.x - start.x))
+            XCTAssertEqual(dy, Int64(stop.y - start.y))
+            XCTAssertEqual(events.count, try sequence(start, stop).items.count)
+        }
+    }
+
     func testAddressedDragDecodesElementAndPixelEndpoints() throws {
         let binding = NativeTargetFixture.element
         let endpoints: [String: Any] = ["from": ["element": binding], "to": ["x": 62, "y": 35]]
@@ -1052,6 +1324,107 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertThrowsError(try NativePointerIntent(
             unit: "pointer_sequence", kind: "drag", parameters: ["from": ["x": 12, "y": 12], "to": ["x": 62, "y": 35]],
             foreground: false))
+    }
+
+    @MainActor func testElementDragBorrowsOnlyTheBindingsFromItsCurrentCheck() throws {
+        let element = ["element": NativeTargetFixture.element]
+        var destination = NativeTargetFixture.element
+        destination["node"] = "dock"
+        let dock = ["element": destination]
+        let pixel = ["x": 62, "y": 35]
+        let window = AXUIElementCreateApplication(601)
+        for (from, to, nodes) in [(element as Any, dock as Any, ["node", "dock"]),
+                                  (pixel, dock, ["dock"]), (element, pixel, ["node"])] {
+            let intent = try NativePointerIntent(unit: "pointer_sequence", kind: "drag",
+                parameters: ["from": from, "to": to], foreground: false)
+            let drag = try XCTUnwrap(intent.addressedDrag)
+            var calls = [String](), modal: String?, needsLive = false
+            func sample(_ wire: [String: Any]) throws -> NativeInputBinding {
+                let node = try XCTUnwrap(wire["node"] as? String)
+                calls.append(node)
+                if needsLive { return .init(wire: wire, blocked: [], node: node) }
+                return .init(.init(wire: wire, application: .current, window: window, menuRoot: nil,
+                                   blocked: modal == node ? ["sheet"] : []))
+            }
+            func construct() throws -> [String] {
+                let pair = try NativeAddressedDrag.checkEndpoints(of: drag, input: sample)
+                return try [pair.from, pair.to].compactMap { target in
+                    guard let target else { return nil }
+                    let scope = try target.resolve { wire in
+                        calls.append(try XCTUnwrap(wire["node"] as? String))
+                        return .init(wire: wire, application: .current, window: window, menuRoot: nil, blocked: [])
+                    }
+                    return try XCTUnwrap(scope.wire["node"] as? String)
+                }
+            }
+            XCTAssertEqual(try construct(), nodes)
+            XCTAssertEqual(calls, nodes)
+            calls.removeAll()
+            needsLive = true
+            XCTAssertEqual(try construct(), nodes)
+            XCTAssertEqual(calls, nodes + nodes)
+            calls.removeAll()
+            needsLive = false
+            modal = nodes.last
+            XCTAssertThrowsError(try construct()) {
+                XCTAssertEqual(($0 as? DriverError)?.code, .blockedByModal)
+            }
+            XCTAssertEqual(calls, nodes)
+        }
+    }
+
+    @MainActor func testElementDragStopsAtNewSheetAndKeepsImageChecksIndependent() async throws {
+        enum Change: CaseIterable { case sheet, sibling, unobserved, mixed }
+        let from = CGPoint(x: 42, y: 20), to = CGPoint(x: 90, y: 20)
+        for change in Change.allCases {
+            var destination = NativeTargetFixture.element
+            destination["node"] = "dock"
+            destination["rootWindow"] = "alias"
+            let target: [String: Any] = change == .mixed ? ["x": 90, "y": 20] : ["element": destination]
+            let intent = try NativePointerIntent(unit: "pointer_sequence", kind: "drag", parameters: [
+                "from": ["element": NativeTargetFixture.element], "to": target,
+            ], foreground: false)
+            let drag = try XCTUnwrap(intent.addressedDrag)
+            let sequence = try NativePointerEvents(
+                request: intent, from: from, to: to, viewport: CGSize(width: 200, height: 120),
+                source: Input.source(), windowID: 31, positionBeforeGesture: true)
+            var epoch: UInt64 = 0
+            var observed = 0, reads = 0, captures = 0, lifetime = 0
+            let held = NativeAddressedDrag.heldCheck(for: drag, observed: { scope in
+                observed += 1
+                XCTAssertEqual(scope, .init(session: "s", instance: "a", rootWindow: "w", surface: "window"))
+                return NativeScopeResolver.heldDragBoundary(
+                    sample: { change == .unobserved ? nil : ("owner", epoch) },
+                    blockers: { reads += 1; return change == .sheet ? ["sheet"] : [] })
+            }, checkCapture: {
+                captures += 1
+                if epoch > 0 { throw DriverError("image blocked", code: .blockedByModal) }
+            }, checkOperation: { lifetime += 1 })
+            var moves = [CGPoint](), releases = [CGPoint](), presses = [CGPoint]()
+            var failure: FailureCode?
+            do {
+                try await sequence.deliver(
+                    check: { _, down in if down { try held() } },
+                    post: { event, point in
+                        if event.type == .leftMouseDown { presses.append(point) }
+                        if event.type == .leftMouseUp { releases.append(point) }
+                        if event.type == .leftMouseDragged {
+                            moves.append(point)
+                            if moves.count == 3 { epoch += 1 }
+                        }
+                    }, canRelease: { true }, skipped: { XCTFail("A held press needs one release") },
+                    onDispatch: {}, onPosted: {}, sleep: { _ in })
+            } catch let error as DriverError { failure = error.code }
+            let blocked = change == .sheet || change == .mixed
+            XCTAssertEqual(failure, blocked ? .blockedByModal : nil)
+            XCTAssertEqual(presses, [from])
+            XCTAssertEqual(moves.count, blocked ? 3 : 9)
+            XCTAssertEqual(releases, [try XCTUnwrap(moves.last)])
+            XCTAssertEqual(observed, change == .mixed ? 0 : 1)
+            XCTAssertEqual(reads, change == .sheet || change == .sibling ? 1 : 0)
+            XCTAssertEqual(captures, change == .mixed ? 4 : 0)
+            XCTAssertEqual(lifetime, change == .mixed ? 0 : moves.count)
+        }
     }
 
     @MainActor func testAddressedDragKeepsElementProofAndImagePixelsInOneWindow() throws {
@@ -1420,10 +1793,59 @@ final class AddressedPointerTests: XCTestCase {
         .init(visible: ids, spanningDisplays: ids)
     }
 
-    @MainActor func testAddressedDragUsesNewDragImageToDeliverTheOriginalEndpointAndReleaseEarly() async throws {
+    @MainActor func testCancellationBetweenDirectedMovementStepsReleasesAtTheLastPostedPoint() async throws {
+        let start = CGPoint(x: 5, y: 16), end = CGPoint(x: 85, y: 16)
+        let sequence = try addressedDrag(from: start, to: end, capturedDrag: true)
+        var dragged = [CGPoint](), released = [CGPoint]()
+        let task = Task { @MainActor in
+            try await sequence.deliver(check: { _, _ in }, post: { event, point in
+                if event.type == .leftMouseDragged {
+                    dragged.append(point)
+                    if dragged.count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+                if event.type == .leftMouseUp { released.append(point) }
+            }, canRelease: { true }, skipped: { XCTFail("missing paired release") }, onDispatch: {}, onPosted: {})
+        }
+        do {
+            try await task.value
+            XCTFail("cancelled movement continued")
+        } catch is CancellationError {}
+        XCTAssertEqual(dragged, [start, CGPoint(x: 13, y: 16)])
+        XCTAssertEqual(released, [try XCTUnwrap(dragged.last)])
+    }
+
+    @MainActor func testFileDragChecksTheActualDropPointAfterTheNativeImageTakesOver() async throws {
+        let start = CGPoint(x: 92, y: 42), end = CGPoint(x: 24, y: 36)
+        for loss in ["press", "system", "none"] {
+            let sequence = try addressedDrag(from: start, to: end)
+            var images: [Set<CGWindowID>] = [[], [101], []]
+            var events = [(CGEventType, CGPoint)](), checked = [CGPoint]()
+            do {
+                try await sequence.deliver(check: { _, _ in }, post: { events.append(($0.type, $1)) },
+                    canRelease: { true }, skipped: { XCTFail("lost paired release") },
+                    onDispatch: {}, onPosted: {}, checkFileDrag: { point, pressing in
+                        checked.append(point)
+                        if pressing && loss == "press" || point == end && loss == "system" {
+                            throw DriverError("another receiver owns the file drop", code: .inputUnavailable)
+                        }
+                    }, dragImages: { self.systemDragImages(images.removeFirst()) }, sleep: { _ in })
+                XCTAssertEqual(loss, "none")
+            } catch let failure as DriverError {
+                XCTAssertEqual(failure.code, .inputUnavailable)
+                XCTAssertNotEqual(loss, "none")
+            }
+            XCTAssertEqual(checked, loss == "press" ? [start] : [start, start, end])
+            XCTAssertEqual(events.filter { $0.0 == .leftMouseDown }.count, loss == "press" ? 0 : 1)
+            XCTAssertEqual(events.filter { $0.0 == .leftMouseUp }.map { $0.1 },
+                           loss == "press" ? [] : [loss == "system" ? start : end])
+            XCTAssertEqual(events.contains { $0.1 == end }, loss == "none")
+        }
+    }
+
+    @MainActor func testAddressedDragReachesOriginalEndpointOnReleaseWithOneNewSystemImage() async throws {
         let start = CGPoint(x: 92.25, y: 42), end = CGPoint(x: 24.5, y: 36)
         let sequence = try addressedDrag(from: start, to: end)
-        var samples: [Set<CGWindowID>?] = [[], [101], []]
+        var samples: [Set<CGWindowID>?] = [[], [101]]
         var events: [(CGEventType, CGPoint)] = []
         var deltas: [(Int64, Int64)] = []
         var sleeps: [Duration] = []
@@ -1431,7 +1853,7 @@ final class AddressedPointerTests: XCTestCase {
         try await sequence.deliver(
             check: { _, _ in }, post: { event, point in
                 events.append((event.type, point))
-                if event.type == .leftMouseDragged {
+                if event.type == .leftMouseDragged || event.type == .leftMouseUp {
                     deltas.append((event.getIntegerValueField(.mouseEventDeltaX),
                                    event.getIntegerValueField(.mouseEventDeltaY)))
                     XCTAssertEqual(event.getIntegerValueField(.mouseEventSubtype), 3)
@@ -1443,12 +1865,14 @@ final class AddressedPointerTests: XCTestCase {
                 paired = true
             }, dragImages: { samples.isEmpty ? nil : samples.removeFirst().map(self.systemDragImages) },
             sleep: { sleeps.append($0) })
-        XCTAssertEqual(events.map(\.0), [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
-        XCTAssertEqual(events.map(\.1), [start, start, start, end, end])
-        XCTAssertEqual(deltas.map(\.0), [0, -68])
-        XCTAssertEqual(deltas.map(\.1), [0, -6])
+        // An addressed drag event after AppKit takes over can commit a drop on its own.
+        // The first event at the actual destination must be the one paired release.
+        XCTAssertEqual(events.map(\.0), [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(events.map(\.1), [start, start, start, end])
+        XCTAssertEqual(deltas.map(\.0), [0, 0])
+        XCTAssertEqual(deltas.map(\.1), [0, 0])
         XCTAssertTrue(paired)
-        XCTAssertEqual(sleeps, [.milliseconds(34), .milliseconds(12), .milliseconds(12), .milliseconds(12)])
+        XCTAssertEqual(sleeps, [.milliseconds(34), .milliseconds(12), .milliseconds(12)])
         XCTAssertTrue(samples.isEmpty)
     }
 
@@ -1481,7 +1905,7 @@ final class AddressedPointerTests: XCTestCase {
             }, waitForCoveredDragArming: true, sleep: { elapsed += $0 })
         XCTAssertEqual(Array(observations.prefix(3)), [nil, .milliseconds(12), .milliseconds(28)])
         XCTAssertEqual(pressed, [start])
-        XCTAssertEqual(Array(dragged.prefix(2)), [start, end])
+        XCTAssertEqual(dragged, [start])
         XCTAssertEqual(released, [end])
     }
 
@@ -1545,10 +1969,10 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertNil(sample(observations))
     }
 
-    @MainActor func testAddressedSessionDragReleasesAtEndpointOnCancellationWithAnUnknownImage() async throws {
+    @MainActor func testAddressedSessionReleasesAtTheLastSentPointIfTheTerminalDispatchIsCancelled() async throws {
         let start = CGPoint(x: 24, y: 36), end = CGPoint(x: 92, y: 42)
         let sequence = try addressedDrag(from: start, to: end)
-        var samples: [Set<CGWindowID>?] = [[], [101], nil]
+        var samples: [Set<CGWindowID>?] = [[], [101]]
         var dragged: [CGPoint] = []
         var releases: [CGPoint] = []
         var paired = false
@@ -1557,15 +1981,15 @@ final class AddressedPointerTests: XCTestCase {
                 check: { _, _ in }, post: { event, point in
                     if event.type == .leftMouseDragged { dragged.append(point) }
                     if event.type == .leftMouseUp { releases.append(point) }
-                }, canRelease: { true }, skipped: { XCTFail("missing paired release") }, onDispatch: {}, onPosted: {},
+                }, canRelease: { true }, skipped: { XCTFail("missing paired release") }, onDispatch: { if samples.isEmpty { throw CancellationError() } }, onPosted: {},
                 onPairedGestureDelivered: { paired = true },
                 dragImages: { samples.isEmpty ? nil : samples.removeFirst().map(self.systemDragImages) },
-                sleep: { _ in if dragged.count == 3 { throw CancellationError() } })
-            XCTFail("expected cancellation after the endpoint hold")
+                sleep: { _ in })
+            XCTFail("expected cancellation before the endpoint release")
         } catch is CancellationError {}
-        XCTAssertEqual(dragged, [start, end, end])
-        XCTAssertEqual(releases, [end])
-        XCTAssertTrue(paired)
+        XCTAssertEqual(dragged, [start])
+        XCTAssertEqual(releases, [start])
+        XCTAssertFalse(paired)
     }
 
     @MainActor func testAddressedDragReceiverChangeCleansUpWithoutReadingNewImage() async throws {
@@ -1592,7 +2016,7 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertEqual(releases, [start])
     }
 
-    @MainActor func testAddressedSessionDragKeepsItsHoldWhileReplacementImagesAreVisible() async throws {
+    @MainActor func testAddressedSessionDoesNotRepeatTheDropWhileAnotherImageOrAnimationIsVisible() async throws {
         let start = CGPoint(x: 24, y: 36), end = CGPoint(x: 92, y: 42)
         let sequence = try addressedDrag(from: start, to: end)
         var samples: [Set<CGWindowID>?] = [[], [101], [102], [103, 104], nil]
@@ -1605,10 +2029,10 @@ final class AddressedPointerTests: XCTestCase {
                 if event.type == .leftMouseUp { releases.append(point) }
             }, canRelease: { true }, skipped: { XCTFail("missing paired release") }, onDispatch: {}, onPosted: {},
             dragImages: { samples.isEmpty ? nil : samples.removeFirst().map(self.systemDragImages) }, sleep: { slept.append($0) })
-        let dragCount = sequence.items.filter { $0.event?.type == .leftMouseDragged }.count
-        XCTAssertEqual(dragged, [start] + Array(repeating: end, count: dragCount - 1))
+        XCTAssertEqual(dragged, [start])
+        XCTAssertEqual(samples.count, 3)
         XCTAssertEqual(releases, [end])
-        XCTAssertEqual(slept, sequence.items.filter { $0.delayMs > 0 }.map { .milliseconds($0.delayMs) })
+        XCTAssertEqual(slept, [.milliseconds(34), .milliseconds(12), .milliseconds(12)])
     }
 
     @MainActor func testAddressedDragDetectsASystemSessionAfterSeveralDisplacements() async throws {
@@ -1617,15 +2041,10 @@ final class AddressedPointerTests: XCTestCase {
         let ordinaryPoints = sequence.items.filter { $0.event?.type == .leftMouseDragged }.map(\.point)
         var dragged: [CGPoint] = []
         var releases: [CGPoint] = []
-        var jump: (Int64, Int64)?
         try await sequence.deliver(
             check: { _, _ in }, post: { event, point in
                 if event.type == .leftMouseDragged {
                     dragged.append(point)
-                    if dragged.count == 7 {
-                        jump = (event.getIntegerValueField(.mouseEventDeltaX),
-                                event.getIntegerValueField(.mouseEventDeltaY))
-                    }
                 }
                 if event.type == .leftMouseUp { releases.append(point) }
             }, canRelease: { true }, skipped: { XCTFail("missing paired release") }, onDispatch: {}, onPosted: {},
@@ -1636,9 +2055,7 @@ final class AddressedPointerTests: XCTestCase {
                 default: self.systemDragImages([])
                 }
             }, sleep: { _ in })
-        XCTAssertEqual(dragged, Array(ordinaryPoints.prefix(6)) + [end])
-        XCTAssertEqual(jump?.0, 32)
-        XCTAssertEqual(jump?.1, 3)
+        XCTAssertEqual(dragged, Array(ordinaryPoints.prefix(6)))
         XCTAssertEqual(releases, [end])
     }
 

@@ -4,13 +4,21 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// UTC milliseconds anchored once to the monotonic clock. Captures in a single
-/// process remain ordered if the system wall clock is adjusted during a read.
-enum CaptureClock {
-    private static let origin = (
-        wall: Date().timeIntervalSince1970 * 1000, uptime: ProcessInfo.processInfo.systemUptime
-    )
-    static func now() -> Double { origin.wall + (ProcessInfo.processInfo.systemUptime - origin.uptime) * 1000 }
+/// UTC milliseconds anchored once to the monotonic clock. All observation
+/// intervals in a process remain ordered if the VM adjusts its wall clock.
+struct CaptureClock: Sendable {
+    private static let origin = CaptureClock()
+    private let wall: TimeInterval
+    private let uptime: TimeInterval
+
+    init(wall: TimeInterval = Date().timeIntervalSince1970, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.wall = wall
+        self.uptime = uptime
+    }
+
+    func milliseconds(at tick: TimeInterval) -> Double { wall * 1000 + (tick - uptime) * 1000 }
+
+    static func now() -> Double { origin.milliseconds(at: ProcessInfo.processInfo.systemUptime) }
 }
 
 struct CaptureInterval {

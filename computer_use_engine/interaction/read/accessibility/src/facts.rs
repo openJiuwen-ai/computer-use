@@ -7,9 +7,11 @@ mod index;
 mod macos;
 pub(super) mod provider;
 pub(super) mod query;
+pub(crate) mod reports;
 mod text;
 
-pub(crate) use macos::hover_action_in_details;
+pub(crate) use index::field_status_details;
+pub(crate) use macos::{empty_action_envelope, hover_action_in_details};
 
 use std::collections::{HashMap, HashSet};
 
@@ -120,7 +122,7 @@ pub(crate) struct FactSnapshot {
     pub(crate) query: Value,
 }
 
-fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+fn text(value: impl Into<crate::value::TextValue>) -> Value { Value::Text(value.into()) }
 
 fn map<K: Into<String>>(items: impl IntoIterator<Item = (K, Value)>) -> Value {
     Value::Map(items.into_iter().map(|(key, value)| (key.into(), value)).collect())
@@ -178,7 +180,8 @@ fn truthy(value: &Value) -> bool {
         Value::Null => false,
         Value::Bool(value) => *value,
         Value::Int(value) => *value != 0,
-        Value::BigInt(value) | Value::Text(value) => !value.is_empty(),
+        Value::BigInt(value) => !value.is_empty(),
+        Value::Text(value) => !value.is_empty(),
         Value::Float(value) => *value != 0.0,
         Value::Bytes(value) => !value.is_empty(),
         Value::Seq(value) => !value.is_empty(),
@@ -230,7 +233,10 @@ fn json_string(value: &str, output: &mut String) {
 }
 
 pub(super) fn field_name(path: &[Value]) -> String {
-    let mut name = String::new();
+    use std::fmt::Write;
+    let capacity = path.iter().map(|part| part.as_str().map_or(4, str::len)).sum::<usize>()
+        + path.len().saturating_sub(1);
+    let mut name = String::with_capacity(capacity);
     for part in path {
         match part {
             Value::Text(part) if identifiers(part) => {
@@ -242,8 +248,8 @@ pub(super) fn field_name(path: &[Value]) -> String {
                 json_string(part, &mut name);
                 name.push(']');
             }
-            Value::Int(part) => name.push_str(&format!("[{part}]")),
-            Value::BigInt(part) => name.push_str(&format!("[{part}]")),
+            Value::Int(part) => write!(name, "[{part}]").expect("writing to a string"),
+            Value::BigInt(part) => write!(name, "[{part}]").expect("writing to a string"),
             _ => unreachable!("fact paths contain names and indices"),
         }
     }
@@ -256,8 +262,17 @@ const NODE_FIELDS: &[&str] = &[
     "shortcuts", "supplements",
 ];
 
-fn ordered(record: &Value, fields: &[&str]) -> Value {
-    map(fields.iter().filter_map(|key| record.get(key).cloned().map(|value| (*key, value))))
+// The builder has finished these unique fields. Transfer their owned
+// subtrees in schema order, including nested text runs and supplements.
+fn ordered(record: &mut Value, fields: &[&str]) -> Value {
+    let Value::Map(items) = record else { return Value::Map(Vec::new()) };
+    let mut output = Vec::with_capacity(items.len());
+    for &field in fields {
+        if let Some(index) = items.iter().position(|(name, _)| name == field) {
+            output.push(items.swap_remove(index));
+        }
+    }
+    Value::Map(output)
 }
 
 fn group_order(group: &str) -> &'static [&'static str] {
@@ -266,7 +281,7 @@ fn group_order(group: &str) -> &'static [&'static str] {
         "numeric_value" => &["value", "minimum", "maximum", "small_step", "large_step", "description", "read_only", "allowed_values"],
         "text" => &["source", "unit", "content", "content_field", "character_count", "selected_text", "read_only",
             "runs", "selections", "caret", "caret_active", "visible_ranges", "line_ranges", "embedded", "supported_selection"],
-        "states" => &["enabled", "focusable", "focused", "selectable", "selected", "editable", "protected", "busy",
+        "states" => &["enabled", "focusable", "focused", "accessibility_focused", "selectable", "selected", "editable", "protected", "busy",
             "modal", "has_popup", "active", "main_window", "visible", "showing", "offscreen", "virtualized",
             "checked", "expanded", "window_state"],
         "structure" => &["heading_level", "landmark", "landmark_description", "level", "index", "set_size",
@@ -450,6 +465,7 @@ struct Builder<'a> {
     kinds: &'a HashMap<String, String>,
     capture: &'a str,
     backend: &'a str,
+    mobile: Option<&'a provider::mobile::Coordinates>,
     properties: &'a [(usize, WireProperty<'static>)],
     catalogues: HashSet<String>,
     data: Value,
@@ -458,6 +474,7 @@ struct Builder<'a> {
     actions: Vec<Value>,
     relations: Value,
     geometry: Value,
+    trace_inputs: bool,
     paths: HashMap<String, Path>,
     conflicts: Vec<Path>,
     issues: Vec<Value>,
@@ -493,9 +510,10 @@ impl<'a> Builder<'a> {
         let backend = required(&query.facts, "platform")?.as_str()
             .ok_or(FactsError::Invalid("expected platform"))?;
         Ok(Self {
-            identity, row, values, capture, backend, properties, kinds: &query.kinds, catalogues,
+            identity, row, values, capture, backend, properties, kinds: &query.kinds, catalogues, mobile: None,
             data: Value::Map(Vec::new()), groups: Value::Map(Vec::new()), supplements: Vec::new(),
             actions: Vec::new(), relations: Value::Map(Vec::new()), geometry: Value::Map(Vec::new()),
+            trace_inputs: query.provider_ordinals.is_some(),
             paths: HashMap::new(), conflicts: Vec::new(), issues: Vec::new(), typed_issue_values: Vec::new(),
             deep_supplement: None,
             normalization_error: None,
@@ -516,13 +534,15 @@ impl<'a> Builder<'a> {
         } else {
             ("error", detail.filter(truthy).or_else(|| Some(text(state))))
         };
-        let mut absolute = path(&["nodes", self.identity]);
-        absolute.extend_from_slice(relative);
-        let mut issue = map([("path", Value::Seq(absolute)), ("state", text(state))]);
-        if let Some(detail) = detail.filter(|value| !matches!(value, Value::Null)) { set(&mut issue, "detail", detail); }
-        if let Some(continuation) = continuation { set(&mut issue, "continuation", continuation); }
-        set(&mut issue, "alternatives", Value::Seq(alternatives));
-        self.issues.push(issue);
+        let absolute = [text("nodes"), text(self.identity)].into_iter().chain(relative.iter().cloned()).collect();
+        let detail = detail.filter(|value| !matches!(value, Value::Null));
+        let mut issue = Vec::with_capacity(3 + usize::from(detail.is_some()) + usize::from(continuation.is_some()));
+        issue.push(("path".into(), Value::Seq(absolute)));
+        issue.push(("state".into(), text(state)));
+        if let Some(detail) = detail { issue.push(("detail".into(), detail)); }
+        if let Some(continuation) = continuation { issue.push(("continuation".into(), continuation)); }
+        issue.push(("alternatives".into(), Value::Seq(alternatives)));
+        self.issues.push(Value::Map(issue));
     }
 
     fn gap(&mut self, relative: &[Value], state: &str, detail: Option<&str>) {
@@ -656,21 +676,34 @@ impl<'a> Builder<'a> {
 
     fn supplement(&mut self, provider: &str, value: &Value, semantic: Option<&str>, diagnostic: bool) {
         let key = semantic.map_or_else(|| format!("provider.{}.{provider}", self.backend), str::to_owned);
-        let location = vec![text("supplements"), Value::Int(self.supplements.len() as i64)];
-        let at = append(location.clone(), text("value"));
-        let converted = self.extra(value, &at);
-        self.paths.insert(provider.to_owned(), at);
-        if let Some(converted) = converted {
+        let mut at = vec![text("supplements"), Value::Int(self.supplements.len() as i64), text("value")];
+        if let Some(converted) = self.extra(value, &at) {
             if self.deep_supplement.is_none() && !converted.within_type_depth(SUPPLEMENT_VALUE_DEPTH) {
                 self.deep_supplement = Some(self.supplements.len());
             }
-            if diagnostic || self.catalogues.contains(provider) { self.diagnostic_fields.push(Value::Seq(location)); }
+            if diagnostic || self.catalogues.contains(provider) { self.diagnostic_fields.push(Value::Seq(at[..2].to_vec())); }
             self.supplements.push(map([("key", text(key)), ("value", converted.into_value())]));
+        } else {
+            // No slot was written. Keep this attempt's conversion and declaration
+            // issues on the named provider, not on the next successful value.
+            let missing = path(&["supplements", provider]);
+            for issue in self.issues.iter_mut().rev() {
+                let Some(Value::Seq(absolute)) = issue.get_mut("path") else { break };
+                if absolute.get(2..) != Some(at.as_slice()) { break; }
+                absolute.truncate(2);
+                absolute.extend_from_slice(&missing);
+            }
+            at = missing;
         }
+        self.paths.insert(provider.to_owned(), at);
     }
 
     fn source(&mut self, provider: &str, at: &[Value]) {
-        self.paths.insert(provider.to_owned(), at.to_vec());
+        // A successful conversion already records the reverse mapping. Only
+        // a pending status or an explicit trace needs provider -> field too.
+        if self.trace_inputs || self.row.get("fieldStatus").and_then(|fields| fields.get(provider)).is_some() {
+            self.paths.insert(provider.to_owned(), at.to_vec());
+        }
         set(&mut self.field_sources, &field_name(at), text(provider));
     }
 
@@ -759,8 +792,15 @@ impl<'a> Builder<'a> {
     }
 
     fn has_method(&self, name: &str) -> bool {
-        self.properties.iter().any(|(ordinal, property)| !property.arguments.is_empty()
-            && property.key.as_str().is_some_and(|key| format!("{}::{key}#{ordinal}", property.key_namespace) == name))
+        // Retained properties keep their original ordinal order, including
+        // after callback edits. Only a matching ordinal can be this method.
+        let Some(ordinal) = name.rsplit_once('#').and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+            else { return false };
+        let Ok(index) = self.properties.binary_search_by_key(&ordinal, |(position, _)| *position)
+            else { return false };
+        let property = &self.properties[index].1;
+        !property.arguments.is_empty()
+            && property.key.as_str().is_some_and(|key| format!("{}::{key}#{ordinal}", property.key_namespace) == name)
     }
 
     fn text_info(&mut self) -> &mut Value {
@@ -774,7 +814,8 @@ impl<'a> Builder<'a> {
 
     fn bounds(&mut self, raw: &Value, at: &[Value]) -> Value {
         self.screen_space = true;
-        let mut result = map([("space", text(format!("{}:screen", self.backend)))]);
+        let space = self.mobile.map_or_else(|| format!("{}:screen", self.backend), |m| m.name.clone());
+        let mut result = map([("space", text(space))]);
         for key in ["x", "y", "width", "height"] {
             if let Some(value) = raw.get(key).filter(|value| !matches!(value, Value::Null)) {
                 let numeric = number(value);
@@ -803,9 +844,64 @@ impl<'a> Builder<'a> {
         result
     }
 
+    /// Keep the raw first value and each subsequent report for inspection.
+    /// A control query may rely only on a field whose direct reports agree.
+    fn disputed_states(&self) -> Vec<Value> {
+        let mut disputed = Vec::new();
+        let mut first_catalogue = None;
+        for (_, property) in self.properties {
+            if property.key_namespace == "toolkit" && property.key.as_str() == Some("actions")
+                && property.arguments.is_empty()
+            {
+                if let Some(first) = first_catalogue {
+                    if first != (&property.value, &property.read) { disputed.push(text("actions")); }
+                } else {
+                    first_catalogue = Some((&property.value, &property.read));
+                }
+            }
+            if !property.arguments.is_empty() || property.key_namespace == "toolkit" || property.state != "value" {
+                continue;
+            }
+            let Some(name) = property.key.as_str() else { continue };
+            let Some(first) = self.values.get(name) else { continue };
+            let later = &property.value;
+            if first == later { continue; }
+            let key = match (self.backend, name) {
+                ("macos", "AXDisclosing") => "disclosing",
+                ("windows", "IsControlElement" | "IsContentElement") if property.key_namespace == "windows.uia" => {
+                    if first.as_bool().is_none() || later.as_bool().is_none()
+                        || self.row.get("fieldStatus").and_then(|s| s.get(name)).is_some()
+                        || query::field_status(property.state, &property.read, "windows.uia", name).is_some()
+                    { continue; }
+                    if name == "IsControlElement" { "windows.is_control_element" } else { "windows.is_content_element" }
+                }
+                ("macos", "settable.AXFocused" | "settable.AXValue" | "settable.AXSelectedText") => name,
+                ("windows", "SupportedPatterns") | ("linux", "interfaces") => {
+                    provider::interface_disputes(self.backend, first, later, &mut disputed);
+                    continue;
+                }
+                ("linux", "indeterminate") => "states.checked",
+                _ => {
+                    let Some((field, _)) = self.field_sources.as_map().into_iter().flatten()
+                        .find(|(field, provider)| (field.starts_with("states.") || field.ends_with(".read_only"))
+                            && provider.as_str() == Some(name))
+                        else { continue };
+                    field
+                }
+            };
+            if self.backend == "macos" && matches!(name, "AXEnabled" | "AXSelected" | "AXValue")
+                && macos::binary_flag(first).is_some_and(|flag| macos::binary_flag(later) == Some(flag))
+            {
+                continue;
+            }
+            disputed.push(text(key));
+        }
+        disputed
+    }
+
     fn build(&mut self) -> Value {
         for group in ["control_value", "numeric_value", "text", "states", "structure"] {
-            if let Some(value) = self.groups.get(group) {
+            if let Some(value) = self.groups.get_mut(group) {
                 set(&mut self.data, group, ordered(value, group_order(group)));
             }
         }
@@ -818,7 +914,7 @@ impl<'a> Builder<'a> {
         set(&mut self.data, "geometry", std::mem::replace(&mut self.geometry, Value::Map(Vec::new())));
         set(&mut self.data, "relations", std::mem::replace(&mut self.relations, Value::Map(Vec::new())));
         set(&mut self.data, "supplements", Value::Seq(std::mem::take(&mut self.supplements)));
-        ordered(&self.data, NODE_FIELDS)
+        ordered(&mut self.data, NODE_FIELDS)
     }
 }
 
@@ -870,6 +966,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     let rows = array(required(&query.facts, "nodes")?)?;
     let backend = required(&query.facts, "platform")?.as_str()
         .ok_or(FactsError::Invalid("expected platform"))?;
+    let mobile = provider::mobile::Coordinates::from_query(&query.facts);
     let mut builders = Vec::with_capacity(rows.len());
     let mut ordinals = HashMap::new();
     let observed = required(&query.facts, "observed")?;
@@ -877,9 +974,12 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     let mut issues = Vec::new();
     let mut issue_alternatives = Vec::new();
     let mut first_deep_alternative = None;
+    let mut paths = HashMap::new();
     for row in rows {
         let token = required(row, "node")?.as_str().ok_or(FactsError::Invalid("expected node identity"))?;
         let mut builder = Builder::new(token, row, &query, capture)?;
+        builder.mobile = mobile.as_ref();
+        builder.paths = std::mem::take(&mut paths);
         if backend == "macos" {
             macos::fields(&mut builder);
             macos::actions(&mut builder);
@@ -893,6 +993,12 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
         }
         if let Some(error) = builder.normalization_error.take() { return Err(error); }
         builder.drain_issues(&mut issues, &mut issue_alternatives, &mut first_deep_alternative);
+        // All field statuses have now been resolved. Reuse one scratch map
+        // across nodes unless the trace will still need these paths.
+        if !builder.trace_inputs {
+            paths = std::mem::take(&mut builder.paths);
+            paths.clear();
+        }
         ordinals.insert(token, builders.len());
         builders.push(builder);
     }
@@ -910,18 +1016,38 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     }
     let mut nodes = Vec::with_capacity(builders.len());
     let mut node_index = HashMap::with_capacity(builders.len());
-    let mut spaces = Value::Map(Vec::new());
+    let mut spaces = mobile.as_ref().map_or_else(|| Value::Map(Vec::new()), |m| m.spaces.clone());
     let mut relation_fields = Vec::new();
-    let mut requested_fields = Vec::new();
     let mut field_sources = Vec::new();
     let mut diagnostic_fields = Vec::new();
+    let mut disputed_states = Vec::new();
     let mut text_read_fields = Vec::new();
-    for mut builder in builders {
+    let mut provider_inputs = query.provider_ordinals.as_ref().map(|_| Vec::new());
+    for (row_index, mut builder) in builders.into_iter().enumerate() {
         let token = builder.identity;
         // Type validation visits completed nodes in order before any issue.
         // A relation can append an earlier node's first invalid supplement.
         if let Some(index) = builder.deep_supplement {
             return Err(FactsError::TypedValueDepth(TypedValueDepth::Supplement { node: token.to_owned(), index }));
+        }
+        if let (Some(inputs), Some(ordinals)) = (&mut provider_inputs, &query.provider_ordinals) {
+            // Capture the inputs of the real conversion before discarding
+            // its path map. Paths include failed attempts and diagnostics.
+            // They do not assert that a value was rendered.
+            let names = array(required(builder.row, "requestedFields")?)?;
+            let fields = names.iter().zip(&ordinals[row_index]).map(|(provider, &index)| {
+                let path = provider.as_str().and_then(|name| builder.paths.get(name));
+                map([
+                    ("index", Value::Int(index as i64)),
+                    ("provider", provider.clone()),
+                    ("path", path.cloned().map_or(Value::Null, Value::Seq)),
+                ])
+            }).collect();
+            inputs.push((token.to_owned(), Value::Seq(fields)));
+        }
+        let disputed = builder.disputed_states();
+        if !disputed.is_empty() {
+            disputed_states.push((token.to_owned(), Value::Seq(disputed)));
         }
         let node = builder.build();
         set_indexed_node(&mut nodes, &mut node_index, token, node);
@@ -935,7 +1061,6 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
                 ("unit", text(unit)), ("origin", text(origin)), ("y_direction", text("down")),
             ]));
         }
-        requested_fields.push((token.to_owned(), required(builder.row, "requestedFields")?.clone()));
         if builder.relation_fields.as_map().is_some_and(|value| !value.is_empty()) {
             relation_fields.push((token.to_owned(), builder.relation_fields));
         }
@@ -980,12 +1105,17 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     let mut metadata = map([
         ("surface", required(&query.facts, "surface")?.clone()),
         ("change_token", query.facts.get("changeToken").cloned().unwrap_or(Value::Null)),
-        ("relation_fields", Value::Map(relation_fields)), ("requested_fields", Value::Map(requested_fields)),
-        ("requested_relations", required(&query.facts, "requestedRelations")?.clone()),
+        ("relation_fields", Value::Map(relation_fields)),
         ("field_sources", Value::Map(field_sources)), ("diagnostic_fields", Value::Map(diagnostic_fields)),
         ("text_read_fields", Value::Map(text_read_fields)),
         ("focused_element", query.facts.get("focusedElement").cloned().unwrap_or(Value::Null)),
     ]);
+    if !disputed_states.is_empty() {
+        set(&mut metadata, "disputed_states", Value::Map(disputed_states));
+    }
+    if let Some(inputs) = provider_inputs {
+        set(&mut metadata, "provider_inputs", Value::Map(inputs));
+    }
     if !issue_alternatives.is_empty() {
         set(&mut metadata, "issue_alternatives", Value::Map(issue_alternatives));
     }
@@ -1025,6 +1155,140 @@ mod tests {
     }
 
     #[test]
+    fn method_lookup_requires_a_complete_qualified_name_and_original_ordinal() {
+        let mut query = query::collect(&fixture()).unwrap();
+        let property = |key, arguments| WireProperty {
+            key_namespace: "toolkit".into(), key, value: Value::Null, state: "value", arguments, read: Value::Null,
+        };
+        query.properties.insert("window".to_owned(), vec![
+            (2, property(text("attribute_names"), Vec::new())),
+            (12, property(text("name#with::separator"), vec![Value::Int(1)])),
+            (15, property(Value::Int(42), vec![Value::Int(2)])),
+        ]);
+        let row = &query.facts.get("nodes").and_then(Value::as_seq).unwrap()[0];
+        let builder = Builder::new("window", row, &query, "capture").unwrap();
+        assert!(builder.has_method("toolkit::name#with::separator#12"));
+        for name in [
+            "AXTitle", "toolkit::attribute_names#2", "other::name#with::separator#12", "toolkit::name#12",
+            "toolkit::name#with::separator#+12", "toolkit::name#with::separator#012",
+            "toolkit::name#with::separator#13", "toolkit::42#15",
+        ] {
+            assert!(!builder.has_method(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn complete_issue_records_keep_source_order_and_optional_diagnostics() {
+        let query = query::collect(&fixture()).unwrap();
+        let row = &query.facts.get("nodes").and_then(Value::as_seq).unwrap()[0];
+        let mut node = Builder::new("window", row, &query, "capture").unwrap();
+        let at = path(&["description"]);
+        let continuation = map([("token", text("more"))]);
+        node.issue(&at, "truncated", Some(text("limited")), Some(continuation), Vec::new());
+        node.issue(&at, "notProbed", Some(Value::Null), None, Vec::new());
+        assert_eq!(node.issues, [
+            decode_json(br#"{"path":["nodes","window","description"],"state":"partial","detail":"limited",
+                "continuation":{"token":"more"},"alternatives":[]}"#).unwrap(),
+            decode_json(br#"{"path":["nodes","window","description"],"state":"not_read","alternatives":[]}"#).unwrap(),
+        ]);
+    }
+
+    #[test]
+    fn finishing_a_node_moves_nested_payloads_into_schema_order() {
+        let query = query::collect(&fixture()).unwrap();
+        let row = &query.facts.get("nodes").and_then(Value::as_seq).unwrap()[0];
+        let mut builder = Builder::new("window", row, &query, "capture").unwrap();
+        let content = "sample".repeat(512);
+        let allocation = content.as_ptr();
+        builder.put("AXValue", &["text", "content"], text(content), is_text);
+        builder.put("AXBacking", &["text", "source"], text("provider"), is_text);
+        builder.put("AXTitle", &["name"], text("Doc"), is_text);
+        builder.put("AXRole", &["role"], text("document"), is_text);
+        let node = builder.build();
+        let keys = |record: &Value| record.as_map().unwrap().iter()
+            .map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&node), ["role", "name", "text", "states", "geometry", "relations", "supplements"]);
+        let group = node.get("text").unwrap();
+        assert_eq!(keys(group), ["source", "content"]);
+        assert_eq!(group.get("content").and_then(Value::as_str).unwrap().as_ptr(), allocation);
+    }
+
+    #[test]
+    fn successful_fields_need_a_provider_path_only_for_a_trace() {
+        for trace in [false, true] {
+            let query = query::collect_values(&fixture(), false, trace).unwrap();
+            let row = &query.facts.get("nodes").unwrap().as_seq().unwrap()[0];
+            let mut builder = Builder::new("window", row, &query, "capture").unwrap();
+            macos::fields(&mut builder);
+            // Failed attempts still need an exact path for pending issues.
+            assert_eq!(builder.paths.get("AXDescription"), Some(&path(&["description"])));
+            assert_eq!(builder.field_sources.get("name"), Some(&text("AXTitle")));
+            assert_eq!(builder.paths.contains_key("AXTitle"), trace);
+        }
+    }
+
+    #[test]
+    fn field_index_requests_ordered_values_then_status_only_paths_once() {
+        let mut snapshot = normalize(&fixture()).unwrap();
+        *snapshot.observation.get_mut("issues").unwrap() = decode_json(br#"[
+            {"path":["nodes","window","help"],"state":"error"},
+            {"path":["nodes","window","states"],"state":"partial"},
+            {"path":["nodes","window","help"],"state":"unsupported"},
+            {"path":["nodes","window","relations","children"],"state":"partial"},
+            {"path":["nodes","window","name"],"state":"unsupported"}
+        ]"#).unwrap();
+        let facts = index::build(&snapshot.observation, snapshot.facts.get("observed").unwrap()).unwrap();
+        let row = &facts.get("nodes").unwrap().as_seq().unwrap()[0];
+        let paths = row.get("fieldPaths").unwrap().as_map().unwrap();
+        let names = paths.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        let mut expected = row.get("values").unwrap().as_map().unwrap().iter()
+            .map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        assert!(expected.contains(&"name"));
+        expected.extend(["help", "states"]);
+        assert_eq!(names, expected);
+        assert!(row.get("requestedFields").is_none(), "do not copy the ordered field names into the index");
+        let providers = snapshot.query.get("nodes").unwrap().as_seq().unwrap()[0]
+            .get("requestedFields").unwrap().as_seq().unwrap();
+        assert_eq!(providers, path(&["AXRole", "AXTitle", "AXValue", "AXDescription"]));
+    }
+
+    #[test]
+    fn field_index_keeps_ordered_issue_references_and_releases_original_details() {
+        let mut snapshot = normalize(&fixture()).unwrap();
+        let issues = decode_json(br#"[
+            {"path":["nodes","window","description"],"state":"unsupported","alternatives":[]},
+            {"path":["nodes","child","description"],"state":"error","detail":"unrelated","alternatives":[]},
+            {"path":["nodes","window","description"],"state":"error","detail":"denied","alternatives":[]}
+        ]"#).unwrap();
+        *snapshot.observation.get_mut("issues").unwrap() = issues;
+        let facts = index::build(&snapshot.observation, snapshot.facts.get("observed").unwrap()).unwrap();
+        let rows = facts.get("nodes").unwrap().as_seq().unwrap();
+        let status = rows[0].get("fieldStatus").unwrap().get("description").unwrap();
+        let details = crate::render::details::DetailSource::new(
+            "macos", "session", "capture", &[], &facts, snapshot.observation.get("issues").unwrap().as_seq().unwrap(),
+            [("0", "window"), ("1", "child")],
+        ).unwrap().element_source("0").unwrap();
+        assert!(details.contains(concat!(
+            r#""description" status: {"state":"error","issues":["#,
+            r#"{"path":["nodes","window","description"],"state":"unsupported","alternatives":[]},"#,
+            r#"{"path":["nodes","window","description"],"state":"error","detail":"denied","alternatives":[]}],"detail":"denied"}"#,
+        )), "{details}");
+        assert!(!details.contains("issueIndices") && !details.contains("unrelated"));
+        assert_eq!(status.get("issueIndices"), Some(&Value::Seq(vec![Value::Int(0), Value::Int(2)])));
+        assert!(status.get("issues").is_none());
+    }
+
+    #[test]
+    fn requested_fields_and_relations_have_one_captured_owner() {
+        let snapshot = normalize(&fixture()).unwrap();
+        let nodes = snapshot.query.get("nodes").unwrap().as_seq().unwrap();
+        assert!(nodes[0].get("requestedFields").unwrap().as_seq().unwrap().contains(&text("AXTitle")));
+        assert!(snapshot.query.get("requestedRelations").is_some());
+        assert!(snapshot.metadata.get("requested_fields").is_none());
+        assert!(snapshot.metadata.get("requested_relations").is_none());
+    }
+
+    #[test]
     fn preserves_source_order_and_coverage_from_raw_macos_facts() {
         let snapshot = normalize(&fixture()).unwrap();
         let observation = &snapshot.observation;
@@ -1036,6 +1300,11 @@ mod tests {
         assert_eq!(rows[1].get("observed"), Some(&Value::Bool(false)));
         let statuses = rows[0].get("fieldStatus").unwrap();
         assert_eq!(statuses.get("description").unwrap().get("state").and_then(Value::as_str), Some("unsupported"));
+        assert!(snapshot.facts.get("issues").is_none());
+        let issues = observation.get("issues").and_then(Value::as_seq).unwrap();
+        let expanded = field_status_details(statuses.get("description").unwrap(), issues).unwrap();
+        let issue = &expanded.get("issues").and_then(Value::as_seq).unwrap()[0];
+        assert!(issues.contains(issue));
         let relations = snapshot.facts.get("relations").and_then(Value::as_seq).unwrap();
         assert_eq!(relations[0].get("targets"), Some(&Value::Seq(vec![text("child")])));
         assert_eq!(relations[0].get("state").and_then(Value::as_str), Some("partial"));

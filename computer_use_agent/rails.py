@@ -7,35 +7,34 @@ import json
 import logging
 import re
 
-from computer_use.errors import confirmed_no_requested_input
+from computer_use_mcp.progress import unconfirmed_posts
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
 from .history import (
+    ScopedImage,
     compact_observations,
     compact_screenshots,
     compact_superseded_observations,
     compact_transient_screenshots,
     remember_observations,
-    trim_screenshots,
+    remember_route,
     trim_tool_text,
 )
+from .outcome import has_input_receipt, user_stopped
 from .state import TaskState, publish_state
 
 _ADVISE_AFTER = 3
-# Identical captures establish a visual fact, not the outcome of an input.
-# Report the first repetition, then only occasional reminders during a streak.
+# A still image alone cannot establish whether a dispatched action took effect.
 _STILL_ON = (1, 4, 8)
 _STILL_MARKER = (
-    "Still frame: this window's pixels match its last captured frame. This does not establish "
-    "that the action had no effect: saved data, another window or a pending result may differ. "
-    "Keep the action receipt; if the requested outcome is still uncertain, inspect the relevant "
-    "state before deciding whether another input is needed.\n"
+    "Still frame: this window's pixels match the previous capture. "
+    "This does not establish that the action had no effect. "
+    "Check the receipt, the control's state and related windows before deciding what to do next.\n"
 )
 # Image payloads are billed per tile, not per base64 character, so they must be
 # counted apart from text or the estimate is off by two orders of magnitude.
 _IMAGE_TOKENS = 1600
 _LOG = logging.getLogger(__name__)
-_AFTER_ACTION = re.compile(r"Captured after Action #(\d+)")
 
 
 def _content_size(content):
@@ -91,12 +90,15 @@ class ComputerUseRail(AgentRail):
         self._model_calls = 0
         self._state = TaskState()
 
-    async def before_invoke(self, ctx):
+    def _clear_advisories(self):
         self._no_effect_failures.clear()
         self._frame_digests.clear()
         self._still_streak.clear()
         self._pending_window = None
-        query = getattr(ctx.inputs, "query", None)
+
+    async def before_invoke(self, ctx):
+        self._clear_advisories()
+        query = getattr(getattr(ctx, "inputs", None), "query", None)
         if isinstance(query, str):
             self._state.set_task(query)
         await self._toolkit.check_desktop()
@@ -105,7 +107,9 @@ class ComputerUseRail(AgentRail):
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs):
             return
-        if inputs.tool_name != "computer_use":
+        if inputs.tool_name == "route_task":
+            remember_route(inputs.tool_msg, getattr(inputs.tool_result, "data", None))
+        if inputs.tool_name not in ("computer_use", "computer_use_reset"):
             self._pending_window = None
             self._no_effect_failures.clear()
             return
@@ -117,9 +121,17 @@ class ComputerUseRail(AgentRail):
             scope = item.get("observation_scope")
             if scope:
                 label = f"Image loaded from {item['source']}: {item['source_path']}"
-                self._image_scopes[label] = (scope, item["data_url"])
+                self._image_scopes[label] = ScopedImage(scope, item["data_url"], item.get("superseded") is True)
 
         raw = data.get("mcp_result")
+        stopped = user_stopped(data)
+        if stopped or inputs.tool_name == "computer_use_reset":
+            # A reset may carry an earlier script's receipts. It isn't a new
+            # failed input. A user stop also supersedes every retry advisory.
+            self._clear_advisories()
+            if isinstance(raw, dict):
+                remember_observations(inputs.tool_msg, raw, stopped=stopped)
+            return
         metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
         note = self._failure_advisory(data.get("execution_progress") or {}, metadata)
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
@@ -144,6 +156,11 @@ class ComputerUseRail(AgentRail):
         contradict a verified change elsewhere in the same call.
         """
         progress = data.get("execution_progress") or {}
+        if progress.get("stopReason") == "user_stopped":
+            return None
+        raw = data.get("mcp_result")
+        metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
+        full = metadata.get("receipts") or ()
         # Progress retains only the last eight receipts. Captions use absolute
         # action numbers even after the first receipts have fallen out.
         receipts = {
@@ -166,24 +183,31 @@ class ComputerUseRail(AgentRail):
             scope, url = item.get("observation_scope"), item.get("data_url")
             has_scope = isinstance(scope, str) and bool(scope)
             has_url = isinstance(url, str) and bool(url)
-            if not has_scope or not has_url:
+            if not has_scope or not has_url or item.get("superseded") is True:
                 continue
             digest = hashlib.blake2b(url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
             before = self._frame_digests.get(scope)
             self._frame_digests[scope] = digest
-            path = str(item.get("source_path") or "")
-            match = _AFTER_ACTION.search(path)
             if before is None:
                 continue
-            if match is None:
+            # Only structured metadata binds a frame to an action. OCR can contain action-like text.
+            action = item.get("captured_after_action")
+            if action is None:
                 if pending is None or receipts:
                     continue
                 if progress.get("completion") != "finished" or progress.get("isError"):
                     continue
+                path = str(item.get("source_path") or "")
                 refs = re.search(r"^Window references?: (\d+(?:, \d+)*)$", path, re.MULTILINE)
                 if not refs or pending not in refs.group(1).split(", "):
                     continue
-            elif receipts.get(int(match.group(1)), {}).get("status") not in ("dispatched", "verified"):
+            elif type(action) is int and action > 0:
+                receipt = receipts.get(action)
+                if receipt is None and len(full) == progress.get("receiptCount") and action <= len(full):
+                    receipt = full[action - 1]
+                if not isinstance(receipt, dict) or receipt.get("status") not in ("dispatched", "verified"):
+                    continue
+            else:
                 continue
             if before == digest:
                 streak = self._still_streak.get(scope, 0) + 1
@@ -195,23 +219,15 @@ class ComputerUseRail(AgentRail):
 
     def _failure_advisory(self, progress, metadata=None):
         metadata = metadata or {}
+        if progress.get("stopReason") == "user_stopped":
+            self._no_effect_failures.clear()
+            return None
         failure = progress.get("failure") or {}
         if progress.get("completion") == "unknown" or failure.get("effect") in ("possible", "partial"):
             self._no_effect_failures.clear()
             return "Observe the affected state before retrying. This call may already have changed it."
-        # Final MCP receipts retain impact; the recovery summary does not.
-        receipts = list(metadata.get("receipts", progress.get("receipts", ())))
-        if failure.get("receipt"):
-            receipts.append({**failure["receipt"], "impact": metadata.get("failure", {}).get("impact")})
-        if any(
-            isinstance(receipt, dict)
-            and (
-                receipt.get("status") == "dispatched"
-                or receipt.get("status") == "verified" and not confirmed_no_requested_input(receipt.get("impact"))
-            )
-            for receipt in receipts
-        ):
-            # Successful action evidence resets unless the SDK confirms no input.
+        if has_input_receipt(progress, metadata) or unconfirmed_posts(progress):
+            # An earlier native post may have no SDK receipt when the reply was lost.
             self._no_effect_failures.clear()
             return None
         finished_with_error = progress.get("completion") == "finished" and progress.get("isError")
@@ -246,12 +262,8 @@ class ComputerUseRail(AgentRail):
         # Drop leftover tooltips and closed-window frames before the hard cap,
         # so those transients cannot evict the current document or folder view.
         changed |= compact_transient_screenshots(messages)
-        # Cap tool screenshots before scope dedup so "unchanged from" notes
-        # cannot point at frames the hard cap is about to drop.
-        changed |= trim_screenshots(messages)
-        if self._image_scopes:
-            self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
-            changed |= images_changed
+        self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
+        changed |= images_changed
         # The same unbounded growth applies to text: a tree-heavy run carried
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)

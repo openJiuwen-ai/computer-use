@@ -3,6 +3,9 @@
 use super::*;
 use crate::projection::{rules, value_lines::covered_value_lines};
 
+mod neighbors;
+use neighbors::unique_matches;
+
 const VALUE_PREVIEW_LIMIT: usize = 1200;
 
 fn nonempty_text(value: &str) -> bool {
@@ -54,14 +57,14 @@ pub(crate) fn referenceable_caption(node: &ProjectionNode) -> Result<bool> {
         && node.field("control").is_none())
 }
 
-fn relation(label: &Box, target: &Box, competing_only: bool, field_like: bool) -> Option<&'static str> {
+fn relation(label: &Box, target: &Box, side: bool) -> Option<&'static str> {
     if !label.comparable(target) {
         return None;
     }
     if target.contains(label) {
         return Some("inside");
     }
-    if (!field_like && !competing_only) || label.intersection_area(target) > 0.0 {
+    if !side || label.intersection_area(target) > 0.0 {
         return None;
     }
     if label.vertical_overlap(target) >= 0.75 {
@@ -91,82 +94,14 @@ struct LabelMatch {
     assignable: bool,
 }
 
-fn unique_matches(
-    projection: &Projection,
-    labels: &[NodeId],
-    targets: &[NodeId],
-    geometry: &Geometry,
-) -> Result<Vec<LabelMatch>> {
-    let mut by_label = Vec::new();
-    let mut nearest_label = HashMap::new();
-    for &label in labels {
-        let Some(label_box) = geometry.get(&label) else {
-            continue;
-        };
-        let label_node = projection.display_node(label)?;
-        let mut candidates = Vec::new();
-        for &id in targets {
-            let Some(target_box) = geometry.get(&id) else { continue };
-            let target = projection.display_node(id)?;
-            if target.scope != label_node.scope || !same_blocking(target, label_node)? {
-                continue;
-            }
-            if let Some(relation) = relation(label_box, target_box, !caption_target(target), form_control(target)) {
-                let gap = match relation {
-                    "left" => target_box.x - label_box.right(),
-                    "right" => label_box.x - target_box.right(),
-                    "above" => target_box.y - label_box.bottom(),
-                    _ => 0.0,
-                };
-                // A control on the other side is evidence of ambiguity. Only a
-                // trailing-caption control has evidence for attaching that label.
-                let assignable =
-                    relation != "right" || matches!(role(&target.fields), "checkBox" | "radioButton" | "switch");
-                candidates.push(LabelMatch {
-                    label,
-                    target: id,
-                    relation,
-                    distance: gap / label_box.height,
-                    assignable,
-                });
-            }
-        }
-        if candidates.iter().any(|candidate| candidate.relation == "inside") {
-            candidates.retain(|candidate| candidate.relation == "inside");
-        }
-        if let Some(nearest) = candidates.iter().map(|c| c.distance).reduce(f64::min) {
-            candidates.retain(|c| c.distance <= nearest + 0.25);
-        }
-        for candidate in &candidates {
-            let nearest = nearest_label.entry(candidate.target).or_insert(f64::INFINITY);
-            *nearest = nearest.min(candidate.distance);
-        }
-        by_label.push(candidates);
-    }
-    let mut contenders = HashMap::new();
-    for c in by_label.iter().flatten() {
-        if c.distance <= nearest_label[&c.target] + 0.25 {
-            *contenders.entry(c.target).or_insert(0) += 1;
-        }
-    }
-    Ok(by_label
-        .into_iter()
-        .filter_map(|candidates| {
-            let [c] = candidates.as_slice() else { return None };
-            (c.assignable && contenders.get(&c.target) == Some(&1) && c.distance <= nearest_label[&c.target] + 0.25)
-                .then_some(*c)
-        })
-        .collect())
-}
-
 fn label_event(projection: &mut Projection, candidate: LabelMatch, kind: &str) -> Result<()> {
     let label = reference(projection, candidate.label)?;
     let target = reference(projection, candidate.target)?;
     projection.changes.push(Value::Map(vec![
         ("sourceRef".to_owned(), label.clone()),
         ("targetRef".to_owned(), target.clone()),
-        ("kind".to_owned(), Value::Text(kind.to_owned())),
-        ("relation".to_owned(), Value::Text(candidate.relation.to_owned())),
+        ("kind".to_owned(), Value::text(kind.to_owned())),
+        ("relation".to_owned(), Value::text(candidate.relation.to_owned())),
         ("geometrySources".to_owned(), Value::Seq(vec![label, target])),
     ]));
     Ok(())
@@ -189,7 +124,7 @@ pub(super) fn associate_labels(projection: &mut Projection, geometry: &Geometry,
                 }
                 if role(&child.fields) == "staticText" && child.children.is_empty() && !hidden(&child.fields)
                     && !any(&child.fields, &["labelTargets"])
-                    && !projection.targets.iter().any(|(source, targets)| *source == child.reference && !targets.is_empty())
+                    && !projection.sources.labels.linked(child.id)
                 {
                     labels.push(child.id);
                 }
@@ -201,12 +136,12 @@ pub(super) fn associate_labels(projection: &mut Projection, geometry: &Geometry,
                 let LabelMatch { label, target, .. } = candidate;
                 let label_node = projection.display_node(label)?;
                 let target_node = projection.display_node(target)?;
-                let label_region = source_region(projection, id, label)?;
+                let label_region = projection.source_partition(id, label);
                 if !caption_target(target_node)
                     || !complete_visible(&target_node.fields, &target_node.children)?
                     || !complete_visible(&label_node.fields, &label_node.children)?
                     || any(&target_node.fields, &["titleRef", "linkedLabel", "incompleteLabelRelation"])
-                    || label_region.is_none() || label_region != source_region(projection, id, target)?
+                    || label_region.is_none() || label_region != projection.source_partition(id, target)
                     || label_node.scope != target_node.scope || !same_blocking(label_node, target_node)?
                 {
                     continue;
@@ -219,10 +154,9 @@ pub(super) fn associate_labels(projection: &mut Projection, geometry: &Geometry,
                 if own_value || covered_value_lines(projection, target_node, &parts, evidence)?.is_some() {
                     continue;
                 }
-                if !projection.options.defer_visual_composition
-                    && !any(&target_node.fields, &["name", "description", "preserveGroup"])
-                    && projection.passive_caption(label_node, target_node, &parts)?
-                {
+                let promoted = !any(&target_node.fields, &["name", "description", "preserveGroup"])
+                    && projection.passive_caption(label_node, target_node, &parts)?;
+                if !projection.options.defer_visual_composition && promoted {
                     projection.adopt(target, &parts, "name", " ", false)?;
                     projection.fold(label, target, "associate_spatial_labels", "label")?;
                     label_event(projection, candidate, "spatial-label")?;
@@ -234,6 +168,9 @@ pub(super) fn associate_labels(projection: &mut Projection, geometry: &Geometry,
                     annotate(projection, target, "visualLabelRef", label_ref.clone())?;
                     add_context(projection, target, std::slice::from_ref(&label_ref))?;
                     label_event(projection, candidate, "spatial-label-reference")?;
+                }
+                if projection.options.defer_visual_composition && promoted {
+                    projection.numbering_captions.insert(label);
                 }
             }
         }

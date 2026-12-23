@@ -7,7 +7,7 @@ use super::Value;
 pub(crate) fn tagged(kind: &str, key: &str, value: String) -> Value {
     Value::Map(vec![
         ("$type".into(), Value::Text(kind.into())),
-        (key.into(), Value::Text(value)),
+        (key.into(), Value::text(value)),
     ])
 }
 
@@ -16,7 +16,7 @@ pub(crate) fn record(items: Vec<(String, Value)>) -> Value {
         Value::Map(vec![
             ("$type".into(), Value::Text("map".into())),
             ("entries".into(), Value::Seq(items.into_iter()
-                .map(|(key, item)| Value::Seq(vec![Value::Text(key), item])).collect())),
+                .map(|(key, item)| Value::Seq(vec![Value::text(key), item])).collect())),
         ])
     } else {
         Value::Map(items)

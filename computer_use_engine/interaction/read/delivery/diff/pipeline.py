@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import diagnostic
-from computer_use.interaction.read.delivery.diff.model import PURE, PlannedDelivery
+from computer_use.interaction.read.delivery.diff.model import PURE, PlannedDelivery, SelectedText
 from computer_use.interaction.read.delivery.diff.passes.plan_full_delivery import (
     stage as plan_full_delivery,
 )
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from computer_use.pipeline.core import Control, Step
 
 
-class _RenderPlannedDelivery(Node["PlannedDelivery", "str"]):
+class _RenderPlannedDelivery(Node["PlannedDelivery", "SelectedText"]):
     """Run the shared terminal rendering flow for the selected observation delivery.
 
     Attributes:
@@ -40,13 +40,17 @@ class _RenderPlannedDelivery(Node["PlannedDelivery", "str"]):
     def __init__(self) -> None:
         self.rendering = DocumentRenderingPipeline()
         self.children = (self.rendering,)
-        super().__init__("RenderPlannedDelivery", Contract(PlannedDelivery, str, PURE))
+        super().__init__("RenderPlannedDelivery", Contract(PlannedDelivery, SelectedText, PURE))
 
-    def _run(self, value: PlannedDelivery, control: Control) -> str:
+    def _run(self, value: PlannedDelivery, control: Control) -> SelectedText:
         observation = value.observation
         plan = value.plan
-        summaries = plan.summaries if isinstance(plan, RustDeltaPlan) else (
+        summaries = plan.summaries if isinstance(plan, RustDeltaPlan) else tuple(
             None if tree is None else (len(tree.changes), len(tree.missing), len(tree.context)) for tree in plan.trees
+        )
+        modes = tuple(
+            "full" if counts is None or plan.mode == "full" else "diff" if counts[0] or counts[1] else "unchanged"
+            for counts in summaries
         )
         diagnostic(
             {
@@ -58,12 +62,12 @@ class _RenderPlannedDelivery(Node["PlannedDelivery", "str"]):
                     {"mode": "full", "reason": "new-or-replaced-native-scope"}
                     if counts is None
                     else {
-                        "mode": "diff" if counts[0] or counts[1] else "unchanged",
+                        "mode": mode,
                         "changed": counts[0],
                         "missing": counts[1],
                         "context": counts[2],
                     }
-                    for counts in summaries
+                    for mode, counts in zip(modes, summaries, strict=True)
                 ],
             }
         )
@@ -72,24 +76,25 @@ class _RenderPlannedDelivery(Node["PlannedDelivery", "str"]):
             request = DocumentRenderRequest(
                 document, value.plan, observation.get("publicApi", False), observation.get("presentationDraft")
             )
-            return self.rendering.run(request, control)
-        return observation["state"]["text"]
+            body = self.rendering.run(request, control)
+            return SelectedText(body, plan.mode, modes)
+        return SelectedText(observation["state"]["text"], "full", ())
 
-    async def _arun(self, value: PlannedDelivery, control: Control) -> str:
+    async def _arun(self, value: PlannedDelivery, control: Control) -> SelectedText:
         return self._run(value, control)
 
 
-class DeliverySelectionPipeline(Pipeline["DeliverySelection", "str"]):
+class DeliverySelectionPipeline(Pipeline["DeliverySelection", "SelectedText"]):
     """Choose full or diff text for an observation delivery.
 
     Use the request and compatible previous baseline to select complete text or a contextual
-    tree diff. Return the selected text for the observation event.
+    tree diff. Retain the decision alongside the text for history accounting.
     """
 
     def __init__(self) -> None:
         super().__init__(root=self.build())
 
-    def build(self) -> Step[DeliverySelection, str]:
+    def build(self) -> Step[DeliverySelection, SelectedText]:
         return Sequence(
             name="DeliverySelectionPipeline",
             steps=[

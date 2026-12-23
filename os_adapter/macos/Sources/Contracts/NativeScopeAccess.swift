@@ -25,12 +25,10 @@ import ApplicationServices
     func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)?
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)?
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input?
-    func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow?
+    func heldDragBoundary(_ scope: NativeDragSession.Scope) -> (@MainActor () throws -> Void)?
+    func fixedInputWindow(_ source: NativeUnitTarget) throws -> NativeFixedInputWindow?
     func checkWindowCloseControl(original: [String: Any], target: [String: Any], recoverable: Bool) throws
-    func inputBinding(_ raw: Any?, input: Bool, addressedAction: Bool) throws -> (
-        wire: [String: Any], blocked: [String], node: String?
-    )
-    func windowKeyboardQueryScope(_ raw: Any?) throws -> NativeInputScope?
+    func inputBinding(_ raw: Any?, input: Bool, addressedAction: Bool) throws -> NativeInputBinding
     func presentedPopupPress(_ raw: Any?) throws -> NativePresentedPopupPress?
     func popupPointerBoundary(_ raw: Any?, qualification: NativePopupPointerQualification) throws -> [String]
     func qtComboChoiceBoundary(_ raw: Any?, qualification: NativeQtComboChoice) throws -> [String]
@@ -51,11 +49,10 @@ extension NativeScopeAccess {
     func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)? { nil }
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)? { nil }
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input? { nil }
-    func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow? { nil }
+    func fixedInputWindow(_ source: NativeUnitTarget) throws -> NativeFixedInputWindow? { nil }
     func checkWindowCloseControl(original: [String: Any], target: [String: Any], recoverable: Bool) throws {
         throw DriverError("the original window close relation cannot be rechecked", code: .observationIncomplete)
     }
-    func windowKeyboardQueryScope(_ raw: Any?) throws -> NativeInputScope? { nil }
     func presentedPopupPress(_ raw: Any?) throws -> NativePresentedPopupPress? { nil }
     func qtComboChoiceBoundary(_ raw: Any?, qualification: NativeQtComboChoice) throws -> [String] {
         throw DriverError("qualified Qt choice boundary unavailable", code: .inputUnavailable)
@@ -76,7 +73,7 @@ extension NativeScopeAccess {
     func legacyKeyboardBoundary(_ anchor: NativeKeyboardBoundaryAnchor) throws -> [String] {
         throw DriverError("fixed keyboard boundary adapter unavailable", code: .inputUnavailable)
     }
-    func inputBinding(_ raw: Any?) throws -> (wire: [String: Any], blocked: [String], node: String?) {
+    func inputBinding(_ raw: Any?) throws -> NativeInputBinding {
         try inputBinding(raw, input: false, addressedAction: false)
     }
 }

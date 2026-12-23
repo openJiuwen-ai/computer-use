@@ -33,13 +33,16 @@ struct NativeTextSelection: Equatable {
         return readRanges(textUTF16Count: count, field)
     }
 
+    static func characterCount(_ raw: CFTypeRef) -> Int? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            let count = Int(number.stringValue), count >= 0
+        else { return nil }
+        return count
+    }
+
     private static func extent(_ field: (String) -> AXRead<CFTypeRef>, allowValueFallback: Bool = true) -> Int? {
         switch field(kAXNumberOfCharactersAttribute) {
-        case .value(let raw):
-            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                let count = Int(number.stringValue), count >= 0
-            else { return nil }
-            return count
+        case .value(let raw): return characterCount(raw)
         case .unsupported, .unavailable(.noValue):
             guard allowValueFallback else { return nil }
             // AppKit AX/NSRange uses UTF-16, not grapheme/scalar counts.

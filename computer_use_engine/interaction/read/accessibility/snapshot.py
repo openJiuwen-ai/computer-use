@@ -97,6 +97,9 @@ class ReadCaptureHandle(Protocol):
     def busy_nodes(self) -> Sequence[str]:
         ...
 
+    def control_states(self, token: str) -> Record | None:
+        ...
+
     def node_view(self, token: str, fields: Sequence[str] | None = None) -> Record | None:
         ...
 
@@ -124,6 +127,12 @@ class ReadCaptureHandle(Protocol):
     def selected_click_target(self, token: str) -> str | None:
         ...
 
+    def focused_editor(self, token: str) -> bool:
+        ...
+
+    def selected_item_only(self, token: str) -> bool:
+        ...
+
     def selected_copy_target(self) -> str | None:
         ...
 
@@ -139,7 +148,16 @@ class ReadCaptureHandle(Protocol):
     def refreshable(self) -> bool:
         ...
 
+    def visual_text_needed(self) -> bool:
+        ...
+
+    def web_body_unobserved(self) -> bool:
+        ...
+
     def window_content_unexposed(self) -> bool:
+        ...
+
+    def needs_visual_feedback(self) -> bool:
         ...
 
     def same_content_scope(self, after: ReadCaptureHandle) -> bool:

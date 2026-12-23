@@ -4,6 +4,7 @@ import AppKit
 import CoreMedia
 import CoreVideo
 import Darwin
+import FrameRingBridge
 @preconcurrency import ScreenCaptureKit
 
 /// Publishes raw BGRA frames into one POSIX shared-memory ring.
@@ -82,7 +83,7 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
         self.slotBytes = slotBytes
     }
 
-    static func start(
+    @MainActor static func start(
         name: String, kind: String, fps: Int, selector: String, title: String, region: [String: Any]?
     ) async throws -> FrameStreamProducer {
         guard CGPreflightScreenCaptureAccess() else {
@@ -97,7 +98,7 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
         let stride = width * 4
         let slotBytes = 160 + stride * height
         let size = 256 + slotBytes * 3
-        let opened = try openRing(name: name, size: size)
+        let opened = try NativeFrameRing.open(name: name, size: size)
         let producer = FrameStreamProducer(
             width: width, height: height, mapping: opened.mapping, size: size, fd: opened.fd, shmName: opened.name,
             crop: crop, stride: stride, slotBytes: slotBytes)
@@ -115,8 +116,14 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
             config.pixelFormat = kCVPixelFormatType_32BGRA
             let stream = SCStream(filter: target.filter, configuration: config, delegate: producer)
             try stream.addStreamOutput(producer, type: .screen, sampleHandlerQueue: producer.queue)
+            let starts = ScreenCaptureReply.Starts()
+            do {
+                try await starts.start(stream)
+            } catch {
+                _ = await starts.finish()
+                throw error
+            }
             producer.stream = stream
-            try await ScreenCaptureReply.start(stream)
             return producer
         } catch {
             await producer.stop()
@@ -328,22 +335,23 @@ private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDeleg
         return CGRect(x: left, y: top, width: croppedWidth, height: croppedHeight)
     }
 
-    private static func openRing(name: String, size: Int) throws -> (fd: Int32, mapping: UnsafeMutableRawPointer, name: String) {
-        let candidates = name.hasPrefix("/") ? [name] : [name, "/" + name]
-        for candidate in candidates {
-            let fd = candidate.withCString { shm_open($0, O_CREAT | O_RDWR, 0o600) }
-            if fd < 0 { continue }
-            if ftruncate(fd, off_t(size)) != 0 {
-                close(fd)
-                continue
-            }
-            let mapping = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-            if mapping == MAP_FAILED {
-                close(fd)
-                continue
-            }
-            return (fd, mapping!, candidate)
+}
+
+enum NativeFrameRing {
+    static func open(name: String, size: Int) throws -> (fd: Int32, mapping: UnsafeMutableRawPointer, name: String) {
+        // Python's SharedMemory opens the POSIX name with a leading slash.
+        let path = name.hasPrefix("/") ? name : "/" + name
+        let fd = path.withCString { CUCreateFrameRing($0) }
+        guard fd >= 0 else {
+            throw DriverError("frame ring could not be created", code: .desktopUnavailable)
         }
-        throw DriverError("frame ring could not be created", code: .desktopUnavailable)
+        guard ftruncate(fd, off_t(size)) == 0,
+              let mapping = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
+              mapping != MAP_FAILED else {
+            close(fd)
+            shm_unlink(path)
+            throw DriverError("frame ring could not be mapped", code: .desktopUnavailable)
+        }
+        return (fd, mapping, path)
     }
 }

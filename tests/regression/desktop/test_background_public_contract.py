@@ -1673,7 +1673,7 @@ def test_background_gate_verifies_the_attachment_and_preserves_the_existing_canv
 
 def test_background_selection_has_no_agent_arguments():
     expected = {
-        Computer: "(*, allow_global_input=True, app_provider=None)",
+        Computer: "(*, allow_global_input=True, input_mode='default', app_provider=None)",
         App.read: "(self, *, view='tree', full=False, menu_path=None, allow_foreground=False, window=None, visual='never')",
         App.click: "(self, options=None, *, at, window=None, force_pointer=False, observe=True)",
         App.paste: "(self, text, *, window=None)",

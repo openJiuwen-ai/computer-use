@@ -159,7 +159,7 @@ def test_compact_tree_exposes_menu_open_action_for_its_control(native_read):
     after_native = _capture(native_read, "Repeat", actions=(primary, show_menu, scroll_into_view), **options)
     before, after = _document(before_native), _document(after_native)
 
-    expected = '0 menu button Repeat, Actions: "AXShowMenu"'
+    expected = '0 menu button Repeat, Actions: AXPress, AXShowMenu, Enabled: ?'
     assert expected in after.text.splitlines()
     assert "Triggers the action" not in after.text
     assert "Scroll to visible" not in after.text
@@ -178,8 +178,8 @@ def test_named_menu_command_is_visible_without_a_popup_flag(native_read):
     plain = _capture(native_read, "Button", **options)
     with_popup = _capture(native_read, "Button", has_popup=True, **options)
 
-    assert 'Actions: "AXShowMenu"' in _document(with_popup).text
-    assert 'Actions: "AXShowMenu"' in _document(plain).text
+    for snapshot in (plain, with_popup):
+        assert "Actions: AXPress, AXShowMenu" in _document(snapshot).text
     assert "AXShowMenu" in plain.numbered.element_details("0", ("session", None, None, "surface", None))
 
 
@@ -191,7 +191,7 @@ def test_repeated_menu_action_is_shown_on_each_control(native_read):
     )
     lines = _document(frame).text.splitlines()
     for number, name in enumerate(("Repeat", "Time zone", "Duration"), start=1):
-        assert any(line.strip() == f'{number} menu button {name}, Actions: "AXShowMenu"' for line in lines)
+        assert any(line.strip() == f'{number} menu button {name}, Actions: AXShowMenu' for line in lines)
 
 
 def test_compact_tree_defers_bare_hover_actions_to_element_details(native_read):
@@ -220,13 +220,13 @@ def test_native_diff_overrides_action_catalogue_coverage_for_one_reference(nativ
     before_native = _capture(native_read, "Window", sibling="Unchanged", actions_complete=False)
     after_native = _capture(native_read, "Window", sibling="Unchanged", actions_complete=True)
     before, after = _document(before_native), _document(after_native)
-    assert "0 window Window, Secondary Actions: <unavailable>" in before.text
+    assert "0 window Window, Action list: incomplete" in before.text
     baseline = ComparisonDocument.from_spill_data(ComparisonDocument.capture(before).spill_data())
     plan = plan_document_diff(baseline, after, before_native.refs, after_native.refs)
     delivered = render_document(after, plan, public_api=True)
     assert plan.mode == "diff"
     assert [line for line in delivered.splitlines() if line.startswith("~")] == ["~0 window Window"]
-    assert "Element 0: Secondary Actions catalogue is now complete." in delivered
+    assert "Element 0: Action list complete." in delivered
     assert "Unchanged" not in delivered
 
 
@@ -296,11 +296,11 @@ def test_application_content_appends_to_rendered_windows_without_losing_source_b
     document = window_delivery.RenderedWindowTrees(["Tree: unavailable"], [], {}, (), frozenset(), 0)
     binding, tree, owner = Binding("s", "app-content", None, "root", "node"), object(), object()
     content = (binding, tree, DisplayDocument.join(["Background application content"]), owner)
-    monkeypatch.setattr(window_delivery, "publish", lambda _controller, _ui, _text, _image, **fields: fields)
+    monkeypatch.setattr(window_delivery, "publish", lambda _c, _ui, text, _img, **fields: {"text": text.text, **fields})
     result = window_delivery.deliver_windows(
         None, ui, request, batch, [], ViewImages(None, (), [], False), document, (content, None), [],
     )
-    assert document.lines[0] == "Tree: full"
+    assert result["text"].startswith("Tree: full\n")
     assert result["trees"] == ((binding, tree),)
     assert result["content_owner"] is owner
     assert result["captured_trees"] == ()
@@ -323,7 +323,7 @@ def test_details_only_action_does_not_add_a_compact_diff(native_read):
     document = _document(visible)
     plan = plan_document_diff(baseline, document, before.refs, visible.refs)
     assert plan.mode == "diff"
-    expected = '0 button Button, Secondary Actions: "AppSpecificAction"'
+    expected = "0 button Button, Secondary Actions: AppSpecificAction, Enabled: ?"
     assert expected in document.text.splitlines()
     assert f"~{expected}" in render_document(document, plan, public_api=True).splitlines()
 
@@ -389,11 +389,49 @@ def test_short_action_list_keeps_the_complete_captured_catalogue(native_read):
     for complete, hint in [(True, "2 more actions"), (False, "more action details")]:
         snap = _capture(native_read, "Tasks", actions=actions, actions_complete=complete, **options)
         document = _document(snap)
-        assert '"Custom1" ("Command"), "Custom2" ("Command")' in document.text
+        assert 'Command [name: "Custom1"], Command [name: "Custom2"]' in document.text
         assert f"{hint} (details: element 0)" in document.text
         details = snap.numbered.element_details("0", ("session", None, None, "surface", None))
         assert all(action["name"] in details for action in actions)
         assert plan_document_diff(document, document, snap.refs, snap.refs).mode == "unchanged"
+
+
+def test_dense_menus_keep_each_command_on_its_owner_in_full_and_diff(native_read):
+    def page(status):
+        items = tuple((f"slot{k}", f"Sort {status if k == 3 else k}") for k in range(9))
+        return _capture(
+            native_read, "Tasks", features=("nativeActionIntents",),
+            actions=({"name": "AXShowMenu", "description": "Shows the menu"},), menu_children=items,
+        )
+
+    old, new = page("before"), page("after")
+    document = _document(new)
+    legend = "+menu means this element lists AXShowMenu."
+    assert legend not in document.text
+    assert "+menu" not in document.text
+    for index in range(9):
+        ref = new.aliases[f"slot{index}"]
+        title = f"Sort {'after' if index == 3 else index}"
+        assert f"{ref} menu button {title}, Actions: AXShowMenu" in document.text
+        assert "AXShowMenu" in new.numbered.element_details(ref, ("session", None, None, "surface", None))
+    assert 'Shows the menu [name: "AXShowMenu"]' in _document(new, details=True).text
+    delta = plan_document_diff(_document(old), document, old.refs, new.refs)
+    delivered = render_document(document, delta, public_api=True)
+    assert delta.mode == "diff"
+    assert legend not in delivered
+    assert f'{new.aliases["slot3"]} menu button Sort after, Actions: AXShowMenu' in delivered
+    assert "Sort 7" not in delivered
+
+
+def test_dense_menus_never_rename_custom_commands_or_hide_the_other_action(native_read):
+    items = tuple((f"slot{k}", f"Sort {k}") for k in range(9))
+    commands = ({"name": "AXShowMenu"}, {"name": "Pin", "description": "Keep in tray"})
+    snapshot = _capture(native_read, "Tasks", actions=commands, menu_children=items, features=("nativeActionIntents",))
+    body = _document(snapshot).text
+    assert "+menu" not in body
+    for k in range(9):
+        row = next(line for line in body.splitlines() if f"Sort {k}" in line)
+        assert "Pin" in row and "AXShowMenu" in row
 
 
 def test_localized_action_has_one_callable_english_key_on_the_original_element(native_read):
@@ -403,7 +441,7 @@ def test_localized_action_has_one_callable_english_key_on_the_original_element(n
                     features=("nativeActionIntents",))
     scope = ("session", None, None, "surface", None)
     document = _document(snap)
-    assert 'Actions: "AXShowMenu", "Delete"' in document.text
+    assert "Actions: AXShowMenu, Delete" in document.text
     assert "Target:" not in document.text
     rows, _ = snap.numbered.retained_bindings(scope, False)
     assert rows[0]["action_aliases"] == {"AXShowMenu": "AXShowMenu", "Delete": raw}

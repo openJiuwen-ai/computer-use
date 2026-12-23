@@ -40,7 +40,7 @@ def capture(engine, platform, actions):
 def test_public_key_selects_only_its_original_native_command(native_read, platform):
     name = "Name:删除\nTarget:0x0\nSelector:(null)" if platform == "macos" else "删除"
     text, snapshot = capture(native_read, platform, [{"name": name, "description": "删除"}])
-    assert '"Delete"' in text
+    assert re.search(r'Actions: Delete(?:,|$)', text, re.MULTILINE)
     request = ExecuteAction(None, Intent("action", {"action": "Delete"}), snapshot["binding"], snapshot=snapshot)
     intent = ActionPlan(request).native_intent()
     assert intent.parameters == {"action": name}
@@ -91,7 +91,7 @@ def test_generated_keys_preserve_existing_description_calls(native_read, platfor
     for order in (actions, list(reversed(actions))):
         text, snapshot = capture(native_read, platform, [{"name": n, "description": d} for n, d in order])
         assert selected_command(snapshot, "Delete", order) == "RemoveFromList"
-        key = re.search(r'"(Delete_[a-f0-9]+)"', text).group(1)
+        key = re.search(r'\b(Delete_[a-f0-9]+)\b', text).group(1)
         assert selected_command(snapshot, key, order) == "删除"
         keys.append(key)
     assert keys[0] == keys[1]
@@ -169,7 +169,7 @@ def test_retained_element_uses_only_its_own_latest_read_keys(native_read, monkey
 
     monkeypatch.setattr(controller.reader.reader, "read", read)
     monkeypatch.setattr(controller.transport, "request", request)
-    assert '"Delete"' in element.read().text
+    assert re.search(r'Actions: Delete(?:,|$)', element.read().text, re.MULTILINE)
     element.perform_action("Delete")
     catalogue.append({"name": "Delete"})
     root = "different-element"
@@ -178,7 +178,7 @@ def test_retained_element_uses_only_its_own_latest_read_keys(native_read, monkey
     assert element._snapshot["action_aliases"]["Delete"] == "删除"
     root = binding.node
     text = element.read().text
-    key = re.search(r'"(Delete_[a-f0-9]+)"', text).group(1)
+    key = re.search(r'\b(Delete_[a-f0-9]+)\b', text).group(1)
     element.perform_action("Delete")
     element.perform_action(key)
     assert dispatched == deliveries == ["删除", "Delete", "删除"]

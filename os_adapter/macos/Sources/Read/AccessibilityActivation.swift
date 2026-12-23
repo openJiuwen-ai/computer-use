@@ -32,6 +32,7 @@ import ApplicationServices
     private struct Attempt {
         let process: NativeProcessIdentity
         var manualAcknowledgedAt: TimeInterval? = nil
+        var enhancedRequestedAt: TimeInterval? = nil
     }
     private var attempted: [pid_t: Attempt] = [:]
 
@@ -80,6 +81,12 @@ import ApplicationServices
             activity?.returned(status: Int(status.rawValue))
             if attribute == .manual, status == .success, attempted[process.pid]?.process == process {
                 attempted[process.pid]?.manualAcknowledgedAt = now()
+            } else if attribute == .enhanced, status == .notImplemented || status == .success,
+                attempted[process.pid]?.process == process
+            {
+                // Some web providers queue a mode change and still return the
+                // superclass error. Remember timing only, never input readiness.
+                attempted[process.pid]?.enhancedRequestedAt = now()
             }
             // Get/set support can differ. A failed read is not permission to
             // select the legacy route; only the setter's explicit rejection is.
@@ -88,6 +95,87 @@ import ApplicationServices
             }
         }
         return Outcome(kind: .unsupported, attribute: .enhanced, writeStatus: .attributeUnsupported)
+    }
+
+    /// A reduced web provider can expose a real control and its label but
+    /// publish neither the toggle value nor its action until full mode starts.
+    /// Only this first interval, this process and a complete action catalogue
+    /// justify refreshing. A short request keeps its original facts.
+    func pendingWebRead(
+        _ sample: NativeCollectedObservation, pid: pid_t, startedAt: TimeInterval,
+        now: TimeInterval, deadline: TimeInterval
+    ) -> (process: NativeProcessIdentity, readyAt: TimeInterval)? {
+        guard let attempt = attempted[pid], let requestedAt = attempt.enhancedRequestedAt else { return nil }
+        // Chromium posts the complete accessibility mode update after a
+        // two-second debounce. Allow one renderer turn after that transition.
+        let readyAt = requestedAt + 2.1
+        guard startedAt < readyAt, max(now, readyAt) + Self.refreshReserve(now - startedAt) < deadline,
+            Self.reducedWebToggle(sample)
+        else { return nil }
+        return (attempt.process, readyAt)
+    }
+
+    private static func reducedWebToggle(_ sample: NativeCollectedObservation) -> Bool {
+        guard let root = sample.nodes.first, sample.roots.first == root.id,
+            root.values[kAXRoleAttribute] as? String == kAXWindowRole,
+            sample.nodes.contains(where: { $0.values[kAXRoleAttribute] as? String == "AXWebArea" }),
+            sample.nodes.contains(where: { node in
+                guard let role = node.values[kAXRoleAttribute] as? String,
+                    role == kAXCheckBoxRole || role == kAXRadioButtonRole,
+                    node.values[kAXEnabledAttribute] as? Bool == true, node.values[kAXValueAttribute] as? String == "",
+                    node.actions["state"] as? String == "complete", let actions = node.actions["items"] as? [[String: Any]],
+                    !actions.contains(where: { $0["name"] as? String == kAXPressAction })
+                else { return false }
+                return node.extra.contains { property in
+                    guard case .catalogue(let names) = property else { return false }
+                    return names.contains("ChromeAXNodeId") && names.contains(kAXValueAttribute)
+                }
+            })
+        else { return false }
+        return true
+    }
+
+    private static func refreshReserve(_ initialDuration: TimeInterval) -> TimeInterval {
+        // A complete tree may cost more than its initial reduced counterpart.
+        max(0.5, 2 * initialDuration)
+    }
+
+    func settlePendingWebRead(
+        _ sample: NativeCollectedObservation, pid: pid_t, startedAt: TimeInterval, deadline: TimeInterval,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        identify: (pid_t) -> NativeProcessIdentity? = { NativeProcessIdentity.read($0) },
+        check: @MainActor () throws -> Void,
+        refresh: @MainActor () async throws -> NativeCollectedObservation
+    ) async throws -> NativeCollectedObservation {
+        let completedAt = now()
+        guard let pending = pendingWebRead(sample, pid: pid, startedAt: startedAt, now: completedAt, deadline: deadline)
+        else { return sample }
+        var current = sample
+        var reserve = Self.refreshReserve(completedAt - startedAt)
+        // A queued mode change and the renderer's publication are separate.
+        // Only an unchanged reduced signature permits one later sample.
+        for (index, earliest) in [pending.readyAt, pending.readyAt + 0.25].enumerated() {
+            guard max(earliest, now()) + reserve < deadline else { break }
+            try check()
+            let wait = earliest - now()
+            if NativeMetrics.spansEnabled {
+                diagnose(["kind": "web_toggle_provider_settle", "pid": pid,
+                          "sample": index + 1, "remainingMs": max(0, wait) * 1000])
+            }
+            if wait > 0 { try await sleep(wait) }
+            try check()
+            let start = now()
+            guard start + reserve < deadline, let actual = identify(pid) else { break }
+            guard actual == pending.process else {
+                throw DriverError("the original web observation has expired", code: .staleTarget)
+            }
+            current = try await refresh()
+            guard index == 0, current.surface == sample.surface, current.roots == sample.roots,
+                Self.reducedWebToggle(current) else { break }
+            reserve = max(reserve, Self.refreshReserve(now() - start))
+        }
+        return current
     }
 
     func manualActivationReadyAt(_ process: NativeProcessIdentity) -> TimeInterval? {

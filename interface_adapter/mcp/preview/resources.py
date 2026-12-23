@@ -16,9 +16,25 @@ UI_MIME = "text/html;profile=mcp-app"
 FRAME_URI = "computer-use-preview://session/frame"
 SOURCE_URI = "computer-use-preview://session/source"
 CATALOG_URI = "computer-use://experience/catalog"
+PROGRESS_URI = "computer-use://execution/progress"
 
 
-def register(server, stream, *, experiences=None):
+def _progress_identity(address):
+    parsed = urlsplit(address)
+    if parsed.fragment:
+        raise ValueError("Unexpected progress fragment.")
+    if not parsed.query:
+        return {}
+    query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+    if set(query) != {"sessionId", "executionId"}:
+        raise ValueError("Specify both sessionId and executionId.")
+    execution_id = query["executionId"][0]
+    if not execution_id.isascii() or not execution_id.isdigit() or len(execution_id) > 20:
+        raise ValueError("Invalid executionId.")
+    return {"session_id": query["sessionId"][0], "execution_id": int(execution_id)}
+
+
+def register(server, stream, *, experiences=None, progress=None):
     async def local_media():
         if os.environ.get("COMPUTER_USE_PREVIEW_LOCAL_MEDIA") == "1":
             try:
@@ -32,11 +48,20 @@ def register(server, stream, *, experiences=None):
 
     @server.list_resources()
     async def resources():
-        return [types.Resource(uri=UI_URI, name="Window preview", mimeType=UI_MIME)]
+        listing = [types.Resource(uri=UI_URI, name="Window preview", mimeType=UI_MIME)]
+        if progress is not None:
+            listing.append(types.Resource(
+                uri=PROGRESS_URI, name="Recent execution progress", mimeType="application/json",
+                description="Read this connection's latest and interrupted progress without resetting the worker.",
+            ))
+        return listing
 
     @server.read_resource()
     async def read(uri):
         address = str(uri)
+        if progress is not None and address.partition("?")[0] == PROGRESS_URI:
+            record = progress(**_progress_identity(address))
+            return [ReadResourceContents(json.dumps(record), "application/json")]
         if experiences is not None and address.partition("?")[0] == CATALOG_URI:
             query = parse_qs(urlsplit(address).query).get("text", [""])[0]
             catalog = json.dumps(experiences.mentioned(query), ensure_ascii=False)
@@ -65,13 +90,20 @@ def register(server, stream, *, experiences=None):
         frame = await stream.snapshot(sequence, current=True) if current else await stream.snapshot(sequence)
         return [ReadResourceContents(json.dumps(frame), "application/json")]
 
-    if experiences is not None:
+    if experiences is not None or progress is not None:
         @server.list_resource_templates()
         async def templates():
-            return [
-                types.ResourceTemplate(
+            listing = []
+            if experiences is not None:
+                listing.append(types.ResourceTemplate(
                     uriTemplate=CATALOG_URI + "{?text}",
                     name="Published methods for named applications",
                     mimeType="application/json",
-                )
-            ]
+                ))
+            if progress is not None:
+                listing.append(types.ResourceTemplate(
+                    uriTemplate=PROGRESS_URI + "{?sessionId,executionId}",
+                    name="Execution progress in the current connection",
+                    mimeType="application/json",
+                ))
+            return listing

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::super::{
+    regions::RegionRun,
     field_text, role, same_prefix, synthetic_key, truth, Block, BlockId, GeometricContext, GeometricPlan,
     GeometryError, Relation, Result,
 };
@@ -27,16 +28,6 @@ struct RecordCandidate<'a> {
     shape: Vec<ContentShape>,
     bounds: &'a Box,
     complex: bool,
-}
-
-pub(in crate::geometric) fn child_relations(relations: &[Relation]) -> HashMap<NodeId, Vec<usize>> {
-    let mut children = HashMap::<_, Vec<_>>::new();
-    for (index, relation) in relations.iter().enumerate() {
-        if relation.kind == "children" {
-            children.entry(relation.source).or_default().push(index);
-        }
-    }
-    children
 }
 
 pub(in crate::geometric) fn confirmed_children(
@@ -64,7 +55,7 @@ fn boundary(role: &str) -> bool {
 
 pub(in crate::geometric) fn known_control(context: &GeometricContext<'_>, reference: NodeId) -> bool {
     let Some(node) = context.projection.node(reference) else { return false };
-    let Some(atom) = context.atoms.and_then(|atoms| atoms.get(&reference)) else { return false };
+    let Some(atom) = context.shapes.and_then(|atoms| atoms.get(&reference)) else { return false };
     let capabilities = node.field("capabilities");
     let reported = ["click", "typeText", "replaceText"].into_iter().any(|key| {
         capabilities.and_then(|value| value.get(key)).and_then(Value::as_str) == Some("available")
@@ -88,8 +79,9 @@ fn record_candidate<'a>(
     context: &GeometricContext<'a>,
     key: BlockId,
     child_index: &HashMap<NodeId, Vec<usize>>,
+    eligible: &mut HashMap<NodeId, bool>,
 ) -> Option<RecordCandidate<'a>> {
-    let atoms = context.atoms?;
+    let atoms = context.shapes?;
     let block = plan.block(key)?;
     let reference = block.primary_ref?;
     let node = context.projection.node(reference)?;
@@ -103,13 +95,17 @@ fn record_candidate<'a>(
     }
     let parent = node.parent?;
     let outer_node = context.projection.node(parent)?;
-    if plan.projected_parents.get(&reference) != Some(&parent)
-        || matches!(native_role(outer_node), Some("table" | "outline"))
-        || outer_node.native_children.iter().filter(|&&child| {
-            matches!(context.projection.node(child).and_then(native_role), Some("group" | "row"))
-        }).take(2).count() < 2
-        || !confirmed_children(&plan.relations, child_index, parent, &outer_node.native_children)
-    {
+    if plan.projected_parents.get(&reference) != Some(&parent) { return None; }
+    if !*eligible.entry(parent).or_insert_with(|| {
+        let members = &outer_node.native_children;
+        let projection = context.projection;
+        projection.work.count(projection.root, "record_parent_members", members.len());
+        !matches!(native_role(outer_node), Some("table" | "outline"))
+            && members.iter().filter(|&&child| {
+                matches!(projection.node(child).and_then(native_role), Some("group" | "row"))
+            }).take(2).count() == 2
+            && confirmed_children(&plan.native.relations, child_index, parent, members)
+    }) {
         return None;
     }
     let bounds = context.geometry.get(&reference)?;
@@ -139,7 +135,7 @@ fn record_candidate<'a>(
             return None;
         }
         if !node.native_children.is_empty()
-            && !confirmed_children(&plan.relations, child_index, current, &node.native_children)
+            && !confirmed_children(&plan.native.relations, child_index, current, &node.native_children)
         {
             return None;
         }
@@ -148,9 +144,7 @@ fn record_candidate<'a>(
         }
         let atom = atoms.get(&current)?;
         complex |= (current != reference && !node.children.is_empty())
-            || atom.slots.iter().any(|slot| slot.value.as_str().is_some_and(|value| {
-                value.contains(['\n', '\r']) || value.chars().nth(160).is_some()
-            }));
+            || atom.complex;
         pending.extend(node.children.iter().rev().copied());
     }
     if controls.is_empty() || !plan.same_scope(&members, context) {
@@ -222,13 +216,15 @@ pub(in crate::geometric) fn build_record_blocks(
     plan: &mut GeometricPlan,
     context: &GeometricContext<'_>,
 ) -> Result<()> {
-    if !plan.enabled || context.atoms.is_none() {
+    if !plan.enabled || context.shapes.is_none() {
         return Ok(());
     }
     visual::build(plan, context)?;
-    let child_index = child_relations(&plan.relations);
+    let native = std::sync::Arc::clone(&plan.native);
+    let child_index = &native.children;
+    let mut eligible = HashMap::new();
     let candidates: HashMap<_, _> = plan.active_ids().filter_map(|key| {
-        record_candidate(plan, context, key, &child_index).map(|candidate| (key, candidate))
+        record_candidate(plan, context, key, child_index, &mut eligible).map(|candidate| (key, candidate))
     }).collect();
     // The pass visits original parent blocks in order. Earlier grouping can
     // change a member's kind without changing that original parent decision.
@@ -237,6 +233,7 @@ pub(in crate::geometric) fn build_record_blocks(
         (block.layout == "tree" && !matches!(block.kind, "table" | "record" | "field"))
             .then(|| (key, block.kind, block.children.clone()))
     }).collect();
+    let mut visits = 0;
     for (parent, kind, children) in parents {
         let mut result = Vec::new();
         let mut index = 0;
@@ -247,6 +244,7 @@ pub(in crate::geometric) fn build_record_blocks(
                 continue;
             };
             let mut members = vec![first];
+            let mut regions = RegionRun::default();
             let mut axis = None;
             let mut end = index + 1;
             while end < children.len() {
@@ -255,11 +253,16 @@ pub(in crate::geometric) fn build_record_blocks(
                 if axis.is_some_and(|axis| axis != next_axis) {
                     break;
                 }
-                let references: Vec<_> = members.iter().copied().chain(std::iter::once(candidate))
-                    .flat_map(|member| plan.block_sources(member.key)).collect();
-                if !plan.same_region(&references) {
-                    break;
+                // Keep the complete prefix evidence. A record without a
+                // partition cannot bridge two conflicting native panes.
+                if members.len() == 1 {
+                    let first_sources = plan.block_sources(first.key);
+                    visits += first_sources.len();
+                    if !regions.extend(&plan.regions, &first_sources) { break; }
                 }
+                let added = plan.block_sources(candidate.key);
+                visits += added.len();
+                if !regions.extend(&plan.regions, &added) { break; }
                 axis = Some(next_axis);
                 members.push(candidate);
                 end += 1;
@@ -296,6 +299,7 @@ pub(in crate::geometric) fn build_record_blocks(
             block.children = result;
         }
     }
+    context.projection.work.count(context.projection.root, "record_region_visits", visits);
     Ok(())
 }
 
@@ -303,41 +307,24 @@ pub(in crate::geometric) fn build_record_blocks(
 mod tests {
     use super::*;
     use crate::{
-        geometric::{AtomLayoutEvidence, AtomSlot},
+        geometric::{LayoutShape},
         geometry::Geometry,
         projection::{Projection, ProjectionOptions},
     };
 
     fn node(reference: &str, role: &str, name: &str, children: Vec<Value>) -> Value {
         Value::Map(vec![
-            ("ref".to_owned(), Value::Text(reference.to_owned())),
-            ("role".to_owned(), Value::Text(role.to_owned())),
-            ("name".to_owned(), Value::Text(name.to_owned())),
+            ("ref".to_owned(), Value::text(reference.to_owned())),
+            ("role".to_owned(), Value::text(role.to_owned())),
+            ("name".to_owned(), Value::text(name.to_owned())),
             ("children".to_owned(), Value::Seq(children)),
         ])
     }
 
-    fn atom(id: usize) -> AtomLayoutEvidence {
-        AtomLayoutEvidence {
-            role_label: "Group".to_owned(),
-            source_description: None,
-            state_labels: Vec::new(),
-            has_actions: matches!(id, 3 | 6 | 7),
-            actions_unavailable: false,
-            declarations: false,
-            partial: false,
-            focused: false,
-            slots: (id == 2).then(|| AtomSlot {
-                key: "name".to_owned(),
-                format: "text".to_owned(),
-                value: Value::Text("表".repeat(161)),
-                block: false,
-                caption: false,
-                protected: false,
-                preview: false,
-                label: None,
-            }).into_iter().collect(),
-        }
+    fn atom(id: usize) -> LayoutShape {
+        let mut input = LayoutShape::sample((id == 2).then_some("表".repeat(161)).as_deref());
+        input.has_actions = matches!(id, 3 | 6 | 7);
+        input
     }
 
     fn bounds(x: f64, y: f64, width: f64, height: f64) -> Box {
@@ -380,10 +367,10 @@ mod tests {
             (NodeId(7), bounds(40.0, 76.0, 20.0, 10.0)),
         ]);
         let atoms = (0..8).map(|id| (NodeId(id), atom(id))).collect();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: Some(&atoms) };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: Some(&atoms) };
         let initial = || {
             let mut plan = GeometricPlan::seed(&context, true).unwrap();
-            plan.relations = vec![children(0, &[1, 4], true), children(1, &[2, 3], true), children(4, &[5, 6, 7], true)];
+            plan.set_relations(vec![children(0, &[1, 4], true), children(1, &[2, 3], true), children(4, &[5, 6, 7], true)]);
             plan
         };
 
@@ -404,7 +391,9 @@ mod tests {
         }
 
         let mut plan = initial();
-        plan.relations.push(children(0, &[1], false));
+        let mut relations = plan.native.relations.clone();
+        relations.push(children(0, &[1], false));
+        plan.set_relations(relations);
         build_record_blocks(&mut plan, &context).unwrap();
         assert_eq!(plan.block(root).unwrap().children, original_children);
         assert!(plan.decisions.is_empty());

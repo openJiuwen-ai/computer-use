@@ -29,6 +29,9 @@ import ApplicationServices
     var localReceiverConfirmed: Bool { localReceiverWindowID != nil }
     /// Sampled by keyboard delivery on the receiver process, independently of system activation.
     var localApplicationActive: Bool? = nil
+    /// Only the original WebContent editor matched this live keyboard sample.
+    /// This is not a process-local receiver and grants no application command.
+    var preparedWebWindowID: CGWindowID? = nil
 
     var reportedFocusWindowID: CGWindowID? {
         guard let value = focusedWindowRead?.value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -114,8 +117,8 @@ import ApplicationServices
             windowReportAbsent: windowReportAbsent, locallyFocused: localFocus, same: { CFEqual($0, $1) },
             role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
             declaredRoot: { element in
-                (AXAccess.read(root, kAXWindowsAttribute).value as? [AXUIElement])?.contains { CFEqual($0, element) }
-                    == true
+                let windows = AXAccess.forwardMembers(AXAccess.read(root, kAXWindowsAttribute).value)
+                return windows?.contains { CFEqual($0, element) } == true
             },
             windowLinks: { element in
                 var links = [AXUIElement]()

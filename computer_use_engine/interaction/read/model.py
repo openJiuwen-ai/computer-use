@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
+    from computer_use.interaction.read.acquisition.model import AttachedTree
     from computer_use.protocol.records import NativeDirectory as DirectoryFacts
 
 
@@ -70,6 +71,7 @@ class AppObservation:
     overview: WindowOverview | None = None
     context_notes: tuple[DisplayText, ...] = ()
     snapshots_numbered: bool = True
+    attached_tree: AttachedTree | None = None
 
     @cached_property
     def text(self) -> str:

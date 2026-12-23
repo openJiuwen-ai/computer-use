@@ -187,7 +187,7 @@ import ApplicationServices
             contract.actuator == nil, contract.receiver == nil, contract.node == context.operation.target["node"] as? String
         else { throw DriverError("cell selection only prepares the original addressed insertion", code: .invalidRequest) }
         _ = try NativeObjectIntent(unit: "native_text_edit", kind: "insert", parameters: context.operation.request.parameters)
-        let keyboard = try context.access.units.keyboardUnit(command.target, actuator: nil, receiver: nil)
+        let keyboard = try context.access.units.keyboardUnit(.live(command.target), actuator: nil, receiver: nil)
         guard let element = keyboard.element else {
             throw DriverError("cell preparation lost its original target", code: .staleTarget)
         }

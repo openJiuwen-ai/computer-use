@@ -14,7 +14,8 @@ _state = obj({
     "state": enum("holding", "released", "expired", "unknown"),
     "remainingMs": number(min=0, max=60000, integer=True).nullable(),
     "timeoutMs": number(min=1000, max=60000, integer=True).nullable(),
-    "endReason": enum("explicit_release", "expired", "cancelled", "operation_failed", "connection_closed").nullable(),
+    "endReason": enum("explicit_release", "expired", "cancelled", "operation_failed", "connection_closed",
+                      "user_takeover").nullable(),
     "position": obj({"x": number(), "y": number()}).nullable(),
     "sampledAtUptimeMs": number(min=0),
 })
@@ -30,6 +31,10 @@ def decode_drag_state_request(value):
 def decode_drag_state(value):
     result = _state.parse(value)
     UUID(result["gestureId"])
+    if result["endReason"] == "user_takeover" and (
+        result.get("scope") != "app" or result.get("releaseDispatch") != "notDispatched"
+    ):
+        raise ValueError("takeover ends a directed gesture without a synthetic release")
     if result["state"] == "unknown":
         if any(result[key] is not None for key in ("remainingMs", "timeoutMs", "endReason", "position")):
             raise ValueError("unknown gesture cannot carry invented lifecycle state")

@@ -191,3 +191,80 @@ def test_close_observes_exact_document_family_without_expanding_other_windows(mo
         assert "Other windows are listed without expansion." in result.observation.text
         assert {choice.id for choice in result.choices} == {ref(app, key) for key in ("b", "c", "unrelated-menu")}
         assert result.window_lifecycle == ("closed" if transition == "during-collection" else "unknown")
+
+
+@pytest.mark.parametrize(
+    ("case", "expected", "reads"),
+    [
+        ("released", "closed", 2),
+        ("late-sheet", "observed", 3),
+        ("sibling-sheet", "unknown", 2),
+        ("hidden", "unknown", 2),
+        ("other-ended", "unknown", 2),
+        ("unavailable", "unknown", 2),
+        ("rechecked", "unknown", 2),
+        ("already-ended", "closed", 1),
+        ("other-target", "unknown", 1),
+        ("pointer", "unknown", 1),
+    ],
+)
+def test_missing_window_after_addressed_close_uses_one_lifetime_recheck(case, expected, reads, native_read):
+    from computer_use.interaction.query.instances.scope import member_target
+    from computer_use.interaction.read.views.window_parts import WindowPart
+
+    window, sibling = surface("a"), surface("b")
+    controller, app = setup(window, sibling)
+    owner = window_scope(controller, app, ref(app, "a"))
+    request = ExecuteAction(owner, Intent("closeWindow"), owner._window_identity)
+    controller.transport.retain_session = lambda _: nullcontext()
+    controller.port.app_changes = AsyncMock()
+    stamp = {"session": "session", "application": "editor", "incarnation": "app", "token": "after"}
+
+    def catalogue(*items, ended=()):
+        return {**directory(*items, focus="b", ended=ended), "appChange": stamp}
+
+    missing = catalogue(sibling)
+    ended = catalogue(sibling, ended=(window,))
+    first = ended if case == "already-ended" else catalogue(window, sibling) if case == "rechecked" else missing
+    sheet = {**surface("sheet", parent="a"), "kind": "sheet", "modal": True, "title": "Save draft?"}
+    second = {
+        "late-sheet": catalogue(window, sibling, sheet),
+        "sibling-sheet": catalogue(sibling, {**sheet, "parent": "b"}),
+        "hidden": missing,
+        "other-ended": catalogue(sibling, ended=(surface("other"),)),
+        "unavailable": TimeoutError("directory unavailable"),
+    }.get(case, ended)
+    responses = [first, missing, second] if case == "rechecked" else [first, second]
+    if case == "late-sheet":
+        responses.append(second)  # Normal reconciliation after capturing the original and its sheet.
+    controller.reader.directory._query = AsyncMock(side_effect=responses)
+    pipeline = controller.interfaces.read_pipeline
+
+    async def member(_ui, item, _view, **_options):
+        assert item["window"] in ("a", "sheet")
+        target = member_target(app._instance, item)
+        title = "Save draft?" if item["window"] == "sheet" else "Draft"
+        return WindowPart(target, tree=snapshot(target, nodes=[element(target.node, "AXWindow", title)]))
+
+    pipeline.windows.member = AsyncMock(side_effect=member)
+    receipt = {"status": "dispatched", "detail": "Close requested."}
+    if case != "pointer":
+        target = member_target(app._instance, sibling) if case == "other-target" else owner._window_identity
+        receipt.update(observationIntent="closeWindow", observationTarget=target)
+    body = SimpleNamespace(contract=SimpleNamespace(effects=frozenset()), arun=AsyncMock(return_value=receipt))
+
+    async def observe():
+        with operation_budget():
+            return await WriteWithObservation(controller, body).run_observed(request, Control())
+
+    result = asyncio.run(observe())
+    body.arun.assert_awaited_once()
+    assert result.observation is not None, result.observation_error
+    assert result.window_lifecycle == expected
+    assert controller.reader.directory._query.await_count == reads
+    if case == "late-sheet":
+        assert pipeline.windows.member.await_count == 2
+        assert "Save draft?" in result.observation.text
+    else:
+        assert pipeline.windows.member.await_count == int(case == "rechecked")
+    controller.port.app_changes.assert_not_awaited()

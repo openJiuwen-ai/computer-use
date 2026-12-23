@@ -46,7 +46,7 @@ import ApplicationServices
             pointerRequirement: .foregroundWindowPoint, recipientElement: element)
     }
 
-    func readiness() throws -> NativeReadiness {
+    private func currentReceiver() throws -> NativeReadiness? {
         if try NativeReceiverSnapshot.read(application: application, window: window, receiverRelation: receiverRelation)
             .receives(element)
         {
@@ -56,6 +56,28 @@ import ApplicationServices
             }
             return NativeReadiness(preparationOptions: [.background])
         }
+        return nil
+    }
+
+    /// Only a preparation click uses this signal. The delivery callback runs
+    /// before entry, positioning and down. The paired release never calls it.
+    private struct FocusArrived: Error {}
+
+    static func stopIfFocused(_ focused: Bool) throws {
+        if focused { throw FocusArrived() }
+    }
+
+    private func beforeFocusEvent() throws {
+        // An ordinary field still reporting false cannot be the exact local
+        // receiver. Positive or missing evidence requires a live scope check.
+        if receiverRelation == nil, cellEditor == nil,
+            AXAccess.read(element, kAXFocusedAttribute).value as? Bool == false
+        { return }
+        try Self.stopIfFocused(currentReceiver()?.ready == true)
+    }
+
+    func readiness() throws -> NativeReadiness {
+        if let receiver = try currentReceiver() { return receiver }
         if targetKind == .scalarText {
             guard BackgroundEvents.capabilities.windowDirectedTransport, let sample = try scalar.sample() else {
                 return NativeReadiness([("geometry", "unknown")])
@@ -69,7 +91,7 @@ import ApplicationServices
         return facts.readiness.awaitingReceiver()
     }
 
-    private func selection() -> CFRange? {
+    static func selection(of element: AXUIElement) -> CFRange? {
         guard let value = AXAccess.read(element, kAXSelectedTextRangeAttribute).value,
             CFGetTypeID(value) == AXValueGetTypeID()
         else { return nil }
@@ -95,7 +117,7 @@ import ApplicationServices
             try cellEditor?.requireAssociation(element: element, window: window)
         }
         let access = PreparationAccess(
-            ready: { try readiness().ready }, selection: selection,
+            ready: { try currentReceiver()?.ready == true }, selection: { Self.selection(of: element) },
             preparePointer: {
                 try await pointer.prepare(
                     check: check, onPreparation: onPreparation,
@@ -108,7 +130,10 @@ import ApplicationServices
                     foreground: false, element: true)
                 try await pointer.deliver(
                     click, check: checkEffect, guardOperation: checkEffect,
-                    onDispatch: { onPreparation("verified editor pointer focus") },
+                    onDispatch: {
+                        try beforeFocusEvent()
+                        onPreparation("verified editor pointer focus")
+                    },
                     onPosted: {}, onCleanupUnknown: onCleanupUnknown)
             },
             receives: {
@@ -141,7 +166,7 @@ import ApplicationServices
         var selected: NativeScalarTextPoint.Sample?
         var clickStarted = false
         let access = PreparationAccess(
-            ready: { try readiness().ready }, selection: { nil },
+            ready: { try currentReceiver()?.ready == true }, selection: { nil },
             preparePointer: {
                 try checkEffect()
                 guard BackgroundEvents.capabilities.windowDirectedTransport else {
@@ -186,6 +211,7 @@ import ApplicationServices
                 try await scalarPointer(selected).deliver(
                     click, from: selected.point, to: nil, viewport: selected.mapping.frame.size,
                     check: checkPoint, guardOperation: checkPoint, onDispatch: {
+                        try beforeFocusEvent()
                         clickStarted = true
                         onPreparation("verified scalar text-point focus")
                     }, onPosted: {},
@@ -235,15 +261,30 @@ import ApplicationServices
         guard [.focus, .insert, .replace, .paste].contains(intent) else {
             throw DriverError("pointer focus is preparation only", code: .invalidRequest)
         }
+        try await prepareEditor(preservesSelection: intent == .insert || intent == .paste,
+                                access: access, check: check, wait: wait)
+    }
+
+    // Foreground and directed clicks share the same receiver and selection contract.
+    static func prepareEditor(
+        preservesSelection: Bool, access: PreparationAccess, check: @MainActor () throws -> Void,
+        wait: @MainActor () async throws -> Void
+    ) async throws {
         try check()
         if try access.ready() { return }
-        // Insertion and paste preserve the existing caret or selection. Focus
-        // only establishes this exact receiver; whole replacement owns its
-        // later full-selection recipe.
-        let preservesSelection = intent == .insert || intent == .paste
         let range = preservesSelection ? access.selection() : nil
         try await access.preparePointer()
-        try await access.clickPointer()
+        // Preparing the window can itself finish an earlier focus request.
+        // No pointer event has changed the user's current selection yet.
+        try check()
+        if try access.ready() { return }
+        do {
+            try await access.clickPointer()
+        } catch is FocusArrived {
+            // Entry or hover may already be in the preparation journal.
+            // No selection-changing down was sent.
+            return
+        }
         for attempt in 0..<12 {
             try check()
             if try access.receives() {

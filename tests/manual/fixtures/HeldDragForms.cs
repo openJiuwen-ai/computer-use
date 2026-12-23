@@ -23,6 +23,7 @@ internal sealed class HeldDragForms : Form
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.White;
         DoubleBuffered = true;
+        MouseWheel += (sender, e) => Record("wheel-" + e.Delta, e);
         MouseDown += (sender, e) => { Capture = true; Record("down", e); };
         MouseMove += (sender, e) =>
         {

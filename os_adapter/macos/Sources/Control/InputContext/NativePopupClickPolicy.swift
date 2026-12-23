@@ -45,4 +45,14 @@ enum NativePopupClickPolicy {
         else { return false }
         return true
     }
+
+    /// A pop-up button may publish its presented menu under the document
+    /// even though AppKit tracks the choice in a separate mouse window.
+    static func buttonMenu<Node, Window>(
+        _ path: [Node], role: (Node) -> String?, popup: (Node) -> Window?
+    ) -> Window? {
+        guard let menu = path.last, let button = path.dropLast().last,
+            role(button) == kAXPopUpButtonRole else { return nil }
+        return popup(menu)
+    }
 }

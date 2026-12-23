@@ -12,7 +12,7 @@ import ApplicationServices
         nativeID: @MainActor (AXUIElement) -> CGWindowID? = BackgroundEvents.nativeWindowID
     ) throws {
         guard onScreen == false, !hidden,
-            case .value(let raw) = readWindows(), let windows = NativeWindowDeclarationCapture.completeElements(raw),
+            case .value(let raw) = readWindows(), let windows = AXAccess.completeElements(raw),
             !windows.contains(where: { CFEqual($0, target) })
         else { return }
 

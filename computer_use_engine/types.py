@@ -22,6 +22,16 @@ class ClickOption:
     count: Literal[1, 2] = 1
 
 
+@dataclass(frozen=True, kw_only=True)
+class ElementState:
+    toggle: Literal["on", "off", "mixed"] | None
+    selected: bool | None
+    enabled: bool | None
+    focused: bool | None
+    busy: bool | None
+    expansion: Literal["expanded", "collapsed", "partial", "leaf"] | None
+
+
 class ElementMatch(TypedDict, total=False):
     role: str
     name: str
@@ -36,7 +46,6 @@ class Observation(Protocol):
     @property
     def preparation(self) -> Mapping[str, object] | None:
         """Explicit foreground preparation evidence; None for an ordinary read."""
-        pass
 
     def read_details(
         self, *, element: int | None = None, cursor: str | None = None, length: int = 4096
@@ -52,9 +61,12 @@ class Observation(Protocol):
         pass
 
     @property
+    def source_screenshot(self) -> bytearray | None:
+        """Original capture before display scaling or annotations, when available."""
+
+    @property
     def visual(self) -> VisualIndex | None:
         """Frame-scoped visual references attached to this capture, if any."""
-        pass
 
 
 class AppInfo(Protocol):
@@ -196,12 +208,34 @@ class ActualInputImpact(Protocol):
     coverage: Literal["complete", "partial"]
     effects: tuple[InputEffect, ...]
     foreground_changed: ImpactKnowledge
+    desktop_changes: Mapping[str, ImpactKnowledge] | None
     clipboard_restoration: Literal["notUsed", "restored", "ownershipLost", "failed", "unknown"]
     # unavailable includes platforms which do not report this mechanism yet.
     foreground_restoration: Literal[
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Optional on older drivers. Windows dispatch evidence lists only
+    # state and timing facts, never text or clipboard contents.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
+
+
+class InputProgress(Protocol):
+    """Transport lower bounds. Acknowledgement alone does not verify an edit."""
+
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: Literal[
+        "userTakeover", "recipientChanged", "cancelled", "deadline",
+        "transport", "observation", "unavailable", "cleanup",
+    ] | None
+    held: tuple[Literal["key"], ...]
 
 
 class InputAttempt(Protocol):
@@ -214,11 +248,15 @@ class InputAttempt(Protocol):
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
+    mechanism_family: str | None
+    input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 
 class ActionImpact(Protocol):
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 
 class TextPage(Protocol):

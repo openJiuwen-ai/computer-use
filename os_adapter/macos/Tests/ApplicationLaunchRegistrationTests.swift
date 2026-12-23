@@ -11,7 +11,10 @@ import XCTest
         XCTAssertFalse(configuration.createsNewApplicationInstance)
         XCTAssertFalse(configuration.allowsRunningApplicationSubstitution)
         XCTAssertTrue(NativeMethods.values.contains("reopenApplication"))
-        XCTAssertFalse(NativeMethods.values.contains("prepareObservation"))
+    }
+
+    func testForegroundObservationIsAnExplicitMethodIndependentOfLaunch() {
+        XCTAssertTrue(NativeMethods.values.contains("prepareObservation"))
     }
 
     func testReopenRequiresAnApplicationWriteLeaseAndCannotReuseItAfterDispatch() async throws {

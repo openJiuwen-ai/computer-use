@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import ApplicationServices
 import CoreGraphics
 import XCTest
 @testable import ComputerUseDriver
@@ -359,6 +360,55 @@ final class NativeProviderTextValueEvidenceTests: XCTestCase {
                 XCTAssertTrue($0 is RequestDeadlineExceeded)
             }
         }
+    }
+
+    @MainActor func testAcceptedEditorFocusAndCompetingReceiverDoNotPermitBlindValueReplay() throws {
+        let proof = try XCTUnwrap(Evidence.prove(scalar(.rectangle(CGRect(x: 0, y: 0, width: 8, height: 12)))))
+        let value = NativeElementControl.TextValueContract(role: "AXTextField", subrole: nil, provider: proof)
+        let independent = NativeElementControl.TextValueContract(role: "AXTextField", subrole: nil, independent: true)
+        let original = AXUIElementCreateApplication(901), neighbor = AXUIElementCreateApplication(902)
+        var prepared: (node: String, editor: AXUIElement)?
+        func attempt(_ outcome: AXError) throws {
+            try NativeReceiverPreparation.setFocus(original, detail: "native element focus", check: {}, onPreparation: { _ in },
+                onAccepted: { prepared = ("requested", $0) }, set: { _, _, _ in outcome })
+        }
+        let check = BuildNativeTextValueRoutePass.checkPreparedEditor(_:node:prepared:current:)
+        try attempt(.attributeUnsupported)
+        XCTAssertNil(prepared)
+        XCTAssertNoThrow(try check(value, "requested", prepared) { _ in XCTFail(); return neighbor })
+        try attempt(.success)
+        XCTAssertNotNil(prepared)
+        XCTAssertNoThrow(try check(independent, "requested", prepared) { _ in XCTFail(); return neighbor })
+        XCTAssertNoThrow(try check(value, "other", prepared) { _ in XCTFail(); return neighbor })
+        XCTAssertNoThrow(try check(value, "requested", prepared) { _ in nil })
+        XCTAssertNoThrow(try check(value, "requested", prepared) { _ in original })
+        var invoked = false
+        XCTAssertThrowsError(try NativeElementControl.dispatchTextValue(
+            element: original, onDispatch: { try $0() }, validate: {
+                try check(value, "requested", prepared) { pid in
+                    XCTAssertEqual(pid, 123)
+                    return neighbor
+                }
+            }, invoke: { invoked = true; return .success })) { XCTAssertTrue($0 is NativeRouteUnavailable) }
+        XCTAssertFalse(invoked)
+    }
+
+    @MainActor func testProviderValueRefreshUsesOnlyTheRetainedOriginalWindow() throws {
+        let proof = try XCTUnwrap(Evidence.prove(scalar(.rectangle(CGRect(x: 0, y: 0, width: 8, height: 12)))))
+        let value = NativeElementControl.TextValueContract(role: "AXTextField", subrole: nil, provider: proof)
+        let other = NativeElementControl.TextValueContract(role: "AXTextField", subrole: nil, independent: true)
+        func input(_ pid: Int32, _ window: UInt32) -> NativeChromiumWindowRead.Input {
+            .init(process: .init(pid: pid, parent: 1, seconds: 1, microseconds: 0, executable: "editor"), window: window)
+        }
+        let resolve = BuildNativeTextValueRoutePass.providerWindow(_:foreground:retained:)
+        let original = resolve(value, false) { input(123, 7) }
+        XCTAssertEqual(original?.window, 7)
+        XCTAssertEqual(original?.process.pid, 123)
+        XCTAssertNil(resolve(value, false) { input(123, 8) })
+        XCTAssertNil(resolve(value, false) { input(124, 7) })
+        XCTAssertNil(resolve(value, false) { nil })
+        XCTAssertNil(resolve(value, true) { XCTFail(); return nil })
+        XCTAssertNil(resolve(other, false) { XCTFail(); return nil })
     }
 
     @MainActor func testAtomicReplacementQualificationPreservesAnExactContractAndStaleTargetError() throws {

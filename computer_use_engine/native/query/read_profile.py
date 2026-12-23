@@ -23,6 +23,17 @@ MACOS_MENU_SHORTCUT_FIELDS = (
 )
 
 
+# Element text pages retain the binding and captured text. Skip only known
+# presentation fields. Identity (including row/column ranges), selection,
+# container writability and newly added provider evidence must survive.
+_AX_TEXT_PAGE_OMISSIONS = frozenset((
+    "AXRoleDescription", "AXTitle", "AXDescription", "AXHelp", "AXSelected", "AXExpanded", "AXModal",
+    "AXElementBusy", "AXHasPopup", "AXPlaceholderValue", "AXDisclosing", "AXDisclosureLevel", "AXOrientation",
+    "AXRowCount", "AXColumnCount", "AXIndex", "settable.AXFocused", "AXPosition", "AXSize", "AXMinValue",
+    "AXMaxValue", "AXValueIncrement", "AXValueDescription", *MACOS_MENU_SHORTCUT_FIELDS,
+))
+
+
 def _uia_fields(fields, features, options):
     omitted = set(WINDOWS_ON_DEMAND_FIELDS)
     for capability, keys in (
@@ -101,4 +112,12 @@ def read_fields(request, platform, features, options):
             options["text_content"] = True
     if "nativeRawNodeMetadata" in features:
         fields.extend(RAW_NODE_METADATA_FIELDS[platform])
+    single_text_page = platform == "macos" and request.text_page and request.max_nodes == 1
+    text_only = single_text_page and request.children_page is None and request.relation_page is None
+    if text_only and {"nativeQueryActionProfile", "nativeParameterizedText"} <= advertised:
+        fields = [key for key in fields if key not in _AX_TEXT_PAGE_OMISSIONS]
+        remaining = [key for key in options.pop("advertised_fields", ()) if key in fields]
+        if remaining:
+            options["advertised_fields"] = remaining
+        options["action_detail"] = "none"
     return fields

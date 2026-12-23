@@ -15,7 +15,9 @@ from computer_use.interaction.read.accessibility.frame import NativeReadCapture
 from computer_use.interaction.write.pipeline import WritePipeline
 from computer_use.native.contracts import Binding, Cleanup, OpenedOperation
 from computer_use.native.lifecycle import CallLifecycle
+from computer_use.native.query.directory import applications_query, select_application
 from computer_use.protocol.directory import decode_directory
+from computer_use.protocol.execution import decode_inspect_query
 from computer_use.session import operations
 from compat_application_fixtures import directory as application_directory, surface as window
 from compat_read_fixtures import children, element, snapshot
@@ -253,6 +255,61 @@ def test_ended_application_wire_never_conflicts_with_live_rows():
     }
     with pytest.raises(ValueError, match="conflicting ended application lifetime"):
         decode_directory(wire)
+
+
+@pytest.mark.parametrize("selector", ("fixture.app", "instance:my-session:19"))
+def test_cold_running_selector_does_not_depend_on_a_complete_installation_catalogue(selector, monkeypatch):
+    native = port()
+    native.capabilities.add("nativeRunningApplicationHint")
+    row = {**RUNNING, "id": "instance:my-session:19"}
+
+    async def discover(_operation, _target, query, *_):
+        if query == {"kind": "applications", "runningHint": selector}:
+            return applications(row, runningHint=selector)
+        return {**applications(row), "stopReasons": ["application catalogue time budget; installed entries may be missing"]}
+
+    native.directory = AsyncMock(side_effect=discover)
+
+    controller = session_controller(native)
+    app = App(controller, {"selector": selector}, _internal=True)
+    choices = directory(window("one"))
+    monkeypatch.setattr("computer_use.interaction.query.instances.scope.refresh", AsyncMock(return_value=choices))
+    monkeypatch.setattr("computer_use.interaction.query.instances.scope.display_selection", lambda *_: None)
+    result, _ = asyncio.run(resolve(controller, app, "tree"))
+    assert result is choices and controller.state(app).running.application == row["id"]
+    assert native.directory.await_count == 1
+    assert native.directory.await_args.args[2] == {"kind": "applications", "runningHint": selector}
+
+
+def test_running_hint_never_selects_an_arbitrary_process_or_replaces_path_and_launch_queries():
+    caps = {"nativeRunningApplicationHint", "nativeApplicationPath"}
+    for selector in ("fixture.app", "instance:one:1", "Fixture"):
+        query = {"kind": "applications", "runningHint": selector}
+        assert applications_query(selector, capabilities=caps) == decode_inspect_query(query) == query
+    assert applications_query("Fixture") == applications_query(capabilities=caps) == {"kind": "applications"}
+    assert applications_query(PATH, capabilities=caps) == {"kind": "applications", "path": PATH}
+    assert applications_query(PATH, capabilities={"nativeRunningApplicationHint"}) == {"kind": "applications"}
+    assert applications_query(installation="id", capabilities=caps) == {"kind": "applications", "installation": "id"}
+    observation = directory()["observed"]
+    hint = "fixture.app"
+    query = {"kind": "applications", "runningHint": hint}
+    wire = dict(query, platform="macos", observed=observation, **applications(RUNNING, {**RUNNING, "id": "second"}))
+    with pytest.raises(ComputerUseError) as exc:
+        select_application(decode_directory(wire), hint)
+    assert exc.value.code == "ambiguous_target"
+    for other in ({"path": PATH}, {"includeEnded": True}, {"windowSummary": True}, {"launchSelector": "Fixture"}):
+        with pytest.raises(ValueError):
+            decode_inspect_query({**query, **other})
+    for other in ({"platform": "windows"}, {"endedApplications": []}, {"path": PATH}, {"scope": "runningWindows"}):
+        with pytest.raises(ValueError):
+            decode_directory({**wire, **other})
+    # A running app named Fixture cannot override an installed bundle with that exact identifier.
+    collision = {**INSTALLATION, "identifier": "Fixture"}
+    full = applications(RUNNING, collision, runningHint="Fixture")
+    assert select_application(full, "Fixture") == collision
+    with pytest.raises(ComputerUseError) as exc:
+        select_application({**full, "stopReasons": ["not complete"]}, "Fixture")
+    assert exc.value.code == "observation_incomplete"
 
 
 @pytest.mark.parametrize("allow_startup", [True, False])

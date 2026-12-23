@@ -22,7 +22,7 @@ namespace ComputerUse.Windows
             uint pid;
             uint thread = Native.GetWindowThreadProcessId(hwnd, out pid);
             if (thread == 0 || pid != window.Native.Pid || hwnd == window.Native.Handle ||
-                !Native.Inside(window.Native.Handle, hwnd) || !Native.GenerationTrackingAvailable)
+                !Native.Inside(window.Native.Handle, hwnd))
                 return null;
             long generation = Native.Generation(hwnd);
             var classes = NativeCharacterWin32.ClassEvidence(hwnd, r);
@@ -118,7 +118,7 @@ namespace ComputerUse.Windows
             {
                 window.Native.Validate();
                 uint pid;
-                if (!Native.GenerationTrackingAvailable || !Native.IsWindow(hwnd) ||
+                if (!Native.IsWindow(hwnd) ||
                     Native.GetWindowThreadProcessId(hwnd, out pid) != thread || pid != window.Native.Pid ||
                     Native.Generation(hwnd) != generation || !Native.Inside(window.Native.Handle, hwnd))
                     throw new Failure("stale_target", "the original multiline Edit HWND or lifetime changed");
