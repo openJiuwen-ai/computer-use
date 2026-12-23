@@ -889,7 +889,7 @@ namespace ComputerUse.Windows
 
         static void Check(bool ok)
         { if (!ok) throw new Exception("Window-directed keyboard contract or message sequence changed"); }
-        void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
+        internal void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
         Dictionary<string, object> Dispatch(string kind, string value, bool app = false)
         {
             messages.Clear();
