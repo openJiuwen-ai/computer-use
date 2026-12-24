@@ -34,6 +34,10 @@ class WindowSource:
         return True
 
     @staticmethod
+    def input_member(directory, item):
+        return directory.get("focusedWindow") == item["window"]
+
+    @staticmethod
     def use_unselected_members(ui, request):
         return False
 

@@ -140,14 +140,12 @@ async def finish_window_transition(reader, ui, request, batch, source):
     if current_part is not None and (current_part.tree is not None or current_part.image is not None):
         principal, principal_error = plan.principal, plan.selection_error
         target = current_part.target
-        # A partial App-wide read can still identify the focused member by its
-        # own exact binding. Delivery commits that member without borrowing
-        # the App reader's parent scope or a different window's focus.
-        exact_focused_member = (
-            directory.get("focusedWindow") == principal
-            and current_identity == WindowIdentity(target.root_window, target.surface, target.instance)
+        # Only delivery commits a member's exact binding. Never borrow the
+        # App reader's parent scope or a different window's focus.
+        observed_context = related is not None or (
+            current_identity == WindowIdentity(target.root_window, target.surface, target.instance)
+            and source.input_member(directory, current_member)
         )
-        observed_context = related is not None or exact_focused_member
         # pylint: disable-next=protected-access
         if principal_error is None and (observed_context or ui._anchor is not None):
             # pylint: disable-next=protected-access

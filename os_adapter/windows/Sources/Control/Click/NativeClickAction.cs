@@ -30,7 +30,11 @@ namespace ComputerUse.Windows
         }
         internal static bool ExpansionTarget(NativeObjectState state)
         {
-            return (state.Role == "ControlType.ComboBox" || state.Role == "ControlType.MenuItem") &&
+            // A flyout button can expose Invoke as well as Expand. A split
+            // button's primary region, a toggle and a selection remain distinct.
+            bool flyout = state.Role == "ControlType.Button" &&
+                !state.Actions.Contains("Toggle.Toggle") && !state.Actions.Contains("SelectionItem.Select");
+            return (flyout || state.Role == "ControlType.ComboBox" || state.Role == "ControlType.MenuItem") &&
                    state.Actions.Contains("ExpandCollapse.Expand") && state.DispatchMenu == null;
         }
 
@@ -41,16 +45,16 @@ namespace ComputerUse.Windows
         {
             secondary = false;
             string action = Select(state);
-            if (action == null) return null;
             if (ExpansionTarget(state))
             {
                 if (state.CollapsedExpansion == true) return "ExpandCollapse.Expand";
-                if (!fallback) return null;
+                if (state.Role == "ControlType.Button" || !fallback) return null;
                 secondary = true;
                 if (state.Expanded == true && state.Role == "ControlType.ComboBox" &&
                     state.Actions.Contains("ExpandCollapse.Collapse")) return "ExpandCollapse.Collapse";
                 return state.CollapsedExpansion == null ? "ExpandCollapse.Expand" : null;
             }
+            if (action == null) return null;
             if (state.Role == "ControlType.MenuItem" && (state.DispatchMenu != null ||
                 action == LegacyDefault || action == OpenSubmenu)) return action;
             if (action == LegacyDefault && (state.Role == "ControlType.CheckBox" ||
