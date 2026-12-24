@@ -119,13 +119,14 @@ class AgentElementReadPipeline:
             options["timeout_ms"] = timeout_ms
         read = controller.reader.reader.read
         generation = controller.transport.session_identity
-        # A paged relation needs a depth for its root and targets, so an explicit subtree
-        # read states the depth it walks instead of leaving it unbounded.
+        # Only a relation page needs depth for both the root and its targets.
+        # Text-only and other single-node reads keep the reader's depth budget.
+        paged = "children_page" in options or "relation_page" in options
         tree = await read(
             target,
             scope_kind=snapshot.get("scope_kind"),
             max_nodes=max_nodes,
-            max_depth=SUBTREE_MAX_DEPTH if options else None,
+            max_depth=SUBTREE_MAX_DEPTH if paged else None,
             **options,
         )
         require_observation_session(controller.port, target.session, generation)
