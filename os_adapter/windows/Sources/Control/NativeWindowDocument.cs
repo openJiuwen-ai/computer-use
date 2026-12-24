@@ -265,6 +265,13 @@ namespace ComputerUse.Windows
             if (frame == null) return false;
             if (Native.IsWindowVisible(frame.Handle) && !Native.IsIconic(frame.Handle)) return false;
             r.Check();
+            // Restoring, rebinding and sending need more than the last moments of
+            // the request. Fail before the restore rather than leave the window
+            // changed by a request that cannot send. Input to the concealed
+            // binding would reach the previous editor.
+            if (Wire.Now + 250 >= r.Deadline)
+                throw new Failure("deadline_exceeded",
+                                  "too little time remains to restore the concealed window before input; nothing was changed or sent");
             frame.Validate();
             r.Effect = true;
             if (!Native.ShowWindowAsync(frame.Handle, 4)) // SW_SHOWNOACTIVATE
