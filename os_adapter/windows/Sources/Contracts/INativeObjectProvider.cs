@@ -46,4 +46,11 @@ namespace ComputerUse.Windows
     {
         NativeObjectState ReadClick(Dictionary<string, object> target, string[] within, Request request);
     }
+    // A click on an open drop-down list item also needs the list's own button
+    // release; selection alone leaves the owner's commit unsent and the list open.
+    // Returns null when the item has no such list.
+    internal interface INativeDropDownCommit
+    {
+        Action CommitDropDownSelection(NativeObjectState state, Request request);
+    }
 }

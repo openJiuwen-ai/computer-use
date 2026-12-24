@@ -185,7 +185,23 @@ class AgentInterfacePipeline:
     async def _window_catalogue(self, app_name: str):
         directory = self.controller.reader.directory
         exact = await directory.window_catalogue(app_name)
-        if exact["windows"] or exact["stopReasons"]:
+        if exact["windows"]:
+            return exact
+
+        bound = self.controller.bindings.bound_running(app_name, exact["session"])
+        if bound is not None and bound.name.casefold() != app_name.strip().casefold():
+            try:
+                catalogue = await directory.window_catalogue(bound.name)
+            except ComputerUseError as error:
+                if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
+                    return exact
+                raise
+            if catalogue["session"] == exact["session"]:
+                rows = [item for item in catalogue["windows"] if item["selector"] == bound.application]
+                if rows:
+                    return {**catalogue, "appName": app_name, "windows": rows}
+
+        if exact["stopReasons"]:
             return exact
 
         try:

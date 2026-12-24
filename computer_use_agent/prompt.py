@@ -193,8 +193,15 @@ blindly; next.action=observe requires observation before deciding to repeat it.
 """
 
 
-def system_prompt(routing: bool = False) -> str:
-    prompt = f"{INSTRUCTIONS}\n{ROUTING_INSTRUCTIONS}" if routing else INSTRUCTIONS
+EMPTY_ROUTING_INSTRUCTIONS = """
+route_task currently has no registered API or CLI routes (only gui://fallback).
+Do not call route_task unless registered routes are explicitly supplied; start directly with computer_use.
+"""
+
+
+def system_prompt(routing: bool = False, *, has_registered_routes: bool = True) -> str:
+    routing_block = ROUTING_INSTRUCTIONS if has_registered_routes else EMPTY_ROUTING_INSTRUCTIONS
+    prompt = f"{INSTRUCTIONS}\n{routing_block}" if routing else INSTRUCTIONS
     if sys.platform not in ("win32", "darwin"):
         prompt += (
             "\nVisual references are unavailable on this platform. Continue with accessibility facts, "

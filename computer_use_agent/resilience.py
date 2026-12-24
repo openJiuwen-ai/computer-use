@@ -47,12 +47,14 @@ _MAX_CAUSE_DEPTH = 4
 
 
 def is_transient(exc, depth: int = 0) -> bool:
-    """Whether an exception (or anything it wraps) is a transport failure."""
+    """Whether an exception (or anything it wraps) is a transport or gateway-upstream failure."""
     if exc is None or depth > _MAX_CAUSE_DEPTH:
         return False
     if isinstance(exc, (ConnectionError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return True
     if type(exc).__name__ in _TRANSIENT_NAMES:
+        return True
+    if getattr(exc, "status_code", None) in (502, 503):
         return True
     return is_transient(exc.__cause__, depth + 1) or is_transient(exc.__context__, depth + 1)
 

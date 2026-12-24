@@ -54,6 +54,10 @@ class WeakIdentityMap:
         if self.has(key):
             self._items.pop(id(key))
 
+    def values(self):
+        """Return the values whose key objects are still alive."""
+        return [value for reference, value in tuple(self._items.values()) if reference() is not None]
+
     def clear(self):
         self._items.clear()
 
