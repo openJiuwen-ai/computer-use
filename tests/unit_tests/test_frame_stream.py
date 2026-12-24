@@ -345,6 +345,57 @@ def test_host_preview_does_not_start_side_streams_for_each_window(monkeypatch):
     asyncio.run(run())
 
 
+def test_windows_preview_host_keeps_live_frames_for_window_captures(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from computer_use.client.watch import ensure_observation_frames, frame_controller, stop_watch
+    from computer_use.interaction.agent.requests import ObserveUI
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    open_ring = Mock()
+    monkeypatch.setattr(FrameRing, "open", open_ring)
+    wire = SimpleNamespace(
+        platform="windows",
+        preview_targets=SimpleNamespace(active=False),
+        capabilities={"nativeFrameStreamV1", "nativeWindowPreviewV1"},
+        request=AsyncMock(),
+    )
+    state = SimpleNamespace(
+        selection=SimpleNamespace(root=SimpleNamespace(root_window="window")),
+        name="UseCase",
+        selector="app",
+        directory={"surfaces": [{"window": "window", "title": "UseCase"}]},
+    )
+    entries = {
+        "window": SimpleNamespace(
+            name=state.name,
+            identity=SimpleNamespace(window="window", instance="instance"),
+            directory=state.directory,
+        )
+    }
+    controller = SimpleNamespace(
+        transport=wire,
+        state=lambda _: state,
+        interfaces=SimpleNamespace(windows=SimpleNamespace(_entries=entries)),
+        _executor=SimpleNamespace(run=lambda fn: asyncio.run(fn())),
+    )
+
+    async def run():
+        with frame_controller(controller):
+            await ensure_observation_frames(controller, ObserveUI(object(), "both", False, None))
+
+    try:
+        asyncio.run(run())
+        starts = [call.args[1] for call in wire.request.await_args_list if call.args[1].get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["selector"] == "UseCase"
+        assert starts[0]["title"] == "UseCase"
+    finally:
+        stop_watch(controller)
+
+
 def test_explicit_mac_watch_uses_the_posix_name_and_survives_preview_reads(monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -649,6 +700,146 @@ def test_region_stream_is_not_reused_for_desktop_observation():
         asyncio.run(run())
         starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
         assert [item["kind"] for item in starts] == ["region", "desktop"]
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_same_window_keeps_its_live_stream_when_the_title_changes():
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_capture_frames, frame_controller, stop_watch
+    from computer_use.native.contracts import Binding
+
+    calls = []
+    rings = []
+    title = {"value": "新标签页 - Google Chrome"}
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+        interfaces = SimpleNamespace(
+            windows=SimpleNamespace(
+                _entries={
+                    0: SimpleNamespace(
+                        name="chrome",
+                        application="application:chrome",
+                        identity=SimpleNamespace(window="window:chrome", instance="instance:chrome"),
+                        directory={"surfaces": [{"window": "window:chrome", "title": title["value"]}]},
+                    )
+                }
+            )
+        )
+
+    controller = Controller()
+    target = Binding("session", "instance:chrome", "window:chrome", "surface:chrome")
+
+    async def run():
+        with frame_controller(controller):
+            await ensure_capture_frames(kind="window", target=target)
+            controller.interfaces.windows._entries[0].directory = {
+                "surfaces": [{"window": "window:chrome", "title": "颐和园 - Google 搜索 - Google Chrome"}]
+            }
+            await ensure_capture_frames(kind="window", target=target)
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["title"] == "新标签页 - Google Chrome"
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+
+
+def test_window_capture_starts_a_live_stream_from_the_bound_application_directory():
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_capture_frames, frame_controller, stop_watch
+    from computer_use.native.contracts import Binding
+    from computer_use.native.scopes import WorkingWindow
+
+    calls = []
+    rings = []
+    owner = object()
+    root = Binding("session", "instance:chrome", "window:chrome", "surface:chrome")
+
+    class Transport:
+        def __init__(self):
+            self.capabilities = {"nativeFrameStreamV1"}
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    class Bindings:
+        def __init__(self):
+            self._states = SimpleNamespace(
+                _items={
+                    id(owner): (
+                        None,
+                        SimpleNamespace(
+                            name="chrome",
+                            selector="chrome",
+                            directory={"surfaces": [{"window": "window:chrome", "title": "新标签页 - Google Chrome"}]},
+                            selection=WorkingWindow("application:chrome", "chrome", root),
+                        ),
+                    )
+                }
+            )
+
+    class Executor:
+        def run(self, callback):
+            return asyncio.run(callback())
+
+    class Controller:
+        transport = Transport()
+        _executor = Executor()
+        interfaces = SimpleNamespace(windows=SimpleNamespace(_entries={}))
+        bindings = Bindings()
+
+    controller = Controller()
+
+    async def run():
+        with frame_controller(controller):
+            await ensure_capture_frames(kind="window", target=root)
+
+    try:
+        asyncio.run(run())
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["selector"] == "chrome"
+        assert starts[0]["title"] == "新标签页 - Google Chrome"
     finally:
         stop_watch(controller)
         for ring in rings:

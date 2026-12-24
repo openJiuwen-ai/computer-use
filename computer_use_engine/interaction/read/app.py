@@ -67,8 +67,9 @@ __all__ = [
 if TYPE_CHECKING:
     from typing import Any, Awaitable, Callable, Iterable, Sequence
 
-    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
     from computer_use.interaction.read.accessibility.preparation import PreparedSnapshot
+    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
+    from computer_use.interaction.read.app_read.model import ApplicationSelection
     from computer_use.interaction.read.presentation.records import RenderedTree
     from computer_use.interaction.records import Remaining
     from computer_use.native.port import NativePort
@@ -264,6 +265,66 @@ class NativeAppReader:
             feedback_child,
         )
         return await ApplicationObservationPipeline(self).arun(request)
+
+    async def prepare_scope(
+        self,
+        selector: str | RunningApplication | WorkingWindow,
+        *,
+        view: str = "both",
+        on_scope: Callable[[RunningApplication | WorkingWindow], None] | None = None,
+        source_applications: DirectoryFacts | None = None,
+        allow_launch: bool = True,
+        overview: bool = False,
+    ) -> ApplicationSelection:
+        """Launch or rediscover an application and retain its directory without reading window content.
+
+        Windows member collection owns the later HWND tree and image. This keeps the first
+        bind from collecting the same window twice.
+
+        Args:
+            selector: Application selector or an already observed running/working scope.
+            view: Observation components later requested by the enclosing read.
+            on_scope: Callback that retains the established running/working scope.
+            source_applications: Catalogue that selected the installation before startup.
+            allow_launch: Whether this request permits explicit startup.
+            overview: Whether window-choice responses include independent previews.
+        """
+        from computer_use.interaction.read.app_read.helpers import parse_read_request
+        from computer_use.interaction.read.app_read.model import ReadCall, ReadRequest, _StartupReceipt
+        from computer_use.interaction.read.app_read.pipeline import AppReadPreparationPipeline
+
+        request = ReadRequest(
+            selector,
+            None,
+            None,
+            None,
+            None,
+            2048,
+            30000,
+            allow_launch,
+            None,
+            on_scope,
+            view,
+            overview,
+            None,
+            False,
+            True,
+            source_applications,
+            None,
+            None,
+        )
+        receipt = _StartupReceipt()
+        try:
+            with self.port.calls.claim(request.timeout_ms) as remaining:
+                control = self.port.calls.control(remaining)
+                request = parse_read_request(request, control)
+                return await AppReadPreparationPipeline(self).arun(ReadCall(request, remaining, receipt), control)
+        except BaseException as error:
+            if receipt.launch is not None:
+                annotated = self._after_launch(error, receipt.launch)
+                if annotated is not error:
+                    raise annotated from error
+            raise
 
     async def _window_choices(
         self,

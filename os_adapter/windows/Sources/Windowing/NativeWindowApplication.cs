@@ -49,6 +49,12 @@ namespace ComputerUse.Windows
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         static extern int SHCreateItemInKnownFolder(ref Guid folder, uint flags, string name, ref Guid iid,
                                                     out ShellItem item);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr OpenProcess(uint access, bool inherit, uint process);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        static extern int GetApplicationUserModelId(IntPtr process, ref uint size, StringBuilder id);
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr process);
 
         internal static string Id(IntPtr handle)
         {
@@ -69,6 +75,32 @@ namespace ComputerUse.Windows
             {
                 PropVariantClear(ref value);
                 Marshal.ReleaseComObject(store);
+            }
+        }
+
+        // Packaged desktop windows such as Notepad can omit the window
+        // property while the owning process still publishes the AppsFolder ID.
+        internal static string ProcessId(uint pid)
+        {
+            IntPtr process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (process == IntPtr.Zero)
+                return null;
+            try
+            {
+                uint size = 0;
+                if (GetApplicationUserModelId(process, ref size, null) != 122 || size < 2 || size > 129)
+                    return null;
+                var id = new StringBuilder((int)size);
+                if (GetApplicationUserModelId(process, ref size, id) != 0)
+                    return null;
+                string value = id.ToString();
+                return String.IsNullOrWhiteSpace(value) || value.Length > 128 || value.IndexOfAny(new[] { '\\', '/', ':' }) >= 0
+                           ? null
+                           : value;
+            }
+            finally
+            {
+                CloseHandle(process);
             }
         }
 

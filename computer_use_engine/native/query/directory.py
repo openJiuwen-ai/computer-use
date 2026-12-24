@@ -98,7 +98,11 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
         if len(entries) == 1:
             return dict(entries[0])
         if not entries:
-            _refuse("element_not_found", f"No Windows launch entry matches {selector}.", "application")
+            _refuse(
+                "element_not_found",
+                f"No Windows launch entry matches {selector}. Use the Start menu name.",
+                "application",
+            )
         choices = ", ".join(f"{item['displayName']} ({item['identifier'] or item['path']})" for item in entries)
         _refuse(
             "ambiguous_target",

@@ -2198,6 +2198,45 @@ def test_startup_adoption_requests_native_read_without_changing_observation_scop
     assert owner._instance.anchor is selected
 
 
+def test_windows_startup_adoption_prepares_scope_without_a_second_full_read(monkeypatch):
+    selected = object()
+    directory = {"session": "s"}
+    launch = {"detail": "launched", "application": {"id": "chrome"}}
+    prepared = SimpleNamespace(directory=directory, selection=selected, launch=launch)
+    state = SimpleNamespace()
+    reads = []
+    prepares = []
+
+    async def read(_reader, selector, **options):
+        reads.append((selector, options))
+        raise AssertionError("Windows bind must not collect the window before member read")
+
+    async def prepare_scope(_reader, selector, **options):
+        prepares.append((selector, options))
+        return prepared
+
+    def adopt(_controller, _owner, directory, selection):
+        assert directory is prepared.directory
+        assert selection is selected
+
+    monkeypatch.setattr(NativeAppReader, "read", read)
+    monkeypatch.setattr(NativeAppReader, "prepare_scope", prepare_scope)
+    monkeypatch.setattr(instance_scope, "adopt", adopt)
+    monkeypatch.setattr(instance_scope, "display_selection", lambda *_: selected)
+    controller = SimpleNamespace(
+        state=lambda _: state,
+        reader=NativeAppReader(SimpleNamespace(platform="windows")),
+        port=SimpleNamespace(platform="windows"),
+    )
+    owner = SimpleNamespace(_instance=SimpleNamespace())
+    assert asyncio.run(instance_scope.observe_application(controller, owner, "chrome", "both")) == (directory, launch)
+    assert reads == []
+    selector, options = prepares[0]
+    assert selector == "chrome"
+    assert options["view"] == "both"
+    assert owner._instance.anchor is selected
+
+
 @pytest.mark.parametrize("platform", ["macos", "windows"])
 def test_lookup_facts_keep_selected_binding_with_native_reads(monkeypatch, platform):
     target = Binding("s", "instance", "window", "surface")

@@ -40,7 +40,7 @@ def _valid_region(region):
     return width <= 32768 and height <= 32768
 
 
-async def watch(controller, *, kind, selector=None, title=None, region=None, fps=60):
+async def watch(controller, *, kind, selector=None, title=None, region=None, fps=60, window=None):
     if not is_exact_type(fps, int) or not 1 <= fps <= 60:
         raise local_failure("fps must be an integer from 1 to 60")
     if region is not None:
@@ -87,6 +87,7 @@ async def watch(controller, *, kind, selector=None, title=None, region=None, fps
             "selector": selector,
             "title": title,
             "region": region,
+            "window": window,
         }
         return stream
     except Exception:
@@ -180,15 +181,23 @@ def _observation_spec(controller, request):
         "kind": "window" if title else "app",
         "selector": state.name or state.selector,
         "title": title,
+        "window": identity,
     }
+
+
+def _directory_title(directory, window):
+    for item in (directory or {}).get("surfaces", ()):
+        if item.get("window") == window:
+            return item.get("title") or None
+    return None
 
 
 def _window_capture_spec(controller, target):
     """Resolve the live-stream selector for a window capture that already has a binding."""
-    windows = getattr(getattr(controller, "interfaces", None), "windows", None)
-    entries = getattr(windows, "_entries", None)
-    if not entries or target is None or not getattr(target, "root_window", None):
+    if target is None or not getattr(target, "root_window", None):
         return None
+    windows = getattr(getattr(controller, "interfaces", None), "windows", None)
+    entries = getattr(windows, "_entries", None) or {}
     title = None
     selector = None
     for entry in entries.values():
@@ -198,15 +207,33 @@ def _window_capture_spec(controller, target):
         if identity.window != target.root_window and identity.instance != getattr(target, "instance", None):
             continue
         selector = entry.name or entry.application or selector
-        for item in (entry.directory or {}).get("surfaces", ()):
-            if item.get("window") == target.root_window:
-                title = item.get("title") or title
-                break
+        title = _directory_title(entry.directory, target.root_window) or title
         if identity.window == target.root_window:
             break
     if not selector and not title:
+        states = getattr(getattr(controller, "bindings", None), "_states", None)
+        items = getattr(states, "_items", {}) if states is not None else {}
+        for _reference, state in items.values():
+            if state is None:
+                continue
+            directory = getattr(state, "directory", None) or {}
+            matched = _directory_title(directory, target.root_window)
+            selection = getattr(state, "selection", None)
+            selected = getattr(getattr(selection, "root", None), "root_window", None)
+            if matched is None and selected != target.root_window:
+                continue
+            selector = getattr(state, "name", None) or getattr(state, "selector", None) or selector
+            title = matched or title
+            if matched is not None:
+                break
+    if not selector and not title:
         return None
-    return {"kind": "window" if title else "app", "selector": selector, "title": title}
+    return {
+        "kind": "window" if title else "app",
+        "selector": selector,
+        "title": title,
+        "window": target.root_window,
+    }
 
 
 def _covers(current, spec):
@@ -220,6 +247,8 @@ def _covers(current, spec):
         )
     if current["kind"] == "desktop" or spec["kind"] == "desktop":
         return current["kind"] == spec["kind"] == "desktop"
+    if current.get("window") and spec.get("window"):
+        return current["window"] == spec["window"]
     if current["selector"] != spec["selector"]:
         return False
     return not current["title"] or not spec["title"] or current["title"] == spec["title"]
@@ -234,12 +263,15 @@ async def _ensure_spec(controller, spec):
         # still collect fresh pixels through capture; starting a second producer
         # here would switch streams for every panel and displace explicit watch().
         transport = controller.transport
-        if getattr(transport, "preview_targets", None) is not None:
+        preview = getattr(transport, "preview_targets", None)
+        if preview is not None and getattr(preview, "active", True):
             if not transport.capabilities:
                 await transport.connect()
             if "nativeWindowPreviewV1" in transport.capabilities:
                 return
-        await watch(controller, kind=spec["kind"], selector=spec["selector"], title=spec["title"])
+        await watch(
+            controller, kind=spec["kind"], selector=spec["selector"], title=spec["title"], window=spec.get("window"),
+        )
     except Exception:
         logging.getLogger(__name__).debug("live observation frames stayed on the existing capture", exc_info=True)
 

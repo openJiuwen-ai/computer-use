@@ -110,6 +110,31 @@ namespace ComputerUse.Windows
                    (Same(name, selector) || Same(Path.GetFileNameWithoutExtension(name), selector));
         }
 
+        static string CompactName(string value)
+        {
+            return value == null ? "" : value.Replace(" ", "");
+        }
+
+        // Package family tokens stay stable when the Start menu name is localized.
+        // A short selector is too common to use as a suffix match.
+        static bool PackageToken(string id, string selector)
+        {
+            int bang = id.IndexOf('!');
+            if (bang <= 0)
+                return false;
+            string family = id.Substring(0, bang);
+            int under = family.IndexOf('_');
+            if (under > 0)
+                family = family.Substring(0, under);
+            int dot = family.LastIndexOf('.');
+            string token = dot >= 0 ? family.Substring(dot + 1) : family;
+            string compact = CompactName(selector);
+            if (compact.Length < 5)
+                return false;
+            return Same(token, compact) ||
+                   token.EndsWith(compact, StringComparison.OrdinalIgnoreCase);
+        }
+
         static XmlDocument ReadPackageManifest(string path)
         {
             try
@@ -145,7 +170,8 @@ namespace ComputerUse.Windows
         internal static NativeApplicationEntry[] FindAliases(
             Dictionary<NativeApplicationEntry, string> packages, string selector, Request request)
         {
-            bool incomplete = false;
+            bool unread = false;
+            int readable = 0;
             var matches = new Dictionary<string, NativeApplicationEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var package in packages.GroupBy(item => item.Value, StringComparer.OrdinalIgnoreCase))
             {
@@ -153,9 +179,10 @@ namespace ComputerUse.Windows
                 var manifest = ReadPackageManifest(package.Key);
                 if (manifest == null)
                 {
-                    incomplete = true;
+                    unread = true;
                     continue;
                 }
+                readable++;
                 foreach (var item in package)
                 {
                     CheckLookup(request);
@@ -164,7 +191,10 @@ namespace ComputerUse.Windows
                         matches[entry.ShellId] = entry;
                 }
             }
-            if (matches.Count == 0 && incomplete)
+            // An unreadable unrelated package must not turn a miss into a
+            // lookup failure. Keep the incomplete result only when no
+            // manifest could be read, so a real alias is not reported missing.
+            if (matches.Count == 0 && unread && readable == 0)
                 throw new Failure("observation_incomplete",
                                   "Windows execution alias lookup could not read an installed package manifest. Use the Start menu name or application ID.");
             return matches.Values.ToArray();
@@ -204,7 +234,8 @@ namespace ComputerUse.Windows
                         var entry = Entry(raw, name, id);
                         if (Same(id, selector))
                             return new[] { entry };
-                        if (Same(name, selector) || ExecutableName(entry.Executable, selector))
+                        if (Same(name, selector) || ExecutableName(entry.Executable, selector) ||
+                            PackageToken(id, selector))
                             matches[id] = entry;
                         else if (matches.Count == 0 && id.IndexOf('!') >= 0)
                         {

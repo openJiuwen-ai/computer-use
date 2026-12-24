@@ -8,7 +8,12 @@ import json
 import pytest
 from openjiuwen.core.foundation.llm import ToolMessage
 
-from computer_use_agent.history import compact_observations, remember_observations, trim_tool_text
+from computer_use_agent.history import (
+    compact_observations,
+    compact_superseded_observations,
+    remember_observations,
+    trim_tool_text,
+)
 
 
 def frame(text, identity, *requires, mode="full", before="", after="", stale=False, stopped=False):
@@ -77,6 +82,48 @@ def test_context_without_verified_digest_does_not_expand_the_set_of_trimmable_bl
     messages = [frame(body, "a", stale=True), frame("Tree: unchanged", "b", "a", mode="unchanged", stale=True)]
     assert not trim_tool_text(messages, budget=100)
     assert messages[0].content == body
+
+
+def test_superseded_producer_tree_is_summarized_after_a_newer_full_capture():
+    """Live reads carry observationContext, which used to keep every old Chrome tree."""
+    old = large("Search results")
+    new = large("Product details")
+    messages = [frame(old, "a"), frame(new, "b")]
+    assert compact_superseded_observations(messages)
+    assert "An earlier observation of this window is omitted" in messages[0].content
+    assert len(messages[0].content) < len(old)
+    assert messages[1].content == new
+
+
+def visual_tree(title, window=0):
+    legend = (
+        f"Visual elements (window={window}, source=windowsOCR, marked on the image):\n"
+        f"v1 {title!r}\n"
+    )
+    tree = f'Window {window}: "{title}", App: "Code".\nTree: full\n{title}\n' + "cell 56\n" * 200
+    return legend + tree
+
+
+def test_visual_legend_before_the_tree_still_supersedes_the_same_window():
+    """OCR legends used to hide the window header, so old VS Code trees stayed whole."""
+    old = visual_tree("Untitled-1")
+    new = visual_tree("async cua test")
+    plain = 'Window 0: "async cua test", App: "Code".\nTree: full\nSaved\n' + "cell 56\n" * 200
+    messages = [frame(old, "a"), frame(new, "b"), frame(plain, "c")]
+    assert compact_superseded_observations(messages)
+    assert "An earlier observation of this window is omitted" in messages[0].content
+    assert "An earlier observation of this window is omitted" in messages[1].content
+    assert messages[2].content == plain
+    assert len(messages[0].content) < len(old)
+
+
+def test_producer_baseline_stays_while_a_later_diff_still_requires_it():
+    baseline = large("Search results")
+    change = 'Window 3, App: "Demo".\nTree: diff\n~ 56 Value: updated\n' + "Delta\n" * 80
+    messages = [frame(baseline, "a"), frame(change, "b", "a", mode="diff")]
+    assert not compact_superseded_observations(messages)
+    assert messages[0].content == baseline
+    assert messages[1].content == change
 
 
 def test_identical_looking_trees_with_different_bindings_cannot_replace_a_dependency():
