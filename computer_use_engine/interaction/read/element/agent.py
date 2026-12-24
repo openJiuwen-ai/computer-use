@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from computer_use.types import Observation
 
 
+SUBTREE_MAX_DEPTH = 12
+
+
 class AgentElementReadPipeline:
     """Collect and publish explicit subtrees for public element reads.
 
@@ -116,8 +119,14 @@ class AgentElementReadPipeline:
             options["timeout_ms"] = timeout_ms
         read = controller.reader.reader.read
         generation = controller.transport.session_identity
+        # A paged relation needs a depth for its root and targets, so an explicit subtree
+        # read states the depth it walks instead of leaving it unbounded.
         tree = await read(
-            target, scope_kind=snapshot.get("scope_kind"), max_nodes=max_nodes, **options
+            target,
+            scope_kind=snapshot.get("scope_kind"),
+            max_nodes=max_nodes,
+            max_depth=SUBTREE_MAX_DEPTH if options else None,
+            **options,
         )
         require_observation_session(controller.port, target.session, generation)
         (tree,) = controller.reader.number_snapshots((tree,))

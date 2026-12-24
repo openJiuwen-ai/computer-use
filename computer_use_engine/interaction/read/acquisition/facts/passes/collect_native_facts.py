@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Collect native facts."""
@@ -7,18 +6,47 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.facts.model import QUERY, CollectedFacts, FactProfile
+from computer_use.native.queries import reading_write_result
 from computer_use.pipeline import Contract, Pass
 from computer_use.session.operations import current_operation_budget
 
 if TYPE_CHECKING:
-    from typing import Awaitable, Callable
+    from collections.abc import Awaitable, Callable
 
     from computer_use.interaction.read.acquisition.reader import NativeReader
     from computer_use.pipeline.core import Control
 
 
 def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitable[CollectedFacts]]:
+    def reusable(plan: FactProfile, target) -> tree_cache.CacheKey | None:
+        """Return the cache key for a whole-window collection of an unchanged app generation."""
+        generation = tree_cache.generation()
+        if not tree_cache.enabled() or generation is None:
+            return None
+        request = plan.scope.request
+        if reading_write_result.get():
+            return None
+        if request.children_page is not None or request.relation_page is not None or request.strict_window:
+            return None
+        if target.instance is None or target.surface is None or target.node is None:
+            return None
+        return tree_cache.CacheKey(
+            session=generation.get("session"),
+            token=generation.get("token"),
+            incarnation=generation.get("incarnation"),
+            instance=target.instance,
+            root_window=target.root_window,
+            surface=target.surface,
+            node=target.node,
+            fields=tuple(plan.fields),
+            max_nodes=request.max_nodes,
+            max_depth=plan.max_depth,
+            scope_kind=request.scope_kind,
+            options=repr(sorted(plan.options.items())),
+        )
+
     async def collect(plan: FactProfile, control: Control) -> CollectedFacts:
         """Read the planned fields and graph scope under the active native lease and collection
         limits.
@@ -44,6 +72,16 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
                     settling_ms = min(settling_ms, hard_left)
                 if settling_ms > 0:
                     options = {**options, "settle_result_rows_ms": settling_ms}
+        # Waiting for freshly written result rows to settle is a post-write read: the settled
+        # rows are exactly what distinguishes it from a plain window walk, so it must neither
+        # reuse a retained batch nor retain its own.
+        key = None if options is not plan.options else reusable(plan, target)
+        # A re-read whose earlier capture was explicitly invalidated must not replay the batch
+        # that evidence has already contradicted, yet what it collects now replaces it.
+        if key is not None and not tree_cache.forced_generation():
+            retained = tree_cache.lookup(key, plan)
+            if retained is not None:
+                return retained
         reply = await reader.port.nodes(
             read.token,
             target,
@@ -54,7 +92,12 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
             scope_kind=plan.scope.request.scope_kind,
             **options,
         )
-        return CollectedFacts(plan, reply)
+        facts = CollectedFacts(plan, reply)
+        # A batch that stopped early for a temporary reason is delivered now but never retained:
+        # its missing nodes would otherwise persist for the rest of the generation.
+        if key is not None and tree_cache.retainable(facts):
+            tree_cache.store(key, facts)
+        return facts
 
     return collect
 
