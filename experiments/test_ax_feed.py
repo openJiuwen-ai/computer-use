@@ -1,0 +1,136 @@
+from threading import Event
+from time import monotonic
+
+import pytest
+
+from ax_feed import AXFeed
+
+
+def test_slow_subscriber_skips_old_samples():
+    advance = Event()
+    def source(name, stop, refresh):
+        yield monotonic(), monotonic(), 'first', 'initial'
+        advance.wait(2)
+        for i in range(100):
+            yield monotonic(), monotonic(), str(i), 'event'
+        stop.wait(2)
+
+    with AXFeed('test', source=source) as feed:
+        slow = feed.subscribe()
+        assert next(slow).text == 'first'
+        assert feed.wait(timeout=1).version == 1
+        with pytest.raises(TimeoutError):
+            feed.wait(1, 0.01)
+        advance.set()
+        assert feed.wait(100, 1).text == '99'
+        assert next(slow).version == 101
+        assert feed.latest(max_age=0) is None
+    assert feed.latest() is None
+    assert list(slow) == []
+
+
+def test_failure_reaches_agent():
+    def source(*args):
+        raise ValueError('driver failure')
+
+    with AXFeed('test', source=source) as feed:
+        with pytest.raises(RuntimeError) as exc:
+            feed.wait(timeout=1)
+        assert isinstance(exc.value.__cause__, ValueError)
+
+
+def test_stop_wakes_source():
+    done = Event()
+    def source(name, stop, refresh):
+        yield monotonic(), monotonic(), 'tree', 'initial'
+        stop.wait()
+        done.set()
+
+    with AXFeed('test', source=source) as feed:
+        assert feed.wait(timeout=1).text == 'tree'
+    assert done.is_set()
+
+
+@pytest.mark.parametrize("options,expected", [({}, []), ({"event_delay_ms": 80}, [0.08])])
+def test_event_then_idle_refresh(monkeypatch, options, expected):
+    import asyncio
+    from types import SimpleNamespace as NS
+    import computer_use
+    from computer_use.interaction.read.views import freshness
+    from ax_feed import native_samples
+
+    async def surfaces(application):
+        return {"appChange": {"token": "v1"}}
+
+    async def changed(controller, stamp, delay_ms):
+        assert stamp["token"] == "v1"
+        return NS(reason="event", changed=True)
+
+    executor = NS(call=lambda fn: fn(), run=lambda fn: asyncio.run(fn()))
+    controller = NS(state=lambda app: NS(running=NS(application="test")),
+                    reader=NS(directory=NS(surfaces=surfaces)))
+    app = NS(_executor=executor, _controller=controller, read=lambda **kw: "tree")
+    from contextlib import nullcontext
+    monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=lambda name: app)))
+    monkeypatch.setattr(freshness, "await_changes", changed)
+    stop = Event()
+    waits = []
+    with monkeypatch.context() as patch:
+        patch.setattr(stop, "wait", waits.append)
+        stream = native_samples("test", stop, 0.01, **options)
+        assert [next(stream)[3] for _ in range(3)] == ["initial", "baseline", "event"]
+        assert waits == expected
+    monkeypatch.setattr(controller, "state", lambda app: NS(running=None))
+    assert next(stream)[3] == "event"
+    assert next(stream)[3] == "periodic"
+    app.read = lambda **kw: "Directory partial: accessibility permission unavailable"
+    with pytest.raises(PermissionError):
+        next(stream)
+
+
+def test_deadline_independent_of_periodic_read():
+    def source(name, stop, refresh):
+        yield monotonic(), monotonic(), 'pending', 'initial'
+        stop.wait()
+
+    with AXFeed("test", source=source) as feed:
+        feed.wait(timeout=1)
+        start = monotonic()
+        with pytest.raises(TimeoutError):
+            feed.wait_for(lambda item: item.text == "done", timeout=0.03)
+        assert monotonic() - start < 0.5
+
+
+def test_owner_change_during_read_discards_old_result(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+    import computer_use
+    from ax_feed import native_samples
+
+    primary = ("Example", 11, 21, 700, 400)
+    helper = ("Renderer", 12, 22, 900, 600)
+    target = [primary]
+    calls = []
+
+    def bind(name):
+        def read(**kwargs):
+            calls.append(name)
+            target[0] = helper
+            return name
+        controller = NS(state=lambda app: NS(running=None))
+        return NS(_controller=controller, _executor=NS(call=lambda fn: fn()), read=read)
+
+    monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=bind)))
+    stream = native_samples("Example", Event(), 5, lambda: target[0])
+    first = next(stream)
+    assert calls == ["Example", "Renderer"]
+    assert first[2:6] == ("Renderer", "window", "Renderer", helper)
+    target[0] = ()
+    assert next(stream)[2:4] == ("", "no_window")
+    stream.close()
+
+
+@pytest.mark.parametrize("delay", [-1, float("nan"), float("inf")])
+def test_reject_invalid_event_delay(delay):
+    with pytest.raises(ValueError, match="event_delay_ms"):
+        AXFeed("test", event_delay_ms=delay)
