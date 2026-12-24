@@ -320,7 +320,7 @@ def test_public_window_catalogue_resolves_bound_session_launch_name_during_suppl
     from computer_use.native.scopes import RunningApplication
 
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
-    native.platform = "windows"
+    native.connection.platform = "windows"
     native.capabilities.add("nativeWindowCatalogue")
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
     controller = session_controller(native)

@@ -19,7 +19,7 @@ pytestmark = [
 ]
 
 
-def supplement(delay, calls):
+def supplement(delay, calls, pause_ms=0):
     output = subprocess.run(
         [
             "powershell",
@@ -36,6 +36,8 @@ def supplement(delay, calls):
             str(delay),
             "-Calls",
             str(calls),
+            "-PauseMs",
+            str(pause_ms),
         ],
         capture_output=True,
         text=True,
@@ -51,6 +53,16 @@ def test_slow_worker_is_kept_and_later_reads_do_not_wait_again():
     assert result["workers"] == 1
     assert not first["snapshot"] and first["ms"] >= 1000
     assert all(not call["snapshot"] and call["ms"] < 300 for call in later)
+
+
+def test_worker_slower_than_a_short_retry_recovers_the_full_budget():
+    # One stall past the whole budget, then snapshots that take 600 ms: longer than the
+    # short retry but well inside the normal budget. The pauses let each late reply land.
+    result = supplement("1.5,0.6", 4, pause_ms=1700)
+    calls = result["calls"]
+    assert result["workers"] == 1
+    assert not calls[0]["snapshot"] and not calls[1]["snapshot"]
+    assert calls[2]["snapshot"] and calls[3]["snapshot"], calls
 
 
 def test_responsive_worker_still_supplements_every_read():

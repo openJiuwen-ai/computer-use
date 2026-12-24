@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-# Call NativeWindowDiscovery.Supplement repeatedly against a directory worker with a fixed reply delay.
+# Call NativeWindowDiscovery.Supplement repeatedly against a directory worker with per-request reply delays.
 param(
     [Parameter(Mandatory = $true)][string]$Driver,
     [Parameter(Mandatory = $true)][string]$Python,
-    [double]$DelaySeconds = 1.5,
+    [string]$DelaySeconds = '1.5',
     [int]$Calls = 3,
     [int]$PauseMs = 0
 )

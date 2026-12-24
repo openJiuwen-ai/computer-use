@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "os_adapter/windows/.build/computer-use-capture.exe"
 DRIVER = ROOT / "os_adapter/windows/.build/computer-use-driver.exe"
-FIXTURE = Path(__file__).with_name("windows_fixtures") / "combo_commit.cs"
+FIXTURES = Path(__file__).with_name("windows_fixtures")
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
 pytestmark = [
@@ -87,40 +87,51 @@ def test_capture_worker_stays_warm_after_request_failure():
         proc.wait(timeout=5)
 
 
+def test_stream_frame_confirmed_before_the_input_is_not_reused_as_post_input_pixels():
+    output = subprocess.run(
+        [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(FIXTURES / "frame_stream_fresh.ps1"), "-Driver", str(DRIVER),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout
+    result = json.loads(output.strip().splitlines()[-1])
+    assert result == {"stale": False, "fresh": True}
+
+
 @pytest.mark.skipif(not CSC.is_file(), reason="csc is unavailable")
 def test_static_window_post_input_observations_avoid_double_half_second_stall(tmp_path):
     from computer_use import Computer
 
-    exe = tmp_path / "combo_commit.exe"
+    exe = tmp_path / "static_target.exe"
     subprocess.run(
-        [str(CSC), "/nologo", "/target:winexe", f"/out:{exe}", "/r:System.Windows.Forms.dll", str(FIXTURE)],
+        [
+            str(CSC), "/nologo", "/target:winexe", f"/out:{exe}", "/r:System.Windows.Forms.dll",
+            str(FIXTURES / "static_target.cs"),
+        ],
         check=True,
         capture_output=True,
         timeout=60,
     )
-    state_file = tmp_path / "state.json"
-    proc = subprocess.Popen([str(exe), str(state_file), f"CUA capture {uuid.uuid4().hex[:8]}"])
+    ready = tmp_path / "ready"
+    proc = subprocess.Popen([str(exe), str(ready), f"CUA capture {uuid.uuid4().hex[:8]}"])
     try:
         deadline = time.monotonic() + 10.0
-        while not state_file.is_file() and time.monotonic() < deadline:
+        while not ready.is_file() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert state_file.is_file()
+        assert ready.is_file()
 
         with Computer() as computer:
-            app = computer.app("combo_commit")
-            tree = app.read(view="tree").text
-            open_btn = None
-            for line in tree.splitlines():
-                parts = line.strip().split(" ", 1)
-                if len(parts) == 2 and parts[0].isdigit() and "按钮" in parts[1] and ("打开" in parts[1] or "Open" in parts[1]):
-                    open_btn = int(parts[0])
-                    break
-            assert open_btn is not None
+            app = computer.app("static_target")
+            target = app.element("Static target")
             app.read(view="image")  # Warm up window binding & live stream.
             durations = []
             for _ in range(3):
                 t0 = time.perf_counter()
-                res = app.element(open_btn).click()
+                res = target.click()
                 durations.append(time.perf_counter() - t0)
                 assert res.status in ("dispatched", "verified")
             # Previously each post-input observed click stalled >= 0.6s–1.0s

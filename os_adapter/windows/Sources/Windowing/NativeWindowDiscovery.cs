@@ -238,7 +238,8 @@ namespace ComputerUse.Windows
                         else if (!StopSupplement())
                             throw new InvalidOperationException("an unresponsive directory worker could not be stopped");
                     }
-                    double until = Math.Min(request.Deadline, Wire.Now + (lastTimedOut ? RetryMs : SupplementMs));
+                    double started = Wire.Now;
+                    double until = Math.Min(request.Deadline, started + (lastTimedOut ? RetryMs : SupplementMs));
                     if (captureDeadline.HasValue)
                     {
                         // Leave time for confirmed helper exit, Win32 rows, and delivery of the pixels.
@@ -250,6 +251,9 @@ namespace ComputerUse.Windows
                         }
                     }
 
+                    // Only a request given the whole budget proves the snapshot outlasts it.
+                    // A missed short retry or a trimmed budget must not pin later reads to RetryMs.
+                    bool wholeBudget = until - started >= SupplementMs;
                     var before = Native.GenerationSnapshot();
                     if (supplement == null)
                         supplement = createWorker == null ? new NativeChildProcess("--window-directory-worker") : createWorker();
@@ -270,7 +274,7 @@ namespace ComputerUse.Windows
 
                     outstanding = id;
                     outstandingSince = Wire.Now;
-                    lastTimedOut = true;
+                    lastTimedOut = wholeBudget;
                     request.Check();
                     NativeReadStore.Note(notes, "UIA desktop enumeration unavailable: " + (captureDeadline.HasValue
                         ? "UIA desktop enumeration exceeded its capture metadata budget"

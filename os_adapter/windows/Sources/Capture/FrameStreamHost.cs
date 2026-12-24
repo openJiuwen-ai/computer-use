@@ -193,10 +193,10 @@ namespace ComputerUse.Windows
         bool WaitFresh(Request r)
         {
             // SendInput returns before the application paints. Settle the
-            // recent input grace, then accept a frame already confirmed after
-            // that input or wait briefly for a new compositor frame; if the
-            // window stays visually static, reuse its confirmed frame instead
-            // of stalling 500 ms and falling back to cold capture.
+            // recent input grace, then accept a frame confirmed after that
+            // input or wait briefly for one. WGC sends no frame for a static
+            // window, so an older frame cannot tell "unchanged" from "not yet
+            // repainted"; leave that case to a capture taken after the input.
             long inputUtcNs = Native.LastVisualInputUtcNs;
             Native.SettleRecentInput(r);
             long confirmed;
@@ -209,7 +209,7 @@ namespace ComputerUse.Windows
                 if (ReadConfirmed(out confirmed) && (inputUtcNs == 0 || confirmed >= inputUtcNs))
                     return true;
                 if (Environment.TickCount - deadline >= 0)
-                    return ReadConfirmed(out confirmed);
+                    return false;
                 r.Wait(5);
             }
         }
