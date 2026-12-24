@@ -11,7 +11,7 @@ from computer_use.protocol.primitives import nonempty, trim
 from computer_use.protocol.schema import obj, string
 
 from ..compact import compact_observation
-from ..outcome import user_stopped
+from ..outcome import has_input_receipt, user_stopped
 from .session import FunctionCall, ToolSpec
 
 if TYPE_CHECKING:
@@ -36,11 +36,11 @@ class UserStopped(RuntimeError):
     """The user stopped the active MCP execution through the desktop banner."""
 
 
-def _readback(data):
+def _readback(data, metadata):
     """Only delivered SDK reads count. Keep the MCP envelope and range metadata local."""
     raw = data.get("mcp_result", {})
     blocks = raw.get("content", ())
-    for index, start, end in raw.get("_meta", {}).get("computer-use", {}).get("readback", ()):
+    for index, start, end in metadata.get("readback", ()):
         original = blocks[index]["text"]
         text = original[start:end]
         # A compact tree represents the entire SDK block. Never widen a partial read to its neighbours.
@@ -79,6 +79,7 @@ class DesktopExecutor:
         self.readback = ()
         self.uncertain = False
         self.can_check_frame = False
+        self.made_progress = False
         self._pending_effects = set()
 
     @property
@@ -107,6 +108,7 @@ class DesktopExecutor:
         self.readback = ()
         self.can_check_frame = False
         self.uncertain = False
+        self.made_progress = False
         if name != "computer_use":
             return
         self.uncertain = progress.get("completion") == "unknown" or (progress.get("failure") or {}).get("effect") in (
@@ -117,7 +119,9 @@ class DesktopExecutor:
             self._pending_effects.add(inputs["code"].strip())
         if result.success and not self.uncertain and not progress.get("isError"):
             self.can_check_frame = True
-            self.readback = tuple(_readback(result.data))
+            metadata = result.data.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})
+            self.readback = tuple(_readback(result.data, metadata))
+            self.made_progress = bool(self.readback) or has_input_receipt(progress, metadata)
             if self.readback:
                 self._pending_effects.clear()
 

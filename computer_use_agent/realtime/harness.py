@@ -226,6 +226,8 @@ class RealtimeTurn:
                 async with self.vision.during_action() if self.vision else nullcontext():
                     try:
                         output = await self.executor.execute(call)
+                        if self.executor.made_progress:
+                            self.task.reset_corrections()
                     except _Superseded:
                         self.skipped = output = _SKIPPED
             self.results[call.call_id] = output

@@ -152,6 +152,58 @@ def test_unverified_after_bounded_checks(monkeypatch):
     assert final["calls"] == 0 and final["corrections"] == 2
 
 
+def test_successful_action_restarts_checks_without_proving_completion(monkeypatch):
+    session, final = simulate(
+        monkeypatch,
+        [
+            "准备保存",
+            "让我操作",
+            (desktop("a", "save()"),),
+            (finish("completed", "已保存", "新文件", key="early"),),
+            (desktop("b", "read_after()"),),
+            (finish("completed", "已确认", "新文件"),),
+        ],
+        [result("已派发", read=False, receipts=[{"status": "dispatched"}]), result("新文件")],
+    )
+    assert final["outcome"] == "completed" and final["corrections"] == 3
+    assert not json.loads(session.sent[1]["early"])["dispatched"]
+    assert session.call.await_count == 2
+
+
+def test_sdk_readback_restarts_checks_only_once(monkeypatch):
+    session, final = simulate(
+        monkeypatch,
+        ["准备查询", (desktop("a", "inspect()"),), "继续查询", "让我操作", "已经完成"],
+        [result("应用首页")],
+    )
+    assert final["outcome"] == "unverified" and final["corrections"] == 3
+    assert len(session.checks) == 3
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        result("仅打印", read=False),
+        result("失败", success=False),
+        result("未知", completion="unknown"),
+        result("部分执行", failure={"effect": "partial"}, receipts=[{"status": "dispatched"}]),
+    ],
+)
+def test_call_without_reliable_progress_keeps_check_limit(monkeypatch, output):
+    session, final = simulate(monkeypatch, ["准备执行", "继续", (desktop("a", "step()"),), "完成"], [output])
+    assert final["outcome"] == "unverified" and final["corrections"] == 2
+    assert len(session.checks) == 2 and session.call.await_count == 1
+
+
+def test_verified_receipt_with_no_input_keeps_check_limit(monkeypatch):
+    output = result("目标状态已满足", read=False, verifiedCount=1, receipts=[{"status": "verified"}])
+    actual = {"coverage": "complete", "omitted_effects": 0, "effects": []}
+    impact = {"attempts": [{"dispatch": "notDispatched", "actual": actual}]}
+    output.data["mcp_result"]["_meta"]["computer-use"]["receipts"] = [{"status": "verified", "impact": impact}]
+    _, final = simulate(monkeypatch, ["准备执行", "继续", (desktop("a", "step()"),), "完成"], [output])
+    assert final["outcome"] == "unverified" and final["corrections"] == 2
+
+
 @pytest.mark.parametrize("status", ["needs_input", "blocked", "answered"])
 def test_request_for_details_or_plain_answer_does_not_trigger_action(monkeypatch, status):
     session, final = simulate(monkeypatch, [(finish(status, "请先补充信息。"),)], [])
