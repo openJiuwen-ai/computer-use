@@ -326,7 +326,9 @@ def run(output, executable, report, *, compare_routes=False, backend="playwright
             report["chrome"] = browser.version
             processes = manager.send("SystemInfo.getProcessInfo")["processInfo"]
             require([p["id"] for p in processes if p["type"] == "browser"] == [pid], "Unexpected browser process")
-            tabs = [p for ctx in browser.contexts for p in ctx.pages if p.url == "about:blank"]
+            tabs = []
+            for context in browser.contexts:
+                tabs.extend(page for page in context.pages if page.url == "about:blank")
             require(len(tabs) == 1, "Unclear original tab")
             page = tabs[0]
             page.goto(url)

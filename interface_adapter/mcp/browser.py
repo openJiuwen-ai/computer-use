@@ -143,7 +143,10 @@ def description(*, headless, backend="playwright"):
     note = " Structured drag is unavailable in this session." if backend == "cdp" else ""
     if headless:
         return (
-            "This headless session has no window input. Use snapshot for structure. For drawn choices "
+            "This headless session controls web content only. Browser menus, system shortcuts and native "
+            "dialogs are unavailable. Never type shortcut letters into page fields. Complete the available "
+            "web steps, then report any window-only step as unresolved. "
+            "Use snapshot for structure. For drawn choices "
             "use click with intent to request region pixels directly. " + DESCRIPTION + note
         )
     return DESCRIPTION + note + (
@@ -178,6 +181,12 @@ def project(receipt):
         fields["guidance"] = (
             "Use visible details now. Clipped only means part of the image is outside the crop. "
             "Do not request the same picture again. Check other requested items using controls."
+        )
+    elif fields.get("reason") == "input_changed":
+        fields.setdefault(
+            "guidance",
+            "Do not repeat this input. Check the current field before proceeding. "
+            "Typing edits a web field and cannot invoke a system shortcut.",
         )
     elif fields.get("reason") == "image_obscured":
         fields["guidance"] = (

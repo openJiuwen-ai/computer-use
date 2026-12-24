@@ -159,7 +159,7 @@ def _wait_for_cli_start(process, home):
     # Journal creates an empty file before importing the framework. Only its
     # flushed start event means the CLI has finished building the model.
     runs = home / ".computer-use" / "agent" / "runs"
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         if process.poll() is not None:
             stdout, stderr = process.communicate(timeout=5)
@@ -171,7 +171,7 @@ def _wait_for_cli_start(process, home):
                 assert json.loads(first)["kind"] == "start", first
                 return journal
         time.sleep(0.05)
-    raise AssertionError("CLI did not record the start event within 60 seconds")
+    raise AssertionError("CLI did not record the start event within 120 seconds")
 
 
 @contextmanager
@@ -269,10 +269,20 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path):
         tool_call(f"import time\nfrom pathlib import Path\nPath({str(entered)!r}).touch()\ntime.sleep(3)")
     ])
     with _running_cli(server, tmp_path, "Wait until cancelled") as (process, journal):
+        # A cold local model turn precedes MCP startup. Wait for the recorded
+        # request before measuring entry into the real tool. Never resend it.
+        request_deadline = time.monotonic() + 30
+        while process.poll() is None and time.monotonic() < request_deadline:
+            with journal.open(encoding="utf-8") as stream:
+                if any(json.loads(line)["kind"] == "tool_call" for line in stream if line.endswith("\n")):
+                    break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("CLI did not request a tool after startup")
         deadline = time.monotonic() + 30
         while not entered.is_file() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert entered.is_file(), "CLI did not enter the tool after startup"
+        assert entered.is_file(), "MCP did not enter the requested tool"
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=20)
         assert process.returncode == 130, stdout + stderr

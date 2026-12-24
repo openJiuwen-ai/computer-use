@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from computer_use_mcp import server
-from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker, description, input_schema
+from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker, description, input_schema, project
 from mcp import types
 
 
@@ -172,6 +172,8 @@ def test_headless_tool_only_advertises_web_grounding():
         assert "intent" in fields["by"]["enum"]
         assert "vision" not in fields["by"]["enum"] and "screenshotRef" not in fields
     assert 'mode="vision"' not in description(headless=True)
+    assert "Never type shortcut letters" in description(headless=True)
+    assert "native dialogs are unavailable" in description(headless=True)
     window = input_schema(headless=False)["properties"]
     assert "vision" in window["mode"]["enum"]
     assert "vision" in window["target"]["properties"]["by"]["enum"]
@@ -211,3 +213,18 @@ def test_web_image_observation_has_no_click_authority(monkeypatch):
             await host.browser.close()
 
     asyncio.run(run())
+
+
+def test_changed_input_returns_guidance_without_losing_dispatch_evidence():
+    receipt = {
+        "status": "blocked",
+        "reason": "input_changed",
+        "actionId": "a1",
+        "attempts": [{"route": "dom", "dispatch": "notDispatched"}],
+    }
+    result = project(receipt)
+    message = json.loads(result.content[0].text)
+    assert result.structuredContent == message
+    assert "Do not repeat this input" in message.pop("guidance")
+    assert message == receipt
+    assert "guidance" not in receipt
