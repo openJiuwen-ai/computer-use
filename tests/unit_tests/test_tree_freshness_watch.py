@@ -25,7 +25,7 @@ from computer_use.interaction.read.views import freshness
 SAMPLE = {
     "available": True,
     "session": "session",
-    "application": "Finder",
+    "application": "Example",
     "incarnation": "inc",
     "token": "inc:7",
 }
@@ -52,18 +52,17 @@ def test_timeout_proves_the_generation_did_not_move():
 
 
 def test_event_means_the_tree_must_be_read_again():
-    verdict = freshness.classify(SAMPLE, _waited(reason="event", events=("AXValueChanged", "AXTitleChanged")))
+    verdict = freshness.classify(SAMPLE, _waited(reason="event", events=("valueChanged", "titleChanged")))
 
     assert verdict.changed is True
-    assert verdict.events == ("AXValueChanged", "AXTitleChanged")
-    assert verdict.window_events is False
+    assert verdict.events == ("valueChanged", "titleChanged")
 
 
-def test_window_structure_events_are_flagged_separately():
-    verdict = freshness.classify(SAMPLE, _waited(reason="event", events=("AXWindowCreated",)))
+def test_driver_specific_event_names_are_preserved():
+    verdict = freshness.classify(SAMPLE, _waited(reason="event", events=("driverSpecificChange",)))
 
     assert verdict.changed is True
-    assert verdict.window_events is True
+    assert verdict.events == ("driverSpecificChange",)
 
 
 @pytest.mark.parametrize("key", ["session", "application", "incarnation"])
@@ -119,14 +118,14 @@ class _Controller:
         self.port = SimpleNamespace(calls=self.calls, app_changes=self._app_changes)
         self.requests = []
 
-    async def _app_changes(self, operation, target, application, timeout_ms, *, after=None, delay_ms=None):
+    async def _app_changes(self, operation, target, application, timeout_ms, **options):
         self.requests.append(
             {
                 "operation": operation,
                 "application": application,
                 "timeout_ms": timeout_ms,
-                "after": after,
-                "delay_ms": delay_ms,
+                "after": options["after"],
+                "delay_ms": options["delay_ms"],
             }
         )
         return self.reply
@@ -140,7 +139,7 @@ def test_wait_continues_the_sampled_token_within_the_protocol_limit():
     assert controller.requests == [
         {
             "operation": "operation",
-            "application": "Finder",
+            "application": "Example",
             "timeout_ms": 450,
             "after": "inc:7",
             "delay_ms": 400,
@@ -155,23 +154,22 @@ def test_wait_refuses_a_delay_the_protocol_would_reject():
 
     asyncio.run(freshness.await_changes(controller, SAMPLE, delay_ms=900))
 
-    assert controller.requests[0]["delay_ms"] == freshness._EVENT_WAIT_MAX_MS
+    assert controller.requests[0]["delay_ms"] == 400
 
 
 def test_follow_stops_at_the_first_change():
-    replies = [_waited(), _waited(reason="event", events=("AXValueChanged",))]
+    replies = [_waited(), _waited(reason="event", events=("valueChanged",))]
     controller = _Controller(_waited())
 
     async def scenario():
         gate = iter(replies)
-        controller.port.app_changes = lambda *a, **k: _next(controller, gate)
+
+        async def next_reply(*args, **kwargs):
+            return next(gate)
+
+        controller.port.app_changes = next_reply
         return [verdict async for verdict in freshness.follow(controller, SAMPLE, limit=4)]
 
     verdicts = asyncio.run(scenario())
 
     assert [verdict.changed for verdict in verdicts] == [False, True]
-
-
-async def _next(controller, gate):
-    controller.requests.append({"after": "inc:7"})
-    return next(gate)

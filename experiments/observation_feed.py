@@ -12,32 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Background AX text for one running app. Use the checkout's SDK.
+"""Background observation text for one running app. Use the checkout's SDK.
 
-with AXFeed("Finder") as feed:
+with ObservationFeed(app_name) as feed:
     for snapshot in feed.subscribe():
         agent.observe(snapshot.text)
 
-Native AX notifications trigger immediate reads by default. Pass event_delay_ms=80
+Driver notifications trigger immediate reads by default. Pass event_delay_ms=80
 to restore the previous settling delay. Custom sources own their timing.
 
 References belong to this observer session only. Re-resolve actions in the
 acting session. Version numbers identify samples, not guaranteed UI changes.
 """
 
-import json
 import logging
-import select
-import subprocess
 import sys
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
 
+import computer_use
 from computer_use import App
+from computer_use.interaction.read.views import freshness
+from computer_use.session.results import display_read_results
 
 
 @dataclass(frozen=True)
@@ -52,22 +52,23 @@ class Snapshot:
     events: tuple = ()
 
 
-class AXFeed:
-    def __init__(self, name, *, refresh=5.0, source=None, event_delay_ms=0):
+class ObservationFeed:
+    def __init__(self, name, *, refresh=5.0, source=None, event_delay_ms=0, window_provider=None):
         if not 0 < refresh < float("inf"):
             raise ValueError("refresh must be positive and finite")
         self.name = name
         self.refresh = refresh
         if not 0 <= event_delay_ms < float("inf"):
             raise ValueError("event_delay_ms must be nonnegative and finite")
-        backend = window_samples if sys.platform == "darwin" else native_samples
-        self._source = source or partial(backend, event_delay_ms=event_delay_ms)
+        if source is not None and window_provider is not None:
+            raise ValueError("A custom source manages its own window selection")
+        self._source = source or partial(_samples, event_delay_ms=event_delay_ms, window_provider=window_provider)
         self._stop = Event()
         self._condition = Condition()
         self._latest = None
         self._error = None
         self._closed = False
-        self._thread = Thread(target=self._run, name="AXFeed", daemon=True)
+        self._thread = Thread(target=self._run, name="ObservationFeed", daemon=True)
 
     def __enter__(self):
         self._thread.start()
@@ -84,7 +85,7 @@ class AXFeed:
         if self._thread.ident is not None:
             self._thread.join(timeout)
             if self._thread.is_alive():
-                raise TimeoutError("AX read still in flight")
+                raise TimeoutError("observation read still in flight")
 
     def _run(self):
         try:
@@ -95,7 +96,7 @@ class AXFeed:
                     self._latest = Snapshot(version, *sample)
                     self._condition.notify_all()
         except Exception as error:
-            logging.getLogger(__name__).debug("AX producer terminated", exc_info=True)
+            logging.getLogger(__name__).debug("observation producer terminated", exc_info=True)
             with self._condition:
                 self._error = error
         finally:
@@ -106,7 +107,7 @@ class AXFeed:
     def latest(self, *, max_age=None):
         with self._condition:
             if self._error:
-                raise RuntimeError("AX observer failed") from self._error
+                raise RuntimeError("Observation feed failed") from self._error
             item = self._latest
             if self._closed or item is None:
                 return None
@@ -120,7 +121,7 @@ class AXFeed:
                 lambda: self._closed or (self._latest is not None and self._latest.version > after), timeout
             )
             if not ready:
-                raise TimeoutError("No new AX sample")
+                raise TimeoutError("No new observation sample")
             return self.latest()
 
     def wait_for(self, predicate, *, after=0, timeout=None):
@@ -129,7 +130,7 @@ class AXFeed:
         while True:
             left = None if deadline is None else deadline - monotonic()
             if left is not None and left <= 0:
-                raise TimeoutError("AX condition not observed")
+                raise TimeoutError("observation condition not observed")
             item = self.wait(after, left)
             if item is None or predicate(item):
                 return item
@@ -144,43 +145,21 @@ class AXFeed:
             yield item
 
 
-@contextmanager
-def owners(name):
-    script = Path(__file__).with_name("ax_owners.swift")
-    with subprocess.Popen(
-        ["/usr/bin/swift", str(script), name], stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    ) as child:
-
-        def current():
-            child.stdin.write(b"windows\n")
-            child.stdin.flush()
-            if not select.select([child.stdout], [], [], 10)[0]:
-                raise TimeoutError("Window discovery timed out")
-            rows = json.loads(child.stdout.readline())
-            if not rows:
-                return ()
-            row = max(rows, key=lambda r: r["width"] * r["height"])
-            return tuple(row[k] for k in ("name", "pid", "id", "width", "height"))
-
-        try:
-            yield current
-        finally:
-            child.terminate()
-            try:
-                child.wait(2)
-            except subprocess.TimeoutExpired:
-                child.kill()
-
-
-def window_samples(name, stop, refresh, *, event_delay_ms=0):
-    with owners(name) as current:
+def _samples(name, stop, refresh, *, event_delay_ms, window_provider):
+    scope = window_provider(name) if window_provider is not None else nullcontext()
+    with scope as current:
         yield from native_samples(name, stop, refresh, current, event_delay_ms=event_delay_ms)
 
 
 class ObservedApp(App):
     """Bind notification waits to the same session as this app's reads."""
 
+    def supports_events(self):
+        return "nativeAppChangeEvents" in self._controller.port.capabilities
+
     def sample_generation(self):
+        if not self.supports_events():
+            return None
         controller = self._controller
         running = self._executor.call(lambda: controller.state(self).running)
         if running is None:
@@ -189,46 +168,41 @@ class ObservedApp(App):
         return self._executor.run(query).get("appChange")
 
     def wait_for_change(self, stamp, delay_ms):
-        from computer_use.interaction.read.views.freshness import await_changes
-
-        wait = partial(await_changes, self._controller, stamp, delay_ms=delay_ms)
+        wait = partial(freshness.await_changes, self._controller, stamp, delay_ms=delay_ms)
         return self._executor.run(wait)
 
 
-def _wait_for_refresh(app, stamp, stop, *, refresh, current, window, event_delay_ms):
-    deadline = monotonic() + refresh
-    while not stop.is_set():
-        left = deadline - monotonic()
-        if left <= 0:
-            break
-        if current and current() != window:
-            return "window", ()
-        if not stamp or not stamp.get("token") or stamp.get("available") is False:
-            stop.wait(min(left, 0.2) if current else left)
-            continue
-        delay = max(1, min(300, int(left * 1000)))
-        verdict = app.wait_for_change(stamp, delay)
-        if verdict.reason == "unavailable":
-            stamp = None
-        elif verdict.changed:
-            if event_delay_ms:
-                stop.wait(event_delay_ms / 1000)
-            return verdict.reason, tuple(getattr(verdict, "events", ()))
-    return "periodic", ()
+@dataclass(frozen=True)
+class RefreshPolicy:
+    refresh: float
+    event_delay_ms: float
+    current: Callable[[], tuple] | None
 
-
-def _read_tree(app):
-    text = str(app.read(view="tree", full=True))
-    if "accessibility permission unavailable" in text.lower():
-        raise PermissionError("macOS Accessibility access unavailable for the AX driver")
-    return text
+    def wait(self, app, stamp, stop, window):
+        deadline = monotonic() + self.refresh
+        while not stop.is_set():
+            left = deadline - monotonic()
+            if left <= 0:
+                break
+            if self.current and self.current() != window:
+                return "window", ()
+            if not stamp or not stamp.get("token") or stamp.get("available") is False:
+                stop.wait(min(left, 0.2) if self.current else left)
+                continue
+            delay = max(1, min(300, int(left * 1000)))
+            verdict = app.wait_for_change(stamp, delay)
+            if verdict.reason == "unavailable":
+                stamp = None
+            elif verdict.changed:
+                if self.event_delay_ms:
+                    stop.wait(self.event_delay_ms / 1000)
+                return verdict.reason, tuple(getattr(verdict, "events", ()))
+        return "periodic", ()
 
 
 def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
-    from computer_use import Computer
-    from computer_use.session.results import display_read_results
-
-    with Computer(allow_global_input=False) as computer, display_read_results(lambda result: None):
+    with computer_use.Computer(allow_global_input=False) as computer, display_read_results(lambda result: None):
+        policy = RefreshPolicy(refresh, event_delay_ms, current)
         window = ()
         app = None
         events = ()
@@ -254,22 +228,22 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
             # Anchor before collection so a notification during a read triggers a follow-up.
             stamp = app.sample_generation() if reason != "initial" else None
             started = monotonic()
-            text = _read_tree(app)
+            text = str(app.read(view="tree", full=True))
             if current and current() != window:
                 continue
             yield started, monotonic(), text, reason, owner, window, events
             events = ()
-            if reason == "initial":
+            if reason == "initial" and app.supports_events():
                 reason = "baseline"
                 continue
-            reason, events = _wait_for_refresh(
-                app, stamp, stop, refresh=refresh, current=current, window=window, event_delay_ms=event_delay_ms
-            )
+            reason, events = policy.wait(app, stamp, stop, window)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    with AXFeed(sys.argv[1]) as feed:
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: observation_feed.py APP_NAME")
+    with ObservationFeed(sys.argv[1]) as feed:
         for sample in feed.subscribe():
             elapsed = round(1000 * (sample.finished - sample.started))
             logging.getLogger(__name__).info("%d %s %d %d", sample.version, sample.reason, len(sample.text), elapsed)

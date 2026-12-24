@@ -13,16 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Decide from native App events whether a delivered tree still describes the same screen.
+"""Interpret optional driver change tokens and bounded waits.
 
-The driver keeps one ``NativeAppObserver`` per application and stamps every directory read
-with ``appChange.token`` (``<incarnation>:<epoch>``). ``kind="waitAppChange"`` turns that
-stamp into a bounded wait: it returns ``reason="event"`` with the AX notification kinds that
-woke it, or ``reason="timeout"`` when the generation did not move within the allowance.
-
-This module only answers one question — "may the caller keep the tree it already has, or
-must it read again"? It does not collect, retain or deliver anything, so it stays usable
-before a streaming transport exists and independently of the tree cache's retention policy.
+Event names are supplied by the driver and passed through unchanged.
+A timeout establishes only that no change was reported during this wait.
 """
 
 from __future__ import annotations
@@ -42,8 +36,6 @@ if TYPE_CHECKING:
 _EVENT_WAIT_MAX_MS = 400
 # Kept back from an operation allowance so the caller can still act on the verdict.
 _RESERVE_MS = 50
-# Structure events invalidate the window inventory, not just the content of one subtree.
-_WINDOW_EVENTS = frozenset({"AXWindowCreated", "AXSheetCreated", "AXUIElementDestroyed"})
 
 
 @dataclass(frozen=True)
@@ -56,11 +48,6 @@ class Freshness:
     token: str | None = None
     epoch: int | None = None
     elapsed_ms: int = 0
-
-    @property
-    def window_events(self) -> bool:
-        """Whether the awaited events name a window-structure change rather than content."""
-        return not _WINDOW_EVENTS.isdisjoint(self.events)
 
 
 def classify(sampled: Mapping, waited: Mapping) -> Freshness:
