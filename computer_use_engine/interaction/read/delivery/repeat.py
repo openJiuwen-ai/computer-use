@@ -47,8 +47,12 @@ _collapsed = 0
 
 
 def enabled() -> bool:
-    """Whether unchanged-summary delivery is switched on for this process."""
-    return os.environ.get("COMPUTER_USE_DELIVERY_GATE") == "1"
+    """Whether unchanged-summary delivery is switched on for this process.
+
+    On by default: an unchanged read must not be paid for twice. ``COMPUTER_USE_DELIVERY_GATE=0``
+    restores the older full-repeat text for callers that depend on it.
+    """
+    return os.environ.get("COMPUTER_USE_DELIVERY_GATE", "1") != "0"
 
 
 def stats() -> dict:

@@ -50,7 +50,7 @@ def test_retained_batch_expires(monkeypatch):
 
 def test_switch_off_never_reuses(monkeypatch):
     tree_cache.store(KEY, CollectedFacts(profile="first", reply="capture"))
-    monkeypatch.delenv("COMPUTER_USE_TREE_CACHE")
+    monkeypatch.setenv("COMPUTER_USE_TREE_CACHE", "0")
 
     assert tree_cache.enabled() is False
 

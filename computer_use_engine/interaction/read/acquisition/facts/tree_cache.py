@@ -52,8 +52,12 @@ _TRANSIENT_HINTS = (
 
 
 def enabled() -> bool:
-    """Whether tree reuse is switched on for this process."""
-    return os.environ.get("COMPUTER_USE_TREE_CACHE") == "1"
+    """Whether tree reuse is switched on for this process.
+
+    Reuse is on unless the operator sets ``COMPUTER_USE_TREE_CACHE=0``: an unchanged
+    interface must not be captured twice, so the default has to be the cheap path.
+    """
+    return os.environ.get("COMPUTER_USE_TREE_CACHE", "1") != "0"
 
 
 def generation() -> dict | None:

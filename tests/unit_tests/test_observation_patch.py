@@ -26,7 +26,7 @@ BASE = tree(
 
 @pytest.fixture(autouse=True)
 def clean_gate(monkeypatch):
-    monkeypatch.delenv("COMPUTER_USE_DELIVERY_GATE", raising=False)
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_GATE", "1")
     monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "1")
     repeat._LAST.clear()
     repeat._SUMMARY.clear()
@@ -87,7 +87,8 @@ def test_a_removed_element_is_named_so_its_reference_is_not_reused():
     assert "removed: 14" in text
 
 
-def test_identical_element_lines_are_not_turned_into_a_patch():
+def test_identical_element_lines_are_not_turned_into_a_patch(monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_GATE", "0")
     state, instance = controller(), app()
     first = Observation(BASE)
     repeat.note(state, instance, "tree", first)

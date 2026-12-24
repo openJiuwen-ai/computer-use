@@ -107,7 +107,7 @@ def test_summary_expires():
 def test_switch_off_never_summarizes(monkeypatch):
     controller_state, instance = controller(), app()
     repeat.note(controller_state, instance, "tree", observation(FIRST))
-    monkeypatch.delenv("COMPUTER_USE_DELIVERY_GATE")
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_GATE", "0")
 
     switched_off = observation(FIRST)
     repeat.note(controller_state, instance, "tree", switched_off)
