@@ -15,10 +15,14 @@ import ApplicationServices
     }
 
     static func focused(_ pid: pid_t) -> Self? {
+        focused(pid, timeout: 0.05)
+    }
+
+    static func focused(_ pid: pid_t, timeout: Float) -> Self? {
         let root = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(root, 0.05)
+        AXUIElementSetMessagingTimeout(root, timeout)
         guard let element = AXAccess.element(root, kAXFocusedWindowAttribute) else { return nil }
-        AXUIElementSetMessagingTimeout(element, 0.05)
+        AXUIElementSetMessagingTimeout(element, timeout)
         var owner: pid_t = 0
         guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return nil }
         return .init(element: element, id: BackgroundEvents.nativeWindowID(element))
