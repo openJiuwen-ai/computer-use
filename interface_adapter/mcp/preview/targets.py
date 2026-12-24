@@ -11,6 +11,7 @@ class PreviewTargets:
     def __init__(self, publish):
         self.publish = publish
         self.connection = self.surface = self.application = self.token = None
+        self.active = False
         self._owners = WeakKeyDictionary()
         self._publish_pending = False
 
@@ -64,6 +65,7 @@ class PreviewTargets:
         if self.connection is connection:
             self.configure(None)
             self.connection = self.surface = self.application = self.token = None
+            self.active = False
             self._publish()
 
     def configure(self, output):
@@ -72,5 +74,6 @@ class PreviewTargets:
         scope = {"application": self.application} if self.application else {"surface": self.surface}
         try:
             self.connection.configure_preview(dict(scope, port=output["port"], key=output["key"]) if output else None)
+            self.active = output is not None
         except Exception:  # noqa: BLE001 - retiring a disconnected preview must not block SDK cleanup
             _LOG.debug("Preview producer configuration failed", exc_info=True)

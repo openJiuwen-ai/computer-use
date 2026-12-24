@@ -160,6 +160,12 @@ namespace ComputerUse.Windows
 
         [DllImport("dwmapi.dll")]
         static extern int DwmFlush();
+        internal static bool RecentVisualInput()
+        {
+            long changed = Interlocked.Read(ref lastVisualInput);
+            return changed != 0 && Wire.Now - changed < 500;
+        }
+
         internal static void SettleRecentInput(Request r)
         {
             long changed = Interlocked.Read(ref lastVisualInput);

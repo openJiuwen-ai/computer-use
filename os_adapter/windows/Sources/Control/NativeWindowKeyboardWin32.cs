@@ -770,7 +770,52 @@ namespace ComputerUse.Windows
             public INativeWindowKeyboardReceiver PrepareReceiver(string kind, bool messageLoopKey, Request request,
                                                                  KeyboardPreparation trace)
             {
-                if (menuQueue || node != null && !selectionItem || Wire.Now + 250 >= request.Deadline) return this;
+                if (menuQueue || node != null && !selectionItem) return this;
+                // Window input follows the visible document. A minimized frame,
+                // or a tab opened while it was minimized, can leave the previous
+                // editor focused. Restore and retarget before the first message.
+                if (node == null)
+                {
+                    bool rebound = false;
+                    if (!Native.IsWindowVisible(root.Handle) || Native.IsIconic(root.Handle))
+                    {
+                        trace.Enter("ShowWindowAsync");
+                        NativeWindowDocument.Reveal(root, request);
+                        trace.Acknowledge();
+                        rebound = true;
+                    }
+                    NativeWindowDocument current = null;
+                    if (rebound)
+                    {
+                        current = NativeWindowDocument.Find(owner.store, root, request);
+                        double until = Math.Min(request.Deadline, Wire.Now + 500);
+                        while (current == null && Wire.Now < until)
+                        {
+                            request.Wait(20);
+                            current = NativeWindowDocument.Find(owner.store, root, request);
+                        }
+                    }
+                    if (current != null && current.NeedsFocus(owner.store, request))
+                    {
+                        trace.Enter("UIA.SetFocus");
+                        current.Focus(request);
+                        trace.Acknowledge();
+                        Native.NoteVisualInput();
+                        rebound = true;
+                    }
+                    // The receiver was bound while the frame was concealed.
+                    // Rebind on the visible window, then prepare that receiver.
+                    // Returning it unprepared skips the background focus restore.
+                    if (rebound)
+                    {
+                        var next = owner.ResolveKeyboard(binding, within, kind, session, request);
+                        var prepared = next as INativeWindowKeyboardPreparation;
+                        if (prepared != null && next != this)
+                            return prepared.PrepareReceiver(kind, messageLoopKey, request, trace);
+                        return next;
+                    }
+                }
+                if (Wire.Now + 250 >= request.Deadline) return this;
                 // A remembered child can receive WM_CHAR while the frame's
                 // message loop still has no live local focus. Let the
                 // original frame restore that focus once, before any DOWN.

@@ -28,6 +28,37 @@ def test_launch_before_diagnosing_not_instead_of_it():
         assert value in INSTRUCTIONS
 
 
+def test_installed_app_opens_by_start_menu_name():
+    """A notes task searched the Start menu because list_apps only showed running apps."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "list_apps() covers running apps only" in text
+    assert "computer.app(name).read()" in text
+    assert "Start menu name" in text
+    assert "A missing name is not another installed app" in text
+
+
+def test_windows_hidden_window_uses_reopen():
+    """A notes paste called show_window, which this Windows driver does not provide."""
+    import sys
+
+    from computer_use_agent import AgentConfig, ComputerUseToolkit
+
+    prompt = ComputerUseToolkit(AgentConfig()).system_prompt
+    if sys.platform == "win32":
+        assert "app.reopen()" in prompt
+        assert "computer.show_window" not in prompt
+    else:
+        assert "computer.show_window(window=ref)" in prompt
+
+
+def test_ended_window_and_repeated_tree_reads_use_current_evidence():
+    """An updated notes window ended, and product pages were re-read for text already captured."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "If the working window ended" in text
+    assert "read the replacement" in text
+    assert "Search that tree for the needed text before another full-window read" in text
+
+
 def test_never_leave_a_form_to_find_its_button():
     """A filled note was lost reaching for Publish: 25 actions for one button."""
     assert "Never leave a form you are filling" in INSTRUCTIONS
@@ -56,6 +87,15 @@ def test_named_window_and_write_verification_use_the_evidence_already_available(
     assert "result.observation" in INSTRUCTIONS
     assert "same target" in INSTRUCTIONS
     assert "explicit refresh" in INSTRUCTIONS
+
+
+def test_navigation_uses_the_returned_page_instead_of_a_fixed_sleep():
+    """A search left the earlier submit visible; fixed sleeps and a second submit added retries."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "Do not insert a fixed sleep" in text
+    assert "read again" in text
+    assert "newly named entry" in text
+    assert "enough to wait for navigation" not in text
 
 
 def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():

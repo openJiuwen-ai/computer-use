@@ -11,7 +11,6 @@ from computer_use.interaction.read.presentation.content import DisplayText, rend
 from computer_use.interaction.read.presentation.delta import RustDeltaPlan
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 from computer_use.interaction.read.presentation.rendering.document.details import detail_footer, separate_details
-from computer_use.interaction.read.presentation.rendering.document.headers import full_header_text
 from computer_use.interaction.read.presentation.rendering.document.model import RustRenderedTree
 
 if TYPE_CHECKING:
@@ -63,12 +62,7 @@ def format_document(
                 continue
             retained, roots = separate_details(part, snapshots)
             detail_roots.extend(roots)
-            value = render_text(retained, snapshots=snapshots)
-            if not incremental:
-                shortened = full_header_text(document, position, snapshots)
-                if shortened is not None:
-                    value = shortened
-            parts.append(value)
+            parts.append(render_text(retained, snapshots=snapshots))
             continue
         rendered = snapshots[id(part.prepared)]
         if incremental and not isinstance(plan, RustDeltaPlan):

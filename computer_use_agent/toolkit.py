@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -437,9 +438,17 @@ class ComputerUseToolkit:
     def system_prompt(self):
         prompt = system_prompt(routing=self.routing is not None)
         if self.config.allow_global_input:
+            if sys.platform == "win32":
+                prompt += (
+                    "\nOn Windows restore a hidden or minimized window with app.reopen(). "
+                    "Check visibility and foreground. "
+                )
+            else:
+                prompt += (
+                    "\nOn macOS app.reopen() requests a background window only. To show an observed window to the "
+                    "user, use computer.show_window(window=ref) if supported. Check visibility and foreground. "
+                )
             prompt += (
-                "\nOn macOS app.reopen() requests a background window only. To show an observed window to the "
-                "user, use computer.show_window(window=ref) if supported. Check visibility and foreground. "
                 "For an intended foreground click use computer.click(target=app.point((x, y), window=ref)) "
                 "directly, including when onScreen=false. Never use desktop coordinates for a window image. "
                 "On split buttons, distinguish the primary icon from its dropdown label. "

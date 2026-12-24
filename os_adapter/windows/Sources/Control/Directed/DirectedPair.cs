@@ -724,8 +724,15 @@ namespace ComputerUse.Windows
                     if (!neutral && !key && captureToken != null) beforeButton(limit);
                     try
                     {
-                        state = DirectedQueueState.Start(original, thread, neutral ? 0 : StateKey, modifiers, Deadline,
-                                                         button: !neutral && !key);
+                        // Posted accelerators still need the modifier bit in
+                        // the receiver's key table. A foreground window cannot
+                        // use the inactive-queue lease, so borrow that table
+                        // only for the addressed accelerator chord.
+                        if (key && accelerator && !Pasting)
+                            state = DirectedQueueState.StartForegroundAccelerator(original, thread, StateKey, modifiers, Deadline);
+                        if (state == null)
+                            state = DirectedQueueState.Start(original, thread, neutral ? 0 : StateKey, modifiers, Deadline,
+                                                             button: !neutral && !key);
                     }
                     catch (Failure error)
                     {

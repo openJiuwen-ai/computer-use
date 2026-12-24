@@ -195,9 +195,13 @@ namespace ComputerUse.Windows
             // SendInput returns before the application paints. Keep the same
             // bounded rendering grace used by on-demand capture, then wait
             // until the worker confirms a sample taken after that grace.
+            // A read without recent input can reuse the current confirmed frame.
+            bool recent = Native.RecentVisualInput();
             Native.SettleRecentInput(r);
             long baseline;
-            ReadConfirmed(out baseline);
+            bool confirmedNow = ReadConfirmed(out baseline);
+            if (!recent && confirmedNow)
+                return true;
             int deadline = Environment.TickCount + 500;
             while (true)
             {

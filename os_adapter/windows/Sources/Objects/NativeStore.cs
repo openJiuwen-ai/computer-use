@@ -255,6 +255,10 @@ namespace ComputerUse.Windows
             {
                 identifier = null;
             }
+            // A missing window property is not evidence that the process has
+            // no AppsFolder ID. Notepad publishes that ID on the process.
+            if (identifier == null)
+                identifier = NativeWindowApplication.ProcessId(entry.Native.Pid);
             r.Check();
             if (identifier == null || identifier == entry.ApplicationIdentifier)
                 return;

@@ -54,6 +54,21 @@ _APP_SCOPE = re.compile(r'^App: "', re.MULTILINE)
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
 _ELEMENT_HEADER = re.compile(r"^Element \d+:\nTree: ")
 _TREE = re.compile(r"^Tree: (.*)$", re.MULTILINE)
+_TREE_HEADER = re.compile(r'^(?:Window \d+[:,]|App: ")')
+
+
+def _compaction_identity(span):
+    """Identify the window even when an OCR legend is delivered before the tree."""
+    from .state import window_identity
+
+    identity = window_identity(span)
+    if identity is not None or not isinstance(span, str):
+        return identity
+    lines = span.splitlines()
+    for index, line in enumerate(lines):
+        if _TREE_HEADER.match(line):
+            return window_identity("\n".join(lines[index:]))
+    return None
 
 
 _OMITTED_SUPERSEDED = (
@@ -353,8 +368,6 @@ def compact_superseded_observations(messages):
     dialog or other window that a later read of the same app no longer
     lists is summarized even if it was that window's last full tree.
     """
-    from .state import window_identity
-
     found = []
     latest_message = {}
     latest_full = {}
@@ -365,16 +378,12 @@ def compact_superseded_observations(messages):
         if history is None or history.get("stopped"):
             continue
         for start, end, _digest in history["observations"]:
-            # Different handles can deliver the same window. Keep producer-linked
-            # blocks intact for the dependency-aware text budget below.
-            if start in history.get("contexts", {}):
-                continue
             span = message.content[start:end]
             # An unchanged reply refers back to the last view, including its diff.
             heading = _TREE.search(span)
             if not heading or heading[1].partition(" ")[0] == "unchanged":
                 continue
-            identity = window_identity(span)
+            identity = _compaction_identity(span)
             if identity is None:
                 continue
             is_full = heading[1] == "full"
@@ -407,6 +416,31 @@ def compact_superseded_observations(messages):
         if summary == messages[index].content[start:end]:
             continue
         by_message.setdefault(index, {})[start] = summary
+    # A retained diff still needs the producer baseline it was written against.
+    id_at, requires, pending = {}, {}, []
+    for index, message in enumerate(messages):
+        history = _observation_history(message)
+        if history is None:
+            continue
+        replaced = by_message.get(index, {})
+        for start, context in history.get("contexts", {}).items():
+            id_at[context["id"]] = (index, start)
+            requires[index, start] = context["requires"]
+            if start not in replaced:
+                pending.append((index, start))
+    while pending:
+        index, start = pending.pop()
+        for token in requires.get((index, start), ()):
+            parent = id_at.get(token)
+            if parent is None:
+                continue
+            parent_index, parent_start = parent
+            parent_replacements = by_message.get(parent_index)
+            if parent_replacements is None or parent_replacements.pop(parent_start, None) is None:
+                continue
+            if not parent_replacements:
+                by_message.pop(parent_index, None)
+            pending.append(parent)
     for index, replacements in by_message.items():
         message = messages[index]
         messages[index] = _replace_observations(
