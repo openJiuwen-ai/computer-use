@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # macOS 后台 AX 观察实验
 
 使用本分支的 SDK、macOS 驱动、Swift 工具链和辅助功能权限。在仓库根目录运行

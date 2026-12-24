@@ -1,3 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Background AX text for one running app. Use the checkout's SDK.
 
 with AXFeed("Finder") as feed:
@@ -10,7 +24,9 @@ to restore the previous settling delay. Custom sources own their timing.
 References belong to this observer session only. Re-resolve actions in the
 acting session. Version numbers identify samples, not guaranteed UI changes.
 """
+
 import json
+import logging
 import select
 import subprocess
 import sys
@@ -77,6 +93,7 @@ class AXFeed:
                     self._latest = Snapshot(version, *sample)
                     self._condition.notify_all()
         except Exception as error:
+            logging.getLogger(__name__).debug("AX producer terminated", exc_info=True)
             with self._condition:
                 self._error = error
         finally:
@@ -123,7 +140,10 @@ class AXFeed:
 @contextmanager
 def owners(name):
     script = Path(__file__).with_name("ax_owners.swift")
-    with subprocess.Popen(["swift", str(script), name], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    with subprocess.Popen(
+        ["/usr/bin/swift", str(script), name], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+
         def current():
             child.stdin.write(b"windows\n")
             child.stdin.flush()
@@ -150,10 +170,46 @@ def window_samples(name, stop, refresh, *, event_delay_ms=0):
         yield from native_samples(name, stop, refresh, current, event_delay_ms=event_delay_ms)
 
 
-def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
-    from computer_use import Computer
+def _sample_generation(app):
+    controller = app._controller
+    running = app._executor.call(lambda: controller.state(app).running)
+    if running is None:
+        return None
+    query = partial(controller.reader.directory.surfaces, running.application)
+    return app._executor.run(query).get("appChange")
+
+
+def _wait_for_refresh(app, stamp, stop, *, refresh, current, window, event_delay_ms):
     from computer_use.interaction.read.views.freshness import await_changes
 
+    deadline = monotonic() + refresh
+    while not stop.is_set() and (left := deadline - monotonic()) > 0:
+        if current and current() != window:
+            return "window", ()
+        if not stamp or not stamp.get("token") or stamp.get("available") is False:
+            stop.wait(min(left, 0.2) if current else left)
+            continue
+        delay = max(1, min(300, int(left * 1000)))
+        wait = partial(await_changes, app._controller, stamp, delay_ms=delay)
+        verdict = app._executor.run(wait)
+        if verdict.reason == "unavailable":
+            stamp = None
+        elif verdict.changed:
+            if event_delay_ms:
+                stop.wait(event_delay_ms / 1000)
+            return verdict.reason, tuple(getattr(verdict, "events", ()))
+    return "periodic", ()
+
+
+def _read_tree(app):
+    text = str(app.read(view="tree", full=True))
+    if "accessibility permission unavailable" in text.lower():
+        raise PermissionError("macOS Accessibility access unavailable for the AX driver")
+    return text
+
+
+def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
+    from computer_use import Computer
     from computer_use.session.results import display_read_results
 
     with Computer(allow_global_input=False) as computer, display_read_results(lambda result: None):
@@ -179,18 +235,10 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
             owner = window[0] if window else name
             if app is None:
                 app = computer.app(owner)
-                controller = app._controller
             # Anchor before collection so a notification during a read triggers a follow-up.
-            stamp = None
-            if reason != "initial":
-                running = app._executor.call(lambda: controller.state(app).running)
-                if running is not None:
-                    facts = app._executor.run(lambda: controller.reader.directory.surfaces(running.application))
-                    stamp = facts.get("appChange")
+            stamp = _sample_generation(app) if reason != "initial" else None
             started = monotonic()
-            text = str(app.read(view="tree", full=True))
-            if "accessibility permission unavailable" in text.lower():
-                raise PermissionError("macOS Accessibility access unavailable for the AX driver")
+            text = _read_tree(app)
             if current and current() != window:
                 continue
             yield started, monotonic(), text, reason, owner, window, events
@@ -198,28 +246,14 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
             if reason == "initial":
                 reason = "baseline"
                 continue
-            deadline = monotonic() + refresh
-            reason = "periodic"
-            while not stop.is_set() and (left := deadline - monotonic()) > 0:
-                if current and current() != window:
-                    break
-                if not stamp or not stamp.get("token") or stamp.get("available") is False:
-                    stop.wait(min(left, 0.2) if current else left)
-                    continue
-                delay = max(1, min(300, int(left * 1000)))
-                verdict = app._executor.run(lambda: await_changes(controller, stamp, delay_ms=delay))
-                if verdict.reason == "unavailable":
-                    stamp = None
-                    continue
-                if verdict.changed:
-                    events = tuple(getattr(verdict, "events", ()))
-                    reason = verdict.reason
-                    if event_delay_ms:
-                        stop.wait(event_delay_ms / 1000)
-                    break
+            reason, events = _wait_for_refresh(
+                app, stamp, stop, refresh=refresh, current=current, window=window, event_delay_ms=event_delay_ms
+            )
 
 
 if __name__ == "__main__":
     with AXFeed(sys.argv[1]) as feed:
         for sample in feed.subscribe():
-            print(sample.version, sample.reason, len(sample.text), round(1000*(sample.finished-sample.started)), flush=True)
+            elapsed = round(1000 * (sample.finished - sample.started))
+            sys.stdout.write(f"{sample.version} {sample.reason} {len(sample.text)} {elapsed}\n")
+            sys.stdout.flush()

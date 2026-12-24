@@ -1,28 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from threading import Event
 from time import monotonic
 
 import pytest
-
 from ax_feed import AXFeed
 
 
 def test_slow_subscriber_skips_old_samples():
     advance = Event()
+
     def source(name, stop, refresh):
-        yield monotonic(), monotonic(), 'first', 'initial'
+        yield monotonic(), monotonic(), "first", "initial"
         advance.wait(2)
         for i in range(100):
-            yield monotonic(), monotonic(), str(i), 'event'
+            yield monotonic(), monotonic(), str(i), "event"
         stop.wait(2)
 
-    with AXFeed('test', source=source) as feed:
+    with AXFeed("test", source=source) as feed:
         slow = feed.subscribe()
-        assert next(slow).text == 'first'
+        assert next(slow).text == "first"
         assert feed.wait(timeout=1).version == 1
         with pytest.raises(TimeoutError):
             feed.wait(1, 0.01)
         advance.set()
-        assert feed.wait(100, 1).text == '99'
+        assert feed.wait(100, 1).text == "99"
         assert next(slow).version == 101
         assert feed.latest(max_age=0) is None
     assert feed.latest() is None
@@ -31,9 +45,9 @@ def test_slow_subscriber_skips_old_samples():
 
 def test_failure_reaches_agent():
     def source(*args):
-        raise ValueError('driver failure')
+        raise ValueError("driver failure")
 
-    with AXFeed('test', source=source) as feed:
+    with AXFeed("test", source=source) as feed:
         with pytest.raises(RuntimeError) as exc:
             feed.wait(timeout=1)
         assert isinstance(exc.value.__cause__, ValueError)
@@ -41,13 +55,14 @@ def test_failure_reaches_agent():
 
 def test_stop_wakes_source():
     done = Event()
+
     def source(name, stop, refresh):
-        yield monotonic(), monotonic(), 'tree', 'initial'
+        yield monotonic(), monotonic(), "tree", "initial"
         stop.wait()
         done.set()
 
-    with AXFeed('test', source=source) as feed:
-        assert feed.wait(timeout=1).text == 'tree'
+    with AXFeed("test", source=source) as feed:
+        assert feed.wait(timeout=1).text == "tree"
     assert done.is_set()
 
 
@@ -55,9 +70,10 @@ def test_stop_wakes_source():
 def test_event_then_idle_refresh(monkeypatch, options, expected):
     import asyncio
     from types import SimpleNamespace as NS
+
     import computer_use
-    from computer_use.interaction.read.views import freshness
     from ax_feed import native_samples
+    from computer_use.interaction.read.views import freshness
 
     async def surfaces(application):
         return {"appChange": {"token": "v1"}}
@@ -67,10 +83,10 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
         return NS(reason="event", changed=True)
 
     executor = NS(call=lambda fn: fn(), run=lambda fn: asyncio.run(fn()))
-    controller = NS(state=lambda app: NS(running=NS(application="test")),
-                    reader=NS(directory=NS(surfaces=surfaces)))
+    controller = NS(state=lambda app: NS(running=NS(application="test")), reader=NS(directory=NS(surfaces=surfaces)))
     app = NS(_executor=executor, _controller=controller, read=lambda **kw: "tree")
     from contextlib import nullcontext
+
     monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=lambda name: app)))
     monkeypatch.setattr(freshness, "await_changes", changed)
     stop = Event()
@@ -90,7 +106,7 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
 
 def test_deadline_independent_of_periodic_read():
     def source(name, stop, refresh):
-        yield monotonic(), monotonic(), 'pending', 'initial'
+        yield monotonic(), monotonic(), "pending", "initial"
         stop.wait()
 
     with AXFeed("test", source=source) as feed:
@@ -104,6 +120,7 @@ def test_deadline_independent_of_periodic_read():
 def test_owner_change_during_read_discards_old_result(monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace as NS
+
     import computer_use
     from ax_feed import native_samples
 
@@ -117,6 +134,7 @@ def test_owner_change_during_read_discards_old_result(monkeypatch):
             calls.append(name)
             target[0] = helper
             return name
+
         controller = NS(state=lambda app: NS(running=None))
         return NS(_controller=controller, _executor=NS(call=lambda fn: fn()), read=read)
 
