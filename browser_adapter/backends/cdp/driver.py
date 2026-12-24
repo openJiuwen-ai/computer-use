@@ -132,15 +132,14 @@ class DirectDriver(ChromiumDriver):
     def _session_lost(self) -> bool:
         return not self._browser or self._browser.lost or self._tab is None
 
+    def _is_session_page(self, info):
+        if info["type"] != "page" or info.get("subtype"):
+            return False
+        return self._tab is None or info.get("browserContextId") == self._context_id
+
     async def _pages(self):
         targets = (await self._browser.send("Target.getTargets"))["targetInfos"]
-        return [
-            _target(info)
-            for info in targets
-            if info["type"] == "page"
-            and not info.get("subtype")
-            and (self._tab is None or info.get("browserContextId") == self._context_id)
-        ]
+        return [_target(info) for info in targets if self._is_session_page(info)]
 
     async def _select(self, target_id: str, attempt: Attempt, *, closed=False):
         previous = self._bound()

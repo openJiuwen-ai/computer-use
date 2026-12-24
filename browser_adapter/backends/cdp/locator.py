@@ -68,6 +68,12 @@ async def _dom_node(tab, by: str, query: str) -> dict:
         await tab.session.send("Runtime.releaseObject", handle)
 
 
+def _matches_control(node, role, name):
+    if node.get("role", {}).get("value") != role:
+        return False
+    return name is None or normalize_ax_name(node.get("name", {}).get("value", "")) == name
+
+
 async def _resolve(tab, target: dict) -> int:
     by, query = target.get("by"), target.get("query")
     if by in ("selector", "text") and isinstance(query, str) and query.strip():
@@ -99,12 +105,7 @@ async def _resolve(tab, target: dict) -> int:
                 raise Rejected("invalid_target")
             name = normalize_ax_name(name)
         tree = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
-        nodes = [
-            node
-            for node in tree
-            if node.get("role", {}).get("value") == target["role"]
-            and (name is None or normalize_ax_name(node.get("name", {}).get("value", "")) == name)
-        ]
+        nodes = [node for node in tree if _matches_control(node, target["role"], name)]
     else:
         raise Rejected("invalid_target")
     if not nodes:
