@@ -47,8 +47,13 @@ _LAST: dict[tuple, tuple[float, str, list[str]]] = {}
 
 
 def enabled() -> bool:
-    """Whether changed-lines-only delivery is switched on for this process."""
-    return os.environ.get("COMPUTER_USE_DELIVERY_PATCH") == "1"
+    """Whether changed-lines-only delivery is switched on for this process.
+
+    On by default: a small change must not be paid for as a complete tree. A patch that
+    cannot be justified falls back to the full text, so the default costs nothing when it
+    does not apply; ``COMPUTER_USE_DELIVERY_PATCH=0`` restores full-only delivery.
+    """
+    return os.environ.get("COMPUTER_USE_DELIVERY_PATCH", "1") != "0"
 
 
 def stats() -> dict:

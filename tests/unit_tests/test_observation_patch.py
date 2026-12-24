@@ -129,3 +129,10 @@ def test_an_expired_baseline_is_not_used():
     patch.record(key, BASE, now=100.0)
     changed = Observation(BASE.replace("\t15 button \"Open\"", "\t15 button \"Close\""))
     assert patch.patch(key, changed.text, now=1000.0) is None
+
+
+def test_patch_is_switched_on_by_default(monkeypatch):
+    monkeypatch.delenv("COMPUTER_USE_DELIVERY_PATCH", raising=False)
+    assert patch.enabled() is True
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "0")
+    assert patch.enabled() is False
