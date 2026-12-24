@@ -357,16 +357,22 @@ namespace ComputerUse.Windows
             }
         }
 
-        static void CheckPopup(string button, string fault, bool changed)
+        static void CheckPopup(string button, string fault, bool changed, string role = "ControlType.ComboBox")
         {
-            var popup = new Popup { Fault = fault };
+            var popup = new Popup { Fault = fault, Role = role };
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj("button", button)),
-                                              true, true);
+                                              true, true, actionIntentOffers: role == "ControlType.Button");
             var request = new Request(CancellationToken.None, 5000);
             var execution = new NativeExecution(popup);
             var facts = Wire.Object(execution.Inspect(op, target, new string[0], request));
             var offers = Wire.Array(facts["primitives"]).Select(Wire.Object).ToArray();
+            if (role == "ControlType.Button" && fault != null)
+            {
+                Require(offers.Length == 0 && popup.Probes == 1,
+                        "An ambiguous button cannot prefer Expand without a live collapsed state");
+                return;
+            }
             if (button != "left")
             {
                 Require(offers.Length == 0 && popup.Probes == 0, "An explicit right click cannot use Expand");
@@ -386,10 +392,15 @@ namespace ComputerUse.Windows
         }
 
         sealed class Keyboard : INativeKeyboardProvider, INativeKeyboardTextProvider, INativeClipboardProvider,
-                                INativeWindowKeyboardProvider
+                                INativeWindowKeyboardProvider, INativeMenuAccelerator
         {
             internal NativeKeyboardState State;
             internal Exception Unreadable;
+            internal Func<KeyboardPreparation, Action> Flyout;
+            public Action PrepareAccelerator(NativeInputContract contract, string chord, Request r, KeyboardPreparation trace)
+            {
+                return Flyout == null ? null : Flyout(trace);
+            }
             public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> t, string[] within,
                 string kind, KeyboardSession session, Request r)
             {
@@ -403,6 +414,99 @@ namespace ComputerUse.Windows
             public INativeKeyboardSequence BeginSequence(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public NativeTextSelection Selection(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public void SelectAll(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
+        }
+
+        static Dictionary<string, object> RunLazyAccelerator(Keyboard keyboard, Request request, WindowKeyboardTests receiver)
+        {
+            var target = Wire.Obj("node", null, "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+s")),
+                                              intentEvidence: true) { DispatchEvidence = true };
+            var facts = Wire.Object(NativeWindowKeyboard.Inspect(receiver, op, target, new string[0], request));
+            var unit = Wire.Object(Wire.Array(facts["primitives"]).Single());
+            return Wire.Object(new NativeKeyboard(keyboard).Execute(op, Wire.Obj("target", target, "kind",
+                unit["unit"], "primitiveId", unit["id"], "foreground", false), request));
+        }
+
+        static void CheckLazyAccelerator(bool missing)
+        {
+            int closes = 0, invokes = 0;
+            var keyboard = new Keyboard { Flyout = trace => {
+                trace.Menu(true);
+                trace.Acknowledge();
+                trace.CloseFlyout = () => { trace.Menu(false); closes++; trace.Acknowledge(); };
+                if (missing) return null;
+                return () => { invokes++; throw new Failure("input_unavailable", "lost Invoke reply"); };
+            } };
+            var receiver = new WindowKeyboardTests();
+            var receipt = RunLazyAccelerator(keyboard, new Request(CancellationToken.None, 5000), receiver);
+            receiver.Expect(missing ? new uint[] { 0x100, 0x101 } : new uint[0]);
+            var stages = Wire.Array(Wire.Object(receipt["impact"])["effects"]).Select(e => (string)Wire.Object(e)["stage"]);
+            Require(closes == 1 && invokes == (missing ? 0 : 1) &&
+                    Equals(receipt["dispatch"], missing ? "dispatched" : "unknown") &&
+                    stages.SequenceEqual(missing ? new[] { "preparation", "cleanup", "input" }
+                                                 : new[] { "preparation", "input", "cleanup" }),
+                    "Close only our flyout before falling back, never replay a possibly invoked command");
+        }
+
+        static void CheckMenuProbeFailure(Exception failure, bool expanded)
+        {
+            var receiver = new WindowKeyboardTests();
+            int closes = 0;
+            var keyboard = new Keyboard { Flyout = trace => {
+                trace.Menu(true);
+                trace.CloseFlyout = () => {
+                    receiver.Expect();
+                    trace.Menu(false);
+                    closes++;
+                    trace.Acknowledge();
+                };
+                if (expanded) trace.Acknowledge();
+                throw failure; // Expand lost its reply, or reading the expanded state failed.
+            } };
+            var receipt = RunLazyAccelerator(keyboard, new Request(CancellationToken.None, 5000), receiver);
+            Require(Equals(receipt["dispatch"], "dispatched") && receipt["errorCode"] == null && closes == 1,
+                    "Optional menu preparation blocked the original shortcut: " + receipt["detail"]);
+            receiver.Expect(0x100, 0x101);
+            var effects = Wire.Array(Wire.Object(receipt["impact"])["effects"]).Select(Wire.Object).ToArray();
+            Require(effects.Select(e => e["stage"]).SequenceEqual(new[] { "preparation", "cleanup", "input" }) &&
+                    Equals(effects[0]["state"], expanded ? "invoked" : "possible"),
+                    "Menu recovery must preserve the original expansion evidence");
+        }
+
+        static void CheckMenuRecoveryStops()
+        {
+            var receiver = new WindowKeyboardTests();
+            var request = new Request(CancellationToken.None, 5000);
+            var keyboard = new Keyboard { Flyout = trace => {
+                request.Deadline = Wire.Now;
+                throw new TimeoutException();
+            } };
+            var receipt = RunLazyAccelerator(keyboard, request, receiver);
+            Require(Equals(receipt["errorCode"], "deadline_exceeded"), "The request deadline beats a menu timeout");
+            using (var cancel = new CancellationTokenSource())
+            {
+                keyboard.Flyout = trace => { cancel.Cancel(); throw new COMException("provider timed out"); };
+                receipt = RunLazyAccelerator(keyboard, new Request(cancel.Token, 5000), receiver);
+                Require(Equals(receipt["errorCode"], "cancelled"), "Menu recovery must honor cancellation");
+            }
+            foreach (var stop in new Failure[] { new InputTakenOver(), new NativeWindowEnded("frame replaced") })
+            {
+                keyboard.Flyout = trace => { throw stop; };
+                receipt = RunLazyAccelerator(keyboard, new Request(CancellationToken.None, 5000), receiver);
+                Require(Equals(receipt["errorCode"], stop.Code), "Menu recovery lost the original stop reason");
+            }
+            int closes = 0;
+            keyboard.Flyout = trace => {
+                trace.Menu(true);
+                trace.Acknowledge();
+                trace.CloseFlyout = () => { closes++; throw new COMException("collapse failed"); };
+                trace.ReleaseFlyout();
+                return null;
+            };
+            receipt = RunLazyAccelerator(keyboard, new Request(CancellationToken.None, 5000), receiver);
+            Require(Equals(receipt["cleanup"], "unknown") && closes == 1,
+                    "Never retry a failed collapse or send a key into an uncertain menu");
+            receiver.Expect();
         }
 
         static void CheckIndependentEdit(string kind, Exception failedLookup, bool minimum = false)
@@ -1796,6 +1900,18 @@ namespace ComputerUse.Windows
             CheckPopup("left", "observation_incomplete", false);
             CheckPopup("left", "permission_required", false);
             CheckPopup("right", null, false);
+            CheckPopup("left", null, false, "ControlType.Button");
+            CheckPopup("left", null, true, "ControlType.Button");
+            CheckPopup("left", "observation_incomplete", false, "ControlType.Button");
+            CheckPopup("right", null, false, "ControlType.Button");
+            CheckLazyAccelerator(true);
+            CheckLazyAccelerator(false);
+            CheckMenuProbeFailure(new COMException("provider timed out", unchecked((int)0x80131505)), false);
+            CheckMenuProbeFailure(new System.Windows.Automation.ElementNotAvailableException(), true);
+            CheckMenuProbeFailure(new COMException("gone", unchecked((int)0x80040201)), true);
+            CheckMenuProbeFailure(new TimeoutException(), false);
+            CheckMenuProbeFailure(new Failure("observation_unavailable", "menu query failed"), true);
+            CheckMenuRecoveryStops();
             CheckElementWheel(true, true);
             CheckElementWheel(true, false);
             CheckElementWheel(true, true, failMessage: 1);

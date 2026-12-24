@@ -485,14 +485,23 @@ def text_editor(matrix):
         hwnd = locate_owned(path.stem)
         pid = window_pid(hwnd)
         matrix.stack.callback(close_document, matrix, hwnd, pid, path)
-    arrange(hwnd)
+    foreground = matrix.report["scenario"] in ("notepad-save", "notepad-menu-content")
+    if not foreground:
+        arrange(hwnd)
     time.sleep(1.8 if code else 0.4)
     assert verify_owned(hwnd, pid, path.stem)
     assert desktop()[0] == hwnd, "owned document did not start in the test foreground"
     observed = children(hwnd)
     matrix.report.update(classes=sorted(set(observed.values())), focusClass=observed.get(desktop()[1]))
-    app = matrix.computer.app(window_title=caption(hwnd))
-    app.read(view="image")
+    if matrix.report["scenario"] == "notepad-save":
+        windows = matrix.computer.list_windows(app_name="notepad").windows
+        (document,) = (entry for entry in windows if path.name in (entry.title or ""))
+        assert sum(entry.app_id == document.app_id for entry in windows) == 1
+        app = matrix.computer.app(document.app_id)
+        app.read(view="tree")
+    else:
+        app = matrix.computer.app(window_title=caption(hwnd))
+        app.read(view="image")
     if code:
 
         def value():
@@ -511,6 +520,50 @@ def text_editor(matrix):
             return current == text and verify_owned(hwnd, pid, path.stem)
 
         wait_for(matched)
+
+    if foreground:
+        # Keep the test window in front. A covered editor can borrow a
+        # separate queue and would miss the foreground accelerator failure.
+        assert desktop()[0] == hwnd and verify_owned(hwnd, pid, path.name)
+        if matrix.report["scenario"] == "notepad-save":
+            from computer_use.session.events import set_observation_handler
+
+            editor = app.element([{"role": "document"}])
+            # Like one MCP script, withhold post-write publications until
+            # the shortcut has used the previously delivered App read.
+            pending = []
+            set_observation_handler(pending.append)
+            try:
+                matrix.call("insert", lambda: editor.type_text("h3llo cua"), lambda: expect("h3llo cua"))
+                assert desktop()[0] == hwnd and verify_owned(hwnd, pid, path.name)
+                assert path.read_bytes() == b""
+                matrix.call(
+                    "save", lambda: app.press_key("ctrl+s"),
+                    lambda: wait_for(lambda: path.read_bytes() == b"h3llo cua"), foreground_window=hwnd,
+                )
+            finally:
+                set_observation_handler(None)
+        else:
+            import comtypes.client
+
+            uia = comtypes.client.GetModule("UIAutomationCore.dll")
+            auto = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+            root = auto.ElementFromHandle(hwnd)
+            item = root.FindFirst(4, auto.CreatePropertyCondition(uia.UIA_AutomationIdPropertyId, "File"))
+            expand = item.GetCurrentPattern(uia.UIA_ExpandCollapsePatternId).QueryInterface(
+                uia.IUIAutomationExpandCollapsePattern
+            )
+            button = app.element([{"identifier": "ContentButton", "name": item.CurrentName}])
+            assert expand.CurrentExpandCollapseState == 0
+            try:
+                matrix.call(
+                    "file-child", button.click, lambda: wait_for(lambda: expand.CurrentExpandCollapseState == 1),
+                    foreground_window=hwnd,
+                )
+            finally:
+                if verify_owned(hwnd, pid, path.name) and expand.CurrentExpandCollapseState == 1:
+                    expand.Collapse()
+        return
 
     with matrix.cover(hwnd):
         image = matrix.call("read", lambda: app.read(view="image"), read=True).screenshot
@@ -1142,6 +1195,8 @@ if __name__ == "__main__":
             "editor-no-screen-conversion": disabled_editor,
             "editor-no-window-map": disabled_editor,
             "notepad": text_editor,
+            "notepad-save": text_editor,
+            "notepad-menu-content": text_editor,
             "notepad-tabs": notepad_tabs,
             "notepadpp-cold": cold_editor,
             "vscode": text_editor,

@@ -8,9 +8,14 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Computer.close() | session | release held pairs, finish and retire | cleanup | windows_worker_input |
 | Computer.list_apps() | desktop | live application inventory | discover | windows_application_directory |
 | Computer.list_windows(app_name) | application selector | HWND catalogue, retained identities | discover | windows_application_directory |
+| Computer.show_window(window) | retained session window | requires nativeGlobalInput:showWindow, unavailable on Windows | bind prepare | ../unit_tests/global_window_click |
 | Computer.app(selector,app_class) | index or application | live instance, launch and bind | discover bind | windows_query_root |
 | Computer.app(window_title,app_class) | title | matching live windows and their application | discover bind | compat_windows_title_scope |
 | Computer.read(view,full,visual) | desktop | roots, captured desktop and optional visual index | read | windows_query_root |
+| Computer.watch(region,fps) | desktop or screen region | native frame stream and shared ring | bind prepare read | ../unit_tests/frame_stream |
+| Frame.screen_point(x,y) | captured frame pixel | apply frame origin and scale | read | ../unit_tests/frame_stream |
+| FrameStream.latest(timeout) | active capture stream | read latest committed ring slot | read | ../unit_tests/frame_stream |
+| FrameStream.close() | retained stream and ring | stop native capture and release ring | cleanup | ../unit_tests/frame_stream |
 | Computer.point(at) | desktop image | delivered pixel transform | bind | global_input_foundation |
 | Computer.click(options,at,target) | screen, image, explicit object | system point, prepared retained window and point | bind prepare send cleanup | global_input_foundation |
 | Computer.scroll(direction,at,target,pages) | screen, image, explicit object | resolved point and global wheel | bind send cleanup | global_input_foundation |
@@ -26,7 +31,8 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | App.reopen() | original application | current visible instance, restore, launch | bind prepare send observe | windows_reopen |
 | App.element(target,timeout_ms,window,fresh) | instance, optional window | reference, lookup path, visual ref | discover bind | windows_query_root |
 | App.read(view,full,menu_path,allow_foreground,window,visual) | instance, optional window | tree, window capture, menu, visual | bind read | windows_visual_fallback |
-| App.click(options,at,window,force_pointer) | retained window tile | equivalent action, client or frame button sequence | bind prepare send cleanup | windows_bound_dispatch |
+| App.watch(window,region,fps) | application or observed window region | bind capture source and start frame stream | bind prepare read | ../unit_tests/frame_stream |
+| App.click(options,at,window,force_pointer,observe) | retained window tile | equivalent action, client or frame button sequence, optional observation | bind prepare send observe cleanup | ../unit_tests/app_click_observation |
 | App.scroll(direction,at,pages,window) | original viewport point | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |
 | App.drag(start,end,window) | two points on original window | directed drag sequence | bind prepare send cleanup | windows_bound_dispatch |
 | App.gesture(start) | app on touch device | touchGesture capability required, no desktop input | prepare | ../unit_tests/mobile_motion |
@@ -50,7 +56,7 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Element.read(cursor,until_text,timeout_ms) | retained element | node, page and bounded text wait | bind read | element_observe_until |
 | Element.state_in(observation) | retained element | lookup in supplied capture | bind read | captured_element_state |
 | Element.read_text(cursor,length) | retained element | text ranges and pagination | bind read | windows_query_root |
-| Element.click(options) | retained element | equivalent object, directed point | bind prepare send cleanup | windows_bound_dispatch |
+| Element.click(options,observe) | retained element | equivalent object, directed point, optional observation | bind prepare send observe cleanup | ../unit_tests/app_click_observation |
 | Element.scroll(direction,pages) | retained viewport | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |
 | Element.type_text(text,replace) | retained editor | selection insertion, whole value, directed editor keyboard | bind prepare send cleanup | windows_replacement_candidates |
 | Element.paste(text) | retained editor | addressed paste and chord | bind prepare send cleanup | windows_bound_dispatch |
