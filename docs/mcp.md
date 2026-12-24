@@ -104,6 +104,10 @@ SDK 的读取方法会自动打印结果，同时同步返回原对象。在普�
 对象写入可附带相关文字观察，查看 `result.observation`、`observation_status` 和
 `observation_error`。观察失败不抹掉动作回执。需要截图时显式读取，派发回执由调用方结合界面判断。
 
+在 macOS 上，`press_key` 的 `delete`、`del` 和 `backspace` 都对应 ⌫。在访达中选中文件后，
+`app.press_key("cmd+delete", window=ref)` 可将其移到废纸篓。原先用 `delete` 向前删除（⌦）的脚本请改用
+`forwarddelete`。前台和后台使用相同的键名。
+
 ### 实验性前台输入
 
 在 macOS 或 Windows 上，创建会话时可选择让 App、Element 和视觉定位后的操作使用系统鼠标和键盘。

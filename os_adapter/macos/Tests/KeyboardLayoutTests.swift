@@ -13,6 +13,18 @@ final class KeyboardLayoutTests: XCTestCase {
         return try Input.chord(key, layout: { source })
     }
 
+    @MainActor func testCommandDeleteUsesTheMacDeleteKeyAndPreservesForwardDelete() throws {
+        let source = try XCTUnwrap(CGEventSource(stateID: .privateState))
+        for (name, code) in [("Delete", kVK_Delete), ("BackSpace", kVK_Delete), ("ForwardDelete", kVK_ForwardDelete)] {
+            let chord = try Input.chord("super+" + name, layout: { nil })
+            let events = try Input.keyEvents(chord, source: source)
+            let expected = [Int64(kVK_Command), Int64(code)]
+            XCTAssertEqual(events.downs.map { $0.getIntegerValueField(.keyboardEventKeycode) }, expected, name)
+            XCTAssertEqual(events.ups.map { $0.getIntegerValueField(.keyboardEventKeycode) }, expected, name)
+            XCTAssertEqual(events.downs.last?.flags, .maskCommand, name)
+        }
+    }
+
     @MainActor func testMissingLayoutAfterEncodingKeepsOriginalShortcut() throws {
         for name in ["super+s", "super+v"] {
             let original = try chord(name, layout: "US")
