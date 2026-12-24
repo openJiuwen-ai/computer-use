@@ -268,15 +268,15 @@ namespace ComputerUse.Windows
                 session.StartCapture();
                 var watch = Stopwatch.StartNew();
                 Direct3D11CaptureFrame frame = null;
-                while (frame == null && watch.ElapsedMilliseconds < 1500)
+                while (frame == null && watch.ElapsedMilliseconds < 250)
                 {
                     frame = pool.TryGetNextFrame();
                     if (frame == null)
-                        Thread.Sleep(15);
+                        Thread.Sleep(5);
                 }
 
                 if (frame == null)
-                    throw new TimeoutException("WGC did not publish a frame within 1500 ms");
+                    throw new TimeoutException("WGC did not publish a frame within 250 ms");
                 using (frame)
                 {
                     if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
@@ -407,7 +407,6 @@ namespace ComputerUse.Windows
                     {
                         Console.WriteLine(Wire.Json(Wire.Obj("id", id, "error", error.GetType().Name + ": " + error.Message)));
                         Console.Out.Flush();
-                        return 1;
                     }
                 }
                 return 0;
