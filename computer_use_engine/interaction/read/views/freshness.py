@@ -81,11 +81,23 @@ def classify(sampled: Mapping, waited: Mapping) -> Freshness:
     return stamped
 
 
+async def _window_changes(port, sampled, delay):
+    with port.calls.claim(delay + _RESERVE_MS) as remaining:
+        async with port.calls.operation(sampled["target"], remaining) as read:
+            result = await port.wait_for_change(read.token, read.target, sampled["token"], delay, read.remaining())
+    return Freshness(
+        changed=result["reason"] != "timeout",
+        reason=result["reason"],
+        events=tuple(result["events"]),
+        elapsed_ms=result.get("elapsedMs", 0),
+    )
+
+
 async def await_changes(controller, sampled: Mapping, *, delay_ms: int = 120) -> Freshness:
     """Wait once for the next native generation event and report whether to re-read.
 
-    ``sampled`` is a directory read whose ``appChange`` stamp the wait continues, so the
-    caller keeps the batch it already holds instead of sampling again just to get a token.
+    Window reads carry their binding and token. Application reads continue
+    the directory's appChange stamp without sampling the directory again.
     """
     budget = current_operation_budget()
     available = budget.target_available_ms() if budget is not None else None
@@ -94,6 +106,8 @@ async def await_changes(controller, sampled: Mapping, *, delay_ms: int = 120) ->
         delay = min(delay, max(available - _RESERVE_MS, 0))
     if delay < 1:
         return Freshness(changed=False, reason="insufficient_allowance")
+    if "target" in sampled:
+        return await _window_changes(controller.port, sampled, delay)
     started = monotonic()
     with controller.port.calls.claim(delay + _RESERVE_MS) as remaining:
         async with controller.port.calls.operation(None, remaining) as read:

@@ -17,8 +17,12 @@ def observe(app_name):
 
 ## 观察方式
 
-- 通过 SDK 的树读取接口生成完整文本快照。驱动声明了 `nativeAppChangeEvents` 时，
-  首读后建立事件基线，收到通知立即刷新。可设置 `event_delay_ms` 延迟刷新。
+- 通过 SDK 读取完整文本快照。收到事件立即重读，可用 `event_delay_ms` 延迟刷新。
+- macOS 通过 `nativeAppChangeEvents` 跟踪应用级 AX 通知，首次读取后建立基线。
+- Windows UIA 和 Linux AT-SPI 通过 `nativeReadEvents` 跟踪窗口级变化。
+  SDK 使用本次读树的窗口绑定和变更令牌发起 `readChange`，无需额外读取目录。
+  一次读取涉及多个窗口时只等待最后一个提供令牌的窗口。
+  Linux 按已保留的对象引用筛选事件，未收录的对象变化由定时读取兜底。
 - 驱动没有声明事件能力、缺少有效令牌或通知不可用时，按 `refresh` 秒定时读取。
   默认间隔为 5 秒，从上一次读取结束算起。阻塞中的读取会推迟后续刷新。
 - `latest(max_age=1)` 按采集起点过滤。`wait(after=version, timeout=2)` 等待后续版本。

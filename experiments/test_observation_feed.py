@@ -20,7 +20,9 @@ from types import SimpleNamespace
 
 import computer_use
 import pytest
+from computer_use.interaction.read.acquisition.change_events import remember_window
 from computer_use.interaction.read.views import freshness
+from computer_use.native.contracts import Binding
 from observation_feed import ObservationFeed, ObservedApp, native_samples
 
 
@@ -199,3 +201,40 @@ def test_polling_needs_no_directory_or_notification_api(monkeypatch, capabilitie
 def test_reject_conflicting_providers():
     with pytest.raises(ValueError, match="custom source"):
         ObservationFeed("Example", source=object(), window_provider=object())
+
+
+def test_window_event_during_read_triggers_immediate_refresh(monkeypatch):
+    target = Binding("session", "instance", "window", "surface", "node")
+    waits = []
+
+    async def change(operation, binding, after, delay, remaining):
+        waits.append((operation, binding, after))
+        return {"reason": "event", "events": ["text"]}
+
+    def operation(binding, remaining):
+        return nullcontext(SimpleNamespace(target=binding, token="read", remaining=remaining))
+
+    calls = SimpleNamespace(operation=operation, claim=lambda ms: nullcontext(lambda: ms))
+    port = SimpleNamespace(capabilities={"nativeReadEvents"}, calls=calls, wait_for_change=change)
+    controller = SimpleNamespace(
+        state=lambda app: SimpleNamespace(running=None),
+        port=port,
+        register=lambda app, scope: None,
+        _executor=SimpleNamespace(run=lambda fn: asyncio.run(fn())),
+    )
+
+    class WindowApp(ObservedApp):
+        def read(self, **kwargs):
+            for token in ("before", "after"):
+                remember_window(target, SimpleNamespace(session="session", surface="surface", change_token=token))
+            return "tree"
+
+    app = WindowApp(controller, {"selector": "test"}, _internal=True)
+    monkeypatch.setattr(
+        computer_use, "Computer", lambda **kw: nullcontext(SimpleNamespace(app=lambda name, app_class: app))
+    )
+    samples = native_samples("test", Event(), 0.2)
+    assert next(samples)[3] == "initial"
+    assert next(samples)[3:] == ("event", "test", (), ("text",))
+    assert waits == [("read", target, "before")]
+    samples.close()

@@ -36,6 +36,7 @@ from time import monotonic
 
 import computer_use
 from computer_use import App
+from computer_use.interaction.read.acquisition.change_events import window_events
 from computer_use.interaction.read.views import freshness
 from computer_use.session.results import display_read_results
 
@@ -157,6 +158,9 @@ class ObservedApp(App):
     def supports_events(self):
         return "nativeAppChangeEvents" in self._controller.port.capabilities
 
+    def window_generation(self, baseline):
+        return baseline if "nativeReadEvents" in self._controller.port.capabilities else None
+
     def sample_generation(self):
         if not self.supports_events():
             return None
@@ -200,6 +204,14 @@ class RefreshPolicy:
         return "periodic", ()
 
 
+def read_tree(app, stamp):
+    with window_events() as baseline:
+        text = str(app.read(view="tree", full=True))
+    if not stamp and baseline:
+        stamp = app.window_generation(baseline)
+    return text, stamp
+
+
 def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
     with computer_use.Computer(allow_global_input=False) as computer, display_read_results(lambda result: None):
         policy = RefreshPolicy(refresh, event_delay_ms, current)
@@ -228,7 +240,7 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
             # Anchor before collection so a notification during a read triggers a follow-up.
             stamp = app.sample_generation() if reason != "initial" else None
             started = monotonic()
-            text = str(app.read(view="tree", full=True))
+            text, stamp = read_tree(app, stamp)
             if current and current() != window:
                 continue
             yield started, monotonic(), text, reason, owner, window, events

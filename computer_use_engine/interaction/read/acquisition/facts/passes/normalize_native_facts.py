@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from computer_use.interaction.read.acquisition.facts.model import RESOURCE, CollectedFacts
 from computer_use.interaction.read.accessibility.frame import NativeReadCapture
 from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
+from computer_use.interaction.read.acquisition.change_events import remember_window
+from computer_use.interaction.read.acquisition.facts.model import RESOURCE, CollectedFacts
 from computer_use.pipeline import Contract, Pass
 
 if TYPE_CHECKING:
@@ -33,7 +34,9 @@ def create(*, reader: NativeReader) -> Callable[[CollectedFacts, Control], ReadS
         if not isinstance(reply, NativeReadCapture):
             raise ValueError("The accessibility read did not return a Rust capture")
         capture = reply.capture
-        return NativeSnapshot.number(capture, reader.capture_aliases(target.session, capture))
+        snapshot = NativeSnapshot.number(capture, reader.capture_aliases(target.session, capture))
+        remember_window(target, snapshot)
+        return snapshot
 
     return normalize
 
