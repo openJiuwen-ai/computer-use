@@ -844,3 +844,118 @@ def test_window_capture_starts_a_live_stream_from_the_bound_application_director
         stop_watch(controller)
         for ring in rings:
             ring.unlink()
+
+
+def test_observation_frame_stream_serializes_with_protected_foreground_return():
+    """Starting live observation frames must hold ScriptObservations._lock so idle foreground cleanup cannot collide."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.factory import session_controller
+    from computer_use.client.watch import stop_watch
+    from computer_use.diagnostics import local_failure
+    from computer_use.interaction.agent.observations import ScriptObservations, _script
+    from computer_use.interaction.agent.requests import ObserveUI
+    from computer_use.interaction.read.views.changes import PostwriteChanges
+    from computer_use.native.contracts import Binding
+    from regression.test_compat_observation_budget_delivery import Port
+
+    in_flight = False
+    rings = []
+    collisions = []
+
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.capabilities.update({"nativeFrameStreamV1"})
+
+    async def guarded_request(method, params, options=None, **_kw):
+        nonlocal in_flight
+        if in_flight:
+            collisions.append(method)
+            raise local_failure("another system call is in progress")
+        in_flight = True
+        try:
+            if method == "frameStream" and params.get("action") == "start":
+                await asyncio.sleep(0.05)
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+                return {"name": params["name"], "kind": params["kind"], "width": 2, "height": 2, "fps": 60}
+            if method == "frameStream":
+                return {"ok": True}
+            if method == "finishForegroundReturn":
+                return {"cleanup": "complete"}
+            return {"ok": True}
+        finally:
+            in_flight = False
+
+    native.connection.request = guarded_request
+    native.connection.capabilities = native.capabilities
+    native.connection.platform = "windows"
+    class Owner:
+        pass
+
+    controller = session_controller(native)
+    owner = Owner()
+    controller.bindings.register(owner, {"selector": "Code"})
+    owner._instance = controller.state(owner)
+    controller.pipeline = SimpleNamespace(arun=lambda _req, _ctrl: asyncio.sleep(0, result="observed"))
+
+    class FakeExecutor:
+        is_owner = True
+
+        def register_foreground_return(self, _obs):
+            pass
+
+        def forget_foreground_return(self, _obs):
+            pass
+
+    observations = ScriptObservations(controller, FakeExecutor())
+
+    async def scenario():
+        import time
+
+        async def _noop_settle(**_kw):
+            return None
+
+        response = SimpleNamespace(release_at=time.monotonic() + 0.01, presentation=False, settle=_noop_settle)
+        related = SimpleNamespace(
+            original=Binding("session", "instance:code", "window:code", "surface:code"),
+            changes=PostwriteChanges(None, response=response),
+            window_family_only=False,
+        )
+        request = ObserveUI(owner=owner, view="both", full=False, menu_path=None)
+        pending_req = SimpleNamespace(
+            owner=owner,
+            intent="key",
+            target=None,
+            window=None,
+            global_input=False,
+        )
+        from computer_use.session.operations import operation_budget
+
+        with operation_budget():
+            observations.defer(
+                pending_req,
+                native.connection.session_identity,
+                {"intent": "key"},
+                related,
+                lambda: asyncio.sleep(0, result=None),
+            )
+
+        async def complete(_outcome, _primary):
+            return await controller.transport.request("finishForegroundReturn", {}, {"timeoutMs": 1000})
+
+        observations.protect(SimpleNamespace(seal_impact=lambda: None, on_impact=lambda *_: None), complete)
+        token = _script.set(SimpleNamespace(closed=False, queues={controller: observations}))
+        try:
+            return await controller.run(request)
+        finally:
+            _script.reset(token)
+
+    try:
+        assert asyncio.run(scenario()) == "observed"
+        assert collisions == []
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()

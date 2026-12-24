@@ -14,6 +14,7 @@ from openjiuwen.core.single_agent.rail.base import AgentRail, ModelCallInputs, T
 
 from .connection import turn_updates
 from .history import (
+    MAX_TOOL_CHARS,
     ScopedImage,
     compact_observations,
     compact_screenshots,
@@ -38,6 +39,11 @@ _STILL_MARKER = (
 # Image payloads are billed per tile, not per base64 character, so they must be
 # counted apart from text or the estimate is off by two orders of magnitude.
 _IMAGE_TOKENS = 1600
+# Mutating earlier large text trees on every model call invalidates the
+# provider's prefix KV cache across 20k-50k token accessibility snapshots. Keep
+# historical text trees append-only until estimated context crosses this rolling
+# watermark, while deduplicating multi-megabyte window screenshots per scope.
+COMPACT_TOKEN_WATERMARK = 96_000
 _LOG = logging.getLogger(__name__)
 
 
@@ -78,6 +84,12 @@ def _context_watermark(messages):
         "images": images,
         "est_tokens": int(chars / 3.5 + images * _IMAGE_TOKENS),
     }
+
+
+def _should_compact_trees(messages) -> bool:
+    """Only rewrite earlier large text trees when the soft context watermark is crossed."""
+    mark = _context_watermark(messages)
+    return mark["est_tokens"] >= COMPACT_TOKEN_WATERMARK or mark["tool_chars"] > MAX_TOOL_CHARS
 
 
 class ComputerUseRail(AgentRail):
@@ -281,14 +293,16 @@ class ComputerUseRail(AgentRail):
                     self._state.set_task(content)
                     break
         changed = compact_observations(messages)
-        changed |= compact_superseded_observations(messages)
-        # Drop leftover tooltips and closed-window frames before the hard cap,
-        # so those transients cannot evict the current document or folder view.
+        if _should_compact_trees(messages):
+            changed |= compact_superseded_observations(messages)
+        # Keep only the latest capture per scope and drop closed-window/tooltip
+        # frames each turn so multi-megabyte PNG payloads never accumulate on the
+        # wire while large accessibility trees stay append-only for prefix caching.
         changed |= compact_transient_screenshots(messages)
         self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
         changed |= images_changed
-        # The same unbounded growth applies to text: a tree-heavy run carried
-        # 158k estimated tokens of tool output with almost no images.
+        # Enforce the hard text cap and mark any producer gaps if an external
+        # compressor dropped an earlier baseline; no-op below MAX_TOOL_CHARS.
         changed |= trim_tool_text(messages)
         changed |= publish_state(messages, self._state)
         updates = turn_updates.get()

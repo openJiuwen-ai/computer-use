@@ -272,7 +272,8 @@ namespace ComputerUse.Windows
                                                      INativeExactActionObjectProvider,
                                                      INativeValueReplacementObjectProvider,
                                                      INativeClickObjectProvider,
-                                                     INativeExpansionObjectProvider
+                                                     INativeExpansionObjectProvider,
+                                                     INativeDropDownCommit
     {
 
         readonly NativeReadStore store;
@@ -575,6 +576,30 @@ namespace ComputerUse.Windows
                     throw new DirectedNotSent("input_unavailable", "WM_CLOSE failed (Win32 " +
                                               Marshal.GetLastWin32Error() + ")");
             };
+        }
+
+        public Action CommitDropDownSelection(NativeObjectState state, Request r)
+        {
+            var node = state.Native as NativeNodeRecord;
+            if (node == null || (state.Role != null && state.Role != "ControlType.ListItem"))
+                return null;
+            var list = IntPtr.Zero;
+            var current = node.Element;
+            // The item, then its list: a deeper owner window is not this drop-down.
+            for (var depth = 0; current != null && depth < 2; depth++)
+            {
+                r.Check();
+                list = current.Native.CurrentNativeWindowHandle;
+                if (list != IntPtr.Zero)
+                    break;
+                current = UiaClient.Parent(current);
+            }
+            r.Check();
+            if (list == IntPtr.Zero || Native.Class(list) != "ComboLBox" || !Native.IsWindowVisible(list))
+                return null;
+            if (state.Role == null && node.Element.Native.CurrentControlType != ControlType.ListItem.Id)
+                return null;
+            return WithRepaint(NativeDropDownCommit.Click(list, r));
         }
 
         public Action Prepare(NativeObjectState state, string unit, string action, string text, Request r)
