@@ -7,6 +7,8 @@ import os
 from importlib.resources import files
 from pathlib import Path
 
+from .models import ModelCatalog, SelectionError
+
 
 def config_path() -> Path:
     default = Path.home() / ".computer-use" / "agent" / "config.yaml"
@@ -41,7 +43,7 @@ def _parse_yaml(text: str, path: Path | str):
         raise ValueError(f"Invalid YAML configuration at {location}") from None
 
 
-def load(path: Path | None = None, *, overrides=None):
+def read(path: Path | None = None):
     selected = path or config_path()
     value = {}
     if path is not None or selected.exists():
@@ -49,6 +51,20 @@ def load(path: Path | None = None, *, overrides=None):
         value = _parse_yaml(text, selected) if _is_yaml(selected) else json.loads(text)
     if not isinstance(value, dict):
         raise TypeError("Agent configuration must be a mapping.")
+    return value
+
+
+def load(path: Path | None = None, *, overrides=None, model_id=None):
+    value = read(path)
+    catalog = ModelCatalog.parse(value)
+    supplied = {key: content for key, content in (overrides or {}).items() if content is not None}
+    if catalog:
+        settings = catalog.ordinary(model_id)
+        if any(key in supplied and supplied[key] != settings.get(key) for key in ("provider", "api_base")):
+            raise SelectionError("请通过 --model-id 切换服务或地址，以免混用其他模型的凭据。")
+        return {**settings, **supplied}
+    if model_id is not None:
+        raise SelectionError("--model-id 需要配置 models。")
     environment = {
         "model": os.getenv("MODEL_NAME") or os.getenv("OPENAI_MODEL"),
         "provider": os.getenv("MODEL_PROVIDER"),
@@ -58,9 +74,9 @@ def load(path: Path | None = None, *, overrides=None):
     for key, content in environment.items():
         if content:
             value[key] = content
-    value.update({key: content for key, content in (overrides or {}).items() if content is not None})
+    value.update(supplied)
     if not str(value.get("model", "")).strip():
-        raise ValueError(f"Set model in {selected}, pass --model, or set MODEL_NAME.")
+        raise ValueError(f"Set model in {path or config_path()}, pass --model, or set MODEL_NAME.")
     return value
 
 
@@ -110,7 +126,14 @@ def build(value, *, workspace):
         native_client["api_base"] = value["api_base"]
     native_client = client_settings(value, native_client)
     native_request = {**value.get("model_request_config", {}), "model": value["model"]}
-    model = Model(
+    if "protocol" in value:
+        native_client["api_mode"] = value["protocol"]
+    model_type = Model
+    if native_client.get("api_mode") == "responses":
+        from .responses import ResponsesModel
+
+        model_type = ResponsesModel
+    model = model_type(
         model_client_config=ModelClientConfig(**native_client),
         model_config=ModelRequestConfig(**native_request),
     )

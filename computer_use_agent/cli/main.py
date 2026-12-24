@@ -25,23 +25,31 @@ def parser():
     result.add_argument("task", nargs="?", help="Execute one task; omit to start a conversation.")
     result.add_argument("--config", type=Path)
     result.add_argument("--init-config", action="store_true", help="Create a model configuration file.")
+    result.add_argument("--model-id", help="Select an ordinary model ID from the shared model configuration.")
     result.add_argument("--model")
     result.add_argument("--provider")
     result.add_argument("--api-base")
     result.add_argument(
-        "--allow-global-input", action=argparse.BooleanOptionalAction, default=None,
+        "--allow-global-input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Allow global mouse and keyboard input for the local MCP session (default: enabled).",
     )
     result.add_argument(
-        "--desktop-check", action=argparse.BooleanOptionalAction, default=None,
+        "--desktop-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Run an optional application-directory diagnostic before the first model request.",
     )
     result.add_argument(
-        "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,
+        "--pause-on-user-input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Pause desktop dispatch while the user is active (default: disabled).",
     )
     result.add_argument(
-        "--input-mode", choices=("default", "foreground"),
+        "--input-mode",
+        choices=("default", "foreground"),
         help="Use foreground to activate the target before app.read() and use the system mouse and keyboard.",
     )
     result.add_argument("--max-iterations", type=int)
@@ -144,6 +152,7 @@ async def main(argv=None):
 
         settings = load(
             args.config,
+            model_id=args.model_id,
             overrides={
                 "model": args.model,
                 "provider": args.provider,

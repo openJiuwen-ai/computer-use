@@ -10,6 +10,8 @@ import pytest
 
 from computer_use_agent.cli import live
 
+pytestmark = pytest.mark.usefixtures("isolated_realtime")
+
 
 @pytest.mark.parametrize("argv", [[], ["--text", "打开腾讯会议"]])
 @pytest.mark.parametrize("allowed", [True, False])
@@ -27,7 +29,7 @@ def test_panel_and_text_keep_configured_desktop_permissions(monkeypatch, argv, a
     monkeypatch.setattr(live, "launch", launch)
     assert live.main(argv) == 0
     args, settings = launch.await_args.args
-    assert vars(args) == {"config": None, "text": argv[-1] if argv else None}
+    assert args.config is None and args.text == (argv[-1] if argv else None) and not args.realtime
     assert settings == {**configured, "continuous_observation": True}
 
 
@@ -56,7 +58,8 @@ def test_panel_only_accepts_complete_commands():
         reader.feed_data(b'null\n{"type":"text","text":" first "}\n{"type":"stop"}\n{"type":"text","text":"last"}')
         reader.feed_eof()
         session = Mock()
-        await live.read_commands(reader, session)
+        async for command in live._commands(reader):
+            await live._normal_command(session, command)
         assert [c.args[0] for c in session.submit.call_args_list] == ["first", None]
 
     asyncio.run(run())

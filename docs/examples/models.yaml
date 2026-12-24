@@ -1,0 +1,21 @@
+default_model: work
+models:
+  work:
+    label: Qwen4
+    provider: dashscope
+    protocol: chat_completions
+    model: qwen4-35b-a3b
+    api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key_env: DASHSCOPE_API_KEY
+  voice:
+    label: Qwen Omni
+    provider: dashscope
+    protocol: realtime
+    model: qwen3.8-omni-flash-realtime
+    region: cn-beijing
+  openai-voice:
+    label: OpenAI Realtime
+    provider: openai
+    protocol: realtime
+    model: gpt-realtime
+allow_global_input: false

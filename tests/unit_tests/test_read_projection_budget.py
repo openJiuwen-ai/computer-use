@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.session import ExecutionSession
 
 
@@ -151,10 +152,12 @@ def test_deep_read_obeys_the_output_budget_and_delivers_its_leaf(depth, text_lim
         session = ExecutionSession(allow_global_input=False)
         try:
 
-            async def execute(code):
+            async def execute(code, *, check_tree=False):
                 result = await session.execute(code)
                 text = "\n".join(block["text"] for block in result["content"])
                 assert not result.get("isError"), text
+                if check_tree:
+                    assert _readback(result) == ([text] if text_limit > 1024 else [])
                 return text
 
             await execute(
@@ -167,7 +170,7 @@ def test_deep_read_obeys_the_output_budget_and_delivers_its_leaf(depth, text_lim
                 f"OutputBuffer.TEXT_LIMIT = {text_limit}\n"
                 "app = computer.app(computer.list_apps()[0].id)"
             )
-            delivered = await execute("observation = app.read(view='tree', full=True)")
+            delivered = await execute("observation = app.read(view='tree', full=True)", check_tree=True)
             await execute("assert 'Presentation fallback' not in observation.text and 'Deep leaf' in observation.text")
             if text_limit > 1024:
                 assert "Tree: full" in delivered
@@ -187,6 +190,65 @@ def test_deep_read_obeys_the_output_budget_and_delivers_its_leaf(depth, text_lim
             await session.close()
 
     asyncio.run(run())
+
+
+def _readback(result):
+    spans = result["_meta"]["computer-use"].get("readback", [])
+    return [result["content"][block]["text"][left:right] for block, left, right in spans]
+
+
+def test_readback_keeps_only_delivered_sdk_text_after_the_last_action(monkeypatch, tmp_path):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+
+    async def run():
+        session = ExecutionSession(allow_global_input=False)
+        try:
+            result = await session.execute(
+                "from unittest.mock import AsyncMock\n"
+                "from computer_use.session.events import action_completed\n"
+                "from computer_use_mcp.output import OutputBuffer\n"
+                "computer._controller.run = AsyncMock(side_effect=[['old'], ['新'], ['next'], ['x' * 500]])\n"
+                "computer.list_apps()\n"
+                "action_completed(dict(target='fixture', status='dispatched', detail='sent'))\n"
+                "print('pretend')\n"
+                "print(computer.list_apps())\n"
+                "computer.list_apps()\n"
+                "print('next')\n"
+                "OutputBuffer.TEXT_LIMIT = 256\n"
+                "computer.list_apps()"
+            )
+            assert not result.get("isError"), result
+            assert len(result["content"]) == 1
+            text = result["content"][0]["text"]
+            assert "old" in text and "pretend" in text and "omitted" in text
+            assert _readback(result) == ["['新']", "['next']"]
+            assert "readback" not in result["_meta"]["computer-use"]["progress"]
+            assert not _readback(await session.execute("print('pretend')"))
+            failed = await session.execute(
+                "computer._controller.run = AsyncMock(return_value=['ok'])\ncomputer.list_apps()\nraise ValueError()"
+            )
+            assert failed["isError"] and not _readback(failed)
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_readback_follows_the_fitted_prefix_without_the_omission_notice(monkeypatch):
+    output = OutputBuffer()
+    output.append({"type": "text", "text": "tree"})
+    output.mark_readback("tree")
+    output.append({"type": "text", "text": "stdout"}, True)
+    for text in ("first", "x" * 200):
+        output.append_read(text)
+        output.mark_readback(text)
+    output.append({"type": "text", "text": "after"})
+    output.mark_readback("after")
+    monkeypatch.setattr(OutputBuffer, "TEXT_LIMIT", 128)
+    meta = {}
+    blocks = output.final_content(metadata=meta)
+    assert blocks[1]["text"] == f"stdout\nfirst\n{OutputBuffer.READ_OMITTED}"
+    assert meta["readback"] == [[0, 0, 4], [1, 7, 12], [2, 0, 5]]
 
 
 if __name__ == "__main__":
