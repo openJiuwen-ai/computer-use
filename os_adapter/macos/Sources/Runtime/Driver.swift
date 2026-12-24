@@ -173,6 +173,7 @@ import CoreGraphics
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
                                 "nativeWindowCaptureCatalogueV1",
+                                "nativeFocusedProcessCatalogue",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText", "nativeVisualTextConfidence",

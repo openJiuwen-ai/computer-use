@@ -178,7 +178,8 @@ class _InterruptedScript:
 
 
 class McpConnection:
-    def __init__(self, config: McpConfig, *, stderr=None):
+    def __init__(self, config: McpConfig, *, stderr=None, browser=False):
+        self._browser = browser
         self.config, self.stderr = config, stderr
         self.session = None
         self.info = None
@@ -391,7 +392,7 @@ class McpConnection:
         if clear:
             metadata.setdefault("meta", {})["computer-use-clear-baselines"] = True
         session = self.session
-        requests = self._requests if script else None
+        requests = self._requests if script or self._browser else None
 
         async def send():
             # A lock, startup, recovery reset or task switch can outlive the model decision.
@@ -427,6 +428,11 @@ class McpConnection:
                 raise
             # ClientSession drops its response waiter on timeout. Notify the
             # original request now, even when the user never calls us again.
+            if self._browser:
+                # Do not reset desktop state or lose a page after an uncertain browser write.
+                if requests is not None and requests.request_id is not None:
+                    await self._notify_cancel(session, requests.request_id)
+                raise
             self._needs_reset = True
             if requests is not None:
                 self._needs_reset = requests.request_id is not None

@@ -153,8 +153,13 @@ class AgentInterfacePipeline:
     async def list_applications(self) -> list[AppInfo]:
         return await self.discovery.run()
 
-    async def list_windows(self, app_name: str) -> WindowCatalogue:
-        catalogue = await self._window_catalogue(app_name)
+    async def list_windows(self, app_name: str, *, focused_process: int | None = None) -> WindowCatalogue:
+        if focused_process is None:
+            catalogue = await self._window_catalogue(app_name)
+        else:
+            catalogue = await self.controller.reader.directory.window_catalogue(
+                app_name, focused_process=focused_process
+            )
         items = catalogue["windows"]
         display_name = catalogue["appName"]
         refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=display_name)

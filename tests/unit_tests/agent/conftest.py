@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Local model endpoint exercising the real DeepAgent and MCP stacks."""
@@ -100,6 +99,7 @@ class ModelServer:
             do_POST = do_post
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.api_base = f"http://127.0.0.1:{self.server.server_port}/v1"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -110,7 +110,7 @@ class ModelServer:
             model_client_config=ModelClientConfig(
                 client_provider="OpenAI",
                 api_key="test-only",
-                api_base=f"http://127.0.0.1:{self.server.server_port}/v1",
+                api_base=self.api_base,
             ),
             model_config=ModelRequestConfig(model="test-model"),
         )
