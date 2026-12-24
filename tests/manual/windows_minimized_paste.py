@@ -1,6 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Paste into the current Notepad tab after that tab was opened while minimized."""
+"""Paste into the current Notepad tab after that tab was opened while minimized.
+
+Drives the real desktop (Notepad and Chrome), so it is not collected by CI. Run on a Windows desktop with:
+    pytest tests/manual/windows_minimized_paste.py
+"""
 
 import ctypes
 import sys
