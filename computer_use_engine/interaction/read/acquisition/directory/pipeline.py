@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
-from computer_use.diagnostics import local_failure
 from computer_use.interaction.control import NativeScopeBody
 from computer_use.interaction.read.acquisition.directory.model import DirectoryPlan
 from computer_use.interaction.read.acquisition.directory.passes.collect_directory import (
@@ -75,8 +74,6 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                 query = request.query
                 if request.application_selector is not None:
                     query = applications_query(request.application_selector, capabilities=port.connection.capabilities)
-                elif "focusedProcess" in query and "nativeFocusedProcessCatalogue" not in port.connection.capabilities:
-                    raise local_failure("Focused process lookup is unavailable", "unsupported_operation")
                 elif query["kind"] == "applications":
                     query = dict(query)
                     if "nativeApplicationLifetime" not in port.connection.capabilities:

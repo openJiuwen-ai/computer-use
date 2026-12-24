@@ -51,43 +51,16 @@ class AgentConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     check_desktop: bool = False
     pause_on_user_input: bool = False
-    browser: bool = False
-    browser_headless: bool = False
-    browser_executable: str | None = None
-    browser_timeout_ms: int = 15000
-    browser_backend: str = "playwright"
 
     def __post_init__(self):
         if self.allow_global_input is not True and self.allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
-        if not isinstance(self.browser, bool) or not isinstance(self.browser_headless, bool):
-            raise TypeError("browser and browser_headless must be booleans")
-        if type(self.browser_timeout_ms) is not int or self.browser_timeout_ms < 1:
-            raise ValueError("browser_timeout_ms must be a positive integer")
-        if self.browser_backend not in ("playwright", "cdp"):
-            raise ValueError("browser_backend must be playwright or cdp")
-        custom_browser = self.browser_timeout_ms != 15000 or self.browser_backend != "playwright"
-        if not self.browser and any((self.browser_headless, self.browser_executable, custom_browser)):
-            raise ValueError("Browser options require browser=True")
         if self.max_iterations < 1 or self.context_window < 1:
             raise ValueError("max_iterations and context_window must be positive")
 
     def mcp_config(self) -> McpConfig:
-        if self.browser and self.mcp is None:
-            return McpConfig(
-                command=sys.executable,
-                args=(
-                    "-m",
-                    "computer_use_mcp",
-                    "--browser-headless" if self.browser_headless else "--browser",
-                    "--browser-timeout-ms",
-                    str(self.browser_timeout_ms),
-                    *(("--browser-backend", self.browser_backend) if self.browser_backend != "playwright" else ()),
-                    *(("--browser-executable", self.browser_executable) if self.browser_executable else ()),
-                ),
-            )
         return self.mcp or McpConfig(
             command=sys.executable,
             args=(

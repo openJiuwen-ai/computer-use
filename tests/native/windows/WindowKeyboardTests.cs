@@ -239,6 +239,13 @@ namespace ComputerUse.Windows
             Check(NativeKeys.Accelerator("shift+ctrl+p") == "Ctrl+Shift+P");
             Check(NativeKeys.Accelerator("ctrl+alt+F1") == "Ctrl+Alt+F1");
             Check(NativeKeys.Accelerator("Left") == null);
+            Check(NativeKeys.Accelerator("shift+ctrl+k", realizeMenu: true) == "Ctrl+Shift+K");
+            Check(NativeKeys.Accelerator("ctrl+alt+F8", realizeMenu: true) == "Ctrl+Alt+F8");
+            foreach (var chord in new[] { "shift+a", "ctrl+Left", "ctrl+Tab", "alt+Tab", "super+s" })
+            {
+                Check(NativeKeys.Accelerator(chord) != null);
+                Check(NativeKeys.Accelerator(chord, realizeMenu: true) == null);
+            }
             Check(NativeKeys.Chord("ctrl")[0].Code == 17 && NativeKeys.Chord("F24")[0].Code == 135 &&
                 NativeKeys.Chord("Insert")[0].Code == 45);
             var borrowedControl = DesktopKeyBatch.Owned(NativeKeys.Chord("ctrl+shift+n"), code => code == 17);
@@ -882,7 +889,7 @@ namespace ComputerUse.Windows
 
         static void Check(bool ok)
         { if (!ok) throw new Exception("Window-directed keyboard contract or message sequence changed"); }
-        void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
+        internal void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
         Dictionary<string, object> Dispatch(string kind, string value, bool app = false)
         {
             messages.Clear();

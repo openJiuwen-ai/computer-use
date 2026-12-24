@@ -10,9 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
-import anyio
-from anyio.abc import ObjectSendStream
-from mcp import ClientSession, StdioServerParameters, types
+from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import CallToolResult, TextContent
 
@@ -60,27 +58,8 @@ class HostActivityTurn:
             self.binding.reset(token)
 
 
-class _BrowserRequests(ObjectSendStream):
-    """Record the on-wire request ID for MCP cancellation, without relying on private SDK counters."""
-
-    def __init__(self, stream):
-        self.stream = stream
-        self.request_id = None
-
-    async def send(self, item):
-        message = item.message.root
-        if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
-            self.request_id = message.id
-        await self.stream.send(item)
-
-    async def aclose(self):
-        await self.stream.aclose()
-
-
 class McpConnection:
-    def __init__(self, config: McpConfig, *, stderr=None, browser=False):
-        self._browser = browser
-        self._requests = None
+    def __init__(self, config: McpConfig, *, stderr=None):
         self.config, self.stderr = config, stderr
         self.session = None
         self.info = None
@@ -176,9 +155,6 @@ class McpConnection:
                 streams = await stack.enter_async_context(
                     stdio_client(params, **({"errlog": self.stderr} if self.stderr is not None else {}))
                 )
-                if self._browser:
-                    self._requests = _BrowserRequests(streams[1])
-                    streams = streams[0], self._requests
                 self.session = await stack.enter_async_context(ClientSession(*streams))
                 self.info = await self.session.initialize()
                 self._ready.set_result(None)
@@ -214,8 +190,6 @@ class McpConnection:
                 turn.session = self.session
                 scope = {"id": turn.id}
         metadata = {"meta": {"computer-use-activity-scope": scope}} if scope is not None else {}
-        if self._requests is not None:
-            self._requests.request_id = None
         self._active = asyncio.create_task(self.session.call_tool(name, arguments=arguments, **metadata))
         try:
             result = await self._active
@@ -225,26 +199,10 @@ class McpConnection:
         except asyncio.CancelledError:
             # Cancellation notifications have no cleanup acknowledgement. The
             # reset request joins server cleanup before a later script is sent.
-            # Browser actions have an SDK cancellation token and a busy barrier.
-            # A Python reset would lose the page and cannot undo a sent action.
-            if self._requests is not None and self._requests.request_id is not None:
-                await self._cancel_browser(self._requests.request_id)
-            self._needs_reset = not self._browser
+            self._needs_reset = True
             raise
         finally:
             self._active = None
-
-    async def _cancel_browser(self, request_id):
-        # ClientSession.call_tool cancellation only abandons its response stream.
-        # Forward cancellation before releasing the connection lock to the next call.
-        notification = types.CancelledNotification(params=types.CancelledNotificationParams(requestId=request_id))
-        try:
-            with anyio.move_on_after(1, shield=True):
-                await self.session.send_notification(types.ClientNotification(root=notification))
-                return
-        except Exception:  # noqa: BLE001 - a broken transport cannot acknowledge the state of an input
-            logger.warning("Browser cancellation delivery failed. The previous action may have executed.")
-        self._stop.set()
 
     async def close(self):
         if self._closed:

@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.agent.pipeline import AgentDispatch, AgentInterfacePipeline
 from computer_use.interaction.app_drag import AppDragInputPipeline
-from computer_use.interaction.browser import BrowserPipeline
 from computer_use.interaction.global_input import GlobalInput
 from computer_use.interaction.operation import HostOperation
-from computer_use.interaction.passes.select_route import AGENT_ROUTES, APP_DRAG, BROWSER, GLOBAL, QUERY, WRITE
+from computer_use.interaction.passes.select_route import AGENT_ROUTES, APP_DRAG, GLOBAL, QUERY, WRITE
 from computer_use.interaction.passes.select_route import stage as select_route
 from computer_use.interaction.query.pipeline import QueryPipeline
 from computer_use.interaction.write.request.pipeline import ControllerWritePipeline
@@ -56,7 +55,6 @@ class SessionPipeline(Pipeline["InteractionRequest", "InteractionResult"]):
                 **{route: agent for route in AGENT_ROUTES},
                 WRITE: self.write,
                 QUERY: self.lookup,
-                BROWSER: HostOperation(BrowserPipeline()),
                 GLOBAL: self.global_input,
                 APP_DRAG: self.app_drag,
             },

@@ -18,10 +18,19 @@ _PROBE = """function() {
     const ready = () => img.complete && img.naturalWidth && img.naturalHeight && img.currentSrc &&
         !(img.naturalWidth === 1 && img.naturalHeight === 1 && (img.width > 1 || img.height > 1));
     const source = () => [img.currentSrc, img.src, img.naturalWidth, img.naturalHeight];
+    // A normal image may already be downloading while currentSrc and
+    // naturalWidth are still empty. Keep the explicit URL inside this world.
+    // Responsive pictures and lazy placeholders can switch candidates.
+    const simple = () => img.loading !== "lazy" && !img.srcset && !img.closest("picture") &&
+        img.getAttribute("src")?.trim();
+    const pending = img instanceof HTMLImageElement && !img.complete && simple() ? img.src : null;
     let original = ready() ? source() : null, prepared = false;
     return function() {
         if (!img.isConnected || img.ownerDocument !== document) return {reason:"stale_ref"};
         if (!(img instanceof HTMLImageElement)) return {reason:"unsupported_image"};
+        if (pending && (!simple() || img.src !== pending || (img.currentSrc && img.currentSrc !== pending)))
+            return {reason:"image_changed"};
+        if (pending && img.complete && !img.naturalWidth) return {reason:"image_not_loaded"};
         const rect = img.getBoundingClientRect();
         if (!prepared && (rect.left < 0 || rect.top < 0 || rect.right > innerWidth ||
                           rect.bottom > innerHeight || !rect.width || !rect.height)) {
@@ -30,7 +39,10 @@ _PROBE = """function() {
             return {loading:true};
         }
         prepared = true;
-        if (!ready()) return original ? {reason:"image_changed"} : {loading:true, lazy:img.loading === "lazy"};
+        if (!ready()) {
+            if (original) return {reason:"image_changed"};
+            return {loading:true, lazy:img.loading === "lazy", pending:!!pending && !img.complete};
+        }
         if (!img.checkVisibility({opacityProperty:true, visibilityProperty:true}))
             return {reason:"image_obscured"};
         const {left, top, right, bottom} = rect;
@@ -146,7 +158,11 @@ async def inspect_image(tab, node: int, attempt: Attempt, verify) -> dict:
         while True:
             _check_prepare(attempt)
             state = await _read(tab.session, handle)
-            if state.get("lazy"):
+            if state.get("pending"):
+                # One absolute limit for the original download. Neither a poll
+                # nor a changing layout can renew the caller's budget.
+                deadline = min(start + 8.0, attempt.deadline)
+            elif state.get("lazy"):
                 deadline = min(start + 6.0, attempt.deadline)
             # A sticky header may animate after scrolling. Wait for a stable
             # visible band on the same node before capturing the first frame.

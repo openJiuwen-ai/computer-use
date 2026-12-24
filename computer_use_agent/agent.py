@@ -38,11 +38,7 @@ class ComputerUseAgent(DeepAgent):
     ):
         config = config or AgentConfig()
         card = card or AgentCard(
-            name="computer_use_agent",
-            description=(
-                "Operate a browser session using structured and visual observations."
-                if config.browser else "Operate desktop applications using UI observations."
-            ),
+            name="computer_use_agent", description="Operate desktop applications using UI observations."
         )
         super().__init__(card)
         self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr)

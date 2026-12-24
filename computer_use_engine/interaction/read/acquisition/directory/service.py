@@ -47,11 +47,8 @@ class NativeDirectory:
         """Observe applications with an exact native window-caption match."""
         return await self._query({"kind": "applications", "windowTitle": title}, 30000)
 
-    async def window_catalogue(self, app_name: str, *, focused_process: int | None = None) -> DirectoryFacts:
-        query: Record = {"kind": "windowCatalogue", "appName": app_name}
-        if focused_process is not None:
-            query["focusedProcess"] = focused_process
-        return await self._query(query, 30000)
+    async def window_catalogue(self, app_name: str) -> DirectoryFacts:
+        return await self._query(dict(kind="windowCatalogue", appName=app_name), 30000)
 
     async def surfaces(self, application: str, *, timeout_ms: int = 30000) -> DirectoryFacts:
         if not isinstance(application, str) or not application:

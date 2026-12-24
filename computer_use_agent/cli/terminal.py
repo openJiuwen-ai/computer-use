@@ -67,8 +67,6 @@ class Terminal:
             self.started = time.monotonic()
             arguments = data["arguments"]
             title = arguments.get("title") or data["name"]
-            if data["name"] == "browser_action":
-                title = f"浏览器 · {arguments.get('kind', '')}"
             self.line(f"● {title}", style="cyan")
             if self.debug:
                 self.line(json.dumps(arguments, ensure_ascii=False, indent=2), style="dim")
@@ -78,8 +76,6 @@ class Terminal:
             text = content_text(result)
             uncertain = failed and effect_of(text) == "unconfirmed"
             label = "执行返回未确认" if uncertain else ("执行返回错误" if failed else "执行返回")
-            if data.get("name") == "browser_action":
-                label = result.get("status", label)
             self.line(
                 f"  {label} · {time.monotonic() - self.started:.1f}s",
                 style="yellow" if uncertain else ("red" if failed else "dim"),

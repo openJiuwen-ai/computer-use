@@ -490,13 +490,7 @@ _inspect_queries = {
             "windowSummary": boolean().optional(), "launchSelector": identity.optional(),
         }
     ),
-    "windowCatalogue": obj(
-        {
-            "kind": enum("windowCatalogue"),
-            "appName": identity,
-            "focusedProcess": number(integer=True, min=1, max=2147483647).optional(),
-        }
-    ),
+    "windowCatalogue": obj(dict(kind=enum("windowCatalogue"), appName=identity)),
     "surfaceBatch": obj(
         dict(kind=enum("surfaceBatch"), applications=array(identity, min=1, max=64), profile=enum("visual").optional())
     ),
