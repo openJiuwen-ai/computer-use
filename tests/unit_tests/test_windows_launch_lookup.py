@@ -16,7 +16,16 @@ def test_unknown_launch_name_is_a_miss_not_a_manifest_failure():
         computer.app("NoSuchInstalledApp-cua-fixture").read()
     detail = str(caught.value)
     assert "package manifest" not in detail
+    assert "Start menu name" in detail
     assert caught.value.code == "element_not_found"
+
+
+def test_unknown_notes_name_does_not_open_another_notes_app():
+    """备忘录 is not a Start menu name; a miss must not launch 便笺 or 记事本."""
+    with Computer() as computer, pytest.raises(ComputerUseError) as caught:
+        computer.app("备忘录").read()
+    assert caught.value.code == "element_not_found"
+    assert "Start menu name" in str(caught.value)
 
 
 def test_localized_system_app_opens_by_english_package_token():

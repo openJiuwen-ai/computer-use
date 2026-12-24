@@ -34,6 +34,7 @@ def test_installed_app_opens_by_start_menu_name():
     assert "list_apps() covers running apps only" in text
     assert "computer.app(name).read()" in text
     assert "Start menu name" in text
+    assert "A missing name is not another installed app" in text
 
 
 def test_windows_hidden_window_uses_reopen():

@@ -74,7 +74,8 @@ A rejected key name, label or identifier is a spelling to correct. Do not
 dodge it by switching routes.
 Launch once and observe before launching again. Check running apps and windows.
 list_apps() covers running apps only. Open an installed app by its Start menu name
-with computer.app(name).read(). A second instance can take clicks. Diagnose startup
+with computer.app(name).read(). A missing name is not another installed app.
+A second instance can take clicks. Diagnose startup
 errors and prerequisites before trying a desktop icon, Start menu, Run dialog or shell.
 Never leave a form you are filling to look for its own button. Scroll inside it,
 use Tab or collapse a section. Avoid sidebar navigation and the back button
