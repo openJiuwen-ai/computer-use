@@ -1,0 +1,12 @@
+flowchart TD
+    A["JiuwenSwarm 主 Agent<br/>task_tool → cua_agent"] --> C["统一执行者<br/>browser_action 或 BrowserSession.perform"]
+    B["其他宿主<br/>参考 Agent 的 invoke 或自有循环"] --> C
+    C --> D["computer_use_engine / browser<br/>页面身份、选路、预算、取消、派发和防重"]
+    D --> E["browser_adapter<br/>网页 AX、DOM、标签、文档、帧和节点"]
+    D --> F["os_adapter<br/>系统 AX、窗口、屏幕与原生输入"]
+    E --> G["按网页控件操作<br/>Playwright 或直连 CDP 试点"]
+    E --> H["按网页图像操作<br/>局部截图与 CDP 输入"]
+    F --> I["操作真实窗口<br/>复核原窗口和接收者"]
+    G --> J["从原会话读回业务结果，交同一个执行者核验"]
+    H --> J
+    I --> J
