@@ -112,6 +112,8 @@ uv run --python 3.12 --no-sync computer-use-agent
 uv run --python 3.12 --no-sync computer-use-agent "打开预定会议表单，停在提交前"
 ```
 
+如需切换多个模型，可在同一文件中使用 [models 清单](examples/models.yaml)。`computer-use-agent --model-id work` 选择普通模型，悬浮窗支持选择全部模型。详见[模型选择和旧配置兼容](realtime.md)。
+
 命令行选项可通过 `uv run --python 3.12 --no-sync computer-use-agent --help` 查看。
 
 模型历史按观察范围保留截图。新截图与同一范围的现有截图完全相同时，引用已有图片；截图像素和坐标保持原样。最新一批截图保持完整；更早的工具提示、点预览、坐标已失效的画面，以及同一应用后来的读取已经不再列出的窗口截图，会从历史里拿掉。

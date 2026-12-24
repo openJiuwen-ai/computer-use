@@ -6,25 +6,26 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import ExitStack, aclosing, asynccontextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    redirect_stderr,
+    redirect_stdout,
+    suppress,
+)
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from computer_use_native_tools.console import report
 
-from computer_use_agent.cli.config import build, load
+from computer_use_agent.cli.config import build, load, read
+from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_build import panel_executable
-
-_RECOVERY = {
-    "stale_view": "原目标已失效，正在核对窗口和控件。",
-    "desktop_point": "缺少有效的桌面截图，本次定位未生效。请核对目标窗口。",
-    "repeated_cycle": "检测到重复操作，尚未确认页面变化。请核对目标窗口，避免重复提交。",
-    "still_frame": "目标窗口画面没有变化，操作结果尚未确认。",
-}
-_STOPPED = "已停止。已派发的操作可能生效，请核对窗口。"
-_UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
+from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 
 
 def child_environment():
@@ -57,126 +58,28 @@ def settings_for(args):
     return settings
 
 
-class Session:
-    """Keep one conversation and at most one running tool producer across corrections."""
-
-    def __init__(self, agent, publish):
-        self.agent = agent
-        self.publish = publish
-        self.conversation = uuid4().hex
-        self.worker = self.current = self.pending = None
-        self.signal = asyncio.Event()
-        self.closed = False
-        self.revision = 0
-        self.recovery = None
-
-    def submit(self, text):
-        if self.closed:
-            return
-        self.revision += 1
-        self.pending = self.revision, text
-        if self.current and not self.current.done() and not self.current.cancelling():
-            self.signal.set()
-            self.current.cancel()
-        if not self.worker or self.worker.done():
-            self.worker = asyncio.create_task(self._consume())
-
-    async def _consume(self):
-        while self.pending and not self.closed:
-            revision, text = self.pending
-            self.pending = None
-            result = _STOPPED
-            if text is not None:
-                self.recovery = None
-                self.publish("正在处理…", True)
-                self.signal = asyncio.Event()
-                self.current = asyncio.create_task(self.run(text, revision))
-                try:
-                    result = await self.current
-                except asyncio.CancelledError:
-                    pass
-                except Exception:  # noqa: BLE001 - model and transport errors are private to the host
-                    result = self.recovery or _UNCONFIRMED
-                finally:
-                    self.current = None
-            if revision == self.revision and not self.closed:
-                self.publish(result, False)
-
-    async def run(self, text, revision=None):
-        from computer_use_agent.connection import interruption
-
-        token = interruption.set(self.signal)
-        try:
-            return await self._stream(text, revision)
-        finally:
-            interruption.reset(token)
-
-    async def _stream(self, text, revision):
-        fragments = []
-        answer = ""
-        async with aclosing(self.agent.stream({"query": text, "conversation_id": self.conversation})) as chunks:
-            async for chunk in chunks:
-                if self.closed or (revision is not None and self.revision != revision):
-                    break
-                payload = getattr(chunk, "payload", None)
-                if not isinstance(payload, dict):
-                    continue
-                content = payload.get("content") or payload.get("output")
-                if chunk.type == "answer" and payload.get("result_type") == "error":
-                    raise RuntimeError(_UNCONFIRMED)
-                if not isinstance(content, str):
-                    continue
-                if chunk.type == "llm_output":
-                    fragments.append(content)
-                    self.publish("".join(fragments), True)
-                elif chunk.type == "answer":
-                    answer = content
-        return answer or "".join(fragments) or self.recovery or _UNCONFIRMED
-
-    def event(self, kind, data):
-        if self.closed or self.pending or not self.current:
-            return
-        if kind == "tool_call":
-            self.publish(data.get("arguments", {}).get("title") or "正在操作…", True)
-        elif kind == "preview_changed" and data["same_target"]:
-            self.publish("画面已更新，正在核对…", True)
-        elif kind == "desktop_recovery" and data.get("reason") in _RECOVERY:
-            self.recovery = _RECOVERY[data["reason"]]
-            self.publish(self.recovery, True)
-        elif kind == "tool_result":
-            result = data.get("result") or {}
-            meta = (result.get("_meta") or {}).get("computer-use") or {}
-            if any(item.get("status") == "verified" for item in meta.get("receipts", ())):
-                self.recovery = None
-            self.publish("正在核对操作结果…", True)
-
-    async def close(self):
-        self.closed = True
-        self.pending = None
-        if self.current and not self.current.done() and not self.current.cancelling():
-            self.signal.set()
-            self.current.cancel()
-        if self.worker:
-            await self.worker
-
-
-async def read_commands(reader, session):
+async def _commands(reader):
     async for line in reader:
         if len(line) > 65536 or not line.endswith(b"\n"):
             return
         with suppress(ValueError):
             message = json.loads(line)
-            if not isinstance(message, dict):
-                continue
-            text = message.get("text")
-            if message.get("type") == "stop":
-                session.submit(None)
-            elif message.get("type") == "text" and isinstance(text, str) and text.strip():
-                session.submit(text.strip())
+            if isinstance(message, dict):
+                yield message
+
+
+async def _normal_command(session, event):
+    text = event.get("text")
+    if event.get("type") == "stop":
+        session.submit(None)
+    elif event.get("type") == "text" and isinstance(text, str) and text.strip():
+        session.submit(text.strip())
+    elif event.get("type") == "speech" or event.get("action") == "end_listening":
+        await session.receive(event)
 
 
 @asynccontextmanager
-async def _panel_channel():
+async def _panel_channel(*, realtime=False):
     # Launch the bundle via Launch Services so macOS checks the panel's own
     # speech and microphone descriptions, even when our CLI runs inside an IDE.
     bundle = panel_executable().parents[2]
@@ -213,6 +116,7 @@ async def _panel_channel():
             "--stdout",
             str(events),
             str(bundle),
+            *(["--args", "--realtime"] if realtime else []),
             env=child_environment(),
         )
 
@@ -242,32 +146,262 @@ async def _panel_channel():
             raise RuntimeError("悬浮窗已退出")
 
 
-async def panel(agent):
-    async with _panel_channel() as (reader, write):
+def _from_realtime(settings):
+    # A realtime launch did not authorize a custom MCP server or global input.
+    return dict(settings, allow_global_input=False, input_mode="default", mcp=None)
+
+
+@asynccontextmanager
+async def _ordinary(settings, send):
+    from computer_use_agent import create_agent
+
+    if settings is None:
+        settings = _from_realtime(settings_for(argparse.Namespace(config=None)))
+    model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
+    async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
 
         def publish(text, busy):
-            data = json.dumps({"type": "status", "busy": busy, "text": text}, ensure_ascii=False)
-            write(data.encode("utf-8") + b"\n")
+            send({"type": "status", "id": str(session.revision), "busy": busy, "text": text})
 
-        session = Session(agent, publish)
+        session = Session(agent, publish, report=send)
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
         try:
-            await read_commands(reader, session)
+            yield session
         finally:
             agent.toolkit.on_event = previous
             await session.close()
 
 
-async def launch(args, settings):
-    from computer_use_agent import create_agent
+def _send(write, generation, event):
+    if generation:
+        event = dict(event, generation=generation)
+    write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
-    model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
-    async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
-        if args.text is not None:
-            return await Session(agent, lambda *_: None).run(args.text.strip())
-        await panel(agent)
+
+def _driver_permissions(guide):
+    from computer_use_native_tools.native import read_permissions
+
+    status = read_permissions(request=guide, timeout=4)
+    # The driver also returns its executable path. Only forward verified permission flags.
+    flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
+    if not all(isinstance(value, bool) for value in flags.values()):
+        raise ValueError("Invalid driver permission response")
+    return flags
+
+
+async def _report_permissions(write, request, guide):
+    try:
+        result = await asyncio.to_thread(_driver_permissions, guide)
+    except Exception:  # noqa: BLE001 - driver errors can include command lines and local paths
+        result = {"error": "无法打开授权引导，请检查本机驱动。" if guide else "无法检查权限，请确认本机驱动已构建。"}
+    _send(write, None, {"type": "permissions", "request": request, **result})
+
+
+def _permission_command(write, event, current):
+    # These commands belong to the local panel, independently of model generations and task IDs.
+    request = event.get("request")
+    if event.keys() != {"action", "request"} or not isinstance(request, str):
+        return current
+    try:
+        UUID(request)
+    except ValueError:
+        return current
+    if current is not None and not current.done():
+        _send(write, None, {"type": "permissions", "request": request, "error": "正在检查权限，请稍后重试。"})
+        return current
+    return asyncio.create_task(_report_permissions(write, request, event["action"] == "open_permission_guide"))
+
+
+async def _switch(key, active, open_model, write):
+    if active.busy:
+        return None, "请等待当前任务和语音处理结束。"
+    generation = uuid4().hex
+    async with AsyncExitStack() as stack:
+        try:
+            ready = await open_model(stack, key, partial(_send, write, generation))
+            if getattr(ready, "config_error", None):
+                return None, ready.config_error
+        except SelectionError as error:
+            return None, str(error)
+        except ImportError:
+            return None, "缺少模型或桌面依赖，请检查 agent 和 realtime 组件。"
+        except Exception:  # noqa: BLE001 - configuration errors can contain provider secrets
+            return None, "无法加载普通模式，请检查 Agent 模型配置。"
+        return (ready, generation, stack.pop_all()), ""
+
+
+async def _media_command(active, event, restricted):
+    if restricted and event.get("action") == "start" and event.get("execute"):
+        active.send({"type": "error", "id": event.get("id"), "text": "当前启动范围仅允许实时观察。"})
+    elif isinstance(event.get("action"), str):
+        await active.receive(event)
+
+
+async def serve(reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None):
+    """One command reader. Only a successful selection replaces the current Session or Stream."""
+    if catalog:
+        modes = {key: catalog.mode(key) for key in catalog.entries}
+        selected = catalog.select(selected)
+    else:
+        modes = {"normal": "normal", "realtime": "realtime"}
+        selected = "normal" if normal else "realtime"
+        normal = normal or partial(_ordinary, None)
+
+    async def open_model(stack, key, send):
+        if modes.get(key) == "normal":
+            context = normal(send, key) if catalog else normal(send)
+            return await stack.enter_async_context(context)
+        from .realtime_ui import Stream
+
+        entry = catalog.realtime(key) if catalog else None
+        bridge = Stream.prepare(send, realtime_config, entry=entry)
+        stack.push_async_callback(bridge.close)
+        return bridge
+
+    mode = modes[selected]
+    generation = None
+    permission_task = None
+    stack = AsyncExitStack()
+    try:
+        send = partial(_send, write, generation)
+        active = await open_model(stack, selected, send)
+        configured = mode == "normal" or not active.config_error
+        fields = catalog.panel(selected) if catalog else {}
+        if mode == "normal":
+            hint = "请输入或听写指令"
+            send({"type": "status", "busy": False, "text": hint, **fields})
+        else:
+            send({"type": "config", "configured": configured, **active.configuration, **fields})
+        async for event in _commands(reader):
+            if event.get("action") in ("check_permissions", "open_permission_guide"):
+                permission_task = _permission_command(write, event, permission_task)
+                continue
+            if event.get("generation") != generation:
+                continue
+            if event.get("action") in ("switch_model", "switch_mode"):
+                # The legacy mode menu can still be visible before the first model list arrives.
+                # Always acknowledge its request so that the panel can leave the pending state.
+                expected = "switch_model" if catalog else "switch_mode"
+                key = event.get("modelId" if catalog else "mode") if event["action"] == expected else None
+                if not isinstance(key, str) or key not in modes or key == selected:
+                    ready, reason = None, "请选择列表中的其他模型。"
+                else:
+                    ready, reason = await _switch(key, active, open_model, write)
+                if ready:
+                    previous = stack
+                    active, generation, stack = ready
+                    await previous.aclose()
+                    selected, mode, configured = key, modes[key], True
+                    send = partial(_send, write, generation)
+                    if catalog:
+                        fields = catalog.panel(selected)
+                send(
+                    {
+                        "type": "mode",
+                        "request": event.get("request"),
+                        "mode": mode,
+                        "configured": configured,
+                        "restricted": restricted,
+                        "text": reason or _scope_hint(active, mode, restricted),
+                        **(active.configuration if mode == "realtime" else {}),
+                        **fields,
+                    }
+                )
+            elif mode == "normal":
+                await _normal_command(active, event)
+            elif configured:
+                await _media_command(active, event, restricted)
+    finally:
+        if permission_task is not None:
+            permission_task.cancel()
+            await asyncio.gather(permission_task, return_exceptions=True)
+        await stack.aclose()
+
+
+def _scope_hint(active, mode, restricted):
+    if mode == "realtime":
+        return "仅观察 · 未共享窗口" if restricted else "默认只观察 · 未共享窗口"
+    if restricted:
+        return "普通模式 · 仅限原指定窗口"
+    config = active.agent.toolkit.config
+    if config.mcp is not None:
+        return "普通模式 · 桌面操作，输入权限由目标 MCP 配置"
+    if config.allow_global_input:
+        return "普通模式 · 桌面操作，原配置允许全局键鼠"
+    return "普通模式 · 桌面操作，禁止全局键鼠"
+
+
+async def launch(args, settings):
+    catalog = getattr(args, "catalog", None)
+    selected = getattr(args, "model_id", None)
+    realtime = bool(catalog and catalog.mode(selected) == "realtime")
+
+    def normal(send, key=None):
+        if not catalog:
+            return _ordinary(settings, send)
+        value = catalog.ordinary(key)
+        value.setdefault("continuous_observation", True)
+        return _ordinary(_from_realtime(value) if realtime else value, send)
+
+    if args.text is not None:
+        async with normal(lambda _: None, selected) as session:
+            return await session.run(args.text.strip())
+    async with _panel_channel(realtime=realtime) as (reader, write):
+        await serve(
+            reader,
+            write,
+            normal=normal,
+            realtime_config=getattr(args, "realtime_config", None),
+            catalog=catalog,
+            selected=selected,
+        )
     return None
+
+
+async def _serve_media(realtime_config=None):
+    async with _panel_channel(realtime=True) as (reader, write):
+        await serve(reader, write, realtime_config=realtime_config)
+
+
+def _realtime_panel(realtime_config):
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            asyncio.run(_serve_media(realtime_config))
+    except KeyboardInterrupt:
+        return 130
+    except (ImportError, OSError, RuntimeError):
+        report("实时悬浮窗启动失败，请检查 macOS 工具链以及 realtime 和 agent 组件。", stream=sys.stderr)
+        return 1
+    return 0
+
+
+def _select_model(args):
+    if args.realtime and args.text is not None:
+        raise SelectionError("单次实时任务请用 computer-use-realtime。")
+    old_path = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
+    if args.realtime and old_path and not any((args.config, args.model_id)):
+        return None
+    try:
+        catalog = ModelCatalog.parse(read(args.config))
+    except FileNotFoundError:
+        raise SelectionError("找不到指定的模型配置文件。") from None
+    if not catalog:
+        if args.model_id is not None:
+            raise SelectionError("--model-id 需要配置 models。")
+        if args.realtime and args.config is not None:
+            raise SelectionError("旧版实时配置请使用 --realtime-config。")
+        return None
+    if args.realtime_config is not None:
+        raise SelectionError("models 已指定模型，请移除 --realtime-config。")
+    required = None
+    if args.realtime:
+        required = "realtime"
+    elif args.text is not None:
+        required = "normal"
+    args.model_id = catalog.select(args.model_id, mode=required)
+    args.realtime = catalog.mode(args.model_id) == "realtime"
+    return catalog
 
 
 def main(argv=None):
@@ -275,20 +409,30 @@ def main(argv=None):
         description="Jiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
         allow_abbrev=False,
     )
+    parser.add_argument(
+        "--realtime", action="store_true", help="实时音视频悬浮窗，录音时原始语音发送给模型，默认只观察"
+    )
+    parser.add_argument("--realtime-config", type=Path, help="实时模式专用的模型配置 JSON，进入实时模式时读取")
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")
+    parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
     args = parser.parse_args(argv)
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
-        settings = settings_for(args)
+        args.catalog = _select_model(args)
+        if args.realtime and not args.catalog:
+            return _realtime_panel(args.realtime_config)
+        settings = None if args.catalog else settings_for(args)
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = asyncio.run(launch(args, settings))
         if result:
             report(result)
+    except SelectionError as exc:
+        parser.error(str(exc))
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:

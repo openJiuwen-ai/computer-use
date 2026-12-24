@@ -32,6 +32,8 @@ This repository does not vendor third-party source code. Python dependencies are
 | pydantic | MIT | PyPI package `pydantic` (`https://github.com/pydantic/pydantic`) |
 | uvicorn | BSD-3-Clause | PyPI package `uvicorn` (`https://github.com/encode/uvicorn`) |
 | httpx | BSD-3-Clause | PyPI package `httpx` (`https://github.com/encode/httpx`) |
+| websockets (optional realtime client) | BSD-3-Clause | PyPI package `websockets` (`https://github.com/python-websockets/websockets`) |
+| python-socks (realtime SOCKS proxy support) | Apache-2.0 | PyPI package `python-socks` (`https://github.com/romis2012/python-socks`) |
 | anyio | MIT | PyPI package `anyio` (`https://github.com/agronholm/anyio`) |
 
 ### Rust accessibility read engine

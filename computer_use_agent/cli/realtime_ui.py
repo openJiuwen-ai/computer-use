@@ -1,0 +1,229 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Launch the macOS panel. Only this process connects to the model or runs desktop tools."""
+
+import asyncio
+import base64
+from collections import Counter
+from contextlib import suppress
+
+from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
+from ..realtime.metrics import RealtimeMetrics
+from . import realtime
+from .realtime_config import ProfileError, load_profile, profile_from_settings
+
+
+def catalogue(app):
+    from computer_use import Computer
+    from computer_use.session.results import display_read_results
+
+    with display_read_results(lambda _: None), Computer(allow_global_input=False) as computer:
+        if not app:
+            return sorted({a.display_name for a in computer.list_apps() if a.is_running and a.display_name})
+        result = computer.list_windows(app_name=app)
+        if result.stop_reasons:
+            raise RuntimeError("Incomplete window catalogue")
+        counts = Counter(w.title for w in result.windows)
+        return [name for name, n in counts.items() if name and name.strip() and n == 1]
+
+
+def options(request, *, profile=None):
+    argv = []
+    kind = request["kind"]
+    if kind == "text" and request["text"].strip():
+        argv.append("--task=" + request["text"])
+    elif kind == "voice":
+        argv.extend(["--audio", "-"])
+    else:
+        raise ValueError("Missing task")
+    app, window = request.get("app"), request.get("window")
+    if bool(app) != bool(window):
+        raise ValueError("Missing target")
+    if app:
+        argv.extend(["--app=" + app, "--window=" + window])
+    if request.get("execute") is True:
+        argv.extend(["--mode", "execute"])
+        if request.get("globalInput") is True:
+            argv.append("--allow-global-input")
+    return realtime.parse_args(argv, profile=profile)
+
+
+def failure(error):
+    # Neither raw SDK exceptions nor provider diagnostics belong in the panel.
+    if isinstance(error, ProfileError):
+        return str(error)
+    if isinstance(error, ImportError):
+        if error.name == "python_socks" or "python-socks" in str(error):
+            return "当前连接使用 SOCKS 代理，缺少 python-socks。请更新 realtime 组件后重启悬浮窗。"
+        if error.name == "websockets":
+            return "缺少 websockets，请安装 realtime 组件后重启悬浮窗。"
+        if error.name in {"openjiuwen", "mcp"}:
+            return "缺少桌面工具依赖，请安装 agent 组件后重启悬浮窗。"
+        return "组件加载失败，请检查当前 Python 环境中的依赖和版本。"
+    if isinstance(error, (OSError, TimeoutError)):
+        return "连接中断或超时，请检查网络及服务。"
+    if isinstance(error, ValueError) and str(error) == "No audio received":
+        return "没有收到音频，请检查麦克风。"
+    if any(s in str(error).lower() for s in ("window", "screen recording", "accessibility")):
+        return "无法继续读取窗口，请检查权限、标题和窗口大小，并重新选择。"
+    return "会话未完成，请检查实时模型配置、网络和本机权限。"
+
+
+class _VoiceInput:
+    """Single panel utterance. EOF and cancellation must never wait for a free audio slot."""
+
+    def __init__(self):
+        self._reader = asyncio.StreamReader()
+        self._size = 0
+        self.uploading = False
+
+    def append(self, encoded):
+        try:
+            pcm = base64.b64decode(encoded, validate=True)
+        except (TypeError, ValueError):
+            pcm = b""
+        if not pcm or len(pcm) % 2:
+            return "语音数据无效，录音已停止。"
+        # Limit the entire utterance by PCM duration regardless of pre-roll and FIFO fragmentation.
+        if self._size + len(pcm) > MAX_UTTERANCE_BYTES:
+            return "单句语音过长，录音已停止。请分句重试。"
+        self._size += len(pcm)
+        self._reader.feed_data(pcm)
+        return None
+
+    def finish(self):
+        self._reader.feed_eof()
+
+    async def chunks(self):
+        # Keep the same 100 ms write size as the CLI while draining any buffered pre-roll.
+        while True:
+            pcm = await self._reader.read(3200)
+            if not pcm:
+                return
+            self.uploading = True
+            yield pcm
+            self.uploading = False
+            # WebSocket sends may complete synchronously. Let the panel reader process stop.
+            await asyncio.sleep(0)
+
+
+class Stream:
+    """One active turn. Wait for cancellation and cleanup before accepting the next request."""
+
+    def __init__(self, send, *, profile=None):
+        self.send = send
+        self.profile = profile
+        self.config_error = ""
+        self.job = None
+        self.token = None
+        self._voice = None
+        self.metrics = None
+        self.speech = None
+
+    @classmethod
+    def prepare(cls, send, path, *, entry=None):
+        # Resolve once per mode entry. Never redirect a live task if the file changes.
+        bridge = cls(send)
+        try:
+            from websockets.asyncio.client import connect  # noqa: F401
+
+            bridge.profile = profile_from_settings(entry) if entry is not None else load_profile(path)
+            bridge.profile.session()  # Constructor validation only. No microphone, desktop or socket.
+        except (ImportError, ProfileError) as error:
+            bridge.config_error = failure(error)
+        return bridge
+
+    @property
+    def configuration(self):
+        return {
+            "profile": self.profile.label if self.profile else "",
+            "configError": self.config_error,
+        }
+
+    @property
+    def busy(self):
+        return self.job is not None and not self.job.done()
+
+    def _finish(self, kind, **fields):
+        self._voice = None
+        self.speech = None
+        self.send(dict(type=kind, id=self.token, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields))
+
+    def _report(self, kind, **values):
+        self.send(dict(type=kind, id=self.token, **values))
+
+    async def _run(self, request, voice):
+        try:
+            args = options(request, profile=self.profile)
+            args.speech = self.speech
+            final = await realtime.run_turn(
+                args,
+                self.metrics,
+                audio_chunks=voice.chunks() if voice is not None else None,
+                on_text=lambda text: self._report("text", text=text),
+                on_status=self._report,
+            )
+        except realtime.UserStopped:
+            self._finish("cancelled")
+        except Exception as error:  # noqa: BLE001 - sanitize the failure at the UI boundary
+            message = failure(error)
+            if isinstance(error, TimeoutError) and voice is not None and voice.uploading:
+                message = "语音输入传输超时，录音已停止。请检查网络及服务。"
+            self._finish("error", text=message)
+        else:
+            if self.metrics.outcome:
+                self._finish("done", outcome=self.metrics.outcome, text=final, corrections=self.metrics.corrections)
+            else:
+                self._finish("done")
+
+    async def _cancel(self, message=None):
+        if not self.job.cancelling():
+            self.job.cancel()
+        with suppress(asyncio.CancelledError):
+            await self.job
+        if self.job.cancelled():
+            if message:
+                self._finish("error", text=message)
+            else:
+                self._finish("cancelled")
+
+    async def receive(self, event):
+        action = event["action"]
+        if action == "start":
+            if self.busy:
+                self.send({"type": "error", "id": event["id"], "text": "请等待上一项任务结束。"})
+                return
+            self.token = event["id"]
+            self.metrics = RealtimeMetrics()
+            self.speech = PendingSpeech(self.metrics, self._report, monitoring=event.get("continuous") is True)
+            self._voice = _VoiceInput() if event["kind"] == "voice" else None
+            self.job = asyncio.create_task(self._run(event, self._voice))
+        elif action == "list" and not self.busy:
+            app = event.get("app", "")
+            try:
+                items = await asyncio.to_thread(catalogue, app)
+            except Exception:  # noqa: BLE001 - avoid exposing local window names in errors
+                self.send({"type": "list", "app": app, "items": [], "text": "读取失败，请检查桌面驱动和辅助功能权限。"})
+            else:
+                self.send({"type": "list", "app": app, "items": items})
+        elif self.busy and event.get("id") == self.token:
+            if action == "cancel":
+                await self._cancel()
+            elif action in ("monitor_on", "end_listening"):
+                self.speech.monitor(action == "monitor_on")
+            elif action.startswith("speech_"):
+                self.speech.receive(event)
+            elif self._voice is not None and action == "finish":
+                self._voice.finish()
+                self._voice = None
+            elif self._voice is not None and action == "audio":
+                error = self._voice.append(event.get("pcm"))
+                if error:
+                    await self._cancel(error)
+                else:
+                    # A burst of already buffered panel messages must not starve the uploader.
+                    await asyncio.sleep(0)
+
+    async def close(self):
+        if self.busy:
+            await self._cancel()

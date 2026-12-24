@@ -25,18 +25,24 @@ private final class FloatingPanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         let microphone = Microphone()
-        let dictation = LocalDictation(microphone: microphone)
-        let state = PanelState(dictation: dictation) { event in
-            guard var data = try? JSONSerialization.data(withJSONObject: event) else { return }
-            data.append(10)
-            do { try FileHandle.standardOutput.write(contentsOf: data) } catch { NSApp.terminate(nil) }
+        let output = PanelOutput { bytes in
+            try FileHandle.standardOutput.write(contentsOf: bytes)
+        } onFailure: {
+            NSApp.terminate(nil)
         }
+        func send(_ event: [String: Any]) {
+            guard let frame = panelFrame(event) else { return }
+            output.send(frame)
+        }
+        let state = PanelState(
+            microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)
         self.state = state
+        let permissions = PanelPermissions { send($0) }
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
         if let logo { NSApp.applicationIconImage = logo }
         let view = NSHostingView(
             rootView: PanelView(
-                state: state, logo: logo,
+                state: state, permissions: permissions, logo: logo,
                 releaseFocus: { [weak self] in
                     // Return keyboard focus without activating another app or hiding the controller.
                     guard let panel = self?.panel, panel.isKeyWindow else { return }
@@ -74,12 +80,19 @@ private final class FloatingPanel: NSPanel {
             window.setFrame(rect, display: true)
         }
         window.orderFrontRegardless()
+        permissions.start()
         DispatchQueue.global(qos: .userInitiated).async {
             while let line = readLine() {
                 guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
                     continue
                 }
-                DispatchQueue.main.async { state.receive(message) }
+                DispatchQueue.main.async {
+                    if message["type"] as? String == "permissions" {
+                        permissions.receive(message)
+                    } else {
+                        state.receive(message)
+                    }
+                }
             }
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }

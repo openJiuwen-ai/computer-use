@@ -9,6 +9,10 @@ final class MicrophonePCM {
     private let converter: AVAudioConverter
     private let output: AVAudioPCMBuffer
     private var pending = Data()
+    // Convert the tap clock once. The UI can drain several 100 ms chunks in a single callback.
+    private var origin: TimeInterval?
+    private var deliveredBytes = 0
+    private(set) var capturedAt: TimeInterval?
     private var finished = false
     private var failed = false
     private static let chunkFrames = 1600
@@ -26,13 +30,14 @@ final class MicrophonePCM {
         self.output = output
     }
 
-    func append(_ input: AVAudioPCMBuffer) {
+    func append(_ input: AVAudioPCMBuffer, capturedAt: TimeInterval? = nil) {
         lock.withLock {
             guard !finished, !failed else { return }
             guard input.format == converter.inputFormat else {
                 failed = true
                 return
             }
+            if origin == nil { origin = capturedAt }
             convert(input)
         }
     }
@@ -108,7 +113,7 @@ final class MicrophonePCM {
             return bytes
         }
         while !available.isEmpty {
-            let chunk = Self.takeChunk(&available)
+            let chunk = takeChunk(&available)
             deliver(chunk, Self.level(chunk))
         }
     }
@@ -117,14 +122,16 @@ final class MicrophonePCM {
         let chunk: Data? = try lock.withLock {
             if failed { throw Failure.conversion }
             guard !pending.isEmpty, finished || pending.count >= Self.chunkBytes else { return nil }
-            return Self.takeChunk(&pending)
+            return takeChunk(&pending)
         }
         guard let chunk else { return nil }
         return (chunk, Self.level(chunk))
     }
 
-    private static func takeChunk(_ data: inout Data) -> Data {
-        let chunk = Data(data.prefix(chunkBytes))
+    private func takeChunk(_ data: inout Data) -> Data {
+        let chunk = Data(data.prefix(Self.chunkBytes))
+        capturedAt = origin.map { $0 + Double(deliveredBytes) / 32000 }
+        deliveredBytes += chunk.count
         data.removeFirst(chunk.count)
         return chunk
     }
@@ -144,6 +151,7 @@ final class MicrophonePCM {
 @MainActor final class Microphone {
     private let requestAccess: (@escaping @Sendable (Bool) -> Void) -> Void
     private var recording: Recording?
+    var capturedAt: TimeInterval? { recording?.capture?.pcm.capturedAt }
 
     // One user gesture can outlive several short-lived hardware configurations.
     @MainActor private final class Recording {
@@ -196,8 +204,7 @@ final class MicrophonePCM {
             try capture.start { [weak self, weak capture] event in
                 guard let self, let capture, let current = self.recording, current.capture === capture else { return }
                 switch event {
-                case .configurationChanged:
-                    self.retry(current, failure: "录音设备已变化，请重新开始录音。")
+                case .configurationChanged: self.retry(current, failure: "录音设备已变化，请重新开始录音。")
                 case .audio:
                     // Engine startup can succeed just before Bluetooth switches to hands-free audio.
                     // Wait for actual samples before opening a speech recognition task.
@@ -214,7 +221,8 @@ final class MicrophonePCM {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak capture] in
             guard let self, let capture, let current = self.recording, current.capture === capture,
-                current.onReady != nil else { return }
+                current.onReady != nil
+            else { return }
             self.retry(current, failure: "未收到麦克风音频，请检查声音输入设备。")
         }
     }
@@ -250,9 +258,7 @@ final class MicrophonePCM {
         guard session.onReady == nil else { return }
         do {
             try capture.pcm.finish()
-            while recording == nil, let (data, level) = try capture.pcm.pop() {
-                session.onChunk(data, level)
-            }
+            while recording == nil, let (data, level) = try capture.pcm.pop() { session.onChunk(data, level) }
         } catch { session.onError("无法处理麦克风音频。") }
     }
 
@@ -281,9 +287,9 @@ final class MicrophonePCM {
             let input = engine.inputNode
             let hardware = input.inputFormat(forBus: 0)
             format = input.outputFormat(forBus: 0)
-            guard hardware.channelCount > 0, hardware.sampleRate > 0,
-                let pcm = MicrophonePCM(format)
-            else { return nil }
+            guard hardware.channelCount > 0, hardware.sampleRate > 0, let pcm = MicrophonePCM(format) else {
+                return nil
+            }
             self.pcm = pcm
         }
 
@@ -291,13 +297,17 @@ final class MicrophonePCM {
             let node = engine.inputNode
             let frames = AVAudioFrameCount(format.sampleRate / 10)
             // Let the input node supply its native format even if the route changed since initialization.
-            node.installTap(onBus: 0, bufferSize: frames, format: nil) { [pcm, format] buffer, _ in
+            node.installTap(onBus: 0, bufferSize: frames, format: nil) { [pcm, format] buffer, time in
                 guard buffer.frameLength > 0 else { return }
                 guard buffer.format == format else {
                     DispatchQueue.main.async { signal(.configurationChanged) }
                     return
                 }
-                pcm.append(buffer)
+                let start =
+                    time.isHostTimeValid
+                    ? AVAudioTime.seconds(forHostTime: time.hostTime)
+                    : ProcessInfo.processInfo.systemUptime - Double(buffer.frameLength) / format.sampleRate
+                pcm.append(buffer, capturedAt: start)
                 DispatchQueue.main.async { signal(.audio) }
             }
             observer = NotificationCenter.default.addObserver(

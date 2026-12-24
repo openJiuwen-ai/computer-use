@@ -158,20 +158,24 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
     factory = MagicMock()
     factory.return_value.__aenter__.return_value = agent
     monkeypatch.setattr("computer_use_agent.create_agent", factory)
-    panel = AsyncMock()
+    panel = MagicMock()
+    incoming = MagicMock()
+    incoming.__aiter__.return_value = []
+    panel.return_value.__aenter__.return_value = incoming, Mock()
     run = AsyncMock(return_value="完成")
-    monkeypatch.setattr(live, "panel", panel)
+    monkeypatch.setattr(live, "_panel_channel", panel)
     monkeypatch.setattr(live.Session, "run", run)
 
     result = asyncio.run(live.launch(SimpleNamespace(text=text), {"model_timeout": 42}))
 
     factory.assert_called_once_with(model, config=config, completion_timeout=42)
     if text is None:
-        panel.assert_awaited_once_with(agent)
+        panel.assert_called_once()
+        panel.return_value.__aenter__.assert_awaited_once()
         run.assert_not_awaited()
         assert result is None
     else:
-        panel.assert_not_awaited()
+        panel.assert_not_called()
         run.assert_awaited_once_with("打开腾讯会议")
         assert result == "完成"
 

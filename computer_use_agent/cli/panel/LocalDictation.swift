@@ -6,20 +6,20 @@ import Speech
 /// A microphone session spans many short-lived, strictly on-device recognition tasks.
 @MainActor final class LocalDictation: PanelDictation {
     typealias Authorization = @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void
-    private let microphone: Microphone
+    private let microphone: PanelMicrophone
     private let requestAccess: (@escaping Authorization) -> Void
     private var session: UUID?
     private var stream: DictationStream?
 
     init(
-        microphone: Microphone,
+        microphone: PanelMicrophone,
         requestAccess: @escaping (@escaping Authorization) -> Void = { SFSpeechRecognizer.requestAuthorization($0) }
     ) {
         self.microphone = microphone
         self.requestAccess = requestAccess
     }
 
-    func begin(_ report: @escaping (DictationEvent) -> Void) {
+    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) {
         let id = UUID()
         session = id
         requestAccess { [weak self] status in
@@ -29,31 +29,34 @@ import Speech
                     report(.failure("请在系统设置的“隐私与安全性”中允许语音识别，或改用文字输入。"))
                     return
                 }
-                self.openMicrophone(report)
+                self.openMicrophone(continuous: continuous, report)
             }
         }
     }
 
-    private func openMicrophone(_ report: @escaping (DictationEvent) -> Void) {
+    private func openMicrophone(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")), recognizer.isAvailable,
             recognizer.supportsOnDeviceRecognition
         else {
             report(.failure("本机普通话识别不可用。可在输入框使用系统听写或键入指令。"))
             return
         }
-        let stream = DictationStream(report: report) { callback in
+        let stream = DictationStream(continuous: continuous, report: report) { callback in
             guard recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { return nil }
             return OnDevicePhrase(recognizer, callback)
         }
         self.stream = stream
         microphone.start(
-            onChunk: { [weak stream] data, level in stream?.append(data, level: level) },
-            onError: { report(.failure($0)) }, onReady: { [weak stream] in stream?.ready() })
+            onChunk: { [weak self, weak stream] data, level in
+                stream?.append(data, level: level, capturedAt: self?.microphone.capturedAt)
+            }, onError: { report(.failure($0)) }, onReady: { [weak stream] in stream?.ready() })
     }
+
+    func flushAvailable() { microphone.flushAvailable() }
 
     func finish() {
         // Include already captured tail audio when the user presses Send mid-chunk.
-        microphone.flushAvailable()
+        if stream?.continuous == true { microphone.flushAvailable() } else { microphone.stop() }
         stream?.finish()
     }
 
@@ -105,7 +108,8 @@ import Speech
 }
 
 /// Use the PCM clock, independent of window reads and UI animation.
-private struct SpeechPause {
+struct SpeechPause {
+    static let pauseSamples = 19200
     private static let minimum: Float = 0.01
     private var floor = minimum
     private var previous: Float = 0
@@ -113,22 +117,30 @@ private struct SpeechPause {
     private var background: Float = 0
     private var lastPartial = ""
     private var voiced = 0
-    private var quiet = 0
-    private var samples = 0
+    private(set) var quiet = 0
+    private(set) var samples = 0
     private(set) var heardSpeech = false
+    var sustainedVoice: Bool { voiced >= 3200 }
     var atLimit: Bool { samples >= 60 * 16000 }
 
     // Compare the tail with two adjacent speech chunks, not a single loud tap.
     // Cap the adjustment so a loud start does not mask softer words.
-    var threshold: Float { max(floor, min(0.03, sustained * 0.25)) }
+    var threshold: Float { threshold(nativeActivity: false) }
 
-    mutating func accept(samples count: Int, rms: Float) -> Bool {
+    private func threshold(nativeActivity: Bool) -> Float {
+        // Native time ranges protect soft continuations independently of volume. Allow
+        // a smaller drop from the speaker's level in this case, with the same noise cap.
+        let ratio: Float = nativeActivity ? 0.4 : 0.25
+        return max(floor, min(0.03, sustained * ratio))
+    }
+
+    mutating func accept(samples count: Int, rms: Float, nativeActivity: Bool = false) -> Bool {
         samples += count
-        if rms >= threshold {
+        if rms >= threshold(nativeActivity: nativeActivity) {
             voiced += count
             quiet = 0
             background = 0
-            if voiced >= 3200 {
+            if sustainedVoice {
                 heardSpeech = true
                 sustained = max(sustained, min(previous, rms))
             }
@@ -139,7 +151,7 @@ private struct SpeechPause {
             if !heardSpeech && quiet >= 3200 { floor = min(floor, max(Self.minimum, background * 1.25)) }
         }
         previous = rms
-        return heardSpeech && quiet >= 19200
+        return heardSpeech && quiet >= Self.pauseSamples
     }
 
     mutating func notePartial(_ text: String) {
@@ -155,7 +167,7 @@ private struct SpeechPause {
 
     mutating func reset() {
         // Reuse the measured pause to avoid immediately opening another phrase on room noise.
-        let nextFloor = quiet >= 19200 ? max(Self.minimum, min(0.03, background * 1.25)) : floor
+        let nextFloor = quiet >= Self.pauseSamples ? max(Self.minimum, min(0.03, background * 1.25)) : floor
         self = SpeechPause()
         floor = nextFloor
     }
@@ -165,22 +177,26 @@ private struct SpeechPause {
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
+    let continuous: Bool
     private let report: (DictationEvent) -> Void
     private let open: Open
     private var phrase: SpeechPhrase?
     private var phraseID: UUID?
     private var pause = SpeechPause()
-    private var pending = [(Data, Float)]()
+    private var pending = [(Data, Float, TimeInterval?)]()
     private var recognized = ""
     private var finishing = false
     private var closed = false
 
-    init(report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
+    init(continuous: Bool, report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
+        self.continuous = continuous
         self.report = report
         self.open = open
     }
 
     func ready() {
+        guard !closed else { return }
+        if !continuous { startPhrase() }
         if !closed { report(.ready) }
     }
 
@@ -201,22 +217,27 @@ private struct SpeechPause {
         }
     }
 
-    func append(_ data: Data, level: Float) {
+    func append(_ data: Data, level: Float, capturedAt: TimeInterval? = nil) {
         guard !closed else { return }
         if finishing {
             // 100 ms chunks, bounded by the same four seconds as the final-result timeout.
-            pending.append((data, level))
-            if pending.count >= 40 { skipPhrase() }
+            pending.append((data, level, capturedAt))
+            if pending.count >= 40 { skip("未收到最终转写，本句未发送。") }
             return
         }
-        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
+        let audible = level >= pause.threshold
+        let shouldFinish = pause.accept(samples: data.count / 2, rms: level) && continuous
+        if continuous && phrase == nil && recognized.isEmpty {
+            report(.activity(capturedAt, audible: audible, confirmed: pause.heardSpeech))
+            guard !closed else { return }
+        }
         if phrase == nil && !recognized.isEmpty {
             // Apple may finalize a fragment before the user's pause. Keep the same
             // voice turn until the PCM clock confirms a boundary.
-            if level >= pause.threshold { startPhrase() }
+            if audible { startPhrase() }
         } else if phrase == nil {
             // Don't run a recognizer in silence. Replay the lead-in once speech is confirmed.
-            pending.append((data, level))
+            pending.append((data, level, capturedAt))
             if pending.count > 5 { pending.removeFirst() }
             guard pause.heardSpeech else { return }
             startBufferedPhrase()
@@ -249,13 +270,13 @@ private struct SpeechPause {
         phrase.finish()
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, self.phraseID == id else { return }
-            self.skipPhrase()
+            self.skip("未收到最终转写，本句未发送。")
         }
     }
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, final: true) where !finishing && !text.isEmpty:
+        case .transcript(let text, final: true) where continuous && !finishing && !text.isEmpty:
             phraseID = nil
             phrase = nil
             recognized += text
@@ -265,12 +286,13 @@ private struct SpeechPause {
         case .transcript(let text, final: false):
             pause.notePartial(text)
             report(.transcript(recognized + text, final: false))
-        case .failure: skipPhrase()
+        case .failure(let message): skip(message)
         default: report(event)
         }
     }
 
-    private func skipPhrase() {
+    private func skip(_ message: String) {
+        guard continuous else { return fail(message) }
         phraseID = nil
         phrase?.cancel()
         complete(.skipped("本句识别未完成，已跳过。请再说一次。"))
@@ -283,7 +305,7 @@ private struct SpeechPause {
         finishing = false
         pause.reset()
         report(event)
-        replay()
+        if continuous { replay() }
     }
 
     private func startBufferedPhrase() {
@@ -295,7 +317,7 @@ private struct SpeechPause {
     private func replay() {
         let buffered = pending
         pending.removeAll()
-        for (data, level) in buffered { append(data, level: level) }
+        for (data, level, time) in buffered { append(data, level: level, capturedAt: time) }
     }
 
     private func fail(_ message: String) {

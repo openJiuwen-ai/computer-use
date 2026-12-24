@@ -130,6 +130,8 @@ class _Recoveries:
 
 # Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
 interruption = ContextVar("computer_use_interruption", default=None)
+# Final utterances submitted to this turn. The next Agent decision consumes them together.
+turn_updates = ContextVar("computer_use_turn_updates", default=None)
 
 
 class HostActivityTurn:
@@ -268,9 +270,7 @@ class McpConnection:
         # process itself, but stdio's default environment only carries OS basics,
         # so an exported knob would never reach the server. Explicit config.env
         # still wins over the inherited value.
-        inherited_knobs = {
-            key: value for key, value in os.environ.items() if key.startswith("COMPUTER_USE_")
-        }
+        inherited_knobs = {key: value for key, value in os.environ.items() if key.startswith("COMPUTER_USE_")}
         environment = {
             **get_default_environment(),
             **inherited_knobs,

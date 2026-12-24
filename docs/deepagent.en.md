@@ -112,6 +112,8 @@ uv run --python 3.12 --no-sync computer-use-agent
 uv run --python 3.12 --no-sync computer-use-agent "Open the meeting scheduling form and stop before submitting"
 ```
 
+To switch between models, use a [model list](examples/models.yaml) in that same file. `computer-use-agent --model-id work` selects a standard model. The floating panel supports every configured protocol.
+
 Run `uv run --python 3.12 --no-sync computer-use-agent --help` for CLI options.
 
 The model's history retains screenshots by observation scope. An identical screenshot reuses the existing image for

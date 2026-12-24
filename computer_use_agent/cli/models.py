@@ -1,0 +1,113 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""One startup snapshot. The panel selects an ID, never an endpoint or a credential."""
+
+import os
+from dataclasses import dataclass
+
+
+class SelectionError(ValueError):
+    """Configuration diagnostic safe to display without echoing user input."""
+
+
+_MODES = {"chat_completions": "normal", "responses": "normal", "realtime": "realtime"}
+_CONNECTION_KEYS = {
+    "protocol",
+    "provider",
+    "model",
+    "label",
+    "region",
+    "api_base",
+    "api_key",
+    "api_key_env",
+    "model_client_config",
+    "model_request_config",
+}
+_MODEL_KEYS = _CONNECTION_KEYS | {
+    "model_timeout",
+    "model_max_retries",
+    "model_stream_retries",
+    "stream_first_chunk_timeout",
+    "context_window",
+}
+
+
+def _name(value):
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
+@dataclass(frozen=True)
+class ModelCatalog:
+    entries: dict
+    default: str
+    common: dict
+
+    @classmethod
+    def parse(cls, data):
+        if "models" not in data:
+            if "protocol" not in data:
+                return None  # Legacy flat Agent configuration retains its environment overrides.
+            data = {
+                "models": {"default": {k: v for k, v in data.items() if k in _MODEL_KEYS}},
+                **{k: v for k, v in data.items() if k not in _MODEL_KEYS},
+            }
+        entries = data["models"]
+        if not isinstance(entries, dict) or not entries:
+            raise SelectionError("models 必须是以模型 ID 为键的非空对象。")
+        default = data.get("default_model", next(iter(entries)))
+        if not _name(default) or default not in entries:
+            raise SelectionError("default_model 必须指向已配置的模型 ID。")
+        if _CONNECTION_KEYS.intersection(data):
+            raise SelectionError("请将模型连接和认证配置分别放入 models 的对应条目。")
+        for key, entry in entries.items():
+            if not _name(key) or not isinstance(entry, dict) or not _name(entry.get("model")):
+                raise SelectionError("模型 ID 和 model 必须是非空字符串。")
+            if "label" in entry and not _name(entry["label"]):
+                raise SelectionError("模型显示名称 label 必须是非空字符串。")
+            protocol = entry.get("protocol", "chat_completions")
+            if not isinstance(protocol, str) or protocol not in _MODES:
+                raise SelectionError("protocol 仅支持 chat_completions、responses、realtime。")
+            if entry.keys() - _MODEL_KEYS:
+                raise SelectionError("请检查模型条目中的字段，桌面权限和 MCP 应在顶层设置。")
+        return cls(entries, default, {k: v for k, v in data.items() if k not in {"models", "default_model"}})
+
+    def mode(self, key):
+        return _MODES[self.entries[key].get("protocol", "chat_completions")]
+
+    def select(self, model_id=None, *, mode=None):
+        if model_id is not None:
+            if not isinstance(model_id, str) or model_id not in self.entries:
+                raise SelectionError("找不到所选模型，请检查模型 ID。")
+            if mode is None or self.mode(model_id) == mode:
+                return model_id
+        elif mode is None or self.mode(self.default) == mode:
+            return self.default
+        else:
+            for key in self.entries:
+                if self.mode(key) == mode:
+                    return key
+        raise SelectionError("当前入口需要实时模型。" if mode == "realtime" else "当前入口需要普通模型。")
+
+    def panel(self, selected):
+        return {
+            "modelId": selected,
+            "models": [
+                {"id": key, "label": entry.get("label", entry["model"]), "mode": self.mode(key)}
+                for key, entry in self.entries.items()
+            ],
+        }
+
+    def ordinary(self, key):
+        entry = self.entries[self.select(key, mode="normal")]
+        settings = {**self.common, **entry}
+        settings.pop("label", None)
+        if "api_key_env" in settings:
+            name = settings.pop("api_key_env")
+            if not _name(name) or not os.getenv(name):
+                raise SelectionError("请设置所选模型的 api_key_env 指定的环境变量。")
+            settings["api_key"] = os.environ[name]
+        return settings
+
+    def realtime(self, key):
+        entry = self.entries[self.select(key, mode="realtime")]
+        return {k: v for k, v in entry.items() if k not in {"protocol", "label"}}
