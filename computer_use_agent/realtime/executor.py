@@ -205,10 +205,11 @@ class DesktopExecutor:
             # Until the MCP boundary confirms dispatch, a cancelled or failed
             # target check has no new desktop effect to report.
             self.report.skipped()
-            # A previous call in this batch can have just failed a second time.
-            # Skip only the repeat. A later corrective read must still be eligible.
+            # Validate every script here, including mixed batches, before any
+            # target check, budget charge, status notification or MCP call.
             refusal = self.recovery.refusal(call)
             if refusal:
+                self.report.rejected(self.recovery.refusal_kind(call), 0)
                 return json.dumps({"success": False, "dispatched": False, "error": refusal})
             if self._check_target is not None and await self._check_target() is False:
                 raise RuntimeError("Realtime desktop target changed")

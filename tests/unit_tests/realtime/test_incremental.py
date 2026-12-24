@@ -120,7 +120,7 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
                 await emit("audio", pcm=PCM)
             await peer.requests.get()
             assert "finish_task" not in peer.visible_tools()
-            peer.complete(*[("computer_use", key, {"code": key}) for key in ("open", "origin", "cylinders")])
+            peer.complete(*[("computer_use", key, {"code": key}) for key in ("launch", "origin", "cylinders")])
             await started.wait()
             for _ in range(15):
                 await emit("audio", pcm=PCM)
@@ -134,15 +134,15 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
                 await asyncio.sleep(0.001)
             assert any(e.get("text") == "调整产地" for e in events)
             assert peer.outputs()["change"]["retired"] == ["origin"]
-            assert actions == ["open"]
+            assert actions == ["launch"]
             await emit("finish")
             release.set()
             while "cylinders" not in peer.outputs():
                 if not stream.busy:
                     pytest.fail(str(events))
                 await asyncio.sleep(0.001)
-            assert actions == ["open", "cylinders"]
-            assert peer.outputs()["open"]["intent_updates"] == [{"decision": "REVISE", "change": "改成德国"}]
+            assert actions == ["launch", "cylinders"]
+            assert peer.outputs()["launch"]["intent_updates"] == [{"decision": "REVISE", "change": "改成德国"}]
             assert peer.outputs()["origin"]["dispatched"] is False
             while stream.busy:
                 if not peer.requests.empty():

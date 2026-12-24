@@ -41,11 +41,143 @@ def _executor(*results, manual=False):
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        "import subprocess as runner\nrunner.run(['external'])",
+        "subprocess.run(['external'])",
+        "os.system('external')",
+        "requests.get(url)",
+        "import re, os as other",
+        "from subprocess import run as invoke",
+        "from os import system as run",
+        "def work():\n    import pathlib as path",
+        "from urllib.request import urlopen",
+        "import socket",
+        "import requests",
+        "import ctypes",
+        "from computer_use import Computer as Another",
+        "from computer_use.client import computer",
+        "import computer_use as sdk\nsdk.Computer(allow_global_input=True)",
+        "type(computer)(allow_global_input=True)",
+        "import computer_sdk",
+        "import external_gui",
+        "from computer_use import computer",
+        "app.read()\nwith open('example', 'w') as stream: stream.write('text')",
+        "fn = open",
+        "exec('pass')",
+        "fn = eval",
+        "loader = __import__",
+        "computer._controller",
+        "getattr(computer, '_controller')",
+        "computer.app.__globals__",
+        "globals()",
+    ],
+)
+def test_non_sdk_script_rejected_before_dispatch_and_target_check(code):
+    executor = _executor(SimpleNamespace(success=True, data={"content": "not expected"}, error=None))
+    executor._check_target = AsyncMock()
+    dispatch = Mock(return_value=True)
+    call = _call("untrusted", code)
+    output = json.loads(asyncio.run(executor.execute(call, before_dispatch=dispatch)))
+    assert output["success"] is output["dispatched"] is False
+    assert "SDK" in output["error"] and "execution_progress" not in output
+    assert executor.recovery.refusal_kind(call) == "script_policy"
+    dispatch.assert_not_called()
+    executor._check_target.assert_not_awaited()
+    executor._toolkit.call.assert_not_awaited()
+    assert not executor.dispatched and not executor.readback and not executor.can_check_frame
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import re as regex, time\nfrom collections import Counter\nfrom datetime import date",
+        "from computer_use import VisualRef, ClickOption\napp.element(VisualRef(2), window=w).click()",
+        "import computer_use as sdk\nprint(sdk.ClickOption(count=2))",
+        "import json\nfrom math import ceil\nprint(json.dumps([ceil(1.2)]))",
+        "import re\nprint(re.compile('open').search(obs.text))",
+        "for line in obs.text.splitlines():\n    if 'import os' in line: print(line)",
+        "matches=[a for a in computer.list_apps() if getattr(a, 'display_name', '') == target]",
+        "app.element('Open', window=w).type_text('osascript and subprocess')  # not a command",
+        "print(computer.list_windows(app_name='Editor').windows)",
+    ],
+)
+def test_sdk_and_local_data_processing_remain_available(code):
+    executor = _executor(SimpleNamespace(success=True, data={"content": "ok"}, error=None))
+    payload = json.loads(asyncio.run(executor.execute(_call("valid", code))))
+    assert payload["success"] and executor.dispatched
+    executor._toolkit.call.assert_awaited_once()
+
+
+def test_policy_skip_in_mixed_batch_preserves_valid_step_and_does_not_spend_its_budget():
+    executor = _executor(SimpleNamespace(success=True, data={"content": "observed"}, error=None))
+    task = DesktopTask(executor, Mock())
+    invalid = _call("bad", "import subprocess as runner")
+    valid = _call("good", "computer.list_apps()")
+    assert not asyncio.run(task.review(None, (invalid, valid), remaining=1, final_frame=False))
+    assert json.loads(asyncio.run(executor.execute(invalid)))["dispatched"] is False
+    assert json.loads(asyncio.run(executor.execute(valid)))["success"]
+    executor._toolkit.call.assert_awaited_once()
+
+
+def test_skipping_policy_call_after_valid_script_keeps_the_receipt_and_skips_callback():
+    from computer_use_agent.realtime.metrics import RealtimeMetrics
+
+    receipt = {"status": "verified", "intent": "launch"}
+    result = SimpleNamespace(
+        success=True, data={"content": "ok", "execution_progress": {"receipts": [receipt]}}, error=None
+    )
+    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
+    toolkit = SimpleNamespace(tools=[tool], call=AsyncMock(return_value=result))
+    metrics = RealtimeMetrics()
+    started = Mock()
+    executor = DesktopExecutor(toolkit, metrics=metrics, on_dispatch=started)
+    asyncio.run(executor.execute(_call("first", "app.read()")))
+    payload = json.loads(asyncio.run(executor.execute(_call("second", "import os as PRIVATE"))))
+    assert payload["dispatched"] is False and "execution_progress" not in payload
+    assert metrics.failure_kind == "script_policy" and "启动应用" in metrics.failure_detail
+    assert "PRIVATE" not in metrics.failure_detail
+    started.assert_called_once()
+    toolkit.call.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "code, diagnostic, kind",
+    [
+        (
+            "apps = computer.list_apps()\ninfo = next(item for item in apps if target in item.display_name)",
+            "StopIteration: no next item.",
+            "app_missing",
+        ),
+        ("target.element(12).click()", "NameError: name 'target' is not defined", "missing_binding"),
+        ("item.read(window=w)", "NameError: name 'w' is not defined", "windows"),
+        ("next(row for row in cat.windows if row.title == title)", "StopIteration: no next item.", "windows"),
+    ],
+)
+def test_catalogue_miss_or_unbound_result_gets_recovery_before_another_action(code, diagnostic, kind):
+    from computer_use_agent.realtime.recovery import diagnostic_kind
+
+    result = _failed(None, diagnostic)
+    data = result.data
+    payload = json.loads(asyncio.run(_executor(result).execute(_call("a", code))))
+    assert diagnostic_kind(code, data["execution_progress"], data["mcp_result"]) == kind
+    assert ("computer.list_windows" if kind == "windows" else "computer.list_apps()") in payload["recovery"]
+    assert "execution_progress" in payload
+
+
+def test_retrying_same_failed_code_with_whitespace_and_comments_cannot_bypass_recovery():
+    executor = _executor(_failed(), _failed(), _failed())
+    for i, code in enumerate(("app.reopen()", "app.reopen( )  # again", "app.reopen()\n")):
+        payload = json.loads(asyncio.run(executor.execute(_call(str(i), code))))
+    assert payload["dispatched"] is False
+    assert executor._toolkit.call.await_count == 2
+
+
+@pytest.mark.parametrize(
     "code, reason, diagnostic, expected",
     [
-        ("import computer_sdk", None, "ModuleNotFoundError: No module named 'computer_sdk'", "existing computer"),
-        ("import external_gui", None, "ModuleNotFoundError: No module named 'external_gui'", "existing computer"),
-        ("from computer_use import computer", None, "ImportError: cannot import name 'computer'", "existing computer"),
+        ("import computer_use", None, "ModuleNotFoundError: No module named 'computer_use'", "existing computer"),
+        ("from computer_use import Missing", None, "ImportError: cannot import name 'Missing'", "existing computer"),
         ("app.open()", None, "AttributeError: 'App' object has no attribute 'open'", "app.read()"),
         ("app.list_windows()", None, "AttributeError: 'App' object has no attribute 'list_windows'", "app_name="),
         (

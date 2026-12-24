@@ -72,6 +72,29 @@ def test_a_single_scope_can_still_show_other_window_pixels():
     assert not matches(replace(single, windows=(3,), captures=(popup,)))
 
 
+def test_window_without_ax_can_be_followed_only_via_its_confirmed_native_directory_member():
+    from computer_use_mcp.output import observed_window
+
+    def resolve(header, *, catalogue=True):
+        document = DisplayDocument((DisplayText("interface_header", (header,)),))
+        return observed_window(document, catalogue=catalogue)
+
+    root = MemberHeading(4, "", "a", False, False, False, None, "unknown", None, True, False, content_kind="unknown")
+    native = {"window": "a", "kind": "window", "nativeWindow": True}
+    directory = {"surfaces": [native]}
+    scoped = InterfaceHeader("Editor", "window", 4, None, None, "unknown", (root,), (), directory, 2)
+    expected = {"app": "Editor", "title": "", "appId": 2, "windowRef": 4}
+    assert resolve(scoped) == expected
+    assert resolve(scoped, catalogue=False) is None
+    for missing in ({"window": "b"}, {"nativeWindow": False}, {"kind": "menu"}):
+        assert resolve(replace(scoped, directory={"surfaces": [native | missing]})) is None
+    assert resolve(replace(scoped, windows=(replace(root, content_host=2),))) is None
+    wide = replace(scoped, scope="application", scope_root=None)
+    assert resolve(wide) == expected
+    other = replace(root, ref=5, native_window="b", title="Notes", content_kind="window")
+    assert resolve(replace(wide, windows=(root, other))) is None
+
+
 @pytest.mark.usefixtures("native_read")
 def test_worker_uses_scoped_observation_not_script_output(monkeypatch, tmp_path):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
@@ -131,9 +154,12 @@ async def catalogue(self, app_name):
     if catalogue_mode == "duplicate":
         rows[0] = row("helper", "0", "Native title")
         rows.append(row("app", "0", "Native title"))
+    if catalogue_mode == "native":
+        rows[0] = dict(row("helper", "peer", "Fixture window"), nativeIdentity=dict(pid=452321, windowId=876543))
+        rows.append(dict(row("app", "0", "Fixture window"), nativeIdentity=dict(pid=452322, windowId=123456)))
     if catalogue_mode in ("ready", "untitled"):
         rows.append(row("app", "0", "Native title" if catalogue_mode == "ready" else ""))
-    return dict(session="fixture", appName=app_name, observed=dict(id="c", startedAt=1, completedAt=2),
+    return dict(session="fixture", platform="macos", appName=app_name, observed=dict(id="c", startedAt=1, completedAt=2),
                 windows=rows, stopReasons=[])
 NativeDirectory.window_catalogue = catalogue
 """
@@ -147,6 +173,18 @@ async def during_navigation(self, method, params, *args, **kwargs):
         return dict(result, surfaces=[dict(row, title="") for row in result["surfaces"]])
     return result
 connection.Connection.request = during_navigation
+"""
+
+_NATIVE_WITHOUT_AX = """
+with_title = connection.Connection.request
+async def native_only(self, method, params, *args, **kwargs):
+    result = await with_title(self, method, params, *args, **kwargs)
+    if method == "inspect" and params["query"]["kind"] == "surfaces":
+        content = dict(kind="unknown", host=None, evidence="unclassified")
+        rows = [dict(row, node=None, accessibility=False, content=content) for row in result["surfaces"]]
+        return dict(result, surfaces=rows)
+    return result
+connection.Connection.request = native_only
 """
 
 
@@ -165,6 +203,7 @@ def test_catalogue_title_is_opt_in_and_bound_to_both_sdk_references(monkeypatch,
                 result = await session.execute(code)
                 assert not result.get("isError"), result["content"]
                 assert "Native title" not in str(result["content"]) and "Foreign process" not in str(result["content"])
+                assert "452322" not in str(result["content"])
                 return result["_meta"]["computer-use"]
 
             await execute(
@@ -195,6 +234,14 @@ def test_catalogue_title_is_opt_in_and_bound_to_both_sdk_references(monkeypatch,
             expected = {**target, "title": "", "catalogueTitle": ""} if opt_in else None
             assert hidden["observedWindow"] == expected
             await execute(f"assert len(catalogue_calls) == {8 if opt_in else 0}")
+            native = await execute("catalogue_mode = 'native'\napp.read(window=0)")
+            if opt_in:
+                assert native["observedWindow"]["nativeIdentity"] == {"pid": 452322, "windowId": 123456}
+                assert native["observedWindow"]["catalogueTitle"] == ""
+            else:
+                assert native["observedWindow"] is None
+            blank = await execute(_NATIVE_WITHOUT_AX + "\napp.read(window=0, view='tree')")
+            assert blank["observedWindow"] == native["observedWindow"]
         finally:
             await session.close()
 

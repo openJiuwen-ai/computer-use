@@ -240,7 +240,16 @@ async def run_turn(
             computer = stack.enter_context(Computer(allow_global_input=False))
         if automatic:
             metrics.vision_mode = "auto"
-            vision = FollowingVision(computer, args.fps, metrics, args.front_app, args.front_title)
+            vision = FollowingVision(
+                computer,
+                args.fps,
+                metrics,
+                args.front_app,
+                args.front_title,
+                front_window=getattr(args, "front_window", None),
+                front_pid=getattr(args, "front_pid", None),
+                front_failure=getattr(args, "front_failure", ""),
+            )
             await vision.pin(capture_initial=args.task is not None)
         elif args.app is not None:
             metrics.vision_mode = "pinned"
@@ -338,7 +347,7 @@ def cli(argv=None):
     args = parse_args(argv)
     try:
         outcome = asyncio.run(_run(args))
-        if outcome in ("blocked", "unverified", "needs_input"):
+        if outcome in ("blocked", "unverified", "needs_input", "partial"):
             return 3
     except (KeyboardInterrupt, UserStopped):
         report("Interrupted. Previously dispatched actions may have taken effect.", stream=sys.stderr)

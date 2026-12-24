@@ -51,7 +51,22 @@ def observed_window(document: ObservationDocument | None, *, catalogue=False):
         return None
     # A reported keyboard focus or a detailed AX tree cannot select one of
     # several app windows. A scoped request can include attached descendants.
-    candidates = [item for item in header.scoped if item.content_kind == "window" and item.content_host is None]
+    # A native-only window has no AX role, but its exact physical member can
+    # still be selected by an SDK read and verified against the live catalogue.
+    physical = set()
+    if catalogue:
+        physical = {
+            item["window"]
+            for item in header.directory.get("surfaces", ())
+            if item["kind"] == "window" and item["nativeWindow"]
+        }
+    candidates = []
+    for item in header.scoped:
+        if item.content_host is not None:
+            continue
+        native_only = item.content_kind == "unknown" and item.native_window in physical
+        if item.content_kind == "window" or native_only:
+            candidates.append(item)
     if header.scope == "window":
         candidates = [item for item in candidates if item.ref == header.scope_root]
     if len(candidates) != 1:

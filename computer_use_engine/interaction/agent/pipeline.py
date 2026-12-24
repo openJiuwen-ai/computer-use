@@ -71,6 +71,7 @@ from computer_use.session.interfaces import (
     WindowLifetime,
 )
 from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
+from computer_use.session.window_catalogue import retain_window_identity
 from computer_use.session.windows import WindowReferences
 
 from .requests import (
@@ -176,6 +177,8 @@ class AgentInterfacePipeline:
                     {"app_id": app_id, "window_ref": ref, "title": title, "app_is_foreground": foreground},
                     display=f"app={app_id} window={ref} {repr(title) if title else '<untitled>'} ({state})",
                 ))
+                if catalogue.get("platform") == "macos":
+                    retain_window_identity(windows[-1], item.get("nativeIdentity"))
         reasons = tuple(catalogue["stopReasons"])
         if len(windows) != len(items):
             reasons += ("Some matching windows no longer have a usable reference.",)

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from computer_use.session.window_catalogue import native_window_identity
 from PIL import Image
 
 if TYPE_CHECKING:
@@ -122,25 +123,60 @@ async def _finish_read(operation):
 class WindowSource:
     """Borrow one Computer. Its application and window references are session-scoped."""
 
-    def __init__(self, computer, app_name: str, title: str, *, foreground=False):
-        if not app_name.strip() or not (title.strip() or foreground):
+    def __init__(self, computer, app_name: str, title: str, *, foreground=False, native_identity=None):
+        if not app_name.strip() or not (title.strip() or foreground or native_identity):
             raise ValueError("Specify an application name and exact window title")
         self._computer = computer
         self._app_name = app_name
         self._title = title
         self._foreground = foreground
+        self._native_identity = native_identity
         self._binding: tuple[int, int] | None = None
         self._last: Frame | None = None
         self._lock = asyncio.Lock()
         self.stage = "capture"
 
-    def accepts_title(self, title):
-        """A title is only used until the first confirmed SDK binding."""
-        return self._binding is not None or title == self._title
+    @property
+    def identified(self):
+        """A trusted native identity can outlive a temporary absence from the catalogue."""
+        return self._native_identity is not None
+
+    @property
+    def bound(self):
+        return self._binding is not None
+
+    def accepts_target(self, title, native_identity):
+        """Do not discard a known identity if a later receipt temporarily lacks a title."""
+        if native_identity:
+            return native_identity == self._native_identity
+        return self.identified or self._binding is not None or title == self._title
+
+    def _match_native(self, catalogue):
+        def candidates(snapshot):
+            return [item for item in snapshot.windows if native_window_identity(item) == self._native_identity]
+
+        matches = candidates(catalogue)
+        if not matches:
+            # Recheck once within this identity, even if a different window is visible.
+            catalogue = self._computer.list_windows(app_name=self._app_name)
+            matches = candidates(catalogue)
+        if not catalogue.windows:
+            raise RuntimeError("No visible windows for the selected application")
+        if not any(native_window_identity(item) for item in catalogue.windows):
+            raise RuntimeError("Native window identity is unavailable")
+        if len(matches) != 1:
+            raise RuntimeError("The original window disappeared or was replaced during capture")
+        binding = matches[0].app_id, matches[0].window_ref
+        if self._binding is not None and self._binding != binding:
+            raise RuntimeError("The original window disappeared or was replaced during capture")
+        self._binding = binding
+        return binding
 
     def _bind_or_check(self) -> tuple[int, int]:
         self.stage = "catalogue"
         catalogue = self._computer.list_windows(app_name=self._app_name)
+        if self.identified:
+            return self._match_native(catalogue)
         if self._binding is not None and not catalogue.windows and not catalogue.stop_reasons:
             # A visible window can briefly disappear from the SDK catalogue.
             # Recheck metadata once. Never rebind by title or follow a new foreground app.
@@ -153,14 +189,13 @@ class WindowSource:
             # Navigation can change the title even before the first capture returns.
             # Pin the SDK identities before reading pixels, independently of delivery.
             if self._foreground and not self._title:
-                # macOS returns visible windows in front-to-back order. The panel
-                # may have access to the app name but not the window's title.
-                matches = [item for item in catalogue.windows if item.app_is_foreground][:1]
+                matches = [item for item in catalogue.windows if item.app_is_foreground]
             else:
                 matches = [item for item in catalogue.windows if item.title == self._title]
             if len(matches) != 1:
                 raise RuntimeError("Expected exactly one window with the requested title")
             self._binding = matches[0].app_id, matches[0].window_ref
+            self._native_identity = native_window_identity(matches[0])
         elif not any((item.app_id, item.window_ref) == self._binding for item in catalogue.windows):
             raise RuntimeError("The original window disappeared or was replaced during capture")
         return self._binding

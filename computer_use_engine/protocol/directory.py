@@ -52,7 +52,20 @@ _schemas = {
             kind=enum("windowCatalogue"),
             appName=identity,
             windows=array(
-                obj(dict(selector=identity, window=surface_schema, appIsForeground=boolean().nullable())), max=256
+                obj(
+                    {
+                        "selector": identity,
+                        "window": surface_schema,
+                        "appIsForeground": boolean().nullable(),
+                        "nativeIdentity": obj(
+                            {
+                                "pid": number(integer=True, min=1, max=2**31 - 1),
+                                "windowId": number(integer=True, min=1, max=2**32 - 1),
+                            }
+                        ).optional(),
+                    }
+                ),
+                max=256,
             ),
             **_common,
         )

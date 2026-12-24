@@ -194,3 +194,66 @@ def test_failed_sdk_lookup_reaches_the_panel_and_only_the_fixed_kind_reaches_the
         assert "PRIVATE" not in line and "list_apps" not in line
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", ["partial", "completed"])
+def test_unverified_partial_fields_do_not_become_full_success(status):
+    executor, metrics = _tool(_result(read=True))
+    asyncio.run(executor.execute(_call("a")))
+    task = DesktopTask(executor, Mock())
+    fields = {"status": status, "message": "已找到记录", "evidence": "PRIVATE", "remaining": "尚未核对时区"}
+    assert task._finish(fields, False)
+    assert task.outcome == "partial" and "时区" in task.message and "桌面回读" in task.message
+    assert "PRIVATE" not in metrics.failure_detail and "已读取" in metrics.failure_detail
+
+
+def test_partial_report_needs_both_real_evidence_and_the_missing_fields():
+    fields = {"status": "partial", "message": "已找到记录", "evidence": "PRIVATE"}
+    executor, _ = _tool(_result(), _result(read=True))
+    task = DesktopTask(executor, Mock())
+    asyncio.run(executor.execute(_call("a", "print('PRIVATE')")))
+    assert not task._finish(dict(fields, remaining="时区"), False)
+    asyncio.run(executor.execute(_call("b")))
+    assert not task._finish(fields, False)
+
+
+def test_launch_and_write_receipts_survive_a_later_unverified_claim():
+    launch = {"status": "verified", "intent": "launch"}
+    write = {"status": "dispatched", "intent": "insert"}
+    executor, metrics = _tool(_result(receipts=[launch, write]), _result())
+    asyncio.run(executor.execute(_call("a")))
+    asyncio.run(executor.execute(_call("b", "print('PRIVATE')")))
+    executor.report.rejected("no_evidence", 2)
+    assert "启动应用已核实" in metrics.failure_detail and "文字输入已派发" in metrics.failure_detail
+    assert "PRIVATE" not in metrics.failure_detail
+
+
+def test_script_bypass_rejection_keeps_prior_receipts_and_no_script_content():
+    executor, metrics = _tool(_result(receipts=[{"status": "verified", "intent": "launch"}]))
+    asyncio.run(executor.execute(_call("a")))
+    task = DesktopTask(executor, Mock())
+    task.corrections = 2
+    assert asyncio.run(task.review(None, (_call("b", "import subprocess"),), remaining=None, final_frame=False))
+    assert metrics.failure_kind == "script_policy" and "启动应用" in metrics.failure_detail
+    assert "未派发" in metrics.failure_detail and "subprocess" not in metrics.failure_detail
+
+
+def test_static_refusal_after_an_allowed_read_consumes_no_remaining_budget():
+    executor, _ = _tool()
+    task = DesktopTask(executor, Mock())
+    batch = (_call("a"), _call("b", "import subprocess"))
+    assert not asyncio.run(task.review(None, batch, remaining=1, final_frame=False))
+    assert task.outcome is None
+
+
+def test_undispatched_desktop_lookup_cannot_be_reported_as_a_conversational_answer():
+    result = _result("tool refused")
+    result.data["script_dispatched"] = False
+    executor, _ = _tool(result)
+    task = DesktopTask(executor, Mock())
+    call = _call("a")
+    assert not asyncio.run(task.review(None, (call,), remaining=None, final_frame=False))
+    asyncio.run(executor.execute(call, before_dispatch=lambda: True))
+    assert not executor.dispatched
+    assert not task._finish({"status": "answered", "message": "No matching rows"}, False)
+    assert task._finish({"status": "blocked", "message": "Cannot read the window"}, False)

@@ -277,3 +277,33 @@ def test_follow_uses_sdk_catalogue_title_when_accessibility_label_differs(monkey
         assert titles == ["Plan"]
 
     asyncio.run(run())
+
+
+def test_bridge_keeps_only_a_complete_foreground_identity_pair():
+    args = realtime_ui.options(start(frontWindow=38, frontPid=22))
+    assert (args.front_pid, args.front_window) == (22, 38)
+    for bad in ({"frontWindow": 38}, {"frontPid": True, "frontWindow": 38}, {"frontPid": 22, "frontWindow": -3}):
+        with pytest.raises(ValueError):
+            realtime_ui.options(start(**bad))
+    args = realtime_ui.options(start(frontApp="", frontTitle="", frontFailure="panel_foreground"))
+    assert args.front_failure == "panel_foreground"
+
+
+def test_metrics_signal_recovery_only_once_after_actual_upload():
+    from computer_use_agent.realtime.metrics import RealtimeMetrics
+
+    metrics = RealtimeMetrics()
+    events = []
+    metrics.vision_mode = "auto"
+    metrics.on_vision = lambda _, **kwargs: events.append(kwargs)
+    metrics.capture_failed("pin", "window_list_unavailable")
+    metrics.vision_status("unavailable")
+    metrics.vision_status("waiting")
+    assert events[0]["reason"] == "window_list_unavailable"
+    assert not any(event.get("recovered") for event in events)
+    metrics.frame_sent(source="fallback")
+    metrics.frame_sent()
+    assert events[-2]["recovered"] and events[-2]["source"] == "fallback"
+    assert not events[-1].get("recovered")
+    assert metrics.vision_summary()["vision_recoveries"] == 1
+    assert metrics.vision_summary()["initial_vision_error"] == "window_list_unavailable"

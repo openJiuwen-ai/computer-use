@@ -52,6 +52,13 @@ def options(request, *, profile=None):
     if args.auto_window:
         args.front_app = request.get("frontApp") or ""
         args.front_title = request.get("frontTitle") or ""
+        args.front_pid = request.get("frontPid")
+        args.front_window = request.get("frontWindow")
+        if "frontPid" in request or "frontWindow" in request:
+            for value in (args.front_pid, args.front_window):
+                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                    raise ValueError("Invalid foreground window identity")
+        args.front_failure = request.get("frontFailure") or ""
     return args
 
 

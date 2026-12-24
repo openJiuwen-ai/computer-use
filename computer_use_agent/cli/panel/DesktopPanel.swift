@@ -13,6 +13,33 @@ private final class FloatingPanel: NSPanel {
     private var panel: NSPanel?
     private var state: PanelState?
     private var resize: AnyCancellable?
+    private let foreground = ForegroundTracker(
+        panel: getpid(),
+        front: {
+            guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated,
+                  let name = app.localizedName else { return nil }
+            return .init(pid: app.processIdentifier, name: name, launch: app.launchDate)
+        },
+        running: { owner in
+            guard let app = NSRunningApplication(processIdentifier: owner.pid) else { return false }
+            return !app.isTerminated && app.launchDate == owner.launch
+        },
+        lookup: { pid, complete in
+            DispatchQueue.global(qos: .userInitiated).async {
+                // Read window metadata only. The host captures pixels after speech starts.
+                let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]]
+                let windows = rows?.compactMap { row -> ForegroundTracker.Window? in
+                    guard (row[kCGWindowOwnerPID as String] as? Int32) == pid,
+                          (row[kCGWindowLayer as String] as? Int) == 0,
+                          (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                          let number = row[kCGWindowNumber as String] as? UInt32, number != kCGNullWindowID
+                    else { return nil }
+                    return .init(number: number, title: row[kCGWindowName as String] as? String ?? "")
+                }
+                DispatchQueue.main.async { complete(windows) }
+            }
+        })
 
     static func main() {
         let app = NSApplication.shared
@@ -36,20 +63,7 @@ private final class FloatingPanel: NSPanel {
         }
         let state = PanelState(
             microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)
-        state.foregroundWindow = {
-            guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
-                let name = app.localizedName,
-                let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                    as? [[String: Any]],
-                let window = rows.first(where: {
-                    ($0[kCGWindowOwnerPID as String] as? Int32) == app.processIdentifier &&
-                        ($0[kCGWindowLayer as String] as? Int) == 0 &&
-                        ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
-                })
-            else { return nil }
-            // The host can resolve the foreground window when this panel lacks title access.
-            return SharedWindow(app: name, title: window[kCGWindowName as String] as? String ?? "")
-        }
+        state.foregroundWindow = foreground.resolve
         self.state = state
         let permissions = PanelPermissions { send($0) }
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
@@ -84,6 +98,13 @@ private final class FloatingPanel: NSPanel {
             window.center()
         }
         self.panel = window
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(rememberForeground), name: NSWorkspace.didActivateApplicationNotification,
+            object: nil)
+        // Nonactivating panels can take keyboard focus without changing the active application.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(rememberForeground), name: NSWindow.didBecomeKeyNotification, object: window)
+        foreground.remember()
         resize = state.$question.map(PanelState.resultHeight).removeDuplicates().sink { [weak window] height in
             guard let window else { return }
             var rect = window.frame
@@ -113,6 +134,8 @@ private final class FloatingPanel: NSPanel {
     }
 
     func applicationWillTerminate(_ notification: Notification) { state?.cancel() }
+
+    @objc private func rememberForeground(_ notification: Notification) { foreground.remember() }
 
     private func installMenu() {
         let main = NSMenu()

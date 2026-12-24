@@ -130,7 +130,9 @@ def test_withdrawn_fragment_cannot_act_or_revise(monkeypatch, revise):
             await emit("start", kind="text", text="look", continuous=True, execute=True)
             await peer.requests.get()
             if revise:
-                peer.complete(("computer_use", "one", {"code": "open()"}), ("computer_use", "two", {"code": "next()"}))
+                peer.complete(
+                    ("computer_use", "one", {"code": "launch()"}), ("computer_use", "two", {"code": "next()"})
+                )
                 await started.wait()
             else:
                 peer.complete(("finish_task", "done", {"status": "answered", "message": "ok"}))
@@ -149,7 +151,7 @@ def test_withdrawn_fragment_cannot_act_or_revise(monkeypatch, revise):
                 release.set()
                 await wait_output(peer, "two")
             await emit("cancel")
-            assert actions == (["open()", "next()"] if revise else [])
+            assert actions == (["launch()", "next()"] if revise else [])
             assert result["dispatched"] is False
             assert not any(event["event"] == "revision" for event in stream.metrics.timeline)
 

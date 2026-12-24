@@ -49,6 +49,7 @@ _VISION_REASONS = {
     "Window image size changed since the reference frame": "window_resized",
     "Window catalogue incomplete, cannot verify unique target": "incomplete_catalogue",
     "Expected exactly one window with the requested title": "window_not_unique",
+    "Native window identity is unavailable": "window_identity_unavailable",
 }
 _CAPTURE_STAGES = ("pin", "catalogue", "read", "encode", "capture", "fallback")
 _CAPTURE_CLASSES = (ComputerUseError, PermissionError, TimeoutError, OSError, RuntimeError, ValueError, TypeError)
@@ -56,6 +57,9 @@ _CAPTURE_REASONS = {
     *_VISION_REASONS.values(),
     "capture_failed",
     "no_foreground_window",
+    "panel_foreground",
+    "window_list_unavailable",
+    "foreground_changed",
     "timeout",
     "stale_target",
     "outside_window_scope",
@@ -246,7 +250,17 @@ def _record(error, metrics, args, *, outcome="error"):
     row = {"time": now.isoformat(timespec="milliseconds"), "id": key}
     if error is not None:
         row.update(stage=_stage(error), **_fields(error))
-    if outcome in {"completed", "answered", "blocked", "needs_input", "unverified", "cancelled", "error", "ended"}:
+    if outcome in {
+        "completed",
+        "answered",
+        "blocked",
+        "partial",
+        "needs_input",
+        "unverified",
+        "cancelled",
+        "error",
+        "ended",
+    }:
         row["outcome"] = outcome
     if metrics.failure_kind in FAILURE_KINDS:
         row["failure_kind"] = metrics.failure_kind

@@ -57,6 +57,9 @@ class RealtimeMetrics:
         self.vision_mode = "off"
         self.vision_state = "off"
         self.last_vision_error = None
+        self._initial_vision_error = None
+        self._recovery_pending = False
+        self._vision_recoveries = 0
         self.vision_app = ""
         self.on_vision = None
         self.tool_source_chars = 0
@@ -88,8 +91,14 @@ class RealtimeMetrics:
         if state != "sent" and (state, app) == (self.vision_state, self.vision_app):
             return
         self.vision_state, self.vision_app = state, app
+        recovered = state == "sent" and self._recovery_pending
+        if recovered:
+            self._recovery_pending = False
+            self._vision_recoveries += 1
         if self.on_vision:
             info = {}
+            if recovered:
+                info["recovered"] = True
             if state == "unavailable" and self.last_vision_error:
                 info["reason"] = self.last_vision_error
             elif state == "sent" and self._last_source == "fallback":
@@ -100,6 +109,9 @@ class RealtimeMetrics:
         failure = capture_failure(stage, error)
         self._capture_failures[failure] += 1
         self.last_vision_error = failure[2]
+        self._recovery_pending = True
+        if not self.frames and self._initial_vision_error is None:
+            self._initial_vision_error = failure[2]
 
     def frame_sent(self, captured_at: float | None = None, *, source="live"):
         self.frames += 1
@@ -146,6 +158,8 @@ class RealtimeMetrics:
             "requests_with_frame": self._requests_with_frame,
             "vision_requests": [row.copy() for row in self._vision_requests],
             "capture_failures_total": self._capture_failures.total(),
+            "initial_vision_error": self._initial_vision_error,
+            "vision_recoveries": self._vision_recoveries,
             "capture_failures": [
                 {"stage": stage, "exception": exception, "reason": reason, "count": count}
                 for (stage, exception, reason), count in self._capture_failures.most_common(16)
