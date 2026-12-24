@@ -2,6 +2,7 @@
 
 """Explicit character typing is one bounded request even on keyup-driven pages."""
 
+import asyncio
 
 import pytest
 from computer_use_browser.backends.cdp.driver import DirectDriver
@@ -18,8 +19,11 @@ PAGE = """
 """
 
 
-@pytest.mark.asyncio
-async def test_key_entry_only_on_the_same_empty_control_and_no_replay(monkeypatch):
+def test_key_entry_only_on_the_same_empty_control_and_no_replay(monkeypatch):
+    asyncio.run(_exercise(monkeypatch))
+
+
+async def _exercise(monkeypatch):
     pytest.importorskip("websockets", minversion="15")
     try:
         chrome_binary(None)

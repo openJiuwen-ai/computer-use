@@ -46,7 +46,8 @@ class Connection:
             endpoint = await asyncio.to_thread(_browser_url, endpoint)
             check_endpoint(endpoint, target_id)
         address = urlsplit(endpoint)
-        if address.scheme != "ws" or not address.path.startswith("/devtools/browser/") or address.port != original.port:
+        browser_path = address.path == "/devtools/browser" or address.path.startswith("/devtools/browser/")
+        if address.scheme != "ws" or not browser_path or address.port != original.port:
             raise ValueError("Expected a local Chrome browser WebSocket.")
         # Pin the transport to the original host and port, even on a redirect.
         socket = await connect(
@@ -55,7 +56,9 @@ class Connection:
             port=original.port,
             proxy=None,
             compression=None,
-            open_timeout=5,
+            # A fresh Chrome can publish its port before it serves the WebSocket.
+            # The caller's action deadline and cancellation still bound this single attempt.
+            open_timeout=45 if target_id else 20,
             close_timeout=0.5,
             max_size=32 << 20,
         )

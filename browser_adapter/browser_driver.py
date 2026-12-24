@@ -48,3 +48,11 @@ class BrowserDriver(Protocol):
     ) -> dict:
         """Revalidate a captured frame before dispatching the point."""
         ...
+
+
+class FileChooserDriver(BrowserDriver, Protocol):
+    """Optional headed capability, currently implemented by the direct Chromium driver."""
+
+    async def has_empty_file_controls(self, document_id: str) -> bool:
+        """Read only readiness, never the path, name or contents of a local file."""
+        ...

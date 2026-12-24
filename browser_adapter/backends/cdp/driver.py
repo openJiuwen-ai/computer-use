@@ -14,11 +14,27 @@ from ...chrome import ManagedChrome, check_endpoint
 from ...page import BoundPage, _target
 from ...protocols import Attempt, Rejected, check_document, check_url
 from ..base import ChromiumDriver
+from .borrowed import PageGrant, check_grant
 from .locator import interact
 from .transport import Connection, Session
 
 
 class _Tab(BoundPage):
+    grant: PageGrant | None = None
+
+    async def bind_grant(self, expected_document, expected_origin):
+        info = (await self.session.send("Target.getTargetInfo"))["targetInfo"]
+        self.grant = PageGrant.capture(info, await self.frame(), self.target_id, expected_document, expected_origin)
+        await self.frame()
+
+    async def frame(self):
+        if not self.grant:
+            return await super().frame()
+        info = (await self.session.send("Target.getTargetInfo"))["targetInfo"]
+        frame = await super().frame()
+        self.grant.verify(info, frame)
+        return frame
+
     @classmethod
     async def attach(cls, browser: Connection, target_id: str) -> _Tab:
         attached = await browser.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
@@ -83,9 +99,15 @@ class DirectDriver(ChromiumDriver):
         self._openers: dict[str, str] = {}
         self._context_id: str | None = None
 
-    async def start(self, *, headless: bool, executable=None, endpoint=None, target_id=None):
+    async def start(
+        self, *, headless: bool, executable=None, endpoint=None, target_id=None,
+        expected_document=None, expected_origin=None, show_on_launch=False,
+    ):
         if self._browser is not None:
             raise RuntimeError("Browser already started.")
+        if show_on_launch and (endpoint or headless):
+            raise ValueError("Only a new private headed Chrome can be shown on launch")
+        check_grant(endpoint, expected_document, expected_origin)
         if endpoint is not None:
             check_endpoint(endpoint, target_id)
         elif target_id is not None:
@@ -103,21 +125,28 @@ class DirectDriver(ChromiumDriver):
                 self._pid = None
             if self._managed and self._pid is not None and self._pid != self._managed.process.pid:
                 raise RuntimeError("Chrome process identity mismatch.")
-            pages = await self._pages()
             if target_id:
-                matches = [page for page in pages if page["targetId"] == target_id]
-            else:
-                matches = [page for page in pages if page["url"] == "about:blank"]
+                # This connection has no permission to discover unrelated tabs, even during bootstrap.
+                self._tab = await _Tab.attach(self._browser, target_id)
+                await self._tab.bind_grant(expected_document, expected_origin)
+                self._context_id = self._tab.grant.context
+                return
+            matches = [page for page in await self._pages() if page["url"] == "about:blank"]
             if len(matches) != 1:
                 raise RuntimeError("Cannot uniquely identify the requested Chrome page.")
             self._context_id = matches[0]["contextId"]
             self._tab = await _Tab.attach(self._browser, matches[0]["targetId"])
+            if show_on_launch:
+                # Focus once at creation, while it still owns exactly one blank page.
+                # Never refocus an existing session to satisfy a later guard.
+                await self._tab.session.send("Page.bringToFront")
         except BaseException:
             await self.close()
             raise
 
     async def close(self):
         self._tab = None
+        self._pid = None
         self._context_id = None
         self._openers.clear()
         browser, self._browser = self._browser, None
@@ -136,6 +165,60 @@ class DirectDriver(ChromiumDriver):
         if info["type"] != "page" or info.get("subtype"):
             return False
         return self._tab is None or info.get("browserContextId") == self._context_id
+
+    async def _guard(self, operation, *, preflight=True):
+        """Do not return text or pixels captured across a document change."""
+        tab = self._bound()
+        if not tab.grant:
+            return await operation()
+        if preflight:
+            await tab.frame()
+        try:
+            value = await operation()
+        except Rejected as exc:
+            if str(exc) == "no_dom":
+                # Only a miss on the granted page can authorize visual continuation.
+                await tab.frame()
+            raise
+        await tab.frame()
+        return value
+
+    async def _attempt(self, operation, timeout_ms, checkpoint):
+        # Keep verification inside the original deadline and retain any actual dispatch.
+        # _execute checks grants after rejecting forbidden methods locally. For a
+        # continuation, region.dispatch starts with a verified identity read.
+        async def guarded(attempt):
+            return await self._guard(lambda: operation(attempt), preflight=False)
+
+        return await super()._attempt(guarded, timeout_ms, checkpoint)
+
+    async def identity(self):
+        return await self._guard(super().identity)
+
+    async def viewport_png(self):
+        return await self._guard(super().viewport_png)
+
+    async def observe_region(self, name, original):
+        observe = super().observe_region
+        return await self._guard(lambda: observe(name, original))
+
+    async def has_empty_file_controls(self, document_id):
+        """Confirm a local picker is possible and empty without returning file metadata."""
+        tab = self._bound()
+        frame = await tab.frame()
+        check_document({"documentId": document_id}, frame["loaderId"])
+        world = await tab.session.send(
+            "Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": "computer-use-observation"}
+        )
+        result = await tab.session.send("Runtime.evaluate", {
+            "contextId": world["executionContextId"],
+            "expression": """(() => {
+                const fields = Array.from(document.querySelectorAll('input[type=file i]'));
+                return fields.some(el => !el.disabled) && fields.every(el => el.files?.length === 0);
+            })()""",
+            "returnByValue": True,
+        })
+        return (await tab.frame())["loaderId"] == document_id and result["result"].get("value") is True
 
     async def _pages(self):
         targets = (await self._browser.send("Target.getTargets"))["targetInfos"]
@@ -158,6 +241,9 @@ class DirectDriver(ChromiumDriver):
     async def _execute(self, action: dict, attempt: Attempt):
         tab = self._bound()
         kind = action["kind"]
+        if tab.grant:
+            tab.grant.allow(action)
+            await tab.frame()
         if kind == "switch":
             if not any(page["targetId"] == action["targetId"] for page in await self._pages()):
                 raise Rejected("target_not_found")
