@@ -28,6 +28,22 @@ def test_launch_before_diagnosing_not_instead_of_it():
         assert value in INSTRUCTIONS
 
 
+def test_installed_app_opens_by_start_menu_name():
+    """A notes task searched the Start menu because list_apps only showed running apps."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "list_apps() covers running apps only" in text
+    assert "computer.app(name).read()" in text
+    assert "Start menu name" in text
+
+
+def test_ended_window_and_repeated_tree_reads_use_current_evidence():
+    """An updated notes window ended, and product pages were re-read for text already captured."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "If the working window ended" in text
+    assert "read the replacement" in text
+    assert "Search that tree for the needed text before another full-window read" in text
+
+
 def test_never_leave_a_form_to_find_its_button():
     """A filled note was lost reaching for Publish: 25 actions for one button."""
     assert "Never leave a form you are filling" in INSTRUCTIONS
