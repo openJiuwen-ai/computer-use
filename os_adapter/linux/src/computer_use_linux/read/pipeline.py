@@ -62,14 +62,24 @@ class NativeQueryPipeline:
                     result = collect_captured_text(scope, self.session, self.text_page)
             else:
                 validate_element_scope(scope, ctx, self.directory)
-                result = (
-                    collect_nodes(scope, ctx, self.facts)
-                    if scope.kind == "nodes"
-                    else collect_relation(scope, ctx, self.facts)
-                )
+                result = self.collect_element(scope, ctx)
             register_observed_objects(scope, result)
             return encode_native_facts(result, ctx)
         except Failure as error:
             if error.code in ("cancelled", "deadline_exceeded"):
                 self.finish(scope.operation.token)
             raise
+
+    def collect_element(self, scope, ctx):
+        events = getattr(self.ax, "read_events", None)
+        if scope.kind == "readChange":
+            if events is None:
+                raise Failure("Read events unavailable.", "observation_unavailable")
+            return events.wait(scope, ctx, self.ax.pump)
+        if scope.kind != "nodes":
+            return collect_relation(scope, ctx, self.facts)
+        baseline = events.observe(scope.target["surface"]) if events is not None else None
+        result = collect_nodes(scope, ctx, self.facts)
+        if baseline is not None:
+            result["change_token"] = baseline
+        return result

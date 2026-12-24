@@ -30,6 +30,7 @@ from computer_use_linux.control.native_typed_text import NativeTypedText
 from computer_use_linux.control.pipeline import NativeInputPipeline
 from computer_use_linux.objects.keyboard_recipients import NativeKeyboardRecipients
 from computer_use_linux.objects.native_store import NativeStore
+from computer_use_linux.objects.read_events import ReadEvents
 from computer_use_linux.read.native_facts import FOLLOW_RELATIONS, NativeFacts
 from computer_use_linux.read.pipeline import NativeQueryPipeline
 from computer_use_linux.runtime.resource_scope.pipeline import NativeResourceScope
@@ -116,6 +117,10 @@ def query(value):
     elif kind == "surfaces":
         fields(value, ("kind", "application"))
         string(value["application"])
+    elif kind == "readChange":
+        fields(value, ("kind", "after", "timeoutMs"))
+        string(value["after"])
+        integer(value["timeoutMs"], 1, 400)
     elif kind == "nodes":
         fields(
             value,
@@ -210,6 +215,9 @@ class NativeExecution:
         self.capabilities = CAPABILITIES + (
             ["nativeCapture", "nativeCaptureKinds"] if getattr(backend.desktop, "can_capture", False) else []
         )
+        if hasattr(backend.ax, "read_events"):
+            backend.ax.read_events = ReadEvents(self.store.keys)
+            self.capabilities.append("nativeReadEvents")
         if getattr(backend.desktop, "session_type", None) == "x11":
             self.capabilities.append("nativeFocusIntentV1")
         if getattr(backend.desktop, "can_input", False):
