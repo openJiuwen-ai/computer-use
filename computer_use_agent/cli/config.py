@@ -149,6 +149,11 @@ def build(value, *, workspace):
     config = AgentConfig(
         allow_global_input=value.get("allow_global_input", True),
         input_mode=value.get("input_mode", "default"),
+        browser=value.get("browser", False),
+        browser_headless=value.get("browser_headless", False),
+        browser_executable=value.get("browser_executable"),
+        browser_backend=value.get("browser_backend", "playwright"),
+        browser_timeout_ms=value.get("browser_timeout_ms", 15000),
         check_desktop=value.get("check_desktop", False),
         continuous_observation=value.get("continuous_observation", False),
         pause_on_user_input=value.get("pause_on_user_input", False),
