@@ -82,18 +82,23 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
         assert stamp["token"] == "v1"
         return NS(reason="event", changed=True)
 
+    registered = []
     executor = NS(call=lambda fn: fn(), run=lambda fn: asyncio.run(fn()))
-    controller = NS(state=lambda app: NS(running=NS(application="test")), reader=NS(directory=NS(surfaces=surfaces)))
+    state = NS(running=None)
+    controller = NS(
+        _executor=executor,
+        register=lambda app, scope: registered.append(app),
+        state=lambda app: state,
+        reader=NS(directory=NS(surfaces=surfaces)),
+    )
 
     class FakeApp(ObservedApp):
-        def __init__(self):
-            self._executor = executor
-            self._controller = controller
-
         def read(self, **kwargs):
             return "tree"
 
-    app = FakeApp()
+    app = FakeApp(controller, {"selector": "test"}, _internal=True)
+    assert registered == [app]
+    state.running = NS(application="test")
     from contextlib import nullcontext
 
     monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=lambda name, app_class: app)))
@@ -105,7 +110,7 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
         stream = native_samples("test", stop, 0.01, **options)
         assert [next(stream)[3] for _ in range(3)] == ["initial", "baseline", "event"]
         assert waits == expected
-    monkeypatch.setattr(controller, "state", lambda app: NS(running=None))
+    state.running = None
     assert next(stream)[3] == "event"
     assert next(stream)[3] == "periodic"
 
