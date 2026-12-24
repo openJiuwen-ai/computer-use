@@ -134,7 +134,9 @@ def test_uncertain_cleanup_stops_native_input_but_dom_reads_continue(session):
     module.dispatch.side_effect = lose_receipt
     receipt = session.perform(resume(session.perform(CLICK)))
     assert receipt["status"] == "unknown" and receipt["attempts"][-1]["dispatch"] == "dispatched"
-    assert session.perform(resume(session.perform(CLICK)))["reason"] == "native_cleanup_uncertain"
+    # Do not start a second grounding cycle or offer even the DOM input.
+    assert session.perform(CLICK)["reason"] == "native_cleanup_uncertain"
+    session._adapter.perform.assert_awaited_once()
     module.dispatch.assert_awaited_once()
     session._adapter.perform.return_value = READ
     assert session.perform({"kind": "snapshot"})["value"] == "draft"

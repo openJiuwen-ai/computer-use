@@ -68,6 +68,10 @@ class ObservationProgress:
     def record(self, action, receipt):
         kind = action["kind"]
         attempts = receipt.get("attempts", [])
+        guarded = receipt.get("writesBlocked") is True
+        if guarded and receipt["status"] == "blocked" and not attempts:
+            # A rejected replay produced no change. Preserve prior observation evidence.
+            return receipt
         if (
             kind not in _OBSERVATIONS
             or receipt["status"] not in {"ok", "error"}
@@ -109,6 +113,7 @@ class ObservationProgress:
             "status": "blocked",
             "reason": "no_progress",
             "actionId": receipt.get("actionId"),
+            **({"writesBlocked": True, "uncertainActionId": receipt["uncertainActionId"]} if guarded else {}),
             "attempts": [
                 {"route": step["route"], "dispatch": "notDispatched"}
                 for step in attempts

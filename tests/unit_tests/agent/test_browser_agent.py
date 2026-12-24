@@ -230,3 +230,22 @@ def test_host_can_select_one_browser_backend():
         AgentConfig(browser_backend="cdp")
     with pytest.raises(ValueError):
         AgentConfig(browser=True, browser_backend="other")
+
+
+def test_chooser_card_follows_host_grant():
+    from computer_use_agent import McpConfig
+
+    config = AgentConfig(browser=True, browser_backend="cdp", browser_chooser_cancel=True)
+    assert "--browser-chooser-cancel" in config.mcp_config().args
+    custom = McpConfig(command="python", args=config.mcp_config().args)
+    for grant in (config, AgentConfig(browser=True, browser_backend="cdp", mcp=custom)):
+        card = ComputerUseToolkit(grant).tools[0].card
+        fields = card.input_params["properties"]
+        assert "checkFileChooser" in fields["kind"]["enum"] and "checkFileChooser" in card.description
+        assert fields["mode"]["enum"] == ["dom"]
+        assert "vision" not in fields["target"]["properties"]["by"]["enum"]
+    assert "checkFileChooser" not in INPUT_SCHEMA["properties"]["kind"]["enum"]
+    with pytest.raises(ValueError):
+        AgentConfig(browser=True, browser_headless=True, browser_backend="cdp", browser_chooser_cancel=True)
+    with pytest.raises(ValueError):
+        AgentConfig(browser=True, browser_chooser_cancel=True)
