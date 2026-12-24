@@ -102,7 +102,8 @@ def test_append_during_tool_waits_for_receipt_and_skips_stale_batch(monkeypatch)
     calls, events = [], []
     started, release, cleaned = (asyncio.Event() for _ in range(3))
 
-    async def tool(self, name, inputs):
+    async def tool(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
         calls.append(inputs["code"])
         started.set()
         try:
@@ -276,7 +277,8 @@ def test_append_requires_its_own_state_evidence(monkeypatch, timing):
     reports = asyncio.Queue()
     waiting, proceed = asyncio.Event(), asyncio.Event()
 
-    async def read(self, name, inputs):
+    async def read(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
         calls.append(inputs["code"])
         raw = {"content": [{"text": "已保存"}], "_meta": {"computer-use": {"readback": [[0, 0, 3]]}}}
         return SimpleNamespace(success=True, data={"content": "已保存", "mcp_result": raw}, error=None)
@@ -327,7 +329,8 @@ def test_manual_cancel_preempts_queued_speech_and_joins_in_flight_cleanup(monkey
     events, calls = [], []
     started, cleaned = asyncio.Event(), asyncio.Event()
 
-    async def tool(self, name, inputs):
+    async def tool(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
         calls.append(inputs["code"])
         started.set()
         try:

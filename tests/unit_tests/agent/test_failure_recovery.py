@@ -11,6 +11,7 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 
 from computer_use_agent import AgentConfig, create_agent
+from computer_use_agent.outcome import execution_facts
 from computer_use_agent.rails import ComputerUseRail
 
 from .conftest import answer, tool_call
@@ -19,15 +20,12 @@ _ADVISORY = "returned the same no-effect failure 3 times"
 
 
 def _failure(rail, *, target="Test window", code="input_unavailable"):
-    return rail._failure_advisory(
-        {"completion": "finished", "isError": True, "failure": {"code": code, "target": target, "effect": "none"}},
-    )
+    return _progress(rail, isError=True, failure={"code": code, "target": target, "effect": "none"})
 
 
 def _progress(rail, **progress):
-    return rail._failure_advisory(
-        {"completion": "finished", **progress},
-    )
+    facts = execution_facts({"execution_progress": {"completion": "finished", **progress}})
+    return rail._failure_advisory(facts)
 
 
 def test_no_input_progress_does_not_reset_failure_counts():
@@ -170,3 +168,26 @@ def test_unreceipted_input_resets_no_effect_counts_without_counting_preparation(
     note = _progress(rail, steps=[step], isError=True, failure=failure)
     assert (_ADVISORY in (note or "")) is not posted
     assert _failure(rail) is None
+
+
+def test_ordinary_rail_explains_an_sdk_binding_error_using_only_worker_diagnostics():
+    code = "app.windows()"
+    terminal = "AttributeError: 'App' object has no attribute 'windows'"
+    for trusted in (False, True):
+        metadata = {"terminalDiagnostic": terminal} if trusted else {}
+        progress = {"completion": "finished", "isError": True, "receipts": []}
+        data = {
+            "content": terminal,
+            "execution_progress": progress,
+            "mcp_result": {"_meta": {"computer-use": metadata}, "content": [{"type": "text", "text": terminal}]},
+        }
+        inputs = ToolCallInputs(
+            tool_name="computer_use",
+            tool_args={"code": code},
+            tool_result=ToolOutput(success=False, data=data),
+            tool_msg=ToolMessage(content=terminal, tool_call_id="read"),
+        )
+        rail = ComputerUseRail(None)
+        asyncio.run(rail.after_tool_call(AgentCallbackContext(agent=None, inputs=inputs)))
+        assert ("computer.list_windows(app_name=" in inputs.tool_msg.content) == trusted
+        assert "finish_task" not in inputs.tool_msg.content

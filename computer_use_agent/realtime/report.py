@@ -3,8 +3,6 @@
 
 from collections import deque
 
-from .recovery import diagnostic_kind
-
 _NATIVE = {
     "outside_window_scope": "目标不在指定窗口范围内。",
     "snapshot_expired": "定位目标时使用的画面已过期。",
@@ -126,18 +124,14 @@ class DesktopReport:
         self._number += 1
         self._publish("no_receipt", f"第 {self._number} 次工具调用已派发，尚未收到回执。")
 
-    def stopped(self, data):
-        if data.get("script_dispatched") is False:
+    def stopped(self, facts):
+        if facts.not_sent:
             self.skipped()
             return
-        self._record_receipts(data.get("execution_progress") or {})
+        self._record_receipts(facts.receipts)
         self._publish("user_stopped", f"第 {self._number} 次工具调用已停止。")
 
-    def _record_receipts(self, progress):
-        receipts = list(progress.get("receipts") or ())
-        failed = (progress.get("failure") or {}).get("receipt")
-        if failed:
-            receipts.append(failed)
+    def _record_receipts(self, receipts):
         for receipt in receipts:
             # Launch and later input can have different confirmation levels in the same script.
             scope = "launch" if receipt.get("intent") in ("launch", "reopen") else "input"
@@ -147,29 +141,25 @@ class DesktopReport:
             self._last_read = ""
         return bool(receipts)
 
-    def returned(self, code, result, uncertain, readback):
-        if result.data.get("script_dispatched") is False:
-            self.skipped()
-            return
-        progress = result.data.get("execution_progress") or {}
-        failure = progress.get("failure") or {}
-        receipt = self._record_receipts(progress)
+    def returned(self, facts, success, diagnosis, readback):
+        progress = facts.progress
+        failure = facts.failure
+        receipt = self._record_receipts(facts.receipts)
         if not receipt and readback:
             self._last_read = f"第 {self._number} 次调用已读取{_observation(readback)}。"
         prior = self._without_write
         self._without_write = None
-        if uncertain:
+        if facts.uncertain:
             kind = "partial" if failure.get("effect") == "partial" else "uncertain"
-        elif result.success and not progress.get("isError"):
+        elif success and not progress.get("isError"):
             self._failures.clear()
             self._publish()
             return
         else:
-            raw = result.data.get("mcp_result") or {}
             native = failure.get("code")
             fallback = native if native in _NATIVE else "tool_error"
-            kind = diagnostic_kind(code, progress, raw) or fallback
-            if not receipt and progress.get("receiptCount") == 0 and progress.get("completion") == "finished":
+            kind = diagnosis or fallback
+            if not receipt and progress.get("receiptCount") == 0 and facts.failed_without_input:
                 first = prior[0] if prior and prior[1] + 1 == self._number else self._number
                 self._without_write = first, self._number
         first = self._number

@@ -49,16 +49,17 @@ class WindowRecovery:
         self.reset()
         return None
 
-    def observe(self, code, progress):
+    def observe(self, code, facts):
+        progress = facts.progress
         changed, self._changed = self._changed, False
         if not progress or progress.get("completion") != "finished":
             self.reset()
             return None
-        failure = progress.get("failure") or {}
-        receipts = progress.get("receipts") or []
+        failure = facts.failure
+        receipts = facts.receipts
         digest = sha256(code.encode()).digest()
         if progress.get("isError"):
-            if failure.get("effect") != "none" or receipts or failure.get("receipt"):
+            if not facts.failed_without_input or not failure:
                 self.reset()
                 return None
             target, reason = failure.get("target"), failure.get("code")
@@ -68,7 +69,7 @@ class WindowRecovery:
             step = _Step("failed", digest, target, reason)
         elif len(receipts) == 1 and receipts[0].get("intent") == "click" and receipts[0].get("status") == "dispatched":
             step = _Step("click", digest, receipts[0].get("target"))
-        elif receipts:
+        elif receipts or facts.has_input or facts.uncertain:
             self.reset()
             return None
         else:

@@ -25,6 +25,14 @@ def _tool(name, toolkit):
     return next(tool for tool in toolkit.tools if tool.card.name == name)
 
 
+def _latest_tool_message(server):
+    for request in reversed(server.requests):
+        for message in request["messages"]:
+            if message["role"] == "tool":
+                return message
+    pytest.fail("No tool result in model requests")
+
+
 def test_route_task_tool_executes_registered_cli_path(tmp_path):
     toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)))
     toolkit.routing.registry.register(echo_path())
@@ -161,9 +169,7 @@ def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path, exit_c
     assert any("hello-route" in content for content in contents)
     assert attempts == [1]
     journal = next(data["result"] for kind, data in events if kind == "tool_result" and data["name"] == "route_task")
-    message = next(
-        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
-    )
+    message = _latest_tool_message(server)
     assert json.loads(message["content"]) == journal["route"]
     assert "diagnostics" not in message["content"] and "breakdown" not in message["content"]
     assert journal["success"] is True and journal["route"]["outcome"]["success"] is expected_success
@@ -221,9 +227,7 @@ def test_agent_refusal_is_reported_to_model(model_server, tmp_path):
     results = [data["result"] for kind, data in events if kind == "tool_result"]
     assert any(result["route"]["decision"] == "refuse" for result in results)
     assert all("gone" not in content for content in contents)  # destructive path never ran
-    message = next(
-        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
-    )
+    message = _latest_tool_message(server)
     assert json.loads(message["content"]) == results[0]["route"]
     assert results[0]["success"] is True and results[0]["route"]["outcome"]["success"] is None
 
@@ -257,9 +261,7 @@ def test_agent_routing_exception_preserves_unknown_effect_in_model_and_journal(m
 
     asyncio.run(run())
     journal = next(data["result"] for kind, data in events if kind == "tool_result" and data["name"] == "route_task")
-    message = next(
-        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
-    )
+    message = _latest_tool_message(server)
     assert json.loads(message["content"]) == journal["route"]
     assert journal["success"] is False and journal["error"] == "test routing exception"
     assert journal["route"]["routing_status"] == "error"
@@ -350,10 +352,16 @@ def test_metrics_write_failure_does_not_replace_action_or_cancellation(tmp_path,
         content=[TextContent(type="text", text="Action [dispatched]: #1 toggle.")],
         _meta={"computer-use": {"receipts": [receipt]}},
     )
-    call = toolkit.connection.call = AsyncMock(return_value=result)
+
+    async def send(name, inputs, *, before_dispatch):
+        assert before_dispatch()
+        if path == "cancelled":
+            raise asyncio.CancelledError
+        return result
+
+    call = toolkit.connection.call = AsyncMock(side_effect=send)
     route_id, kind = GUI_FALLBACK_ID, PathKind.GUI
     if path == "cancelled":
-        call.side_effect = asyncio.CancelledError()
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(toolkit.call("computer_use", {"code": "toggle"}))
     elif path == "routed":

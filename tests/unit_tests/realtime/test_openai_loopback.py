@@ -26,8 +26,9 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
     connections, calls, receipts, events = [], [], [], []
     streamed = asyncio.Event()
 
-    async def dispatch(self, name, inputs):
+    async def dispatch(self, name, inputs, *, before_dispatch):
         assert not self.config.allow_global_input and self.connection._turn.get() is not None
+        assert before_dispatch()
         calls.append((name, inputs))
         return SimpleNamespace(success=True, data={"content": "42"}, error=None)
 

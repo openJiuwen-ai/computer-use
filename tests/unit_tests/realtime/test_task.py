@@ -72,7 +72,11 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
     pytest.importorskip("openjiuwen")
     from computer_use_agent import ComputerUseToolkit
 
-    monkeypatch.setattr(ComputerUseToolkit, "call", session.call)
+    async def call(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
+        return await session.call(name, inputs)
+
+    monkeypatch.setattr(ComputerUseToolkit, "call", call)
     monkeypatch.setattr(ComputerUseToolkit, "system_prompt", "original")
 
     def connect(**options):

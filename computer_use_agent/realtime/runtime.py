@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import sqrt
 
+from ..outcome import execution_facts
 from .detail import INSPECT, detail_image
+from .executor import ToolReply
 from .session import FunctionCall, Response, StreamingSession, ToolSpec, read_response
 from .vision import Frame
 
@@ -605,24 +607,24 @@ class RealtimeRuntime:
         self.metrics.mark("dispatch", decision=self.pending[key].index, revision=self.revision)
         return True
 
-    async def result(self, call, output):
+    async def result(self, call, reply: ToolReply):
         key = call.call_id
-        data = json.loads(output)
-        data = data.get("result", data)
-        progress = (data.get("execution_progress") or {}) if call.name == "computer_use" else {}
+        output = reply.content
+        # Only local evidence can account for a write omitted by the compact provider payload.
+        facts = execution_facts(reply.local if call.name == "computer_use" else {})
+        progress = facts.progress
         sent = key in self.dispatched
         if sent:
             self.status("tool_finished")
-        receipts = progress.get("receipts", ())
         self.metrics.mark(
             "tool_returned",
             decision=self.pending[key].index,
-            dispatched=sent,
+            dispatched=sent and not facts.not_sent,
             completion=progress.get("completion"),
-            effect=(progress.get("failure") or {}).get("effect"),
-            receipts=len(receipts),
+            effect=facts.failure.get("effect"),
+            receipts=progress.get("receiptCount") or len(facts.receipts),
         )
-        if any(r.get("status") in ("dispatched", "verified") for r in receipts):
+        if sent and facts.has_input and not facts.not_sent:
             self.metrics.mark("input_receipt")
         # Preserve the actual result and attach only changes since this call's
         # decision. Model-derived text remains data, never session instructions.

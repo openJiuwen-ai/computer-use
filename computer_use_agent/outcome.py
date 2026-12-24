@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from computer_use.errors import confirmed_no_requested_input
@@ -167,22 +168,112 @@ def _mcp_marker(raw, progress, prior_dispatch):
     return ""
 
 
-def has_input_receipt(progress, metadata):
-    """A later failure cannot erase a successful action in the same script."""
-    # Final MCP receipts retain impact. Recovery summaries do not.
-    receipts = list(metadata.get("receipts", progress.get("receipts", ())))
-    if progress.get("dispatchCount") or progress.get("verifiedCount", 0) > len(receipts):
-        return True
-    failure = metadata.get("failure") or progress.get("failure") or {}
-    if failure.get("receipt"):
-        receipts.append({**failure["receipt"], "impact": failure.get("impact")})
-    return any(
-        isinstance(receipt, dict)
-        and (
-            receipt.get("status") == "dispatched"
-            or receipt.get("status") == "verified" and not confirmed_no_requested_input(receipt.get("impact"))
+@dataclass(frozen=True)
+class ExecutionFacts:
+    """Current script only. A successful Python return does not verify desktop input."""
+
+    progress: Mapping[str, Any]
+    failure: Mapping[str, Any]
+    receipts: tuple[dict, ...]
+    has_input: bool
+    unconfirmed: bool
+    not_sent: bool
+
+    @property
+    def failed_with_possible_input(self):
+        """Preparation effects can coexist with a confirmed input refusal."""
+        if self.progress.get("completion") == "unknown":
+            return True
+        effect = self.failure.get("effect")
+        refusal = self.failure.get("inputRefusal")
+        return effect == "partial" or (effect == "possible" and not _refusal_marker(refusal, False))
+
+    @property
+    def uncertain(self):
+        return self.failed_with_possible_input or self.unconfirmed
+
+    @property
+    def effect(self):
+        """The host session records risk of an effect, never business success."""
+        if self.not_sent:
+            return "none"
+        if self.failure.get("effect") == "possible":
+            return "possible"
+        if self.uncertain or self.has_input or self.receipts:
+            return "possible"
+        if self.failure.get("effect") == "none":
+            return "none"
+        if not self.failure and self.progress.get("completion") == "finished" and self.progress.get("receipts") == []:
+            return "none"
+        return "unknown"
+
+    @property
+    def failed_without_input(self):
+        """Only completed failures with no possible write are retry candidates."""
+        return (
+            not self.not_sent
+            and self.progress.get("completion") == "finished"
+            and self.progress.get("isError") is True
+            and not self.has_input
+            and not self.uncertain
+            and (not self.failure or self.failure.get("effect") == "none")
         )
-        for receipt in receipts
+
+
+def _execution_receipts(progress, metadata, failure):
+    # Prefer complete receipts (including preparation impact) over recovery summaries.
+    receipts = _receipts(metadata) or _receipts(progress)
+    failed = failure.get("receipt")
+    if isinstance(failed, dict) and failed:
+        # Cleanup can report the last action again. Merge only that copy,
+        # never collapse distinct actions with identical targets or status.
+        impact = failure.get("impact") or failed.get("impact")
+        if receipts and all(receipts[-1].get(k) == v for k, v in failed.items()):
+            if impact and not receipts[-1].get("impact"):
+                receipts = (*receipts[:-1], {**receipts[-1], "impact": impact})
+        else:
+            receipts = (*receipts, {**failed, "impact": impact})
+    return receipts
+
+
+def _has_input(progress, receipts):
+    verified = sum(item.get("status") == "verified" for item in receipts)
+    if progress.get("dispatchCount") or progress.get("verifiedCount", 0) > verified:
+        return True
+    return any(
+        item.get("status") == "dispatched"
+        or item.get("status") == "verified"
+        and not confirmed_no_requested_input(item.get("impact"))
+        for item in receipts
+    )
+
+
+def script_not_dispatched(metadata, progress):
+    """MCP may receive a request and fail before starting the worker script."""
+    return metadata.get("scriptDispatched") is False or progress.get("completion") == "not_started"
+
+
+def execution_facts(data):
+    """Resolve SDK metadata, compact progress and native posts without interpreting model-visible text."""
+    raw = data.get("mcp_result") or {}
+    metadata = (raw.get("_meta") or {}).get("computer-use") or {}
+    progress = data.get("execution_progress") or metadata.get("progress") or {}
+    failure = {**(progress.get("failure") or {}), **(metadata.get("failure") or {})}
+    receipts = _execution_receipts(progress, metadata, failure)
+    # A count can outlive the bounded receipt tail. A missing status is
+    # not proof of a write, but neither is it permission to replay it.
+    unconfirmed = (
+        bool(unconfirmed_posts(progress))
+        or progress.get("receiptCount", 0) > len(receipts)
+        or any(item.get("status") in ("uncertain", "unknown") for item in receipts)
+    )
+    return ExecutionFacts(
+        progress,
+        failure,
+        receipts,
+        _has_input(progress, receipts),
+        unconfirmed,
+        data.get("script_dispatched") is False or script_not_dispatched(metadata, progress),
     )
 
 

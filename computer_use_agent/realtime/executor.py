@@ -7,18 +7,19 @@ import base64
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from computer_use.protocol.primitives import nonempty, trim
 from computer_use.protocol.schema import obj, string
-from computer_use_mcp.progress import unconfirmed_posts
 
 from ..compact import compact_observation
-from ..outcome import user_stopped
+from ..diagnosis import diagnose
+from ..outcome import execution_facts, user_stopped
 from .context import delivered_readback, excerpt
 from .observation import ObservationBudget
-from .recovery import FailureRecovery
 from .report import DesktopReport
+from .script_policy import RealtimeScriptPolicy
 from .session import FunctionCall, ToolSpec
 
 if TYPE_CHECKING:
@@ -89,6 +90,35 @@ def _readback(data):
             yield text
 
 
+@dataclass(frozen=True)
+class ToolReply:
+    """Two deliveries for one call. Only the compact JSON string goes to the provider."""
+
+    success: bool
+    content: str
+    local: dict
+
+    @classmethod
+    def skipped(cls, content, progress=None):
+        local = {"script_dispatched": False}
+        if progress:
+            local["execution_progress"] = progress
+        return cls(False, content, local)
+
+    @classmethod
+    def returned(cls, result, content):
+        data = result.data
+        local = {k: data[k] for k in ("execution_progress", "script_dispatched") if k in data}
+        raw = data.get("mcp_result") or {}
+        meta = (raw.get("_meta") or {}).get("computer-use") or {}
+        if "execution_progress" not in local and meta.get("progress"):
+            local["execution_progress"] = meta["progress"]
+        retained = {key: meta[key] for key in ("receipts", "failure") if key in meta}
+        if retained:
+            local["mcp_result"] = {"_meta": {"computer-use": retained}}
+        return cls(result.success, content, local)
+
+
 class DesktopExecutor:
     """One per realtime session. The caller owns the toolkit and its activity scope."""
 
@@ -129,7 +159,7 @@ class DesktopExecutor:
         self.can_check_frame = False
         self._pending_effects = set()
         self._early_effects = set()
-        self.recovery = FailureRecovery()
+        self.recovery = RealtimeScriptPolicy()
 
     @property
     def dispatched(self):
@@ -140,7 +170,7 @@ class DesktopExecutor:
         # needed tools. Keep dispatch IDs and possible effects for replay checks.
         self._calls = 0
         self._early_effects.clear()
-        self.recovery = FailureRecovery()
+        self.recovery = RealtimeScriptPolicy()
         self.report.clear()
 
     def new_goal(self, *, extend=False):
@@ -150,7 +180,7 @@ class DesktopExecutor:
             self._goal_hint = ""
         self.readback = ()
         self.can_check_frame = False
-        self.recovery = FailureRecovery()
+        self.recovery = RealtimeScriptPolicy()
         self.report.clear()
 
     def would_replay(self, call):
@@ -161,26 +191,20 @@ class DesktopExecutor:
             and (code.strip() in self._pending_effects or code.strip() in self._early_effects)
         )
 
-    def _record(self, name, inputs, result, *, early, content):
-        progress = result.data.get("execution_progress") or {}
+    def _record(self, name, inputs, result, facts, *, early, content):
         self.readback = ()
         self.can_check_frame = False
         self.uncertain = False
         if name != "computer_use":
             return
-        # A script can catch an SDK exception and finish after native input was posted.
-        self.uncertain = (
-            progress.get("completion") == "unknown"
-            or (progress.get("failure") or {}).get("effect") in ("possible", "partial")
-            or bool(unconfirmed_posts(progress))
-        )
-        if self.uncertain or progress.get("receipts"):
+        self.uncertain = facts.uncertain
+        if self.uncertain or facts.has_input:
             self._pending_effects.add(inputs["code"].strip())
             # A write followed by a read in one script is still a write. A later
             # sentence boundary must not turn the same script into a fresh action.
             if early:
                 self._early_effects.add(inputs["code"].strip())
-        if result.success and not self.uncertain and not progress.get("isError"):
+        if result.success and not self.uncertain and not facts.progress.get("isError"):
             self.can_check_frame = True
             self.readback = tuple(_readback(result.data))
             if content != result.data["content"]:
@@ -188,7 +212,7 @@ class DesktopExecutor:
             if self.readback:
                 self._pending_effects.clear()
 
-    async def execute(self, call: FunctionCall, *, before_dispatch=None, early=False, focus="") -> str:
+    async def execute(self, call: FunctionCall, *, before_dispatch=None, early=False, focus="") -> ToolReply:
         nonempty(call.call_id, "call_id")
         if call.call_id in self._seen:
             raise ValueError("duplicate desktop tool call ID")
@@ -210,7 +234,7 @@ class DesktopExecutor:
             refusal = self.recovery.refusal(call)
             if refusal:
                 self.report.rejected(self.recovery.refusal_kind(call), 0)
-                return json.dumps({"success": False, "dispatched": False, "error": refusal})
+                return ToolReply.skipped(json.dumps({"success": False, "dispatched": False, "error": refusal}))
             if self._check_target is not None and await self._check_target() is False:
                 raise RuntimeError("Realtime desktop target changed")
 
@@ -223,17 +247,15 @@ class DesktopExecutor:
                 self.report.dispatched()
                 return True
 
-            if before_dispatch is None:
-                record_dispatch()
-                result = await self._toolkit.call(call.name, inputs)
-            else:
-                result = await self._toolkit.call(call.name, inputs, before_dispatch=record_dispatch)
+            result = await self._toolkit.call(call.name, inputs, before_dispatch=record_dispatch)
+            facts = execution_facts(result.data)
             if user_stopped(result.data):
-                self.report.stopped(result.data)
+                self.report.stopped(facts)
                 raise UserStopped
-            if before_dispatch is not None and result.data.get("script_dispatched") is False:
+            if facts.not_sent:
                 self.report.skipped()
-                return json.dumps({"success": False, "dispatched": False, "error": result.data["content"]})
+                refusal = {"success": False, "dispatched": False, "error": result.data["content"]}
+                return ToolReply.skipped(json.dumps(refusal), facts.progress)
             call_number = self._calls
             image_count = len(result.data.get("multimodal", ()))
             source = _tool_text(result.data["content"], image_count)
@@ -249,9 +271,11 @@ class DesktopExecutor:
                 covered=covered,
             )
             content = excerpt(source, hint, budget=budget, window_title=self._window_title)
-            self._record(call.name, inputs, result, early=early, content=content)
-            self.report.returned(inputs.get("code", ""), result, self.uncertain, self.readback)
-            advice = self.recovery.observe(inputs.get("code"), result, self.uncertain)
+            self._record(call.name, inputs, result, facts, early=early, content=content)
+            code = inputs.get("code", "")
+            diagnosis = diagnose(code, facts, result.data.get("mcp_result") or {})
+            self.report.returned(facts, result.success, diagnosis.kind, self.readback)
+            advice = self.recovery.observe(code, diagnosis)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
         payload = {"success": result.success, "content": content}
@@ -269,4 +293,4 @@ class DesktopExecutor:
         output = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if self._metrics is not None:
             self._metrics.tool_context(source, content, output)
-        return output
+        return ToolReply.returned(result, output)

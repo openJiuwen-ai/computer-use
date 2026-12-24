@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from desktop_fixture import desktop_call
 
 from computer_use_agent.realtime.executor import DesktopExecutor
 from computer_use_agent.realtime.metrics import RealtimeMetrics
@@ -16,7 +17,7 @@ from computer_use_agent.realtime.task import DesktopTask
 
 def _tool(*results, **kwargs):
     tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
-    toolkit = SimpleNamespace(tools=[tool], call=AsyncMock(side_effect=results))
+    toolkit = SimpleNamespace(tools=[tool], call=desktop_call(*results))
     metrics = RealtimeMetrics()
     return DesktopExecutor(toolkit, metrics=metrics, goal_hint="PRIVATE GOAL", **kwargs), metrics
 
@@ -43,7 +44,7 @@ def test_two_lookup_errors_and_their_retries_explain_all_four_calls_without_echo
     for i in range(4):
         code = "computer.list_apps()" + (".apps[0]" if i < 2 else "[0].windows()")
         output = asyncio.run(executor.execute(_call(str(i), code)))
-        assert "failure_detail" not in json.loads(output)
+        assert "failure_detail" not in json.loads(output.content)
     report = metrics.failure_detail
     assert "第 1–2 次" in report and "应用列表" in report
     assert "第 3–4 次" in report and "窗口" in report
@@ -257,3 +258,14 @@ def test_undispatched_desktop_lookup_cannot_be_reported_as_a_conversational_answ
     assert not executor.dispatched
     assert not task._finish({"status": "answered", "message": "No matching rows"}, False)
     assert task._finish({"status": "blocked", "message": "Cannot read the window"}, False)
+
+
+def test_worker_startup_failure_is_a_sent_request_but_an_unstarted_script():
+    executor, metrics = _tool(_result("Startup failed.", completion="not_started"))
+    reply = asyncio.run(executor.execute(_call("start")))
+    assert executor.dispatched and not reply.success
+    assert reply.local["script_dispatched"] is False
+    assert reply.local["execution_progress"]["completion"] == "not_started"
+    payload = json.loads(reply.content)
+    assert payload["dispatched"] is False and payload["error"]
+    assert metrics.failure_kind == "not_sent" and "未派发" in metrics.failure_detail

@@ -109,10 +109,11 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, sessions, capsys, type
     monkeypatch.setattr(Session, "push_frame", AsyncMock())
     from computer_use_agent import ComputerUseToolkit
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, before_dispatch):
         assert not self.config.allow_global_input
         assert self.connection._turn.get() is not None
         source.check_target.assert_awaited_once_with(initial)
+        assert before_dispatch()
         return SimpleNamespace(data={"content": "done"}, success=True, error=None)
 
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
@@ -257,9 +258,14 @@ def test_panel_cancellation_while_uploading_releases_the_audio_source(monkeypatc
 def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, sessions, capsys):
     pytest.importorskip("openjiuwen")
     events = []
-    call = AsyncMock(return_value=SimpleNamespace(data={"content": "done"}, success=True, error=None))
+    dispatches = []
 
     from computer_use_agent import ComputerUseToolkit
+
+    async def call(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
+        dispatches.append(name)
+        return SimpleNamespace(data={"content": "done"}, success=True, error=None)
 
     async def response(session):
         if not session.continued:
@@ -277,5 +283,5 @@ def test_panel_text_reports_each_dispatch_and_streams_only_deltas(monkeypatch, s
     answer = asyncio.run(realtime.run_turn(args, metrics, on_text=events.append, on_status=events.append))
     assert answer == "Which item?" and metrics.outcome == "needs_input"
     assert events == ["ready", "thinking", "responding", "checking", "executing", "executing", "responding", "done"]
-    assert call.await_count == len(metrics.actions) == 2
+    assert len(dispatches) == len(metrics.actions) == 2
     assert not capsys.readouterr().out

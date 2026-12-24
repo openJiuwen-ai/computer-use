@@ -24,8 +24,9 @@ def test_execution_uses_one_agent_and_checks_the_readback(monkeypatch):
         async for item in original(self, *args, **kwargs):
             yield item
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, before_dispatch):
         assert not self.config.allow_global_input
+        assert before_dispatch()
         events.append((name, inputs["code"]))
         content = "Value: confirmed"
         raw = {
@@ -78,7 +79,8 @@ def test_cancel_never_dispatches_a_late_call(monkeypatch, cancel_during_tool):
     entered = asyncio.Event()
     stopped = asyncio.Event()
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, before_dispatch):
+        assert before_dispatch()
         calls.append(inputs["code"])
         entered.set()
         await asyncio.Event().wait()

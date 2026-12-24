@@ -5,9 +5,9 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
+from desktop_fixture import desktop_call
 
 from computer_use_agent.realtime.executor import DesktopExecutor
 from computer_use_agent.realtime.session import FunctionCall
@@ -22,10 +22,10 @@ def run_with_progress(**progress):
         "mcp_result": {"content": [{"text": state}], "_meta": {"computer-use": {"readback": [[0, 0, len(state)]]}}},
     }
     tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
-    invoke = AsyncMock(return_value=SimpleNamespace(success=True, data=data, error=None))
+    invoke = desktop_call(return_value=SimpleNamespace(success=True, data=data, error=None))
     executor = DesktopExecutor(SimpleNamespace(tools=[tool], call=invoke))
     action = FunctionCall("first", "computer_use", {"code": "submit()"})
-    result = json.loads(asyncio.run(executor.execute(action, early=True)))
+    result = json.loads(asyncio.run(executor.execute(action, early=True)).content)
     assert result["success"] and result["execution_progress"] == data["execution_progress"]
     return executor, FunctionCall("second", "computer_use", action.arguments)
 

@@ -11,6 +11,8 @@ from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.single_agent.rail.base import AgentRail
 
+from .dispatch import ToolDispatch
+from .outcome import execution_facts
 from .realtime_context import Receipt, ReferenceMarker, Session, now_ms
 
 
@@ -24,19 +26,7 @@ def _effect(result: ToolOutput) -> str:
     if "route" in data:
         outcome = _mapping(_mapping(data["route"]).get("outcome"))
         return "none" if outcome.get("dispatched") is False else "possible"
-    meta = _mapping(_mapping(data.get("mcp_result")).get("_meta"))
-    metadata = _mapping(meta.get("computer-use"))
-    progress = _mapping(data.get("execution_progress") or metadata.get("progress"))
-    failure = _mapping(metadata.get("failure") or progress.get("failure"))
-    if metadata.get("receipts") or progress.get("receipts") or failure.get("receipt"):
-        return "possible"
-    if failure.get("effect") in ("possible", "partial"):
-        return "possible"
-    if failure.get("effect") == "none" or progress.get("completion") == "not_started":
-        return "none"
-    if not failure and progress.get("completion") == "finished" and progress.get("receipts") == []:
-        return "none"
-    return "unknown"
+    return execution_facts(data).effect
 
 
 class RealtimeAdapter(AgentRail):
@@ -124,34 +114,22 @@ class RealtimeAdapter(AgentRail):
         if self._basis is not None and not self.session.is_current(self._basis):
             self._interrupt(ctx)
 
-    async def call(self, execute, name, inputs):
+    def dispatch(self, before_dispatch):
         call_id = f"{self._request_id}:{self._tool_id or uuid4().hex}"
         self._tool_id = ""
         basis = self._basis
         requested = self._record(call_id, "requested", "unknown")
-        if not requested.accepted or basis is None or not self.session.is_current(basis):
-            self._record(call_id, "blocked", "none")
-            reason = requested.reason or "superseded"
-            error = f"Tool was not dispatched ({reason})."
-            return ToolOutput(success=False, data={"content": error, "script_dispatched": False}, error=error)
 
-        dispatched = False
+        def check():
+            if requested.accepted and basis is not None and self.session.is_current(basis):
+                return ""
+            return f"Tool was not dispatched ({requested.reason or 'superseded'})."
 
-        def before_dispatch():
-            nonlocal dispatched
-            dispatched = self.session.is_current(basis)
-            return dispatched
+        def finish(stage, sent, result):
+            if stage == "blocked" or not sent:
+                effect = "none"
+            else:
+                effect = _effect(result) if result is not None else "possible"
+            self._record(call_id, stage, effect)
 
-        try:
-            result = await execute(name, inputs, before_dispatch=before_dispatch)
-        except asyncio.CancelledError:
-            self._record(call_id, "cancelled", "possible" if dispatched else "none")
-            raise
-        except Exception:
-            self._record(call_id, "failed", "possible" if dispatched else "none")
-            raise
-        if not dispatched:
-            self._record(call_id, "blocked", "none")
-        else:
-            self._record(call_id, "returned" if result.success else "failed", _effect(result))
-        return result
+        return ToolDispatch(before_dispatch, host_check=check, on_finish=finish)

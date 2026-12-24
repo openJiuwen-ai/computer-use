@@ -9,6 +9,7 @@ import pytest
 from test_incremental import PCM, Peer, speak, stream_fixture, wait_output
 
 from computer_use_agent.cli import realtime_ui
+from computer_use_agent.realtime.executor import ToolReply
 
 
 async def follow_up(emit):
@@ -52,7 +53,7 @@ def test_aborted_speech_restores_only_uncommitted_window_pixels(monkeypatch, cha
                 await peer.requests.get()
                 peer.complete(("update_intent", "wait", {"decision": "WAIT"}))
                 await wait_output(peer, "wait")
-                await runtime.result(call, "{}")
+                await runtime.result(call, ToolReply(True, "{}", {}))
                 await peer.requests.get()
 
         sequence = [item["type"] for item in peer.outgoing]
@@ -89,7 +90,7 @@ def test_receipt_during_speech_does_not_shadow_media_or_repeat_pcm(monkeypatch):
                 assert runtime.before_dispatch("tool")
                 await runtime.commands.put(("start", True))
                 await runtime.commands.put(("audio", b64decode(PCM)))
-                await runtime.result(call, '{"result":{"success":true}}')
+                await runtime.result(call, ToolReply(True, '{"result":{"success":true}}', {}))
                 await peer.requests.get()
                 await wait_output(peer, "tool")
                 sequence = [item["type"] for item in peer.outgoing]

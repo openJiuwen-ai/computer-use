@@ -18,7 +18,7 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from ..agent import create_agent
 from ..config import AgentConfig, RoutingConfig
 from ..connection import interruption
-from .executor import DesktopExecutor
+from .executor import DesktopExecutor, ToolReply
 from .runtime import SKIPPED, RealtimeRuntime
 from .session import read_response
 from .task import DesktopTask
@@ -259,32 +259,32 @@ class RealtimeTurn:
                 self.skipped = _SKIPPED
             elif self.results:
                 self.skipped = self.skipped or self.task.pending_batch(call)
-            output = self.skipped
-            if self.runtime:
-                if not self.runtime.allowed(call.call_id):
-                    output = SKIPPED
-                if output is not None:
-                    self.executor.report.skipped()
-                else:
-                    if self.vision:
-                        self.vision.final_observed = False
-                    output = await self.executor.execute(
-                        call,
-                        before_dispatch=lambda: self.runtime.before_dispatch(call.call_id),
-                        early=self.runtime.pending[call.call_id].partial,
-                        focus=self.runtime.focus,
-                    )
-                await self.runtime.result(call, output)
-            elif output is None:
+            skip = self.skipped
+            if self.runtime and not self.runtime.allowed(call.call_id):
+                skip = SKIPPED
+            if skip is not None:
+                self.executor.report.skipped()
+                reply = ToolReply.skipped(skip)
+            elif self.runtime:
+                if self.vision:
+                    self.vision.final_observed = False
+                reply = await self.executor.execute(
+                    call,
+                    before_dispatch=lambda: self.runtime.before_dispatch(call.call_id),
+                    early=self.runtime.pending[call.call_id].partial,
+                    focus=self.runtime.focus,
+                )
+            else:
                 async with self.vision.during_action() if self.vision else nullcontext():
                     try:
-                        output = await self.executor.execute(call)
+                        reply = await self.executor.execute(call)
                     except _Superseded:
-                        self.skipped = output = _SKIPPED
-            else:
-                self.executor.report.skipped()
-            self.results[call.call_id] = output
-            return ToolOutput(success=json.loads(output).get("success", False), data={"content": output})
+                        self.skipped = _SKIPPED
+                        reply = ToolReply.skipped(_SKIPPED)
+            if self.runtime:
+                await self.runtime.result(call, reply)
+            self.results[call.call_id] = reply.content
+            return ToolOutput(success=reply.success, data={"content": reply.content, **reply.local})
         except (Exception, asyncio.CancelledError) as error:
             self.failure = error
             raise
