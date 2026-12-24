@@ -3,14 +3,15 @@
 """No model, desktop, audio capture or network. Exercise the real panel/task loop."""
 
 import asyncio
-import json
+from base64 import b64encode
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from computer_use_agent.cli import realtime_ui
-from computer_use_agent.realtime import FunctionCall, Response
+from computer_use_agent.realtime import FunctionCall
+from computer_use_agent.realtime.dashscope_realtime import SILENT_CHUNK
 
 
 def desktop(key, code):
@@ -29,62 +30,35 @@ def result(text, *, read=True, success=True, **progress):
     return SimpleNamespace(success=success, data=data, error=None)
 
 
-class Script:
-    def __init__(self, replies):
-        self.replies = iter(replies)
-        self.sent = []
-        self.checks = []
-        self.audio = []
-        self.commits = 0
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_exc):
-        self.closed = True
-
-    async def push_audio(self, chunk):
-        self.audio.append(chunk)
-
-    async def commit(self):
-        self.commits += 1
-
-    async def response(self):
-        reply = next(self.replies)
-        if isinstance(reply, str):
-            yield reply
-            yield Response()
-        else:
-            yield Response(reply)
-
-    async def submit_results(self, results):
-        self.sent.append(results)
-
-    async def reprompt(self, instruction):
-        self.checks.append(instruction)
-
-
 def simulate(monkeypatch, replies, outputs, *, voice=False):
-    session = Script(replies)
-    events = []
-    session.call = AsyncMock(side_effect=outputs)
-
     pytest.importorskip("openjiuwen")
+    from test_incremental import Peer
+
     from computer_use_agent import ComputerUseToolkit
+
+    peer = Peer(monkeypatch)
+    send = peer.send
+    responses = iter(replies)
+    session = SimpleNamespace(call=AsyncMock(side_effect=outputs), events=[])
 
     async def call(self, name, inputs, *, before_dispatch):
         assert before_dispatch()
         return await session.call(name, inputs)
 
-    monkeypatch.setattr(ComputerUseToolkit, "call", call)
-    monkeypatch.setattr(ComputerUseToolkit, "system_prompt", "original")
-
-    def connect(**options):
-        session.options = options
-        return session
+    async def respond(data):
+        await send(data)
+        if peer.requests.empty():
+            return
+        peer.requests.get_nowait()
+        reply = next(responses)
+        if isinstance(reply, str):
+            peer.reply("response.text.delta", delta=reply)
+            peer.complete()
+        else:
+            peer.complete(*[(item.name, item.call_id, item.arguments) for item in reply])
 
     async def run():
-        bridge = realtime_ui.Stream(events.append)
+        bridge = realtime_ui.Stream(session.events.append)
         await bridge.receive(
             {
                 "action": "start",
@@ -97,13 +71,17 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
         if voice:
             await bridge.receive({"action": "audio", "id": "test", "pcm": "YWI="})
             await bridge.receive({"action": "finish", "id": "test"})
-        await bridge.job
+        async with asyncio.timeout(10):
+            await bridge.job
 
-    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", connect)
+    monkeypatch.setattr(ComputerUseToolkit, "call", call)
+    monkeypatch.setattr(peer, "send", respond)
     asyncio.run(run())
-    assert session.closed
-    session.events = events
-    return session, events[-1]
+    assert peer.closed and peer.connect.await_count == 1
+    session.sent = peer.outputs()
+    session.outgoing = peer.outgoing
+    session.checks = [event for event in session.events if event["type"] == "checking"]
+    return session, session.events[-1]
 
 
 @pytest.mark.parametrize("voice", [True, False])
@@ -122,13 +100,15 @@ def test_narration_after_listing_is_not_completion(monkeypatch, voice):
     assert session.call.await_count == 2
     assert final["type"] == "done" and final["outcome"] == "needs_input"
     assert final["text"].endswith("？") and final["corrections"] == 1
-    assert [event["type"] for event in session.events].count("checking") == 1
-    assert [list(group) for group in session.sent] == [["a"], ["b"]]
-    assert session.commits == 1 and len(session.checks) == 1
-    assert session.audio == ([b"ab"] if voice else [])
-    assert session.options["text"] == (None if voice else "打开应用并预订会议")
-    assert "finish_task" in {t.name for t in session.options["tools"]}
-    assert "original" in session.options["instructions"]
+    assert list(session.sent) == ["a", "b", "final"]
+    assert len(session.checks) == 1
+    assert sum(event["type"] == "input_audio_buffer.commit" for event in session.outgoing) == 1
+    pcm = [event["audio"] for event in session.outgoing if event["type"] == "input_audio_buffer.append"]
+    assert pcm == ["YWI=" if voice else b64encode(SILENT_CHUNK).decode()]
+    options = next(event["session"] for event in session.outgoing if event["type"] == "session.update")
+    assert ("打开应用并预订会议" in options["instructions"]) is not voice
+    assert "finish_task" in {t["function"]["name"] for t in options["tools"]}
+    assert "computer.list_apps()" in options["instructions"]
 
 
 def test_check_requires_actual_new_readback_after_action(monkeypatch):
@@ -145,7 +125,7 @@ def test_check_requires_actual_new_readback_after_action(monkeypatch):
     )
     assert final["type"] == "done" and final["outcome"] == "completed"
     assert final["calls"] == 3 and final["corrections"] == 1
-    assert "wrong" in session.sent[2]
+    assert list(session.sent) == ["a", "b", "wrong", "c", "final"]
     assert session.call.await_count == 3
 
 
@@ -160,7 +140,8 @@ def test_unverified_after_bounded_checks(monkeypatch):
 def test_request_for_details_or_plain_answer_does_not_trigger_action(monkeypatch, status):
     session, final = simulate(monkeypatch, [(finish(status, "请先补充信息。"),)], [])
     assert final["type"] == "done" and final["outcome"] == status
-    assert not session.checks and not session.sent and final["calls"] == 0
+    assert not session.checks and final["calls"] == 0
+    assert session.sent == {"final": {"success": True, "status": status}}
 
 
 def test_action_with_another_id_is_not_replayed_after_uncertain_write(monkeypatch):
@@ -177,7 +158,7 @@ def test_action_with_another_id_is_not_replayed_after_uncertain_write(monkeypatc
     )
     assert final["outcome"] == "completed"
     assert [c.args[1]["code"] for c in session.call.await_args_list] == ["save()", "read_after()"]
-    assert not json.loads(session.sent[1]["b"])["success"]
+    assert not session.sent["b"]["success"]
 
 
 def test_user_stop_ends_batch_without_correction(monkeypatch):
@@ -202,7 +183,7 @@ def test_fabricated_evidence_and_unshared_frame_cannot_complete(monkeypatch, evi
         [result("未打开")],
     )
     assert final["outcome"] == "blocked" and final["corrections"] == 1
-    assert not json.loads(session.sent[-1]["final"])["dispatched"]
+    assert not session.sent["final"]["dispatched"]
 
 
 def test_rejected_mixed_batch_runs_no_side_effects(monkeypatch):
@@ -214,7 +195,8 @@ def test_rejected_mixed_batch_runs_no_side_effects(monkeypatch):
         ],
         [],
     )
-    assert not session.call.await_count and set(session.sent[0]) == {"a", "final"}
+    assert not session.call.await_count and list(session.sent) == ["a", "final", "b"]
+    assert all(not session.sent[key]["dispatched"] for key in ("a", "final"))
     assert final["outcome"] == "needs_input"
 
 
@@ -256,8 +238,8 @@ def test_second_write_in_same_batch_not_replayed_after_unknown_first(monkeypatch
         [result("未知", read=False, completion="unknown"), result("重复"), result("还有下一步")],
     )
     assert session.call.await_count == 1 and final["calls"] == 1
-    assert set(session.sent[0]) == {"a", "b", "c"}
-    assert all(not json.loads(session.sent[0][key])["dispatched"] for key in ("b", "c"))
+    assert list(session.sent) == ["a", "b", "c", "final"]
+    assert all(not session.sent[key]["dispatched"] for key in ("b", "c"))
 
 
 def test_cannot_truncate_the_negative_from_observed_state(monkeypatch):

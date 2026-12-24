@@ -7,6 +7,7 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
+from base64 import b64encode
 from collections import deque
 from collections.abc import AsyncIterator
 from uuid import uuid4
@@ -75,6 +76,7 @@ class WebSocketSession(ABC):
         self._options = options
         self._ws = None
         self._state = "new"
+        self.audio_bytes = 0
         self._has_audio = False
         self._pending = ()
         self._seen: set[str] = set()
@@ -185,8 +187,28 @@ class WebSocketSession(ABC):
         """Begin an optional typed turn in the provider's input format."""
 
     @abstractmethod
-    async def _continue_input(self, frames, speech):
-        """Submit a media follow-up after all tool results have been sent."""
+    def _encode_audio(self, pcm):
+        """Advance the provider's audio timeline and encode a 16 kHz PCM chunk."""
+
+    async def push_audio(self, pcm: bytes):
+        self._require("input", "tools", "responding", "reading")
+        if not pcm or len(pcm) % 2:
+            raise ValueError("Expected nonempty mono s16le PCM samples")
+        await self._send("input_audio_buffer.append", audio=b64encode(self._encode_audio(pcm)).decode("ascii"))
+        self._has_audio = True
+        self.audio_bytes += len(pcm)
+
+    async def _commit_audio(self):
+        self._state = "committing"
+        await self._send("input_audio_buffer.commit")
+        await self._wait("input_audio_buffer.committed")
+        self._has_audio = False
+
+    async def clear_media(self):
+        if self._has_audio:
+            await self._send("input_audio_buffer.clear")
+            await self._wait("input_audio_buffer.cleared")
+            self._has_audio = False
 
     async def _request(self, **fields):
         await self._send("response.create", **fields)
@@ -251,18 +273,3 @@ class WebSocketSession(ABC):
         item = {"type": "function_call_output", "call_id": call_id, "output": output}
         await self._send("conversation.item.create", item=item)
         self._pending = tuple(key for key in self._pending if key != call_id)
-
-    async def submit_results(
-        self, results: dict[str, str], *, frames: tuple[bytes, ...] = (), speech: tuple[bytes, ...] = ()
-    ):
-        self._require("input" if speech and not results else "tools")
-        if set(self._pending) != results.keys() or len(self._pending) != len(results):
-            raise ValueError("Expected exactly one result per pending call")
-        self._state = "submitting"
-        for call_id in self._pending:
-            await self.send_tool_result(call_id, results[call_id])
-        if not frames and not speech:
-            await self._request()
-            return
-        self._state = "input"
-        await self._continue_input(frames, speech)

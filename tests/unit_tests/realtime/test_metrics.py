@@ -100,7 +100,7 @@ def test_video_usage_persists_only_the_two_numeric_counters(tmp_path, monkeypatc
     counters = metrics.RealtimeMetrics()
     counters.record(_video({"video_tokens": 400, "private": "PRIVATE"}))
     counters.record(_video({"video_tokens": 280, "secret": "PRIVATE"}))
-    args = SimpleNamespace(provider="dashscope", interaction_mode="incremental")
+    args = SimpleNamespace(provider="dashscope")
     diagnostics._record(None, counters, args, outcome="answered")
     (path,) = (tmp_path / "realtime").glob("session-*.jsonl")
     line = path.read_text()
@@ -136,7 +136,7 @@ def test_visual_requests_distinguish_sent_reference_context_and_missing_usage():
     assert [r["completed"] for r in rows] == [True, True, True, False]
 
 
-def test_manual_usage_has_request_sequence_without_stream_events():
+def test_protocol_usage_has_request_sequence_without_stream_events():
     counters = metrics.RealtimeMetrics()
     counters.vision_mode = "pinned"
     counters.frame_sent()

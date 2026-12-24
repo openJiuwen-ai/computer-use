@@ -3,8 +3,10 @@
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
+import pytest
 from manual import qwen_overlap
 from manual.live import lab, realtime_pairs
 
@@ -30,10 +32,60 @@ def test_only_effective_actions_count_and_no_timing_credit_for_silence():
         "output_overlap_ms": 400,
         "retire_latency_ms": 200,
     }
-    rows = [{**row, **values, "pair": 0, "arm": key, "ok": key != "A"} for key in "ABC"]
+    rows = [{**row, **values, "pair": 0, "arm": key, "ok": key != "A"} for key in "AC"]
     assert realtime_pairs.summarize(rows)["C"]["remaining_ms"] is None
     rows[0]["ok"] = True
     assert realtime_pairs.summarize(rows)["C"]["remaining_ms"] == 1400
+
+
+def test_archived_extra_arm_does_not_change_pair_scores():
+    row = {"case": "cars", "pair": 0, "ok": True, "remaining_ms": 100}
+    paired = [{**row, "arm": arm} for arm in "AC"]
+    expected = realtime_pairs.summarize(paired)
+    assert set(expected) == {"A", "C"}
+    assert expected["C"]["paired_passes"] == 1
+    for passed in (True, False):
+        old = {**row, "arm": "B", "ok": passed, "remaining_ms": 9999}
+        assert realtime_pairs.summarize([*paired, old]) == expected
+
+
+def test_pair_scheduler_alternates_two_checkouts(monkeypatch, tmp_path):
+    recording = tmp_path / "cars.wav"
+    recording.write_bytes(b"fixture")
+    options = SimpleNamespace(
+        baseline=tmp_path / "base",
+        output=tmp_path / "out.jsonl",
+        recordings=tmp_path,
+        cases=["cars"],
+        tree_only=False,
+        max_calls=8,
+        pairs=2,
+    )
+    launches = []
+
+    def run(command, *, cwd, **kwargs):
+        launches.append((cwd, command[4]))
+        return SimpleNamespace(stdout='{"ok":true}')
+
+    monkeypatch.setattr(realtime_pairs, "recording", lambda *_: (recording, {}))
+    monkeypatch.setattr(
+        realtime_pairs.subprocess, "check_output", lambda cmd, **kw: realtime_pairs.BASE if "HEAD" in cmd else ""
+    )
+    monkeypatch.setattr(realtime_pairs.subprocess, "run", run)
+    realtime_pairs.run(options)
+    baseline = (options.baseline, "A")
+    current = (realtime_pairs.ROOT, "C")
+    assert launches == [baseline, current, current, baseline]
+    trials = [json.loads(line) for line in options.output.read_text().splitlines()]
+    assert [(row["pair"], row["arm"]) for row in trials] == [(0, "A"), (0, "C"), (1, "C"), (1, "A")]
+
+
+def test_retired_trial_cannot_start_a_paid_session(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(sys, "argv", ["pairs", "--recordings", str(tmp_path), "--trial", "cars", "B"])
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        realtime_pairs.main()
+    assert "--trial" in capsys.readouterr().err.split("error:")[-1]
 
 
 def test_revision_fixture_and_isolated_form(monkeypatch, tmp_path):
@@ -110,3 +162,37 @@ def test_window_loss_preserves_cost_and_stops_invalid_pairs():
     stats = realtime_pairs.summarize([row, unavailable])["C"]
     assert stats["attempts"] == 1 and stats["fixture_failures"] == 1
     assert stats["input_tokens"] == 1200 and stats["lead_ms"] is None
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_offline_probe_uses_one_confirmed_call_and_no_desktop(monkeypatch, typed):
+    from manual import qwen_realtime
+    from peer import Peer
+
+    peer = Peer(monkeypatch)
+    requests = []
+
+    def answer():
+        requests.append(len(peer.outgoing))
+        if len(requests) == 1:
+            arguments = {} if typed else {"first": "red", "second": "blue"}
+            peer.complete(("advance" if typed else "report_colors", "probe", arguments))
+        else:
+            result = json.dumps({"initial": "red", "middle": "purple", "final": "green"}) if typed else "OK-47"
+            peer.reply("response.text.delta", delta=result)
+            peer.complete()
+
+    peer.on_request = answer
+    if typed:
+        asyncio.run(qwen_realtime.check_text())
+    else:
+
+        async def no_pacing(_delay):
+            return None
+
+        monkeypatch.setattr(qwen_realtime.asyncio, "sleep", no_pacing)
+        wav = SimpleNamespace(getnframes=lambda: 51200, readframes=lambda count: bytes(2 * count))
+        asyncio.run(qwen_realtime.check(wav))
+    assert len(requests) == 2 and peer.closed
+    assert peer.outputs() == {"probe": {"completed": True} if typed else {"receipt": "OK-47"}}
+    assert sum(item["type"] == "input_image_buffer.append" for item in peer.outgoing) == (3 if typed else 2)

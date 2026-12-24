@@ -335,7 +335,7 @@ struct PanelView: View {
     private var mediaHint: String {
         if !state.configured { return "请在设置中查看实时模式配置" }
         if state.phase == .awaitingSpeech { return "本机检测中 · 尚未上传音频" }
-        if state.incremental && state.execute {
+        if state.canActEarly && state.execute {
             return state.busy ? "边听边做 · Esc 停止任务" : "说完前即可执行已明确的操作"
         }
         if state.phase == .listening { return state.automatic ? "原始语音上传中 · 停顿 1.2 秒自动提交" : "原始语音上传中 · 点 ↑ 提交本句" }

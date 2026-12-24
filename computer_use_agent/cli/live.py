@@ -452,7 +452,7 @@ def main(argv=None):
     parser.add_argument(
         "--realtime",
         action="store_true",
-        help="实时音视频悬浮窗，默认允许操作桌面，全局键鼠关闭，录音时原始语音发送给模型",
+        help="实时悬浮窗，录音时发送原始语音。默认允许操作桌面，模型可在说完前执行明确指令，全局键鼠关闭",
     )
     parser.add_argument("--realtime-config", type=Path, help="实时模式专用的模型配置 JSON，进入实时模式时读取")
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")

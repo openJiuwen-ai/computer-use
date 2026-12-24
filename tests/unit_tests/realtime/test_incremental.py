@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from peer import Peer
 
 from computer_use_agent.cli import realtime, realtime_ui
 from computer_use_agent.cli.realtime_config import profile_from_settings
@@ -18,65 +19,13 @@ pytest.importorskip("websockets.asyncio.client")
 PCM = base64.b64encode(b"\x00\x10" * 1600).decode()
 
 
-class Peer:
-    def __init__(self, monkeypatch):
-        self.incoming = asyncio.Queue()
-        self.outgoing = []
-        self.requests = asyncio.Queue()
-        self.closed = False
-        self.reply("session.created")
-        monkeypatch.setenv("DASHSCOPE_API_KEY", "local")
-        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "fixture")
-        self.connect = AsyncMock(return_value=self)
-        monkeypatch.setattr("websockets.asyncio.client.connect", self.connect)
-
-    def reply(self, kind, **data):
-        self.incoming.put_nowait(json.dumps(dict(type=kind, **data)))
-
-    def complete(self, *calls):
-        items = [
-            {"type": "function_call", "name": name, "call_id": key, "arguments": json.dumps(args)}
-            for name, key, args in calls
-        ]
-        self.reply("response.done", response={"status": "completed", "output": items})
-
-    async def recv(self):
-        return await self.incoming.get()
-
-    async def close(self):
-        self.closed = True
-
-    async def send(self, data):
-        item = json.loads(data)
-        self.outgoing.append(item)
-        if item["type"] == "session.update":
-            self.reply("session.updated")
-        elif item["type"] == "input_audio_buffer.commit":
-            self.reply("input_audio_buffer.committed")
-        elif item["type"] == "input_audio_buffer.clear":
-            self.reply("input_audio_buffer.cleared")
-        elif item["type"] == "response.create":
-            self.requests.put_nowait(item)
-
-    def visible_tools(self):
-        latest = next(m["session"] for m in reversed(self.outgoing) if m.get("session", {}).get("tools"))
-        return {tool["function"]["name"] for tool in latest["tools"]}
-
-    def outputs(self):
-        return {
-            i["item"]["call_id"]: json.loads(i["item"]["output"])
-            for i in self.outgoing
-            if i["type"] == "conversation.item.create"
-        }
-
-
 def test_interleaved_ack_preserves_response(monkeypatch):
     async def run():
         peer = Peer(monkeypatch)
         async with DashScopeRealtime(workspace_id="fixture", api_key="local", timeout=1) as session:
             await session.push_audio(bytes(3200))
             peer.reply("response.text.delta", delta="kept")
-            await session.commit()
+            await session.decide()
             peer.complete()
             parts = [p async for p in session.response()]
             assert parts[0] == "kept"
@@ -84,10 +33,11 @@ def test_interleaved_ack_preserves_response(monkeypatch):
     asyncio.run(run())
 
 
-def test_incremental_config_and_provider_isolation():
-    assert realtime.parse_args(["--task", "a", "--interaction-mode", "incremental"]).interaction_mode == "incremental"
-    with pytest.raises(ValueError):
-        profile_from_settings({"provider": "openai", "interaction_mode": "continuous"})
+def test_incremental_is_the_provider_default_without_a_mode_switch():
+    args = realtime.parse_args(["--task", "hello"])
+    assert not hasattr(args, "interaction_mode") and DashScopeRealtime.supports_incremental
+    with pytest.raises(SystemExit):
+        realtime.parse_args(["--task", "hello", "--interaction-mode", "incremental"])
 
 
 def test_early_action_and_targeted_revision_during_tool(monkeypatch):
@@ -109,7 +59,7 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
             return ToolOutput(success=True, data={"content": "done"})
 
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({"interaction_mode": "incremental"}))
+        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
 
         async def emit(action, **extra):
             await stream.receive(dict(action=action, id="a", **extra))
@@ -174,12 +124,11 @@ def test_short_pause_long_audio_and_silence():
     assert [i for i in range(14) if cuts.append(bytes(3200))] == [2]
 
 
-@pytest.mark.parametrize("mode", ["continuous", "incremental"])
-def test_boundary_wait_finish_and_budget(monkeypatch, mode):
+def test_boundary_wait_finish_and_budget(monkeypatch):
     async def run():
         peer = Peer(monkeypatch)
         events = []
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({"interaction_mode": mode}))
+        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
 
         async def emit(action, **extra):
             await stream.receive(dict(action=action, id="a", **extra))
@@ -188,23 +137,18 @@ def test_boundary_wait_finish_and_budget(monkeypatch, mode):
             await emit("start", kind="voice", execute=True)
             for _ in range(15):
                 await emit("audio", pcm=PCM)
-            if mode == "incremental":
-                await peer.requests.get()
-                peer.complete(("update_intent", "wait", {"decision": "WAIT"}))
-                while "wait" not in peer.outputs():
-                    await asyncio.sleep(0.001)
-                for _ in range(15):
-                    await emit("audio", pcm=PCM)
-                await peer.requests.get()
-                peer.complete(("finish_task", "stale", {"status": "answered", "message": "wrong"}))
-                while "stale" not in peer.outputs():
-                    await asyncio.sleep(0.001)
-                assert peer.outputs()["stale"]["dispatched"] is False
-                assert peer.outputs()["stale"]["reason"] == "speech_in_progress"
-            else:
-                while sum(i.get("audio") == PCM for i in peer.outgoing) < 15:
-                    await asyncio.sleep(0.001)
-                assert peer.requests.empty()
+            await peer.requests.get()
+            peer.complete(("update_intent", "wait", {"decision": "WAIT"}))
+            while "wait" not in peer.outputs():
+                await asyncio.sleep(0.001)
+            for _ in range(15):
+                await emit("audio", pcm=PCM)
+            await peer.requests.get()
+            peer.complete(("finish_task", "stale", {"status": "answered", "message": "wrong"}))
+            while "stale" not in peer.outputs():
+                await asyncio.sleep(0.001)
+            assert peer.outputs()["stale"]["dispatched"] is False
+            assert peer.outputs()["stale"]["reason"] == "speech_in_progress"
             await emit("finish")
             await peer.requests.get()
             peer.complete(("finish_task", "finish", {"status": "answered", "message": "ok"}))
@@ -219,7 +163,7 @@ def test_streaming_on_followup_and_stop(monkeypatch):
     async def run():
         peer = Peer(monkeypatch)
         events = []
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({"interaction_mode": "incremental"}))
+        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
 
         async def emit(action, **fields):
             await stream.receive(dict(action=action, id="task", utterance="follow", **fields))
@@ -245,7 +189,7 @@ def test_streaming_on_followup_and_stop(monkeypatch):
 def stream_fixture(monkeypatch):
     peer = Peer(monkeypatch)
     events = []
-    profile = profile_from_settings({"interaction_mode": "incremental"})
+    profile = profile_from_settings({})
     stream = realtime_ui.Stream(events.append, profile=profile)
 
     async def emit(action, **fields):
@@ -473,8 +417,6 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
                 "fixture",
                 "--fps",
                 "20",
-                "--interaction-mode",
-                "continuous",
                 "--mode",
                 "execute",
             ]
@@ -616,8 +558,6 @@ def test_zoom_is_from_committed_share_only_and_cannot_replace_the_full_reference
                 "Editor",
                 "--window",
                 "Draft",
-                "--interaction-mode",
-                "incremental",
                 "--mode",
                 "execute",
             ]
@@ -655,7 +595,7 @@ def test_zoom_is_from_committed_share_only_and_cannot_replace_the_full_reference
 def test_zoom_does_not_dispatch_mixed_actions_or_consume_unshared_images(monkeypatch):
     async def run():
         peer = Peer(monkeypatch)
-        args = realtime.parse_args(["--task", "读标题", "--mode", "execute", "--interaction-mode", "incremental"])
+        args = realtime.parse_args(["--task", "读标题", "--mode", "execute"])
         metrics = realtime.RealtimeMetrics()
         async with asyncio.timeout(8):
             job = asyncio.create_task(realtime.run_turn(args, metrics))

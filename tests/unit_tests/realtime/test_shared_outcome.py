@@ -120,7 +120,7 @@ def test_metrics_follow_local_receipts_once_without_sending_them_to_the_model(so
         meta["failure"] = {"receipt": receipt, "effect": "partial"}
     local = {"execution_progress": progress, "mcp_result": {"_meta": {"computer-use": meta}}}
     metrics = RealtimeMetrics()
-    runtime = RealtimeRuntime(None, "incremental", metrics, None, None, str, str, execute=True)
+    runtime = RealtimeRuntime(None, metrics, None, None, str, str, execute=True)
     runtime.pending["id"] = Decision(1, 0, False, False, None, 0, 0)
     runtime.reader = SimpleNamespace(done=lambda: False)
     assert runtime.before_dispatch("id")

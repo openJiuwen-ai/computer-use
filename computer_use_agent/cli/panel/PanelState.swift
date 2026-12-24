@@ -182,8 +182,7 @@ struct PanelModel: Identifiable {
     @Published private(set) var phase = Phase.idle
     @Published private(set) var realtimeActivity: Phase?
     @Published private(set) var toolRunning = false
-    @Published private(set) var incremental = false
-    private var streaming = false
+    @Published private(set) var canActEarly = false
 
     // While the first utterance is open, phase controls capture, not remote progress.
     private func progress(_ activity: Phase) {
@@ -407,8 +406,7 @@ struct PanelModel: Identifiable {
             execute = canExecute
             globalInput = false
         }
-        incremental = realtime && event["interactionMode"] as? String == "incremental"
-        streaming = incremental || realtime && event["interactionMode"] as? String == "continuous"
+        canActEarly = realtime && event["canActEarly"] as? Bool == true
         realtimeProfile = realtime ? event["profile"] as? String ?? "" : ""
         configError = realtime && !configured ? event["configError"] as? String ?? "" : ""
     }
@@ -1110,11 +1108,10 @@ extension PanelState {
             resetDeadline()
             progress(.thinking)
             summary = ""
-            if !streaming { reply = "" }
             notice = ""
         case "thinking": progress(.thinking)
         case "executing":
-            toolRunning = streaming
+            toolRunning = true
             progress(.executing)
         case "tool_finished":
             toolRunning = false

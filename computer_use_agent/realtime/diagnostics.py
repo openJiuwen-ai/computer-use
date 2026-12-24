@@ -277,8 +277,6 @@ def _record(error, metrics, args, *, outcome="error"):
         row["reason"] = reason
     if args.provider in ("dashscope", "openai"):
         row["provider"] = args.provider
-    if args.interaction_mode in ("manual", "continuous", "incremental"):
-        row["interaction_mode"] = args.interaction_mode
     for name in _COUNTS:
         if type(summary.get(name)) in (float, int):
             row[name] = summary[name]

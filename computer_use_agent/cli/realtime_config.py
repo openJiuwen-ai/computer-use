@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..realtime import dashscope_realtime, openai_realtime
 from . import config
-from .models import ModelCatalog, SelectionError
+from .models import MODE_MIGRATION, ModelCatalog, SelectionError
 
 
 class ProfileError(ValueError):
@@ -39,6 +39,7 @@ class Adapter:
     default_model: str
     create: Callable
     credentials: str
+    supports_incremental: bool
     regions: tuple[str, ...] = ()
 
 
@@ -48,9 +49,16 @@ ADAPTERS = {
         dashscope_realtime.DEFAULT_MODEL,
         _dashscope,
         "DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE_ID",
+        dashscope_realtime.DashScopeRealtime.supports_incremental,
         ("cn-beijing", "ap-southeast-1"),
     ),
-    "openai": Adapter("OpenAI", openai_realtime.DEFAULT_MODEL, _openai, "OPENAI_REALTIME_API_KEY"),
+    "openai": Adapter(
+        "OpenAI",
+        openai_realtime.DEFAULT_MODEL,
+        _openai,
+        "OPENAI_REALTIME_API_KEY",
+        openai_realtime.OpenAIRealtime.supports_incremental,
+    ),
 }
 
 
@@ -59,12 +67,15 @@ class RealtimeProfile:
     provider: str
     model: str
     region: str | None
-    interaction_mode: str = "manual"
     max_calls: int | None = None
 
     @property
     def label(self):
         return f"{ADAPTERS[self.provider].label} · {self.model}"
+
+    @property
+    def supports_incremental(self):
+        return ADAPTERS[self.provider].supports_incremental
 
     def session(self, **options):
         adapter = ADAPTERS[self.provider]
@@ -96,11 +107,11 @@ def load_profile(path=None, *, unified=None, model_id=None, provider=None, model
 
 
 def profile_from_settings(settings, *, provider=None, model=None, region=None):
-    fields = {"provider", "model", "region", "interaction_mode", "max_calls"}
+    if isinstance(settings, dict) and "interaction_mode" in settings:
+        raise ProfileError(MODE_MIGRATION)
+    fields = {"provider", "model", "region", "max_calls"}
     if not isinstance(settings, dict) or settings.keys() - fields:
-        raise ProfileError(
-            "实时配置仅支持 provider、model、region、interaction_mode、max_calls，密钥请通过环境变量设置。"
-        )
+        raise ProfileError("实时配置仅支持 provider、model、region、max_calls，密钥请通过环境变量设置。")
     max_calls = None
     if "max_calls" in settings:
         settings = settings.copy()
@@ -125,7 +136,4 @@ def profile_from_settings(settings, *, provider=None, model=None, region=None):
         region = settings.get("region", adapter.regions[0] if adapter.regions else None)
     if region is not None and region not in adapter.regions:
         raise ProfileError("当前实时模型服务不支持该 region，请检查地域配置。")
-    mode = settings.get("interaction_mode", "manual")
-    if mode not in ("manual", "continuous", "incremental") or (mode != "manual" and provider != "dashscope"):
-        raise ProfileError("continuous 和 incremental 仅适用于百炼实时模型，其他服务请使用 manual。")
-    return RealtimeProfile(provider, model, region, mode, max_calls)
+    return RealtimeProfile(provider, model, region, max_calls)

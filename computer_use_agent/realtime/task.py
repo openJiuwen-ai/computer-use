@@ -5,9 +5,13 @@
 import json
 import re
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .executor import DesktopExecutor
-from .session import FunctionCall, RealtimeSession, ToolSpec
+from .session import FunctionCall, ToolSpec
+
+if TYPE_CHECKING:
+    from .runtime import RealtimeRuntime
 
 FINISH = ToolSpec(
     "finish_task",
@@ -128,7 +132,7 @@ class DesktopTask:
         return None
 
     async def review(
-        self, session: RealtimeSession, calls: tuple[FunctionCall, ...], *, remaining: int | None, final_frame: bool
+        self, runtime: "RealtimeRuntime", calls: tuple[FunctionCall, ...], *, remaining: int | None, final_frame: bool
     ) -> bool:
         """Consume control calls locally. Only a fresh desktop batch returns False."""
         reason = "A text response alone leaves the task unresolved."
@@ -173,7 +177,7 @@ class DesktopTask:
         if calls:
             # Never run a mixed batch. Match all pending IDs before requesting a new decision.
             notice = json.dumps({"success": False, "dispatched": False, "error": instruction})
-            await session.submit_results({call.call_id: notice for call in calls})
+            await runtime.submit_results({call.call_id: notice for call in calls})
         else:
-            await session.reprompt(instruction)
+            await runtime.reprompt(instruction)
         return True

@@ -119,6 +119,7 @@ def test_launch_bundle_with_private_duplex_pipes(tmp_path, monkeypatch, launch_f
                     "restricted": False,
                     "profile": "百炼 · qwen3.8-omni-flash-realtime",
                     "configError": "",
+                    "canActEarly": True,
                 }
             ]
         else:

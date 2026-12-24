@@ -27,8 +27,8 @@ def test_auto_summary_does_not_consume_a_realtime_decision(monkeypatch, tmp_path
         return AgentConfig(context_window=256, workspace=str(tmp_path), **kwargs)
 
     monkeypatch.setattr(harness, "AgentConfig", small_config)
-    args = realtime.parse_args(["--task", "test", "--mode", "execute", "--interaction-mode", "incremental"])
-    turn = harness.RealtimeTurn(args, realtime.RealtimeMetrics(), None, None, None, None, None)
+    args = realtime.parse_args(["--task", "test", "--mode", "execute"])
+    turn = harness.RealtimeTurn(args, realtime.RealtimeMetrics(), None, None, None, None)
     turn.next_message = AsyncMock(return_value=AssistantMessageChunk(content="reserved desktop decision"))
 
     async def run():

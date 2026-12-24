@@ -5,18 +5,11 @@
 import asyncio
 import io
 import math
-from collections import deque
-from collections.abc import Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import TYPE_CHECKING
 
 from computer_use.session.window_catalogue import native_window_identity
 from PIL import Image
-
-if TYPE_CHECKING:
-    from .session import RealtimeSession
 
 # Base64 encodes each three bytes as four bytes. The limit is on encoded data.
 _MAX_JPEG_BYTES = 256 * 1024 // 4 * 3
@@ -292,59 +285,12 @@ class FrameSampler:
 
 
 class ActionVision:
-    """Keep recent changes while tools run. Only submitted frames can guide the next action."""
+    """Track the latest candidate frame and sample the final state after an action."""
 
-    def __init__(self, sampler: FrameSampler, *, on_sent: Callable[[float], None] | None = None):
+    def __init__(self, sampler: FrameSampler):
         self.sampler = sampler
         self.reference: Frame | None = None
-        self._on_sent = on_sent
         self.final_observed = False
-        self._changes: deque[Frame] = deque(maxlen=4)
-
-    def submitted(self, frame: Frame):
-        self.reference = frame
-        if self._on_sent is not None:
-            self._on_sent(frame.captured_at)
 
     async def sample_final(self, *, force=False):
         return await self.sampler.sample(force=force, final=True)
-
-    async def _watch(self, stop: asyncio.Event):
-        while not stop.is_set():
-            frame = await self.sampler.sample()
-            if frame is not None:
-                self._changes.append(frame)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=self.sampler.interval)
-            except TimeoutError:
-                continue
-
-    @asynccontextmanager
-    async def during_action(self):
-        """Join the reader before the final sample, including on cancellation and tool failure."""
-        self.final_observed = False
-        stop = asyncio.Event()
-        reader = asyncio.create_task(self._watch(stop))
-        try:
-            yield
-        except BaseException:
-            stop.set()
-            await asyncio.gather(reader, return_exceptions=True)
-            raise
-        stop.set()
-        await reader
-        final = await self.sample_final()
-        if final is not None:
-            self._changes.append(final)
-
-    async def submit(self, session: "RealtimeSession", results: dict[str, str], *, speech=()):
-        extra = {"speech": speech} if speech else {}
-        if self._changes:
-            await session.submit_results(results, frames=tuple(frame.jpeg for frame in self._changes), **extra)
-            for frame in self._changes:
-                self.submitted(frame)
-            self._changes.clear()
-        else:
-            await session.submit_results(results, **extra)
-        # A successful final sample may be byte-identical to the previously submitted image.
-        self.final_observed = self.reference is not None

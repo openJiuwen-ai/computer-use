@@ -155,9 +155,9 @@ def test_toolkit_image_note_does_not_claim_a_frame_was_forwarded(toolkit):
     assert output["content"] == "Receipt\n\n1 image(s) omitted from this tool result."
 
 
-def test_typed_task_repeats_goal_and_call_count_without_turning_progress_into_success(toolkit):
+def test_typed_task_keeps_goal_local_and_reports_current_progress(toolkit):
     async def run():
-        executor = DesktopExecutor(toolkit, task="完成两次观察")
+        executor = DesktopExecutor(toolkit, goal_hint="完成两次观察")
         left = json.loads((await executor.execute(_call(code="pass"))).content)
         toolkit.call.return_value = SimpleNamespace(
             success=False,
@@ -165,10 +165,9 @@ def test_typed_task_repeats_goal_and_call_count_without_turning_progress_into_su
             error="Lost",
         )
         right = json.loads((await executor.execute(_call("b", code="pass"))).content)
-        assert left["task"] == right["task"] == "完成两次观察"
-        assert (left["tool_call_number"], right["tool_call_number"]) == (1, 2)
-        assert left["result"] == {"success": True, "content": "Done."}
-        assert right["result"] == {
+        assert "完成两次观察" not in str((left, right))
+        assert left == {"success": True, "content": "Done."}
+        assert right == {
             "success": False,
             "content": "Unconfirmed",
             "error": "Lost",

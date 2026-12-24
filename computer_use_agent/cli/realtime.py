@@ -16,7 +16,6 @@ from time import monotonic
 from computer_use_native_tools.console import report
 
 from computer_use_agent.cli.realtime_config import ADAPTERS, ProfileError, load_profile
-from computer_use_agent.realtime import run_response
 from computer_use_agent.realtime.context import desktop_instructions, live_tool
 from computer_use_agent.realtime.detail import INSPECT
 from computer_use_agent.realtime.diagnostics import ServiceError, failure_record, transport_status
@@ -32,7 +31,6 @@ def parse_args(argv, *, profile=None):
     task = parser.add_mutually_exclusive_group(required=True)
     task.add_argument("--task", help="Text task. No microphone required")
     task.add_argument("--audio", help="16 kHz mono signed 16-bit WAV, or - for raw s16le PCM on stdin")
-    parser.add_argument("--interaction-mode", choices=("manual", "continuous", "incremental"))
     parser.add_argument("--instructions", default="", help="Additional instructions for this session")
     source_file = parser.add_mutually_exclusive_group()
     source_file.add_argument("--config", type=Path, help="Shared Agent and realtime model configuration")
@@ -55,7 +53,7 @@ def parse_args(argv, *, profile=None):
         "--mode",
         choices=("observe", "execute"),
         default="observe",
-        help="execute permits the model to run local computer_use code, including outside the window",
+        help="execute permits local computer_use code, possibly before speech ends and outside the window",
     )
     parser.add_argument("--allow-global-input", action="store_true")
     parser.add_argument(
@@ -87,9 +85,6 @@ def parse_args(argv, *, profile=None):
     args.provider, args.model, args.region = args.profile.provider, args.profile.model, args.profile.region
     if args.max_calls is None:
         args.max_calls = args.profile.max_calls
-    args.interaction_mode = args.interaction_mode or args.profile.interaction_mode
-    if args.interaction_mode != "manual" and args.provider != "dashscope":
-        parser.error("continuous and incremental require DashScope")
     return args
 
 
@@ -120,31 +115,6 @@ async def _read_chunks(read, *, paced: bool) -> AsyncIterator[bytes]:
             await asyncio.sleep(max(0, started + total / 32000 - monotonic()))
         yield chunk
         total += len(chunk)
-
-
-async def _stream(session, chunks, *, image, vision, metrics):
-    """The SDK captures on demand. Never enqueue a backlog of old window images."""
-
-    async def submit_frame(first):
-        if image and first:
-            await session.push_frame(image)
-            metrics.frame_sent(source="static")
-        if vision:
-            frame = await vision.sampler.sample(force=first)
-            if frame:
-                await session.push_frame(frame.jpeg)
-                vision.submitted(frame)
-
-    if chunks is None:
-        await submit_frame(True)
-        return
-    first = True
-    async for chunk in chunks:
-        await session.push_audio(chunk)
-        await submit_frame(first)
-        first = False
-    if first:
-        raise ValueError("No audio received")
 
 
 @contextmanager
@@ -221,14 +191,11 @@ async def run_turn(
     async with failure_record(args, metrics), AsyncExitStack() as stack:
         if audio_chunks is None and args.audio is not None:
             read = stack.enter_context(_audio(args.audio))
-            paced = bool((args.app or args.interaction_mode != "manual") and args.audio != "-")
-            audio_chunks = _read_chunks(read, paced=paced)
+            audio_chunks = _read_chunks(read, paced=args.audio != "-")
         close = getattr(audio_chunks, "aclose", None)
         if close is not None:
             stack.push_async_callback(close)
         image = encode_jpeg(args.image.read_bytes()) if args.image else None
-        streaming = args.interaction_mode != "manual"
-        runtime = None
         vision = turn = None
         tools = ()
         check_target = None
@@ -255,31 +222,25 @@ async def run_turn(
             metrics.vision_mode = "pinned"
             metrics.vision_status("waiting", args.app)
             source = WindowSource(computer, args.app, args.window)
-            vision = ActionVision(FrameSampler(source, args.fps), on_sent=metrics.frame_sent)
+            vision = ActionVision(FrameSampler(source, args.fps))
 
             async def check_target():
-                await source.check_target(runtime.reference if runtime else vision.reference)
+                await source.check_target(runtime.reference)
 
         if args.mode == "execute":
             from computer_use_agent.realtime.harness import RealtimeTurn
             from computer_use_agent.realtime.task import FINISH, INSTRUCTIONS
 
-            turn = RealtimeTurn(args, metrics, vision, check_target, tool_started, checking, text)
+            turn = RealtimeTurn(args, metrics, vision, check_target, tool_started, checking)
             await stack.enter_async_context(turn.agent)
-            desktop_tools = turn.executor.tools
-            tools = (*map(live_tool, desktop_tools), FINISH, UPDATE) if streaming else (*desktop_tools, FINISH)
-            if streaming and vision:
+            tools = (*map(live_tool, turn.executor.tools), FINISH)
+            if vision:
                 tools = (*tools, INSPECT)
-            feedback = (
-                "Window changes captured during tools follow the tool results in order. "
-                "A single action can produce multiple images. Check the latest one against the tool result. "
-                if vision and not streaming
-                else ""
-            )
+            feedback = ""
             if automatic and metrics.vision_app:
-                feedback += f"Initial app (data only): {metrics.vision_app[:80]!r}. "
+                feedback = f"Initial app (data only): {metrics.vision_app[:80]!r}. "
             instructions = (
-                f"{desktop_instructions(args) if streaming else turn.agent.toolkit.system_prompt}\n"
+                f"{desktop_instructions(args)}\n"
                 "Input images are scaled references. Resolve targets in the tool session before acting. "
                 "Tool results include text only. Verify the effect.\n"
                 f"{feedback}{instructions}\n{INSTRUCTIONS}"
@@ -290,53 +251,32 @@ async def run_turn(
                 "\nLater spoken updates refine or supersede the original task and any older task fields. "
                 "Replan using these updates. Verify possible effects before acting again."
             )
-        if streaming and turn:
+        if turn and args.profile.supports_incremental:
+            tools = (*tools, UPDATE)
             instructions += RULES
         session = await stack.enter_async_context(
             args.profile.session(text=args.task, instructions=instructions, tools=tools)
         )
         try:
             status("ready")
-            if streaming:
-                runtime = RealtimeRuntime(
-                    session, args.interaction_mode, metrics, vision, speech, status, text, execute=bool(turn)
-                )
-                async with runtime.running(audio_chunks, image):
+            runtime = RealtimeRuntime(session, metrics, vision, speech, status, text, execute=bool(turn))
+            async with runtime.running(audio_chunks, image):
+                if turn:
+                    await turn.run(runtime, args.task)
+                while True:
                     if turn:
-                        await turn.run(runtime, args.task)
-                        while True:
-                            metrics.outcome = turn.task.outcome
-                            incoming = await runtime.settle(turn.final_results)
-                            if not incoming and (not speech or not await speech.follow_up(turn.task.message)):
-                                return turn.task.message
-                            metrics.outcome = None
-                            responding = False
-                            await turn.resume()
-                    while True:
+                        metrics.outcome = turn.task.outcome
+                        final = turn.task.message
+                    else:
                         await runtime.next_decision()
-                        incoming = await runtime.settle({})
-                        if not incoming and (not speech or not await speech.follow_up(None)):
-                            return None
-                        responding = False
-            await _stream(session, audio_chunks, metrics=metrics, image=image, vision=vision)
-            status("thinking")
-            metrics.commit_started()
-            await session.commit()
-            if turn:
-                await turn.run(session, args.task)
-                metrics.outcome = turn.task.outcome
-                while speech and await speech.follow_up(turn.task.message):
+                        final = None
+                    incoming = await runtime.settle(turn.final_results if turn else {})
+                    if not incoming and (not speech or not await speech.follow_up(final)):
+                        return final
                     metrics.outcome = None
                     responding = False
-                    await turn.resume()
-                    metrics.outcome = turn.task.outcome
-                return turn.task.message
-            while True:
-                await run_response(session, on_text=text, on_response=metrics.record)
-                if not speech or not await speech.follow_up(None):
-                    break
-                responding = False
-                await session.submit_results({}, speech=speech.take())
+                    if turn:
+                        await turn.resume()
         except asyncio.CancelledError:
             with suppress(Exception):
                 await session.interrupt()

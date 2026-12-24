@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Paid macOS A/B/C trial runner. Supply annotated WAV files. No raw media or scripts in results."""
+"""Paid macOS trials comparing the fixed baseline (A) with the current realtime runtime (C)."""
 
 import argparse
 import asyncio
@@ -16,7 +16,7 @@ from time import monotonic
 from unittest.mock import patch
 
 BASE = "5dd8b83048e589c5be825bbacf70e726144c664a"
-MODES = {"A": "manual", "B": "continuous", "C": "incremental"}
+ARMS = ("A", "C")
 CASES = ("cars", "revision", "studio", "form")
 HERE = Path(__file__).resolve()
 ROOT = HERE.parents[3]
@@ -143,8 +143,6 @@ async def trial(case, arm, path, marks, *, tree_only, max_calls):
         )
     else:
         options += ["--app", APP_NAME, "--window", APP_NAME]
-    if arm != "A":
-        options += ["--interaction-mode", MODES[arm]]
     args = realtime.parse_args(options)
     metrics = realtime.RealtimeMetrics()
     row = {
@@ -242,13 +240,15 @@ async def trial(case, arm, path, marks, *, tree_only, max_calls):
 
 
 def summarize(rows):
+    # Historical logs can also contain arms that are no longer scheduled.
+    rows = [row for row in rows if row["arm"] in ARMS]
     result = {}
     passed = {}
     for row in rows:
         if row["ok"]:
             passed.setdefault(row["pair"], set()).add(row["arm"])
-    paired = {pair for pair, arms in passed.items() if arms == MODES.keys()}
-    for arm in MODES:
+    paired = {pair for pair, arms in passed.items() if len(arms) == len(ARMS)}
+    for arm in ARMS:
         scheduled = [r for r in rows if r["arm"] == arm]
         group = [r for r in scheduled if r.get("failure") != "fixture_unavailable"]
         common = [r for r in group if r["pair"] in paired]
@@ -304,8 +304,8 @@ def run(args):
             digest = hashlib.sha256(wav.read_bytes()).hexdigest()
             rows = []
             for pair in range(args.pairs):
-                for index in range(3):
-                    arm = "ABC"[(pair + index) % 3]
+                order = ARMS if pair % 2 == 0 else reversed(ARMS)
+                for arm in order:
                     checkout = args.baseline if arm == "A" else ROOT
                     command = [
                         checkout / ".venv/bin/python",
@@ -352,6 +352,8 @@ def main():
     args = parser.parse_args()
     if args.max_calls < 1:
         parser.error("--max-calls must be positive")
+    if args.trial and (args.trial[0] not in CASES or args.trial[1] not in ARMS):
+        parser.error("--trial requires a known case and one of " + ", ".join(ARMS))
     args.recordings = args.recordings.resolve()
     if not all(os.getenv(key) for key in ("DASHSCOPE_WORKSPACE_ID", "DASHSCOPE_API_KEY")):
         parser.error("Missing DashScope credentials")

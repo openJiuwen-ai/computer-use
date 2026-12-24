@@ -37,10 +37,10 @@ def _failed(
     return SimpleNamespace(success=False, data=data, error=diagnostic)
 
 
-def _executor(*results, manual=False):
+def _executor(*results):
     tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
     toolkit = SimpleNamespace(tools=[tool], call=desktop_call(*results))
-    return DesktopExecutor(toolkit, task="查看详情" if manual else None)
+    return DesktopExecutor(toolkit)
 
 
 @pytest.mark.parametrize(
@@ -202,10 +202,10 @@ def test_retrying_same_failed_code_with_whitespace_and_comments_cannot_bypass_re
         ("app.element('标题').click()", "element_not_found", "ComputerUseError: no matching element", "Value"),
     ],
 )
-def test_manual_receipt_gives_sdk_recovery_without_removing_failure(code, reason, diagnostic, expected):
+def test_receipt_gives_sdk_recovery_without_removing_failure(code, reason, diagnostic, expected):
     result = _failed(reason, diagnostic)
-    executor = _executor(result, manual=True)
-    payload = json.loads(asyncio.run(executor.execute(_call("1", code))).content)["result"]
+    executor = _executor(result)
+    payload = json.loads(asyncio.run(executor.execute(_call("1", code))).content)
     assert payload["execution_progress"] == result.data["execution_progress"]
     assert not payload["success"] and diagnostic in payload["content"]
     assert expected in payload["recovery"]

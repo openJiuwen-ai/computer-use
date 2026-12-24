@@ -70,7 +70,7 @@ def _desktop(monkeypatch):
         "frontApp": "Editor",
         "frontTitle": first.title,
     }
-    args = realtime_ui.options(request, profile=profile_from_settings({"interaction_mode": "incremental"}))
+    args = realtime_ui.options(request, profile=profile_from_settings({}))
     args.fps = 0.1  # Only the initial and post-tool samples are due during this test.
     return args
 

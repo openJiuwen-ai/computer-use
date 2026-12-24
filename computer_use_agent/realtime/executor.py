@@ -126,7 +126,6 @@ class DesktopExecutor:
         self,
         toolkit: "ComputerUseToolkit",
         *,
-        task: str | None = None,
         goal_hint: str | None = None,
         visual: bool = False,
         shared_app: str | None = None,
@@ -142,8 +141,7 @@ class DesktopExecutor:
             if tool.card.name in _INPUTS
         )
         self._toolkit = toolkit
-        self._task = task
-        self._goal_hint = goal_hint or task or ""
+        self._goal_hint = goal_hint or ""
         self._budget = ObservationBudget(visual, shared_app, window_title)
         self._follow_window = follow_window
         self._window_title = window_title
@@ -170,12 +168,10 @@ class DesktopExecutor:
         # needed tools. Keep dispatch IDs and possible effects for replay checks.
         self._calls = 0
         self._early_effects.clear()
-        self.recovery = RealtimeScriptPolicy()
-        self.report.clear()
+        self.new_goal()
 
     def new_goal(self, *, extend=False):
         # The next completion must be backed by an observation for the updated task.
-        self._task = None
         if not extend:
             self._goal_hint = ""
         self.readback = ()
@@ -256,7 +252,6 @@ class DesktopExecutor:
                 self.report.skipped()
                 refusal = {"success": False, "dispatched": False, "error": result.data["content"]}
                 return ToolReply.skipped(json.dumps(refusal), facts.progress)
-            call_number = self._calls
             image_count = len(result.data.get("multimodal", ()))
             source = _tool_text(result.data["content"], image_count)
             covered = None
@@ -286,10 +281,6 @@ class DesktopExecutor:
         if result.error:
             error = _tool_text(result.error, image_count)
             payload["error"] = "See content" if error == source and content != source else excerpt(error, hint)
-        if self._task is not None:
-            # A visual continuation adds a new input turn. Keep the original goal with the
-            # receipt. The ordinal counts tool dispatches, not successful task steps.
-            payload = {"tool_call_number": call_number, "result": payload, "task": self._task}
         output = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if self._metrics is not None:
             self._metrics.tool_context(source, content, output)

@@ -2,21 +2,19 @@
 """Realtime limits are optional, cover actual dispatches, and survive the panel configuration path."""
 
 import asyncio
-from unittest.mock import AsyncMock
 
 import pytest
 
 from computer_use_agent.cli import realtime, realtime_ui
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.realtime_config import ProfileError, load_profile, profile_from_settings
-from computer_use_agent.realtime import FunctionCall, Response, run_response
 
 
 def test_default_and_explicit_cli_and_panel_limits(tmp_path):
     args = ["--task", "核对清单", "--mode", "execute"]
     assert realtime.parse_args(args).max_calls is None
     path = tmp_path / "profile.yaml"
-    path.write_text("protocol: realtime\nmodel: voice\ninteraction_mode: incremental\nmax_calls: 12\n")
+    path.write_text("protocol: realtime\nmodel: voice\nmax_calls: 12\n")
     using_profile = [*args, "--config", str(path)]
     assert realtime.parse_args(using_profile).max_calls == 12
     assert realtime.parse_args([*using_profile, "--max-calls", "51"]).max_calls == 51
@@ -50,14 +48,15 @@ def test_realtime_config_requires_a_positive_integer_if_present(value):
         profile_from_settings({"max_calls": value})
 
 
-def test_low_level_realtime_helper_has_no_default_budget():
-    from test_session import Script
+def test_unbounded_budget_also_accepts_a_single_batch_over_forty(monkeypatch):
+    from test_task import desktop, finish, result, simulate
 
-    calls = [FunctionCall(str(i), "read", {}) for i in range(42)]
-    session = Script([Response(tuple(calls))], [Response()])
-    execute = AsyncMock(return_value="ok")
-    asyncio.run(run_response(session, on_text=str, execute=execute))
-    assert execute.await_count == len(calls)
+    calls = tuple(desktop(str(i), f"read({i})") for i in range(42))
+    replies = [calls, (finish("completed", "核对完成", "末条已读"),)]
+    session, final = simulate(monkeypatch, replies, [result("末条已读") for _ in calls])
+    assert session.call.await_count == final["calls"] == len(calls)
+    assert list(session.sent) == [*(call.call_id for call in calls), "final"]
+    assert final["outcome"] == "completed"
 
 
 @pytest.mark.parametrize(
@@ -74,7 +73,7 @@ def test_real_harness_does_not_stop_unbounded_realtime_at_forty(monkeypatch, lim
         peer = Peer(monkeypatch)
         events = []
         dispatches = []
-        settings = {"interaction_mode": "incremental"}
+        settings = {}
         if limit is not None:
             settings["max_calls"] = limit
         stream = realtime_ui.Stream(events.append, profile=profile_from_settings(settings))
@@ -107,5 +106,43 @@ def test_real_harness_does_not_stop_unbounded_realtime_at_forty(monkeypatch, lim
         assert events[-1]["calls"] == len(dispatches) == min(requested, limit or requested)
         assert events[-1]["outcome"] == expected
         assert peer.connect.await_count == 1 and peer.closed
+
+    asyncio.run(run())
+
+
+def test_one_refused_call_does_not_consume_the_only_dispatch(monkeypatch):
+    pytest.importorskip("openjiuwen")
+    from test_incremental import Peer
+    from test_task import result
+
+    from computer_use_agent import ComputerUseToolkit
+
+    async def run():
+        peer = Peer(monkeypatch)
+        events, sent = [], []
+        profile = profile_from_settings({"max_calls": 1})
+        stream = realtime_ui.Stream(events.append, profile=profile)
+
+        async def call(self, name, inputs, *, before_dispatch):
+            if inputs["code"] == "stale()":
+                refused = result("未派发", read=False, success=False)
+                refused.data["script_dispatched"] = False
+                return refused
+            assert before_dispatch()
+            sent.append(inputs["code"])
+            return result("核对通过")
+
+        monkeypatch.setattr(ComputerUseToolkit, "call", call)
+        async with asyncio.timeout(8):
+            await stream.receive({"action": "start", "id": "test", "kind": "text", "text": "核对清单", "execute": True})
+            for key in ("stale", "read"):
+                await peer.requests.get()
+                peer.complete(("computer_use", key, {"code": f"{key}()"}))
+            await peer.requests.get()
+            peer.complete(("finish_task", "done", {"status": "completed", "message": "完成", "evidence": "核对通过"}))
+            await stream.job
+        assert peer.outputs()["stale"]["dispatched"] is False
+        assert sent == ["read()"] and events[-1]["calls"] == 1
+        assert events[-1]["outcome"] == "completed"
 
     asyncio.run(run())

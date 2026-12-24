@@ -301,6 +301,7 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
             "restricted": False,
             "configError": "",
             "profile": "百炼 · qwen3.8-omni-flash-realtime",
+            "canActEarly": True,
         }
     ]
 

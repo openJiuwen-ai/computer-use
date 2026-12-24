@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from peer import Peer
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.frames import Close
@@ -22,14 +23,14 @@ PRIVATE = "sensitive_marker"
 @pytest.fixture
 def connect(tmp_path, monkeypatch):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "fixture")
     monkeypatch.setenv("DASHSCOPE_API_KEY", PRIVATE)
 
     def make(last):
-        ws = AsyncMock()
-        startup = ("session.created", "session.updated", "input_audio_buffer.committed")
-        ws.recv.side_effect = [*(json.dumps({"type": event}) for event in startup), last]
-        monkeypatch.setattr("websockets.asyncio.client.connect", AsyncMock(return_value=ws))
+        peer = Peer(monkeypatch)
+        monkeypatch.setenv("DASHSCOPE_API_KEY", PRIVATE)
+        peer.on_request = lambda: peer.incoming.put_nowait(last)
 
     return make
 
@@ -92,9 +93,9 @@ def test_panel_handshake_rejection(monkeypatch, connect, tmp_path):
 
 def test_incremental_reader_failure(connect, tmp_path, capsys):
     connect(json.dumps({"type": "error", "code": "InvalidParameter", "message": PRIVATE}))
-    assert realtime.cli(["--task", PRIVATE, "--interaction-mode", "incremental"]) == 1
+    assert realtime.cli(["--task", PRIVATE]) == 1
     record = single_record(tmp_path, capsys.readouterr().err)
-    assert record["interaction_mode"] == "incremental"
+    assert "interaction_mode" not in record
     assert record["provider_code"] == "InvalidParameter"
 
 
@@ -127,7 +128,7 @@ def test_direct_turn_keeps_counts_not_dynamic_data(connect, tmp_path):
     record = single_record(tmp_path, metrics.diagnostic_id)
     assert record["exception"] == "RuntimeError" and record["stage"] == "receive"
     assert record["tool_calls"] == record["frames_sent"] == record["responses"] == 1
-    assert record["input_tokens"] == 25 and record["last_event"] == "tool_returned"
+    assert record["input_tokens"] == 25 and record["last_event"] == "response_requested"
     assert record["tool_source_chars"] == len(PRIVATE) * 2 and record["tool_sent_chars"] == len(PRIVATE)
     assert (
         record["tool_sent_bytes"] == len(PRIVATE)
@@ -175,7 +176,7 @@ def test_capture_failure_has_safe_reason_and_targeted_panel_message(tmp_path, mo
     from types import SimpleNamespace
 
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
-    args = SimpleNamespace(provider="dashscope", interaction_mode="incremental")
+    args = SimpleNamespace(provider="dashscope")
     metrics = realtime.RealtimeMetrics()
     error = RuntimeError("The selected window did not provide a screenshot")
 
@@ -205,7 +206,7 @@ def test_bounded_frame_diagnostics_redact_capture_errors_and_do_not_drop_zero_us
     from computer_use import ComputerUseError
 
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
-    args = SimpleNamespace(provider="dashscope", interaction_mode="incremental")
+    args = SimpleNamespace(provider="dashscope")
     metrics = realtime.RealtimeMetrics()
     metrics.vision_mode = "auto"
     metrics.vision_status("capturing", PRIVATE)

@@ -1,33 +1,61 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The next decision receives changes from the action, never a speculative tool replay."""
+"""Exercise the production runtime's visual sampling, completion and cancellation boundaries."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
 
-from computer_use_agent.realtime import FunctionCall, Response, run_response
-from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler
+from computer_use_agent.realtime import FunctionCall, Response
+from computer_use_agent.realtime.executor import ToolReply
+from computer_use_agent.realtime.metrics import RealtimeMetrics
+from computer_use_agent.realtime.runtime import RealtimeRuntime
+from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler, _finish_read
 
-CALL = FunctionCall("a", "advance", {})
-NEXT = FunctionCall("b", "check", {})
+CALL = FunctionCall("a", "computer_use", {})
+NEXT = FunctionCall("b", "computer_use", {})
 
 
 class Script:
+    supports_incremental = True
+    audio_bytes = 0
+
     def __init__(self, *calls):
         self.batches = iter(calls)
         self.results = []
+        self.frames = []
+        self.decisions = 0
+
+    @staticmethod
+    def start_reader(group, on_output):
+        return group.create_task(asyncio.Event().wait())
 
     async def response(self):
         yield Response(next(self.batches, ()))
 
-    async def submit_results(self, results, *, frames=()):
-        self.results.append((results, frames))
+    async def decide(self, guidance, *, available):
+        self.decisions += 1
+
+    async def send_tool_result(self, key, value):
+        self.results.append((key, value))
+
+    async def stream_frame(self, jpeg, *, on_sent):
+        self.frames.append(jpeg)
+        on_sent()
+
+    async def clear_media(self):
+        self.frames.append(None)
 
 
 def frame(value):
     return Frame(bytes([value]), value, (20, 20), (20, 20), 1, 1)
+
+
+def _runtime(session, source, *, fps=1):
+    vision = ActionVision(FrameSampler(source, fps=fps))
+    return RealtimeRuntime(session, RealtimeMetrics(), vision, None, str, str, execute=True)
 
 
 def test_next_tool_uses_the_final_frame_and_unchanged_pixels_are_not_resent():
@@ -43,71 +71,61 @@ def test_next_tool_uses_the_final_frame_and_unchanged_pixels_are_not_resent():
 
         source = AsyncMock()
         source.capture.side_effect = capture
-        sent = []
-        vision = ActionVision(FrameSampler(source, fps=100), on_sent=sent.append)
-        vision.submitted(await vision.sampler.sample(force=True))
-
-        async def execute(call):
-            nonlocal current
-            if call == CALL:
-                current = frame(2)
-                await asyncio.wait_for(middle.wait(), 2)
-                assert not session.results and vision.reference == frame(1)
-                current = frame(3)
-                return "advanced"
-            assert call == NEXT and vision.reference == frame(3)
-            return "checked"
-
-        await run_response(session, on_text=str, execute=execute, vision=vision)
-        assert session.results == [({"a": "advanced"}, (b"\x02", b"\x03")), ({"b": "checked"}, ())]
-        assert sent == [1, 2, 3]
+        runtime = _runtime(session, source, fps=100)
+        async with asyncio.timeout(3), runtime.running(None, None):
+            assert (await runtime.next_decision()).calls == (CALL,)
+            assert runtime.before_dispatch("a")
+            current = frame(2)
+            await middle.wait()
+            # The periodic frame has reached the wire. The original action still uses frame 1.
+            while runtime.vision.reference != frame(2):
+                await asyncio.sleep(0)
+            assert not session.results and runtime.reference == frame(1)
+            current = frame(3)
+            await runtime.result(CALL, ToolReply(True, "advanced", {}))
+            assert (await runtime.next_decision()).calls == (NEXT,)
+            assert runtime.reference == frame(3) and runtime.before_dispatch("b")
+            await runtime.result(NEXT, ToolReply(True, "checked", {}))
+            assert not (await runtime.next_decision()).calls
+        assert session.results == [("a", "advanced"), ("b", "checked")]
+        assert session.frames == [b"\x01", b"\x02", None, b"\x03"]
 
     asyncio.run(run())
 
 
-def test_many_fast_tools_keep_only_recent_changes_and_one_batch_decision():
+def test_fast_batch_returns_each_result_and_uses_one_final_decision():
     async def run():
-        calls = tuple(FunctionCall(str(i), "set", {}) for i in range(8))
+        calls = tuple(FunctionCall(str(i), "computer_use", {}) for i in range(8))
         session = Script(calls)
         source = AsyncMock()
         source.capture.side_effect = [frame(i) for i in range(9)]
-        vision = ActionVision(FrameSampler(source))
-        vision.submitted(await vision.sampler.sample(force=True))
-
-        async def execute(call):
-            assert vision.reference == frame(0)
-            return call.call_id
-
-        await run_response(session, on_text=str, execute=execute, vision=vision)
-        assert session.results == [({str(i): str(i) for i in range(8)}, tuple(frame(i).jpeg for i in range(5, 9)))]
-        assert vision.reference == frame(8)
+        runtime = _runtime(session, source)
+        async with asyncio.timeout(3), runtime.running(None, None):
+            assert (await runtime.next_decision()).calls == calls
+            for call in calls:
+                assert runtime.reference == frame(0) and runtime.before_dispatch(call.call_id)
+                await runtime.result(call, ToolReply(True, call.call_id, {}))
+            assert not (await runtime.next_decision()).calls
+            assert runtime.reference == frame(8)
+        assert session.decisions == 2
+        assert session.results == [(call.call_id, call.call_id) for call in calls]
 
     asyncio.run(run())
 
 
-def test_capture_failure_does_not_interrupt_or_repeat_a_dispatched_action():
+def test_capture_failure_does_not_repeat_or_lose_a_dispatched_action():
     async def run():
         session = Script((CALL, NEXT))
-        failed = asyncio.Event()
-        dispatched = []
-
-        async def capture():
-            failed.set()
-            raise RuntimeError("window disappeared")
-
         source = AsyncMock()
-        source.capture.side_effect = capture
-        vision = ActionVision(FrameSampler(source))
-
-        async def execute(call):
-            await asyncio.wait_for(failed.wait(), 2)
-            dispatched.append(call)
-            return "done"
-
+        source.capture.side_effect = [frame(1), RuntimeError("window disappeared")]
+        runtime = _runtime(session, source)
         with pytest.raises(RuntimeError, match="window disappeared"):
-            await run_response(session, on_text=str, execute=execute, vision=vision)
-        assert dispatched == [CALL] and not session.results
-        source.capture.assert_awaited_once()
+            async with asyncio.timeout(3), runtime.running(None, None):
+                await runtime.next_decision()
+                assert runtime.before_dispatch("a")
+                await runtime.result(CALL, ToolReply(True, "done", {}))
+        assert runtime.dispatched == {"a"}
+        assert session.decisions == 1 and source.capture.await_count == 2
 
     asyncio.run(run())
 
@@ -115,33 +133,39 @@ def test_capture_failure_does_not_interrupt_or_repeat_a_dispatched_action():
 def test_cancellation_joins_the_inflight_reader_without_committing_or_retrying():
     async def run():
         session = Script((CALL,))
-        started = asyncio.Event()
-        release = asyncio.Event()
+        started = threading.Event()
+        release = threading.Event()
+
+        def read():
+            started.set()
+            release.wait(timeout=4)
+            return frame(2)
 
         async def capture():
-            started.set()
-            await release.wait()
-            return frame(1)
+            return await _finish_read(read)
 
         source = AsyncMock()
-        source.capture.side_effect = capture
-        vision = ActionVision(FrameSampler(source))
-        execute = AsyncMock(side_effect=lambda _: None)
+        source.capture.return_value = frame(1)
+        runtime = _runtime(session, source, fps=30)
 
-        async def action(call):
-            await execute(call)
-            await asyncio.Event().wait()
+        async def consume():
+            async with runtime.running(None, None):
+                await runtime.next_decision()
+                assert runtime.before_dispatch("a")
+                source.capture.side_effect = capture
+                await asyncio.Event().wait()
 
-        task = asyncio.create_task(run_response(session, on_text=str, execute=action, vision=vision))
-        await asyncio.wait_for(started.wait(), 2)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-        release.set()
+        task = asyncio.create_task(consume())
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert not session.results and vision.reference is None
-        execute.assert_awaited_once_with(CALL)
-        source.capture.assert_awaited_once()
+        assert not session.results and session.frames == [b"\x01"]
+        assert session.decisions == 1 and runtime.dispatched == {"a"}
 
     asyncio.run(run())

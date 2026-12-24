@@ -159,11 +159,7 @@ class Stream:
         return {
             "profile": self.profile.label if self.profile else "",
             "configError": self.config_error,
-            **(
-                {"interactionMode": self.profile.interaction_mode}
-                if self.profile and self.profile.interaction_mode != "manual"
-                else {}
-            ),
+            "canActEarly": bool(self.profile and self.profile.supports_incremental),
         }
 
     @property
@@ -235,7 +231,6 @@ class Stream:
                 self.metrics,
                 self._report,
                 monitoring=event.get("continuous") is True,
-                streaming=self.profile is not None and self.profile.interaction_mode != "manual",
             )
             self._voice = _VoiceInput() if event["kind"] == "voice" else None
             self.job = asyncio.create_task(self._run(event, self._voice))

@@ -175,7 +175,7 @@ class RealtimeMetrics:
         tokens = response.video_tokens
         self.last_video_tokens = tokens if _valid_count(tokens) else None
         if not self._vision_requests or self._vision_requests[-1]["completed"]:
-            # Serial manual sessions have no response_requested event or concurrent uploads.
+            # A protocol-only probe can report usage without a runtime request event.
             self._request({})
         self._vision_requests[-1].update(video_tokens=self.last_video_tokens, completed=True)
         if self.last_video_tokens is not None:

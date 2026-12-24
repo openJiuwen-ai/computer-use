@@ -26,12 +26,21 @@ def settings(tmp_path, monkeypatch):
 
 def bind_socket(monkeypatch):
     ws = AsyncMock()
-    ws.recv.side_effect = [
-        json.dumps({"type": "session.created"}),
-        json.dumps({"type": "session.updated"}),
-        json.dumps({"type": "response.output_text.delta", "delta": "done"}),
-        json.dumps({"type": "response.done", "response": {"status": "completed", "output": []}}),
-    ]
+    incoming = asyncio.Queue()
+    incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    async def respond(message):
+        event = json.loads(message)["type"]
+        if event == "session.update":
+            incoming.put_nowait(json.dumps({"type": "session.updated"}))
+        elif event == "response.create":
+            incoming.put_nowait(json.dumps({"type": "response.output_text.delta", "delta": "done"}))
+            incoming.put_nowait(
+                json.dumps({"type": "response.done", "response": {"status": "completed", "output": []}})
+            )
+
+    ws.recv.side_effect = incoming.get
+    ws.send.side_effect = respond
     connect = AsyncMock(return_value=ws)
     monkeypatch.setattr("websockets.asyncio.client.connect", connect)
     return connect, ws
@@ -218,6 +227,7 @@ def test_realtime_panel_only_resolves_its_own_file(settings, monkeypatch):
         {
             "type": "config",
             "profile": "OpenAI · gpt-realtime",
+            "canActEarly": False,
             "configured": True,
             "restricted": False,
             "configError": "",

@@ -143,7 +143,7 @@ import Foundation
     @MainActor static func checkAutoVision() {
         var events: [[String: Any]] = []
         let panel = PanelState(microphone: TestMicrophone()) { events.append($0) }
-        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        panel.receive(["type": "config", "configured": true, "canActEarly": true])
         var captures = 0
         panel.foregroundWindow = { complete in
             captures += 1
@@ -283,7 +283,7 @@ import Foundation
         var events: [[String: Any]] = []
         let panel = PanelState(microphone: mic) { events.append($0) }
         panel.makeVoiceDetector = { _ in nil }
-        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        panel.receive(["type": "config", "configured": true, "canActEarly": true])
         panel.start(voice: true)
         let id = events[0]["id"]!
         panel.receive(["type": "ready", "id": id])
@@ -291,9 +291,13 @@ import Foundation
         let count = events.count
         for kind in ["thinking", "responding", "executing", "text", "replanning", "tool_finished"] {
             panel.receive(["type": kind, "id": id, "text": "正在筛选"])
+            if kind == "replanning" {
+                precondition(panel.toolRunning && panel.reply == "正在筛选")
+            }
             mic.feed(1)
         }
         precondition(events.count == count + 6, "Early tool feedback must not interrupt first-phrase audio")
+        precondition(panel.canActEarly && !panel.toolRunning)
         panel.finishVoice()
         precondition(events.last?["action"] as? String == "finish" && panel.monitor == .armed)
         panel.cancel()
@@ -356,6 +360,7 @@ import Foundation
         first.emit?(.silence(from: start + 9600, through: end))
         precondition(first.stopped && panel.monitor == .armed && events.last?["action"] as? String == "finish")
         panel.receive(["type": "executing", "id": id])
+        precondition(!panel.canActEarly && panel.toolRunning)
         mic.feed(2, count: 3)
         first.emit?(.speech(through: first.samples + 1600))
         precondition(panel.monitor == .armed)
@@ -585,7 +590,7 @@ import Foundation
         var events: [[String: Any]] = []
         let panel = PanelState(microphone: mic) { events.append($0) }
         panel.makeVoiceDetector = { _ in nil }
-        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        panel.receive(["type": "config", "configured": true, "canActEarly": true])
         panel.execute = true
         panel.target = SharedWindow(app: "Editor", title: "Notes")
         panel.start(voice: true)
@@ -605,7 +610,7 @@ import Foundation
         precondition(events.last?["action"] as? String == "new_session" && panel.reply == "完成")
         panel.receive(["type": "session", "request": events.last!["request"]!, "generation": "fresh"])
         precondition(panel.canStart && panel.question.isEmpty && panel.reply.isEmpty && panel.summary.isEmpty)
-        precondition(panel.target?.title == "Notes" && panel.execute && !panel.globalInput && panel.incremental)
+        precondition(panel.target?.title == "Notes" && panel.execute && !panel.globalInput && panel.canActEarly)
         panel.start(voice: true)
         precondition(events.last?["generation"] as? String == "fresh")
         panel.receive(["type": "done", "id": id, "text": "过期"])

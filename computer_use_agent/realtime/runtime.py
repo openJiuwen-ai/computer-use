@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Single-connection streaming decisions. Only the sender mutates the Qwen input buffer."""
+"""Single-connection streaming decisions. Only the sender mutates the provider input buffer."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ from math import sqrt
 from ..outcome import execution_facts
 from .detail import INSPECT, detail_image
 from .executor import ToolReply
-from .session import FunctionCall, Response, StreamingSession, ToolSpec, read_response
+from .session import FunctionCall, RealtimeSession, Response, ToolSpec, read_response
 from .vision import Frame
 
 UPDATE = ToolSpec(
@@ -82,9 +82,8 @@ class Decision:
 class RealtimeRuntime:
     """One media producer per source, one sender, one outstanding decision, one Harness consumer."""
 
-    def __init__(self, session: StreamingSession, mode, metrics, vision, speech, status, text, *, execute):
+    def __init__(self, session: RealtimeSession, metrics, vision, speech, status, text, *, execute):
         self.session = session
-        self.early = mode == "incremental"
         self.metrics, self.vision, self.speech = metrics, vision, speech
         self.status, self.text, self.execute = status, text, execute
         self.commands = asyncio.Queue(maxsize=64)
@@ -108,6 +107,7 @@ class RealtimeRuntime:
         self._latest = None
         self._committed_frame = None
         self._pcm_pending = self._frame_pending = False
+        self._phrase_end = None
         self._after_input = {}
         self._review_receipts = False
         self._awaiting_first = vision is not None
@@ -135,7 +135,7 @@ class RealtimeRuntime:
                     for task in self._tasks:
                         task.cancel()
         except ExceptionGroup as errors:
-            # Expose transport failures through the same redacted CLI/UI boundary as manual sessions.
+            # Expose transport failures through the redacted CLI/UI boundary.
             raise errors.exceptions[0] from None
 
     async def _input(self, audio, image):
@@ -158,11 +158,21 @@ class RealtimeRuntime:
         else:
             self.metrics.mark("typed")
             await self._initial(image)
-        await self.commands.put(("end", None))
+        await self._end_phrase()
         if self.speech:
             while True:
                 kind, data = await self.speech.media.get()
-                await self.commands.put((kind, True if kind == "start" else data))
+                if kind == "end":
+                    await self._end_phrase()
+                else:
+                    await self.commands.put((kind, True if kind == "start" else data))
+
+    async def _end_phrase(self):
+        # A provider clear discards the whole buffer. Keep the next phrase
+        # in the bounded capture queue until the completed one is committed.
+        boundary = asyncio.Event()
+        await self.commands.put(("end", boundary))
+        await boundary.wait()
 
     async def _initial(self, image):
         if image:
@@ -205,7 +215,11 @@ class RealtimeRuntime:
         self.metrics.mark("response_done", decision=decision.index, input_tokens=reply.input_tokens)
         # Invalidate before yielding to a slow sender. The same event loop owns
         # this set and the final synchronous check under the MCP connection lock.
+        if not self.execute and reply.calls:
+            raise RuntimeError("Tool request in observation mode")
         control, conflicts = (None, ()) if self._withdrawn(decision) else self._control(reply.calls)
+        if control and not self.session.supports_incremental:
+            raise RuntimeError("Unexpected intent update")
         if control == "REVISE":
             self.retired.update(k for k in conflicts if k in self.pending and k not in self.dispatched)
             self.metrics.mark(
@@ -245,6 +259,10 @@ class RealtimeRuntime:
         return decision, keys
 
     async def _deliver(self, key, output, *, desktop=False):
+        if not self.session.supports_incremental:
+            # This adapter orders images after the results and commits speech at sentence end.
+            await self.session.send_tool_result(key, output)
+            return
         # On Qwen a tool result inserted into a non-empty media buffer can
         # hide the entire next input, even frames sent AFTER that result.
         if self._pcm_pending:
@@ -264,15 +282,35 @@ class RealtimeRuntime:
                 restore = self.vision.reference
         await self.session.send_tool_result(key, output)
         if restore is not None:
-            await self.session.stream_frame(restore.jpeg)
-            self._frame_pending = True
-            self.vision.submitted(restore)
+            await self._stream_frame(restore.jpeg, frame=restore)
 
     async def _flush_receipts(self):
         for key, output in self._after_input.items():
             await self.session.send_tool_result(key, output)
         self._after_input.clear()
         self._review_receipts = False
+
+    async def _stream_frame(self, jpeg, *, frame=None, final=False, detail=None):
+        # Some adapters stage frames until the next decision. Staging a frame
+        # can update the candidate reference but cannot prove delivery.
+        captured = frame.captured_at if frame is not None else None
+        source = frame.origin if frame is not None else "static"
+
+        def sent():
+            self.metrics.frame_sent(captured, source="detail" if detail is not None else source)
+            if final:
+                self.metrics.tool_image_frames += 1
+            if detail is not None:
+                self.metrics.mark("detail", decision=detail, frame=self.metrics.frames)
+            elif source != "static":
+                self.metrics.mark("frame", frame=self.metrics.frames)
+
+        await self.session.stream_frame(jpeg, on_sent=sent)
+        self._frame_pending = True
+        if frame is None or detail is not None:
+            return
+        if self.metrics.vision_mode != "auto" or self.vision.current(frame):
+            self.vision.reference = frame
 
     async def _sender(self):
         while True:
@@ -293,11 +331,15 @@ class RealtimeRuntime:
             elif kind == "audio":
                 await self.session.push_audio(data)
                 self._pcm_pending = True
-                if self.early and self.cuts.append(data):
+                if self.session.supports_incremental and self.cuts.append(data):
                     self.prompted = False
                     self.metrics.mark("cut", utterance=self.utterance)
                     self.dirty = True
             elif kind == "end":
+                if self._pcm_pending:
+                    self._phrase_end = data
+                elif data is not None:
+                    data.set()
                 self.speaking = False
                 self.dirty = True
                 self.metrics.mark("end", utterance=self.utterance)
@@ -311,10 +353,7 @@ class RealtimeRuntime:
                 # Restore only the latest uncommitted frame, never withdrawn speech.
                 frame = self.vision.reference if self.vision else None
                 if frame is not None and frame is not self._committed_frame:
-                    await self.session.stream_frame(frame.jpeg)
-                    self._frame_pending = True
-                    self.vision.submitted(frame)
-                    self.metrics.mark("frame", frame=self.metrics.frames)
+                    await self._stream_frame(frame.jpeg, frame=frame)
                 self.dirty = True
                 self.hint = "Current unfinished phrase was withdrawn. Verify any prior effects before continuing."
             elif kind == "no_frame":
@@ -333,19 +372,9 @@ class RealtimeRuntime:
                     prior = self._committed_frame
                     if prior is not None and self.vision.reference is prior and frame.same_image(prior):
                         continue
-                await self.session.stream_frame(frame.jpeg)
-                self._frame_pending = True
-                if self.metrics.vision_mode == "auto" and not self.vision.current(frame):
-                    self.metrics.frame_sent(frame.captured_at, source=frame.origin)
-                    continue
-                self.vision.submitted(frame)
-                if kind == "final_frame":
-                    self.metrics.tool_image_frames += 1
-                self.metrics.mark("frame", frame=self.metrics.frames)
+                await self._stream_frame(frame.jpeg, frame=frame, final=kind == "final_frame")
             elif kind == "image":
-                await self.session.stream_frame(data)
-                self._frame_pending = True
-                self.metrics.frame_sent(source="static")
+                await self._stream_frame(data)
             elif kind == "reply":
                 self.busy = False
                 await self._accept(*data)
@@ -384,8 +413,9 @@ class RealtimeRuntime:
                 self.hint = data
                 self.dirty = True
 
-            can_decide = not self._awaiting_first and (self.early or not self.speaking)
-            if can_decide and self.dirty and not self.busy:
+            if not self.session.supports_incremental and (self.speaking or self.pending):
+                continue
+            if self.dirty and not self.busy and not self._awaiting_first:
                 await self._decide()
 
     def _remove(self, key):
@@ -408,7 +438,12 @@ class RealtimeRuntime:
         )
         guidance = "User is still speaking." if cut.partial else "User input complete."
         available = None
-        if cut.reviewing:
+        if not self.session.supports_incremental:
+            guidance, self.hint = self.hint, ""
+        elif not self.execute:
+            # Observation has no desktop or intent tools.
+            guidance += " Respond in text only."
+        elif cut.reviewing:
             available = (UPDATE.name,)
             guidance += (
                 " Classify only the new speech using update_intent. REVISE for a correction, EXTEND for an addition."
@@ -427,7 +462,7 @@ class RealtimeRuntime:
                 + self.hint
             )
             self.hint = ""
-        if self._can_inspect(cut):
+        if available is not None and self._can_inspect(cut):
             available = (*available, INSPECT.name)
         if self.metrics.vision_mode == "auto":
             if cut.frame is None:
@@ -449,6 +484,9 @@ class RealtimeRuntime:
         if self.metrics.committed is None:
             self.metrics.commit_started()
         await self.session.decide(guidance, available=available)
+        if self._phrase_end is not None:
+            self._phrase_end.set()
+            self._phrase_end = None
         new_frame = self._frame_pending
         self._pcm_pending = self._frame_pending = False
         if self._review_receipts and not self.pending:
@@ -481,10 +519,7 @@ class RealtimeRuntime:
         if jpeg and not self._withdrawn(cut):
             result = {"success": True, "view": "Last image is a crop of the prior full frame. No new observation."}
             await self._deliver(calls[0].call_id, json.dumps(result))
-            await self.session.stream_frame(jpeg)
-            self._frame_pending = True
-            self.metrics.frame_sent(cut.frame.captured_at, source="detail")
-            self.metrics.mark("detail", decision=cut.index, frame=self.metrics.frames)
+            await self._stream_frame(jpeg, frame=cut.frame, detail=cut.index)
         else:
             error = "Invalid or mixed request, or the frame changed. Check the latest full frame."
             refusal = json.dumps({"success": False, "dispatched": False, "error": error})
@@ -578,8 +613,6 @@ class RealtimeRuntime:
             if not self.dirty:
                 self.status("listening")
             return
-        if not self.execute and calls:
-            raise RuntimeError("Tool request in observation mode")
         self.last_answer = cut.starts
         self.reference = cut.frame
         self.pending.update((call.call_id, cut) for call in calls)

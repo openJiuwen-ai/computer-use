@@ -8,7 +8,6 @@ import json
 import pytest
 
 from computer_use_agent.cli import realtime_ui
-from computer_use_agent.cli.realtime_config import profile_from_settings
 
 pytest.importorskip("openjiuwen")
 pytest.importorskip("websockets.asyncio.client")
@@ -22,7 +21,7 @@ from computer_use_agent.connection import McpConnection
 from computer_use_agent.rails import ComputerUseRail
 
 
-@pytest.fixture(params=["manual", "incremental"])
+@pytest.fixture(params=["text", "voice"])
 def run_harness(monkeypatch, request):
     rail_outputs = []
     rendered = []
@@ -38,10 +37,14 @@ def run_harness(monkeypatch, request):
     async def run(*calls):
         peer = Peer(monkeypatch)
         events = []
-        profile = profile_from_settings({"interaction_mode": request.param})
-        stream = realtime_ui.Stream(events.append, profile=profile)
+        stream = realtime_ui.Stream(events.append)
         async with asyncio.timeout(10):
-            await stream.receive({"action": "start", "id": "a", "kind": "text", "text": "check", "execute": True})
+            await stream.receive(
+                {"action": "start", "id": "a", "kind": request.param, "text": "check", "execute": True}
+            )
+            if request.param == "voice":
+                await stream.receive({"action": "audio", "id": "a", "pcm": "YWI="})
+                await stream.receive({"action": "finish", "id": "a"})
             await peer.requests.get()
             peer.complete(*calls)
             await peer.requests.get()
@@ -90,7 +93,8 @@ def test_real_rail_receives_receipts_without_expanding_provider_output(monkeypat
     )
     assert count == 1 and sent == ["click()"]
     assert outputs["skipped"]["dispatched"] is False
-    result = outputs["first"].get("result", outputs["first"])
+    result = outputs["first"]
+    assert "task" not in result and "result" not in result
     assert result["execution_progress"] == progress and "mcp_result" not in result
     assert first["execution_progress"] == progress
     assert "multimodal" not in first

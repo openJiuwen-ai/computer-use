@@ -9,10 +9,11 @@ import pytest
 pytest.importorskip("openjiuwen")
 
 from openjiuwen.core.foundation.tool.schema import ToolOutput
+from test_incremental import Peer
 
 from computer_use_agent import ComputerUseAgent, ComputerUseToolkit
 from computer_use_agent.cli import realtime
-from computer_use_agent.realtime import FunctionCall, Response
+from computer_use_agent.realtime import DashScopeRealtime, FunctionCall, Response
 
 
 def test_execution_uses_one_agent_and_checks_the_readback(monkeypatch):
@@ -35,42 +36,33 @@ def test_execution_uses_one_agent_and_checks_the_readback(monkeypatch):
         }
         return ToolOutput(success=True, data={"content": content, "mcp_result": raw})
 
-    class Server:
-        def __init__(self, **kwargs):
-            self.calls = iter(
-                [
-                    FunctionCall("a", "computer_use", {"code": "read()"}),
-                    FunctionCall("b", "finish_task", {"status": "completed", "evidence": "confirmed", "message": "OK"}),
-                ]
-            )
+    peer = Peer(monkeypatch)
+    metrics = realtime.RealtimeMetrics()
 
-        async def __aenter__(self):
-            return self
+    def complete(key, name, **arguments):
+        item = {"type": "function_call", "name": name, "call_id": key, "arguments": json.dumps(arguments)}
+        usage = {"input_tokens": 10, "output_tokens": 2}
+        peer.reply("response.done", response={"status": "completed", "output": [item], "usage": usage})
 
-        async def __aexit__(self, *args):
-            events.append("close")
+    async def run():
+        args = realtime.parse_args(["--task", "read", "--mode", "execute"])
+        async with asyncio.timeout(10):
+            job = asyncio.create_task(realtime.run_turn(args, metrics))
+            await peer.requests.get()
+            assert sum(item["type"] == "input_audio_buffer.commit" for item in peer.outgoing) == 1
+            complete("a", "computer_use", code="read()")
+            await peer.requests.get()
+            assert peer.outputs()["a"]["content"] == "Value: confirmed"
+            complete("b", "finish_task", status="completed", evidence="confirmed", message="OK")
+            return await job
 
-        async def push_audio(self, chunk):
-            events.append("audio")
-
-        async def commit(self):
-            events.append("commit")
-
-        async def response(self):
-            yield Response((next(self.calls),), 10, 2)
-
-        async def submit_results(self, results):
-            assert json.loads(results["a"])["result"]["content"] == "Value: confirmed"
-            events.append("receipt")
-
-    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", Server)
     monkeypatch.setattr(ComputerUseAgent, "stream", stream)
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
-    metrics = realtime.RealtimeMetrics()
-    args = realtime.parse_args(["--task", "read", "--mode", "execute"])
-    message = asyncio.run(realtime.run_turn(args, metrics))
+    message = asyncio.run(run())
     assert "confirmed" in message and metrics.input_tokens == 20
-    assert events == ["commit", "agent", ("computer_use", "read()"), "receipt", "close"]
+    assert events == ["agent", ("computer_use", "read()")]
+    assert peer.closed and peer.connect.await_count == 1
+    assert peer.outputs()["b"] == {"success": True, "status": "completed"}
 
 
 @pytest.mark.parametrize("cancel_during_tool", [False, True])
@@ -85,34 +77,22 @@ def test_cancel_never_dispatches_a_late_call(monkeypatch, cancel_during_tool):
         entered.set()
         await asyncio.Event().wait()
 
-    class Server:
-        def __init__(self, **kwargs):
-            pass
+    peer = Peer(monkeypatch)
+    interrupt = DashScopeRealtime.interrupt
 
-        async def __aenter__(self):
-            return self
+    async def stop(self):
+        stopped.set()
+        await interrupt(self)
 
-        async def __aexit__(self, *_):
-            pass
-
-        async def push_audio(self, pcm):
-            pass
-
-        async def commit(self):
-            pass
-
-        async def interrupt(self):
-            stopped.set()
-
-        async def response(self):
-            if not cancel_during_tool:
-                entered.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    # A late provider event is still possible while unwinding a cancelled stream.
-                    pass
-            yield Response(tuple(FunctionCall(x, "computer_use", {"code": x}) for x in ("first", "second")))
+    async def response(self):
+        if not cancel_during_tool:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # A late provider event is still possible while unwinding a cancelled stream.
+                pass
+        yield Response(tuple(FunctionCall(x, "computer_use", {"code": x}) for x in ("first", "second")))
 
     async def run():
         args = realtime.parse_args(["--task", "test", "--mode", "execute"])
@@ -122,9 +102,10 @@ def test_cancel_never_dispatches_a_late_call(monkeypatch, cancel_during_tool):
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(job, 5)
         await asyncio.sleep(0.03)
-        assert stopped.is_set()
+        assert stopped.is_set() and peer.closed
         assert calls == (["first"] if cancel_during_tool else [])
 
-    monkeypatch.setattr("computer_use_agent.realtime.dashscope_realtime.DashScopeRealtime", Server)
+    monkeypatch.setattr(DashScopeRealtime, "response", response)
+    monkeypatch.setattr(DashScopeRealtime, "interrupt", stop)
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
     asyncio.run(run())

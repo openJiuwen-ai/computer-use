@@ -34,12 +34,12 @@ def test_aborted_speech_restores_only_uncommitted_window_pixels(monkeypatch, cha
         latest = Frame(circle("blue"), 2, first.size, first.size, 5, 8) if changed else first
         source = AsyncMock()
         source.capture.side_effect = [first, latest]
-        vision = ActionVision(FrameSampler(source, fps=0.1), on_sent=metrics.frame_sent)
+        vision = ActionVision(FrameSampler(source, fps=0.1))
         async with (
             asyncio.timeout(5),
             DashScopeRealtime(workspace_id="fixture", api_key="local", timeout=2) as session,
         ):
-            runtime = RealtimeRuntime(session, "incremental", metrics, vision, None, str, str, execute=True)
+            runtime = RealtimeRuntime(session, metrics, vision, None, str, str, execute=True)
             async with runtime.running(None, None):
                 await peer.requests.get()
                 peer.complete(("computer_use", "tool", {"code": "click()"}))
@@ -82,7 +82,7 @@ def test_receipt_during_speech_does_not_shadow_media_or_repeat_pcm(monkeypatch):
             asyncio.timeout(5),
             DashScopeRealtime(workspace_id="fixture", api_key="local", text="start", timeout=2) as session,
         ):
-            runtime = RealtimeRuntime(session, "incremental", RealtimeMetrics(), None, None, str, str, execute=True)
+            runtime = RealtimeRuntime(session, RealtimeMetrics(), None, None, str, str, execute=True)
             async with runtime.running(None, None):
                 await peer.requests.get()
                 peer.complete(("computer_use", "tool", {"code": "click()"}))

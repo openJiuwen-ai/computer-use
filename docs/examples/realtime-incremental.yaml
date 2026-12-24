@@ -3,4 +3,3 @@ label: Qwen Omni 边听边做
 provider: dashscope
 model: qwen3.8-omni-flash-realtime
 region: cn-beijing
-interaction_mode: incremental

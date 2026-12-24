@@ -82,7 +82,6 @@ class FollowingVision(ActionVision):
         self._target = key
         self._epoch += 1
         self._initial = None
-        self._changes.clear()
         self.reference = None
         self.final_observed = False
         self._source = None
@@ -100,10 +99,6 @@ class FollowingVision(ActionVision):
 
     def current(self, frame):
         return frame.epoch == self._epoch
-
-    def submitted(self, frame):
-        super().submitted(frame)
-        self._metrics.frame_sent(frame.captured_at, source=frame.origin)
 
     async def sample_final(self, *, force=False):
         """Use this receipt's verified pixels once if the independent sampler missed the target."""
@@ -151,7 +146,6 @@ class FollowingVision(ActionVision):
                     return None
                 self.reference = None
                 self.final_observed = False
-                self._changes.clear()
                 self._metrics.vision_status("unavailable", self._metrics.vision_app)
             return None
         if source is not self._source:

@@ -76,7 +76,7 @@ def test_initial_window_then_only_sdk_observed_target(monkeypatch, tmp_path):
         monkeypatch.setattr(realtime.WindowSource, "pin", AsyncMock())
         monkeypatch.setattr(realtime.WindowSource, "capture", capture)
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
-        session = realtime_ui.Stream(events.append, profile=profile_from_settings({"interaction_mode": "incremental"}))
+        session = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
         async with asyncio.timeout(10):
             await session.receive(start())
             await peer.requests.get()
@@ -113,7 +113,7 @@ def test_initial_capture_failure_is_visible_and_cannot_claim_frame(monkeypatch, 
         monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
         monkeypatch.setattr(realtime.WindowSource, "pin", AsyncMock())
         monkeypatch.setattr(realtime.WindowSource, "capture", AsyncMock(side_effect=RuntimeError(PRIVATE)))
-        session = realtime_ui.Stream(events.append, profile=profile_from_settings({"interaction_mode": "incremental"}))
+        session = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
         async with asyncio.timeout(8):
             await session.receive(start())
             await peer.requests.get()
@@ -166,7 +166,7 @@ def test_follow_can_recover_if_navigation_renames_a_window_before_its_first_fram
         following.follow({"observedWindow": dict(target, title="Details")})
         frame = await following.capture()
         assert frame and frame.jpeg == b"page"
-        following.submitted(frame)
+        following.reference = frame
         following.follow({"observedWindow": None})
         assert following.reference is None and not following.current(frame)
         assert await following.capture() is None
@@ -215,7 +215,10 @@ def test_only_fresh_matching_receipt_can_replace_failed_live_capture(monkeypatch
         frame = await vision.sample_final(force=True)
         assert frame.origin == "fallback" and frame.source == raw
         assert vision.current(frame)
-        vision.submitted(frame)
+        session = AsyncMock()
+        session.stream_frame.side_effect = lambda jpeg, *, on_sent: on_sent()
+        runtime = realtime.RealtimeRuntime(session, metrics, vision, None, str, str, execute=True)
+        await runtime._stream_frame(frame.jpeg, frame=frame, final=True)
         assert metrics.vision_summary()["frames_by_source"] == {"fallback": 1}
         assert metrics.last_vision_error == "missing_window_image"
         await vision.capture()
