@@ -25,18 +25,18 @@ def _check_view(identity, current):
         raise Rejected("unsupported_viewport")
 
 
+def _matches_region(node, name):
+    if node.get("ignored") or node.get("name", {}).get("value") != name:
+        return False
+    return node.get("role", {}).get("value") in {"Canvas", "application", "image"}
+
+
 async def _surface(tab, name: str):
     nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
     if is_canvas_ref(name):
         matches = [await tab.refs.canvas(tab, name, nodes)]
     else:
-        matches = [
-            node
-            for node in nodes
-            if not node.get("ignored")
-            and node.get("name", {}).get("value") == name
-            and node.get("role", {}).get("value") in {"Canvas", "application", "image"}
-        ]
+        matches = [node for node in nodes if _matches_region(node, name)]
     if len(matches) != 1:
         raise Rejected("region_not_unique" if matches else "no_canvas")
     canvas = matches[0]
