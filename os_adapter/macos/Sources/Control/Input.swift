@@ -17,8 +17,10 @@ import Carbon
         "/": CGKeyCode(kVK_ANSI_Slash), "`": CGKeyCode(kVK_ANSI_Grave),
     ]
     private static let namedKeys: [String: CGKeyCode] = [
-        "Return": 36, "Tab": 48, "space": 49,
-        "BackSpace": 51, "Escape": 53, "Delete": 117, "Home": 115, "End": 119, "Page_Up": 116, "Page_Down": 121,
+        "Return": 36, "Tab": 48, "space": 49, "Escape": 53,
+        "Delete": CGKeyCode(kVK_Delete), "BackSpace": CGKeyCode(kVK_Delete),
+        "ForwardDelete": CGKeyCode(kVK_ForwardDelete),
+        "Home": 115, "End": 119, "Page_Up": 116, "Page_Down": 121,
         "Left": 123, "Right": 124, "Down": 125, "Up": 126, "F1": CGKeyCode(kVK_F1), "F2": CGKeyCode(kVK_F2),
         "F3": CGKeyCode(kVK_F3), "F4": CGKeyCode(kVK_F4), "F5": CGKeyCode(kVK_F5), "F6": CGKeyCode(kVK_F6),
         "F7": CGKeyCode(kVK_F7), "F8": CGKeyCode(kVK_F8), "F9": CGKeyCode(kVK_F9), "F10": CGKeyCode(kVK_F10),

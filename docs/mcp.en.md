@@ -118,6 +118,10 @@ Distinct popups and explicit reads remain separate. Object writes can include re
 `result.observation`, with `observation_status` and `observation_error`. An observation error leaves the action
 receipt available. Request screenshots explicitly and use the UI to judge the application outcome.
 
+On macOS, `press_key` maps `delete`, `del` and `backspace` to ⌫ in both foreground and background modes.
+In Finder, `app.press_key("cmd+delete", window=ref)` moves the selected files to the Trash.
+If a script previously used `delete` for forward deletion (⌦), change it to `forwarddelete`.
+
 ### Experimental foreground input
 
 On macOS and Windows, enable system mouse and keyboard input for App, Element and visual targets when creating a session.

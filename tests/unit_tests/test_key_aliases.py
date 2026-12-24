@@ -42,6 +42,21 @@ def test_plus_alias_uses_macos_literal_encoding():
     assert normalize_key("cmd+pLuS", macos=True) == normalize_key("cmd++", macos=True) == "super+literal-plus"
 
 
+def test_macos_delete_keys_preserve_command_and_direction():
+    assert normalize_key("cmd+delete", macos=True) == "super+Delete"
+    assert normalize_key("cmd+backspace", macos=True) == "super+BackSpace"
+    assert normalize_key("forwarddelete", macos=True) == "ForwardDelete"
+    assert normalize_key("cmd+ForwardDelete", macos=True) == "super+ForwardDelete"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_forward_delete_name_is_macos_only(windows):
+    assert normalize_key("ctrl+delete", windows=windows) == "ctrl+Delete"
+    assert normalize_key("backspace", windows=windows) == "BackSpace"
+    with pytest.raises(ValueError, match="unsupported key or modifiers"):
+        normalize_key("ForwardDelete", windows=windows)
+
+
 @pytest.mark.parametrize("key", ["Plus", "super+plus", "cmd+Enter", "ctrl+ctrl+Esc", "NumpadEnter", "A", "Unknown"])
 def test_aliases_keep_existing_key_restrictions(key):
     with pytest.raises(ValueError, match="unsupported key or modifiers"):
