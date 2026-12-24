@@ -345,6 +345,57 @@ def test_host_preview_does_not_start_side_streams_for_each_window(monkeypatch):
     asyncio.run(run())
 
 
+def test_windows_preview_host_keeps_live_frames_for_window_captures(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from computer_use.client.watch import ensure_observation_frames, frame_controller, stop_watch
+    from computer_use.interaction.agent.requests import ObserveUI
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    open_ring = Mock()
+    monkeypatch.setattr(FrameRing, "open", open_ring)
+    wire = SimpleNamespace(
+        platform="windows",
+        preview_targets=SimpleNamespace(active=False),
+        capabilities={"nativeFrameStreamV1", "nativeWindowPreviewV1"},
+        request=AsyncMock(),
+    )
+    state = SimpleNamespace(
+        selection=SimpleNamespace(root=SimpleNamespace(root_window="window")),
+        name="UseCase",
+        selector="app",
+        directory={"surfaces": [{"window": "window", "title": "UseCase"}]},
+    )
+    entries = {
+        "window": SimpleNamespace(
+            name=state.name,
+            identity=SimpleNamespace(window="window", instance="instance"),
+            directory=state.directory,
+        )
+    }
+    controller = SimpleNamespace(
+        transport=wire,
+        state=lambda _: state,
+        interfaces=SimpleNamespace(windows=SimpleNamespace(_entries=entries)),
+        _executor=SimpleNamespace(run=lambda fn: asyncio.run(fn())),
+    )
+
+    async def run():
+        with frame_controller(controller):
+            await ensure_observation_frames(controller, ObserveUI(object(), "both", False, None))
+
+    try:
+        asyncio.run(run())
+        starts = [call.args[1] for call in wire.request.await_args_list if call.args[1].get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["selector"] == "UseCase"
+        assert starts[0]["title"] == "UseCase"
+    finally:
+        stop_watch(controller)
+
+
 def test_explicit_mac_watch_uses_the_posix_name_and_survives_preview_reads(monkeypatch):
     import asyncio
     from types import SimpleNamespace

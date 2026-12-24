@@ -263,7 +263,8 @@ async def _ensure_spec(controller, spec):
         # still collect fresh pixels through capture; starting a second producer
         # here would switch streams for every panel and displace explicit watch().
         transport = controller.transport
-        if getattr(transport, "preview_targets", None) is not None:
+        preview = getattr(transport, "preview_targets", None)
+        if preview is not None and getattr(preview, "active", True):
             if not transport.capabilities:
                 await transport.connect()
             if "nativeWindowPreviewV1" in transport.capabilities:
