@@ -161,11 +161,12 @@ import CoreGraphics
                             "capabilities": [
                                 "nativeWindowPreviewV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
-                                "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
+                                "nativeOpenPanelV1", "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
                                 "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
+                                "nativeFocusedProcessCatalogue",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText",

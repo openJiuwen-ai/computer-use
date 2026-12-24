@@ -16,6 +16,7 @@ import ApplicationServices
     let drags: NativeDragSession
     let recordEffect: () -> Void
     var windowReads: NativeChromiumWindowRead? = nil
+    var openPanel = NativeOpenPanel()
 
     func settlePendingWebPress(
         _ target: [String: Any], action: String, check: @MainActor () throws -> Void
