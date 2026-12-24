@@ -16,7 +16,7 @@ from threading import Event
 from time import monotonic
 
 import pytest
-from ax_feed import AXFeed
+from ax_feed import AXFeed, ObservedApp
 
 
 def test_slow_subscriber_skips_old_samples():
@@ -84,10 +84,19 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
 
     executor = NS(call=lambda fn: fn(), run=lambda fn: asyncio.run(fn()))
     controller = NS(state=lambda app: NS(running=NS(application="test")), reader=NS(directory=NS(surfaces=surfaces)))
-    app = NS(_executor=executor, _controller=controller, read=lambda **kw: "tree")
+
+    class FakeApp(ObservedApp):
+        def __init__(self):
+            self._executor = executor
+            self._controller = controller
+
+        def read(self, **kwargs):
+            return "tree"
+
+    app = FakeApp()
     from contextlib import nullcontext
 
-    monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=lambda name: app)))
+    monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=lambda name, app_class: app)))
     monkeypatch.setattr(freshness, "await_changes", changed)
     stop = Event()
     waits = []
@@ -99,7 +108,11 @@ def test_event_then_idle_refresh(monkeypatch, options, expected):
     monkeypatch.setattr(controller, "state", lambda app: NS(running=None))
     assert next(stream)[3] == "event"
     assert next(stream)[3] == "periodic"
-    app.read = lambda **kw: "Directory partial: accessibility permission unavailable"
+
+    def denied_read(**kwargs):
+        return "Directory partial: accessibility permission unavailable"
+
+    monkeypatch.setattr(app, "read", denied_read)
     with pytest.raises(PermissionError):
         next(stream)
 
@@ -129,14 +142,15 @@ def test_owner_change_during_read_discards_old_result(monkeypatch):
     target = [primary]
     calls = []
 
-    def bind(name):
+    def bind(name, *, app_class):
+        assert app_class is ObservedApp
+
         def read(**kwargs):
             calls.append(name)
             target[0] = helper
             return name
 
-        controller = NS(state=lambda app: NS(running=None))
-        return NS(_controller=controller, _executor=NS(call=lambda fn: fn()), read=read)
+        return NS(sample_generation=lambda: None, read=read)
 
     monkeypatch.setattr(computer_use, "Computer", lambda **kw: nullcontext(NS(app=bind)))
     stream = native_samples("Example", Event(), 5, lambda: target[0])

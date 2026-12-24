@@ -37,6 +37,8 @@ from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
 
+from computer_use import App
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -106,7 +108,9 @@ class AXFeed:
             if self._error:
                 raise RuntimeError("AX observer failed") from self._error
             item = self._latest
-            if self._closed or item is None or (max_age is not None and monotonic() - item.started > max_age):
+            if self._closed or item is None:
+                return None
+            if max_age is not None and monotonic() - item.started > max_age:
                 return None
             return item
 
@@ -132,7 +136,10 @@ class AXFeed:
             after = item.version
 
     def subscribe(self, after=0):
-        while (item := self.wait(after)) is not None:
+        while True:
+            item = self.wait(after)
+            if item is None:
+                return
             after = item.version
             yield item
 
@@ -170,28 +177,37 @@ def window_samples(name, stop, refresh, *, event_delay_ms=0):
         yield from native_samples(name, stop, refresh, current, event_delay_ms=event_delay_ms)
 
 
-def _sample_generation(app):
-    controller = app._controller
-    running = app._executor.call(lambda: controller.state(app).running)
-    if running is None:
-        return None
-    query = partial(controller.reader.directory.surfaces, running.application)
-    return app._executor.run(query).get("appChange")
+class ObservedApp(App):
+    """Bind notification waits to the same session as this app's reads."""
+
+    def sample_generation(self):
+        controller = self._controller
+        running = self._executor.call(lambda: controller.state(self).running)
+        if running is None:
+            return None
+        query = partial(controller.reader.directory.surfaces, running.application)
+        return self._executor.run(query).get("appChange")
+
+    def wait_for_change(self, stamp, delay_ms):
+        from computer_use.interaction.read.views.freshness import await_changes
+
+        wait = partial(await_changes, self._controller, stamp, delay_ms=delay_ms)
+        return self._executor.run(wait)
 
 
 def _wait_for_refresh(app, stamp, stop, *, refresh, current, window, event_delay_ms):
-    from computer_use.interaction.read.views.freshness import await_changes
-
     deadline = monotonic() + refresh
-    while not stop.is_set() and (left := deadline - monotonic()) > 0:
+    while not stop.is_set():
+        left = deadline - monotonic()
+        if left <= 0:
+            break
         if current and current() != window:
             return "window", ()
         if not stamp or not stamp.get("token") or stamp.get("available") is False:
             stop.wait(min(left, 0.2) if current else left)
             continue
         delay = max(1, min(300, int(left * 1000)))
-        wait = partial(await_changes, app._controller, stamp, delay_ms=delay)
-        verdict = app._executor.run(wait)
+        verdict = app.wait_for_change(stamp, delay)
         if verdict.reason == "unavailable":
             stamp = None
         elif verdict.changed:
@@ -234,9 +250,9 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
                     window = target
             owner = window[0] if window else name
             if app is None:
-                app = computer.app(owner)
+                app = computer.app(owner, app_class=ObservedApp)
             # Anchor before collection so a notification during a read triggers a follow-up.
-            stamp = _sample_generation(app) if reason != "initial" else None
+            stamp = app.sample_generation() if reason != "initial" else None
             started = monotonic()
             text = _read_tree(app)
             if current and current() != window:
@@ -252,8 +268,8 @@ def native_samples(name, stop, refresh, current=None, *, event_delay_ms=0):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     with AXFeed(sys.argv[1]) as feed:
         for sample in feed.subscribe():
             elapsed = round(1000 * (sample.finished - sample.started))
-            sys.stdout.write(f"{sample.version} {sample.reason} {len(sample.text)} {elapsed}\n")
-            sys.stdout.flush()
+            logging.getLogger(__name__).info("%d %s %d %d", sample.version, sample.reason, len(sample.text), elapsed)
