@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
@@ -9,14 +8,16 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from rich.console import Console
 
 from computer_use_agent.cli.config import initialize, load
 from computer_use_agent.cli.input import MessageInput
 from computer_use_agent.cli.journal import Journal
 from computer_use_agent.cli.main import main
 from computer_use_agent.cli.terminal import Terminal
-from rich.console import Console
 
 from .conftest import answer, tool_call
 
@@ -154,7 +155,53 @@ def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server,
     assert len(server.requests) == 1
 
 
-def test_interactive_commands_preserve_execution_session(model_server, tmp_path, monkeypatch):
+def _wait_for_cli_start(process, home):
+    # Journal creates an empty file before importing the framework. Only its
+    # flushed start event means the CLI has finished building the model.
+    runs = home / ".computer-use" / "agent" / "runs"
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            stdout, stderr = process.communicate(timeout=5)
+            raise AssertionError(f"CLI exited during startup ({process.returncode}): {stdout}{stderr}")
+        for journal in runs.glob("*/events.jsonl"):
+            with journal.open(encoding="utf-8") as stream:
+                first = stream.readline()
+            if first.endswith("\n"):
+                assert json.loads(first)["kind"] == "start", first
+                return journal
+        time.sleep(0.05)
+    raise AssertionError("CLI did not record the start event within 120 seconds")
+
+
+@contextmanager
+def _running_cli(server, home, *args):
+    path = home / "model.json"
+    config = {"model": "test-model", "api_key": "test-only", "api_base": server.api_base, "check_desktop": False}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    # Isolate the child journal and model configuration without changing the parent.
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+    for key in (
+        "API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL", "MODEL_PROVIDER", "API_KEY", "OPENAI_API_KEY"
+    ):
+        env.pop(key, None)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path), *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        yield process, _wait_for_cli_start(process, home)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+
+
+def test_interactive_commands_preserve_execution_session(model_server, tmp_path):
     server = model_server(
         [
             tool_call("counter = 7; print(counter)"),
@@ -163,34 +210,23 @@ def test_interactive_commands_preserve_execution_session(model_server, tmp_path,
             answer("Counter is 8"),
         ]
     )
-    path = tmp_path / "model.json"
-    path.write_text(
-        json.dumps(
-            {
-                "model": "test-model",
-                "api_key": "test-only",
-                "api_base": server.model().model_client_config.api_base,
-                "check_desktop": False,
-            }
+    with _running_cli(server, tmp_path) as (process, journal):
+        assert not server.requests
+        stdout, stderr = process.communicate(
+            input="/debug\nInitialize counter\n/normal\nIncrement counter\n/compact\n/new\n/exit\n",
+            timeout=40,
         )
-    )
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
-        monkeypatch.delenv(key, raising=False)
-    result = subprocess.run(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path)],
-        input="/debug\nInitialize counter\n/normal\nIncrement counter\n/compact\n/new\n/exit\n",
-        text=True,
-        capture_output=True,
-        timeout=40,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Counter is 8" in result.stdout
-    assert "已开始新对话" in result.stdout
-    assert "Python 会话保持" in result.stdout
-    assert "default_trace_id" not in result.stdout
-    assert not server.replies
+        assert process.returncode == 0, stdout + stderr
+        assert "Counter is 8" in stdout
+        assert "已开始新对话" in stdout
+        assert "Python 会话保持" in stdout
+        assert "default_trace_id" not in stdout
+        assert not server.replies
+        events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+        assert [event["data"]["content"] for event in events if event["kind"] == "user"] == [
+            "Initialize counter",
+            "Increment counter",
+        ]
 
 
 def test_multiline_terminal_input_restores_key_sequences(monkeypatch):
@@ -223,7 +259,7 @@ def test_multiline_terminal_input_restores_key_sequences(monkeypatch):
     assert ANSI_SEQUENCES.get("\x1b[13;2u") == previous
 
 
-def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
+def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path):
     import pytest
 
     if os.name != "posix":
@@ -232,46 +268,23 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
     server = model_server([
         tool_call(f"import time\nfrom pathlib import Path\nPath({str(entered)!r}).touch()\ntime.sleep(3)")
     ])
-    path = tmp_path / "model.json"
-    path.write_text(
-        json.dumps(
-            {
-                "model": "test-model",
-                "api_key": "test-only",
-                "api_base": server.model().model_client_config.api_base,
-                "check_desktop": False,
-            }
-        )
-    )
-    # The child interpreter needs its own fixture for the CLI journal directory.
-    (tmp_path / "sitecustomize.py").write_text(
-        f"from pathlib import Path\nPath.home = classmethod(lambda cls: cls({str(tmp_path)!r}))\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
-    for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL", "MODEL_PROVIDER", "API_KEY", "OPENAI_API_KEY"):
-        monkeypatch.delenv(key, raising=False)
-    process = subprocess.Popen(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path), "Wait until cancelled"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 30
-        records = []
-        while time.monotonic() < deadline:
-            records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
-            if records and entered.is_file():
-                break
+    with _running_cli(server, tmp_path, "Wait until cancelled") as (process, journal):
+        # A cold local model turn precedes MCP startup. Wait for the recorded
+        # request before measuring entry into the real tool. Never resend it.
+        request_deadline = time.monotonic() + 30
+        while process.poll() is None and time.monotonic() < request_deadline:
+            with journal.open(encoding="utf-8") as stream:
+                if any(json.loads(line)["kind"] == "tool_call" for line in stream if line.endswith("\n")):
+                    break
             time.sleep(0.05)
-        assert records and entered.is_file()
+        else:
+            raise AssertionError("CLI did not request a tool after startup")
+        deadline = time.monotonic() + 30
+        while not entered.is_file() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert entered.is_file(), "MCP did not enter the requested tool"
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=20)
         assert process.returncode == 130, stdout + stderr
-        events = [json.loads(line) for line in records[0].read_text().splitlines()]
+        events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
         assert sum(event["kind"] == "tool_call" and event["data"]["name"] == "computer_use" for event in events) == 1
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate()

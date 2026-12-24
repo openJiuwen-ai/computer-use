@@ -55,15 +55,20 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, input_mode="default"):
+    def __init__(self, *, allow_global_input=True, input_mode="default", browser=None):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
-        self.allow_global_input = allow_global_input
+        self.allow_global_input = allow_global_input and browser is None
         self.input_mode = input_mode
         description = input_description(input_mode)
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
         self._closing = None
+        self.browser = browser
+        if browser is not None:
+            # Install a different surface at startup. No REPL, reset, preview or experience callbacks.
+            browser.register(self.server)
+            return
         self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
         experiences = ExperienceLibrary() if os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1" else None
 
@@ -226,6 +231,9 @@ class ComputerUseServer:
         await asyncio.shield(self._closing)
 
     async def _close(self):
+        if self.browser is not None:
+            await self.browser.close()
+            return
         try:
             if self.session is not None:
                 await self.session.close()
@@ -233,21 +241,25 @@ class ComputerUseServer:
             await self.preview.close()
 
     async def run(self):
+        offered = (
+            types.ServerCapabilities(tools=types.ToolsCapability())
+            if self.browser is not None else capabilities()
+        )
         try:
             async with stdio_server() as (read, write):
                 await self.server.run(
                     read,
                     write,
                     InitializationOptions(
-                        server_name="computer-use", server_version=SDK_VERSION, capabilities=capabilities()
+                        server_name="computer-use", server_version=SDK_VERSION, capabilities=offered
                     ),
                 )
         finally:
             await self.close()
 
 
-async def main(*, allow_global_input=True, input_mode="default"):
-    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode)
+async def main(*, allow_global_input=True, input_mode="default", browser=None):
+    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode, browser=browser)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -271,6 +283,18 @@ def cli(argv=None):
     )
     parser.add_argument("--input-mode", choices=("default", "foreground"), default="default",
                         help="Use the foreground mouse and keyboard for macOS and Windows app input.")
+    browser = parser.add_argument_group("browser-only session")
+    browser.add_argument("--browser", action="store_true", help="Expose only browser_action in a managed window.")
+    browser.add_argument(
+        "--browser-headless", action="store_true", help="Use browser mode without native window input."
+    )
+    browser.add_argument("--browser-backend", choices=("playwright", "cdp"), help="Host choice for this session.")
+    browser.add_argument("--browser-chooser-cancel", action="store_true",
+                         help="Allow one verified Open panel check with Cancel only (Mac, headed CDP).")
+    browser.add_argument("--browser-executable", help="Host-selected Chrome executable for browser mode.")
+    browser.add_argument(
+        "--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000)."
+    )
     # Existing MCP launch configurations may still pass the retired display name.
     parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
     isolated = parser.add_argument_group("isolated desktop")
@@ -298,6 +322,30 @@ def cli(argv=None):
         help="Seconds to wait for the isolated desktop (default: %(default)s).",
     )
     args = parser.parse_args(argv)
+    headed_cdp = args.browser and not args.browser_headless and args.browser_backend == "cdp"
+    if args.browser_chooser_cancel and not headed_cdp:
+        parser.error("--browser-chooser-cancel requires --browser --browser-backend cdp with a visible window.")
+    if args.browser or args.browser_headless:
+        from .browser import BrowserWorker
+
+        if args.input_mode != "default":
+            parser.error("Browser mode does not support foreground desktop input.")
+
+        if args.desktop != "main":
+            parser.error("Browser mode requires the main desktop.")
+        if args.browser_timeout_ms is not None and args.browser_timeout_ms <= 0:
+            parser.error("--browser-timeout-ms must be positive.")
+        worker = BrowserWorker(
+            backend=args.browser_backend or "playwright",
+            headless=args.browser_headless,
+            executable=args.browser_executable,
+            timeout_ms=args.browser_timeout_ms or 15000,
+            **({"chooser_cancel": True} if args.browser_chooser_cancel else {}),
+        )
+        asyncio.run(main(allow_global_input=False, browser=worker))
+        return
+    if args.browser_backend or args.browser_executable is not None or args.browser_timeout_ms is not None:
+        parser.error("Browser options require --browser or --browser-headless.")
     if args.desktop == "isolated":
         from .isolated import run_isolated
 

@@ -35,6 +35,9 @@ _VISIBILITY_ADMISSION = LostReply(
 )
 _ACTIVITY_CLEANUP = LostReply(True, "application activity scope cleanup is unconfirmed")
 REQUEST_EFFECTS = {
+    "prepareOpenPanel": _READ,
+    "observeOpenPanel": _READ,
+    "cancelOpenPanel": LostReply(True, "open panel cancellation is unconfirmed"),
     "begin": _ADMISSION,
     "inspect": _READ,
     "capture": _READ,
@@ -105,6 +108,16 @@ screen_point = obj({"x": number(), "y": number()})
 def decode_point_location_request(value):
     """Location is a read-only conversion, not input or target preparation."""
     return obj({"target": binding, "point": screen_point.nullable()}).parse(value)
+
+
+def decode_open_panel_origin(value):
+    return obj(
+        {"pid": number(integer=True, min=1), "instance": identity, "rootWindow": identity, "surface": identity}
+    ).parse(value)
+
+
+def decode_open_panel_ticket(value):
+    return obj({"ticket": identity}).parse(value)
 
 
 def decode_operation_token(value):
@@ -508,7 +521,13 @@ _inspect_queries = {
             "runningHint": identity.optional(),
         }
     ),
-    "windowCatalogue": obj(dict(kind=enum("windowCatalogue"), appName=identity)),
+    "windowCatalogue": obj(
+        {
+            "kind": enum("windowCatalogue"),
+            "appName": identity,
+            "focusedProcess": number(integer=True, min=1, max=2147483647).optional(),
+        }
+    ),
     "surfaceBatch": obj(
         dict(kind=enum("surfaceBatch"), applications=array(identity, min=1, max=64), profile=enum("visual").optional())
     ),
@@ -787,7 +806,25 @@ def validate_click_receipt(value, target, dispatch, cleanup_result):
         raise ValueError("protocol: submitted request input cannot be notDispatched")
 
 
+_PANEL_RECEIPTS = {
+    "panel_not_observed": ("notDispatched", False),
+    "panel_changed": ("notDispatched", False),
+    "panel_binding_lost": ("notDispatched", False),
+    "cancel_unconfirmed": ("unknown", False),
+    "panel_closed": ("dispatched", True),
+    "close_unverified": ("dispatched", False),
+}
+
 _schemas = {
+    "prepareOpenPanel": obj({"ticket": identity}),
+    "observeOpenPanel": obj({"status": enum("pending", "open")}),
+    "cancelOpenPanel": obj(
+        {
+            "dispatch": enum("dispatched", "notDispatched", "unknown"),
+            "reason": enum(*_PANEL_RECEIPTS),
+            "closed": boolean(),
+        }
+    ),
     "locatePoint": obj({"point": screen_point}),
     "begin": obj(
         dict(
@@ -1030,6 +1067,10 @@ def decode_execution_result(method, value, *, retain_observation=False):
         validate_driver_payload(value)
         return value
     result = _schemas[method].parse(value)
+    if method == "cancelOpenPanel":
+        if _PANEL_RECEIPTS[result["reason"]] != (result["dispatch"], result["closed"]):
+            raise ValueError("protocol: inconsistent open panel receipt")
+        return result
     bound = result.get("target") or result.get("binding")
     if bound is not None and "global" in bound and bound["global"] is not True:
         raise ValueError("protocol: invalid global input scope")
