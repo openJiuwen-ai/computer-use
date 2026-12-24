@@ -27,7 +27,7 @@ IS_PROTECTED_FIELD = """el => {
 
 # Keep the last focus, editable state, geometry and receiver checks together
 # in an isolated world. A page can override elementFromPoint in its own world.
-_INSPECT = """function(kind, stage, within, prefix, keys) {
+_INSPECT = """function(kind, stage, within, prefix, keys, picker) {
     const el = this;
     if (!(el instanceof Element) || !el.isConnected || el.ownerDocument !== document)
         return {reason:"stale_ref"};
@@ -116,6 +116,28 @@ _INSPECT = """function(kind, stage, within, prefix, keys) {
         if (!inner || inner === hit) break;
         hit = inner;
     }
+    if (picker && kind === "click") {
+        // Bind the exact target, not an arbitrary button on a page that also contains a file field.
+        const field = 'input[type="file" i]';
+        const label = el.closest('label')?.control;
+        const proxy = el.matches('a, [role=button], button[type=button]');
+        const inputs = [...document.querySelectorAll(field)];
+        const related = inputs.filter(input => {
+            if (input === el || input === label || el.contains(input)) return true;
+            if (!proxy || !el.parentElement?.contains(input)) return false;
+            // Plupload-style proxy, with one same-sized file input under the visible button.
+            const box = input.getBoundingClientRect();
+            return ['left','top','right','bottom'].every(edge => Math.abs(r[edge]-box[edge]) <= 1);
+        });
+        if (picker === "check") {
+            if (related.length !== 1 || related[0].matches(':disabled, [inert]') ||
+                inputs.some(input => input.files?.length !== 0)) return {reason:"picker_target_unverified"};
+            if (!document.hasFocus() || document.visibilityState !== "visible")
+                return {reason:"tab_not_foreground"};
+        } else if (related.length || hit?.matches(field)) {
+            return {reason:"picker_grant_required"};
+        }
+    }
     // A child icon is expected; a nested control can perform a different action.
     const nested = hit?.closest('a[href],button,input,select,textarea,[role=button],[role=link]');
     if (!el.contains(hit) || (nested && nested !== el && el.contains(nested))) {
@@ -175,6 +197,7 @@ async def _inspect(tab, object_id, action, stage, prefix=None):
                 {"value": action.get("target", {}).get("within")},
                 {"value": prefix if stage == "keys" else action.get("text")},
                 {"value": action.get("entry") == "keys"},
+                {"value": action.get("_picker")},
             ],
             "returnByValue": True,
         },
