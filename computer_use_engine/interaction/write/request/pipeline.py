@@ -15,6 +15,7 @@ from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.global_input import foreground_enabled, foreground_write
 from computer_use.interaction.operation import HostOperation
 from computer_use.interaction.query.pipeline import AppScopeReconciliation
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.observation import WriteWithObservation
 from computer_use.interaction.write.request.passes.materialize_action_result import stage as materialize_action_result
@@ -74,6 +75,13 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
         options: Record = {"path": request.path, "query_timeout_ms": request.query_timeout_ms, "_control": control}
         if request.forward_current:
             options["forward_current"] = True
+
+        # The input about to be dispatched can change this application's content without any
+        # notification reaching the observer, so the generation token no longer guarantees that
+        # this application's retained tree still matches. Invalidate it first: every later read
+        # of this application then collects fresh facts, whether or not the write has an
+        # automatic post-write observation.
+        tree_cache.forget_target(plan.target)
 
         async def dispatch(target):
             if foreground_enabled(self.controller) and request.owner is not None and isinstance(target, Binding):

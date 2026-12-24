@@ -21,6 +21,7 @@ from computer_use.interaction.read.acquisition.components.support import (
     require_observation_session,
     retain_expired_image_trees,
 )
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
@@ -120,6 +121,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 # A visual catalogue may omit AX. Enrichment and the exact
                 # child's probe consume one allowance, not two fresh budgets.
                 directory = await refresh(controller, ui, accessibility=True)
+                tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                 ensure_current_session()
                 permitted = scoped_members(ui, request.related, directory)
                 plan.update(directory, permitted)
@@ -277,6 +279,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         if confirmed_directory is not None:
                             adopt(controller, ui, confirmed_directory)
                             directory = confirmed_directory
+                            # The close transition moved this read onto a newer generation
+                            # than the one the batch started with.
+                            tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                             permitted = scoped_members(ui, related, directory)
                             plan.update(directory, permitted)
                             continue
@@ -301,6 +306,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         )
                         if changed:
                             directory = await refresh(controller, ui, accessibility=True)
+                            # The change woke a newer generation; collect the re-read member
+                            # against it instead of the batch's opening token.
+                            tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                             permitted = scoped_members(ui, related, directory)
                             plan.update(directory, permitted)
                             # A projected sheet can share its parent's AX binding.
@@ -342,6 +350,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     controller, ui, accessibility=related is not None or view != "image" or bool(visual_supplements),
                     **({"response_window": plan.early_tree.window} if finish_response and plan.early_tree else {}),
                 )
+                tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
                 permitted = scoped_members(ui, related, directory)
                 if finish_response and not parts and not request.explicit_window:
                     plan.anchor = anchor = related.preferred(directory, anchor)
@@ -473,17 +482,23 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     controller.port.calls.limit(600) if optional_pixels else nullcontext(),
                     write_result_observation() if automatic else nullcontext(),
                 ):
-                    part = await reader.member(
-                        ui,
-                        item,
-                        member_view,
-                        max_nodes=DEFAULT_WINDOW_MAX_NODES
-                        if not parts or recollecting or identity == plan.menu_origin
-                        else 200,
-                        component_budget_ms=2000 if related is not None and not member_request.explicit_read else None,
-                        **({"attached_tree": attached_tree} if attached_tree is not None else {}),
-                        **source.member_options(controller, ui, member_request, item, member_view, recollecting),
-                    )
+                    # A component that was explicitly invalidated (a host whose menu closed,
+                    # a window whose scope changed) is collected again on purpose: its retained
+                    # batch describes the state before that evidence arrived.
+                    capture = tree_cache.forced() if recollecting else nullcontext()
+                    component_budget = 2000 if related is not None and not member_request.explicit_read else None
+                    with capture:
+                        part = await reader.member(
+                            ui,
+                            item,
+                            member_view,
+                            max_nodes=DEFAULT_WINDOW_MAX_NODES
+                            if not parts or recollecting or identity == plan.menu_origin
+                            else 200,
+                            component_budget_ms=component_budget,
+                            **({"attached_tree": attached_tree} if attached_tree is not None else {}),
+                            **source.member_options(controller, ui, member_request, item, member_view, recollecting),
+                        )
             except (ComputerUseError, TimeoutError) as error:
                 if check_response:
                     raise_unrecoverable_observation_error(controller, directory["session"], read_generation, error)
