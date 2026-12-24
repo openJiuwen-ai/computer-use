@@ -38,7 +38,7 @@ namespace ComputerUse.Windows
         readonly int key, modifiers;
         readonly Window target;
         readonly double deadline;
-        readonly bool recovery, button;
+        readonly bool recovery, button, foregroundAccelerator;
         AutoResetEvent nextButton;
         ManualResetEventSlim foregroundEnded;
         Exception buttonError;
@@ -71,12 +71,13 @@ namespace ComputerUse.Windows
 
         DirectedQueueState(Window target, uint thread, int key, int modifiers, double deadline,
                            bool recovery = false, bool enter = false,
-                           bool button = false, bool standby = false)
+                           bool button = false, bool standby = false, bool foregroundAccelerator = false)
         {
             this.target = target;
             this.recovery = recovery;
             this.button = button;
             this.standby = standby;
+            this.foregroundAccelerator = foregroundAccelerator;
             this.thread = thread;
             this.key = key;
             this.modifiers = modifiers;
@@ -169,6 +170,40 @@ namespace ComputerUse.Windows
                 PhysicalKeyDown(code) && !ForegroundCapture(thread);
         }
 
+        bool ForegroundAcceleratorReady()
+        {
+            uint pid;
+            var foreground = Native.GetForegroundWindow();
+            if (foreground == IntPtr.Zero || Native.GetWindowThreadProcessId(foreground, out pid) != thread ||
+                Native.GetWindowThreadProcessId(target.Handle, out pid) != thread || pid != target.Pid)
+                return false;
+            var info = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            return Native.GetGUIThreadInfo(thread, ref info) && info.MenuOwner == IntPtr.Zero &&
+                info.MoveSize == IntPtr.Zero;
+        }
+
+        // A foreground accelerator is read from the receiver key table.
+        // Borrow that table only while the addressed window is already
+        // foreground, then restore the saved snapshot before detaching.
+        internal static DirectedQueueState StartForegroundAccelerator(Window target, uint thread, int key, int modifiers,
+                                                                      double deadline)
+        {
+            var lease = new DirectedQueueState(target, thread, key, modifiers, deadline, foregroundAccelerator: true);
+            if (modifiers == 0 || !lease.ForegroundAcceleratorReady()) return null;
+            lease.worker.Start();
+            try
+            {
+                lease.Activate();
+                if (!lease.Applied)
+                {
+                    lease.Dispose();
+                    return null;
+                }
+                return lease;
+            }
+            catch { lease.Dispose(); throw; }
+        }
+
         internal static DirectedQueueState Start(Window target, uint thread, int key, int modifiers, double deadline,
                                                  Action approach = null,
                                                  bool button = false, bool standby = false, Action capturing = null)
@@ -221,8 +256,75 @@ namespace ComputerUse.Windows
             finally { lease.Dispose(); }
         }
 
+        void RunForegroundAccelerator()
+        {
+            bool attached = false, ownsBit = false;
+            uint me = Native.GetCurrentThreadId();
+            byte[] saved = null;
+            try
+            {
+                Message ignored;
+                PeekMessage(out ignored, IntPtr.Zero, 0, 0, 0);
+                DirectedQueueTransition.BeforeChange();
+                target.Validate();
+                if (release.IsSet || !ForegroundAcceleratorReady() || !AttachThreadInput(me, thread, true)) return;
+                attached = true;
+                target.Validate();
+                if (release.IsSet || !ForegroundAcceleratorReady()) return;
+                saved = new byte[256];
+                if (!GetKeyboardState(saved)) return;
+                var state = (byte[])saved.Clone();
+                QueueModifiers.Project(state, modifiers);
+                if (key != 0) state[key] |= 128;
+                if (!SetKeyboardState(state)) return;
+                ownsBit = Applied = true;
+                ready.Set();
+                release.Wait((int)Math.Max(1, deadline - NativeDragSession.Uptime));
+            }
+            catch (Exception e) { error = e; }
+            finally
+            {
+                try
+                {
+                    if (ownsBit)
+                    {
+                        if (!RestoreAccelerator(saved))
+                            throw new Failure("execution_unknown", "foreground accelerator state release was not confirmed");
+                    }
+                }
+                catch (Exception e) { error = e; }
+                finally
+                {
+                    if (attached)
+                    {
+                        DirectedQueueTransition.BeforeChange();
+                        if (!AttachThreadInput(me, thread, false) && Native.IsWindow(target.Handle))
+                            error = new Failure("execution_unknown", "directed queue detach was not confirmed");
+                    }
+                    restored.Set();
+                    ready.Set();
+                }
+            }
+        }
+
+        bool RestoreAccelerator(byte[] saved)
+        {
+            if (saved == null) return false;
+            var state = (byte[])saved.Clone();
+            // A modifier the user is still holding belongs to the user.
+            if (PhysicalKeyDown(16)) { state[16] |= 128; state[0xa0] |= 128; }
+            if (PhysicalKeyDown(17)) { state[17] |= 128; state[0xa2] |= 128; }
+            if (PhysicalKeyDown(18)) { state[18] |= 128; state[0xa4] |= 128; }
+            return SetKeyboardState(state);
+        }
+
         void Run()
         {
+            if (foregroundAccelerator)
+            {
+                RunForegroundAccelerator();
+                return;
+            }
             bool attached = false, ownsBit = false;
             uint me = Native.GetCurrentThreadId();
             try

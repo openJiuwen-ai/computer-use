@@ -58,6 +58,15 @@ def test_named_window_and_write_verification_use_the_evidence_already_available(
     assert "explicit refresh" in INSTRUCTIONS
 
 
+def test_navigation_uses_the_returned_page_instead_of_a_fixed_sleep():
+    """A search left the earlier submit visible; fixed sleeps and a second submit added retries."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "Do not insert a fixed sleep" in text
+    assert "read again" in text
+    assert "newly named entry" in text
+    assert "enough to wait for navigation" not in text
+
+
 def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():
     """Repeated submits cost a duplicate payment; a stale record cost a task."""
     for value in ("read the list, detail or control it writes to",
