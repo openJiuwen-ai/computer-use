@@ -350,7 +350,8 @@ class ComputerUseToolkit:
     def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
-        self.connection = McpConnection(self.config.mcp_config(), stderr=stderr, browser=self.config.browser)
+        mcp = self.config.mcp_config()
+        self.connection = McpConnection(mcp, stderr=stderr, browser=self.config.browser)
         self.on_event = on_event
         self.realtime = None
         self._closing = None
@@ -361,13 +362,17 @@ class ComputerUseToolkit:
         self.recovery = WindowRecovery(self.config.allow_global_input)
         if self.config.browser:
             self.routing = None
-            schema = browser_input_schema(headless=self.config.browser_headless)
+            chooser = "--browser-chooser-cancel" in mcp.args
+            if chooser and (self.config.browser_headless or self.config.browser_backend != "cdp"):
+                raise ValueError("Chooser cancellation requires headed CDP")
+            schema = browser_input_schema(headless=self.config.browser_headless, chooser_cancel=chooser)
             self.tools = [
                 DesktopTool(
                     self,
                     name=BROWSER_TOOL,
                     description=browser_description(
-                        headless=self.config.browser_headless, backend=self.config.browser_backend
+                        headless=self.config.browser_headless, backend=self.config.browser_backend,
+                        chooser_cancel=chooser,
                     ),
                     properties=schema["properties"],
                     required=schema["required"],

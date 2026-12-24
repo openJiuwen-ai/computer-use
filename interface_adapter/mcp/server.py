@@ -289,6 +289,8 @@ def cli(argv=None):
         "--browser-headless", action="store_true", help="Use browser mode without native window input."
     )
     browser.add_argument("--browser-backend", choices=("playwright", "cdp"), help="Host choice for this session.")
+    browser.add_argument("--browser-chooser-cancel", action="store_true",
+                         help="Allow one verified Open panel check with Cancel only (Mac, headed CDP).")
     browser.add_argument("--browser-executable", help="Host-selected Chrome executable for browser mode.")
     browser.add_argument(
         "--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000)."
@@ -320,6 +322,9 @@ def cli(argv=None):
         help="Seconds to wait for the isolated desktop (default: %(default)s).",
     )
     args = parser.parse_args(argv)
+    headed_cdp = args.browser and not args.browser_headless and args.browser_backend == "cdp"
+    if args.browser_chooser_cancel and not headed_cdp:
+        parser.error("--browser-chooser-cancel requires --browser --browser-backend cdp with a visible window.")
     if args.browser or args.browser_headless:
         from .browser import BrowserWorker
 
@@ -334,7 +339,8 @@ def cli(argv=None):
             backend=args.browser_backend or "playwright",
             headless=args.browser_headless,
             executable=args.browser_executable,
-            timeout_ms=args.browser_timeout_ms or 15000
+            timeout_ms=args.browser_timeout_ms or 15000,
+            **({"chooser_cancel": True} if args.browser_chooser_cancel else {}),
         )
         asyncio.run(main(allow_global_input=False, browser=worker))
         return

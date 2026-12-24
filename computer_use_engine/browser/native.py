@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Bind browser evidence to the directed App image and pointer paths."""
 
+import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -47,6 +48,10 @@ class BrowserDesktop:
             self._executor.close_if_owned()
             raise
 
+    @property
+    def panel_controller(self):
+        return self._controller
+
     def close(self):
         self._desktop.close()
 
@@ -66,6 +71,13 @@ class BrowserDesktop:
         if not all(identity.get(key) for key in ("pid", "windowId", "contextId", "targetId", "documentId", "bounds")):
             raise Blocked("incomplete_identity")
         catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
+        # A cold AX connection may time out before the app publishes its focused
+        # window. Retry empty reads only, never an input or a disputed binding.
+        for delay in (0.12, 0.25, 0.4):
+            if catalogue.windows:
+                break
+            await asyncio.sleep(delay)
+            catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
         if len(catalogue.windows) != 1 or catalogue.windows[0].app_is_foreground is not True:
             raise Blocked("window_not_foreground")
         window = catalogue.windows[0]

@@ -139,8 +139,23 @@ _VALIDATOR = Draft202012Validator({
 })
 
 
-def description(*, headless, backend="playwright"):
+def description(*, headless, backend="playwright", chooser_cancel=False, borrowed=False):
     note = " Structured drag is unavailable in this session." if backend == "cdp" else ""
+    if chooser_cancel:
+        return (
+            'A native Open panel check is available. For a request to open and cancel a local file picker, '
+            'use checkFileChooser INSTEAD of click on the visible local upload control, e.g. '
+            '{"kind":"checkFileChooser","target":{"by":"ref","snapshotId":"<latest>","ref":"e2"}}. '
+            'This single-use action clicks that control, verifies the Mac panel, presses only Cancel and '
+            'checks the original document. It cannot choose or upload files. Never trigger the file control '
+            'with a regular click. If successful, inspect a fresh snapshot to verify the page. '
+            'On an uncertain result, stop. No arbitrary desktop access. '
+            + ("Stay on the one authorized document. No navigation, tab list or switching. " if borrowed else "")
+            + DESCRIPTION + note
+        )
+    if borrowed:
+        return ("Only the host-authorized page is accessible. Start with snapshot. Do not navigate, "
+                "switch or list tabs. No desktop access. " + DESCRIPTION + note)
     if headless:
         return (
             "This headless session controls web content only. Browser menus, system shortcuts and native "
@@ -155,12 +170,17 @@ def description(*, headless, backend="playwright"):
     )
 
 
-def input_schema(*, headless):
+def input_schema(*, headless, chooser_cancel=False, borrowed=False):
     """Expose only available observation modes, without changing the shared wire validator."""
-    if not headless:
+    if not headless and not chooser_cancel and not borrowed:
         return INPUT_SCHEMA
     schema = deepcopy(INPUT_SCHEMA)
     fields = schema["properties"]
+    actions = fields["kind"]["enum"]
+    if borrowed:
+        actions[:] = [k for k in actions if k not in ("navigate", "tabs", "switch", "newPage", "closePage")]
+    if chooser_cancel and not headless:
+        actions.append("checkFileChooser")
     fields["mode"]["enum"] = ["dom"]
     for name in ("target", "to"):
         target = fields[name]["properties"]
@@ -215,7 +235,25 @@ def project(receipt):
 class BrowserWorker:
     """Serialize SDK ownership and close on one worker thread, with no Python execution tools."""
 
-    def __init__(self, *, headless=False, executable=None, timeout_ms=15000, backend="playwright"):
+    def __init__(
+        self, *, headless=False, executable=None, timeout_ms=15000, backend="playwright", chooser_cancel=False,
+        endpoint=None, target_id=None, expected_document=None, expected_origin=None,
+    ):
+        self._options = {}
+        self.borrowed = endpoint is not None
+        grant = (endpoint, target_id, expected_document, expected_origin)
+        if any(v is not None for v in grant):
+            if backend != "cdp" or not all(isinstance(v, str) and v for v in grant):
+                raise ValueError("An existing page requires a complete host-supplied CDP grant.")
+            self._options.update(endpoint=endpoint, target_id=target_id,
+                                 expected_document=expected_document, expected_origin=expected_origin)
+        self.chooser_cancel = chooser_cancel
+        if chooser_cancel:
+            if headless or backend != "cdp":
+                raise ValueError("Chooser cancellation needs headed CDP.")
+            self._options.update(chooser_cancel=True)
+        self._schema = input_schema(headless=headless, chooser_cancel=chooser_cancel, borrowed=self.borrowed)
+        self._validator = Draft202012Validator({**_VALIDATOR.schema, "properties": self._schema["properties"]})
         self.backend = backend
         self.headless = headless
         self.executable = executable
@@ -232,7 +270,8 @@ class BrowserWorker:
             from computer_use.browser import BrowserSession
 
             self._session = BrowserSession(
-                headless=self.headless, executable=self.executable, native=not self.headless, backend=self.backend
+                headless=self.headless, executable=self.executable, backend=self.backend,
+                native=not (self.headless or self.chooser_cancel or self.borrowed), **self._options,
             )
         receipt = self._session.perform(action, timeout_ms=self.timeout_ms, cancel=cancel)
         return self._progress.record(action, receipt)
@@ -245,7 +284,7 @@ class BrowserWorker:
             future.exception()
 
     async def call(self, action):
-        if not _VALIDATOR.is_valid(action):
+        if not self._validator.is_valid(action):
             return _failure("invalid_action", status="error")
         action_id = action.get("actionId")
         if self._closing is not None:
@@ -282,8 +321,9 @@ class BrowserWorker:
             return [
                 types.Tool(
                     name=TOOL_NAME,
-                    description=description(headless=self.headless, backend=self.backend),
-                    inputSchema=input_schema(headless=self.headless),
+                    description=description(headless=self.headless, backend=self.backend,
+                                            chooser_cancel=self.chooser_cancel, borrowed=self.borrowed),
+                    inputSchema=self._schema,
                     annotations=types.ToolAnnotations(
                         readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
                     ),

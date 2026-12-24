@@ -58,6 +58,7 @@ class AgentConfig:
     browser_executable: str | None = None
     browser_timeout_ms: int = 15000
     browser_backend: str = "playwright"
+    browser_chooser_cancel: bool = False
 
     def __post_init__(self):
         if self.input_mode not in ("default", "foreground"):
@@ -76,6 +77,12 @@ class AgentConfig:
             raise ValueError("browser_backend must be playwright or cdp")
         if self.browser and self.input_mode != "default":
             raise ValueError("Browser mode does not support foreground desktop input.")
+        if not isinstance(self.browser_chooser_cancel, bool):
+            raise TypeError("browser_chooser_cancel must be a boolean")
+        if self.browser_chooser_cancel and (self.browser_headless or self.browser_backend != "cdp"):
+            raise ValueError("Chooser cancellation requires headed CDP")
+        if self.browser_chooser_cancel and self.mcp is not None and "--browser-chooser-cancel" not in self.mcp.args:
+            raise ValueError("Custom MCP server must enable chooser cancellation")
         custom_browser = self.browser_timeout_ms != 15000 or self.browser_backend != "playwright"
         if not self.browser and any((self.browser_headless, self.browser_executable, custom_browser)):
             raise ValueError("Browser options require browser=True")
@@ -90,6 +97,7 @@ class AgentConfig:
                     "-m",
                     "computer_use_mcp",
                     "--browser-headless" if self.browser_headless else "--browser",
+                    *(("--browser-chooser-cancel",) if self.browser_chooser_cancel else ()),
                     "--browser-timeout-ms",
                     str(self.browser_timeout_ms),
                     *(("--browser-backend", self.browser_backend) if self.browser_backend != "playwright" else ()),
