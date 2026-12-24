@@ -17,7 +17,7 @@ namespace ComputerUse.Windows
         {
             var send = provider.Prepare(state, plan.Unit, plan.Contract.Action, plan.Text, r);
             var dropDown = provider as INativeDropDownCommit;
-            if (dropDown == null || plan.Contract.ExplicitAction || plan.Contract.Action != "SelectionItem.Select")
+            if (dropDown == null || plan.Contract.Action != "SelectionItem.Select")
                 return send;
             var commit = dropDown.CommitDropDownSelection(state, r);
             if (commit == null)

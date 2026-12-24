@@ -462,7 +462,8 @@ class ComputerUseToolkit:
     def system_prompt(self):
         if self.config.browser:
             return BROWSER_INSTRUCTIONS
-        prompt = system_prompt(routing=self.routing is not None)
+        has_routes = bool(self.routing.registry.all()) if self.routing is not None else False
+        prompt = system_prompt(routing=self.routing is not None, has_registered_routes=has_routes)
         if self.config.allow_global_input:
             if sys.platform == "win32":
                 prompt += (
@@ -481,17 +482,24 @@ class ComputerUseToolkit:
                 "After a dispatched navigation click, check computer.list_windows(app_name=display_name) "
                 "and inspect any new window before deciding on another action."
             )
-        if self.config.continuous_observation:
-            prompt += (
-                "\nGroup already determined operations into one computer_use script. Resolve independent controls "
-                "from the observed window, then act in order. Use .click(observe=False) for independent Element "
-                "clicks with one final read. Reuse result.observation. Check simple dependencies locally: when a "
-                "previous edit can update another short plain text field, use page = field.read_text() and skip "
-                "the edit if page.next is None and page.text already matches the requested value. Otherwise "
-                "complete the read before deciding, edit only as needed and verify. End the batch at an unexpected "
-                "dialog or when navigation, focus or target identity requires new evidence. Recheck after navigation. "
-                "After interruption inspect current state before deciding what remains. Never repeat uncertain input."
-            )
+        prompt += (
+            "\n`computer` is pre-bound in script scope (do not `import computer_use`). "
+            "Group already determined operations into one computer_use script. Bind or launch a known "
+            "application directly with app = computer.app(name); app.read() in one step instead of probing "
+            "processes via shell first. Resolve independent controls from the observed window, then act in "
+            "order: sequential writes in one script automatically coalesce intermediate observations, and use "
+            ".click(observe=False) for independent Element clicks with one final read. When the last step of a "
+            "batch opens a dialog, dropdown or new view whose controls you need next, end that same script with "
+            "app.read(view='tree') (without pinning the old window=) so the newly opened popup surface and its "
+            "tree arrive immediately. Never insert multi-second time.sleep(5) waits; if navigation is loading, "
+            "poll computer.list_windows(app_name=...) in short 0.4s steps (up to 3s) until the title updates. "
+            "Reuse result.observation. Check simple dependencies "
+            "locally: when a previous edit can update another short plain text field, use page = field.read_text() "
+            "and skip the edit if page.next is None and page.text already matches the requested value. Otherwise "
+            "complete the read before deciding, edit only as needed and verify. End the batch at an unexpected "
+            "dialog or when navigation, focus or target identity requires new evidence. Recheck after navigation. "
+            "After interruption inspect current state before deciding what remains. Never repeat uncertain input."
+        )
         return prompt
 
     def emit(self, kind, data):

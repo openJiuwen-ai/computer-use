@@ -70,14 +70,18 @@ def fixture(tmp_path):
         process.wait(timeout=10)
 
 
-def pick(path, combo, item, opened):
+def pick(path, combo, item, opened, *, explicit_select=False):
     from computer_use import Computer
 
     with Computer() as computer:
         app = computer.app("combo_commit")
         app.element(ref(app.read(view="tree").text, combo)).click()
         assert wait_state(path, opened)
-        app.element(ref(app.read(view="tree").text, item)).click()
+        element = app.element(ref(app.read(view="tree").text, item))
+        if explicit_select:
+            element.perform_action("SelectionItem.Select")
+        else:
+            element.click()
 
 
 def test_clicking_open_drop_down_item_commits_and_closes_the_list(fixture):
@@ -92,4 +96,17 @@ def test_picking_save_dialog_type_keeps_the_dialog_open(fixture):
     path = fixture("dialog")
     pick(path, r"collapsed\) (保存类型|Save as type):", r"No Extension", lambda current: current["dropped"])
     final = wait_state(path, lambda current: not current["dropped"])
+    assert final == {"open": True, "saved": False, "selected": 2, "dropped": False}
+
+
+def test_selecting_open_drop_down_item_explicitly_commits_and_closes_the_list(fixture):
+    path = fixture("dialog")
+    pick(
+        path,
+        r"collapsed\) (保存类型|Save as type):",
+        r"No Extension",
+        lambda current: current["dropped"],
+        explicit_select=True,
+    )
+    final = wait_state(path, lambda current: not current["dropped"], timeout=2.0)
     assert final == {"open": True, "saved": False, "selected": 2, "dropped": False}

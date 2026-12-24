@@ -581,7 +581,7 @@ namespace ComputerUse.Windows
         public Action CommitDropDownSelection(NativeObjectState state, Request r)
         {
             var node = state.Native as NativeNodeRecord;
-            if (node == null || state.Role != "ControlType.ListItem")
+            if (node == null || (state.Role != null && state.Role != "ControlType.ListItem"))
                 return null;
             var list = IntPtr.Zero;
             var current = node.Element;
@@ -596,6 +596,8 @@ namespace ComputerUse.Windows
             }
             r.Check();
             if (list == IntPtr.Zero || Native.Class(list) != "ComboLBox" || !Native.IsWindowVisible(list))
+                return null;
+            if (state.Role == null && node.Element.Native.CurrentControlType != ControlType.ListItem.Id)
                 return null;
             return WithRepaint(NativeDropDownCommit.Click(list, r));
         }
