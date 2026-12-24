@@ -15,6 +15,8 @@ from computer_use_linux.contracts.protocol import Failure, gap
 
 
 class NativeAccessibility:
+    read_events = None
+
     def __init__(self):
         import gi
 
@@ -138,6 +140,8 @@ class NativeAccessibility:
             return
         obj = event.source
         if obj is not None:
+            if self.read_events is not None:
+                self.read_events.record(self.native_key(obj), kind)
             if kind == "object:state-changed:focused":
                 key = self.native_key(obj)
                 if event.detail1:
