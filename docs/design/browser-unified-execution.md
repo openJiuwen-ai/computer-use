@@ -138,7 +138,6 @@ computer-use/
 │           ├── driver.py                管理 Chrome 与页面
 │           ├── transport.py             CDP 连接和会话
 │           ├── borrowed.py              限定授权的既有页面
-│           ├── authorized.py            只向模型提供宿主准许的控件
 │           ├── locator.py               直连后端的目标查找
 │           ├── photo.py                 等待商品主图就绪并裁图
 │           ├── region.py                裁剪画布，复核实际接收元素
