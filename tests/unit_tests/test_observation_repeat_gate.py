@@ -95,8 +95,8 @@ def test_summary_expires():
     repeat.note(controller_state, instance, "tree", observation(FIRST))
     # Age the retained entry beyond its lifetime instead of sleeping.
     key = next(iter(repeat._LAST))
-    _, digest, text = repeat._LAST[key]
-    repeat._LAST[key] = (0.0, digest, text)
+    retained = repeat._LAST[key]
+    repeat._LAST[key] = (0.0, retained[1], retained[2], retained[3])
 
     expired = observation(FIRST)
     repeat.note(controller_state, instance, "tree", expired)
