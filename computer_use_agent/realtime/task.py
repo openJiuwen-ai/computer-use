@@ -51,14 +51,17 @@ _REMINDER = (
 
 
 class DesktopTask:
-    """One controller per request, sharing a single correction allowance across all steps."""
+    """Bound consecutive corrections between successful desktop steps."""
 
     def __init__(self, executor: DesktopExecutor, on_check: Callable[[], None]):
         self.executor = executor
         self.on_check = on_check
         self.outcome = None
         self.message = ""
-        self.corrections = 0
+        self._consecutive_corrections = 0
+
+    def reset_corrections(self):
+        self._consecutive_corrections = 0
 
     def _evidence(self, quote, final_frame):
         if not isinstance(quote, str) or not quote.strip():
@@ -127,10 +130,10 @@ class DesktopTask:
                 return False
             reason = "An earlier action may already have taken effect. Inspect the destination before acting again."
 
-        if self.corrections >= 2:
+        if self._consecutive_corrections >= 2:
             self.outcome = "unverified"
             return True
-        self.corrections += 1
+        self._consecutive_corrections += 1
         self.on_check()
         instruction = f"{reason} {_REMINDER}"
         if calls:
