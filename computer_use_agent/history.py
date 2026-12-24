@@ -417,29 +417,29 @@ def compact_superseded_observations(messages):
             continue
         by_message.setdefault(index, {})[start] = summary
     # A retained diff still needs the producer baseline it was written against.
-    id_at, requires = {}, {}
+    id_at, requires, pending = {}, {}, []
     for index, message in enumerate(messages):
         history = _observation_history(message)
         if history is None:
             continue
+        replaced = by_message.get(index, {})
         for start, context in history.get("contexts", {}).items():
             id_at[context["id"]] = (index, start)
             requires[index, start] = context["requires"]
-    pending = [
-        (index, start)
-        for index, message in enumerate(messages)
-        for start in (_observation_history(message) or {}).get("contexts", {})
-        if start not in by_message.get(index, {})
-    ]
+            if start not in replaced:
+                pending.append((index, start))
     while pending:
         index, start = pending.pop()
         for token in requires.get((index, start), ()):
             parent = id_at.get(token)
-            if parent is None or parent[1] not in by_message.get(parent[0], {}):
+            if parent is None:
                 continue
-            by_message[parent[0]].pop(parent[1])
-            if not by_message[parent[0]]:
-                del by_message[parent[0]]
+            parent_index, parent_start = parent
+            parent_replacements = by_message.get(parent_index)
+            if parent_replacements is None or parent_replacements.pop(parent_start, None) is None:
+                continue
+            if not parent_replacements:
+                by_message.pop(parent_index, None)
             pending.append(parent)
     for index, replacements in by_message.items():
         message = messages[index]

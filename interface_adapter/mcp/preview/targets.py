@@ -11,6 +11,7 @@ class PreviewTargets:
     def __init__(self, publish):
         self.publish = publish
         self.connection = self.surface = self.application = self.token = None
+        self.active = False
         self._owners = WeakKeyDictionary()
         self._publish_pending = False
 
