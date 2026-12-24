@@ -12,8 +12,10 @@ from computer_use import Computer
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows minimized window paste")
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+# ctypes.windll exists only on Windows, but pytest imports this module on every platform before skipping it.
+_windll = getattr(ctypes, "windll", None)
+user32 = _windll.user32 if _windll is not None else None
+kernel32 = _windll.kernel32 if _windll is not None else None
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 
