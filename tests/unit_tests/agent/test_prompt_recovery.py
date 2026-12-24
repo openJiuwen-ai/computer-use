@@ -36,6 +36,20 @@ def test_installed_app_opens_by_start_menu_name():
     assert "Start menu name" in text
 
 
+def test_windows_hidden_window_uses_reopen():
+    """A notes paste called show_window, which this Windows driver does not provide."""
+    import sys
+
+    from computer_use_agent import AgentConfig, ComputerUseToolkit
+
+    prompt = ComputerUseToolkit(AgentConfig()).system_prompt
+    if sys.platform == "win32":
+        assert "app.reopen()" in prompt
+        assert "computer.show_window" not in prompt
+    else:
+        assert "computer.show_window(window=ref)" in prompt
+
+
 def test_ended_window_and_repeated_tree_reads_use_current_evidence():
     """An updated notes window ended, and product pages were re-read for text already captured."""
     text = " ".join(INSTRUCTIONS.split())

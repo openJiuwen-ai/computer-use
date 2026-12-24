@@ -188,6 +188,98 @@ namespace ComputerUse.Windows
                    NativeWindowLocalEditor.MatchesPeer(current, focus, out point);
         }
 
+        internal IntPtr ProviderHandle { get { return provider.Handle; } }
+
+        internal bool Contains(IntPtr receiver)
+        {
+            return receiver != IntPtr.Zero && Native.Inside(provider.Handle, receiver);
+        }
+
+        // A tabbed editor can leave keyboard focus on the previous document.
+        // The visible document is the window's current input surface.
+        internal bool OwnsOtherFocus(NativeReadStore source, IntPtr receiver, Request r)
+        {
+            if (receiver == IntPtr.Zero || receiver == frame.Handle || Contains(receiver)) return false;
+            try
+            {
+                var surface = UiaElement.FromHandle(frame.Handle);
+                if (surface == null) return false;
+                var query = UiaClient.Call(() => UiaClient.Current.CreatePropertyCondition(
+                    AutomationElement.ControlTypeProperty.Id, ControlType.Document.Id));
+                var all = UiaClient.Call(() => surface.Native.FindAll((UIA.TreeScope)4, query));
+                foreach (var doc in UiaClient.Elements(all))
+                {
+                    r.Check();
+                    var handle = source.NativeHandle(doc, r);
+                    if (handle == IntPtr.Zero || handle == frame.Handle || handle == provider.Handle) continue;
+                    if (Native.Inside(handle, receiver)) return true;
+                }
+            }
+            catch (COMException) { r.Check(); }
+            catch (ElementNotAvailableException) { r.Check(); }
+            return false;
+        }
+
+        internal bool NeedsFocus(NativeReadStore source, Request r)
+        {
+            var focus = NativeWindowKeyboardFocus.Resolve(frame.Handle);
+            if (OwnsOtherFocus(source, focus, r)) return true;
+            if (focus != IntPtr.Zero && focus != frame.Handle && Contains(focus)) return false;
+            if (document.Native.CurrentHasKeyboardFocus != 0) return false;
+            try
+            {
+                // A tab switch can leave the previous editor as the focused
+                // element even when that document is no longer in the window tree.
+                var focused = UiaElement.FocusedElement;
+                for (int n = 0; focused != null && n < 8; n++, focused = UiaClient.Parent(focused))
+                {
+                    r.Check();
+                    if (focused.Native.CurrentControlType != ControlType.Document.Id) continue;
+                    var handle = source.NativeHandle(focused, r);
+                    if (handle == provider.Handle) return false;
+                    return handle != IntPtr.Zero && Native.PID(handle) == frame.Pid;
+                }
+            }
+            catch (COMException) { r.Check(); }
+            catch (ElementNotAvailableException) { r.Check(); }
+            return false;
+        }
+
+        internal void Focus(Request r)
+        {
+            r.Check();
+            provider.Validate();
+            document.SetFocus();
+            double until = Math.Min(r.Deadline, Wire.Now + 500);
+            while (Wire.Now < until)
+            {
+                var focus = NativeWindowKeyboardFocus.Sample(frame.Handle);
+                if (Contains(focus) || document.Native.CurrentHasKeyboardFocus != 0) return;
+                r.Wait(10);
+            }
+            throw new Failure("input_unavailable", "the current document did not take keyboard focus");
+        }
+
+        internal static bool Reveal(Window frame, Request r)
+        {
+            if (frame == null) return false;
+            if (Native.IsWindowVisible(frame.Handle) && !Native.IsIconic(frame.Handle)) return false;
+            r.Check();
+            frame.Validate();
+            r.Effect = true;
+            if (!Native.ShowWindowAsync(frame.Handle, 4)) // SW_SHOWNOACTIVATE
+                throw new Failure("input_unavailable", "the concealed window did not accept a background restore");
+            double until = Math.Min(r.Deadline, Wire.Now + 1000);
+            while ((!Native.IsWindowVisible(frame.Handle) || Native.IsIconic(frame.Handle)) && Wire.Now < until)
+            {
+                r.Wait(20);
+                frame.Validate();
+            }
+            if (!Native.IsWindowVisible(frame.Handle) || Native.IsIconic(frame.Handle))
+                throw new Failure("input_unavailable", "the concealed window did not become visible for keyboard input");
+            return true;
+        }
+
         internal bool Active { get { return active; } }
 
         // A windowless editor's MSAA focus can lag a completed action.
