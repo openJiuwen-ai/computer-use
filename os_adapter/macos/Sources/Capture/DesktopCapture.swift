@@ -141,15 +141,25 @@ import CoreGraphics
     }
 
     func windowCatalogue(
-        appName: String, retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]
+        appName: String, focusedProcess: pid_t? = nil, retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]
     ) throws -> (windows: [[String: Any]], stopReasons: [String]) {
         try BackgroundTarget.validateDesktop()
         let frontmost = NSWorkspace.shared.frontmostApplication
         guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]]
         else { return ([], ["WindowServer catalogue unavailable"]) }
-        let result = try windowRows(
-            Self.visibleWindows(raw), appName: appName, frontmost: frontmost, retainWindow: retainWindow)
+        var rows = Self.visibleWindows(raw)
+        if let pid = focusedProcess {
+            // An app can own multiple identically titled windows. Never guess by title or order.
+            guard frontmost?.processIdentifier == pid, let focused = NativeForegroundWindow.focused(pid)?.id else {
+                return ([], ["Requested process has no confirmed foreground window"])
+            }
+            rows = rows.filter {
+                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                    ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == focused
+            }
+        }
+        let result = try windowRows(rows, appName: appName, frontmost: frontmost, retainWindow: retainWindow)
         var reasons = [String]()
         if result.omitted > 0 { reasons.append("\(result.omitted) matching windows exceeded the catalogue limit") }
         if result.unresolved { reasons.append("Some matching windows have no confirmed native identity") }
