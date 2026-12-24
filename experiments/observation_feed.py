@@ -184,18 +184,21 @@ class RefreshPolicy:
 
     def wait(self, app, stamp, stop, window):
         deadline = monotonic() + self.refresh
+        next_probe = monotonic() + 0.2
         while not stop.is_set():
             left = deadline - monotonic()
             if left <= 0:
                 break
-            if self.current and self.current() != window:
-                return "window", ()
+            if self.current and monotonic() >= next_probe:
+                if self.current() != window:
+                    return "window", ()
+                next_probe = monotonic() + 0.2
             if not stamp or not stamp.get("token") or stamp.get("available") is False:
                 stop.wait(min(left, 0.2) if self.current else left)
                 continue
             delay = max(1, min(300, int(left * 1000)))
             verdict = app.wait_for_change(stamp, delay)
-            if verdict.reason == "unavailable":
+            if verdict.reason in ("unavailable", "insufficient_allowance"):
                 stamp = None
             elif verdict.changed:
                 if self.event_delay_ms:

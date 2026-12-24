@@ -173,3 +173,29 @@ def test_follow_stops_at_the_first_change():
     verdicts = asyncio.run(scenario())
 
     assert [verdict.changed for verdict in verdicts] == [False, True]
+
+
+def test_insufficient_budget_stops_follow_without_reusing_the_tree(monkeypatch):
+    controller = _Controller(_waited())
+    budget = SimpleNamespace(target_available_ms=lambda: 50)
+    monkeypatch.setattr(freshness, "current_operation_budget", lambda: budget)
+
+    async def collect():
+        return [item async for item in freshness.follow(controller, SAMPLE)]
+
+    assert asyncio.run(collect()) == [freshness.Freshness(changed=True, reason="insufficient_allowance")]
+    assert not controller.requests
+
+
+@pytest.mark.parametrize("key", ["application", "session", "incarnation", "token"])
+def test_missing_baseline_does_not_start_a_wait(key):
+    controller = _Controller(_waited())
+    sample = SAMPLE.copy()
+    del sample[key]
+    assert asyncio.run(freshness.await_changes(controller, sample)).changed
+    assert not controller.requests
+
+
+@pytest.mark.parametrize("overrides", [{"token": None}, {"token": "inc:8"}, {"events": ["focus"]}])
+def test_inconsistent_timeout_requires_a_new_read(overrides):
+    assert freshness.classify(SAMPLE, _waited(**overrides)).changed

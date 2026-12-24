@@ -58,10 +58,10 @@ def classify(sampled: Mapping, waited: Mapping) -> Freshness:
     """
     # The driver omits availability when it answered the wait; only an explicit False
     # (an older driver that cannot observe generations) forces a re-read.
-    if waited.get("available") is False:
+    if waited.get("available") is False or waited.get("reason") == "unavailable":
         return Freshness(changed=True, reason="unavailable")
     for key in ("session", "application", "incarnation"):
-        if sampled.get(key) != waited.get(key):
+        if not sampled.get(key) or sampled.get(key) != waited.get(key):
             return Freshness(changed=True, reason=f"different_{key}")
     events = tuple(waited.get("events") or ())
     reason = waited.get("reason")
@@ -73,12 +73,23 @@ def classify(sampled: Mapping, waited: Mapping) -> Freshness:
         epoch=app_change_epoch(waited, waited.get("token")),
         elapsed_ms=int(waited.get("elapsedMs") or 0),
     )
-    if reason == "timeout":
-        return replace(stamped, changed=False)
-    if reason == "event" and events:
+    if reason != "timeout":
         return stamped
-    # An event without kinds, or a reason this module does not know, is not evidence of sameness.
-    return stamped
+    if stamped.epoch is None or stamped.token != sampled.get("token") or events:
+        return replace(stamped, reason="inconsistent_timeout")
+    return replace(stamped, changed=False)
+
+
+def valid_baseline(sampled: Mapping) -> bool:
+    """Window tokens are opaque. Application tokens include the observer epoch."""
+    token = sampled.get("token")
+    if sampled.get("available") is False or not isinstance(token, str) or not token:
+        return False
+    if "target" in sampled:
+        return sampled["target"] is not None
+    if not all(sampled.get(key) for key in ("application", "session", "incarnation")):
+        return False
+    return app_change_epoch(sampled, token) is not None
 
 
 async def _window_changes(port, sampled, delay):
@@ -99,13 +110,15 @@ async def await_changes(controller, sampled: Mapping, *, delay_ms: int = 120) ->
     Window reads carry their binding and token. Application reads continue
     the directory's appChange stamp without sampling the directory again.
     """
+    if not valid_baseline(sampled):
+        return Freshness(changed=True, reason="unavailable")
     budget = current_operation_budget()
     available = budget.target_available_ms() if budget is not None else None
     delay = min(delay_ms, _EVENT_WAIT_MAX_MS)
     if available is not None:
         delay = min(delay, max(available - _RESERVE_MS, 0))
     if delay < 1:
-        return Freshness(changed=False, reason="insufficient_allowance")
+        return Freshness(changed=True, reason="insufficient_allowance")
     if "target" in sampled:
         return await _window_changes(controller.port, sampled, delay)
     started = monotonic()
@@ -137,11 +150,10 @@ async def await_changes(controller, sampled: Mapping, *, delay_ms: int = 120) ->
 async def follow(controller, sampled: Mapping, *, delay_ms: int = 120, limit: int = 4) -> AsyncIterator[Freshness]:
     """Yield verdicts for consecutive waits, stopping on the first change or at ``limit``.
 
-    Streaming callers use this to keep a tree valid without re-reading: every timeout proves
-    the generation did not move during that window, so nothing new has to be delivered.
+    A timeout reports no observed change. An unperformed wait requires a fresh read.
     """
     for _ in range(max(limit, 1)):
         outcome = await await_changes(controller, sampled, delay_ms=delay_ms)
         yield outcome
-        if outcome.changed or outcome.reason == "insufficient_allowance":
+        if outcome.changed:
             return

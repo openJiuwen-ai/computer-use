@@ -23,7 +23,7 @@ import pytest
 from computer_use.interaction.read.acquisition.change_events import remember_window
 from computer_use.interaction.read.views import freshness
 from computer_use.native.contracts import Binding
-from observation_feed import ObservationFeed, ObservedApp, native_samples
+from observation_feed import ObservationFeed, ObservedApp, RefreshPolicy, native_samples
 
 
 def test_slow_subscriber_skips_old_samples():
@@ -238,3 +238,24 @@ def test_window_event_during_read_triggers_immediate_refresh(monkeypatch):
     assert next(samples)[3:] == ("event", "test", (), ("text",))
     assert waits == [("read", target, "before")]
     samples.close()
+
+
+def test_insufficient_budget_parks_until_periodic_refresh():
+    calls = []
+
+    def wait(stamp, delay):
+        calls.append(delay)
+        return freshness.Freshness(changed=True, reason="insufficient_allowance")
+
+    policy = RefreshPolicy(0.03, 0, None)
+    result = policy.wait(SimpleNamespace(wait_for_change=wait), {"token": "t"}, Event(), ())
+    assert result == ("periodic", ())
+    assert len(calls) == 1
+
+
+def test_immediate_event_skips_redundant_window_probe():
+    def current():
+        pytest.fail("Already checked the window before publishing the snapshot")
+
+    app = SimpleNamespace(wait_for_change=lambda stamp, delay: freshness.Freshness(True, "event"))
+    assert RefreshPolicy(1, 0, current).wait(app, {"token": "t"}, Event(), ()) == ("event", ())

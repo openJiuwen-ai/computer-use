@@ -23,6 +23,11 @@ func parent(_ pid: pid_t) -> pid_t {
     return info.kp_eproc.e_ppid
 }
 
+func windowDimension(_ value: Any?) -> Int? {
+    guard let points = (value as? NSNumber)?.doubleValue, points > 2 else { return nil }
+    return Int(exactly: points.rounded())
+}
+
 func windows(_ requested: String) -> [[String: Any]] {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return [] }
@@ -46,8 +51,7 @@ func windows(_ requested: String) -> [[String: Any]] {
               let id = row["kCGWindowNumber"] as? Int,
               row["kCGWindowLayer"] as? Int == 0,
               let b = row["kCGWindowBounds"] as? [String: Any],
-              let w = b["Width"] as? Int, let h = b["Height"] as? Int,
-              w > 2, h > 2 else { continue }
+              let w = windowDimension(b["Width"]), let h = windowDimension(b["Height"]) else { continue }
         var ancestor = pid
         for _ in 0..<16 {
             if ancestor <= 1 || ancestor == root { break }
