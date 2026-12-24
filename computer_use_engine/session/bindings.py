@@ -41,7 +41,7 @@ class SessionBindings:
         if not key:
             return None
         matched = {}
-        for _ref, state in self._states._items.values():
+        for state in self._states.values():
             running = getattr(state, "running", None)
             raw = getattr(state, "selector", None)
             if running is None or running.session != session or not isinstance(raw, str):
