@@ -160,6 +160,11 @@ def test_user_handoff_revokes_grounding_and_rechecks_live_document(sdk):
         denied = sdk.perform(action)
         assert denied["reason"] == "session_paused" and not denied["attempts"]
         assert handoff["ticket"] not in str(denied)
+
+    class TicketSubclass(str):
+        pass
+
+    assert sdk.resume(TicketSubclass(handoff["ticket"]))["reason"] == "invalid_handoff"
     assert sdk.resume("different")["reason"] == "invalid_handoff"
     assert sdk.pause(target_id="other", document_id="other")["reason"] == "session_paused"
     event = threading.Event()

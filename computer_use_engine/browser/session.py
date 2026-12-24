@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from computer_use.interaction.requests import BrowserAction
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.operations import cancellation_scope, current_operation_budget, operation_budget
 
 from .native import Blocked, BrowserDesktop, Frame, capture, dispatch
@@ -123,7 +124,7 @@ class BrowserSession:
         """Host only. Freeze an idle actor at the last trusted observation and revoke visual leases."""
         if not all(isinstance(value, str) and value for value in (target_id, document_id)):
             raise ValueError("target_id and document_id are required")
-        if type(ttl_ms) is not int or ttl_ms < 1:
+        if not is_exact_type(ttl_ms, int) or ttl_ms < 1:
             raise ValueError("ttl_ms must be a positive integer")
         if not self._lock.acquire(blocking=False):
             return {"status": "blocked", "reason": "session_busy"}
@@ -150,7 +151,7 @@ class BrowserSession:
 
     def resume(self, ticket: str, *, timeout_ms=15000, cancel=None) -> dict:
         """Host only. Return a fresh structured observation. Never replay an earlier action."""
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("timeout_ms must be a positive integer")
         receipt = {"actionId": uuid4().hex, "attempts": []}
         if not self._lock.acquire(blocking=False):
@@ -159,7 +160,7 @@ class BrowserSession:
             if self._closed:
                 return _failed(receipt, "blocked", "session_closed")
             handoff = self._handoff
-            if not handoff or type(ticket) is not str or ticket != handoff.ticket:
+            if not handoff or not is_exact_type(ticket, str) or ticket != handoff.ticket:
                 return _failed(receipt, "blocked", "invalid_handoff")
             if monotonic() >= handoff.deadline:
                 return _failed(receipt, "blocked", "handoff_expired")
@@ -184,7 +185,7 @@ class BrowserSession:
 
     def perform(self, action: dict, *, timeout_ms=15000, cancel=None) -> dict:
         """Execute one intent. A visual continuation consumes its original deadline and ID."""
-        if type(timeout_ms) is not int or timeout_ms < 1:
+        if not is_exact_type(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("timeout_ms must be a positive integer")
         deadline = monotonic() + timeout_ms / 1000
         if not isinstance(action, dict):
