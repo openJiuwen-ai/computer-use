@@ -50,6 +50,9 @@ import Foundation
 
 @main struct PanelTests {
     @MainActor static func main() {
+        checkDesktopDefaults()
+        checkAutoVision()
+        checkStreamingDuringFirstPhrase()
         checkPauseAndLimit()
         checkNativeEndpoint(delayed: false)
         checkNativeEndpoint(delayed: true)
@@ -75,7 +78,8 @@ import Foundation
         panel.editDraft("观察窗口")
         panel.start(voice: false)
         panel.start(voice: true)
-        precondition(events.count == 1 && events[0]["execute"] as? Bool == false)
+        precondition(events.count == 1 && events[0]["execute"] as? Bool == true)
+        precondition(events[0]["globalInput"] as? Bool == false && events[0]["window"] as? String == "")
         precondition(events[0]["profile"] == nil && events[0]["configError"] == nil)
         let first = events[0]["id"] as! String
         panel.receive(["type": "ready", "id": first])
@@ -100,12 +104,95 @@ import Foundation
         checkSilentStart()
         checkStoppedStart()
         checkVoiceFollowup()
+        checkNewSessionDuringFollowup()
         checkMonitorLifecycle()
         checkCancelledCorrection()
         checkRepeatedFollowup()
         checkNativeActivity()
         checkDeadline()
         checkResultDuringSpeech()
+    }
+
+    @MainActor static func checkDesktopDefaults() {
+        for restricted in [false, true] {
+            var events: [[String: Any]] = []
+            let panel = PanelState(microphone: TestMicrophone()) { events.append($0) }
+            let config: [String: Any] = ["type": "config", "configured": true, "restricted": restricted]
+            panel.receive(config)
+            precondition(panel.restricted == restricted && panel.execute == !restricted)
+            precondition(!panel.globalInput && panel.target == nil && events.isEmpty)
+            precondition(panel.windowHint == (restricted ? "未共享画面" : "先发前台 · 跟随目标"))
+            panel.start(voice: true)
+            let start = events[0]
+            precondition(start["execute"] as? Bool == !restricted && start["globalInput"] as? Bool == false)
+            precondition(start["autoWindow"] as? Bool == !restricted)
+            panel.receive(["type": "done", "id": start["id"]!, "text": "完成"])
+            panel.execute = false
+            panel.receive(config)
+            panel.newSession()
+            panel.receive(["type": "session", "request": events.last!["request"]!, "generation": "fresh"])
+            panel.editDraft("仅观察")
+            panel.submit()
+            precondition(events.last?["execute"] as? Bool == false && panel.restricted == restricted)
+        }
+    }
+
+    @MainActor static func checkAutoVision() {
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: TestMicrophone()) { events.append($0) }
+        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        var captures = 0
+        panel.foregroundWindow = {
+            captures += 1
+            return SharedWindow(app: "Editor", title: "Draft")
+        }
+        panel.editDraft("查看日程")
+        panel.submit()
+        let id = events[0]["id"]!
+        precondition(events[0]["frontApp"] as? String == "Editor" && events[0]["frontTitle"] as? String == "Draft")
+        panel.receive(["type": "vision", "id": id, "state": "sent", "app": "Calendar", "frames": 2])
+        precondition(panel.windowHint == "Calendar · 已发 2 帧")
+        panel.receive(["type": "vision", "id": id, "state": "unavailable", "frames": 2])
+        precondition(panel.windowHint.contains("采集失败"))
+        panel.receive(["type": "vision", "id": id, "state": "unavailable", "frames": 2,
+                       "reason": "no_visible_windows"])
+        precondition(panel.windowHint.contains("窗口不可见"))
+        panel.receive(["type": "vision", "id": id, "state": "sent", "frames": 3, "source": "fallback"])
+        precondition(panel.windowHint.contains("工具截图"))
+        panel.receive(["type": "done", "id": id, "outcome": "unverified", "calls": 4, "frames": 2,
+                       "detail": "第 4 步查询窗口失败。", "visionState": "unavailable"])
+        precondition(panel.notice.contains("第 4 步查询窗口失败") && panel.notice.contains("画面"))
+        panel.autoWindow = false
+        panel.editDraft("不发画面")
+        panel.submit()
+        precondition(captures == 1 && events.last!["autoWindow"] as? Bool == false)
+        panel.receive(["type": "done", "id": events.last!["id"]!, "text": "完成"])
+        panel.autoWindow = true
+        panel.target = SharedWindow(app: "Editor", title: "Fixed")
+        panel.start(voice: true)
+        precondition(captures == 1 && events.last!["window"] as? String == "Fixed")
+        precondition(events.last!["autoWindow"] as? Bool == false)
+    }
+
+    @MainActor static func checkStreamingDuringFirstPhrase() {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        panel.makeVoiceDetector = { _ in nil }
+        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        panel.start(voice: true)
+        let id = events[0]["id"]!
+        panel.receive(["type": "ready", "id": id])
+        mic.feed(1, count: 3)
+        let count = events.count
+        for kind in ["thinking", "responding", "executing", "text", "replanning", "tool_finished"] {
+            panel.receive(["type": kind, "id": id, "text": "正在筛选"])
+            mic.feed(1)
+        }
+        precondition(events.count == count + 6, "Early tool feedback must not interrupt first-phrase audio")
+        panel.finishVoice()
+        precondition(events.last?["action"] as? String == "finish" && panel.monitor == .armed)
+        panel.cancel()
     }
 
     @MainActor static func checkPauseAndLimit() {
@@ -352,7 +439,9 @@ import Foundation
         panel.receive(["type": "config", "configured": true])
         panel.execute = true
         panel.target = SharedWindow(app: "Editor", title: "Notes")
+        precondition(panel.windowHint == "已选 Editor")
         panel.start(voice: true)
+        precondition(panel.windowHint == "等待首帧")
         let old = events.first!["id"] as! String
         panel.receive(["type": "ready", "id": old])
         mic.feed(1, count: 3)
@@ -385,6 +474,38 @@ import Foundation
         precondition(panel.notice == "已追加" && panel.phase == .checking)
         panel.receive(["type": "done", "id": old, "text": "已完成", "outcome": "answered"])
         precondition(mic.chunk == nil && !panel.busy && panel.reply == "已完成")
+    }
+
+    @MainActor static func checkNewSessionDuringFollowup() {
+        let mic = TestMicrophone()
+        var events: [[String: Any]] = []
+        let panel = PanelState(microphone: mic) { events.append($0) }
+        panel.makeVoiceDetector = { _ in nil }
+        panel.receive(["type": "config", "configured": true, "interactionMode": "incremental"])
+        panel.execute = true
+        panel.target = SharedWindow(app: "Editor", title: "Notes")
+        panel.start(voice: true)
+        let id = events[0]["id"]!
+        panel.receive(["type": "ready", "id": id])
+        mic.feed(1, count: 3)
+        mic.feed(0, count: 12)
+        panel.receive(["type": "executing", "id": id])
+        panel.newSession()
+        precondition(events.last?["action"] as? String == "finish" && mic.chunk != nil)
+        panel.receive(["type": "result", "id": id, "text": "完成"])
+        precondition(panel.canNewSession && panel.remaining != nil)
+        panel.newSession()
+        precondition(events.last?["action"] as? String == "end_listening" && mic.chunk == nil)
+        precondition(panel.remaining == nil && !panel.canStart && !panel.canNewSession)
+        panel.receive(["type": "done", "id": id, "text": "完成"])
+        precondition(events.last?["action"] as? String == "new_session" && panel.reply == "完成")
+        panel.receive(["type": "session", "request": events.last!["request"]!, "generation": "fresh"])
+        precondition(panel.canStart && panel.question.isEmpty && panel.reply.isEmpty && panel.summary.isEmpty)
+        precondition(panel.target?.title == "Notes" && panel.execute && !panel.globalInput && panel.incremental)
+        panel.start(voice: true)
+        precondition(events.last?["generation"] as? String == "fresh")
+        panel.receive(["type": "done", "id": id, "text": "过期"])
+        precondition(panel.phase == .connecting && panel.reply.isEmpty)
     }
 
     @MainActor static func checkMonitorLifecycle() {

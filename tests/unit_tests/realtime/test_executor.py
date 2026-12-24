@@ -216,3 +216,113 @@ def test_compaction_preserves_only_the_delivered_sdk_readback(toolkit):
     data["content"] = display[0]["text"] = "Unrelated output"
     asyncio.run(executor.execute(_call("unrelated", code="computer.observe()")))
     assert not executor.readback
+
+
+@pytest.mark.parametrize("visual,limit", [(True, 3600), (False, 8000)])
+def test_large_live_observation_keeps_actionable_rows_and_limits_evidence(toolkit, visual, limit):
+    from computer_use_agent.realtime.metrics import RealtimeMetrics
+
+    rows = ["Window 0, Sample", "Tree: full", "2 text field 地址, Focused: true"]
+    rows.extend(f'{n} button 选项{n}, Actions: "AXPress"' for n in range(1000))
+    rows.insert(670, "1061 text Value: 快充充电宝 一万毫安时")
+    tree = "\n".join(rows)
+    blocks = [{"type": "text", "text": tree}]
+    meta = {"readback": [[0, 0, len(tree)]]}
+    toolkit.call.return_value.data.update(
+        content=tree + "\nprinted success",
+        mcp_result={"content": blocks, "_meta": {"computer-use": meta}},
+    )
+    metrics = RealtimeMetrics()
+    executor = DesktopExecutor(toolkit, visual=visual, metrics=metrics)
+    output = asyncio.run(executor.execute(_call(code="app.read()", title="找充电宝")))
+    content = json.loads(output)["content"]
+    assert len(content) <= limit
+    assert "1061 text Value: 快充充电宝 一万毫安时" in content and "Focused: true" in content
+    assert "printed success" in content and "omitted" in content
+    assert any("快充充电宝" in field for field in executor.readback)
+    assert all(field in content for field in executor.readback)
+    assert all("printed success" not in field and "omitted" not in field for field in executor.readback)
+    assert "选项503," not in content and all("选项503," not in field for field in executor.readback)
+    summary = metrics.summary(completed=False)
+    assert summary["tool_source_chars"] == len(toolkit.call.return_value.data["content"])
+    assert summary["tool_sent_chars"] == len(content)
+    assert summary["tool_sent_bytes"] == len(output.encode())
+    assert summary["tool_context_reductions"] == 1
+
+
+def test_large_failed_result_retains_partial_effect_and_does_not_duplicate_tree(toolkit):
+    text = "OUTCOME: partial\n" + "noise\n" * 2500 + "Error: input failed"
+    progress = {"completion": "unknown", "receipts": [{"status": "dispatched"}]}
+    toolkit.call.return_value = SimpleNamespace(
+        success=False, data={"content": text, "execution_progress": progress}, error=text
+    )
+    executor = DesktopExecutor(toolkit)
+    output = asyncio.run(executor.execute(_call(code="act()")))
+    assert len(output) < 8500 and "OUTCOME: partial" in output and "Error: input failed" in output
+    assert json.loads(output)["execution_progress"] == progress
+    assert executor.uncertain and not executor.readback
+
+
+def test_excerpt_keeps_first_substantive_value_after_toolbar_and_error_after_many_fields():
+    from computer_use_agent.realtime.context import excerpt
+
+    buttons = [f"{i} button 按钮{i}, Actions: AXPress" for i in range(150)]
+    item = "160 text Value: 商品示例 双向快充 一万毫安时 专业版"
+    assert item in excerpt("\n".join([*buttons, item, *buttons]), "打开第一个", visual=True)
+    fields = [f"{i} text field input{i}" for i in range(900)]
+    error = "Error: incomplete input"
+    assert error in excerpt("\n".join([*fields, error]), visual=True)
+
+
+def test_selected_window_in_large_catalogue_is_preserved(toolkit):
+    rows = [f"app=5 window={i} '办公窗口{i}' (background app)" for i in range(500)]
+    rows[357] = "app=5 window=357 '办公窗口报告' (foreground app)"
+    toolkit.call.return_value.data["content"] = "\n".join(rows)
+    executor = DesktopExecutor(toolkit, visual=True, window_title="办公窗口报告")
+    value = asyncio.run(executor.execute(_call(code="computer.list_windows(app_name='Editor')")))
+    assert rows[357] in json.loads(value)["content"]
+
+
+def test_realtime_budget_tracks_covered_window_and_latest_usage(toolkit):
+    from computer_use_agent.realtime.metrics import RealtimeMetrics
+    from computer_use_agent.realtime.session import Response
+
+    metrics = RealtimeMetrics()
+    executor = DesktopExecutor(toolkit, visual=True, window_title="Draft", shared_app="Editor", metrics=metrics)
+    fields = "\n".join(f"{i} button 草稿附录第{i}项" for i in range(650))
+
+    def read(name, source, tokens):
+        metrics.record(Response(input_tokens=tokens))
+        toolkit.call.return_value.data["content"] = source
+        return json.loads(asyncio.run(executor.execute(_call(name, code="app.read(window=w)"))))["content"]
+
+    read("catalogue", "app=7 window=8 'Draft' (foreground app)", 100)
+    shared = 'Window 8, App: "Editor" (window scope); computer.app(7).read(window=8).\nTree: full\n' + fields
+    elsewhere = shared.replace("Window 8", "Window 9").replace("window=8", "window=9")
+    assert len(read("elsewhere", elsewhere, 1200)) > 3600
+    assert len(read("other", shared.replace("Editor", "Mail"), 1800)) > 3600
+    assert len(read("covered", shared, 2200)) <= 3600
+    assert len(read("busy", shared, 68000)) <= 1800
+    assert 3000 < len(read("now", shared, 3200)) <= 3600
+    assert len(read("unknown", elsewhere, None)) > 3600
+
+
+def test_streaming_task_locally_guides_excerpt_without_echoing_the_task(toolkit):
+    target = "跨区容量告警"
+    tree = "\n".join(f"{i} button 例行维护任务编号{i}" for i in range(1300))
+    toolkit.call.return_value.data["content"] = tree + f"\n1350 button {target}\n" + tree
+    executor = DesktopExecutor(toolkit, goal_hint="检查跨区容量告警，说明异常原因")
+    payload = json.loads(asyncio.run(executor.execute(_call(code="app.read()", title="查看列表"))))
+    assert "task" not in payload and target in payload["content"]
+    executor.new_goal()
+    payload = json.loads(asyncio.run(executor.execute(_call("again", code="app.read()", title="查看列表"))))
+    assert target not in payload["content"]
+
+
+def test_desktop_guidance_uses_actual_bindings_and_clickable_ids():
+    from computer_use_agent.realtime.context import desktop_instructions
+
+    text = desktop_instructions(SimpleNamespace(app="Editor", window="Draft", allow_global_input=False))
+    assert "app.read()" in text and "running" in text and "computer.list_apps()" in text
+    assert "Value" in text and "URL" in text and 'visual="always"' in text
+    assert "No global input" in text and "never guess" in text.lower()

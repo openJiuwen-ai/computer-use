@@ -10,6 +10,7 @@ import Speech
         let accessibility: Bool
         let screenCapture: Bool
         let input: Bool
+        let parentDriver: Bool
 
         init?(_ report: [String: Any]) {
             guard let accessibility = report["accessibility"] as? Bool,
@@ -18,6 +19,7 @@ import Speech
             self.accessibility = accessibility
             self.screenCapture = screenCapture
             self.input = input
+            self.parentDriver = report["parentDriver"] as? Bool == true
         }
 
         var missing: [String] {

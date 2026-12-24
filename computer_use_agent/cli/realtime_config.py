@@ -59,6 +59,8 @@ class RealtimeProfile:
     provider: str
     model: str
     region: str | None
+    interaction_mode: str = "manual"
+    max_calls: int | None = None
 
     @property
     def label(self):
@@ -94,8 +96,17 @@ def load_profile(path=None, *, unified=None, model_id=None, provider=None, model
 
 
 def profile_from_settings(settings, *, provider=None, model=None, region=None):
-    if not isinstance(settings, dict) or settings.keys() - {"provider", "model", "region"}:
-        raise ProfileError("实时配置仅支持 provider、model、region，密钥请通过环境变量设置。")
+    fields = {"provider", "model", "region", "interaction_mode", "max_calls"}
+    if not isinstance(settings, dict) or settings.keys() - fields:
+        raise ProfileError(
+            "实时配置仅支持 provider、model、region、interaction_mode、max_calls，密钥请通过环境变量设置。"
+        )
+    max_calls = None
+    if "max_calls" in settings:
+        settings = settings.copy()
+        max_calls = settings.pop("max_calls")
+        if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
+            raise ProfileError("实时模型的 max_calls 须为正整数，省略时不限制工具调用次数。")
     if not all(isinstance(item, str) and item.strip() for item in settings.values()):
         raise ProfileError("实时模型配置值须为非空字符串。")
     configured = settings.get("provider", "dashscope").lower()
@@ -114,4 +125,7 @@ def profile_from_settings(settings, *, provider=None, model=None, region=None):
         region = settings.get("region", adapter.regions[0] if adapter.regions else None)
     if region is not None and region not in adapter.regions:
         raise ProfileError("当前实时模型服务不支持该 region，请检查地域配置。")
-    return RealtimeProfile(provider, model, region)
+    mode = settings.get("interaction_mode", "manual")
+    if mode not in ("manual", "continuous", "incremental") or (mode != "manual" and provider != "dashscope"):
+        raise ProfileError("continuous 和 incremental 仅适用于百炼实时模型，其他服务请使用 manual。")
+    return RealtimeProfile(provider, model, region, mode, max_calls)

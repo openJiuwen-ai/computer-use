@@ -154,6 +154,30 @@ def test_model_id_opens_the_selected_realtime_model_directly(panel, monkeypatch)
     assert panel.requests == [("dashscope", "qwen-voice", "hello")]
 
 
+def test_new_session_ignores_model_overrides_and_preserves_previous_session_on_failure(panel, monkeypatch):
+    async def commands():
+        yield switch("review")
+        current = panel.events[-1]["generation"]
+        yield frame(type="text", text="before", generation=current)
+        monkeypatch.delenv("WORK_KEY")
+        yield frame(action="new_session", request="failed", generation=current)
+        assert panel.events[-1]["generation"] == current and panel.events[-1]["text"]
+        yield frame(type="text", text="retained", generation=current)
+        monkeypatch.setenv("WORK_KEY", "secret-WORK_KEY")
+        yield frame(action="new_session", request="fresh", modelId="voice", generation=current)
+        fresh = panel.events[-1]["generation"]
+        assert fresh != current
+        yield frame(type="text", text="stale", generation=current)
+        yield frame(type="text", text="after", generation=fresh)
+
+    panel.run(commands)
+    assert [(s.settings["model"], s.inputs) for s in panel.sessions] == [
+        ("ordinary", []),
+        ("reviewer", ["before", "retained"]),
+        ("reviewer", ["after"]),
+    ]
+
+
 def test_early_legacy_switch_is_acknowledged_before_the_menu_is_ready(panel):
     async def commands():
         yield frame(action="switch_mode", mode="realtime", request="early")

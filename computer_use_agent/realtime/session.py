@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Provider-independent, manually committed multimodal turns."""
+"""Provider-independent multimodal turns and optional streaming transport capabilities."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    import asyncio
+
     from .vision import ActionVision
 
 
@@ -32,6 +34,7 @@ class Response:
     calls: tuple[FunctionCall, ...] = ()
     input_tokens: int | None = None
     output_tokens: int | None = None
+    video_tokens: int | None = None
 
 
 class RealtimeSession(Protocol):
@@ -64,6 +67,27 @@ class RealtimeSession(Protocol):
         """Release the connection without replaying any input."""
 
 
+class StreamingSession(RealtimeSession, Protocol):
+    """Independent media, decision and result operations on a single connection."""
+
+    audio_bytes: int
+
+    def start_reader(self, group: "asyncio.TaskGroup", on_output: Callable[[], None]) -> "asyncio.Task":
+        """Route acknowledgements separately from the current response."""
+
+    async def stream_frame(self, jpeg: bytes) -> None:
+        """Send a frame with any provider-specific audio padding."""
+
+    async def clear_media(self) -> None:
+        """Discard only input not yet submitted."""
+
+    async def decide(self, guidance: str, *, available: tuple[str, ...] | None = None) -> None:
+        """Request a decision on new input without waiting for pending tools."""
+
+    async def send_tool_result(self, call_id: str, output: str) -> None:
+        """Deliver one actual result without forcing a continuation."""
+
+
 async def read_response(session, on_text, on_response, seen):
     reply = None
     async for event in session.response():
@@ -89,7 +113,7 @@ async def run_response(
     *,
     on_text: Callable[[str], None],
     execute: Callable[[FunctionCall], Awaitable[str]] | None = None,
-    max_calls: int = 40,
+    max_calls: int | None = None,
     vision: "ActionVision | None" = None,
     on_response: Callable[[Response], None] | None = None,
 ) -> None:
@@ -102,7 +126,7 @@ async def run_response(
             return
         if execute is None:
             raise RuntimeError("Model requested a tool with execution disabled")
-        if dispatched + len(reply.calls) > max_calls:
+        if max_calls is not None and dispatched + len(reply.calls) > max_calls:
             raise RuntimeError("Realtime tool call limit exceeded")
         results = {}
         for call in reply.calls:

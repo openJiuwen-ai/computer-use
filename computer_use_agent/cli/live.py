@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from contextlib import (
     AsyncExitStack,
@@ -155,8 +156,6 @@ def _from_realtime(settings):
 async def _ordinary(settings, send):
     from computer_use_agent import create_agent
 
-    if settings is None:
-        settings = _from_realtime(settings_for(argparse.Namespace(config=None)))
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
     async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
 
@@ -180,13 +179,25 @@ def _send(write, generation, event):
 
 
 def _driver_permissions(guide):
+    from computer_use.paths import MACOS_PARENT_DRIVER
     from computer_use_native_tools.native import read_permissions
 
     status = read_permissions(request=guide, timeout=4)
-    # The driver also returns its executable path. Only forward verified permission flags.
+    # Keep the actual executable path local. A source-checkout driver inherits its
+    # host's grants and only checks them, even when a guide was requested.
     flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
     if not all(isinstance(value, bool) for value in flags.values()):
         raise ValueError("Invalid driver permission response")
+    if sys.platform == "darwin" and Path(status.get("executable") or "").match(MACOS_PARENT_DRIVER):
+        if guide and not all(flags.values()):
+            pane = "Privacy_ScreenCapture" if flags["accessibility"] and flags["input"] else "Privacy_Accessibility"
+            subprocess.run(
+                ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?" + pane],
+                env=child_environment(),
+                check=True,
+                timeout=4,
+            )
+        flags["parentDriver"] = True
     return flags
 
 
@@ -238,6 +249,17 @@ async def _media_command(active, event, restricted):
         await active.receive(event)
 
 
+def _selection(event, selected, modes, catalog):
+    if event["action"] == "new_session":
+        return selected
+    # The legacy mode menu can still be visible before the first model list arrives.
+    expected = "switch_model" if catalog else "switch_mode"
+    key = event.get("modelId" if catalog else "mode") if event["action"] == expected else None
+    if not isinstance(key, str) or key not in modes or key == selected:
+        return None
+    return key
+
+
 async def serve(reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None):
     """One command reader. Only a successful selection replaces the current Session or Stream."""
     if catalog:
@@ -246,16 +268,28 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
     else:
         modes = {"normal": "normal", "realtime": "realtime"}
         selected = "normal" if normal else "realtime"
-        normal = normal or partial(_ordinary, None)
+
+    active = None
+    ordinary_settings = None
 
     async def open_model(stack, key, send):
+        nonlocal ordinary_settings
         if modes.get(key) == "normal":
+            if normal is None:
+                # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
+                if key != selected or ordinary_settings is None:
+                    ordinary_settings = _from_realtime(settings_for(argparse.Namespace(config=None)))
+                return await stack.enter_async_context(_ordinary(ordinary_settings, send))
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
 
-        entry = catalog.realtime(key) if catalog else None
-        bridge = Stream.prepare(send, realtime_config, entry=entry)
+        if key == selected and active is not None:
+            # The previous turn has closed its socket. Keep the validated endpoint, never its media or callbacks.
+            bridge = Stream(send, profile=active.profile)
+        else:
+            entry = catalog.realtime(key) if catalog else None
+            bridge = Stream.prepare(send, realtime_config, entry=entry)
         stack.push_async_callback(bridge.close)
         return bridge
 
@@ -272,20 +306,23 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
             hint = "请输入或听写指令"
             send({"type": "status", "busy": False, "text": hint, **fields})
         else:
-            send({"type": "config", "configured": configured, **active.configuration, **fields})
+            send(
+                {"type": "config", "configured": configured, "restricted": restricted, **active.configuration, **fields}
+            )
         async for event in _commands(reader):
             if event.get("action") in ("check_permissions", "open_permission_guide"):
                 permission_task = _permission_command(write, event, permission_task)
                 continue
             if event.get("generation") != generation:
                 continue
-            if event.get("action") in ("switch_model", "switch_mode"):
-                # The legacy mode menu can still be visible before the first model list arrives.
-                # Always acknowledge its request so that the panel can leave the pending state.
-                expected = "switch_model" if catalog else "switch_mode"
-                key = event.get("modelId" if catalog else "mode") if event["action"] == expected else None
-                if not isinstance(key, str) or key not in modes or key == selected:
+            if event.get("action") in ("switch_model", "switch_mode", "new_session"):
+                # Always acknowledge the request so the panel can leave its pending state on failure.
+                key = _selection(event, selected, modes, catalog)
+                fresh = event["action"] == "new_session"
+                if key is None:
                     ready, reason = None, "请选择列表中的其他模型。"
+                elif fresh and not configured:
+                    ready, reason = None, active.config_error
                 else:
                     ready, reason = await _switch(key, active, open_model, write)
                 if ready:
@@ -296,6 +333,9 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
                     send = partial(_send, write, generation)
                     if catalog:
                         fields = catalog.panel(selected)
+                if fresh:
+                    send({"type": "session", "request": event.get("request"), "text": reason})
+                    continue
                 send(
                     {
                         "type": "mode",
@@ -321,7 +361,7 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
 
 def _scope_hint(active, mode, restricted):
     if mode == "realtime":
-        return "仅观察 · 未共享窗口" if restricted else "默认只观察 · 未共享窗口"
+        return "仅观察 · 未共享窗口" if restricted else "操作桌面 · 全局键鼠关闭 · 画面范围见下方"
     if restricted:
         return "普通模式 · 仅限原指定窗口"
     config = active.agent.toolkit.config
@@ -410,7 +450,9 @@ def main(argv=None):
         allow_abbrev=False,
     )
     parser.add_argument(
-        "--realtime", action="store_true", help="实时音视频悬浮窗，录音时原始语音发送给模型，默认只观察"
+        "--realtime",
+        action="store_true",
+        help="实时音视频悬浮窗，默认允许操作桌面，全局键鼠关闭，录音时原始语音发送给模型",
     )
     parser.add_argument("--realtime-config", type=Path, help="实时模式专用的模型配置 JSON，进入实时模式时读取")
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")

@@ -531,7 +531,7 @@ class ComputerUseToolkit:
                     self.emit("desktop_check_failed", {"error": detail[-1000:] or "Application catalogue unavailable."})
             self._desktop_checked = True
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, before_dispatch=None):
         if self.config.browser and name != BROWSER_TOOL:
             raise ValueError("Only browser_action is available in browser mode.")
         # A route can bypass MCP entirely. Check the originating turn before entering any dispatch path.
@@ -541,6 +541,15 @@ class ComputerUseToolkit:
         if turn_updates.get():
             message = "用户已补充要求，本次调用未派发。请结合已有结果和新要求继续。"
             return ToolOutput(success=False, data={"content": message, "script_dispatched": False}, error=message)
+        if before_dispatch is not None:
+            async def guarded(name, inputs, **options):
+                existing = options.get("before_dispatch")
+
+                def ready():
+                    return (existing is None or existing()) and before_dispatch()
+
+                return await self._call(name, inputs, before_dispatch=ready)
+            return await self._tracked_call(guarded, name, inputs)
         return await self._tracked_call(self._call, name, inputs)
 
     async def _tracked_call(self, execute, name, inputs):
@@ -654,6 +663,8 @@ class ComputerUseToolkit:
         text = render_payload_text(data) or "Execution returned no text."
         data = {**data, "content": text, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
+        if isinstance(tool_metadata, dict) and tool_metadata.get("scriptDispatched") is False:
+            data["script_dispatched"] = False
         if sample_gui and not result.isError:
             blocks = raw["content"]
             positions = None

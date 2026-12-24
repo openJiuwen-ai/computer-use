@@ -1,0 +1,135 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Follow the panel's initial foreground window, then only actual SDK window observations."""
+
+import asyncio
+from dataclasses import replace
+from time import monotonic
+
+from computer_use import ComputerUseError
+
+from .vision import ActionVision, FrameSampler, WindowSource, window_frame
+
+
+class FollowingVision(ActionVision):
+    """The MCP desktop and the local sampler have separate ID namespaces."""
+
+    def __init__(self, computer, fps, metrics, app, title):
+        self._computer = computer
+        self._metrics = metrics
+        self._target = None
+        self._epoch = 0
+        self._source = None
+        self._fallback = None
+        self._initial = None
+        super().__init__(FrameSampler(self, fps))
+        if app:
+            self._source = WindowSource(computer, app, title, foreground=True)
+        self._metrics.vision_status("waiting", app)
+
+    async def pin(self, *, capture_initial=False):
+        if self._source is None:
+            self._metrics.capture_failed("pin", "no_foreground_window")
+        else:
+            try:
+                await self._source.pin()
+            except (ComputerUseError, OSError, RuntimeError, ValueError) as error:
+                # Don't accidentally switch to a later foreground window.
+                self._metrics.capture_failed("pin", error)
+                self._source = None
+        if self._source is None:
+            self._metrics.vision_status("unavailable")
+        elif capture_initial:
+            # The foreground window can vanish during Harness startup or connection setup.
+            # A microphone waiting for speech must never prime a frame.
+            self._initial = await self.capture()
+
+    def follow(self, meta, *, reset=False):
+        """Only trusted, structured worker metadata can switch the sampler. Never parse prints."""
+        self._fallback = None
+        if not reset and "observedWindow" not in meta:
+            return False
+        row = None if reset else meta["observedWindow"]
+        key = None
+        title = ""
+        if row:
+            key = row["appId"], row["windowRef"]
+            # Accessibility titles can include a workspace or application suffix.
+            # Only the worker can correlate that observation with its own catalogue entry.
+            title = row.get("catalogueTitle", row["title"])
+            if meta.get("fallbackPixels"):
+                self._fallback = meta["fallbackPixels"], monotonic()
+            if key == self._target and self._source is not None and self._source.accepts_title(title):
+                return self.reference is not None or self._fallback is not None
+        self._target = key
+        self._epoch += 1
+        self._initial = None
+        self._changes.clear()
+        self.reference = None
+        self.final_observed = False
+        self._source = None
+        if row and row["app"].strip() and title.strip():
+            self._source = WindowSource(self._computer, row["app"], title)
+            self._metrics.vision_status("capturing", row["app"])
+        elif self._fallback:
+            self._metrics.vision_status("capturing", row["app"])
+        else:
+            self._metrics.vision_status("waiting")
+        # A verified image already covers this observation for AX budgeting.
+        # It only becomes completion evidence after actual submission.
+        return self._fallback is not None
+
+    def current(self, frame):
+        return frame.epoch == self._epoch
+
+    def submitted(self, frame):
+        super().submitted(frame)
+        self._metrics.frame_sent(frame.captured_at, source=frame.origin)
+
+    async def sample_final(self, *, force=False):
+        """Use this receipt's verified pixels once if the independent sampler missed the target."""
+        fallback, self._fallback = self._fallback, None
+        epoch = self._epoch
+        frame = await super().sample_final(force=force)
+        if frame is not None or epoch != self._epoch:
+            return frame
+        if not force and self.reference is not None and self.reference.origin == "live":
+            return None
+        if not fallback or self._target is None:
+            if self.reference is not None and self.reference.origin == "fallback":
+                self.reference = None
+                self.final_observed = False
+                self._metrics.vision_status("unavailable", self._metrics.vision_app)
+            return None
+        self.reference = None
+        self.final_observed = False
+        try:
+            frame = await asyncio.to_thread(window_frame, *fallback, *self._target, epoch=epoch, origin="fallback")
+        except (OSError, ValueError, RuntimeError) as error:
+            self._metrics.capture_failed("fallback", error)
+            self._metrics.vision_status("unavailable", self._metrics.vision_app)
+            return None
+        return frame if self.current(frame) else None
+
+    async def capture(self):
+        if self._initial is not None:
+            initial, self._initial = self._initial, None
+            return initial
+        source = self._source
+        if source is None:
+            return None
+        epoch = self._epoch
+        try:
+            frame = await source.capture()
+        except (ComputerUseError, OSError, RuntimeError, ValueError) as error:
+            if source is self._source:
+                self._metrics.capture_failed(source.stage, error)
+                if self.reference is not None and self.reference.origin == "fallback":
+                    return None
+                self.reference = None
+                self.final_observed = False
+                self._changes.clear()
+                self._metrics.vision_status("unavailable", self._metrics.vision_app)
+            return None
+        if source is not self._source:
+            return None
+        return replace(frame, epoch=epoch)

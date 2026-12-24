@@ -36,6 +36,20 @@ private final class FloatingPanel: NSPanel {
         }
         let state = PanelState(
             microphone: microphone, realtime: CommandLine.arguments.contains("--realtime"), send: send)
+        state.foregroundWindow = {
+            guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+                let name = app.localizedName,
+                let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]],
+                let window = rows.first(where: {
+                    ($0[kCGWindowOwnerPID as String] as? Int32) == app.processIdentifier &&
+                        ($0[kCGWindowLayer as String] as? Int) == 0 &&
+                        ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
+                })
+            else { return nil }
+            // The host can resolve the foreground window when this panel lacks title access.
+            return SharedWindow(app: name, title: window[kCGWindowName as String] as? String ?? "")
+        }
         self.state = state
         let permissions = PanelPermissions { send($0) }
         let logo = Bundle.main.url(forResource: "JiuwenCUA", withExtension: "png").flatMap { NSImage(contentsOf: $0) }

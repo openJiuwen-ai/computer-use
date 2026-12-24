@@ -17,6 +17,8 @@ import Foundation
         }
         let missing = ["accessibility": false, "screenCapture": true, "input": false]
         let granted = ["accessibility": true, "screenCapture": true, "input": true]
+        precondition(PanelPermissions.Desktop(missing)?.parentDriver == false)
+        precondition(PanelPermissions.Desktop(missing.merging(["parentDriver": true]) { _, b in b })?.parentDriver == true)
         permissions.receive(["type": "permissions", "request": "stale", "error": "obsolete"])
         precondition(permissions.checking && permissions.error == nil)
         permissions.receive(reply(0, missing))

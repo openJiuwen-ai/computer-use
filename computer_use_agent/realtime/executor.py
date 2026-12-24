@@ -3,15 +3,22 @@
 """Dispatch completed realtime calls through the existing desktop toolkit."""
 
 import asyncio
+import base64
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from computer_use.protocol.primitives import nonempty, trim
 from computer_use.protocol.schema import obj, string
+from computer_use_mcp.progress import unconfirmed_posts
 
 from ..compact import compact_observation
 from ..outcome import user_stopped
+from .context import delivered_readback, excerpt
+from .observation import ObservationBudget
+from .recovery import FailureRecovery
+from .report import DesktopReport
 from .session import FunctionCall, ToolSpec
 
 if TYPE_CHECKING:
@@ -34,6 +41,35 @@ def _tool_text(text: str, image_count: int) -> str:
 
 class UserStopped(RuntimeError):
     """The user stopped the active MCP execution through the desktop banner."""
+
+
+def _follow_metadata(result):
+    """Keep verified fallback bytes private to the synchronous window callback."""
+    raw = result.data.get("mcp_result") or {}
+    if not result.success or raw.get("isError"):
+        return {}
+    meta = dict(raw.get("_meta", {}).get("computer-use", {}))
+    meta.pop("fallbackPixels", None)
+    mark = meta.get("observedImage")
+    if not meta.get("observedWindow") or not isinstance(mark, dict):
+        return meta
+    blocks = raw.get("content", ())
+    index = mark.get("index")
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(blocks):
+        return meta
+    block = blocks[index]
+    if block.get("type") != "image" or block.get("mimeType") not in ("image/png", "image/jpeg"):
+        return meta
+    image = block.get("_meta", {}).get("computer-use", {})
+    if not image.get("imageId") or image["imageId"] != mark.get("imageId") or image.get("superseded"):
+        return meta
+    try:
+        pixels = base64.b64decode(block.get("data"), validate=True)
+    except (TypeError, ValueError):
+        return meta
+    if pixels and hashlib.sha256(pixels).hexdigest() == mark.get("sha256"):
+        meta["fallbackPixels"] = pixels
+    return meta
 
 
 def _readback(data):
@@ -61,6 +97,12 @@ class DesktopExecutor:
         toolkit: "ComputerUseToolkit",
         *,
         task: str | None = None,
+        goal_hint: str | None = None,
+        visual: bool = False,
+        shared_app: str | None = None,
+        follow_window=None,
+        window_title: str | None = None,
+        metrics=None,
         on_dispatch: Callable[[], None] | None = None,
         check_target: Callable[[], Awaitable[bool | None]] | None = None,
     ):
@@ -71,6 +113,12 @@ class DesktopExecutor:
         )
         self._toolkit = toolkit
         self._task = task
+        self._goal_hint = goal_hint or task or ""
+        self._budget = ObservationBudget(visual, shared_app, window_title)
+        self._follow_window = follow_window
+        self._window_title = window_title
+        self._metrics = metrics
+        self.report = DesktopReport(metrics)
         self._calls = 0
         self._check_target = check_target
         self._on_dispatch = on_dispatch
@@ -80,6 +128,8 @@ class DesktopExecutor:
         self.uncertain = False
         self.can_check_frame = False
         self._pending_effects = set()
+        self._early_effects = set()
+        self.recovery = FailureRecovery()
 
     @property
     def dispatched(self):
@@ -89,39 +139,56 @@ class DesktopExecutor:
         # A conversational follow-up can be answered even if the previous goal
         # needed tools. Keep dispatch IDs and possible effects for replay checks.
         self._calls = 0
+        self._early_effects.clear()
+        self.recovery = FailureRecovery()
+        self.report.clear()
 
-    def new_goal(self):
+    def new_goal(self, *, extend=False):
         # The next completion must be backed by an observation for the updated task.
         self._task = None
+        if not extend:
+            self._goal_hint = ""
         self.readback = ()
         self.can_check_frame = False
+        self.recovery = FailureRecovery()
+        self.report.clear()
 
     def would_replay(self, call):
         code = call.arguments.get("code")
-        return call.name == "computer_use" and isinstance(code, str) and code.strip() in self._pending_effects
+        return (
+            call.name == "computer_use"
+            and isinstance(code, str)
+            and (code.strip() in self._pending_effects or code.strip() in self._early_effects)
+        )
 
-    def _record(self, name, inputs, result):
+    def _record(self, name, inputs, result, *, early, content):
         progress = result.data.get("execution_progress") or {}
-        if user_stopped(result.data):
-            raise UserStopped()
         self.readback = ()
         self.can_check_frame = False
         self.uncertain = False
         if name != "computer_use":
             return
-        self.uncertain = progress.get("completion") == "unknown" or (progress.get("failure") or {}).get("effect") in (
-            "possible",
-            "partial",
+        # A script can catch an SDK exception and finish after native input was posted.
+        self.uncertain = (
+            progress.get("completion") == "unknown"
+            or (progress.get("failure") or {}).get("effect") in ("possible", "partial")
+            or bool(unconfirmed_posts(progress))
         )
         if self.uncertain or progress.get("receipts"):
             self._pending_effects.add(inputs["code"].strip())
+            # A write followed by a read in one script is still a write. A later
+            # sentence boundary must not turn the same script into a fresh action.
+            if early:
+                self._early_effects.add(inputs["code"].strip())
         if result.success and not self.uncertain and not progress.get("isError"):
             self.can_check_frame = True
             self.readback = tuple(_readback(result.data))
+            if content != result.data["content"]:
+                self.readback = tuple(delivered_readback(self.readback, content))
             if self.readback:
                 self._pending_effects.clear()
 
-    async def execute(self, call: FunctionCall) -> str:
+    async def execute(self, call: FunctionCall, *, before_dispatch=None, early=False, focus="") -> str:
         nonempty(call.call_id, "call_id")
         if call.call_id in self._seen:
             raise ValueError("duplicate desktop tool call ID")
@@ -135,24 +202,70 @@ class DesktopExecutor:
         # Reserve before any await. Cancellation or a lost reply cannot rule out dispatch.
         self._seen.add(call.call_id)
         async with self._lock:
+            # Until the MCP boundary confirms dispatch, a cancelled or failed
+            # target check has no new desktop effect to report.
+            self.report.skipped()
+            # A previous call in this batch can have just failed a second time.
+            # Skip only the repeat. A later corrective read must still be eligible.
+            refusal = self.recovery.refusal(call)
+            if refusal:
+                return json.dumps({"success": False, "dispatched": False, "error": refusal})
             if self._check_target is not None and await self._check_target() is False:
                 raise RuntimeError("Realtime desktop target changed")
-            if self._on_dispatch is not None:
-                self._on_dispatch()
-            self._calls += 1
+
+            def record_dispatch():
+                if before_dispatch is not None and not before_dispatch():
+                    return False
+                if self._on_dispatch is not None:
+                    self._on_dispatch()
+                self._calls += 1
+                self.report.dispatched()
+                return True
+
+            if before_dispatch is None:
+                record_dispatch()
+                result = await self._toolkit.call(call.name, inputs)
+            else:
+                result = await self._toolkit.call(call.name, inputs, before_dispatch=record_dispatch)
+            if user_stopped(result.data):
+                self.report.stopped(result.data)
+                raise UserStopped
+            if before_dispatch is not None and result.data.get("script_dispatched") is False:
+                self.report.skipped()
+                return json.dumps({"success": False, "dispatched": False, "error": result.data["content"]})
             call_number = self._calls
-            result = await self._toolkit.call(call.name, inputs)
-            self._record(call.name, inputs, result)
+            image_count = len(result.data.get("multimodal", ()))
+            source = _tool_text(result.data["content"], image_count)
+            covered = None
+            if self._follow_window:
+                covered = self._follow_window(_follow_metadata(result), reset=call.name == "computer_use_reset")
+            hint = " ".join((inputs.get("title", "")[:80], focus[-88:], self._goal_hint[:86]))
+            budget = self._budget.limit(
+                source,
+                self._metrics.last_input_tokens if self._metrics else None,
+                reset=call.name == "computer_use_reset",
+                failed=not result.success,
+                covered=covered,
+            )
+            content = excerpt(source, hint, budget=budget, window_title=self._window_title)
+            self._record(call.name, inputs, result, early=early, content=content)
+            self.report.returned(inputs.get("code", ""), result, self.uncertain, self.readback)
+            advice = self.recovery.observe(inputs.get("code"), result, self.uncertain)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
-        image_count = len(result.data.get("multimodal", ()))
-        payload = {"success": result.success, "content": _tool_text(result.data["content"], image_count)}
+        payload = {"success": result.success, "content": content}
+        if advice:
+            payload["recovery"] = advice
         if "execution_progress" in result.data:
             payload["execution_progress"] = result.data["execution_progress"]
         if result.error:
-            payload["error"] = _tool_text(result.error, image_count)
+            error = _tool_text(result.error, image_count)
+            payload["error"] = "See content" if error == source and content != source else excerpt(error, hint)
         if self._task is not None:
             # A visual continuation adds a new input turn. Keep the original goal with the
             # receipt. The ordinal counts tool dispatches, not successful task steps.
             payload = {"tool_call_number": call_number, "result": payload, "task": self._task}
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        output = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if self._metrics is not None:
+            self._metrics.tool_context(source, content, output)
+        return output

@@ -295,7 +295,13 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
 
     asyncio.run(live.serve(incoming(), events.append))
     assert [json.loads(e) for e in events] == [
-        {"type": "config", "configured": True, "configError": "", "profile": "百炼 · qwen3.8-omni-flash-realtime"}
+        {
+            "type": "config",
+            "configured": True,
+            "restricted": False,
+            "configError": "",
+            "profile": "百炼 · qwen3.8-omni-flash-realtime",
+        }
     ]
 
 

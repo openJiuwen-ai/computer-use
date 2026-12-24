@@ -97,6 +97,42 @@ def frame(**message):
     return json.dumps(message).encode() + b"\n"
 
 
+def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings, monkeypatch):
+    settings.write_text('{"provider":"openai","model":"chosen-model"}')
+    _, first = bind_socket(monkeypatch)
+    connect, second = bind_socket(monkeypatch)
+    connect.side_effect = [first, second]
+    events = []
+
+    async def done(job):
+        async with asyncio.timeout(2):
+            while events[-1].get("id") != job or events[-1]["type"] not in {"done", "error"}:
+                await asyncio.sleep(0)
+        assert events[-1]["type"] == "done"
+
+    async def commands():
+        assert events[0]["restricted"] is True
+        yield frame(action="start", id="a", kind="text", text="previous")
+        await done("a")
+        first.close.assert_awaited_once()
+        settings.write_text('{"provider":"dashscope"}')
+        yield frame(action="new_session", request="fresh")
+        assert events[-1]["type"] == "session" and events[-1]["request"] == "fresh"
+        token = events[-1]["generation"]
+        assert connect.await_count == 1
+        yield frame(action="start", id="late", kind="text", text="stale")
+        yield frame(action="start", id="b", kind="text", text="next", generation=token, execute=True)
+        assert events[-1]["type"] == "error" and "仅允许" in events[-1]["text"]
+        yield frame(action="start", id="c", kind="text", text="next", generation=token)
+        await done("c")
+
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data)), restricted=True))
+    assert connect.await_count == 2 and connect.await_args.args[0].endswith("?model=chosen-model")
+    second.close.assert_awaited_once()
+    wire = "".join(call.args[0] for call in second.send.await_args_list)
+    assert "next" in wire and "previous" not in wire and "stale" not in wire
+
+
 def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, monkeypatch):
     settings.write_text('{"provider":"openai","model":"chosen-model"}')
     events = []
@@ -111,6 +147,7 @@ def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, m
     async def commands():
         yield frame(action="switch_mode", mode="realtime", request="switch")
         assert events[-1]["mode"] == "realtime" and "chosen-model" in events[-1]["profile"]
+        assert "操作桌面" in events[-1]["text"] and not events[-1]["restricted"]
         connect.assert_not_called()
         settings.write_text('{"provider":"dashscope"}')
         yield frame(
@@ -177,7 +214,15 @@ def test_realtime_panel_only_resolves_its_own_file(settings, monkeypatch):
     monkeypatch.setattr(live, "_panel_channel", channel)
     connect, _ = bind_socket(monkeypatch)
     assert live.main(["--realtime", "--realtime-config", str(other)]) == 0
-    assert messages == [{"type": "config", "profile": "OpenAI · gpt-realtime", "configured": True, "configError": ""}]
+    assert messages == [
+        {
+            "type": "config",
+            "profile": "OpenAI · gpt-realtime",
+            "configured": True,
+            "restricted": False,
+            "configError": "",
+        }
+    ]
     connect.assert_not_called()
 
 

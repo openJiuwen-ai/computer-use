@@ -3,14 +3,16 @@
 import AppKit
 
 struct PermissionGuideOrder {
+    enum Placement { case show, raise, keep }
     private var pending = true
 
     mutating func refresh() { pending = true }
 
-    mutating func needsPlacement(guideIndex: Int?, settingsIndex: Int) -> Bool {
-        guard pending else { return false }
+    mutating func placement(guideIndex: Int?, settingsIndex: Int) -> Placement {
+        guard pending else { return .keep }
         pending = false
-        return guideIndex.map { $0 > settingsIndex } ?? true
+        guard let guideIndex else { return .show }
+        return guideIndex > settingsIndex ? .raise : .keep
     }
 }
 
@@ -142,6 +144,7 @@ struct PermissionGuideOrder {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .normal
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
@@ -221,9 +224,15 @@ struct PermissionGuideOrder {
             let panelIndex = windows?.firstIndex {
                 ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == panel.windowNumber
             }
-            if ordering.needsPlacement(guideIndex: panelIndex, settingsIndex: index) {
+            switch ordering.placement(guideIndex: panelIndex, settingsIndex: index) {
+            case .show:
+                // Relative ordering alone can leave a new panel off-screen when
+                // System Settings moves to the active Space during launch.
+                panel.orderFrontRegardless()
+            case .raise:
                 if level == .normal { panel.order(.above, relativeTo: Int(number)) }
-                else if !panel.isVisible { panel.orderFrontRegardless() }
+            case .keep:
+                break
             }
         } else if settingsWindow != nil, windows != nil, !waitingForSettings {
             panel.close()

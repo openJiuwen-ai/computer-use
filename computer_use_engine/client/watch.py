@@ -15,6 +15,17 @@ from computer_use.protocol.primitives import is_exact_type
 
 _active = {}
 _controller = ContextVar("computer_use_frame_controller", default=None)
+_sampling = ContextVar("computer_use_host_sampling", default=False)
+
+
+@contextmanager
+def host_frame_sampling():
+    """The host samples this observation itself. Leave unrelated reads and explicit watch() alone."""
+    token = _sampling.set(True)
+    try:
+        yield
+    finally:
+        _sampling.reset(token)
 
 
 @contextmanager
@@ -277,7 +288,7 @@ async def _ensure_spec(controller, spec):
 
 
 def _live_observation_enabled():
-    return os.environ.get("COMPUTER_USE_LIVE_OBSERVATION", "1") != "0"
+    return not _sampling.get() and os.environ.get("COMPUTER_USE_LIVE_OBSERVATION", "1") != "0"
 
 
 async def ensure_observation_frames(controller, request):

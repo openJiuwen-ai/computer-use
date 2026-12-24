@@ -13,6 +13,8 @@ class SelectionError(ValueError):
 _MODES = {"chat_completions": "normal", "responses": "normal", "realtime": "realtime"}
 _CONNECTION_KEYS = {
     "protocol",
+    "interaction_mode",
+    "max_calls",
     "provider",
     "model",
     "label",
@@ -67,6 +69,8 @@ class ModelCatalog:
             protocol = entry.get("protocol", "chat_completions")
             if not isinstance(protocol, str) or protocol not in _MODES:
                 raise SelectionError("protocol 仅支持 chat_completions、responses、realtime。")
+            if "max_calls" in entry and protocol != "realtime":
+                raise SelectionError("max_calls 仅适用于实时模型。")
             if entry.keys() - _MODEL_KEYS:
                 raise SelectionError("请检查模型条目中的字段，桌面权限和 MCP 应在顶层设置。")
         return cls(entries, default, {k: v for k, v in data.items() if k not in {"models", "default_model"}})
