@@ -14,7 +14,10 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Computer.read(view,full,visual) | desktop | roots, captured desktop and optional visual index | read | windows_query_root |
 | Computer.watch(region,fps) | desktop or screen region | native frame stream and shared ring | bind prepare read | ../unit_tests/frame_stream |
 | Frame.screen_point(x,y) | captured frame pixel | apply frame origin and scale | read | ../unit_tests/frame_stream |
-| FrameStream.latest(timeout) | active capture stream | read latest committed ring slot | read | ../unit_tests/frame_stream |
+| Frame.render(spec) | retained frame | encode retained pixels under output bounds | read | ../unit_tests/frame_output |
+| FrameStream.checkpoint() | active capture stream | native monotonic confirmation requires a V2 driver | observe | ../unit_tests/shared_frames |
+| FrameStream.latest(timeout,confirmed_after) | active capture stream | read latest committed slot, reject unsupported confirmation on V1 | read | ../unit_tests/frame_stream |
+| FrameStream.wait_changed(after,timeout) | retained frame cursor | compare ring generation and sequence | observe | ../unit_tests/shared_frames |
 | FrameStream.close() | retained stream and ring | stop native capture and release ring | cleanup | ../unit_tests/frame_stream |
 | Computer.point(at) | desktop image | delivered pixel transform | bind | global_input_foundation |
 | Computer.click(options,at,target) | screen, image, explicit object | system point, prepared retained window and point | bind prepare send cleanup | global_input_foundation |
@@ -31,7 +34,7 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | App.reopen() | original application | current visible instance, restore, launch | bind prepare send observe | windows_reopen |
 | App.element(target,timeout_ms,window,fresh) | instance, optional window | reference, lookup path, visual ref | discover bind | windows_query_root |
 | App.read(view,full,menu_path,allow_foreground,window,visual) | instance, optional window | tree, window capture, menu, visual | bind read | windows_visual_fallback |
-| App.watch(window,region,fps) | application or observed window region | bind capture source and start frame stream | bind prepare read | ../unit_tests/frame_stream |
+| App.watch(window,region,fps,require_exact) | application or observed window region | bind capture source and start frame stream, reject unsupported exact mode on V1 | bind prepare read | ../unit_tests/frame_stream |
 | App.click(options,at,window,force_pointer,observe) | retained window tile | equivalent action, client or frame button sequence, optional observation | bind prepare send observe cleanup | ../unit_tests/app_click_observation |
 | App.scroll(direction,at,pages,window) | original viewport point | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |
 | App.drag(start,end,window) | two points on original window | directed drag sequence | bind prepare send cleanup | windows_bound_dispatch |

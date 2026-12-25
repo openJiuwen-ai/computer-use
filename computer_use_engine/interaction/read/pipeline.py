@@ -24,6 +24,7 @@ from computer_use.interaction.read.app_read.model import (
     _StartupReceipt,
 )
 from computer_use.interaction.read.app_read.pipeline import AppReadPreparationPipeline
+from computer_use.interaction.read.app_read.startup_tree import settle_launched_tree
 from computer_use.interaction.read.delivery.pipeline import AppDeliveryPipeline
 from computer_use.interaction.read.limits import DEFAULT_MENU_MAX_NODES
 from computer_use.interaction.read.numbering.observation.pipeline import NumberedPresentationPipeline
@@ -219,7 +220,12 @@ class ApplicationObservationPipeline(Node["ReadRequest", "AppObservation | MenuA
     async def _arun(self, request: ReadRequest, control: Control) -> AppObservation | MenuAppObservation:
         receipt = _StartupReceipt()
         try:
-            return await self.body.arun(ReadInvocation(request, receipt), control)
+            observation = await self.body.arun(ReadInvocation(request, receipt), control)
+
+            async def read_again(next_request):
+                return await self.body.arun(ReadInvocation(next_request, _StartupReceipt()), control)
+
+            return await settle_launched_tree(request, observation, read_again)
         except BaseException as error:
             if receipt.launch is not None:
                 # pylint: disable-next=protected-access

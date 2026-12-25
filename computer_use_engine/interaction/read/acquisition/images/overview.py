@@ -119,7 +119,7 @@ def compose_overview(
     canvas = Image.new("RGB", (tile_width * columns, tile_height * rows), "#171b22")
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.load_default(size=16)
-    sources, lines, intervals = [], [], []
+    sources, lines, intervals, components = [], [], [], []
     for index, preview in enumerate(previews):
         x, y = (index % columns) * tile_width, (index // columns) * tile_height
         draw.text((x + padding, y + 5), "Window " + preview.reference, font=font, fill="#e5eaf0")
@@ -164,6 +164,7 @@ def compose_overview(
                                 y + caption + (tile_height - caption - padding - fitted.height) // 2,
                             )
                             canvas.paste(fitted, position, fitted)
+                            components.append((preview.image.image, (*position, *fitted.size)))
                 intervals.append((metadata["startedAt"], metadata["completedAt"]))
             except OSError as error:
                 source["error"] = "PNG thumbnail decoding failed: " + str(error)
@@ -214,6 +215,7 @@ def compose_overview(
             ),
             "overview",
             scope,
+            components=components,
         )
     canvas.close()
     return WindowOverview(image, DisplayDocument.join((header, *lines)), tuple(sources))

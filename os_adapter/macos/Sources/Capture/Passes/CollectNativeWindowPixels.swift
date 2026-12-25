@@ -13,6 +13,7 @@ import ApplicationServices
         let result = try await scopes.captures.capture(
             binding: binding, maxDimension: request.maxDimension, retainedCaptures: request.retainedCaptures,
             visualText: request.visualText, visualTextConfidence: request.visualTextConfidence,
+            pixelSource: request.pixelSource,
             confirmRetainedWindow: request.confirmRetainedWindow, catalogue: catalogue, checkDelivery: checkDelivery)
         return NativeCapturedWindow(binding: binding, result: result)
     }

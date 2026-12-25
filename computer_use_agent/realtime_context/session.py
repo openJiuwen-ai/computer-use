@@ -73,7 +73,7 @@ class Session:
         if isinstance(event, Frame):
             if len(event.data) > self.config.frame_bytes:
                 return Published(False, 0, "frame_limit")
-            signature = (event.at_ms, event.frame_id, event.mapping, event.mime, event.digest)
+            signature = (event.at_ms, event.frame_id, event.mapping, event.mime, event.content_version)
         else:
             signature = event
         with self._lock:

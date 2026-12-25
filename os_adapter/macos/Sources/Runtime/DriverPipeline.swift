@@ -44,7 +44,7 @@ enum NativeCommandResult {
         launch: NativeLaunchAccess
     ) async throws -> NativeCommandResult {
         switch method {
-        case "frameStream": return try await .fields(FrameStreamHost.shared.run(raw))
+        case "frameStream": return try await .fields(FrameStreamHost.shared.request(raw, access: resource))
         case "prepareOpenPanel":
             return try .fields(control.openPanel.prepare(raw, directory: query.directory))
         case "observeOpenPanel":

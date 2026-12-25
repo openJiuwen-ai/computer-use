@@ -5,9 +5,12 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypeAlias, TypedDict
 
 from .visual.model import VisualIndex, VisualRef
+
+if TYPE_CHECKING:
+    from .frames.metadata import ImageMetadata
 
 Point: TypeAlias = tuple[float, float]
 View: TypeAlias = Literal["tree", "image", "both"]
@@ -63,6 +66,10 @@ class Observation(Protocol):
     @property
     def source_screenshot(self) -> bytearray | None:
         """Original capture before display scaling or annotations, when available."""
+
+    @property
+    def screenshot_metadata(self) -> "ImageMetadata | None":
+        """Capture facts and actual delivered geometry, or None without a screenshot."""
 
     @property
     def visual(self) -> VisualIndex | None:

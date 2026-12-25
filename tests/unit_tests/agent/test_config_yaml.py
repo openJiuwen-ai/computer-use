@@ -52,6 +52,33 @@ def test_both_entries_prefer_yaml_without_shadowing_existing_json(default_file):
     assert load(legacy)["model"] == "existing"
 
 
+def test_agent_build_disables_reasoning_unless_the_config_sets_it(tmp_path):
+    from computer_use_agent.cli.config import build
+
+    model, _config = build(
+        {"model": "demo", "provider": "OpenAI", "api_key": "local", "api_base": "http://127.0.0.1:9/v1"},
+        workspace=tmp_path,
+    )
+    reasoning = model.model_config.reasoning
+    mode = reasoning["mode"] if isinstance(reasoning, dict) else reasoning.mode
+    assert mode == "disabled"
+    assert model.model_config.enable_thinking is False
+    enabled, _config = build(
+        {
+            "model": "demo",
+            "provider": "OpenAI",
+            "api_key": "local",
+            "api_base": "http://127.0.0.1:9/v1",
+            "model_request_config": {"reasoning": {"mode": "enabled"}},
+        },
+        workspace=tmp_path,
+    )
+    reasoning = enabled.model_config.reasoning
+    mode = reasoning["mode"] if isinstance(reasoning, dict) else reasoning.mode
+    assert mode == "enabled"
+    assert getattr(enabled.model_config, "enable_thinking", None) is not False
+
+
 def test_explicit_yml_preserves_override_order(tmp_path, monkeypatch):
     path = tmp_path / "custom.yml"
     initialize(path)

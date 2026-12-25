@@ -165,9 +165,9 @@ def test_attached_pixels_belong_to_the_explicit_root_only(monkeypatch, tmp_path,
 
 @pytest.mark.usefixtures("native_read")
 def test_hidden_window_uses_own_screenshot_without_rebinding_to_an_ax_namesake(monkeypatch, tmp_path):
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
+    from computer_use_agent.live.vision import Frame, WindowSource
     from computer_use_agent.realtime.metrics import RealtimeMetrics
-    from computer_use_agent.realtime.vision import Frame, WindowSource
 
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
     monkeypatch.setenv("COMPUTER_USE_REALTIME_WINDOW_CATALOGUE", "1")

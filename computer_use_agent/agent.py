@@ -14,7 +14,7 @@ from openjiuwen.harness.factory import apply_deep_agent_parts, resolve_deep_agen
 from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
 
 from .config import AgentConfig
-from .live.observation import observe
+from .live.observation import RequestImages, observe
 from .rails import ComputerUseRail
 from .realtime_adapter import RealtimeAdapter
 from .realtime_context import Session
@@ -56,6 +56,8 @@ class ComputerUseAgent(DeepAgent):
         )
         super().__init__(card)
         self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr)
+        local = config.continuous_observation and config.mcp is None and not config.browser
+        self.request_images = RequestImages() if local and realtime is None and not provider_managed_history else None
         if realtime is not None:
             self.toolkit.realtime = RealtimeAdapter(realtime, self.toolkit.emit)
             rails = [*(rails or []), self.toolkit.realtime]
@@ -84,7 +86,7 @@ class ComputerUseAgent(DeepAgent):
             "card": card,
             "tools": [*desktop_tools, *(kwargs.pop("tools", None) or [])],
             "system_prompt": desktop_prompt,
-            "rails": [context, ComputerUseRail(self.toolkit), *(rails or [])],
+            "rails": [context, ComputerUseRail(self.toolkit, images=self.request_images), *(rails or [])],
             "workspace": config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),
             "max_iterations": config.max_iterations,
             "context_engine_config": ContextEngineConfig(context_window_tokens=config.context_window),

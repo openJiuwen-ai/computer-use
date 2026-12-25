@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Shared-memory layout for one local frame ring. Offsets are little-endian."""
@@ -70,6 +69,9 @@ def read_header(buf):
     if magic != MAGIC or version != VERSION:
         raise ValueError("frame ring header is not recognized")
     width, height, stride, slots, pixel_format, kind = struct.unpack_from("<6I", buf, 8)
+    # V2 uses reserved V1 header space. The producer publishes geometry with a seqlock.
+    monotonic_ns, geometry, producer = struct.unpack_from("<QQI", buf, 120)
+    captured_monotonic_ns, = struct.unpack_from("<Q", buf, 144)
     latest, confirmed = struct.unpack_from("<QQ", buf, 32)
     confirmed_ns, frames_seen, window_id = struct.unpack_from("<qQQ", buf, 48)
     pid, flags = struct.unpack_from("<II", buf, 72)
@@ -82,6 +84,10 @@ def read_header(buf):
     if stride < width * 4 or pixel_offset != SLOT_META or slot_size != slot_bytes(stride, height):
         raise ValueError("frame ring slot layout does not match the header")
     return {
+        "confirmed_monotonic_ns": monotonic_ns,
+        "captured_monotonic_ns": captured_monotonic_ns,
+        "geometry": geometry,
+        "producer": producer,
         "width": width,
         "height": height,
         "stride": stride,
@@ -106,7 +112,7 @@ def slot_offset(header, seq):
     return HEADER_SIZE + index * header["slot_bytes"]
 
 
-def read_slot(buf, header, seq):
+def read_slot(buf, header, seq, pixels=None):
     offset = slot_offset(header, seq)
     gen, slot_seq, captured_ns, dirty_count, changed = _SLOT.unpack_from(buf, offset)
     if gen & 1 or slot_seq != seq or dirty_count > MAX_DIRTY:
@@ -115,7 +121,8 @@ def read_slot(buf, header, seq):
     for index in range(dirty_count):
         dirty.append(struct.unpack_from("<4i", buf, offset + 32 + index * 16))
     start = offset + header["pixel_offset"]
-    pixels = bytes(buf[start:start + header["stride"] * header["height"]])
+    if pixels is None:
+        pixels = bytes(buf[start:start + header["stride"] * header["height"]])
     gen_after, seq_after = struct.unpack_from("<QQ", buf, offset)
     if gen_after != gen or seq_after != seq or gen_after & 1:
         return None

@@ -16,6 +16,10 @@ def test_default_toolkit_enables_multi_step_script_batching_guidance():
         prompt = toolkit.system_prompt
         assert "Group already determined operations into one computer_use script." in prompt
         assert ".click(observe=False)" in prompt
+        assert "computer.wait_for_window(" in prompt
+        assert "visual='auto'" in prompt
+        assert "After that tree has named the controls" in prompt
+        assert "Read the full window tree again after navigation." in prompt
     finally:
         asyncio.run(toolkit.close())
 

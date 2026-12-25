@@ -794,7 +794,7 @@ namespace ComputerUse.Windows
         // no usable HWND/parent. Preserve that observation, without granting
         // the input authority provided by Node()'s independent live checks.
         internal string KeepRelated(UiaElement element, NativeNodeRecord source, Request r,
-                                    IntPtr? observedHandle = null)
+                                    IntPtr? observedHandle = null, string observedRuntime = null)
         {
             r.Check();
             source.Window.Native.Validate();
@@ -824,7 +824,8 @@ namespace ComputerUse.Windows
                 ownership =
                     NativeObservationScope.Unknown("Native relation HWND query unavailable: " + Text(error.Message));
             }
-            string runtime = ObserveRuntime(element, r, ref ownership);
+            string runtime = String.IsNullOrEmpty(observedRuntime) ? ObserveRuntime(element, r, ref ownership)
+                                                                  : observedRuntime;
             source.Window.Native.Validate();
             r.Check();
             return Retain(element, source.Window, runtime, ownership, source.ObservationOnly, r);
@@ -904,6 +905,20 @@ namespace ComputerUse.Windows
                 }
             }
 
+            Pins.Add(id);
+            return item;
+        }
+
+        // Same-inspect relation paging only needs retention facts already
+        // recorded. Re-querying live RuntimeId for every child does not add
+        // membership evidence and dominates whole-window collection.
+        internal NativeNodeRecord PeekRetained(string id, string surface, Request r)
+        {
+            r.Check();
+            NativeNodeRecord item;
+            if (!nodes.TryGetValue(id, out item) || item.Surface != surface)
+                throw new Failure("stale_target",
+                                  "native observation reference is expired or belongs to another window");
             Pins.Add(id);
             return item;
         }

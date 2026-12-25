@@ -11,9 +11,14 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from computer_use.frames.output import image_version, render_image
 from PIL import Image, ImageDraw
 
-from computer_use_agent.realtime.vision import FrameSampler, WindowSource, encode_jpeg
+from computer_use_agent.live.vision import MODEL_IMAGE, FrameSampler, WindowSource
+
+
+def encode_jpeg(data):
+    return render_image(data, MODEL_IMAGE).data
 
 
 def png(size=(120, 80), color="red"):
@@ -142,7 +147,8 @@ def test_frame_retains_only_its_own_immutable_local_source_for_detail_views():
     original = bytes(desktop.image)
     frame = asyncio.run(WindowSource(desktop, "Editor", "Report").capture())
     desktop.image[:] = png(color="blue")
-    assert frame.source == original
+    assert frame.source.content_version == image_version(original)
+    assert render_image(frame.source, MODEL_IMAGE).data == frame.jpeg
     assert "source=" not in repr(frame)
     assert frame.same_image(replace(frame, source=None))
 
@@ -269,7 +275,7 @@ def test_sampler_skips_busy_or_early_calls_and_deduplicates(monkeypatch):
         source = WindowSource(desktop, "Editor", "Report")
         sampler = FrameSampler(source)
         clock = [0.0]
-        monkeypatch.setattr("computer_use_agent.realtime.vision.monotonic", lambda: clock[0])
+        monkeypatch.setattr("computer_use_agent.live.vision.monotonic", lambda: clock[0])
         first, concurrent = await asyncio.gather(sampler.sample(force=True), sampler.sample(force=True))
         assert first is not None and concurrent is None
         clock[0] = 0.99
@@ -356,7 +362,7 @@ def test_final_sample_ignores_interval_but_still_omits_duplicate_pixels(monkeypa
     async def scenario():
         desktop = Desktop()
         sampler = FrameSampler(WindowSource(desktop, "Editor", "Report"), fps=0.5)
-        monkeypatch.setattr("computer_use_agent.realtime.vision.monotonic", lambda: 1.0)
+        monkeypatch.setattr("computer_use_agent.live.vision.monotonic", lambda: 1.0)
         assert sampler.interval == 2.0
         first = await sampler.sample(force=True)
         assert await sampler.sample(final=True) is None
@@ -397,7 +403,7 @@ def test_hidden_window_reports_empty_catalogue_then_recovers_on_same_binding():
         desktop.windows = ()
         with pytest.raises(RuntimeError) as error:
             await source.capture()
-        assert capture_failure(source.stage, error.value) == ("catalogue", "RuntimeError", "no_visible_windows")
+        assert capture_failure(source.window.stage, error.value) == ("catalogue", "RuntimeError", "no_visible_windows")
         desktop.windows = (window(),)
         assert (await source.capture()).binding == (0, 0)
         assert desktop.captures == [0]

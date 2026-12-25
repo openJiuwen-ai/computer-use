@@ -1282,6 +1282,8 @@ class ConnectionPort:
             "kind": kind,
             "maxDimension": max_dimension,
         }
+        if kind == "window" and "nativePixelSourceV1" in self.capabilities:
+            parameters["pixelSource"] = True
         if visual_text_requested() and "nativeVisualText" in self.capabilities:
             # OCR evidence is collected only for a read that asked for it. A
             # driver without this capability keeps its existing capture cost.

@@ -239,6 +239,45 @@ class Computer:
 
     @displayed_read
     @synchronous
+    def wait_for_window(self, *, app_name, title=None, timeout_ms=3000):
+        """Return the window catalogue once the requested title appears, or the titles change.
+
+        Polls inside this call. timeout_ms ranges from 0 to 10000. A timeout
+        returns the last catalogue instead of sleeping for a fixed longer wait.
+        """
+        try:
+            nonempty(app_name, "app_name")
+        except ValueError as error:
+            raise local_failure(str(error)) from error
+        if title is not None:
+            try:
+                nonempty(title, "title")
+            except ValueError as error:
+                raise local_failure(str(error)) from error
+        if type(timeout_ms) is not int or timeout_ms < 0 or timeout_ms > 10000:
+            raise local_failure("timeout_ms must be an integer from 0 to 10000")
+
+        async def poll():
+            deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+            first = None
+            while True:
+                catalogue = await self._controller.run(DiscoverWindows(app_name))
+                titles = tuple(getattr(row, "title", None) for row in getattr(catalogue, "windows", ()) or ())
+                if title is not None and any(title in (item or "") for item in titles):
+                    return catalogue
+                if first is None:
+                    first = titles
+                elif title is None and titles != first:
+                    return catalogue
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return catalogue
+                await asyncio.sleep(min(0.2, remaining))
+
+        return operation(poll)
+
+    @displayed_read
+    @synchronous
     def read(self, *, view="both", full=False, visual="never"):
         """Display and return the desktop observation.
 
@@ -608,24 +647,32 @@ class App:
 
     @_on_bound_app
     @synchronous
-    async def watch(self, *, window=None, region=None, fps=60):
-        """Start a frame stream for this application, one window, or a pixel region."""
+    async def watch(self, *, window=None, region=None, fps=60, require_exact=False):
+        """Observe this app or one retained window. A fixed window never follows its title."""
+        from computer_use.interaction.agent.scope import request_scope
+
         from .watch import watch as start_watch
 
+        if not isinstance(require_exact, bool):
+            raise local_failure("require_exact must be a boolean")
+        if require_exact and window is None:
+            raise local_failure("an exact watch requires a window reference")
         state = self._controller.state(self)
         title = self._window_title
+        surface = identity = native = None
         if window is not None:
             parameters.reference(window, "window reference")
-            identity = state.windows.get(str(window))
-            if identity is None:
-                raise local_failure("observe this application before watching one of its windows")
-            title = None
-            for item in (state.directory or {}).get("surfaces", ()):
-                if item.get("window") == identity:
-                    title = item.get("title") or None
-                    break
-            if title is None:
-                raise local_failure("the selected window has no title to watch")
+            scope = await request_scope(self._controller, self, window)
+            identity = scope.identity.window
+            surface = scope.identity.surface
+            registry = self._controller.interfaces.windows
+            entry = registry.resolve(window, self._controller.transport.session, application=state.application)
+            native = registry.native_identity(entry)
+            title = next(
+                (item["title"] for item in entry.directory["surfaces"] if item["surface"] == surface), None
+            )
+            if not title and "nativeFrameStreamV2" not in self._controller.transport.capabilities:
+                raise local_failure("driver cannot watch an untitled window", "unsupported_operation")
         selector = state.name or state.selector
         kind = "window" if title or window is not None or region is not None else "app"
         return await start_watch(
@@ -635,6 +682,10 @@ class App:
             title=title,
             region=region,
             fps=fps,
+            window=identity,
+            surface=surface,
+            native=native,
+            require_exact=require_exact,
         )
 
     @_on_bound_app

@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from computer_use_agent.live.vision import ActionVision, Frame, FrameSampler, _finish_read
 from computer_use_agent.realtime import FunctionCall, Response
 from computer_use_agent.realtime.executor import ToolReply
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.runtime import RealtimeRuntime
-from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler, _finish_read
 
 CALL = FunctionCall("a", "computer_use", {})
 NEXT = FunctionCall("b", "computer_use", {})
@@ -64,7 +64,7 @@ def test_next_tool_uses_the_final_frame_and_unchanged_pixels_are_not_resent():
         middle = asyncio.Event()
         current = frame(1)
 
-        async def capture():
+        async def capture(*, final=False):
             if current.captured_at == 2:
                 middle.set()
             return current
@@ -141,7 +141,7 @@ def test_cancellation_joins_the_inflight_reader_without_committing_or_retrying()
             release.wait(timeout=4)
             return frame(2)
 
-        async def capture():
+        async def capture(*, final=False):
             return await _finish_read(read)
 
         source = AsyncMock()
@@ -167,5 +167,24 @@ def test_cancellation_joins_the_inflight_reader_without_committing_or_retrying()
             await task
         assert not session.results and session.frames == [b"\x01"]
         assert session.decisions == 1 and runtime.dispatched == {"a"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+def test_failed_image_send_does_not_advance_the_delivery_cursor(failure):
+    async def run():
+        session = Script()
+        sample = frame(4)
+        source = AsyncMock()
+        source.capture.return_value = sample
+        runtime = _runtime(session, source)
+        sampler = runtime.vision.sampler
+        assert await sampler.sample() is sample
+        session.stream_frame = AsyncMock(side_effect=failure)
+        with pytest.raises(failure):
+            await runtime._stream_frame(sample.jpeg, frame=sample)
+        assert runtime.metrics.frames == 0 and sampler.cursor.delivered is None
+        assert await sampler.sample(final=True) is sample
 
     asyncio.run(run())

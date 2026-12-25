@@ -58,6 +58,74 @@ import XCTest
         return sample
     }
 
+    func testSynchronizedProducerSharesEncodedFramesAndRetiresInvalidGeometry() async throws {
+        let process = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let key = FrameStreamTarget.Key(process: process, id: mapping.id, kind: "window", width: 48, height: 32, crop: nil)
+        let target = FrameStreamTarget(key: key, filter: SCContentFilter(), frame: mapping.frame)
+        let name = "cua" + UUID().uuidString.prefix(18)
+        let producer = try FrameStreamProducer(target: target, name: String(name), fps: 8)
+        let source = SCStream(filter: target.filter, configuration: SCStreamConfiguration(), delegate: nil)
+        do {
+            var info: [SCStreamFrameInfo: Any] = [
+                .status: SCFrameStatus.complete.rawValue, .displayTime: UInt64(10),
+                .contentRect: rect.dictionaryRepresentation, .contentScale: 0.25, .scaleFactor: 2.0,
+            ]
+            producer.stream(source, didOutputSampleBuffer: try makeSampleBuffer(info: info), of: .screen)
+            var params: [String: Any] = [
+                "sequence": UInt64(1), "format": "png", "maxWidth": 48, "maxHeight": 32, "maxBytes": 8192
+            ]
+            XCTAssertEqual(try producer.render(params)["cached"] as? Bool, false)
+            let eligible = try await producer.confirm(after: FrameStreamProducer.nanoseconds(10))
+            XCTAssertTrue(eligible)
+            let request = WindowGeometry.WindowMapping(id: mapping.id, pid: process.pid, frame: mapping.frame,
+                                                       title: "title changed", width: 24, height: 16)
+            let screenshot = try await producer.windowPixels(request, after: 10)
+            XCTAssertEqual(screenshot?.image.width, 24)
+            XCTAssertEqual(screenshot?.image.height, 16)
+            let stale = try await producer.windowPixels(request, after: 11)
+            XCTAssertNil(stale)
+            let first = UUID(), second = UUID()
+            var deliveries = [Int]()
+            let a = WindowPreviewDelivery(encode: { _ in Data([1]) }, send: { _ in deliveries.append(1) })
+            let b = WindowPreviewDelivery(encode: { _ in Data([2]) }, send: { _ in deliveries.append(2) })
+            producer.attach(a, id: first, retired: { _ in })
+            producer.attach(b, id: second, retired: { _ in })
+            a.sent()
+            b.sent()
+            producer.detach(first)
+            XCTAssertEqual(deliveries, [1, 2])
+            let idle: [SCStreamFrameInfo: Any] = [.status: SCFrameStatus.idle.rawValue, .displayTime: UInt64(12)]
+            producer.stream(source, didOutputSampleBuffer: try makeSampleBuffer(info: idle), of: .screen)
+            XCTAssertEqual(try producer.render(params)["cached"] as? Bool, true)
+            let fresh = try await producer.windowPixels(request, after: 11)
+            XCTAssertEqual(fresh?.sequence, screenshot?.sequence)
+            let firstSource = try XCTUnwrap(screenshot?.pixelSource(request))
+            let latestSource = try XCTUnwrap(fresh?.pixelSource(request))
+            XCTAssertEqual(firstSource["kind"] as? String, "stream")
+            let frameID = try XCTUnwrap(firstSource["frameId"] as? String)
+            XCTAssertFalse(frameID.contains(name))
+            XCTAssertEqual(latestSource["frameId"] as? String, frameID)
+            let captured = String(FrameStreamProducer.nanoseconds(10))
+            XCTAssertEqual(firstSource["confirmedMonotonicNs"] as? String, captured)
+            XCTAssertEqual(latestSource["capturedMonotonicNs"] as? String, captured)
+            XCTAssertEqual(latestSource["confirmedMonotonicNs"] as? String, String(FrameStreamProducer.nanoseconds(12)))
+            XCTAssertEqual(deliveries, [1, 2])
+            params["sequence"] = UInt64(2)
+            XCTAssertTrue(try producer.render(params).isEmpty)
+            info[.contentScale] = 0.5
+            info[.displayTime] = UInt64(15)
+            producer.stream(source, didOutputSampleBuffer: try makeSampleBuffer(info: info), of: .screen)
+            XCTAssertFalse(producer.available)
+            XCTAssertEqual(deliveries, [1, 2, 2])
+            params["sequence"] = UInt64(1)
+            XCTAssertTrue(try producer.render(params).isEmpty)
+        } catch {
+            await producer.stop()
+            throw error
+        }
+        await producer.stop()
+    }
+
     private func verifyMissingFrame(_ frames: WindowStreamFrames, after time: UInt64) async throws {
         do {
             _ = try await frames.image(after: time, mapping: mapping, check: {}, waitLimit: .zero)

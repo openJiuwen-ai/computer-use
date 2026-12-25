@@ -183,14 +183,15 @@ class SessionController:
             error = None
             observations = current_observations(self)
             try:
-                from computer_use.client.watch import ensure_observation_frames, frame_controller
+                from computer_use.client.watch import ensure_action_frames, ensure_observation_frames, frame_controller
 
-                with frame_controller(self):
+                with frame_controller(self, request):
                     control = Control(
                         remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id
                     )
                     async with observations.step(request) if observations is not None else nullcontext():
                         await ensure_observation_frames(self, request)
+                        await ensure_action_frames(self, request)
                         result = await self.pipeline.arun(request, control)
                         return result
             except BaseException as caught:
@@ -249,6 +250,9 @@ class SessionController:
         return self.bindings.scope(owner)
 
     def invalidate(self) -> None:
+        from computer_use.client.watch import invalidate_watches
+
+        invalidate_watches(self)
         self.desktop.reset()
         if hasattr(self, "interfaces"):
             self.interfaces.windows.clear_lookup_caches()

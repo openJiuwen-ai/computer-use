@@ -337,10 +337,11 @@ def test_host_preview_does_not_start_side_streams_for_each_window(monkeypatch):
                     target = Binding("session", "instance", window, "surface")
                     await ensure_capture_frames(kind="window", target=target)
         wire.request.assert_not_awaited()
-        # Releasing the viewer restores ordinary automatic capture on the same connection.
+        # A legacy macOS driver can only guess a window by title. Leave its exact
+        # one-shot screenshot path intact even after the viewer is released.
         wire.preview_targets = None
         await ensure_observation_frames(controller, ObserveUI(object(), "image", False, None))
-        assert [call.args[1]["action"] for call in wire.request.await_args_list] == ["start", "stop"]
+        wire.request.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -575,7 +576,7 @@ def test_watch_closes_the_ring_when_stream_setup_fails(monkeypatch):
         ring.close = close
         return ring
 
-    def fail_stream(_ring, _stop):
+    def fail_stream(_ring, _stop, **_options):
         raise RuntimeError("stream setup failed")
 
     monkeypatch.setattr(watch_module.FrameRing, "open", open_and_track)
@@ -605,7 +606,7 @@ def test_watch_rejects_an_out_of_range_region():
         asyncio.run(watch(Controller(), kind="desktop", region=(0, 0, 40000, 10)))
 
 
-def test_replacing_a_live_stream_stops_the_previous_native_stream():
+def test_legacy_identical_watches_share_one_start_and_stop_after_last_close():
     import asyncio
 
     from computer_use.client.watch import stop_watch, watch
@@ -630,7 +631,7 @@ def test_replacing_a_live_stream_stops_the_previous_native_stream():
 
     class Executor:
         def run(self, callback):
-            raise RuntimeError("session loop cannot block on stream stop")
+            return asyncio.run(callback())
 
     class Controller:
         transport = Transport()
@@ -646,12 +647,19 @@ def test_replacing_a_live_stream_stops_the_previous_native_stream():
     try:
         first, second = asyncio.run(run())
         actions = [params.get("action") for method, params in calls if method == "frameStream"]
-        assert actions == ["start", "stop", "start"]
+        assert actions == ["start"]
         from computer_use.errors import ComputerUseError
 
+        assert first.latest().changed
+        with pytest.raises(ComputerUseError):
+            asyncio.run(watch(controller, kind="desktop", region=(0, 0, 1, 1)))
+        first.close()
+        assert len(calls) == 1
         with pytest.raises(ComputerUseError):
             first.latest()
         assert second.latest().pixels == _pixels(2, 2, 4)
+        second.close()
+        assert [params["action"] for _, params in calls] == ["start", "stop"]
     finally:
         stop_watch(controller)
         for ring in rings:
@@ -699,7 +707,7 @@ def test_region_stream_is_not_reused_for_desktop_observation():
     try:
         asyncio.run(run())
         starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
-        assert [item["kind"] for item in starts] == ["region", "desktop"]
+        assert [item["kind"] for item in starts] == ["region"]
     finally:
         stop_watch(controller)
         for ring in rings:
@@ -891,6 +899,7 @@ def test_observation_frame_stream_serializes_with_protected_foreground_return():
     native.connection.request = guarded_request
     native.connection.capabilities = native.capabilities
     native.connection.platform = "windows"
+
     class Owner:
         pass
 
@@ -959,3 +968,115 @@ def test_observation_frame_stream_serializes_with_protected_foreground_return():
         stop_watch(controller)
         for ring in rings:
             ring.unlink()
+
+
+def test_action_starts_the_window_stream_before_input(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_action_frames, stop_watch
+    from computer_use.native.contracts import Binding
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    calls = []
+
+    class Transport:
+        capabilities = {"nativeFrameStreamV1"}  # noqa: RUF012 - local test double
+        preview_targets = None
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                return {"name": "cu-action", "kind": "window", "width": 8, "height": 8, "fps": 8}
+            return {"ok": True}
+
+    target = Binding("session", "instance:calc", "window:calc", "surface:calc")
+    controller = SimpleNamespace(
+        transport=Transport(),
+        interfaces=SimpleNamespace(
+            windows=SimpleNamespace(
+                _entries={
+                    0: SimpleNamespace(
+                        name="计算器",
+                        application="application:calc",
+                        identity=SimpleNamespace(window="window:calc", instance="instance:calc"),
+                        directory={"surfaces": [{"window": "window:calc", "title": "计算器"}]},
+                    )
+                }
+            )
+        ),
+        bindings=SimpleNamespace(_states=SimpleNamespace(_items={})),
+    )
+    request = SimpleNamespace(target=target, snapshot=None)
+    try:
+        asyncio.run(ensure_action_frames(controller, request))
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["title"] == "计算器"
+    finally:
+        stop_watch(controller)
+
+
+def test_window_stream_starts_with_the_title_after_navigation(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_observation_frames, stop_watch
+    from computer_use.interaction.agent.requests import ObserveUI
+    from computer_use.native.contracts import Binding
+    from computer_use.native.query.directory import SurfaceReadProfile
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    calls = []
+    rings = []
+    owner = object()
+    stale = "booking.com/index.zh-cn.html"
+    current = "冰岛的酒店"
+
+    class Transport:
+        capabilities = {"nativeFrameStreamV1"}  # noqa: RUF012 - local test double
+        preview_targets = None
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    async def scoped_surfaces(application, *, profile, capabilities, root_window=None):
+        assert application == "application:chrome"
+        assert profile is SurfaceReadProfile.VISUAL
+        return {"surfaces": [{"window": "window:booking", "title": current}]}
+
+    controller = SimpleNamespace(
+        transport=Transport(),
+        reader=SimpleNamespace(directory=SimpleNamespace(scoped_surfaces=scoped_surfaces)),
+        state=lambda request_owner: SimpleNamespace(
+            name="Google Chrome",
+            selector="Google Chrome",
+            windows={"1": "window:booking"},
+            directory={
+                "application": "application:chrome",
+                "surfaces": [{"window": "window:booking", "title": stale}],
+            },
+            selection=SimpleNamespace(root=Binding("session", "instance:chrome", "window:booking", "surface:booking")),
+        ),
+    )
+    try:
+        asyncio.run(ensure_observation_frames(controller, ObserveUI(owner, "image", False, None, window=1)))
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["title"] == current
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+

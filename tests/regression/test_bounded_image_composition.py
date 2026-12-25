@@ -25,6 +25,7 @@ from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.interface_images import signature
 from computer_use.session.interfaces import ApplicationReferences, InstanceState, WindowIdentity
+from computer_use.session.observation import CapturedTextDocument, lazy_observation
 from computer_use.session.operations import OperationBudget
 from computer_use.session.windows import WindowReferences
 from computer_use.visual.index import build_visual_index
@@ -306,6 +307,11 @@ def test_fixed_window_composite_needs_no_prior_app_primary_or_anchor():
     assert not canvas.unavailable_mapping
     assert capture_metadata(canvas.png)["scope"] == "ui:surface-root:root"
     assert notes[-1].values[0].kind == "composite"
+    result = lazy_observation(CapturedTextDocument(""), canvas.png)
+    facts = result.screenshot_metadata
+    assert facts.source == "composite" and facts.frame_id is None
+    assert [part.canvas_rect for part in facts.components] == [(0, 0, 100, 80), (120, 0, 220, 80)]
+    assert all(part.source_size == (100, 80) and part.started_at == 0.001 for part in facts.components)
     piece, point = canvas.hit((140, 30))
     assert piece.window == "child" and point == (20, 30)
     caption = image_label(canvas.png)
@@ -545,6 +551,7 @@ def test_composite_ocr_budget_never_exports_the_private_tail_in_captured_details
         raise asyncio.CancelledError
     assert not visual_overflow(canvas.png)
     assert not inherited.run(visual_overflow, canvas.png)
+
 
 @pytest.mark.parametrize("vertical", [False, True])
 @pytest.mark.parametrize(("size", "start", "edge", "before"), [(206, 264, 103, False), (224, 180, 63, True)])
