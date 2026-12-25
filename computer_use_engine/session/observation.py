@@ -117,6 +117,14 @@ class LazyObservation(FrozenRecord):
         return self._data.get("screenshot")
 
     @property
+    def screenshot_metadata(self) -> ImageMetadata | None:
+        """Describe the delivered PNG without rendering text or advancing observation state."""
+        from computer_use.frames.metadata import screenshot_metadata
+
+        coordinates = self._presentation.coordinates if self._presentation is not None else None
+        return screenshot_metadata(self.source_screenshot, self["screenshot"], coordinates)
+
+    @property
     def visual(self):
         """Return frame-scoped visual references, or None when this read had none."""
         return self._data.get("visual")
@@ -277,5 +285,6 @@ def bind_observation_presentation(
 
 
 if TYPE_CHECKING:
+    from computer_use.frames.metadata import ImageMetadata
     from computer_use.session.image_coordinates import ImageCoordinates
     from computer_use.types import TextPage

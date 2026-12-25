@@ -72,6 +72,9 @@ extension SCStream: WindowSharingStream {}
     private var pendingMediaClaims = [String: CaptureClaim]()
     var startedWindowIDs: Set<CGWindowID> {
         if CaptureServiceChannel.isAvailable { return CaptureServiceChannel.shared.startedWindowIDs }
+        if CaptureServiceChannel.framesAvailable {
+            return CaptureServiceChannel.shared.startedWindowIDs.union(windows.compactMap { $0.value.started ? $0.key : nil })
+        }
         return Set(windows.compactMap { $0.value.started ? $0.key : nil })
     }
     private var pasteVisibility: PasteVisibilityLease?
@@ -94,7 +97,7 @@ extension SCStream: WindowSharingStream {}
         self.pickerOnly = pickerOnly
         self.ownerTerminated = ownerTerminated
         super.init()
-        if CaptureServiceChannel.isAvailable {
+        if CaptureServiceChannel.isAvailable || CaptureServiceChannel.framesAvailable {
             CaptureServiceChannel.shared.observe("sharing.userStopped", owner: self) { [weak self] _ in
                 guard let self, !self.stoppedByUser else { return }
                 self.stoppedByUser = true
@@ -407,8 +410,8 @@ extension SCStream: WindowSharingStream {}
             try await retire(window.windowID, entry: previous)
         }
         let config = SCStreamConfiguration()
-        // A low-rate preview is enough for the system sharing UI. Full-resolution
-        // screenshots continue through the existing one-shot observation route.
+        // A low-rate preview is enough for the system sharing UI. It never
+        // substitutes for full-resolution stream pixels or one-shot screenshots.
         let scale = min(1, 640 / max(window.frame.width, window.frame.height))
         config.width = max(2, Int(window.frame.width * scale))
         config.height = max(2, Int(window.frame.height * scale))
@@ -628,7 +631,9 @@ extension SCStream: WindowSharingStream {}
         pendingMediaClaims.removeAll()
         await drain(from: .host)
         _ = await starts.finish()
-        if CaptureServiceChannel.isAvailable { await CaptureServiceChannel.shared.closeSession() }
+        if CaptureServiceChannel.isAvailable || CaptureServiceChannel.framesAvailable {
+            await CaptureServiceChannel.shared.closeSession()
+        }
     }
 
     private func drain(from source: DrainSource) async {

@@ -30,7 +30,8 @@ struct CaptureInterval {
 
 /// Pixel identity and collection interval, independent of the current tree.
 /// The native input mapping stays in the capture owner; metadata never reconstructs it.
-struct CapturedImage {
+struct CapturedImage: Sendable {
+    typealias PixelSource = [String: any Sendable]
     enum Kind: String { case window, overview, desktop }
     /// Independent window-list and foreground-owner facts collected during the
     /// capture interval. Neither fact measures occlusion or client repaint.
@@ -53,14 +54,19 @@ struct CapturedImage {
     let startedAt: Double
     let completedAt: Double
     let windowState: WindowState?
+    let pixelSource: PixelSource?
 
-    init(png: String, width: Int, height: Int, interval: CaptureInterval, windowState: WindowState? = nil) {
+    init(
+        png: String, width: Int, height: Int, interval: CaptureInterval, windowState: WindowState? = nil,
+        pixelSource: PixelSource? = nil
+    ) {
         self.png = png
         self.width = width
         self.height = height
         startedAt = interval.startedAt
         completedAt = CaptureClock.now()
         self.windowState = windowState
+        self.pixelSource = pixelSource
     }
 
     static func encodePNG(
@@ -80,12 +86,13 @@ struct CapturedImage {
         return result
     }
 
-    func protocolValue(kind: Kind, scope: String) -> [String: Any] {
+    func protocolValue(kind: Kind, scope: String, includePixelSource: Bool = false) -> [String: Any] {
         var result: [String: Any] = [
             "id": id, "kind": kind.rawValue, "scope": scope, "startedAt": startedAt, "completedAt": completedAt,
             "width": width, "height": height, "png": png
         ]
         if kind == .window, let windowState { result["windowState"] = windowState.protocolValue }
+        if includePixelSource, kind == .window, let pixelSource { result["pixelSource"] = pixelSource }
         return result
     }
 }

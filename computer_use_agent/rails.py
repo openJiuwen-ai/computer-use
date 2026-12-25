@@ -2,11 +2,11 @@
 
 """Desktop startup, context and failure guidance adapted from agent-core."""
 
-import hashlib
 import json
 import logging
 import re
 
+from computer_use.frames.output import image_version
 from computer_use.protocol.primitives import is_exact_type
 from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.single_agent.rail.base import AgentRail, ModelCallInputs, ToolCallInputs
@@ -95,13 +95,14 @@ def _should_compact_trees(messages) -> bool:
 class ComputerUseRail(AgentRail):
     """Retain desktop evidence and guide recovery from actual SDK results."""
 
-    def __init__(self, toolkit):
+    def __init__(self, toolkit, *, images=None):
         super().__init__()
         self._toolkit = toolkit
+        self._images = images
         self._image_scopes = {}
         self._required_trees = set()
         self._no_effect_failures = {}
-        self._frame_digests = {}
+        self._frame_versions = {}
         self._still_streak = {}
         self._pending_window = None
         self._model_calls = 0
@@ -109,7 +110,7 @@ class ComputerUseRail(AgentRail):
 
     def _clear_advisories(self):
         self._no_effect_failures.clear()
-        self._frame_digests.clear()
+        self._frame_versions.clear()
         self._still_streak.clear()
         self._pending_window = None
 
@@ -124,6 +125,8 @@ class ComputerUseRail(AgentRail):
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs):
             return
+        if self._images:
+            self._images.after_tool()
         if inputs.tool_name == "route_task":
             remember_route(inputs.tool_msg, getattr(inputs.tool_result, "data", None))
             if inputs.tool_msg is not None:
@@ -209,9 +212,9 @@ class ComputerUseRail(AgentRail):
             has_url = isinstance(url, str) and bool(url)
             if not has_scope or not has_url or item.get("superseded") is True:
                 continue
-            digest = hashlib.blake2b(url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
-            before = self._frame_digests.get(scope)
-            self._frame_digests[scope] = digest
+            version = image_version(url.encode("utf-8", "ignore"))
+            before = self._frame_versions.get(scope)
+            self._frame_versions[scope] = version
             if before is None:
                 continue
             # Only structured metadata binds a frame to an action. OCR can contain action-like text.
@@ -233,7 +236,7 @@ class ComputerUseRail(AgentRail):
                     continue
             else:
                 continue
-            if before == digest:
+            if before == version:
                 streak = self._still_streak.get(scope, 0) + 1
                 self._still_streak[scope] = streak
                 repeated = repeated or streak in _STILL_ON
@@ -281,11 +284,15 @@ class ComputerUseRail(AgentRail):
         # Check it before the model's next tool call can consume a stale diff.
         if isinstance(ctx.inputs, ModelCallInputs):
             self._check_tree_baselines(ctx.inputs.messages)
+            if self._images and ctx.inputs.response is not None:
+                self._images.sent()
 
     async def before_model_call(self, ctx):
         if ctx.context is None:
             self._check_tree_baselines(())
             return
+        if self._images:
+            await self._images.prepare(ctx.context)
         messages = list(ctx.context.get_messages())
         if not self._state.task:
             for message in messages:

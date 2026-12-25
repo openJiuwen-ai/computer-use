@@ -15,8 +15,8 @@ from peer import Peer
 from PIL import Image
 
 from computer_use_agent.cli import realtime
+from computer_use_agent.live.vision import window_frame
 from computer_use_agent.realtime import DashScopeRealtime
-from computer_use_agent.realtime.vision import window_frame
 
 
 @pytest.fixture
@@ -86,11 +86,11 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, peer, capsys, typed, t
             fields = {"status": "completed", "message": "answer", "evidence": "FRAME: updated window"}
             peer.complete(("finish_task", "end", fields))
 
-    source = SimpleNamespace(check_target=AsyncMock())
+    source = SimpleNamespace(check_target=AsyncMock(), close=AsyncMock())
     initial, final = frame("red"), frame("blue")
-    sampler = SimpleNamespace(interval=10, sample=AsyncMock(side_effect=[initial, final]))
+    sampler = SimpleNamespace(interval=10, cursor=MagicMock(), sample=AsyncMock(side_effect=[initial, final]))
     monkeypatch.setattr(computer_use, "Computer", MagicMock())
-    monkeypatch.setattr(realtime, "WindowSource", lambda *_args: source)
+    monkeypatch.setattr(realtime, "WindowSource", lambda *_args, **kwargs: source)
     monkeypatch.setattr(realtime, "FrameSampler", lambda src, rate: sampler)
     peer.on_request = answer
 

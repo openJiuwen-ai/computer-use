@@ -172,8 +172,14 @@ import Foundation
         precondition(captures == 1 && events.last!["autoWindow"] as? Bool == false)
         panel.receive(["type": "done", "id": events.last!["id"]!, "text": "完成"])
         panel.autoWindow = true
+        panel.list("Editor")
+        panel.receive(["type": "list", "app": "Editor", "items": ["Fixed"], "windowKeys": ["Fixed": "old"]])
         panel.target = SharedWindow(app: "Editor", title: "Fixed")
+        panel.list("Editor")
+        precondition(events.last!["windowKey"] as? String == "old")
+        panel.receive(["type": "list", "app": "Editor", "items": ["Fixed"], "windowKeys": ["Fixed": "new"]])
         panel.start(voice: true)
+        precondition(events.last!["windowKey"] as? String == "old")
         precondition(captures == 1 && events.last!["window"] as? String == "Fixed")
         precondition(events.last!["autoWindow"] as? Bool == false)
     }

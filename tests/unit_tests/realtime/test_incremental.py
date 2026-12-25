@@ -22,7 +22,7 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from PIL import Image
 
 from computer_use_agent import ComputerUseToolkit
-from computer_use_agent.realtime.vision import Frame, encode_jpeg
+from computer_use_agent.live.vision import Frame, window_frame
 
 
 def test_interleaved_ack_preserves_response(monkeypatch):
@@ -322,7 +322,7 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
         frames = []
         tree = "Tree: full\n" + "button 状态\n" * 1200 + "最后一项"
 
-        async def capture(self):
+        async def capture(self, *, final=False):
             color = "blue" if changed and started.is_set() else "red"
             frame = Frame(circle(color), monotonic(), (512, 384), (512, 384), 5, 8)
             frames.append(frame)
@@ -412,14 +412,15 @@ def test_initial_window_capture_cannot_hold_back_audio(monkeypatch):
         peer, stream, emit, events = stream_fixture(monkeypatch)
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def capture(self):
+        async def capture(self, *, final=False):
             started.set()
             await release.wait()
             return Frame(circle("red"), monotonic(), (512, 384), (512, 384), 5, 8)
 
         monkeypatch.setattr(realtime.WindowSource, "capture", capture)
         async with asyncio.timeout(5):
-            await emit("start", kind="voice", app="demo", window="demo")
+            stream.identities["key"] = ("demo", "demo", (42, 8))
+            await emit("start", kind="voice", app="demo", window="demo", windowKey="key")
             await speak(emit)
             await started.wait()
             await emit("finish")
@@ -447,7 +448,7 @@ def test_zoom_is_from_committed_share_only_and_cannot_replace_the_full_reference
         source = BytesIO()
         pixels.save(source, format="PNG")
         original = source.getvalue()
-        full = Frame(encode_jpeg(original), monotonic(), pixels.size, (1920, 1080), 5, 8, source=original)
+        full = window_frame(original, monotonic(), 5, 8)
         monkeypatch.setattr(realtime.WindowSource, "capture", AsyncMock(return_value=full))
         check = AsyncMock()
         monkeypatch.setattr(realtime.WindowSource, "check_target", check)

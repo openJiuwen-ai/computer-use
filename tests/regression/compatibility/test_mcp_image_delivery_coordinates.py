@@ -113,8 +113,13 @@ def test_host_resizes_the_public_desktop_screenshot(tmp_path, monkeypatch, outpu
     })
     monkeypatch.setattr(images_state, "_delivery_required", True)
     with computer_for_controller(controller) as computer:
-        public = computer.read(view="image").screenshot
+        result = computer.read(view="image")
+        public = result.screenshot
         public_size = (164, 118)
+        assert result.screenshot_metadata.output_size == public_size
+        assert result.screenshot_metadata.source_size == source_size
+        assert result.screenshot_metadata.kind == "desktop"
+        assert result.screenshot_metadata.mapping.content_extent == source_size
         assert png_size(public) == {"width": public_size[0], "height": public_size[1]}
         assert capture_metadata(public)["id"] == "original"
         host = ImageCoordinates(public_size, output_size, margins)

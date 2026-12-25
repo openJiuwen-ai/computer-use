@@ -169,13 +169,15 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     pointer = {"click", "scroll", "drag", "gesture"}
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
-        "Computer": {"document", "list_apps", "list_windows", "show_window", "app", "read", "point", "begin_drag"}
+        "Computer": {"document", "list_apps", "list_windows", "show_window", "app", "read", "point", "begin_drag", "watch"}
         | pointer
         | keyboard,
-        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
+        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag", "watch"} | pointer | keyboard,
         "Element": {"state_in", "target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
+        "Frame": {"screen_point", "render"},
+        "FrameStream": {"checkpoint", "latest", "wait_changed", "close", "__enter__", "__exit__"},
         "TouchGesture": {"finger", "down", "move_to", "hold", "up", "perform"},
         "DragGesture": {"move_to", "move_and_observe", "status", "release"},
         "VisualIndex": {"element"},

@@ -261,6 +261,7 @@ class InterfaceImagePipeline:
                     ),
                     "window",
                     scope,
+                    components=tuple((piece.image.image, piece.box) for piece in pieces),
                 )
                 if visual.overflow:
                     remember_visual_overflow(png, visual.overflow)

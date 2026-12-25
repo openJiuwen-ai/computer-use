@@ -608,24 +608,32 @@ class App:
 
     @_on_bound_app
     @synchronous
-    async def watch(self, *, window=None, region=None, fps=60):
-        """Start a frame stream for this application, one window, or a pixel region."""
+    async def watch(self, *, window=None, region=None, fps=60, require_exact=False):
+        """Observe this app or one retained window. A fixed window never follows its title."""
+        from computer_use.interaction.agent.scope import request_scope
+
         from .watch import watch as start_watch
 
+        if not isinstance(require_exact, bool):
+            raise local_failure("require_exact must be a boolean")
+        if require_exact and window is None:
+            raise local_failure("an exact watch requires a window reference")
         state = self._controller.state(self)
         title = self._window_title
+        surface = identity = native = None
         if window is not None:
             parameters.reference(window, "window reference")
-            identity = state.windows.get(str(window))
-            if identity is None:
-                raise local_failure("observe this application before watching one of its windows")
-            title = None
-            for item in (state.directory or {}).get("surfaces", ()):
-                if item.get("window") == identity:
-                    title = item.get("title") or None
-                    break
-            if title is None:
-                raise local_failure("the selected window has no title to watch")
+            scope = await request_scope(self._controller, self, window)
+            identity = scope.identity.window
+            surface = scope.identity.surface
+            registry = self._controller.interfaces.windows
+            entry = registry.resolve(window, self._controller.transport.session, application=state.application)
+            native = registry.native_identity(entry)
+            title = next(
+                (item["title"] for item in entry.directory["surfaces"] if item["surface"] == surface), None
+            )
+            if not title and "nativeFrameStreamV2" not in self._controller.transport.capabilities:
+                raise local_failure("driver cannot watch an untitled window", "unsupported_operation")
         selector = state.name or state.selector
         kind = "window" if title or window is not None or region is not None else "app"
         return await start_watch(
@@ -635,6 +643,10 @@ class App:
             title=title,
             region=region,
             fps=fps,
+            window=identity,
+            surface=surface,
+            native=native,
+            require_exact=require_exact,
         )
 
     @_on_bound_app

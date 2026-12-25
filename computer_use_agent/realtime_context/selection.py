@@ -6,7 +6,8 @@ import base64
 import json
 from dataclasses import dataclass, replace
 
-from .marker import ReferenceMarker
+from computer_use.frames.marker import ReferenceMarker
+
 from .types import (
     Basis,
     Budget,
@@ -89,7 +90,7 @@ def select(frames, pointers, speech: Speech | None, config: Config, budget: Budg
         point, _ = _point(points, latest.at_ms, latest.at_ms, config)
         if point and (not latest.mapping or latest.mapping != point.mapping):
             point = None
-        if images and images[0].frame.digest == latest.digest:
+        if images and images[0].frame.content_version == latest.content_version:
             images[0] = replace(images[0], same_as_current=latest, current_pointer=point)
         elif len(images) < budget.images and len(latest.data) <= left:
             images.append(Image(latest, "current", point))

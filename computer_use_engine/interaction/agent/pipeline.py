@@ -178,7 +178,9 @@ class AgentInterfacePipeline:
                     display=f"app={app_id} window={ref} {repr(title) if title else '<untitled>'} ({state})",
                 ))
                 if catalogue.get("platform") == "macos":
-                    retain_window_identity(windows[-1], item.get("nativeIdentity"))
+                    native = item.get("nativeIdentity")
+                    retain_window_identity(windows[-1], native)
+                    self.windows.retain_native_identity(ref, catalogue["session"], item["selector"], native)
         reasons = tuple(catalogue["stopReasons"])
         if len(windows) != len(items):
             reasons += ("Some matching windows no longer have a usable reference.",)

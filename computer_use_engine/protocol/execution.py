@@ -356,6 +356,7 @@ _capture_request = obj(
         retainedCaptures=array(identity).optional(),
         visualText=boolean().optional(),
         visualTextConfidence=boolean().optional(),
+        pixelSource=boolean().optional(),
         confirmRetainedWindow=boolean().optional(),
     )
 )
@@ -371,6 +372,8 @@ def decode_capture_request(value):
         raise ValueError("protocol: capture kind and target scope disagree")
     if result.get("confirmRetainedWindow") and not window:
         raise ValueError("protocol: retained-window confirmation requires a window capture")
+    if result.get("pixelSource") and not window:
+        raise ValueError("protocol: pixel source requires a window capture")
     return result
 
 
@@ -922,15 +925,30 @@ _schemas = {
             redraw=enum("unknown"),
         )
     ),
-    "frameStream": obj(
-        dict(
-            name=identity,
-            kind=enum("desktop", "app", "window", "region"),
-            width=number(integer=True, min=1, max=100000),
-            height=number(integer=True, min=1, max=100000),
-            fps=number(integer=True, min=1, max=60),
-            stopped=boolean().optional(),
-        )
+    "frameStream": union(
+        obj({
+            "name": identity,
+            "kind": enum("desktop", "app", "window", "region"),
+            "width": number(integer=True, min=1, max=100000),
+            "height": number(integer=True, min=1, max=100000),
+            "fps": number(integer=True, min=1, max=60),
+            "stopped": boolean().optional(),
+            "subscription": identity.optional(),
+            "validity": identity.optional(),
+            "servicePID": number(integer=True, min=1).optional(),
+            "pid": number(integer=True, min=1).optional(),
+            "windowId": number(integer=True, min=1).optional(),
+            "incarnation": identity.optional(),
+        }),
+        obj({"stopped": boolean()}),
+        obj({"confirmed": boolean()}),
+        obj({
+            "image": string(min=1),
+            "width": number(integer=True, min=1, max=100000),
+            "height": number(integer=True, min=1, max=100000),
+            "cached": boolean(),
+        }),
+        obj({}),  # A render request can miss when its content version has advanced.
     ),
     "capture": obj(
         dict(

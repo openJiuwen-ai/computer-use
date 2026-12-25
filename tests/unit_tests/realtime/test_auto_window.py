@@ -10,7 +10,7 @@ import pytest
 
 from computer_use_agent.cli import realtime, realtime_ui
 from computer_use_agent.cli.realtime_config import profile_from_settings
-from computer_use_agent.realtime.vision import Frame
+from computer_use_agent.live.vision import Frame, window_frame
 
 PRIVATE = "private-window-title"
 
@@ -53,11 +53,11 @@ def test_initial_window_then_only_sdk_observed_target(monkeypatch, tmp_path):
         first = Frame(circle("blue"), 1, (512, 384), (512, 384), 20, 21)
         second = Frame(circle("red"), 2, (512, 384), (512, 384), 31, 34)
 
-        async def capture(self):
+        async def capture(self, *, final=False):
             if not samples:
                 assert not peer.connect.called, "The foreground window may disappear while connecting"
-            samples.append(self._app_name)
-            return {"Editor": first, "Calendar": second}[self._app_name]
+            samples.append(self.window._app_name)
+            return {"Editor": first, "Calendar": second}[self.window._app_name]
 
         async def call(self, name, inputs, *, before_dispatch):
             assert before_dispatch()
@@ -149,7 +149,7 @@ def test_task_failure_and_cancellation_report_are_separate_from_model_text(monke
 
 
 def test_follow_can_recover_if_navigation_renames_a_window_before_its_first_frame(monkeypatch):
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
 
     async def run():
         metrics = realtime.RealtimeMetrics()
@@ -157,8 +157,8 @@ def test_follow_can_recover_if_navigation_renames_a_window_before_its_first_fram
         target = {"app": "Browser", "title": "Landing", "appId": 0, "windowRef": 0}
         following.follow({"observedWindow": target})
 
-        async def capture(self):
-            if self._title == "Landing":
+        async def capture(self, *, final=False):
+            if self.window._title == "Landing":
                 raise RuntimeError("title changed before first capture")
             return Frame(b"page", 3, (1, 1), (1, 1), 21, 50)
 
@@ -176,13 +176,13 @@ def test_follow_can_recover_if_navigation_renames_a_window_before_its_first_fram
 
 
 def test_slow_frame_from_previous_window_cannot_follow_a_new_observation(monkeypatch):
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
 
     async def run():
         waiting, release = asyncio.Event(), asyncio.Event()
         following = FollowingVision(None, 1, realtime.RealtimeMetrics(), "Editor", "Draft")
 
-        async def capture(self):
+        async def capture(self, *, final=False):
             waiting.set()
             await release.wait()
             return Frame(b"old", 2, (1, 1), (1, 1), 31, 50)
@@ -201,7 +201,7 @@ def test_slow_frame_from_previous_window_cannot_follow_a_new_observation(monkeyp
 def test_only_fresh_matching_receipt_can_replace_failed_live_capture(monkeypatch):
     from manual.qwen_realtime import circle
 
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
 
     async def run():
         metrics = realtime.RealtimeMetrics()
@@ -214,7 +214,9 @@ def test_only_fresh_matching_receipt_can_replace_failed_live_capture(monkeypatch
         vision.follow({"observedWindow": row, "fallbackPixels": raw})
         assert await vision.capture() is None  # A periodic sample cannot consume the receipt.
         frame = await vision.sample_final(force=True)
-        assert frame.origin == "fallback" and frame.source == raw
+        assert frame.origin == "fallback" and frame.same_image(
+            window_frame(raw, 0, *frame.binding, epoch=frame.epoch, origin=frame.origin)
+        )
         assert vision.current(frame)
         session = AsyncMock()
         session.stream_frame.side_effect = lambda jpeg, *, on_sent: on_sent()
@@ -242,7 +244,7 @@ def test_only_fresh_matching_receipt_can_replace_failed_live_capture(monkeypatch
 
 
 def test_live_frame_preferred_and_receipt_not_reused_on_later_failure(monkeypatch):
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
 
     async def run():
         metrics = realtime.RealtimeMetrics()
@@ -261,13 +263,13 @@ def test_live_frame_preferred_and_receipt_not_reused_on_later_failure(monkeypatc
 
 
 def test_follow_uses_sdk_catalogue_title_when_accessibility_label_differs(monkeypatch):
-    from computer_use_agent.realtime.follow import FollowingVision
+    from computer_use_agent.live.follow import FollowingVision
 
     async def run():
         titles = []
 
-        async def capture(self):
-            titles.append(self._title)
+        async def capture(self, *, final=False):
+            titles.append(self.window._title)
             return Frame(b"image", 1, (1, 1), (1, 1), 5, 7)
 
         monkeypatch.setattr(realtime.WindowSource, "capture", capture)

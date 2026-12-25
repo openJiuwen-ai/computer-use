@@ -8,7 +8,12 @@ import weakref
 from dataclasses import dataclass
 
 from computer_use.identity import WeakIdentityMap
-from computer_use.protocol.captures import bind_capture_metadata, capture_metadata
+from computer_use.protocol.captures import (
+    bind_capture_metadata,
+    capture_metadata,
+    capture_source,
+    discard_capture_source,
+)
 from computer_use.protocol.png import PNG, png_size
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.visual.rulers import render_screenshot
@@ -98,6 +103,7 @@ def _source(png):
     if known is None:
         return None
     if known["hash"] != _hash(png):
+        discard_capture_source(png)
         _sources.delete(png)
         return None
     view = known.get("presentation")
@@ -116,6 +122,31 @@ def _source_metadata(known):
 
 def image_metadata(png):
     return _source_metadata(_source(png))
+
+
+def image_provenance(png):
+    """Resolve the same registered image or immutable alias, never equal bytes."""
+    if _entry(png) is None:
+        return capture_source(png), None
+    known = _source(png)
+    if known is None:
+        return None, None
+    view = known.get("presentation")
+    original = view.registration if view is not None else known
+    return capture_source(original["capture"]()), original["hash"]
+
+
+def single_window_size(png):
+    """Native extent of a registered single-window image, independent of its pixel density."""
+    from computer_use.session.interface_images import frame
+
+    known = _source(png)
+    reference = known["source"].get("coordinateImage") if known else None
+    canvas = reference() if reference else None
+    if canvas is None or len(canvas.pieces) != 1:
+        return None
+    _, _, width, height = frame(canvas.pieces[0].image)
+    return round(width, 5), round(height, 5)
 
 
 def register_image_delivery(png, callback):

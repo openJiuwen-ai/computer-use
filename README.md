@@ -397,7 +397,7 @@ CUA
 │  └─ APP-03 Close and reopen windows → App menus, buttons or shortcuts
 ├─ Observation
 │  ├─ OBS-01 Query the accessibility tree → read(view="tree") / read_text()
-│  ├─ OBS-02 Screenshots and coordinates → read(view="image") / point() / preview()
+│  ├─ OBS-02 Screenshots and coordinates → read(view="image") / watch() / point() / preview()
 │  └─ OBS-03 OCR and VisualRef → read(view="both", visual="always") / VisualRef
 ├─ Input and actions
 │  ├─ INPUT-01 Mouse input → click() / scroll() / drag() / begin_drag()
@@ -458,7 +458,7 @@ CUA
     </tr>
     <tr>
       <td>OBS-02 Screenshots and coordinates</td>
-      <td>✓ Capture apps, windows or the desktop and select points</td>
+      <td>✓ Capture apps, windows or the desktop, select points and watch a fixed window</td>
       <td>✓ Capture the desktop or a window. Hidden or minimized windows may be unavailable.</td>
       <td>✓ Capture windows or the desktop and map points on X11</td>
     </tr>
