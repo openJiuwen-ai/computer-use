@@ -133,32 +133,6 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
-<details>
-<summary><strong>Watch a selected window with the Python SDK</strong></summary>
-
-On a macOS driver with exact window binding, reuse an `app` and `window_ref` selected on the same `Computer`. A title change keeps the binding. Closing or replacing the window invalidates the subscription.
-
-```python
-from computer_use import ImageSpec
-
-spec = ImageSpec(format="jpeg", max_size=(1280, 720), max_bytes=196608)
-with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
-    first = stream.latest()
-    image = first.render(spec)
-    print(image.size, len(image.data))
-    changed = stream.wait_changed(after=first.frame_id, timeout=0.5)
-    if changed is not None:
-        print(changed.dirty)
-```
-
-- `latest()` skips intermediate frames. Each subscription has its own cursor. `wait_changed` waits for different pixels and returns `None` on timeout. After skipped updates, `dirty` can cover the entire frame.
-- Immediately after an action returns, take `mark = stream.checkpoint()`, then call `stream.latest(confirmed_after=mark, timeout=0.3)`. A fresh native confirmation also counts when pixels stay unchanged. A timeout raises `ComputerUseError`. If the original window is still valid, you can use `app.read(window=window_ref, view="image")`. Check visible content or control state to verify the effect.
-- `render()` produces JPEG or PNG bytes within the requested size and byte limits. Use `point = image.source_point((x, y))` to recover a raw frame coordinate, then `first.screen_point(*point)` to recover the screen position at capture time.
-- On macOS, compatible subscriptions to the same window can share a producer across processes within the same authorization boundary. Closing one subscription leaves others running. A standalone image read needs no explicit watch. Without a live source the first read takes a still image, frequent reads can start an automatic subscription, and idle subscriptions expire. Set `COMPUTER_USE_LIVE_OBSERVATION=0` to disable automatic subscriptions.
-- Windows, Linux and older drivers retain their existing capture paths. When a driver lacks exact binding or native confirmation, `require_exact=True` or `checkpoint()` reports `unsupported_operation`. A single-stream driver preserves an existing explicit subscription when another target cannot be observed concurrently.
-
-</details>
-
 ### Jiuwen CUA floating panel (macOS 13+)
 
 The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.

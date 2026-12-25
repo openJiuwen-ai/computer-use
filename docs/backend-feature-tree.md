@@ -212,9 +212,33 @@ CUA
 
 - **OBS-01 无障碍树查询与处理**　从无障碍树查找“文件”菜单，用 `menu_path=["文件"]` 读取子菜单。遇到同名控件时，按层级、角色或标识符区分。长文本可用 `read_text()` 返回的游标接着读。
 - **OBS-02 截图与坐标映射**　拖图表前，用 `p = app.point((x, y))` 标记位置。`p.preview()` 把原图局部放大 3 倍。读出标尺上的新坐标后，用 `p = p.at((x, y))` 修正。预览沿用原图，点击前也不会每次都重新截图。界面布局变化后要重新截图选点。
-  - macOS 同一授权边界内，多个进程可以订阅同一窗口实例的兼容帧流。订阅者独立读取、独立退出。静止画面可直接复用同帧同规格的编码结果。应用合成预览不能替代单窗截图。
-  - `app.read(view="image")` 和 `app.read(view="both")` 在取图时优先使用满足窗口身份、几何和时间要求的帧，否则回退到原窗口的截图路径。无现成帧流时，频繁读图才尝试自动订阅，空闲后释放。Windows 和 Linux 的连续采集能力以各自驱动为准。
 - **OBS-03 OCR 与视觉引用**　如果无障碍树里找不到“导出”，可用 `app.read(view="both", visual="always")` 请求 OCR。识别出文字和位置后，用这张图返回的编号 `n` 调用 `app.element(VisualRef(n)).click()`。换图后要重新选编号。
+
+<details>
+<summary>OBS-02 · 用 Python SDK 持续观察指定窗口</summary>
+
+在支持精确绑定的 macOS 驱动上，使用同一 `Computer` 实例中已选定的 `app` 和 `window_ref`。窗口改名后仍观察原窗口，关闭或替换后原订阅失效。同一授权范围内，多个进程可共享兼容的单窗采集器，各自独立读取和退出。
+
+```python
+from computer_use import ImageSpec
+
+spec = ImageSpec(format="jpeg", max_size=(1280, 720), max_bytes=196608)
+with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
+    first = stream.latest()
+    image = first.render(spec)
+    print(image.size, len(image.data))
+    changed = stream.wait_changed(after=first.frame_id, timeout=0.5)
+    if changed is not None:
+        print(changed.dirty)
+```
+
+- `latest()` 取最新帧。`wait_changed()` 等待画面变化，超时返回 `None`。跳过中间帧时，`dirty` 可能覆盖全图。
+- 操作返回后立即记录 `mark = stream.checkpoint()`，再调用 `stream.latest(confirmed_after=mark, timeout=0.3)`。静止画面也能获得新确认。超时抛出 `ComputerUseError`，操作效果仍需核对画面或控件状态。
+- `render()` 按尺寸和字节上限输出 JPEG 或 PNG，同帧同规格可复用编码结果。用 `point = image.source_point((x, y))` 将输出图上的点映射回原帧，再用 `first.screen_point(*point)` 转为采集时的屏幕坐标。
+- `app.read(view="image")` 和 `app.read(view="both")` 优先复用窗口身份、几何和时间均符合要求的帧，否则按原窗口截图。没有现成帧流时，频繁读图才尝试自动订阅，空闲后释放。设置 `COMPUTER_USE_LIVE_OBSERVATION=0` 可关闭自动订阅。
+- Windows、Linux 和旧驱动保留原有取图路径。缺少精确绑定或原生时间确认时，`require_exact=True` 或 `checkpoint()` 会报告 `unsupported_operation`。
+
+</details>
 
 ### 输入操作
 
