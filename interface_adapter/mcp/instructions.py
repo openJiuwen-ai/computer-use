@@ -82,6 +82,10 @@ class Computer:
     # On macOS and Windows, automatically prints visible-window metadata across exact display-name matches.
     # macOS also accepts a unique declared app alias.
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
+    # Poll the same catalogue until a title contains the requested text, or until
+    # the visible titles change when title is omitted. Returns the last catalogue.
+    # timeout_ms ranges from 0 to 10000. This replaces a fixed multi-second sleep.
+    def wait_for_window(self, *, app_name: str, title: str | None = None, timeout_ms: int = 3000) -> WindowCatalogue: ...
     # macOS with global input: show an observed window by reference, without clicking its contents.
     # For an intended foreground click, use the bound point directly instead of a separate show.
     def show_window(self, *, window: int) -> ActionResult: ...
@@ -227,7 +231,10 @@ class App:
     ) -> Element | VisualElement: ...
     # Read the app/window or an application menu path of exact titles.
     # Automatically displays the app or window observation. app.read(view="tree") shows its accessibility tree.
-    # The tool includes requested screenshots as images.
+    # After a tree has named the controls, confirm later steps with the window title, one element read, or an image.
+    # Read the full window tree again after navigation.
+    # The tool includes requested screenshots as images. Ask for an image only when the tree cannot name the target.
+    # If the script prints the lines it needs, the tool delivers those printed lines instead of the full tree again.
     # Save the returned Observation when your script needs to use its data.
     # macOS reads in the background. If the running app has no window, use app.reopen().
     # allow_foreground=True permits foreground preparation on Windows and is deprecated on macOS.

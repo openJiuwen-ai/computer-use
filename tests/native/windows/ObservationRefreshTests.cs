@@ -12,6 +12,8 @@ namespace ComputerUse.Windows
         {
             RepeatEvidence();
             CurrentProjections();
+            ParentBoundary();
+            PrefetchRetry();
             OwnershipPath();
             DocumentStart();
             DocumentResponse();
@@ -239,6 +241,26 @@ namespace ComputerUse.Windows
                     !Wire.Object(Wire.Object(properties[2])["read"]).ContainsKey("nested"))
                     throw new Exception("Pooling lost a local fact or a resource dependency.");
             }
+        }
+
+        static void ParentBoundary()
+        {
+            if (NativeReadParentBoundary.NeedsLiveParent(50020, 50033))
+                throw new Exception("Ordinary page content can reuse the prefetched Raw View parent.");
+            if (!NativeReadParentBoundary.NeedsLiveParent(50020, 50003) ||
+                !NativeReadParentBoundary.NeedsLiveParent(50003, 50033) ||
+                !NativeReadParentBoundary.NeedsLiveParent(50011, 50009) ||
+                !NativeReadParentBoundary.NeedsLiveParent(50032, 50033) ||
+                !NativeReadParentBoundary.NeedsLiveParent(0, 50033))
+                throw new Exception("Combo, menu and window boundaries still need the live Raw View parent.");
+        }
+
+        static void PrefetchRetry()
+        {
+            if (!NativeReadPrefetch.Retry(365, 3500))
+                throw new Exception("A short provider timeout still leaves time to retry the whole-window cache.");
+            if (NativeReadPrefetch.Retry(365, 1200) || NativeReadPrefetch.Retry(1800, 2000))
+                throw new Exception("A slow or late prefetch failure must keep the per-node collection path.");
         }
     }
 }

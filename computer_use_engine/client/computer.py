@@ -239,6 +239,45 @@ class Computer:
 
     @displayed_read
     @synchronous
+    def wait_for_window(self, *, app_name, title=None, timeout_ms=3000):
+        """Return the window catalogue once the requested title appears, or the titles change.
+
+        Polls inside this call. timeout_ms ranges from 0 to 10000. A timeout
+        returns the last catalogue instead of sleeping for a fixed longer wait.
+        """
+        try:
+            nonempty(app_name, "app_name")
+        except ValueError as error:
+            raise local_failure(str(error)) from error
+        if title is not None:
+            try:
+                nonempty(title, "title")
+            except ValueError as error:
+                raise local_failure(str(error)) from error
+        if type(timeout_ms) is not int or timeout_ms < 0 or timeout_ms > 10000:
+            raise local_failure("timeout_ms must be an integer from 0 to 10000")
+
+        async def poll():
+            deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+            first = None
+            while True:
+                catalogue = await self._controller.run(DiscoverWindows(app_name))
+                titles = tuple(getattr(row, "title", None) for row in getattr(catalogue, "windows", ()) or ())
+                if title is not None and any(title in (item or "") for item in titles):
+                    return catalogue
+                if first is None:
+                    first = titles
+                elif title is None and titles != first:
+                    return catalogue
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return catalogue
+                await asyncio.sleep(min(0.2, remaining))
+
+        return operation(poll)
+
+    @displayed_read
+    @synchronous
     def read(self, *, view="both", full=False, visual="never"):
         """Display and return the desktop observation.
 

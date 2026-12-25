@@ -117,7 +117,7 @@ def test_failed_menu_uses_the_actual_preinput_directory_without_an_extra_query(s
     else:
         assert work == (original_identity, "tree", False)
     if scenario == "new-peer":
-        assert members_read[0] == (original_identity, "tree", 2000)
+        assert members_read[0] == (original_identity, "tree", None)
         assert [identity.window for identity, _, _ in members_read].count("0") == 1
         assert any(identity.window == "23" for identity, _, _ in members_read)
         assert any(record["window"] == "0" and "tree" in record["included"]

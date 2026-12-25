@@ -84,8 +84,10 @@ from .output import (
     ObservationPresenter,
     OutputBuffer,
     OutputReservation,
+    compact_delivered_tree,
     observed_window,
     scoped_window_image,
+    script_selected_view,
 )
 from .preview.targets import PreviewTargets
 from .receipts import failure_evidence, failure_text, receipt_evidence
@@ -371,6 +373,11 @@ class Runtime:
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
+        run["scriptStdout"] = "\n".join(
+            entry["block"].get("text") or ""
+            for entry in entries
+            if entry.get("kind") == "block" and entry.get("stdout")
+        )
         absent = run["observations"].absent_transients(run["observationEntries"], run["lastWrite"]) if complete else {}
 
         # The remaining text in each merge group needs one full block. Charge
@@ -463,6 +470,18 @@ class Runtime:
         gap = observation.get("presentationGap")
         context = {}
         text = gap or self.presenter.text(observation, context=context)
+        reduced = False
+        if not gap:
+            captured = getattr(observation.get("sourceState") or observation.get("state"), "text", "")
+            captured_text = captured if isinstance(captured, str) else ""
+            selected = script_selected_view(run.get("scriptStdout", ""), text, captured_text)
+            if selected is not None:
+                # The model sees the printed lines. Do not acknowledge a tree
+                # baseline it did not receive, or the next reply becomes a diff.
+                text = selected
+                reduced = True
+                context = {}
+            text = compact_delivered_tree(text)
         delivery = observation.get("imageDelivery")
         # Reserve only the minimum retrieval instructions. emit_image can
         # then try the real caption, including any context the body supplies.
@@ -516,7 +535,8 @@ class Runtime:
                         run["observedDelivery"] = delivery
                 if readback and observation["view"] != "image":
                     run["output"].mark_readback(text)
-                self.presenter.delivered(observation, context=context)
+                if not reduced:
+                    self.presenter.delivered(observation, context=context)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
         elif deferred and name is not None:
             run.setdefault("missedCaptures", []).append((self._next_captured_observation, name))

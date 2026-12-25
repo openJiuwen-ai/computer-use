@@ -126,6 +126,13 @@ def build(value, *, workspace):
         native_client["api_base"] = value["api_base"]
     native_client = client_settings(value, native_client)
     native_request = {**value.get("model_request_config", {}), "model": value["model"]}
+    # Routine desktop steps do not need a long hidden reasoning trace. A config
+    # can still set reasoning explicitly when a task needs it.
+    # This relay ignores reasoning_effort=none and thinking.type=disabled, and
+    # stops reasoning only when enable_thinking is false.
+    if "reasoning" not in value.get("model_request_config", {}):
+        native_request.setdefault("reasoning", {"mode": "disabled"})
+        native_request.setdefault("enable_thinking", False)
     if "protocol" in value:
         native_client["api_mode"] = value["protocol"]
     model_type = Model

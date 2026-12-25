@@ -968,3 +968,115 @@ def test_observation_frame_stream_serializes_with_protected_foreground_return():
         stop_watch(controller)
         for ring in rings:
             ring.unlink()
+
+
+def test_action_starts_the_window_stream_before_input(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_action_frames, stop_watch
+    from computer_use.native.contracts import Binding
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    calls = []
+
+    class Transport:
+        capabilities = {"nativeFrameStreamV1"}  # noqa: RUF012 - local test double
+        preview_targets = None
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                return {"name": "cu-action", "kind": "window", "width": 8, "height": 8, "fps": 8}
+            return {"ok": True}
+
+    target = Binding("session", "instance:calc", "window:calc", "surface:calc")
+    controller = SimpleNamespace(
+        transport=Transport(),
+        interfaces=SimpleNamespace(
+            windows=SimpleNamespace(
+                _entries={
+                    0: SimpleNamespace(
+                        name="计算器",
+                        application="application:calc",
+                        identity=SimpleNamespace(window="window:calc", instance="instance:calc"),
+                        directory={"surfaces": [{"window": "window:calc", "title": "计算器"}]},
+                    )
+                }
+            )
+        ),
+        bindings=SimpleNamespace(_states=SimpleNamespace(_items={})),
+    )
+    request = SimpleNamespace(target=target, snapshot=None)
+    try:
+        asyncio.run(ensure_action_frames(controller, request))
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["title"] == "计算器"
+    finally:
+        stop_watch(controller)
+
+
+def test_window_stream_starts_with_the_title_after_navigation(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from computer_use.client.watch import ensure_observation_frames, stop_watch
+    from computer_use.interaction.agent.requests import ObserveUI
+    from computer_use.native.contracts import Binding
+    from computer_use.native.query.directory import SurfaceReadProfile
+
+    monkeypatch.setenv("COMPUTER_USE_LIVE_OBSERVATION", "1")
+    calls = []
+    rings = []
+    owner = object()
+    stale = "booking.com/index.zh-cn.html"
+    current = "冰岛的酒店"
+
+    class Transport:
+        capabilities = {"nativeFrameStreamV1"}  # noqa: RUF012 - local test double
+        preview_targets = None
+
+        async def connect(self):
+            return None
+
+        async def request(self, method, params, options=None):
+            calls.append((method, dict(params)))
+            if params.get("action") == "start":
+                ring = FrameRing.create(params["name"], width=2, height=2, kind=params["kind"])
+                ring.publish(_pixels(2, 2, 4))
+                rings.append(ring)
+            return {"ok": True}
+
+    async def scoped_surfaces(application, *, profile, capabilities, root_window=None):
+        assert application == "application:chrome"
+        assert profile is SurfaceReadProfile.VISUAL
+        return {"surfaces": [{"window": "window:booking", "title": current}]}
+
+    controller = SimpleNamespace(
+        transport=Transport(),
+        reader=SimpleNamespace(directory=SimpleNamespace(scoped_surfaces=scoped_surfaces)),
+        state=lambda request_owner: SimpleNamespace(
+            name="Google Chrome",
+            selector="Google Chrome",
+            windows={"1": "window:booking"},
+            directory={
+                "application": "application:chrome",
+                "surfaces": [{"window": "window:booking", "title": stale}],
+            },
+            selection=SimpleNamespace(root=Binding("session", "instance:chrome", "window:booking", "surface:booking")),
+        ),
+    )
+    try:
+        asyncio.run(ensure_observation_frames(controller, ObserveUI(owner, "image", False, None, window=1)))
+        starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
+        assert len(starts) == 1
+        assert starts[0]["title"] == current
+    finally:
+        stop_watch(controller)
+        for ring in rings:
+            ring.unlink()
+

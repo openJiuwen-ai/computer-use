@@ -64,11 +64,15 @@ def selection_target(request, before_tree, before_target) -> Binding | None:
     return replace(target, node=node) if node is not None else None
 
 
-def result_view(platform, intent, *, strict_window=False):
+def result_view(platform, intent, *, strict_window=False, target=None):
     if platform == "windows" and intent.kind != "closeWindow":
-        # Inline menus on fixed windows have no related-directory scan.
-        inline_menu = strict_window and intent.kind == "openMenu"
-        return "both" if intent.kind == "action" or inline_menu else "image"
+        # A coordinate click has no element tree to confirm. Every other
+        # Windows write can be checked from the accessibility tree, so the
+        # post-write read stays on the tree and leaves the screenshot out.
+        pointer = intent.kind == "click" and getattr(target, "node", None) is None
+        if pointer:
+            return "image"
+        return "tree"
     return "tree"
 
 
@@ -175,7 +179,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ),
                 window_family_application=prior["application"] if window_family_only else None,
                 visual_target=visual_target,
-                result_view=result_view(prior["platform"], request.intent),
+                result_view=result_view(prior["platform"], request.intent, target=request.target),
             )
             if prior is not None
             else None
@@ -349,7 +353,12 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             return replace(outcome, observation_status="not_requested")
         strict_window = getattr(owner, "_strict_window", False)
         related_owner = owner if strict_window else getattr(owner, "_app", owner)
-        view = result_view(getattr(self.controller.port, "platform", None), request.intent, strict_window=strict_window)
+        view = result_view(
+            getattr(self.controller.port, "platform", None),
+            request.intent,
+            strict_window=strict_window,
+            target=request.target,
+        )
         if not self.session_usable(request, session_identity):
             return replace(
                 outcome,

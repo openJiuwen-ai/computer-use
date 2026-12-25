@@ -34,6 +34,45 @@ from computer_use.session.observation_data import observation_data
 
 from .baseline_store import DeliveredBaselineStore
 
+_DELIVERED_LINE_LIMIT = 240
+
+
+def compact_delivered_tree(text):
+    """Shorten oversized delivered lines. Captured facts and later diffs stay complete."""
+    if not isinstance(text, str) or not text:
+        return text
+    lines = []
+    for line in text.splitlines():
+        if len(line) > _DELIVERED_LINE_LIMIT:
+            line = line[: _DELIVERED_LINE_LIMIT - 2] + " …"
+        lines.append(line)
+    compacted = "\n".join(lines)
+    if text.endswith("\n"):
+        compacted += "\n"
+    return compacted
+
+
+def script_selected_view(stdout, text, captured=""):
+    """Return a short delivery when the script already printed lines from this observation."""
+    if not isinstance(stdout, str) or not isinstance(text, str) or not stdout or not text:
+        return None
+    if len(stdout) >= len(text):
+        return None
+    known = {line.strip() for line in text.splitlines() if line.strip()}
+    if isinstance(captured, str):
+        known.update(line.strip() for line in captured.splitlines() if line.strip())
+    chosen = []
+    for line in stdout.splitlines():
+        chosen_line = line.strip()
+        if len(chosen_line) >= 8 and chosen_line in known and chosen_line not in chosen:
+            chosen.append(chosen_line)
+    delivered_lines = [line for line in text.splitlines() if line.strip()]
+    if not chosen or len(chosen) >= len(delivered_lines):
+        return None
+    heading = text.splitlines()[0]
+    body = "\n".join(chosen)
+    return heading + "\n" + body + "\nDelivered view: the script printed the requested lines."
+
 
 def _single_header(document: ObservationDocument | None, kind: str):
     if not isinstance(document, DisplayDocument):

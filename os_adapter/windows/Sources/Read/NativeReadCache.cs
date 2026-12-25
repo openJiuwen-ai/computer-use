@@ -20,8 +20,18 @@ namespace ComputerUse.Windows
         readonly Action<string, int, Exception> failedCachedRead;
         readonly Dictionary<string, UiaElement> snapshots = new Dictionary<string, UiaElement>();
         readonly HashSet<string> uncached = new HashSet<string>();
+        readonly HashSet<string> subtreeKeys = new HashSet<string>();
+        readonly Dictionary<string, UiaElement> prefetchParents = new Dictionary<string, UiaElement>();
         readonly Dictionary<string, UiaClient.Pattern[]> patterns = new Dictionary<string, UiaClient.Pattern[]>();
         readonly NativeReadObjectKeys<UiaElement> keys;
+        bool subtree;
+        string prefetchFailure;
+        internal string PrefetchFailure
+        {
+            get {
+                return prefetchFailure;
+            }
+        }
         string Key(UiaElement e)
         {
             return keys.Get(e);
@@ -78,6 +88,81 @@ namespace ComputerUse.Windows
             return requested;
         }
 
+        // Whole-window reads pay one provider walk here instead of one
+        // BuildUpdatedCache per node. Element and paged reads keep the
+        // existing per-node cache. A failed prefetch leaves that path in place.
+        internal void PrefetchSubtree(UiaElement root)
+        {
+            check();
+            prefetchFailure = null;
+            var indexed = new List<string>();
+            try
+            {
+                var request = elementCache.Clone();
+                request.TreeScope = (UIA.TreeScope)7;
+                var cachedRoot = root.Snapshot(request);
+                check();
+                RememberSubtree(cachedRoot, null, indexed, 0);
+                subtree = subtreeKeys.Count != 0;
+                if (!subtree)
+                    prefetchFailure = "the provider returned an empty subtree";
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                foreach (string id in indexed)
+                {
+                    snapshots.Remove(id);
+                    subtreeKeys.Remove(id);
+                    prefetchParents.Remove(id);
+                }
+                subtree = false;
+                prefetchFailure = error.Message;
+            }
+        }
+
+        void RememberSubtree(UiaElement element, UiaElement parent, List<string> indexed, int depth)
+        {
+            check();
+            if (element == null || depth > 1999 || subtreeKeys.Count >= 4096)
+                return;
+            string id = Key(element);
+            if (!subtreeKeys.Add(id))
+                return;
+            if (!snapshots.ContainsKey(id))
+            {
+                snapshots[id] = element;
+                indexed.Add(id);
+            }
+            if (parent != null)
+                prefetchParents[id] = parent;
+            UiaElement[] children;
+            try
+            {
+                children = element.ReadCachedChildren(UnavailableArrayMember);
+                check();
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                note("UIA subtree children unavailable; this branch keeps the per-node cache: " + error.Message);
+                return;
+            }
+            if (children == null)
+                return;
+            for (int i = 0; i < children.Length; i++)
+                RememberSubtree(children[i], element, indexed, depth + 1);
+        }
+
+        internal bool HasSubtree
+        {
+            get {
+                return subtree;
+            }
+        }
+
         internal UiaElement Snapshot(UiaElement element)
         {
             check();
@@ -132,9 +217,8 @@ namespace ComputerUse.Windows
             }
 
             check();
-            if (ReferenceEquals(value, AutomationElement.NotSupported) &&
-                property != AutomationElement.NativeWindowHandleProperty.Id)
-                throw new NativeFieldUnavailable("unsupported");
+            // Unsupported is a normal provider fact. Whole-window collection
+            // records it without throwing once per missing field.
             return value;
         }
 
@@ -171,12 +255,83 @@ namespace ComputerUse.Windows
             return null; // KeepRelated will read the live property.
         }
 
+        internal bool TryPrefetchedParent(UiaElement element, out UiaElement parent, out IntPtr? handle)
+        {
+            parent = null;
+            handle = null;
+            if (!subtree)
+                return false;
+            string id = Key(element);
+            if (!prefetchParents.TryGetValue(id, out parent) || parent == null)
+                return false;
+            if (NeedsLiveParent(element, parent))
+                return false;
+            handle = RelationHandle(parent);
+            return true;
+        }
+
+        bool NeedsLiveParent(UiaElement element, UiaElement parent)
+        {
+            // A combo or menu can list a popup child whose Raw View parent is
+            // another window. Those boundaries still need the live parent.
+            return NativeReadParentBoundary.NeedsLiveParent(CachedControlType(element), CachedControlType(parent));
+        }
+
+        int CachedControlType(UiaElement element)
+        {
+            try
+            {
+                object value = Get(element, AutomationElement.ControlTypeProperty.Id);
+                var type = value as ControlType;
+                if (type != null)
+                    return type.Id;
+                if (value is int)
+                    return (int)value;
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+            }
+            return 0;
+        }
+
+        internal string CachedRuntime(UiaElement element)
+        {
+            if (!subtree)
+                return null;
+            try
+            {
+                var snapshot = Snapshot(element);
+                if (uncached.Contains(Key(element)))
+                    return null;
+                object value = snapshot.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty.Id, true);
+                var runtime = value as int[];
+                if (runtime == null || runtime.Length == 0)
+                    return null;
+                return String.Join(".", runtime);
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                return null;
+            }
+        }
+
         internal UiaElement Parent(UiaElement element, out IntPtr? handle)
         {
             // Query the real Raw View parent independently. A combo can expose
             // a popup under its children whose native parent is elsewhere.
             check();
             handle = null;
+            UiaElement prefetched;
+            IntPtr? prefetchedHandle;
+            if (TryPrefetchedParent(element, out prefetched, out prefetchedHandle))
+            {
+                handle = prefetchedHandle;
+                return prefetched;
+            }
             try
             {
                 if (parentCache == null)
@@ -199,6 +354,9 @@ namespace ComputerUse.Windows
 
         internal NativeReadChildren Children(UiaElement element, bool preferSnapshot)
         {
+            NativeReadChildren cached;
+            if (TryPrefetchedChildren(element, out cached))
+                return cached;
             var route = NativeReadChildRoutes.Inspect(
                 () =>
                 {
@@ -233,6 +391,35 @@ namespace ComputerUse.Windows
                     "UIA cached children were empty but RawViewWalker exposed a child; the walker relation is sampled separately and cache completeness is unknown.");
             return new NativeReadChildren(WalkChildren(route.First), false, route.ConflictingEmptyCache);
         }
+
+        bool TryPrefetchedChildren(UiaElement element, out NativeReadChildren children)
+        {
+            children = null;
+            if (!subtree)
+                return false;
+            string id = Key(element);
+            UiaElement snapshot;
+            if (!subtreeKeys.Contains(id) || uncached.Contains(id) || !snapshots.TryGetValue(id, out snapshot))
+                return false;
+            try
+            {
+                check();
+                var cached = snapshot.ReadCachedChildren(UnavailableArrayMember);
+                check();
+                if (cached == null)
+                    return false;
+                children = new NativeReadChildren(CachedChildren(cached), true);
+                return true;
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                note("UIA subtree children unavailable; per-node children used: " + error.Message);
+                return false;
+            }
+        }
+
         IEnumerable<UiaElement> CachedChildren(UiaElement[] children)
         {
             for (int i = 0; i < children.Length; i++)
