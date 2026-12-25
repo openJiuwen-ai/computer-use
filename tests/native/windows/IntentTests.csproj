@@ -23,6 +23,8 @@
     <Compile Include="$(NativeSources)/Runtime/NativeWriteOperation.cs" />
     <Compile Include="$(NativeSources)/Read/NativeReadSubscription.cs" />
     <Compile Include="$(NativeSources)/Read/NativeReadChildRoute.cs" />
+    <Compile Include="$(NativeSources)/Read/NativeReadParentBoundary.cs" />
+    <Compile Include="$(NativeSources)/Read/NativeReadPrefetch.cs" />
     <Compile Include="$(NativeSources)/Read/NativeObservationGraph.cs" />
     <Compile Include="$(NativeSources)/Read/NativeObservationFrames.cs" />
     <Compile Include="$(NativeSources)/Capture/NativeCaptureWorker.cs" />

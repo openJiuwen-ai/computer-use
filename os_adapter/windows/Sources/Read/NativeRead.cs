@@ -290,7 +290,6 @@ namespace ComputerUse.Windows
                 // not itself grant input authority or prove native ownership.
                 if (property == AutomationElement.NativeWindowHandleProperty)
                     return 0;
-                throw new NativeFieldUnavailable("unsupported");
             }
 
             return value;
@@ -301,10 +300,13 @@ namespace ComputerUse.Windows
             Check();
             object value = cache == null ? e.GetCurrentPropertyValue(property, true) : cache.Get(e, property);
             request.Check();
-            if (ReferenceEquals(value, AutomationElement.NotSupported))
-                throw new NativeFieldUnavailable("unsupported");
             return value;
         }
+
+        static readonly Dictionary<string, object> UnsupportedProperty =
+            Wire.Obj("state", "unsupported", "detail", "");
+        static readonly Dictionary<string, object> MissingPattern =
+            Wire.Obj("state", "unsupported", "detail", "UIA does not expose the required pattern");
 
         UiaClient.Pattern[] Patterns(UiaElement e)
         {
@@ -321,6 +323,8 @@ namespace ComputerUse.Windows
             // Do not collect protected text. Unknown protection state remains
             // unknown, rather than being silently interpreted as false.
             object password = Get(node.Element, AutomationElement.IsPasswordProperty);
+            if (ReferenceEquals(password, AutomationElement.NotSupported))
+                throw new NativeFieldUnavailable("unsupported");
             if (!(password is bool))
                 throw new NativeFieldUnavailable("error", "UIA password protection state unavailable", password);
             if ((bool)password)
@@ -389,7 +393,8 @@ namespace ComputerUse.Windows
             {
                 // Window is a UIA role, not a top-level HWND contract. Resolve
                 // the nearest native host without using title or process name.
-                if (Get(e, AutomationElement.ControlTypeProperty) as ControlType != ControlType.Window)
+                object role = Get(e, AutomationElement.ControlTypeProperty);
+                if (ReferenceEquals(role, AutomationElement.NotSupported) || role as ControlType != ControlType.Window)
                     throw new NativeFieldUnavailable(
                         "unsupported", "native host scope is only requested for Window content boundaries");
                 Check();
@@ -435,7 +440,7 @@ namespace ComputerUse.Windows
             if (name == "Value.Value")
             {
                 object password = Get(e, AutomationElement.IsPasswordProperty);
-                if (!(password is bool) || (bool)password)
+                if (ReferenceEquals(password, AutomationElement.NotSupported) || !(password is bool) || (bool)password)
                     throw new NativeFieldUnavailable("unsupported",
                                                      "protected or unknown-protection text is not captured");
             }
@@ -463,6 +468,8 @@ namespace ComputerUse.Windows
                 value = Get(e, id);
             else
                 throw new NativeFieldUnavailable("unsupported", "unknown UIA property");
+            if (ReferenceEquals(value, AutomationElement.NotSupported))
+                return value;
             var controlType = value as ControlType;
             if (controlType != null)
                 RecordNative(
@@ -634,7 +641,8 @@ namespace ComputerUse.Windows
             {
                 if (item == null)
                     throw new NativeFieldUnavailable("error", "UIA relation contains an unavailable object");
-                return store.KeepRelated(item, source, request, cachedChild ? cache.RelationHandle(item) : null);
+                return store.KeepRelated(item, source, request, cachedChild ? cache.RelationHandle(item) : null,
+                                         cachedChild ? cache.CachedRuntime(item) : null);
             }
             catch (Exception error)
             {
@@ -877,9 +885,18 @@ namespace ComputerUse.Windows
                     }
                     else
                     {
-                        var related = Get(node.Element, AutomationElement.LabeledByProperty) as UiaElement;
-                        if (related != null)
-                            Related(related, node, targets, memberFailures, ref state, ref detail);
+                        object labeled = Get(node.Element, AutomationElement.LabeledByProperty);
+                        if (ReferenceEquals(labeled, AutomationElement.NotSupported))
+                        {
+                            state = "unsupported";
+                            detail = "";
+                        }
+                        else
+                        {
+                            var related = labeled as UiaElement;
+                            if (related != null)
+                                Related(related, node, targets, memberFailures, ref state, ref detail);
+                        }
                     }
                 }
                 else if (NativeReadSchema.TableRelations.ContainsKey(property) ||
@@ -889,6 +906,13 @@ namespace ComputerUse.Windows
                     object value = NativeReadSchema.TableRelations.ContainsKey(property)
                                        ? Get(node.Element, NativeReadSchema.TableRelations[property])
                                        : Get(node.Element, NativeReadSchema.ReadingRelations[property]);
+                    if (ReferenceEquals(value, AutomationElement.NotSupported))
+                    {
+                        state = "unsupported";
+                        detail = "";
+                    }
+                    else
+                    {
                     var single = value as UiaElement;
                     var related = value as UiaElement[];
                     bool owner =
@@ -914,6 +938,7 @@ namespace ComputerUse.Windows
                         // Preserve the provider's ordered membership, even if
                         // an object repeats. Node traversal has its own set.
                         Related(item, node, targets, memberFailures, ref state, ref detail);
+                    }
                     }
                 }
                 else
@@ -964,7 +989,7 @@ namespace ComputerUse.Windows
             foreach (string id in shown)
             {
                 var target = captured ? store.ReadCapturedNode(id, node.Surface, request)
-                                      : store.ReadNode(id, node.Surface, request);
+                                      : store.PeekRetained(id, node.Surface, request);
                 weakShown |= NativeReadRelationPaging.NeedsCapturedMembership(target);
             }
             int end = offset + shown.Length;
@@ -1102,11 +1127,15 @@ namespace ComputerUse.Windows
                     if (NativeReadSchema.RequiredPatterns.TryGetValue(field, out requiredPattern) &&
                         !Patterns(row.Node.Element).Any(pattern => pattern.Id == requiredPattern.Id))
                     {
-                        row.Statuses[field] = Wire.Obj("state", "unsupported", "detail",
-                            "UIA does not expose the required pattern");
+                        row.Statuses[field] = MissingPattern;
                         continue;
                     }
                     object value = Field(row.Node, field, budget.RequestLimit);
+                    if (ReferenceEquals(value, AutomationElement.NotSupported))
+                    {
+                        row.Statuses[field] = UnsupportedProperty;
+                        continue;
+                    }
                     var caret = field == "Text.CaretRange" ? value as Dictionary<string, object> : null;
                     if (caret != null && caret.ContainsKey("state") && Equals(caret["state"], "notProbed"))
                     {
@@ -1173,6 +1202,24 @@ namespace ComputerUse.Windows
             }
         }
 
+        void PrefetchWholeWindow(NativeReadCache cache, UiaElement root)
+        {
+            double started = Wire.Now;
+            PrefetchWithinObservation(cache, root);
+            double remaining = Math.Min(request.ObservationDeadline, request.Deadline) - Wire.Now;
+            if (!cache.HasSubtree && NativeReadPrefetch.Retry(Wire.Now - started, remaining))
+                PrefetchWithinObservation(cache, root);
+        }
+
+        void PrefetchWithinObservation(NativeReadCache cache, UiaElement root)
+        {
+            int milliseconds = (int)(Math.Min(request.ObservationDeadline, request.Deadline) - Wire.Now);
+            if (milliseconds < UiaClient.MinimumTransactionMs)
+                return;
+            using (UiaClient.TransactionBudget(milliseconds))
+                cache.PrefetchSubtree(root);
+        }
+
         object Nodes(Dictionary<string, object> target, Dictionary<string, object> query)
         {
             double start = Wire.Now;
@@ -1231,6 +1278,20 @@ namespace ComputerUse.Windows
             cache = new NativeReadCache(fields.Concat(properties), Check,
                                         message => NativeReadStore.Note(observationNotes, message),
                                         RecordCachedFailure);
+            bool subtreePrefetch = rootPage == null && depthLimit > 0 && root.Id == root.Window.RootNode;
+            if (subtreePrefetch)
+            {
+                PrefetchWholeWindow(cache, root.Element);
+                if (cache.HasSubtree)
+                    // Prefetch already paid the provider walk. Keep the
+                    // remaining node collection inside the observation
+                    // deadline instead of the leftover of the old 2500 ms slice.
+                    until = Math.Min(request.ObservationDeadline, Math.Min(request.Deadline, Wire.Now + 2500));
+                else if (cache.PrefetchFailure != null)
+                    NativeReadStore.Note(
+                        observationNotes,
+                        "UIA subtree cache unavailable; per-node collection used: " + cache.PrefetchFailure);
+            }
             if (rootPage != null)
                 properties = new[] { pageProperty }.Concat(properties.Where(p => p != pageProperty)).ToArray();
             var traversal = new NativeObservationTraversal(maximum, properties.Length);
@@ -1430,8 +1491,9 @@ namespace ComputerUse.Windows
                 var statuses = new Dictionary<string, object>();
                 var rowRead = new NodeRead { Node = node, Depth = item.Item2, Values = values, Statuses = statuses };
                 ReadFields(rowRead, ordinaryFields, textBudget);
+                var actions = Actions(node.Element);
                 rowRead.Result = Wire.Obj("node", node.Id, "requestedFields", fields, "values", values, "fieldStatus",
-                                          statuses, "actions", Actions(node.Element));
+                                          statuses, "actions", actions);
                 nodes.Add(rowRead.Result);
                 wireBytes += rowRead.UpdateCharge();
                 readEdges(rowRead, ordinaryRelations);

@@ -57,5 +57,12 @@ namespace ComputerUse.Windows
         {
             return collected && !conflictingEmptyCache;
         }
+        // A whole-window subtree cache can list no children. That empty list is
+        // not a complete relation; the live child route still checks the walker.
+        internal static bool UsePrefetchedChildren<T>(T[] cached)
+            where T : class
+        {
+            return cached != null && cached.Length != 0;
+        }
     }
 }

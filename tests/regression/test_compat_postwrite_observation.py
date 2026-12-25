@@ -208,7 +208,7 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
         ):
             result = await self.controller.run(request)
         self.assertEqual(result.status, "dispatched")
-        self.assertEqual(self.read.call_args.args[1], "image")
+        self.assertEqual(self.read.call_args.args[1], "tree")
         related = self.read.call_args.kwargs["related"]
         self.assertEqual(related.menu_origin, WindowIdentity.of(self.directory["surfaces"][0]))
         self.execute.assert_awaited_once()
@@ -220,7 +220,7 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
         self.ui._strict_window = True
         result = await self.controller.run(ExecuteAction(self.ui, Intent("openMenu", {}), self.target))
         self.assertEqual(result.status, "dispatched")
-        self.read.assert_awaited_once_with(self.ui, "both", False, None)
+        self.read.assert_awaited_once_with(self.ui, "tree", False, None)
 
     async def test_dispatched_app_event_baseline_remains_internal_to_related_observation(self):
         self.ui._instance.directory = self.directory
@@ -292,6 +292,7 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
 
     async def test_image_input_keeps_the_platforms_postwrite_observation_policy(self):
         for platform, view in (("macos", "tree"), ("linux", "tree"), ("windows", "image")):
+            # Pointer clicks keep the image. The fixture target below has no element node.
             with self.subTest(platform=platform):
                 self.controller.port.platform = platform
                 self.read.reset_mock()

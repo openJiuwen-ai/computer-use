@@ -422,6 +422,67 @@ def _directory_title(directory, window):
     return None
 
 
+def _capabilities(controller):
+    capabilities = getattr(getattr(controller, "transport", None), "capabilities", ()) or ()
+    return capabilities if isinstance(capabilities, frozenset) else frozenset(capabilities)
+
+
+def _observation_application(controller, request):
+    try:
+        state = controller.state(request.owner)
+    except Exception:
+        logging.getLogger(__name__).debug("live frames kept the previous window title", exc_info=True)
+        return None
+    directory = getattr(state, "directory", None) or {}
+    return directory.get("application")
+
+
+def _window_application(controller, window):
+    windows = getattr(getattr(controller, "interfaces", None), "windows", None)
+    entries = getattr(windows, "_entries", None) or {}
+    for entry in entries.values():
+        identity = getattr(entry, "identity", None)
+        if identity is not None and identity.window == window:
+            return getattr(entry, "application", None)
+    return None
+
+
+async def _current_window_title(controller, application, window, fallback):
+    """Read the live window title before a stream start. Cached titles go stale after navigation."""
+    reader = getattr(getattr(controller, "reader", None), "directory", None)
+    query = getattr(reader, "scoped_surfaces", None)
+    if query is None or not application or not window:
+        return fallback
+    try:
+        from computer_use.native.query.directory import SurfaceReadProfile
+
+        directory = await query(
+            application, profile=SurfaceReadProfile.VISUAL, capabilities=_capabilities(controller),
+        )
+    except Exception:
+        logging.getLogger(__name__).debug("live frames kept the previous window title", exc_info=True)
+        return fallback
+    return _directory_title(directory, window) or fallback
+
+
+async def _fresh_stream_spec(controller, spec, application):
+    if spec is None or spec.get("kind") == "desktop" or not spec.get("window"):
+        return spec
+    title = await _current_window_title(controller, application, spec["window"], spec.get("title"))
+    if not title or title == spec.get("title"):
+        return spec
+    updated = dict(spec)
+    updated["title"] = title
+    updated["kind"] = "window"
+    return updated
+
+
+def _stream_covers(controller, spec):
+    if spec is None:
+        return False
+    return any(_covers(lease.spec, spec) for lease in _watches(controller).active.values())
+
+
 def _window_capture_spec(controller, target):
     """Resolve the live-stream selector for a window capture that already has a binding."""
     if target is None or not getattr(target, "root_window", None):
@@ -484,7 +545,7 @@ def _covers(current, spec):
     return not current["title"] or not spec["title"] or current["title"] == spec["title"]
 
 
-async def _ensure_spec(controller, spec):
+async def _ensure_spec(controller, spec, *, application=None):
     active = _watches(controller).active
     if any(not item.automatic or _covers(item.spec, spec) for item in active.values()):
         return
@@ -507,6 +568,16 @@ async def _ensure_spec(controller, spec):
         active[stream].automatic = True
     except Exception:
         logging.getLogger(__name__).debug("live observation frames stayed on the existing capture", exc_info=True)
+        if application is None or spec is None or not spec.get("window"):
+            return
+        refreshed = await _fresh_stream_spec(controller, spec, application)
+        if refreshed.get("title") == spec.get("title"):
+            return
+        try:
+            stream = await watch(controller, **refreshed)
+            active[stream].automatic = True
+        except Exception:
+            logging.getLogger(__name__).debug("live observation frames stayed on the existing capture", exc_info=True)
 
 
 def _live_observation_enabled():
@@ -523,7 +594,31 @@ async def ensure_observation_frames(controller, request):
     spec = _observation_spec(controller, request)
     if spec is None or _V2 in getattr(controller.transport, "capabilities", ()):
         return
-    await _ensure_spec(controller, spec)
+    application = _observation_application(controller, request) if spec.get("window") else None
+    if not _stream_covers(controller, spec):
+        spec = await _fresh_stream_spec(controller, spec, application)
+    await _ensure_spec(controller, spec, application=application)
+
+
+async def ensure_action_frames(controller, request):
+    """Start the target window stream before input, so the post-write read can reuse a later frame."""
+    if not _live_observation_enabled():
+        return
+    target = getattr(request, "target", None)
+    if target is None or not getattr(target, "root_window", None):
+        snapshot = getattr(request, "snapshot", None)
+        target = getattr(snapshot, "binding", None) or getattr(snapshot, "target", None)
+    if target is None or not getattr(target, "root_window", None):
+        return
+    if _V2 in getattr(controller.transport, "capabilities", ()):
+        return
+    spec = _window_capture_spec(controller, target)
+    if spec is None:
+        return
+    application = _window_application(controller, spec.get("window"))
+    if not _stream_covers(controller, spec):
+        spec = await _fresh_stream_spec(controller, spec, application)
+    await _ensure_spec(controller, spec, application=application)
 
 
 async def ensure_capture_frames(*, kind, target=None, remaining_ms=None):
@@ -545,6 +640,11 @@ async def ensure_capture_frames(*, kind, target=None, remaining_ms=None):
         spec = _window_capture_spec(controller, target)
         if spec is None:
             return
+        application = _window_application(controller, spec.get("window"))
+        if not _stream_covers(controller, spec):
+            spec = await _fresh_stream_spec(controller, spec, application)
+        await _ensure_spec(controller, spec, application=application)
+        return
     else:
         return
     await _ensure_spec(controller, spec)

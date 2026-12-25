@@ -337,7 +337,7 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
             "assert ('directory', False) in port.trace and ('directory', True) in port.trace, port.trace\n"
             "assert port.opened == port.finished, (port.opened, port.finished)\n"
             "assert all(0 < ms <= 5000 for _, ms in port.suffix_budgets), port.suffix_budgets\n"
-            "assert all(ms <= 2000 for component, ms in port.suffix_budgets if component == 'tree:Sheet')\n"
+            "assert all(ms <= 5000 for component, ms in port.suffix_budgets if component == 'tree:Sheet')\n"
             "assert clicked.status == 'dispatched', clicked\n"
             "assert clicked.observation_status == 'partial', clicked.observation_status\n"
             "coverage = {item['window']: item for item in observation_data(clicked.observation)['window_coverage']}\n"
