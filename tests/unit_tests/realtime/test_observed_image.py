@@ -11,9 +11,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use_mcp.session import ExecutionSession
-from desktop_fixture import desktop_call
+from desktop_fixture import desktop_executor
 
-from computer_use_agent.realtime.executor import DesktopExecutor
 from computer_use_agent.realtime.session import FunctionCall
 
 # Keep the SDK's actual read, publication and image delivery paths. Substitute
@@ -67,16 +66,14 @@ connection.Connection.request = with_child
 
 
 async def _follow(raw, *, success=True):
-    card = SimpleNamespace(name="computer_use", description="fixture", input_params={})
     result = SimpleNamespace(success=success, data={"content": "read", "mcp_result": raw}, error=None)
-    toolkit = SimpleNamespace(tools=[SimpleNamespace(card=card)], call=desktop_call(return_value=result))
     received = []
 
     def follow(meta, *, reset):
         assert not reset
         received.append(meta)
 
-    executor = DesktopExecutor(toolkit, follow_window=follow)
+    executor = desktop_executor(result, follow_window=follow)
     reply = await executor.execute(FunctionCall("1", "computer_use", {"code": "app.read()"}))
     assert "fallbackPixels" not in reply.content and "observedImage" not in reply.content
     meta = reply.local.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})

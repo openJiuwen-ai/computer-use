@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from desktop_fixture import desktop_call
+from desktop_fixture import desktop_executor
 
 from computer_use_agent.diagnosis import diagnose
 from computer_use_agent.outcome import execution_facts
@@ -35,12 +35,6 @@ def _failed(
     raw = {"content": [{"type": "text", "text": source}], "_meta": {"computer-use": meta}, "isError": True}
     data = {"content": source, "execution_progress": progress, "mcp_result": raw}
     return SimpleNamespace(success=False, data=data, error=diagnostic)
-
-
-def _executor(*results):
-    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
-    toolkit = SimpleNamespace(tools=[tool], call=desktop_call(*results))
-    return DesktopExecutor(toolkit)
 
 
 @pytest.mark.parametrize(
@@ -77,7 +71,7 @@ def _executor(*results):
     ],
 )
 def test_non_sdk_script_rejected_before_dispatch_and_target_check(code):
-    executor = _executor(SimpleNamespace(success=True, data={"content": "not expected"}, error=None))
+    executor = desktop_executor(SimpleNamespace(success=True, data={"content": "not expected"}, error=None))
     executor._check_target = AsyncMock()
     dispatch = Mock(return_value=True)
     call = _call("untrusted", code)
@@ -108,42 +102,35 @@ def test_non_sdk_script_rejected_before_dispatch_and_target_check(code):
     ],
 )
 def test_sdk_and_local_data_processing_remain_available(code):
-    executor = _executor(SimpleNamespace(success=True, data={"content": "ok"}, error=None))
+    executor = desktop_executor(SimpleNamespace(success=True, data={"content": "ok"}, error=None))
     payload = json.loads(asyncio.run(executor.execute(_call("valid", code))).content)
     assert payload["success"] and executor.dispatched
     executor._toolkit.call.assert_awaited_once()
 
 
-def test_policy_skip_in_mixed_batch_preserves_valid_step_and_does_not_spend_its_budget():
-    executor = _executor(SimpleNamespace(success=True, data={"content": "observed"}, error=None))
-    task = DesktopTask(executor, Mock())
-    invalid = _call("bad", "import subprocess as runner")
-    valid = _call("good", "computer.list_apps()")
-    assert not asyncio.run(task.review(None, (invalid, valid), remaining=1, final_frame=False))
-    assert json.loads(asyncio.run(executor.execute(invalid)).content)["dispatched"] is False
-    assert json.loads(asyncio.run(executor.execute(valid)).content)["success"]
-    executor._toolkit.call.assert_awaited_once()
-
-
-def test_skipping_policy_call_after_valid_script_keeps_the_receipt_and_skips_callback():
+@pytest.mark.parametrize("invalid_first", [True, False])
+def test_mixed_batch_rejects_only_the_external_script_without_spending_its_budget(invalid_first):
     from computer_use_agent.realtime.metrics import RealtimeMetrics
 
     receipt = {"status": "verified", "intent": "launch"}
     result = SimpleNamespace(
         success=True, data={"content": "ok", "execution_progress": {"receipts": [receipt]}}, error=None
     )
-    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
-    toolkit = SimpleNamespace(tools=[tool], call=desktop_call(return_value=result))
     metrics = RealtimeMetrics()
     started = Mock()
-    executor = DesktopExecutor(toolkit, metrics=metrics, on_dispatch=started)
-    asyncio.run(executor.execute(_call("first", "app.read()")))
-    payload = json.loads(asyncio.run(executor.execute(_call("second", "import os as PRIVATE"))).content)
-    assert payload["dispatched"] is False and "execution_progress" not in payload
-    assert metrics.failure_kind == "script_policy" and "启动应用" in metrics.failure_detail
-    assert "PRIVATE" not in metrics.failure_detail
+    executor = desktop_executor(result, metrics=metrics, on_dispatch=started)
+    task = DesktopTask(executor, Mock())
+    invalid, valid = _call("bad", "import os as PRIVATE"), _call("good", "app.read()")
+    calls = (invalid, valid) if invalid_first else (valid, invalid)
+    assert not asyncio.run(task.review(None, calls, remaining=1, final_frame=False))
+    outputs = {call.call_id: json.loads(asyncio.run(executor.execute(call)).content) for call in calls}
+    assert outputs["good"]["success"] and outputs["bad"]["dispatched"] is False
+    assert "execution_progress" not in outputs["bad"]
+    if not invalid_first:
+        assert metrics.failure_kind == "script_policy" and "启动应用" in metrics.failure_detail
+        assert "PRIVATE" not in metrics.failure_detail
     started.assert_called_once()
-    toolkit.call.assert_awaited_once()
+    executor._toolkit.call.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -162,14 +149,14 @@ def test_skipping_policy_call_after_valid_script_keeps_the_receipt_and_skips_cal
 def test_catalogue_miss_or_unbound_result_gets_recovery_before_another_action(code, diagnostic, kind):
     result = _failed(None, diagnostic)
     data = result.data
-    payload = json.loads(asyncio.run(_executor(result).execute(_call("a", code))).content)
+    payload = json.loads(asyncio.run(desktop_executor(result).execute(_call("a", code))).content)
     assert diagnose(code, execution_facts(data), data["mcp_result"]).kind == kind
     assert ("computer.list_windows" if kind == "windows" else "computer.list_apps()") in payload["recovery"]
     assert "execution_progress" in payload
 
 
 def test_retrying_same_failed_code_with_whitespace_and_comments_cannot_bypass_recovery():
-    executor = _executor(_failed(), _failed(), _failed())
+    executor = desktop_executor(_failed(), _failed(), _failed())
     for i, code in enumerate(("app.reopen()", "app.reopen( )  # again", "app.reopen()\n")):
         payload = json.loads(asyncio.run(executor.execute(_call(str(i), code))).content)
     assert payload["dispatched"] is False
@@ -204,7 +191,7 @@ def test_retrying_same_failed_code_with_whitespace_and_comments_cannot_bypass_re
 )
 def test_receipt_gives_sdk_recovery_without_removing_failure(code, reason, diagnostic, expected):
     result = _failed(reason, diagnostic)
-    executor = _executor(result)
+    executor = desktop_executor(result)
     payload = json.loads(asyncio.run(executor.execute(_call("1", code))).content)
     assert payload["execution_progress"] == result.data["execution_progress"]
     assert not payload["success"] and diagnostic in payload["content"]
@@ -226,7 +213,7 @@ def test_receipt_gives_sdk_recovery_without_removing_failure(code, reason, diagn
 def test_return_type_mistakes_give_correct_bindings_on_first_failure(code, error, kind):
     outcome = _failed(None, "AttributeError: " + error)
     data = outcome.data
-    payload = json.loads(asyncio.run(_executor(outcome).execute(_call("initial", code))).content)
+    payload = json.loads(asyncio.run(desktop_executor(outcome).execute(_call("initial", code))).content)
     assert payload["success"] is False
     assert diagnose(code, execution_facts(data), data["mcp_result"]).kind == kind
     if kind == "apps":
@@ -239,7 +226,7 @@ def test_return_type_mistakes_give_correct_bindings_on_first_failure(code, error
 def test_read_view_diagnostic_preserves_correct_parameters_and_no_effect():
     outcome = _failed("invalid_request", "ComputerUseError: read expects view='tree'/'image'/'both' and a bool full")
     payload = json.loads(
-        asyncio.run(_executor(outcome).execute(_call("read", "app.read(window=w, view='text')"))).content
+        asyncio.run(desktop_executor(outcome).execute(_call("read", "app.read(window=w, view='text')"))).content
     )
     assert "tree" in payload["recovery"] and "obs.text" in payload["recovery"]
     assert payload["execution_progress"]["failure"]["effect"] == "none"
@@ -248,7 +235,7 @@ def test_read_view_diagnostic_preserves_correct_parameters_and_no_effect():
 def test_other_invalid_request_does_not_report_correct_tree_mode_as_failure():
     outcome = _failed("invalid_request", "ComputerUseError: invalid window reference")
     payload = json.loads(
-        asyncio.run(_executor(outcome).execute(_call("read", "app.read(window='x', view='tree')"))).content
+        asyncio.run(desktop_executor(outcome).execute(_call("read", "app.read(window='x', view='tree')"))).content
     )
     assert "recovery" not in payload
 
@@ -256,32 +243,12 @@ def test_other_invalid_request_does_not_report_correct_tree_mode_as_failure():
 @pytest.mark.parametrize("code, error", [("items[0].name", "name"), ("object().windows()", "windows")])
 def test_non_sdk_attribute_error_has_no_catalogue_advice(code, error):
     outcome = _failed(None, "AttributeError: " + error)
-    payload = json.loads(asyncio.run(_executor(outcome).execute(_call("other", code))).content)
+    payload = json.loads(asyncio.run(desktop_executor(outcome).execute(_call("other", code))).content)
     assert "recovery" not in payload
 
 
-@pytest.mark.parametrize("app, auto", [("Editor", False), (None, True), (None, False)])
-def test_discovery_prompt_has_consistent_tool_session_and_window_scope(app, auto):
-    from computer_use_agent.cli.realtime import desktop_instructions
-
-    args = SimpleNamespace(app=app, window="Draft" if app else None, allow_global_input=False, auto_window=auto)
-    prompt = desktop_instructions(args)
-    assert all(field in prompt for field in ("list[AppInfo]", "display_name", "is_running", ".id"))
-    assert "computer.list_windows(app_name=" in prompt
-    assert "row.app_id" in prompt and "row.window_ref" in prompt
-    assert 'view="tree"' in prompt and "app.read()" in prompt
-    assert "app.windows()" not in prompt and "[0]" not in prompt
-    if auto:
-        assert "app.read(window=w)" in prompt and "foreground" in prompt.lower()
-        assert "without a frame" not in prompt
-    elif app:
-        assert "Draft" in prompt
-    else:
-        assert "No live window shared" in prompt
-
-
 def test_correction_budget_bounds_repeated_failure_without_charging_desktop_again():
-    executor = _executor(_failed(), _failed())
+    executor = desktop_executor(_failed(), _failed())
     task = DesktopTask(executor, Mock())
     session = SimpleNamespace(submit_results=AsyncMock())
     for index in range(5):
@@ -299,7 +266,7 @@ def test_correction_budget_bounds_repeated_failure_without_charging_desktop_agai
 
 def test_streaming_batch_rejects_only_unchanged_failure_before_dispatch_and_allows_fresh_attempt():
     read = SimpleNamespace(success=True, data={"content": "Current state"}, error=None)
-    executor = _executor(_failed(), _failed(), read, read)
+    executor = desktop_executor(_failed(), _failed(), read, read)
     task = DesktopTask(executor, Mock())
     for key in ("1", "2"):
         asyncio.run(executor.execute(_call(key)))
@@ -316,7 +283,7 @@ def test_streaming_batch_rejects_only_unchanged_failure_before_dispatch_and_allo
 
 @pytest.mark.parametrize("boundary", ["new_goal", "start_follow_up"])
 def test_changed_failure_and_updated_request_allow_recovery(boundary):
-    executor = _executor(_failed(), _failed("stale_target"), _failed("stale_target"), _failed())
+    executor = desktop_executor(_failed(), _failed("stale_target"), _failed("stale_target"), _failed())
     for index in range(3):
         assert "execution_progress" in json.loads(asyncio.run(executor.execute(_call(str(index)))).content)
     getattr(executor, boundary)()
@@ -333,13 +300,13 @@ def test_changed_failure_and_updated_request_allow_recovery(boundary):
     ],
 )
 def test_possible_effect_keeps_replay_protection_instead_of_retry_advice(progress):
-    executor = _executor(_failed(**progress))
+    executor = desktop_executor(_failed(**progress))
     payload = json.loads(asyncio.run(executor.execute(_call("1"))).content)
     assert "recovery" not in payload and executor.would_replay(_call("2"))
 
 
 def test_plain_output_cannot_impersonate_terminal_error():
-    executor = _executor(_failed(None, "ValueError: missing field"))
+    executor = desktop_executor(_failed(None, "ValueError: missing field"))
     payload = json.loads(asyncio.run(executor.execute(_call("1"))).content)
     assert "existing computer" not in payload.get("recovery", "")
 
@@ -384,7 +351,8 @@ def test_real_toolkit_preserves_sdk_failure_and_accepts_distinct_application(mon
 
 
 def test_streaming_harness_can_correct_after_real_worker_errors(monkeypatch):
-    from test_incremental import stream_fixture
+    pytest.importorskip("openjiuwen")
+    from peer import stream_fixture
 
     async def run():
         peer, stream, emit, events = stream_fixture(monkeypatch)

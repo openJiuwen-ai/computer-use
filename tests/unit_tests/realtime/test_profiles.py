@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from computer_use_agent.cli import live, realtime
+from computer_use_agent.cli import live, realtime, realtime_ui
+from computer_use_agent.cli.models import ModelCatalog, SelectionError
+from computer_use_agent.cli.realtime_config import ProfileError, load_profile, profile_from_settings
 
 
 @pytest.fixture
@@ -267,3 +269,83 @@ def test_invalid_shared_yaml_never_uses_legacy_or_echoes_yaml_excerpt(settings, 
     detail = capsys.readouterr().err
     assert "YAML" in detail and "private-value" not in detail
     connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("argument", "data"),
+    [
+        ("path", '{"interaction_mode":"manual"}'),
+        ("unified", "protocol: realtime\nmodel: voice\ninteraction_mode: continuous"),
+        ("unified", "models:\n  voice:\n    protocol: realtime\n    model: voice\n    interaction_mode: incremental"),
+    ],
+)
+def test_legacy_modes_require_explicit_migration(tmp_path, argument, data):
+    path = tmp_path / ("config.yaml" if argument == "unified" else "realtime.json")
+    path.write_text(data, encoding="utf-8")
+    with pytest.raises(ProfileError, match="删除.*interaction_mode.*提前执行"):
+        load_profile(**{argument: path})
+
+
+@pytest.mark.parametrize("mode", ["manual", "continuous", "incremental"])
+def test_removed_interaction_option_does_not_enable_execution(mode):
+    with pytest.raises(SystemExit):
+        realtime.parse_args(["--task", "text", "--mode", "execute", "--interaction-mode", mode])
+    args = realtime.parse_args(["--audio", "-"])
+    assert args.profile.supports_incremental
+    assert args.mode == "observe" and not args.allow_global_input
+    assert "interaction_mode" not in vars(args) and "interaction_mode" not in vars(args.profile)
+
+
+@pytest.mark.parametrize(("provider", "early"), [("dashscope", True), ("openai", False)])
+def test_panel_reports_adapter_capability_without_a_mode(settings, provider, early):
+    stream = realtime_ui.Stream.prepare(None, None, entry={"provider": provider})
+    assert not stream.config_error
+    assert stream.configuration["canActEarly"] is early
+    assert "interactionMode" not in stream.configuration
+
+
+def test_panel_rejects_legacy_profile_before_authorizing_tasks(tmp_path):
+    path = tmp_path / "voice.json"
+    path.write_text('{"interaction_mode":"private-value"}', encoding="utf-8")
+    stream = realtime_ui.Stream.prepare(None, path)
+    assert stream.profile is None and not stream.configuration["canActEarly"]
+    assert "interaction_mode" in stream.config_error and "提前执行" in stream.config_error
+    assert "private-value" not in stream.config_error
+
+
+def test_default_and_explicit_cli_and_panel_limits(tmp_path):
+    args = ["--task", "核对清单", "--mode", "execute"]
+    assert realtime.parse_args(args).max_calls is None
+    path = tmp_path / "profile.yaml"
+    path.write_text("protocol: realtime\nmodel: voice\nmax_calls: 12\n")
+    using_profile = [*args, "--config", str(path)]
+    assert realtime.parse_args(using_profile).max_calls == 12
+    assert realtime.parse_args([*using_profile, "--max-calls", "51"]).max_calls == 51
+    request = {"kind": "voice", "execute": True, "max_calls": 999}
+    assert realtime_ui.options(request, profile=load_profile(unified=path)).max_calls == 12
+    with pytest.raises(SystemExit):
+        realtime.parse_args([*using_profile, "--max-calls", "0"])
+
+
+def test_limits_belong_to_the_selected_realtime_model():
+    catalog = ModelCatalog.parse(
+        {
+            "models": {
+                "one": {"protocol": "realtime", "model": "one", "max_calls": 2},
+                "two": {"protocol": "realtime", "model": "two"},
+                "text": {"model": "normal"},
+            },
+            "max_iterations": 31,
+        }
+    )
+    assert profile_from_settings(catalog.realtime("one")).max_calls == 2
+    assert profile_from_settings(catalog.realtime("two")).max_calls is None
+    assert catalog.ordinary("text") == {"model": "normal", "max_iterations": 31}
+    with pytest.raises(SelectionError):
+        ModelCatalog.parse({"models": {"text": {"model": "normal", "max_calls": 5}}})
+
+
+@pytest.mark.parametrize("value", [0, -1, 0.5, True, False, "10", None])
+def test_realtime_config_requires_a_positive_integer_if_present(value):
+    with pytest.raises(ProfileError, match="max_calls"):
+        profile_from_settings({"max_calls": value})

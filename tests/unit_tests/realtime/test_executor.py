@@ -259,12 +259,3 @@ def test_large_failed_result_retains_partial_effect_and_does_not_duplicate_tree(
     assert output["content"] == text and output["error"] == "See content"
     assert output["execution_progress"] == progress
     assert executor.uncertain and not executor.readback
-
-
-def test_desktop_guidance_uses_actual_bindings_and_clickable_ids():
-    from computer_use_agent.cli.realtime import desktop_instructions
-
-    text = desktop_instructions(SimpleNamespace(app="Editor", window="Draft", allow_global_input=False))
-    assert "app.read()" in text and "running" in text and "computer.list_apps()" in text
-    assert "Value" in text and "URL" in text and 'visual="always"' in text
-    assert "No global input" in text and "never guess" in text.lower()

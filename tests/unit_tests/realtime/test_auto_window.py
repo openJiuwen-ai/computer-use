@@ -42,7 +42,7 @@ def test_initial_window_then_only_sdk_observed_target(monkeypatch, tmp_path):
 
     from manual.qwen_realtime import circle
     from openjiuwen.core.foundation.tool.schema import ToolOutput
-    from test_incremental import Peer
+    from peer import Peer
 
     from computer_use_agent import ComputerUseToolkit
 
@@ -105,7 +105,8 @@ def test_initial_window_then_only_sdk_observed_target(monkeypatch, tmp_path):
 
 
 def test_initial_capture_failure_is_visible_and_cannot_claim_frame(monkeypatch, tmp_path):
-    from test_incremental import Peer
+    pytest.importorskip("openjiuwen")
+    from peer import Peer
 
     async def run():
         peer = Peer(monkeypatch)

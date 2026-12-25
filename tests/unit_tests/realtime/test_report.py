@@ -7,33 +7,30 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from desktop_fixture import desktop_call
+from desktop_fixture import desktop_executor
 
-from computer_use_agent.realtime.executor import DesktopExecutor
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.session import FunctionCall
 from computer_use_agent.realtime.task import DesktopTask
 
 
 def _tool(*results, **kwargs):
-    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
-    toolkit = SimpleNamespace(tools=[tool], call=desktop_call(*results))
     metrics = RealtimeMetrics()
-    return DesktopExecutor(toolkit, metrics=metrics, **kwargs), metrics
+    return desktop_executor(*results, metrics=metrics, **kwargs), metrics
 
 
 def _call(key, code="app.read(window=w)"):
     return FunctionCall(key, "computer_use", {"title": "PRIVATE TITLE", "code": code})
 
 
-def _result(error="", *, read=False, **progress):
-    raw = {"content": [{"text": "PRIVATE"}], "_meta": {"computer-use": {}}}
+def _result(error="", *, read=False, text="PRIVATE", **progress):
+    raw = {"content": [{"text": text}], "_meta": {"computer-use": {}}}
     if error:
         raw["_meta"]["computer-use"]["terminalDiagnostic"] = error
     if read:
-        raw["_meta"]["computer-use"]["readback"] = [[0, 0, 7]]
+        raw["_meta"]["computer-use"]["readback"] = [[0, 0, len(text)]]
     facts = {"completion": "finished", "isError": bool(error), "receiptCount": 0, **progress}
-    data = {"content": "PRIVATE", "execution_progress": facts, "mcp_result": raw}
+    data = {"content": text, "execution_progress": facts, "mcp_result": raw}
     return SimpleNamespace(success=not error, data=data, error=error)
 
 
@@ -151,13 +148,8 @@ def test_completing_on_later_utterance_does_not_keep_previously_deferred_quota_w
 
 
 def test_blocked_task_identifies_the_last_sdk_window_read_without_its_title():
-    result = _result(read=True)
-    raw = result.data["mcp_result"]
     text = 'Window 8: "PRIVATE", App: "PRIVATE"'
-    result.data["content"] = text
-    raw["content"][0]["text"] = text
-    raw["_meta"]["computer-use"]["readback"] = [[0, 0, len(text)]]
-    executor, metrics = _tool(result)
+    executor, metrics = _tool(_result(read=True, text=text))
     asyncio.run(executor.execute(_call("a")))
     task = DesktopTask(executor, Mock())
     final = FunctionCall("b", "finish_task", {"status": "blocked", "message": "PRIVATE"})
@@ -166,7 +158,8 @@ def test_blocked_task_identifies_the_last_sdk_window_read_without_its_title():
 
 
 def test_failed_sdk_lookup_reaches_the_panel_and_only_the_fixed_kind_reaches_the_session_log(monkeypatch, tmp_path):
-    from test_incremental import stream_fixture
+    pytest.importorskip("openjiuwen")
+    from peer import stream_fixture
 
     from computer_use_agent import ComputerUseToolkit
 
@@ -237,14 +230,6 @@ def test_script_bypass_rejection_keeps_prior_receipts_and_no_script_content():
     assert asyncio.run(task.review(None, (_call("b", "import subprocess"),), remaining=None, final_frame=False))
     assert metrics.failure_kind == "script_policy" and "启动应用" in metrics.failure_detail
     assert "未派发" in metrics.failure_detail and "subprocess" not in metrics.failure_detail
-
-
-def test_static_refusal_after_an_allowed_read_consumes_no_remaining_budget():
-    executor, _ = _tool()
-    task = DesktopTask(executor, Mock())
-    batch = (_call("a"), _call("b", "import subprocess"))
-    assert not asyncio.run(task.review(None, batch, remaining=1, final_frame=False))
-    assert task.outcome is None
 
 
 def test_undispatched_desktop_lookup_cannot_be_reported_as_a_conversational_answer():

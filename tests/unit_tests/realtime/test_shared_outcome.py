@@ -3,24 +3,21 @@
 """The same MCP facts govern desktop retries, turn progress and host reporting."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
+from desktop_fixture import desktop_executor
 
-from computer_use_agent.realtime.executor import DesktopExecutor
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.session import FunctionCall
+from computer_use_agent.realtime.task import DesktopTask
 
 
 def _run(data):
-    async def send(name, inputs, *, before_dispatch=None):
-        if before_dispatch is not None:
-            assert before_dispatch()
-        return SimpleNamespace(success=False, data={"content": "Failed", **data}, error="Failed")
-
-    tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
+    result = SimpleNamespace(success=False, data={"content": "Failed", **data}, error="Failed")
     metrics = RealtimeMetrics()
-    executor = DesktopExecutor(SimpleNamespace(tools=[tool], call=send), metrics=metrics)
+    executor = desktop_executor(result, metrics=metrics)
     request = FunctionCall("first", "computer_use", {"code": "app.read()"})
     asyncio.run(executor.execute(request, early=True))
     retry = FunctionCall("second", "computer_use", request.arguments)
@@ -58,19 +55,13 @@ def test_full_failure_supplies_progress_when_summary_is_incomplete():
     assert "未收到桌面写入回执" not in metrics.failure_detail
 
 
+def _preparation():
+    actual = {"coverage": "complete", "omitted_effects": 0, "effects": []}
+    return {"attempts": [{"dispatch": "notDispatched", "actual": actual}]}
+
+
 def test_preparation_only_receipt_does_not_block_an_authorized_retry():
-    impact = {
-        "attempts": [
-            {
-                "dispatch": "notDispatched",
-                "actual": {
-                    "coverage": "complete",
-                    "omitted_effects": 0,
-                    "effects": [],
-                },
-            }
-        ]
-    }
+    impact = _preparation()
     receipt = {"status": "verified", "intent": "launch"}
     data = {
         "execution_progress": {"completion": "finished", "receipts": [receipt], "verifiedCount": 1},
@@ -102,18 +93,7 @@ def test_metrics_follow_local_receipts_once_without_sending_them_to_the_model(so
 
     receipt = {"intent": "insert", "status": "verified", "detail": "LOCAL"}
     if source == "preparation":
-        receipt["impact"] = {
-            "attempts": [
-                {
-                    "dispatch": "notDispatched",
-                    "actual": {
-                        "coverage": "complete",
-                        "omitted_effects": 0,
-                        "effects": [],
-                    },
-                }
-            ]
-        }
+        receipt["impact"] = _preparation()
     progress = {"completion": "finished", "receiptCount": int(source != "failure"), "receipts": []}
     meta = {} if source == "failure" else {"receipts": [receipt]}
     if source in ("failure", "both"):
@@ -131,3 +111,41 @@ def test_metrics_follow_local_receipts_once_without_sending_them_to_the_model(so
     assert next(event for event in events if event["event"] == "tool_returned")["receipts"] == 1
     assert sum(event["event"] == "input_receipt" for event in events) == int(source != "preparation")
     assert runtime.commands.get_nowait() == ("receipt", ("id", "{}"))
+
+
+STEP = {
+    "number": 1,
+    "completion": "finished",
+    "failure": {"effect": "unknown"},
+    "nativeRequest": {"inputEventPosted": True},
+}
+
+
+@pytest.mark.parametrize(
+    "progress, confirmed",
+    [
+        ({"steps": [STEP]}, False),
+        ({"omittedStepPosts": {"partialDispatch": True}}, False),
+        ({"steps": [STEP], "receipts": [{"step": 1, "status": "verified"}]}, True),
+    ],
+)
+def test_native_posts_need_matching_receipts_before_continuing(progress, confirmed):
+    state = "Order status"
+    data = {
+        "content": state,
+        "execution_progress": {"completion": "finished", **progress},
+        "mcp_result": {"content": [{"text": state}], "_meta": {"computer-use": {"readback": [[0, 0, len(state)]]}}},
+    }
+    executor = desktop_executor(SimpleNamespace(success=True, data=data, error=None))
+    action = FunctionCall("first", "computer_use", {"code": "submit()"})
+    result = json.loads(asyncio.run(executor.execute(action, early=True)).content)
+    assert result["success"] and result["execution_progress"] == data["execution_progress"]
+    assert executor.uncertain is not confirmed
+    assert executor.can_check_frame is confirmed and bool(executor.readback) is confirmed
+    task = DesktopTask(executor, lambda: None)
+    skip = task.pending_batch(FunctionCall("next", "computer_use", {"code": "next_step()"}))
+    if confirmed:
+        assert skip is None
+    else:
+        assert executor.would_replay(FunctionCall("repeat", "computer_use", action.arguments))
+        assert json.loads(skip)["dispatched"] is False

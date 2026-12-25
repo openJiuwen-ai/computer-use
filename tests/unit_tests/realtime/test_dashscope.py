@@ -8,6 +8,7 @@ import tomllib
 from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -417,3 +418,37 @@ def test_typed_input_uses_dashscope_instructions_and_audio_primer(socket):
     assert requests[0]["session"]["instructions"] == "Answer briefly\nUser task (typed, no speech): Question"
     assert b64decode(requests[1]["audio"]) == bytes(3200)
     assert requests[2]["type"] == "input_image_buffer.append"
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_offline_probe_uses_one_confirmed_call_and_no_desktop(monkeypatch, typed):
+    from manual import qwen_realtime
+    from peer import Peer
+
+    peer = Peer(monkeypatch)
+    requests = []
+
+    def answer():
+        requests.append(len(peer.outgoing))
+        if len(requests) == 1:
+            arguments = {} if typed else {"first": "red", "second": "blue"}
+            peer.complete(("advance" if typed else "report_colors", "probe", arguments))
+        else:
+            result = json.dumps({"initial": "red", "middle": "purple", "final": "green"}) if typed else "OK-47"
+            peer.reply("response.text.delta", delta=result)
+            peer.complete()
+
+    peer.on_request = answer
+    if typed:
+        asyncio.run(qwen_realtime.check_text())
+    else:
+
+        async def no_pacing(_delay):
+            return None
+
+        monkeypatch.setattr(qwen_realtime.asyncio, "sleep", no_pacing)
+        wav = SimpleNamespace(getnframes=lambda: 51200, readframes=lambda count: bytes(2 * count))
+        asyncio.run(qwen_realtime.check(wav))
+    assert len(requests) == 2 and peer.closed
+    assert peer.outputs() == {"probe": {"completed": True} if typed else {"receipt": "OK-47"}}
+    assert sum(item["type"] == "input_image_buffer.append" for item in peer.outgoing) == (3 if typed else 2)

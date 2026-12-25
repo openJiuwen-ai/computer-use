@@ -3,13 +3,16 @@
 
 import asyncio
 from base64 import b64decode
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from test_incremental import PCM, Peer, speak, stream_fixture, wait_output
+from peer import PCM, Peer, speak, stream_fixture, wait_output
 
-from computer_use_agent.cli import realtime_ui
 from computer_use_agent.realtime.executor import ToolReply
+from computer_use_agent.realtime.metrics import RealtimeMetrics
+from computer_use_agent.realtime.runtime import Decision, RealtimeRuntime
+from computer_use_agent.realtime.session import FunctionCall
 
 
 async def follow_up(emit):
@@ -23,8 +26,6 @@ def test_aborted_speech_restores_only_uncommitted_window_pixels(monkeypatch, cha
     from manual.qwen_realtime import circle
 
     from computer_use_agent.realtime import DashScopeRealtime
-    from computer_use_agent.realtime.metrics import RealtimeMetrics
-    from computer_use_agent.realtime.runtime import RealtimeRuntime
     from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler
 
     async def run():
@@ -73,8 +74,6 @@ def test_aborted_speech_restores_only_uncommitted_window_pixels(monkeypatch, cha
 
 def test_receipt_during_speech_does_not_shadow_media_or_repeat_pcm(monkeypatch):
     from computer_use_agent.realtime import DashScopeRealtime
-    from computer_use_agent.realtime.metrics import RealtimeMetrics
-    from computer_use_agent.realtime.runtime import RealtimeRuntime
 
     async def run():
         peer = Peer(monkeypatch)
@@ -110,6 +109,7 @@ def test_receipt_during_speech_does_not_shadow_media_or_repeat_pcm(monkeypatch):
 
 @pytest.mark.parametrize("revise", [False, True])
 def test_withdrawn_fragment_cannot_act_or_revise(monkeypatch, revise):
+    pytest.importorskip("openjiuwen")
     from openjiuwen.core.foundation.tool.schema import ToolOutput
 
     from computer_use_agent import ComputerUseToolkit
@@ -161,18 +161,13 @@ def test_withdrawn_fragment_cannot_act_or_revise(monkeypatch, revise):
 
 @pytest.mark.parametrize("limit", ["tools", "corrections"])
 def test_partial_limits_wait_for_sentence_end(monkeypatch, limit):
+    pytest.importorskip("openjiuwen")
     from openjiuwen.core.foundation.tool.schema import ToolOutput
 
     from computer_use_agent import ComputerUseToolkit
 
     async def run():
-        peer, stream, emit, events = stream_fixture(monkeypatch)
-        options = realtime_ui.options
-
-        def limited(*args, **kwargs):
-            result = options(*args, **kwargs)
-            result.max_calls = 1 if limit == "tools" else 10
-            return result
+        peer, stream, emit, events = stream_fixture(monkeypatch, max_calls=1 if limit == "tools" else 10)
 
         async def call(self, name, inputs, *, before_dispatch):
             assert before_dispatch()
@@ -181,7 +176,6 @@ def test_partial_limits_wait_for_sentence_end(monkeypatch, limit):
             )
 
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
-        monkeypatch.setattr(realtime_ui, "options", limited)
         async with asyncio.timeout(8):
             await emit("start", kind="voice", execute=True)
             await speak(emit)
@@ -202,5 +196,76 @@ def test_partial_limits_wait_for_sentence_end(monkeypatch, limit):
             await stream.job
             assert events[-1]["outcome"] == "needs_input" and events[-1]["calls"] == 1
             assert sum(item.get("audio") == PCM for item in peer.outgoing) == 16
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_new_speech_in_flight_respects_adapter_capabilities(incremental):
+    async def run():
+        session = SimpleNamespace(
+            supports_incremental=incremental,
+            push_audio=AsyncMock(),
+            send_tool_result=AsyncMock(),
+            clear_media=AsyncMock(),
+        )
+        runtime = RealtimeRuntime(session, RealtimeMetrics(), None, None, str, str, execute=True)
+        runtime.pending["tool"] = Decision(1, 0, False, False, None, 0, 0)
+        runtime.dispatched.add("tool")
+        runtime._decide = AsyncMock()
+        sender = asyncio.create_task(runtime._sender())
+        try:
+            await runtime.commands.put(("start", True))
+            for _ in range(15):
+                await runtime.commands.put(("audio", b"\x00\x10" * 1600))
+            await asyncio.sleep(0)
+            assert session.push_audio.await_count == 15
+            assert runtime._decide.await_count == int(incremental)
+            if not incremental:
+                await runtime.commands.put(("end", None))
+                await asyncio.sleep(0)
+                runtime._decide.assert_not_awaited()
+                call = FunctionCall("tool", "computer_use", {"code": "app.read()"})
+                await runtime.result(call, ToolReply(True, "{}", {}))
+                await asyncio.sleep(0)
+                session.send_tool_result.assert_awaited_once_with("tool", "{}")
+                session.clear_media.assert_not_awaited()
+                runtime._decide.assert_awaited_once()
+        finally:
+            sender.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sender
+
+    asyncio.run(run())
+
+
+def test_abort_cannot_clear_an_earlier_complete_phrase_while_model_is_busy():
+    async def run():
+        speech = SimpleNamespace(media=asyncio.Queue(), withdrawn={2}, starts=2)
+        session = SimpleNamespace(supports_incremental=True, push_audio=AsyncMock(), clear_media=AsyncMock())
+        runtime = RealtimeRuntime(session, RealtimeMetrics(), None, speech, str, str, execute=False)
+        runtime.busy = True
+        for event in (
+            ("start", None),
+            ("audio", b"ab"),
+            ("end", None),
+            ("start", None),
+            ("audio", b"cd"),
+            ("abort", None),
+        ):
+            speech.media.put_nowait(event)
+        sender = asyncio.create_task(runtime._sender())
+        source = asyncio.create_task(runtime._input(None, None))
+        try:
+            async with asyncio.timeout(2):
+                while not session.push_audio.await_count:
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                session.push_audio.assert_awaited_once_with(b"ab")
+                session.clear_media.assert_not_awaited()
+        finally:
+            for task in (sender, source):
+                task.cancel()
+            await asyncio.gather(sender, source, return_exceptions=True)
 
     asyncio.run(run())

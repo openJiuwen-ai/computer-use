@@ -2,7 +2,6 @@
 """Launch an isolated WebKit window. All observations and actions go through the Agent."""
 
 import hashlib
-import json
 import os
 import platform
 import plistlib
@@ -59,8 +58,8 @@ def _executable():
 
 
 def prepare(case):
-    if case in ("studio", "form"):
-        return HERE / f"{case}.html"
+    if case == "studio":
+        return HERE / "studio.html"
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = HOME / "cars.json"
     raw = data.read_bytes() if data.exists() else b""
@@ -70,26 +69,8 @@ def prepare(case):
         if hashlib.sha256(raw).hexdigest() != DIGEST:
             raise RuntimeError("车表数据摘要校验失败")
         data.write_bytes(raw)
-    html = (HERE / "cars.html").read_text(encoding="utf-8")
-    if case == "revision":
-        # The stock data only distinguishes Europe. Use named synthetic rows
-        # for this trial alone, without inferring a country from a brand.
-        rows = json.loads(raw)
-        for cylinders, power in ((4, 75), (6, 160), (4, 105)):
-            rows.append(
-                {
-                    **rows[0],
-                    "Origin": "Germany",
-                    "Name": f"fixture {power}",
-                    "Cylinders": cylinders,
-                    "Horsepower": power,
-                }
-            )
-        raw = json.dumps(rows).encode()
-        html = html.replace("'欧洲','日本'", "'欧洲','日本','德国'")
-        html = html.replace("'Europe','Japan'", "'Europe','Japan','Germany'")
-    html = html.replace("/*DATA*/[]", raw.decode())
-    path = HOME / ("revision.html" if case == "revision" else "cars.html")
+    html = (HERE / "cars.html").read_text(encoding="utf-8").replace("/*DATA*/[]", raw.decode())
+    path = HOME / "cars.html"
     path.write_text(html, encoding="utf-8")
     return path
 

@@ -9,8 +9,9 @@ from computer_use_agent.cli.realtime import desktop_instructions
 from computer_use_agent.prompt import system_prompt
 
 
-def _streaming(*, global_input=False):
-    return desktop_instructions(SimpleNamespace(app=None, auto_window=True, allow_global_input=global_input))
+def _streaming(*, global_input=False, app=None, auto=True):
+    args = SimpleNamespace(app=app, window="Draft" if app else None, auto_window=auto, allow_global_input=global_input)
+    return desktop_instructions(args)
 
 
 @pytest.mark.parametrize("prompt", [system_prompt(), _streaming()], ids=["normal", "streaming"])
@@ -35,6 +36,11 @@ def test_window_and_launch_guidance_retains_platform_scope():
     assert "On macOS and Windows" in _streaming()
     assert "Default observation is accessibility-first" in system_prompt()
     assert "Use current frames for layout" in _streaming()
+    assert "app.read(window=w)" in _streaming() and "foreground" in _streaming().lower()
+    assert "No live window shared" in _streaming(auto=False)
+    pinned = _streaming(app="Editor", auto=False)
+    assert all(item in pinned for item in ("Draft", "Value", "URL", 'visual="always"', "app.read()", "Never guess"))
+    assert "app.windows()" not in pinned and "[0]" not in pinned
     assert "route_task" not in _streaming()
     assert "route_task" in system_prompt(routing=True)
 

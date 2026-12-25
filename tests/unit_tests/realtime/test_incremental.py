@@ -4,19 +4,25 @@
 import asyncio
 import base64
 import json
+from io import BytesIO
+from time import monotonic
 from unittest.mock import AsyncMock
 
 import pytest
-from peer import Peer
+from peer import PCM, Peer, speak, stream_fixture, wait_output
 
-from computer_use_agent.cli import realtime, realtime_ui
-from computer_use_agent.cli.realtime_config import profile_from_settings
+from computer_use_agent.cli import realtime
 from computer_use_agent.realtime import DashScopeRealtime
 
 pytest.importorskip("openjiuwen")
 pytest.importorskip("websockets.asyncio.client")
 
-PCM = base64.b64encode(b"\x00\x10" * 1600).decode()
+from manual.qwen_realtime import circle
+from openjiuwen.core.foundation.tool.schema import ToolOutput
+from PIL import Image
+
+from computer_use_agent import ComputerUseToolkit
+from computer_use_agent.realtime.vision import Frame, encode_jpeg
 
 
 def test_interleaved_ack_preserves_response(monkeypatch):
@@ -33,21 +39,10 @@ def test_interleaved_ack_preserves_response(monkeypatch):
     asyncio.run(run())
 
 
-def test_incremental_is_the_provider_default_without_a_mode_switch():
-    args = realtime.parse_args(["--task", "hello"])
-    assert not hasattr(args, "interaction_mode") and DashScopeRealtime.supports_incremental
-    with pytest.raises(SystemExit):
-        realtime.parse_args(["--task", "hello", "--interaction-mode", "incremental"])
-
-
 def test_early_action_and_targeted_revision_during_tool(monkeypatch):
-    from openjiuwen.core.foundation.tool.schema import ToolOutput
-
-    from computer_use_agent import ComputerUseToolkit
-
     async def run():
-        peer = Peer(monkeypatch)
-        events, actions = [], []
+        peer, stream, emit, events = stream_fixture(monkeypatch)
+        actions = []
         started, release = asyncio.Event(), asyncio.Event()
 
         async def call(self, name, inputs, *, before_dispatch=None):
@@ -59,38 +54,28 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
             return ToolOutput(success=True, data={"content": "done"})
 
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
-
-        async def emit(action, **extra):
-            await stream.receive(dict(action=action, id="a", **extra))
 
         async with asyncio.timeout(10):
             await emit("start", kind="voice", execute=True, continuous=True)
-            for _ in range(15):
-                await emit("audio", pcm=PCM)
+            await speak(emit)
             await peer.requests.get()
             assert "finish_task" not in peer.visible_tools()
             peer.complete(*[("computer_use", key, {"code": key}) for key in ("launch", "origin", "cylinders")])
             await started.wait()
-            for _ in range(15):
-                await emit("audio", pcm=PCM)
+            await speak(emit)
             await peer.requests.get()
             assert peer.visible_tools() == {"update_intent"}
             peer.reply("response.text.delta", delta="调整产地")
             peer.complete(
                 ("update_intent", "change", {"decision": "REVISE", "conflicts": ["origin"], "change": "改成德国"})
             )
-            while "change" not in peer.outputs():
-                await asyncio.sleep(0.001)
+            await wait_output(peer, "change")
             assert any(e.get("text") == "调整产地" for e in events)
             assert peer.outputs()["change"]["retired"] == ["origin"]
             assert actions == ["launch"]
             await emit("finish")
             release.set()
-            while "cylinders" not in peer.outputs():
-                if not stream.busy:
-                    pytest.fail(str(events))
-                await asyncio.sleep(0.001)
+            await wait_output(peer, "cylinders")
             assert actions == ["launch", "cylinders"]
             assert peer.outputs()["launch"]["intent_updates"] == [{"decision": "REVISE", "change": "改成德国"}]
             assert peer.outputs()["origin"]["dispatched"] is False
@@ -126,27 +111,18 @@ def test_short_pause_long_audio_and_silence():
 
 def test_boundary_wait_finish_and_budget(monkeypatch):
     async def run():
-        peer = Peer(monkeypatch)
-        events = []
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
-
-        async def emit(action, **extra):
-            await stream.receive(dict(action=action, id="a", **extra))
+        peer, stream, emit, events = stream_fixture(monkeypatch)
 
         async with asyncio.timeout(8):
             await emit("start", kind="voice", execute=True)
-            for _ in range(15):
-                await emit("audio", pcm=PCM)
+            await speak(emit)
             await peer.requests.get()
             peer.complete(("update_intent", "wait", {"decision": "WAIT"}))
-            while "wait" not in peer.outputs():
-                await asyncio.sleep(0.001)
-            for _ in range(15):
-                await emit("audio", pcm=PCM)
+            await wait_output(peer, "wait")
+            await speak(emit)
             await peer.requests.get()
             peer.complete(("finish_task", "stale", {"status": "answered", "message": "wrong"}))
-            while "stale" not in peer.outputs():
-                await asyncio.sleep(0.001)
+            await wait_output(peer, "stale")
             assert peer.outputs()["stale"]["dispatched"] is False
             assert peer.outputs()["stale"]["reason"] == "speech_in_progress"
             await emit("finish")
@@ -161,12 +137,7 @@ def test_boundary_wait_finish_and_budget(monkeypatch):
 
 def test_streaming_on_followup_and_stop(monkeypatch):
     async def run():
-        peer = Peer(monkeypatch)
-        events = []
-        stream = realtime_ui.Stream(events.append, profile=profile_from_settings({}))
-
-        async def emit(action, **fields):
-            await stream.receive(dict(action=action, id="task", utterance="follow", **fields))
+        peer, _stream, emit, events = stream_fixture(monkeypatch)
 
         async with asyncio.timeout(5):
             await emit("start", kind="text", text="look", continuous=True)
@@ -174,9 +145,9 @@ def test_streaming_on_followup_and_stop(monkeypatch):
             peer.complete()
             while not any(e["type"] == "result" for e in events):
                 await asyncio.sleep(0.001)
-            await emit("speech_start")
+            await emit("speech_start", utterance="follow")
             for _ in range(15):
-                await emit("speech_audio", pcm=PCM)
+                await emit("speech_audio", utterance="follow", pcm=PCM)
             await peer.requests.get()
             assert sum(i.get("audio") == PCM for i in peer.outgoing) == 15
             await emit("cancel")
@@ -184,29 +155,6 @@ def test_streaming_on_followup_and_stop(monkeypatch):
             assert peer.closed
 
     asyncio.run(run())
-
-
-def stream_fixture(monkeypatch):
-    peer = Peer(monkeypatch)
-    events = []
-    profile = profile_from_settings({})
-    stream = realtime_ui.Stream(events.append, profile=profile)
-
-    async def emit(action, **fields):
-        await stream.receive({"action": action, "id": "turn", **fields})
-
-    return peer, stream, emit, events
-
-
-async def speak(emit):
-    for _ in range(15):
-        await emit("audio", pcm=PCM)
-
-
-async def wait_output(peer, key):
-    while key not in peer.outputs():
-        await asyncio.sleep(0.001)
-    return peer.outputs()[key]
 
 
 def test_real_harness_mcp_and_final_receipt(monkeypatch):
@@ -233,8 +181,6 @@ def test_real_harness_mcp_and_final_receipt(monkeypatch):
 
 def test_revision_at_dispatch_boundary(monkeypatch):
     from mcp.types import CallToolResult, TextContent
-
-    from computer_use_agent import ComputerUseToolkit
 
     async def run():
         peer, _stream, emit, events = stream_fixture(monkeypatch)
@@ -279,10 +225,6 @@ def test_revision_at_dispatch_boundary(monkeypatch):
 
 
 def test_early_form_submit_does_not_repeat_after_readback(monkeypatch):
-    from openjiuwen.core.foundation.tool.schema import ToolOutput
-
-    from computer_use_agent import ComputerUseToolkit
-
     async def run():
         peer, _stream, emit, _events = stream_fixture(monkeypatch)
         submitted = []
@@ -345,8 +287,6 @@ def test_ack_during_response_is_not_consumed_as_text(monkeypatch):
 
 
 def test_disconnect_while_executing_stops_pending_batch(monkeypatch):
-    from computer_use_agent import ComputerUseToolkit
-
     async def run():
         peer, stream, emit, events = stream_fixture(monkeypatch)
         started = asyncio.Event()
@@ -376,14 +316,6 @@ def test_disconnect_while_executing_stops_pending_batch(monkeypatch):
 
 @pytest.mark.parametrize("changed", [True, False])
 def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed):
-    from time import monotonic
-
-    from manual.qwen_realtime import circle
-    from openjiuwen.core.foundation.tool.schema import ToolOutput
-
-    from computer_use_agent import ComputerUseToolkit
-    from computer_use_agent.realtime.vision import Frame
-
     async def run():
         peer = Peer(monkeypatch)
         started, release = asyncio.Event(), asyncio.Event()
@@ -409,18 +341,7 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
         monkeypatch.setattr(realtime.WindowSource, "check_target", check)
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
         args = realtime.parse_args(
-            [
-                "--task",
-                "目标",
-                "--app",
-                "fixture",
-                "--window",
-                "fixture",
-                "--fps",
-                "20",
-                "--mode",
-                "execute",
-            ]
+            ["--task", "目标", "--app", "fixture", "--window", "fixture", "--fps", "20", "--mode", "execute"]
         )
         async with asyncio.timeout(8):
             metrics = realtime.RealtimeMetrics()
@@ -487,12 +408,6 @@ def test_coalesced_cuts_and_complete_wait(monkeypatch):
 
 
 def test_initial_window_capture_cannot_hold_back_audio(monkeypatch):
-    from time import monotonic
-
-    from manual.qwen_realtime import circle
-
-    from computer_use_agent.realtime.vision import Frame
-
     async def run():
         peer, stream, emit, events = stream_fixture(monkeypatch)
         started, release = asyncio.Event(), asyncio.Event()
@@ -525,15 +440,6 @@ def test_initial_window_capture_cannot_hold_back_audio(monkeypatch):
 
 
 def test_zoom_is_from_committed_share_only_and_cannot_replace_the_full_reference(monkeypatch):
-    from io import BytesIO
-    from time import monotonic
-
-    from openjiuwen.core.foundation.tool.schema import ToolOutput
-    from PIL import Image
-
-    from computer_use_agent import ComputerUseToolkit
-    from computer_use_agent.realtime.vision import Frame, encode_jpeg
-
     async def run():
         peer = Peer(monkeypatch)
         pixels = Image.new("RGB", (2560, 1440), "red")
@@ -552,18 +458,7 @@ def test_zoom_is_from_committed_share_only_and_cannot_replace_the_full_reference
             return ToolOutput(success=True, data={"content": "ok"})
 
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
-        args = realtime.parse_args(
-            [
-                "--task",
-                "核对标题",
-                "--app",
-                "Editor",
-                "--window",
-                "Draft",
-                "--mode",
-                "execute",
-            ]
-        )
+        args = realtime.parse_args(["--task", "核对标题", "--app", "Editor", "--window", "Draft", "--mode", "execute"])
         metrics = realtime.RealtimeMetrics()
         async with asyncio.timeout(8):
             job = asyncio.create_task(realtime.run_turn(args, metrics))

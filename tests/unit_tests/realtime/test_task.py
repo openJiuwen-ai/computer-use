@@ -5,11 +5,11 @@
 import asyncio
 from base64 import b64encode
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
+from desktop_fixture import desktop_call
+from peer import stream_fixture
 
-from computer_use_agent.cli import realtime_ui
 from computer_use_agent.realtime import FunctionCall
 from computer_use_agent.realtime.dashscope_realtime import SILENT_CHUNK
 
@@ -30,26 +30,15 @@ def result(text, *, read=True, success=True, **progress):
     return SimpleNamespace(success=success, data=data, error=None)
 
 
-def simulate(monkeypatch, replies, outputs, *, voice=False):
+def simulate(monkeypatch, replies, outputs, *, voice=False, **settings):
     pytest.importorskip("openjiuwen")
-    from test_incremental import Peer
-
     from computer_use_agent import ComputerUseToolkit
 
-    peer = Peer(monkeypatch)
-    send = peer.send
+    peer, bridge, emit, events = stream_fixture(monkeypatch, **settings)
     responses = iter(replies)
-    session = SimpleNamespace(call=AsyncMock(side_effect=outputs), events=[])
+    call = desktop_call(*outputs)
 
-    async def call(self, name, inputs, *, before_dispatch):
-        assert before_dispatch()
-        return await session.call(name, inputs)
-
-    async def respond(data):
-        await send(data)
-        if peer.requests.empty():
-            return
-        peer.requests.get_nowait()
+    def respond():
         reply = next(responses)
         if isinstance(reply, str):
             peer.reply("response.text.delta", delta=reply)
@@ -58,30 +47,22 @@ def simulate(monkeypatch, replies, outputs, *, voice=False):
             peer.complete(*[(item.name, item.call_id, item.arguments) for item in reply])
 
     async def run():
-        bridge = realtime_ui.Stream(session.events.append)
-        await bridge.receive(
-            {
-                "action": "start",
-                "id": "test",
-                "kind": "voice" if voice else "text",
-                "execute": True,
-                "text": "" if voice else "打开应用并预订会议",
-            }
-        )
-        if voice:
-            await bridge.receive({"action": "audio", "id": "test", "pcm": "YWI="})
-            await bridge.receive({"action": "finish", "id": "test"})
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(15):
+            await emit(
+                "start", kind="voice" if voice else "text", execute=True, text="" if voice else "打开应用并预订会议"
+            )
+            if voice:
+                await emit("audio", pcm="YWI=")
+                await emit("finish")
             await bridge.job
 
     monkeypatch.setattr(ComputerUseToolkit, "call", call)
-    monkeypatch.setattr(peer, "send", respond)
+    peer.on_request = respond
     asyncio.run(run())
     assert peer.closed and peer.connect.await_count == 1
-    session.sent = peer.outputs()
-    session.outgoing = peer.outgoing
-    session.checks = [event for event in session.events if event["type"] == "checking"]
-    return session, session.events[-1]
+    session = SimpleNamespace(call=call, events=events, sent=peer.outputs(), outgoing=peer.outgoing)
+    session.checks = [event for event in events if event["type"] == "checking"]
+    return session, events[-1]
 
 
 @pytest.mark.parametrize("voice", [True, False])
@@ -256,21 +237,51 @@ def test_cannot_truncate_the_negative_from_observed_state(monkeypatch):
 
 
 def test_task_budget_is_not_reset_by_a_correction(monkeypatch):
-    options = realtime_ui.options
-
-    def one_call(request, *, profile):
-        args = options(request, profile=profile)
-        args.max_calls = 1
-        return args
-
-    monkeypatch.setattr(realtime_ui, "options", one_call)
     session, final = simulate(
-        monkeypatch, [(desktop("a", "inspect()"),), "继续", (desktop("b", "write()"),)], [result("原稿")]
+        monkeypatch, [(desktop("a", "inspect()"),), "继续", (desktop("b", "write()"),)], [result("原稿")], max_calls=1
     )
     assert session.call.await_count == 1 and final["outcome"] == "unverified"
     assert final["corrections"] == 1
     _, checked = simulate(
-        monkeypatch, [(desktop("a", "inspect()"),), (finish("completed", "已查到原稿", "原稿"),)], [result("原稿")]
+        monkeypatch,
+        [(desktop("a", "inspect()"),), (finish("completed", "已查到原稿", "原稿"),)],
+        [result("原稿")],
+        max_calls=1,
     )
     assert checked["outcome"] == "completed" and checked["calls"] == 1
     assert "原稿" in checked["text"]
+
+
+def test_unbounded_budget_also_accepts_a_single_batch_over_forty(monkeypatch):
+    calls = tuple(desktop(str(i), f"read({i})") for i in range(42))
+    replies = [calls, (finish("completed", "核对完成", "末条已读"),)]
+    session, final = simulate(monkeypatch, replies, [result("末条已读") for _ in calls])
+    assert session.call.await_count == final["calls"] == len(calls)
+    assert list(session.sent) == [*(call.call_id for call in calls), "final"]
+    assert final["outcome"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "limit, requested, expected", [(None, 42, "completed"), (2, 2, "completed"), (2, 3, "unverified")]
+)
+def test_limit_counts_real_dispatches_across_decisions(monkeypatch, limit, requested, expected):
+    replies = [(desktop(str(i), f"read({i})"),) for i in range(requested)]
+    replies.append((finish("completed", "完成", "核对通过"),))
+    settings = {} if limit is None else {"max_calls": limit}
+    session, final = simulate(monkeypatch, replies, [result("核对通过") for _ in range(requested)], **settings)
+    assert final["calls"] == session.call.await_count == min(requested, limit or requested)
+    assert final["outcome"] == expected
+
+
+def test_one_refused_call_does_not_consume_the_only_dispatch(monkeypatch):
+    refused = result("未派发", read=False, success=False)
+    refused.data["script_dispatched"] = False
+    session, final = simulate(
+        monkeypatch,
+        [(desktop("stale", "stale()"),), (desktop("read", "read()"),), (finish("completed", "完成", "核对通过"),)],
+        [refused, result("核对通过")],
+        max_calls=1,
+    )
+    assert session.sent["stale"]["dispatched"] is False
+    assert session.call.await_args.args[1]["code"] == "read()"
+    assert final["calls"] == 1 and final["outcome"] == "completed"
