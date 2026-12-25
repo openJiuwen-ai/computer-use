@@ -327,6 +327,8 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
                     ready, reason = await _switch(key, active, open_model, write)
                 if ready:
                     previous = stack
+                    if fresh and getattr(active, "identities", None):
+                        ready[0].identities = active.identities.copy()
                     active, generation, stack = ready
                     await previous.aclose()
                     selected, mode, configured = key, modes[key], True

@@ -13,18 +13,19 @@ from contextlib import AsyncExitStack, contextmanager, redirect_stderr, redirect
 from pathlib import Path
 from time import monotonic
 
+from computer_use.frames.output import render_image
 from computer_use_native_tools.console import report
 
 from computer_use_agent.cli.realtime_config import ADAPTERS, ProfileError, load_profile
+from computer_use_agent.live.follow import FollowingVision
+from computer_use_agent.live.vision import MODEL_IMAGE, ActionVision, FrameSampler, WindowSource
 from computer_use_agent.prompt import compact_desktop_prompt
 from computer_use_agent.realtime.detail import INSPECT
 from computer_use_agent.realtime.diagnostics import ServiceError, failure_record, transport_status
 from computer_use_agent.realtime.executor import UserStopped
-from computer_use_agent.realtime.follow import FollowingVision
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.runtime import RULES, UPDATE, RealtimeRuntime
 from computer_use_agent.realtime.session import ToolSpec
-from computer_use_agent.realtime.vision import ActionVision, FrameSampler, WindowSource, encode_jpeg
 
 
 def desktop_instructions(args):
@@ -227,7 +228,7 @@ async def run_turn(
         close = getattr(audio_chunks, "aclose", None)
         if close is not None:
             stack.push_async_callback(close)
-        image = encode_jpeg(args.image.read_bytes()) if args.image else None
+        image = render_image(args.image.read_bytes(), MODEL_IMAGE).data if args.image else None
         vision = turn = None
         tools = ()
         check_target = None
@@ -249,11 +250,15 @@ async def run_turn(
                 front_pid=getattr(args, "front_pid", None),
                 front_failure=getattr(args, "front_failure", ""),
             )
+            stack.push_async_callback(vision.close)
             await vision.pin(capture_initial=args.task is not None)
         elif args.app is not None:
             metrics.vision_mode = "pinned"
             metrics.vision_status("waiting", args.app)
-            source = WindowSource(computer, args.app, args.window)
+            source = WindowSource(
+                computer, args.app, args.window, native_identity=getattr(args, "selected_identity", None)
+            )
+            stack.push_async_callback(source.close)
             vision = ActionVision(FrameSampler(source, args.fps))
 
             async def check_target():

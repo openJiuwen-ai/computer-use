@@ -129,6 +129,7 @@ class Connection:
         self._child = self._pending = self._hello = self._handshake = self._retiring = None
         self._buffer: bytearray = bytearray()
         self._requesting = self._waiting_for_exit = False
+        self._active_method = self._request_done = None
         self._next_id, self._generation = 1, 0
         self._diagnostic = ""
         self._traces, self._readers = {}, set()
@@ -152,6 +153,12 @@ class Connection:
     @property
     def capabilities(self):
         return frozenset(self._hello["capabilities"]) if self._hello is not None else frozenset()
+
+    @property
+    def driver_pid(self):
+        """The authenticated Launch Services peer or the directly started process."""
+        child = self._child
+        return child.pid if child is not None else None
 
     @property
     def session_identity(self):
@@ -450,18 +457,47 @@ class Connection:
                 RuntimeError(f"driver exited ({code})" + (": " + trim(self._diagnostic) if self._diagnostic else ""))
             )
 
+    @property
+    def request_in_flight(self):
+        return self._requesting
+
+    async def _wait_frame_boundary(self, method, budget):
+        """Serialize frame maintenance with native calls inside the caller's original budget."""
+        session = self.session_identity
+        deadline = _now() + (30000 if budget is None else budget)
+        while self._requesting:
+            # Preserve rejection of overlapping ordinary requests, as well as
+            # the exclusive picker setup before any session can be used.
+            if self._active_method is None or "frameStream" not in (method, self._active_method):
+                raise local_failure("another system call is in progress")
+            if self._request_done is None:
+                self._request_done = asyncio.get_running_loop().create_future()
+            try:
+                async with asyncio.timeout_at(deadline / 1000):
+                    await asyncio.shield(self._request_done)
+            except TimeoutError:
+                raise local_failure("frame request wait timed out before dispatch", "timeout") from None
+            if self.session_identity != session:
+                raise local_failure("native session changed before dispatch", "stale_target")
+        return max(1, math.ceil(deadline - _now()))
+
     async def request(self, method, params, options=None, *, decode_response=None):
+        budget = options.get("timeoutMs") if options is not None else None
         if self._requesting:
-            raise local_failure("another system call is in progress")
+            budget = await self._wait_frame_boundary(method, budget)
         self._requesting = True
+        self._active_method = method
         try:
             return await self._request(
-                method, params, options.get("timeoutMs") if options is not None else None,
-                decode_response=decode_response,
+                method, params, budget, decode_response=decode_response,
                 on_cancelled_reply=options.get("onCancelledReply") if options is not None else None,
             )
         finally:
             self._requesting = False
+            self._active_method = None
+            if self._request_done is not None:
+                self._request_done.set_result(None)
+                self._request_done = None
 
     async def connect(self, timeout_ms=30000):
         "Negotiate a session without sending a UI command or inventing a binding."
@@ -737,7 +773,9 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        if method == "frameStream" and "nativeFrameStreamV1" not in self._hello["capabilities"]:
+        if method == "frameStream" and not {"nativeFrameStreamV1", "nativeFrameStreamV2"}.intersection(
+            self._hello["capabilities"]
+        ):
             raise local_failure(
                 "backend does not provide nativeFrameStreamV1",
                 "unsupported_operation",
@@ -859,6 +897,9 @@ class Connection:
         diagnostic_params = params
         if method in ("observeOpenPanel", "cancelOpenPanel"):
             diagnostic_params = {"ticket": "redacted"}
+        if method == "frameStream":
+            # No window captions, shared memory names or subscription credentials.
+            diagnostic_params = {k: params[k] for k in ("action", "kind", "fps", "format") if k in params}
         if method == "begin" and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste"):
             # Diagnostic sinks need the intent kind, never the input text
             # or chord, including legacy and explicitly global operations.
@@ -1093,6 +1134,9 @@ class Connection:
 
                 if isinstance(result, DecodedDriverObservation):
                     summary = result.wire.raw
+                if pending["method"] == "frameStream" and result is not None:
+                    fields = ("kind", "width", "height", "fps", "stopped", "cached", "servicePID", "confirmed")
+                    summary = {key: result[key] for key in fields if key in result}
                 if desktop_capture and result is not None:
                     summary = {
                         **result,

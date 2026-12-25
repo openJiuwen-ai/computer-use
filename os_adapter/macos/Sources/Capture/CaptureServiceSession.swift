@@ -7,6 +7,7 @@ import AppKit
 /// preview subscriptions, outstanding image transaction and immutable catalogue.
 @MainActor final class CaptureServiceSession {
     private let sharing: WindowSharing
+    private let frames: FrameStreamHost
     private let preview: PreviewCaptureService
     private let paste: PasteCaptureService
     private var catalogue: (key: String, owner: NativeProcessIdentity, windows: [SCWindow])?
@@ -15,10 +16,12 @@ import AppKit
     init(sendEvent: @escaping ([String: Any]) -> Void) {
         let sharing = WindowSharing()
         self.sharing = sharing
+        frames = FrameStreamHost(sharing: sharing)
         preview = PreviewCaptureService(sharing: sharing)
         paste = PasteCaptureService(sharing: sharing, sendEvent: sendEvent)
         sharing.onWindowStream = { id, started in sendEvent(["kind": "sharing.window", "id": id, "started": started]) }
-        sharing.onUserStop = { [weak preview] in
+        sharing.onUserStop = { [weak preview, weak frames] in
+            frames?.revoke()
             preview?.stop(clearing: true)
             sendEvent(["kind": "sharing.userStopped"])
         }
@@ -28,6 +31,7 @@ import AppKit
         if method == "session.close" {
             // Focus teardown needs only the retirement of this peer's exact window streams.
             // All other media is drained on EOF, including when this acknowledgement is lost.
+            await frames.stop()
             await sharing.stop()
             guard sharing.windowCleanupConfirmed else {
                 throw DriverError("capture stream cleanup remains unconfirmed", code: .desktopUnavailable)
@@ -35,6 +39,7 @@ import AppKit
             return [:]
         }
         guard shutdown == nil else { throw CancellationError() }
+        if method == "frame.stream" { return try await frames.run(params) }
         if method == "window.commit" || method == "window.abort" {
             try await sharing.finishRemoteCapture(try string(params["claim"], label: "claim"), commit: method == "window.commit")
             return [:]
@@ -67,13 +72,13 @@ import AppKit
             self.catalogue = nil
             return try await sharing.stageRemoteCapture(params["claim"] as? String) {
                 let pixels = try await WindowCapture.readPixels(window, mapping: mapping, sharing: self.sharing)
-                guard pixels.width == mapping.width, pixels.height == mapping.height else {
+                guard pixels.image.width == mapping.width, pixels.image.height == mapping.height else {
                     throw DriverError("unexpected window screenshot dimensions")
                 }
-                try WindowCapture.requireVisiblePixels(pixels)
+                try WindowCapture.requireVisiblePixels(pixels.image)
                 let metric = RequestDiagnostics.metrics?.start(.capturePNGEncoding)
                 defer { metric?.end() }
-                return ["png": try CapturedImage.encodePNG(pixels)]
+                return ["png": try pixels.encodePNG()]
             }
         case "desktop.pixels":
             guard let maximum = params["maxDimension"] as? Int, let displays = params["displays"] as? [[String: Any]] else {
@@ -93,6 +98,7 @@ import AppKit
         if let shutdown { return await shutdown.value }
         catalogue = nil
         let task = Task { @MainActor in
+            await frames.stop()
             await sharing.stop()
             let previewEnded = await preview.close()
             let pasteEnded = await paste.close()

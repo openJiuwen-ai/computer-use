@@ -185,7 +185,7 @@ class SessionController:
             try:
                 from computer_use.client.watch import ensure_observation_frames, frame_controller
 
-                with frame_controller(self):
+                with frame_controller(self, request):
                     control = Control(
                         remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id
                     )
@@ -249,6 +249,9 @@ class SessionController:
         return self.bindings.scope(owner)
 
     def invalidate(self) -> None:
+        from computer_use.client.watch import invalidate_watches
+
+        invalidate_watches(self)
         self.desktop.reset()
         if hasattr(self, "interfaces"):
             self.interfaces.windows.clear_lookup_caches()

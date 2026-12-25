@@ -8,11 +8,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import sqrt
 
+from ..live.vision import Frame
 from ..outcome import execution_facts
 from .detail import INSPECT, detail_image
 from .executor import ToolReply
 from .session import FunctionCall, RealtimeSession, Response, ToolSpec, read_response
-from .vision import Frame
 
 UPDATE = ToolSpec(
     "update_intent",
@@ -136,6 +136,9 @@ class RealtimeRuntime:
         except ExceptionGroup as errors:
             # Expose transport failures through the redacted CLI/UI boundary.
             raise errors.exceptions[0] from None
+        finally:
+            if self.vision:
+                self.vision.discard()
 
     async def _input(self, audio, image):
         if audio is not None:
@@ -269,6 +272,8 @@ class RealtimeRuntime:
             # Only synthetic padding and intermediate images are buffered.
             # A dispatched tool already has a fresh final capture scheduled.
             await self.session.clear_media()
+            if self.vision:
+                self.vision.discard(self.vision.reference)
             self._frame_pending = False
             if self.vision and key not in self.dispatched:
                 restore = self.vision.reference
@@ -289,6 +294,8 @@ class RealtimeRuntime:
         source = frame.origin if frame is not None else "static"
 
         def sent():
+            if frame is not None and detail is None:
+                self.vision.sent(frame)
             self.metrics.frame_sent(captured, source="detail" if detail is not None else source)
             if final:
                 self.metrics.tool_image_frames += 1
@@ -297,7 +304,12 @@ class RealtimeRuntime:
             elif source != "static":
                 self.metrics.mark("frame", frame=self.metrics.frames)
 
-        await self.session.stream_frame(jpeg, on_sent=sent)
+        try:
+            await self.session.stream_frame(jpeg, on_sent=sent)
+        except (Exception, asyncio.CancelledError):
+            if frame is not None and detail is None:
+                self.vision.discard(frame)
+            raise
         self._frame_pending = True
         if frame is None or detail is not None:
             return
@@ -337,6 +349,8 @@ class RealtimeRuntime:
             elif kind == "abort":
                 self.speaking = False
                 await self.session.clear_media()
+                if self.vision:
+                    self.vision.discard(self.vision.reference)
                 self._pcm_pending = self._frame_pending = False
                 await self._flush_receipts()
                 # Clearing the utterance also discards its buffered images.
@@ -361,6 +375,7 @@ class RealtimeRuntime:
                     # uploaded during an action may still be in the input buffer.
                     prior = self._committed_frame
                     if prior is not None and self.vision.reference is prior and frame.same_image(prior):
+                        self.vision.sent(prior)
                         continue
                 await self._stream_frame(frame.jpeg, frame=frame, final=kind == "final_frame")
             elif kind == "image":

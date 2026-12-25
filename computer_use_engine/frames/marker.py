@@ -5,8 +5,6 @@
 from dataclasses import dataclass
 from io import BytesIO
 
-from .types import Frame, Pointer
-
 
 @dataclass(frozen=True)
 class RenderedReference:
@@ -20,13 +18,13 @@ class ReferenceMarker:
     def __init__(self):
         self._last = (None, None)
 
-    def render(self, frame: Frame, point: Pointer, limit: int) -> bytes | None:
+    def render(self, frame, point, limit: int) -> bytes | None:
         rendered = self.annotate(frame, point, limit)
         return rendered.png if rendered else None
 
-    def annotate(self, frame: Frame, point: Pointer, limit: int) -> RenderedReference | None:
+    def annotate(self, frame, point, limit: int) -> RenderedReference | None:
         """Keep image bytes and their caption metadata together across cache hits."""
-        key = (frame.scope, frame.digest, point.x, point.y)
+        key = (frame.scope, frame.content_version, point.x, point.y)
         previous, rendered = self._last
         if previous != key:
             rendered = _annotate(frame.data, point, limit)
@@ -58,7 +56,7 @@ def mark_reference(data, point, limit):
     return rendered.png if rendered else None
 
 
-def _annotate(data: bytes, point: Pointer, limit: int) -> RenderedReference | None:
+def _annotate(data: bytes, point, limit: int) -> RenderedReference | None:
     from PIL import Image, ImageDraw
 
     try:

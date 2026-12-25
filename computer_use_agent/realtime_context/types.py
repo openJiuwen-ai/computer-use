@@ -4,10 +4,12 @@
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from hashlib import sha256
 from time import monotonic_ns
 from typing import ClassVar, Literal
 from uuid import uuid4
+
+from computer_use.frames.output import image_version
+from computer_use.protocol.primitives import is_exact_type
 
 
 def now_ms() -> int:
@@ -61,7 +63,7 @@ class Event:
     kind: ClassVar[str]
 
     def __post_init__(self):
-        if type(self.at_ms) is not int or self.at_ms < 0 or not self.event_id:
+        if not is_exact_type(self.at_ms, int) or self.at_ms < 0 or not self.event_id:
             raise ValueError("Expected a nonnegative timestamp and an event id")
 
 
@@ -80,9 +82,16 @@ class Frame(Event):
         if not self.data or not isinstance(self.data, bytes):
             raise TypeError("Provide immutable image bytes")
 
+    @classmethod
+    def from_rendered(cls, scope, frame_id, image):
+        """Carry the SDK version through a transient projection without rehashing the image."""
+        frame = cls(scope, now_ms(), frame_id, image.jpeg, "image/jpeg")
+        object.__setattr__(frame, "content_version", image.content_version)
+        return frame
+
     @cached_property
-    def digest(self):
-        return sha256(self.data).hexdigest()
+    def content_version(self):
+        return image_version(self.data)
 
 
 @dataclass(frozen=True)

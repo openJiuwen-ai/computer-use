@@ -11,7 +11,7 @@ from computer_use.identity import FrozenRecord
 from computer_use.session.window_catalogue import retain_window_identity
 from PIL import Image
 
-from computer_use_agent.realtime.follow import FollowingVision
+from computer_use_agent.live.follow import FollowingVision
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 
 
@@ -153,5 +153,187 @@ def test_verified_worker_identity_disambiguates_duplicate_titles_and_detects_rep
         vision.follow({"observedWindow": {k: v for k, v in target.items() if k != "nativeIdentity"}})
         assert (await vision.capture()).binding == (0, 3)
         assert desktop.reads == [3, 3, 3]
+
+    asyncio.run(run())
+
+
+def test_stream_pins_without_opening_and_checks_freshness_without_polling_read():
+    from computer_use_agent.live.vision import FrameSampler, WindowSource
+
+    class Stream:
+        closed = False
+
+        def checkpoint(self):
+            return "post-action"
+
+        def latest(self, *, timeout, confirmed_after=None):
+            assert timeout > 0
+            calls.append(confirmed_after)
+            return SimpleNamespace(
+                pid=15,
+                window_id=72,
+                frame_id="stream:1",
+                captured_at=1000000000.0,
+                confirmed_monotonic=12.5,
+                width=8,
+                height=8,
+                render=lambda spec: SimpleNamespace(
+                    data=b"preview", size=(8, 8), source_size=(8, 8), content_version="stream:1"
+                ),
+            )
+
+        def close(self):
+            self.closed = True
+
+    async def run():
+        desktop = Desktop()
+        stream = Stream()
+        desktop.watch = lambda **kwargs: calls.append(kwargs) or stream
+        source = WindowSource(desktop, "Editor", "Draft")
+        sampler = FrameSampler(source, 2)
+        await source.pin()
+        assert not calls and not desktop.reads
+        first = await sampler.sample(force=True)
+        assert first.jpeg == b"preview" and first.captured_at == 12.5
+        assert await sampler.sample(final=True) is None
+        await source.close()
+        assert not desktop.reads and stream.closed
+        assert calls == [{"window": 3, "fps": 5, "require_exact": True}, None, "post-action"]
+
+    calls = []
+    asyncio.run(run())
+
+
+def test_no_fallback_to_read_if_sharing_was_revoked():
+    from computer_use_agent.live.vision import WindowSource
+
+    desktop = Desktop()
+
+    def denied(**kwargs):
+        raise PermissionError("sharing stopped")
+
+    desktop.watch = denied
+    with pytest.raises(PermissionError):
+        asyncio.run(WindowSource(desktop, "Editor", "Draft").capture())
+    assert not desktop.reads
+
+
+def test_late_delivery_callback_cannot_advance_the_new_targets_cursor():
+    async def run():
+        desktop = Desktop()
+        vision = _initial(desktop)
+        first = await vision.sampler.sample(force=True)
+        vision.follow({"observedWindow": None})
+        vision.sent(first)
+        assert vision.sampler.cursor.delivered is None
+        assert vision.sampler.cursor.staged is None
+        await vision.close()
+
+    asyncio.run(run())
+
+
+def test_same_title_replacement_is_rejected_before_a_timeout_fallback():
+    from computer_use.diagnostics import local_failure
+
+    from computer_use_agent.live.vision import WindowSource
+
+    async def run():
+        desktop = Desktop()
+
+        def watch(**kwargs):
+            desktop.windows = [_window(number=98)]
+            raise local_failure("no pixels", "observation_unavailable")
+
+        desktop.watch = watch
+        source = WindowSource(desktop, "Editor", "Draft", native_identity=(15, 72))
+        with pytest.raises(RuntimeError, match="replaced"):
+            await source.capture()
+        assert desktop.reads == []
+
+    asyncio.run(run())
+
+
+def test_dispatch_guard_checks_geometry_without_encoding_a_model_image():
+    from unittest.mock import Mock
+
+    from computer_use_agent.live.vision import WindowSource
+
+    async def run():
+        desktop = Desktop()
+        pixels = Mock(pid=15, window_id=72, width=8, height=8, captured_at=12.5)
+        pixels.render.return_value = SimpleNamespace(
+            data=b"preview", size=(8, 8), source_size=(8, 8), content_version="stream:1"
+        )
+        stream = Mock()
+        stream.latest.return_value = pixels
+        desktop.watch = Mock(return_value=stream)
+        source = WindowSource(desktop, "Editor", "Draft")
+        reference = await source.capture()
+        await source.check_target(reference)
+        pixels.render.assert_called_once()
+        pixels.width = 9
+        with pytest.raises(RuntimeError, match="size"):
+            await source.check_target(reference)
+        await source.close()
+        stream.close.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_stream_timeout_uses_the_source_screenshot_without_presentation_margins():
+    from computer_use.diagnostics import local_failure
+
+    from computer_use_agent.live.vision import WindowSource
+
+    async def run():
+        desktop = Desktop()
+        read = desktop.read
+
+        def timeout(**kwargs):
+            raise local_failure("frame not ready", "observation_unavailable")
+
+        def fallback(**kwargs):
+            pixels = read(**kwargs).screenshot
+            return SimpleNamespace(source_screenshot=pixels, screenshot=b"scaled presentation with rulers")
+
+        desktop.watch = timeout
+        desktop.read = fallback
+        source = WindowSource(desktop, "Editor", "Draft", native_identity=(15, 72))
+        frame = await source.capture(final=True)
+        assert frame.source_size == (20, 12)
+        assert desktop.reads == [3]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream_first", [True, False])
+def test_retina_and_fallback_compare_window_geometry_instead_of_pixel_grids(stream_first):
+    from unittest.mock import Mock
+
+    from computer_use.diagnostics import local_failure
+    from computer_use.frames import Frame
+
+    from computer_use_agent.live.vision import WindowSource
+
+    def frame(width):
+        return Frame(
+            "ring:1", 1, 1, True, "window", 72, 15, width, 24, (0, 0), (2, 2), (),
+            b"\0\0\xff\xff" * width * 24,
+        )
+
+    async def run():
+        desktop = Desktop()
+        stream = Mock()
+        slow = local_failure("late", "observation_unavailable")
+        pair = (frame(40), slow) if stream_first else (slow, frame(40))
+        stream.latest.side_effect = [*pair, frame(42)]
+        desktop.watch = Mock(return_value=stream)
+        source = WindowSource(desktop, "Editor", "Draft")
+        reference = await source.capture()
+        assert reference.source_size == ((40, 24) if stream_first else (20, 12))
+        await source.check_target(reference)
+        with pytest.raises(RuntimeError, match="size"):
+            await source.check_target(reference)
+        await source.close()
 
     asyncio.run(run())

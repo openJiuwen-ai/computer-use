@@ -2,7 +2,8 @@
 
 """Opt-in, window-scoped multimodal context. Does not import the agent runtime."""
 
-from .marker import ReferenceMarker
+from computer_use.frames.marker import ReferenceMarker
+
 from .selection import Image, Snapshot
 from .session import Session, open_session
 from .types import (

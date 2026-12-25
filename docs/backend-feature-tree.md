@@ -47,7 +47,7 @@ CUA 共 **6 大类、16 项能力**。先查[能力总表](#能力总表)了解�
     </tr>
     <tr>
       <td>OBS-02 截图与坐标映射</td>
-      <td>✓ 支持窗口、应用及桌面取像，并将图片位置映射到操作目标。</td>
+      <td>✓ 支持窗口、应用及桌面取像，按授权范围复用窗口帧流，并将图片位置映射到操作目标。</td>
       <td>✓ 支持窗口与桌面取像及坐标映射；隐藏、最小化等状态存在限制。</td>
       <td>✓ X11 支持窗口与桌面取像及坐标映射；Wayland 无通用取像实现。</td>
     </tr>
@@ -147,6 +147,9 @@ CUA
 │  │  └─ 读取菜单 → App.read(view="tree", menu_path=[...])
 │  ├─ OBS-02 截图与坐标映射（Screenshot / Capture）
 │  │  ├─ 获取应用、窗口或桌面图像 → App.read(view="image"或"both", window=...) / Computer.read()
+│  │  ├─ 订阅最新帧及变化区域 → App.watch() / Computer.watch() / FrameStream.wait_changed()
+│  │  ├─ 核对操作后画面 → FrameStream.checkpoint() / latest(confirmed_after=...)〔支持原生确认的 macOS 驱动〕
+│  │  ├─ 按输出限制生成 JPEG 或 PNG → Frame.render(ImageSpec(...)) / RenderedImage.source_point()
 │  │  ├─ 让用户确认共享指定窗口 → prepare_window_sharing(...)〔macOS 15.2+〕
 │  │  ├─ 按截图标尺选点 → App.point(...) / Computer.point(...) → Target
 │  │  └─ 放大 3 倍核对落点、按原图坐标修正 → Target.preview() / Target.at((x, y))
@@ -209,6 +212,8 @@ CUA
 
 - **OBS-01 无障碍树查询与处理**　从无障碍树查找“文件”菜单，用 `menu_path=["文件"]` 读取子菜单。遇到同名控件时，按层级、角色或标识符区分。长文本可用 `read_text()` 返回的游标接着读。
 - **OBS-02 截图与坐标映射**　拖图表前，用 `p = app.point((x, y))` 标记位置。`p.preview()` 把原图局部放大 3 倍。读出标尺上的新坐标后，用 `p = p.at((x, y))` 修正。预览沿用原图，点击前也不会每次都重新截图。界面布局变化后要重新截图选点。
+  - macOS 同一授权边界内，多个进程可以订阅同一窗口实例的兼容帧流。订阅者独立读取、独立退出。静止画面可直接复用同帧同规格的编码结果。应用合成预览不能替代单窗截图。
+  - `app.read(view="image")` 和 `app.read(view="both")` 在取图时优先使用满足窗口身份、几何和时间要求的帧，否则回退到原窗口的截图路径。无现成帧流时，频繁读图才尝试自动订阅，空闲后释放。Windows 和 Linux 的连续采集能力以各自驱动为准。
 - **OBS-03 OCR 与视觉引用**　如果无障碍树里找不到“导出”，可用 `app.read(view="both", visual="always")` 请求 OCR。识别出文字和位置后，用这张图返回的编号 `n` 调用 `app.element(VisualRef(n)).click()`。换图后要重新选编号。
 
 ### 输入操作

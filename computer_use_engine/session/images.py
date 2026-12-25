@@ -118,6 +118,19 @@ def image_metadata(png):
     return _source_metadata(_source(png))
 
 
+def single_window_size(png):
+    """Native extent of a registered single-window image, independent of its pixel density."""
+    from computer_use.session.interface_images import frame
+
+    known = _source(png)
+    reference = known["source"].get("coordinateImage") if known else None
+    canvas = reference() if reference else None
+    if canvas is None or len(canvas.pieces) != 1:
+        return None
+    _, _, width, height = frame(canvas.pieces[0].image)
+    return round(width, 5), round(height, 5)
+
+
 def register_image_delivery(png, callback):
     """Attach accounting to the existing exact-image delivery acknowledgement."""
     known = _source(png)

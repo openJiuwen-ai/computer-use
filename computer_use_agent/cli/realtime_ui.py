@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections import Counter
 from contextlib import suppress
+from uuid import uuid4
 
 from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
 from ..realtime.diagnostics import ServiceError, transport_status
@@ -14,18 +15,46 @@ from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
 
 
-def catalogue(app):
+def catalogue(app, identities, keep=None):
     from computer_use import Computer
     from computer_use.session.results import display_read_results
+    from computer_use.session.window_catalogue import native_window_identity
+
+    # Bound the table to the new list and the user's previous selection.
+    # Browsing and dismissing another list must never retarget that selection.
+    previous = identities.get(keep) if isinstance(keep, str) else None
+    identities.clear()
+    if previous:
+        identities[keep] = previous
 
     with display_read_results(lambda _: None), Computer(allow_global_input=False) as computer:
         if not app:
-            return sorted({a.display_name for a in computer.list_apps() if a.is_running and a.display_name})
+            apps = {a.display_name for a in computer.list_apps() if a.is_running and a.display_name}
+            return sorted(apps), {}
         result = computer.list_windows(app_name=app)
         if result.stop_reasons:
             raise RuntimeError("Incomplete window catalogue")
         counts = Counter(w.title for w in result.windows)
-        return [name for name, n in counts.items() if name and name.strip() and n == 1]
+        keys = {}
+        for window in result.windows:
+            title = window.title
+            if not title or not title.strip() or counts[title] != 1:
+                continue
+            identity = native_window_identity(window)
+            if identity:
+                key = uuid4().hex
+                keys[title] = key
+                identities[key] = app, title, identity
+        return list(keys), keys
+
+
+def selection(event, identities):
+    """Resolve only a choice issued to this panel, independent of later titles."""
+    key = event.get("windowKey")
+    target = identities.get(key) if isinstance(key, str) else None
+    if target and target[:2] == (event.get("app"), event.get("window")):
+        return target[2]
+    return None
 
 
 def options(request, *, profile=None):
@@ -137,6 +166,7 @@ class Stream:
         self.config_error = ""
         self.job = None
         self.token = None
+        self.identities = {}
         self._voice = None
         self.metrics = None
         self.speech = None
@@ -185,6 +215,10 @@ class Stream:
         try:
             args = options(request, profile=self.profile)
             args.speech = self.speech
+            if args.app:
+                args.selected_identity = selection(request, self.identities)
+                if not args.selected_identity:
+                    raise ValueError("Select the original window again")
             final = await realtime.run_turn(
                 args,
                 self.metrics,
@@ -237,11 +271,11 @@ class Stream:
         elif action == "list" and not self.busy:
             app = event.get("app", "")
             try:
-                items = await asyncio.to_thread(catalogue, app)
+                items, keys = await asyncio.to_thread(catalogue, app, self.identities, event.get("windowKey"))
             except Exception:  # noqa: BLE001 - avoid exposing local window names in errors
                 self.send({"type": "list", "app": app, "items": [], "text": "读取失败，请检查桌面驱动和辅助功能权限。"})
             else:
-                self.send({"type": "list", "app": app, "items": items})
+                self.send({"type": "list", "app": app, "items": items, "windowKeys": keys})
         elif self.busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()

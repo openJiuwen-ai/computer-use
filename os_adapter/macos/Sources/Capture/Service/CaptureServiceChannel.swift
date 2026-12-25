@@ -13,6 +13,27 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
     static let shared = CaptureServiceChannel()
     /// Only the standalone, parent-authorized execution driver delegates capture.
     static var isAvailable = false
+    // Also used by bundled clients. Only media covered by a window or frame
+    // authorization is shared; picker grants never leave the presenter.
+    static var framesAvailable = false
+    private var endpoint: CaptureEndpoint?
+
+    /// A bundled driver's ordinary one-shot read should not start a service.
+    /// It can join one which already owns a stream in the same authority.
+    func hasWindowService() -> Bool {
+        if Self.isAvailable { return true }
+        guard Self.framesAvailable, !closing else { return false }
+        if current != nil { return true }
+        do {
+            if endpoint == nil { endpoint = try CaptureEndpoint() }
+            guard let endpoint, let fd = try endpoint.connect() else { return false }
+            _ = try opened(fd)
+            return true
+        } catch {
+            return false
+        }
+    }
+
 
     private struct Waiter {
         let result: CheckedContinuation<[String: Any], Error>

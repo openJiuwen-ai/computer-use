@@ -1,14 +1,18 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Public latest-frame view over one running capture ring."""
+"""Synchronous subscription over a shared, latest-only capture ring."""
 
 from __future__ import annotations
 
+import math
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from threading import RLock
 
 from computer_use.diagnostics import local_failure
+
+from .layout import FLAG_ENDED, FLAG_GEOMETRY
 
 
 @dataclass(frozen=True)
@@ -28,67 +32,183 @@ class Frame:
     scale: tuple[float, float]
     dirty: tuple[tuple[int, int, int, int], ...]
     pixels: bytes
+    confirmed_monotonic: float | None = None
+    _renderer: Callable | None = field(default=None, repr=False, compare=False)
+    _content_key: object | None = field(default=None, repr=False, compare=False)
 
     def screen_point(self, x, y):
         """Map a frame pixel to the screen point used by desktop clicks."""
         return (self.origin[0] + x / self.scale[0], self.origin[1] + y / self.scale[1])
 
+    def rendering_context(self) -> tuple[object, Callable | None]:
+        """Return the content owner and optional encoder used by the SDK output cache."""
+        return self._content_key or self, self._renderer
+
+    def render(self, spec):
+        """Render these exact pixels using a generic image specification."""
+        from .output import render_frame
+
+        return render_frame(self, spec)
+
 
 class FrameStream:
-    def __init__(self, ring, stop):
+    """Each subscription has its own cursor, including when sharing a producer."""
+
+    def __init__(self, ring, stop, *, renderer=None, validate=None, renew=None, confirm=None, monotonic=True):
         self._ring = ring
         self._stop = stop
+        self._renderer = renderer
+        self._validate = validate
+        self._renew = renew
+        self._confirm = confirm
+        self._monotonic = monotonic
+        self._lock = RLock()
         self._closed = False
+        self._invalid = False
         self._seen = 0
 
-    def latest(self, timeout=1.0):
-        """Return the newest frame. A slow caller skips frames it did not read."""
+    @property
+    def ring_name(self):
+        self._check()
+        return self._ring.name
+
+    def checkpoint(self):
+        """Mark the instant after an action in the native monotonic time base."""
+        with self._lock:
+            self._check()
+            if not self._monotonic:
+                raise local_failure("driver cannot confirm post-action frames", "unsupported_operation")
+            return time.monotonic_ns()
+
+    def latest(self, timeout=1.0, *, confirmed_after=None):
+        """Return the latest frame, optionally confirmed after a checkpoint (even if unchanged)."""
+        if confirmed_after is not None:
+            if not self._monotonic:
+                raise local_failure("driver cannot confirm post-action frames", "unsupported_operation")
+            if isinstance(confirmed_after, bool) or not isinstance(confirmed_after, int) or confirmed_after <= 0:
+                raise local_failure("confirmed_after must be a checkpoint from this host")
+        frame = self._wait(timeout, confirmed_after=confirmed_after)
+        if frame is None:
+            message = "no frame arrived" if confirmed_after is None else "no frame confirmed after the checkpoint"
+            raise local_failure(message, "observation_unavailable")
+        return frame
+
+    def wait_changed(self, *, after, timeout=1.0):
+        """Wait for a different content version, returning None on timeout."""
+        with self._lock:
+            self._check()
+            name, _, seq = after.rpartition(":") if isinstance(after, str) else ("", "", "")
+            valid_sequence = seq.isdecimal() and len(seq) <= 20 and int(seq) > 0
+            if name != self._ring.generation or not valid_sequence:
+                raise local_failure("frame does not belong to this stream generation", "stale_target")
+        return self._wait(timeout, after=int(seq))
+
+    def _check(self):
+        if self._invalid:
+            raise local_failure("the original frame stream session ended", "stale_target")
         if self._closed:
             raise local_failure("frame stream is closed")
-        deadline = time.monotonic() + max(0.0, timeout)
+        if self._validate is not None:
+            self._validate()
+
+    def _wait(self, timeout, *, after=None, confirmed_after=None):
+        if not math.isfinite(timeout):
+            raise local_failure("timeout must be finite")
+        started = time.monotonic()
+        deadline = started + max(0.0, timeout)
+        confirm = self._confirm if confirmed_after is not None else None
         while True:
+            with self._lock:
+                self._check()
+                try:
+                    header = self._ring.header()
+                    if header["flags"] & FLAG_ENDED:
+                        raise local_failure("the original frame stream ended", "stale_target")
+                    self._ring.check_producer(header)
+                    if header["flags"] & FLAG_GEOMETRY:
+                        if self._renew is None:
+                            raise RuntimeError("frame geometry changed")
+                        self._ring, self._renderer = self._renew(self._ring, deadline)
+                        self._seen, after = 0, None
+                    slot = self._ring.latest(after=after, confirmed_after=confirmed_after)
+                    self._check()
+                except (RuntimeError, OSError, ValueError) as error:
+                    raise local_failure(str(error), "observation_unavailable") from error
+                finally:
+                    if self._invalid:
+                        self.close_ring()
+                if slot is not None:
+                    return self._frame(slot)
+            now = time.monotonic()
+            remaining = deadline - now
+            if confirm is not None and now - started >= 0.025 and remaining > 0.04:
+                # Static windows may stop emitting idle samples. Request one
+                # observation, but only an actual ring confirmation satisfies it.
+                confirm(confirmed_after, deadline)
+                confirm = None
+                continue
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.005, remaining))
+
+    def _frame(self, slot):
+        header = slot["header"]
+        seq = slot["seq"]
+        changed = seq != self._seen
+        dirty = slot["dirty"] if changed else ()
+        if changed and (seq != self._seen + 1 or not dirty):
+            # Dirty rectangles describe one increment only. A slow reader can
+            # never infer that it saw every intervening update.
+            dirty = ((0, 0, header["width"], header["height"]),)
+        self._seen = seq
+        return Frame(
+            frame_id=f"{self._ring.generation}:{seq}",
+            captured_at=slot["captured_ns"] / 1_000_000_000,
+            confirmed_at=slot["confirmed_ns"] / 1_000_000_000,
+            confirmed_monotonic=(
+                header["confirmed_monotonic_ns"] / 1_000_000_000
+                if self._monotonic and slot["confirmed"] and header["confirmed_monotonic_ns"] else None
+            ),
+            changed=changed,
+            kind=header["kind"],
+            window_id=header["window_id"],
+            pid=header["pid"],
+            width=header["width"],
+            height=header["height"],
+            origin=header["origin"],
+            scale=header["scale"],
+            dirty=dirty,
+            pixels=slot["pixels"],
+            _renderer=self._renderer,
+            _content_key=slot["content_key"],
+        )
+
+    def invalidate(self):
+        """Never block the session loop on a caller awaiting a geometry refresh."""
+        self._invalid = True
+        if self._lock.acquire(blocking=False):
             try:
-                slot = self._ring.latest()
-            except RuntimeError as error:
-                raise local_failure(str(error), "observation_unavailable") from error
-            if slot is not None:
-                header = slot["header"]
-                changed = slot["seq"] != self._seen
-                self._seen = slot["seq"]
-                return Frame(
-                    frame_id=f"{self._ring.name}:{slot['seq']}",
-                    captured_at=slot["captured_ns"] / 1_000_000_000,
-                    confirmed_at=slot["confirmed_ns"] / 1_000_000_000,
-                    changed=changed and slot["changed"],
-                    kind=header["kind"],
-                    window_id=header["window_id"],
-                    pid=header["pid"],
-                    width=header["width"],
-                    height=header["height"],
-                    origin=header["origin"],
-                    scale=header["scale"],
-                    dirty=slot["dirty"] if changed else (),
-                    pixels=slot["pixels"],
-                )
-            if time.monotonic() >= deadline:
-                raise local_failure("no frame arrived", "observation_unavailable")
-            time.sleep(0.005)
+                self.close_ring()
+            finally:
+                self._lock.release()
 
     def mark_closed(self):
         """Stop serving frames. Native capture is stopped by the session."""
-        self._closed = True
+        with self._lock:
+            self._closed = True
 
     def close_ring(self):
         """Release the local mapping after native capture has stopped."""
-        if self._ring is None:
-            return
-        self._ring.close()
-        self._ring = None
+        with self._lock:
+            if self._ring is not None:
+                self._ring.close()
+                self._ring = None
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             self._stop()
         finally:

@@ -29,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
+from computer_use import ImageSpec, RenderedImage
 
 _AppT = TypeVar("_AppT", bound="App")
 
@@ -131,7 +132,7 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # macOS/Windows; Linux uses App/Element.paste. Windows leaves the payload on the clipboard.
     def paste(self, text: str) -> ActionResult: ...
-    # On supported desktops watch replaces the previous stream. Use a with block or call close().
+    # Each watch has its own cursor. Use a with block or call close() for each subscription.
     # region is (x, y, width, height) in screen pixels. fps ranges from 1 to 60.
     def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
@@ -139,6 +140,7 @@ class Frame:
     frame_id: str
     captured_at: float
     confirmed_at: float
+    confirmed_monotonic: float | None
     changed: bool
     kind: str
     window_id: int
@@ -150,10 +152,13 @@ class Frame:
     dirty: tuple[tuple[int, int, int, int], ...]
     pixels: bytes
     def screen_point(self, x: float, y: float) -> tuple[float, float]: ...
+    def render(self, spec: ImageSpec) -> RenderedImage: ...
 
 class FrameStream:
-    # Return the latest frame, skipping older frames.
-    def latest(self, timeout: float = 1.0) -> Frame: ...
+    # confirmed_after takes a checkpoint obtained after the action. Static pixels can be reconfirmed.
+    def checkpoint(self) -> int: ...
+    def latest(self, timeout: float = 1.0, *, confirmed_after: int | None = None) -> Frame: ...
+    def wait_changed(self, *, after: str, timeout: float = 1.0) -> Frame | None: ...
     def close(self) -> None: ...
     def __enter__(self) -> Self: ...
     def __exit__(
@@ -264,7 +269,8 @@ class App:
     def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
     # For an app or observed window, region uses pixels relative to its image.
     def watch(
-        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60,
+        require_exact: bool = False,
     ) -> FrameStream: ...
 
 class Element:

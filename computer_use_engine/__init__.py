@@ -8,7 +8,7 @@ from .client.targets import Target
 from .client.touch import TouchGesture
 from .client.visual import VisualElement
 from .errors import ComputerUseError
-from .frames import Frame, FrameStream
+from .frames import Frame, FrameStream, ImageSpec, RenderedImage
 from .visual.model import VisualElementInfo, VisualIndex, VisualRef
 from .types import (
     ActionResult,
@@ -60,6 +60,8 @@ __all__ = [
     "Element",
     "Frame",
     "FrameStream",
+    "ImageSpec",
+    "RenderedImage",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",

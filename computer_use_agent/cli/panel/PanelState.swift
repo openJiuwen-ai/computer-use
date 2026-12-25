@@ -203,7 +203,11 @@ struct PanelModel: Identifiable {
     @Published private(set) var realtimeProfile = ""
     @Published private(set) var configError = ""
     @Published private(set) var summary = ""
-    @Published var target: SharedWindow?
+    private var windowKeys: [String: String] = [:]
+    private var windowKey = ""
+    @Published var target: SharedWindow? {
+        didSet { windowKey = target.flatMap { windowKeys[$0.title] } ?? "" }
+    }
     @Published var autoWindow = true
     var foregroundWindow: (@escaping ForegroundTracker.Completion) -> Void = { $0(.failure(.noApp)) }
     private var resolvingWindow = false
@@ -785,7 +789,7 @@ extension PanelState {
         choices = []
         catalogError = ""
         loading = true
-        media(["action": "list", "app": app])
+        media(["action": "list", "app": app, "windowKey": windowKey])
     }
 
     private func request(id: String, voice: Bool) -> [String: Any] {
@@ -793,7 +797,7 @@ extension PanelState {
             "action": "start", "id": id, "kind": voice ? "voice" : "text", "text": voice ? "" : draft,
             "continuous": voice, "execute": execute && !restricted,
             "globalInput": execute && globalInput && !restricted, "app": target?.app ?? "",
-            "window": target?.title ?? "", "autoWindow": followsWindow,
+            "window": target?.title ?? "", "windowKey": windowKey, "autoWindow": followsWindow,
             "frontApp": "", "frontTitle": ""
         ]
     }
@@ -1052,6 +1056,7 @@ extension PanelState {
             guard event["app"] as? String == catalogApp else { return }
             loading = false
             catalogError = text
+            windowKeys = event["windowKeys"] as? [String: String] ?? [:]
             choices = event["items"] as? [String] ?? []
             return
         }

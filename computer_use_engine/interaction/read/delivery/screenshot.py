@@ -2,8 +2,10 @@
 
 """Prepare screenshot pixels and project observation geometry into that exact frame."""
 
+from contextlib import closing
 from dataclasses import replace
-from math import sqrt
+from io import BytesIO
+from math import prod, sqrt
 
 from computer_use.identity import freeze
 from computer_use.interaction.read.presentation.content import DisplayText
@@ -17,7 +19,9 @@ from computer_use.session.observation import (
     observation_document,
     observation_screenshot,
 )
+from computer_use.visual.render import render_marks
 from computer_use.visual.rulers import MARGINS, render_screenshot
+from PIL import Image
 
 
 def project_document(document, coordinates: ImageCoordinates, *, independent_windows=False):
@@ -108,3 +112,47 @@ def present_sdk_screenshot(state):
     document = project_document(observation_document(state), coordinates)
     png = screenshot_presentation(source, pixels, coordinates)
     bind_observation_presentation(state, document, png, coordinates=coordinates)
+
+
+def _repack(png):
+    """Try lossless compression before giving up any of the displayed grid."""
+    buffer = BytesIO()
+    with closing(Image.open(BytesIO(png))) as source:
+        if source.mode == "RGBA" and source.getextrema()[3] == (255, 255):
+            with closing(source.convert("RGB")) as opaque:
+                opaque.save(buffer, format="PNG")
+        else:
+            source.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def fit_screenshot(source, png, original, max_bytes, *, source_intact=True, visual=None):
+    """Fit a displayed PNG without losing the mapping to the original screenshot."""
+    if max_bytes > 0:
+        repacked = _repack(png)
+        if len(repacked) <= max_bytes:
+            return repacked, original
+        source = source if source_intact else png
+        max_edge = max(original.delivered_size)
+        area = prod(original.delivered_size)
+        # Measure a proportional reduction, then leave headroom for noisy RGBA
+        # scanlines. Each attempt renders from the same pixels, never the last resize.
+        proportional = area * max_bytes // len(png)
+        if visual is not None:
+            # Render badges once at the final grid, allowing for RGBA row filters.
+            proportional = min(proportional, max_bytes * 99 // 400)
+        for pixel_limit in (proportional, max_bytes // 6, 1):
+            budget = (max_edge, max(1, min(area, pixel_limit)))
+            if visual is None:
+                encoded, coordinates = prepare_pixels(source, budget=budget)
+            else:
+                coordinates = screenshot_coordinates(source, budget=budget)
+                marked = render_marks(source, visual, coordinates=coordinates)
+                if marked is None:
+                    continue
+                encoded = memoryview(marked).tobytes()
+            if len(encoded) <= max_bytes:
+                if not source_intact:
+                    coordinates = original.followed_by(coordinates)
+                return encoded, coordinates
+    return None

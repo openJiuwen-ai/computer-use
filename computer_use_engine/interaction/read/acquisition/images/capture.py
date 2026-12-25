@@ -208,7 +208,7 @@ class NativeImages:
         options = {"confirm_retained_window": True} if confirm_retained_window else {}
         from computer_use.client.watch import ensure_capture_frames
 
-        await ensure_capture_frames(kind="window", target=target)
+        await ensure_capture_frames(kind="window", target=target, remaining_ms=read.remaining())
         with _capture_timeout(read.remaining()) as timeout_ms:
             result = await self.port.capture(read.token, target, max_dimension, timeout_ms, **options)
         image = result["image"]

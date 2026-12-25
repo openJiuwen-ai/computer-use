@@ -49,9 +49,22 @@ def test_frame_resource_recovers_after_loopback_listener_is_unavailable(monkeypa
                 writer.write(struct.pack(">I", len(jpeg)) + jpeg)
                 await writer.drain()
                 await asyncio.wait_for(stream.changed.wait(), 2)
+                with patch("base64.b64encode", side_effect=AssertionError("metadata must not encode images")):
+                    state = json.loads(await read(FRAME_URI + "?current=1&after=0&metadata=1"))
+                assert state["available"] and "image" not in state and state["contentVersion"]
                 recovered = json.loads(await read(FRAME_URI))
                 assert recovered["available"] and recovered["name"] == "A"
                 assert base64.b64decode(recovered["image"]) == jpeg
+                stream.changed.clear()
+                # A different packet acts as a barrier for processing the duplicate.
+                other = b"\xff\xd8another\xff\xd9"
+                for packet in (jpeg, other):
+                    writer.write(struct.pack(">I", len(packet)) + packet)
+                await writer.drain()
+                await asyncio.wait_for(stream.changed.wait(), 2)
+                latest = json.loads(await read(FRAME_URI + "?current=1&after=0&metadata=1"))
+                assert latest["sequence"] == state["sequence"] + 1
+                assert latest["contentVersion"] != state["contentVersion"]
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -63,7 +76,8 @@ def test_frame_resource_recovers_after_loopback_listener_is_unavailable(monkeypa
 
 @pytest.mark.parametrize("healthy_seconds", [0, 30])
 @pytest.mark.parametrize("application", [False, True])
-def test_displayed_producer_reconnects_without_reselecting_window(healthy_seconds, application):
+@pytest.mark.parametrize("retry_name", ["first", "reconnected"])
+def test_displayed_producer_reconnects_without_reselecting_window(healthy_seconds, application, retry_name):
     class Writer:
         def close(self):
             pass
@@ -101,8 +115,8 @@ def test_displayed_producer_reconnects_without_reselecting_window(healthy_second
             late.feed_eof()
             await late_connection
             assert (await stream.snapshot())["available"] is application
-            reader, active_connection = await producer(retry["key"], "reconnected")
-            assert (await stream.snapshot())["name"] == "reconnected"
+            reader, active_connection = await producer(retry["key"], retry_name)
+            assert (await stream.snapshot())["name"] == retry_name
             loop = asyncio.get_running_loop()
             now = loop.time
             # An explicit source invalidation also clears a full-app frame before EOF.
@@ -127,7 +141,7 @@ def test_active_latest_frame_feed_yields_clear_on_shutdown():
         feed = stream.frames()
         try:
             first = await anext(feed)
-            stream.image = "existing frame"
+            stream.image = b"existing frame"
             stream.sequence += 1
             assert (await anext(feed))["available"]
             await stream.close()

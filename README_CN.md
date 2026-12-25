@@ -133,6 +133,32 @@ with Computer() as computer:
 
 </details>
 
+<details>
+<summary><strong>用 Python SDK 持续观察已选窗口</strong></summary>
+
+在支持精确绑定的 macOS 驱动上，使用同一 `Computer` 实例中已选定的 `app` 和 `window_ref`。窗口改名后仍观察原窗口。关闭或替换窗口会使原订阅失效。
+
+```python
+from computer_use import ImageSpec
+
+spec = ImageSpec(format="jpeg", max_size=(1280, 720), max_bytes=196608)
+with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
+    first = stream.latest()
+    image = first.render(spec)
+    print(image.size, len(image.data))
+    changed = stream.wait_changed(after=first.frame_id, timeout=0.5)
+    if changed is not None:
+        print(changed.dirty)
+```
+
+- `latest()` 只取最新帧。每个订阅独立记录进度。`wait_changed` 等待内容变化，超时返回 `None`。跳过中间帧时，`dirty` 可能覆盖全图。
+- 操作返回后立即取 `mark = stream.checkpoint()`，再调用 `stream.latest(confirmed_after=mark, timeout=0.3)`。画面静止时，采集端的新确认也有效。超时抛出 `ComputerUseError`，可对仍有效的同一窗口调用 `app.read(window=window_ref, view="image")`。操作结果仍需检查画面或控件状态。
+- `render()` 按尺寸和字节上限生成 JPEG 或 PNG。调用 `point = image.source_point((x, y))` 将输出图上的点映射为原帧坐标，再用 `first.screen_point(*point)` 转换为该帧采集时的屏幕坐标。
+- macOS 在授权边界和采集规格一致时可跨进程共享同窗采集器，关闭自己的订阅不会停止其他订阅。单次读图无需先调用 `watch()`。没有可用帧流时首次按需截图，短时间内反复读图会尝试自动订阅，空闲后释放。设置 `COMPUTER_USE_LIVE_OBSERVATION=0` 可关闭自动订阅。
+- Windows、Linux 和旧驱动保留原有取图能力。缺少精确绑定或原生时间确认时，`require_exact=True` 或 `checkpoint()` 会报告 `unsupported_operation`。单流驱动无法同时采集其他目标时，已有显式订阅保持有效。
+
+</details>
+
 ### Jiuwen CUA 悬浮窗（macOS 13+）
 
 悬浮窗、单条文字任务和 `computer-use-agent` 共用 ComputerUseAgent、openJiuwen Harness、模型配置和 MCP 工具。悬浮窗支持键盘输入与本机普通话听写。使用 Python 3.11～3.13，安装 Xcode 命令行工具后在仓库根目录运行下列命令。已有 Agent 配置时跳过初始化，直接使用原来的配置文件。
@@ -397,7 +423,7 @@ CUA
 │  └─ APP-03 窗口关闭与重新打开 → 应用菜单、按钮或快捷键
 ├─ 看界面
 │  ├─ OBS-01 无障碍树查询与处理 → read(view="tree") / read_text()
-│  ├─ OBS-02 截图与坐标映射 → read(view="image") / point() / preview()
+│  ├─ OBS-02 截图与坐标映射 → read(view="image") / watch() / point() / preview()
 │  └─ OBS-03 OCR 与视觉引用 → read(view="both", visual="always") / VisualRef
 ├─ 输入操作
 │  ├─ INPUT-01 模拟鼠标 → click() / scroll() / drag() / begin_drag()
@@ -458,7 +484,7 @@ CUA
     </tr>
     <tr>
       <td>OBS-02 截图与坐标映射</td>
-      <td>✓ 截取应用、窗口或桌面，按图选点</td>
+      <td>✓ 截取应用、窗口或桌面，按图选点，持续观察指定窗口</td>
       <td>✓ 截取窗口或桌面，隐藏或最小化的窗口受限</td>
       <td>✓ X11 支持窗口和桌面截图、坐标映射</td>
     </tr>

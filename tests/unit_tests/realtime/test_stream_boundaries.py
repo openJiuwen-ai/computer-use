@@ -25,8 +25,8 @@ async def follow_up(emit):
 def test_aborted_speech_restores_only_uncommitted_window_pixels(monkeypatch, changed):
     from manual.qwen_realtime import circle
 
+    from computer_use_agent.live.vision import ActionVision, Frame, FrameSampler
     from computer_use_agent.realtime import DashScopeRealtime
-    from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler
 
     async def run():
         peer = Peer(monkeypatch)

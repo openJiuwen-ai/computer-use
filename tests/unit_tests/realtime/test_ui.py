@@ -55,7 +55,10 @@ def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
 
     async def scenario():
         bridge = ui.Stream(events.append)
-        await bridge.receive(start("voice", app="Editor", window="Report", execute=True, globalInput=True))
+        bridge.identities["key"] = ("Editor", "Report", (42, 8))
+        await bridge.receive(
+            start("voice", app="Editor", window="Report", windowKey="key", execute=True, globalInput=True)
+        )
         await asyncio.sleep(0)
         await bridge.receive(start(id="duplicate"))
         for label, data in [("old", b"xx"), ("a", b"ab"), ("a", b"cd")]:
@@ -129,11 +132,17 @@ def test_catalogue_only_lists_running_apps_and_unique_titles(monkeypatch):
         SimpleNamespace(display_name="Editor", is_running=True),
         SimpleNamespace(display_name="Closed", is_running=False),
     ]
-    mock.list_windows.return_value = SimpleNamespace(
-        stop_reasons=(), windows=[SimpleNamespace(title=t) for t in ["Report", "Other", None, "Other", " "]]
-    )
-    assert ui.catalogue("") == ["Editor"]
-    assert ui.catalogue("Editor") == ["Report"]
+    from computer_use.identity import FrozenRecord
+    from computer_use.session.window_catalogue import retain_window_identity
+
+    windows = [FrozenRecord({"title": t}) for t in ["Report", "Other", None, "Other", " ", "Unverified"]]
+    for index, row in enumerate(windows[:-1], 1):
+        retain_window_identity(row, {"pid": 77, "windowId": index})
+    mock.list_windows.return_value = SimpleNamespace(stop_reasons=(), windows=windows)
+    identities = {}
+    assert ui.catalogue("", identities) == (["Editor"], {})
+    titles, keys = ui.catalogue("Editor", identities)
+    assert titles == ["Report"] and identities[keys["Report"]] == ("Editor", "Report", (77, 1))
     mock.app.assert_not_called()
     mock.read.assert_not_called()
 

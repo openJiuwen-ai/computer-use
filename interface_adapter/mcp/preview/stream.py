@@ -7,6 +7,8 @@ import secrets
 import struct
 from contextlib import suppress
 
+from computer_use.frames.output import image_version
+
 
 class PreviewStream:
     _lease_seconds = 3
@@ -25,12 +27,14 @@ class PreviewStream:
         self.sequence = 0
         self.name = ""
         self.image = None
+        self._encoded = self._version = None
 
     def _clear(self):
         self.sequence += 1
         self.changed.set()
         self.name = ""
         self.image = None
+        self._encoded = self._version = None
 
     def _disarm(self, *, clear=True):
         self.generation += 1
@@ -122,7 +126,7 @@ class PreviewStream:
             disconnected.cancel()
             await asyncio.gather(sending, disconnected, return_exceptions=True)
 
-    async def snapshot(self, after=None, *, current=False):
+    async def snapshot(self, after=None, *, current=False, metadata=False):
         async with self.lock:
             # Frame reads report availability. An explicit local_url() still
             # reports the underlying bind error to its caller.
@@ -135,15 +139,18 @@ class PreviewStream:
                 self.timer = asyncio.get_running_loop().call_later(self._lease_seconds, self._idle)
                 if was_idle:
                     self._arm()
-        if current and self.image_generation != self.generation:
-            return dict(generation=self.generation, sequence=self.sequence, name="", available=False, image=None)
-        return {
-            "generation": self.image_generation if self.image is not None else self.generation,
+        available = self.image is not None and (not current or self.image_generation == self.generation)
+        result = {
+            "generation": self.image_generation if available else self.generation,
             "sequence": self.sequence,
-            "name": self.name,
-            "available": self.image is not None,
-            "image": self.image if self.sequence != after else None,
+            "available": available,
         }
+        if metadata:
+            return dict(result, contentVersion=self._version if available else None)
+        if available and self.sequence != after and self._encoded is None:
+            self._encoded = base64.b64encode(self.image).decode("ascii")
+        return dict(result, name=self.name if available else "",
+                    image=self._encoded if available and self.sequence != after else None)
 
     async def _receive(self, reader, writer):
         first_frame_at = None
@@ -172,9 +179,13 @@ class PreviewStream:
                 frame = await reader.readexactly(length)
                 if self.writer is not writer or not frame.startswith(b"\xff\xd8") or not frame.endswith(b"\xff\xd9"):
                     return
-                self.image = base64.b64encode(frame).decode("ascii")
                 if first_frame_at is None:
                     first_frame_at = asyncio.get_running_loop().time()
+                # A legacy preview producer has JPEG packets but no native content sequence.
+                version = image_version(frame)
+                if self.image_generation == self.generation and self._version == version and self.name == name:
+                    continue
+                self.image, self._encoded, self._version = frame, None, version
                 self.name = name
                 self.image_generation = self.generation
                 self.sequence += 1
