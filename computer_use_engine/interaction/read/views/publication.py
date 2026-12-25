@@ -27,6 +27,7 @@ from computer_use.interaction.read.presentation.details import captured_details_
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 from computer_use.interaction.read.presentation.element_details import CapturedElementDetails
 from computer_use.interaction.read.presentation.headers import InterfaceHeader, MemberHeading
+from computer_use.native.queries import reading_foreground_tree
 from computer_use.protocol.primitives import frozen
 from computer_use.session.capture_options import prepare_visual_observation
 from computer_use.session.events import observation_completed, register_observation_delivery, retired_read
@@ -157,6 +158,8 @@ def tree_document(
     document = DisplayDocument.tree(prepared, details=details).scoped(
         (target.session, target.instance, target.root_window, target.surface, target.node)
     )
+    if not details and reading_foreground_tree.get():
+        document = DisplayDocument.join(("Foreground view. Content scoped to the viewport. Action discovery skipped.", document))
     if snapshot.capture.web_body_unobserved():
         document = DisplayDocument.join(("No web area in AX. Check the window image for page content.", document))
     if not details:

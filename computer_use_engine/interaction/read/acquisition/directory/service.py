@@ -34,9 +34,11 @@ class NativeDirectory:
 
     async def applications(
         self, *, selector: str | None = None, timeout_ms: int = 30000, include_ended: bool = False,
-        window_summary: bool = False,
+        window_summary: bool = False, running_only: bool = False,
     ) -> DirectoryFacts:
         query: Record = {"kind": "applications"}
+        if running_only:
+            query["runningOnly"] = True
         if window_summary:
             query["windowSummary"] = True
         if include_ended:

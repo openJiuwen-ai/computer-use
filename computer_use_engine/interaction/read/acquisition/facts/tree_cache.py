@@ -108,12 +108,13 @@ def clear() -> None:
     _entries.clear()
 
 
-def discard(instance: str, *, session: str | None = None) -> int:
-    """Drop the retained batches of one application instance and return how many were removed."""
+def discard(instance: str, *, session: str | None = None, surface: str | None = None) -> int:
+    """Drop retained batches of one application instance, optionally limited to a single surface."""
     stale = [
         entry
         for entry in _entries
         if entry[3] == instance and (session is None or entry[0] == session)
+        and (surface is None or entry[5] == surface)
     ]
     for entry in stale:
         _entries.pop(entry, None)

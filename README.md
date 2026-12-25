@@ -133,6 +133,10 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
+With the macOS parent driver, a host can set `COMPUTER_USE_MACOS_PASSIVE_WINDOW` to `pid:windowNumber` before driver launch. Only that exact window is excluded from desktop captures, window listings and occlusion checks. The host must keep this panel click-through and non-key during operation and restart the driver if the identity changes. Actual input routing is unchanged.
+
+On macOS the Frostwing paper plane shows click, drag and scroll feedback. During global pointer input, the renderer can temporarily hide the system cursor once it has drawn the marker. Moving the mouse or trackpad restores the cursor immediately. Only a new global action after at least one second without user movement can hide it again. The cursor stays visible if motion monitoring or background hiding is unavailable. Set `COMPUTER_USE_POINTER=0` to disable both visual feedback and temporary hiding.
+
 ### Jiuwen CUA floating panel (macOS 13+)
 
 The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.

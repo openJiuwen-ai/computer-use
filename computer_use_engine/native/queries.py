@@ -18,6 +18,19 @@ if TYPE_CHECKING:
 
 
 reading_write_result = ContextVar("reading_write_result", default=False)
+reading_foreground_tree = ContextVar("reading_foreground_tree", default=False)
+
+
+@contextmanager
+def foreground_tree() -> Iterator[None]:
+    """Limit the visible profile to this operation, including nested window collection."""
+    token = reading_foreground_tree.set(True)
+    try:
+        yield
+    finally:
+        reading_foreground_tree.reset(token)
+
+
 _observation_deadline = ContextVar("optional_observation_deadline", default=None)
 
 
@@ -96,5 +109,7 @@ class NativeNodeQuery:
     text_content: bool | None = None
     action_detail: str | None = None
     focused_element: bool | None = None
+    visible_only: bool = False
+    viewport_lookup: bool = False
     strict_window: bool = False
     settle_result_rows_ms: int | None = None

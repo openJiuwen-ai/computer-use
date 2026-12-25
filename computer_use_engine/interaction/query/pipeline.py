@@ -20,6 +20,7 @@ from computer_use.interaction.query.passes.prepare_element_lookup import (
 from computer_use.interaction.query.scope import app_context
 from computer_use.interaction.read.accessibility.pipeline import AccessibilityReadPipeline
 from computer_use.interaction.read.acquisition.scope.pipeline import WorkingScopeDiscoveryPipeline
+from computer_use.native.query.observed import LookupFactsUnavailable, resolve_macos_capture
 from computer_use.native.scopes import window_binding
 from computer_use.pipeline import Contract, Pipeline, Scope, Sequence
 from computer_use.pipeline.core import Node
@@ -181,6 +182,31 @@ class QueryPipeline(Pipeline["InteractionRequest", "QueryResult"]):
     def __init__(self, controller: SessionController) -> None:
         self.controller = controller
         super().__init__(root=self.build())
+
+    async def expand_viewport(self, target, path, remaining):
+        """Recheck a sampled window without publishing or merging observations."""
+        port = self.controller.port
+        if "nativeViewportLookupV1" not in port.capabilities:
+            return None
+        remaining()
+        # Keep native identity, clipping, and name/label fields. A normal
+        # viewport may sample repeated leaves, so it cannot prove uniqueness.
+        fields = [
+            "AXRole", "AXSubrole", "AXIdentifier", "AXURL", "AXDocument", "AXRowIndexRange", "AXColumnIndexRange",
+            "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize",
+        ]
+        with port.calls.claim(30000) as available:
+            async with port.calls.operation(window_binding(target), available) as read:
+                frame = await port.nodes(
+                    read.token, target, fields, 512, 40, read.remaining(), scope_kind="window",
+                    action_detail="none", focused_element=True, visible_only=True, viewport_lookup=True,
+                )
+                try:
+                    return resolve_macos_capture(
+                        frame.capture, target, [dict(path[0])], tuple(port.capabilities), read.remaining,
+                    )
+                except LookupFactsUnavailable:
+                    return None
 
     def build(self) -> Step[InteractionRequest, QueryResult]:
         controller = self.controller

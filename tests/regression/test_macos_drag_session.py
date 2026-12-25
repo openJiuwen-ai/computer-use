@@ -30,6 +30,7 @@ def test_native_drag_session_keeps_pair_across_observation_and_cleans_up(tmp_pat
         native / "Control/PairedInput.swift",
         native / "Control/NativeDragPair.swift",
         native / "Control/NativeDirectedInputDelay.swift",
+        native / "Contracts/NativePointerActivity.swift",
         native / "Control/NativeDragSession.swift",
         native / "Control/NativeAppDragEvents.swift",
         root / "tests/native/NativeDragSessionTest.swift",
@@ -97,6 +98,7 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
             "Contracts/NativeGlobalInputKind.swift",
             "Control/NativeDragPair.swift",
             "Control/NativeDirectedInputDelay.swift",
+            "Contracts/NativePointerActivity.swift",
             "Control/NativeDragSession.swift",
         ]
     ]
@@ -154,7 +156,8 @@ def test_app_drag_release_matches_actual_dispatch_and_operation_seal(tmp_path):
     sources = [native / name for name in [
         "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLedger.swift",
         "Runtime/RequestLifetime.swift", "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift",
-        "Control/NativeDragPair.swift", "Control/NativeDirectedInputDelay.swift", "Control/NativeDragSession.swift",
+        "Control/NativeDragPair.swift", "Control/NativeDirectedInputDelay.swift",
+        "Contracts/NativePointerActivity.swift", "Control/NativeDragSession.swift",
     ]]
     sources += [root / "tests/native/NativeAppDragReleaseReceiptTest.swift", generated]
     executable = tmp_path / "native-app-drag-release-receipt"

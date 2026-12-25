@@ -36,6 +36,9 @@ def test_macos_bundle_embeds_the_pointer_icon(tmp_path):
     asset = Path("os_adapter/macos/Resources/AppIcon.icns")
     (tmp_path / asset).parent.mkdir(parents=True)
     (tmp_path / asset).write_bytes((ROOT / asset).read_bytes())
+    roles = asset.parent / "agent-pointer/roles.json"
+    (tmp_path / roles).parent.mkdir()
+    (tmp_path / roles).write_bytes((ROOT / roles).read_bytes())
     bundle = (tmp_path / MAC_DRIVER).parents[2]
     (bundle / "Contents").mkdir(parents=True)
     os.utime(bundle, (1, 1))
@@ -49,6 +52,7 @@ def test_macos_bundle_embeds_the_pointer_icon(tmp_path):
     icon = contents / "Resources" / metadata["CFBundleIconFile"]
     assert metadata["CFBundleIdentifier"] == "com.openjiuwen.cua"
     assert icon.read_bytes() == (ROOT / asset).read_bytes()
+    assert (icon.parent / "agent-pointer/roles.json").read_bytes() == (ROOT / roles).read_bytes()
 
 
 @pytest.fixture

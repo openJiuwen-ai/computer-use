@@ -76,3 +76,7 @@ def test_press_key_normalizes_enter_for_all_receivers(monkeypatch):
 
         global_key, app_key, element_key = (call.args[0] for call in run.await_args_list)
         assert global_key.intent.parameters == app_key.parameters == element_key.parameters == {"key": "shift+Return"}
+
+
+def test_macos_spotlight_space_key():
+    assert normalize_key("cmd+空格", macos=True) == normalize_key("cmd+Space", macos=True) == "super+space"

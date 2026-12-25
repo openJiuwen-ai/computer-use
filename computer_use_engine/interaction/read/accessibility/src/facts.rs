@@ -10,6 +10,23 @@ pub(super) mod query;
 pub(crate) mod reports;
 mod text;
 
+// Only the foreground collector folds visible row content into AXChildren.
+// A generic query (including recovery from a failed visible capture) still
+// needs the ordinary relation and action evidence.
+pub(crate) fn foreground_window(actions: &Value) -> bool {
+    let missing = |entry: &Value| {
+        entry.get("state").and_then(Value::as_str) == Some("not_read")
+            && entry.get("detail").and_then(Value::as_str) == Some("foregroundVisibleV1")
+    };
+    // The acquisition graph stores the detail on the catalogue. The normalized
+    // graph attributes it to an issue. Never hide any additional provider issue.
+    match actions.get("issues").and_then(Value::as_seq) {
+        None => missing(actions),
+        Some([issue]) => missing(issue),
+        Some(_) => false,
+    }
+}
+
 pub(crate) use index::field_status_details;
 pub(crate) use macos::{empty_action_envelope, hover_action_in_details};
 

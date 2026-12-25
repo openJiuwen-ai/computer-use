@@ -124,8 +124,13 @@ async def resolve_captured_target(snapshot, target, path, capabilities, remainin
         query = ObservedTargetQuery(snapshot.lookup_facts, target, remaining, capabilities)
         return await query.resolve(steps)
 
+    return resolve_macos_capture(snapshot.capture, target, steps, capabilities, remaining)
+
+
+def resolve_macos_capture(capture, target, steps, capabilities, remaining):
+    """Use the same native matcher on an observed or freshly expanded macOS tree."""
     binding = (target.session, target.instance, target.root_window, target.surface, target.node)
-    status, value, detail = snapshot.capture.resolve_observed(binding, steps, capabilities, remaining)
+    status, value, detail = capture.resolve_observed(binding, steps, capabilities, remaining)
     if status == "matched":
         return replace(target, node=value)
     if status == "unavailable":

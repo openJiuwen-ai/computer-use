@@ -25,7 +25,7 @@ from computer_use.interaction.read.acquisition.images.overview import NativeOver
 from computer_use.interaction.read.acquisition.menus.query import MenuRead, NativeMenus
 from computer_use.interaction.read.acquisition.reader import NativeReader
 from computer_use.interaction.read.delivery.image_caption import window_state_summary
-from computer_use.interaction.read.model import AppObservation, MenuAppObservation, WindowSelectionRequired
+from computer_use.interaction.read.model import AppObservation, MenuAppObservation, PreparedWindow, WindowSelectionRequired
 from computer_use.interaction.read.numbering.helpers import snapshot_session
 from computer_use.interaction.read.numbering.pipeline import number_snapshots
 from computer_use.interaction.read.numbering.references import DisplayReferences, read_references
@@ -218,7 +218,8 @@ class NativeAppReader:
         source_applications: DirectoryFacts | None = None,
         feedback_window: Binding | None = None,
         feedback_child: Binding | None = None,
-    ) -> AppObservation | MenuAppObservation:
+        foreground_launch: bool = False,
+    ) -> AppObservation | MenuAppObservation | PreparedWindow:
         """Read an application through request, acquisition and delivery pipelines.
 
         Args:
@@ -237,6 +238,7 @@ class NativeAppReader:
             scope_managed: The enclosing interface owns member discovery and final presentation;
                 retain numbered components without an inner scope recollection or duplicate projection.
             include_menus: Collect the optional application menu summary after window content.
+            foreground_launch: Request activation on startup, then return the window for foreground preparation.
             feedback_child: A scheduled passive child to collect before the same directory reconciliation.
             feedback_window: Previously delivered canvas eligible for pixels if this tree lacks a body.
             source_applications: Catalogue that selected the installation before the startup branch.
@@ -263,6 +265,7 @@ class NativeAppReader:
             source_applications,
             feedback_window,
             feedback_child,
+            foreground_launch,
         )
         return await ApplicationObservationPipeline(self).arun(request)
 

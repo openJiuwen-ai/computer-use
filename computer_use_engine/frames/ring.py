@@ -182,6 +182,24 @@ class FrameRing:
                 resource_tracker.unregister("/" + name, "shared_memory")
         return cls(name, shm.buf, shm=shm)
 
+    @classmethod
+    def read_window(cls, name: str, width: int, height: int) -> bytes:
+        """Copy one immutable native-owned payload before the next wire request."""
+        frame = cls.open(name, track=False)
+        try:
+            # Darwin can round ftruncate up to a VM page. The producer puts
+            # dimensions in the first cache line, followed by exact RGBA rows.
+            end = 64 + width * height * 4
+            length = len(frame._mapping)
+            if (
+                not end <= length < end + mmap.PAGESIZE
+                or struct.unpack_from("<II", frame._mapping) != (width, height)
+            ):
+                raise ValueError("native window frame size changed")
+            return bytes(frame._mapping[64:end])
+        finally:
+            frame.close()
+
     def close(self):
         if self._owner and self._mapping is not None:
             with suppress(OSError, ValueError):

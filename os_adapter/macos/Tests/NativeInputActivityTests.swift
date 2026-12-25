@@ -7,6 +7,20 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeInputActivityTests: XCTestCase {
+    @MainActor func testPassiveHostWindowRequiresExactlyTheRegisteredOwnerAndWindow() throws {
+        let overlay = try XCTUnwrap(NativeDesktopDecoration.PassiveWindow("231:47"))
+        func excluded(_ id: CGWindowID, _ pid: pid_t) -> Bool {
+            NativeDesktopDecoration.isDecoration(id: id, pid: pid, title: nil, host: overlay)
+        }
+        XCTAssertTrue(excluded(47, 231))
+        XCTAssertFalse(excluded(48, 231))  // A sibling can be interactive.
+        XCTAssertFalse(excluded(47, 232))  // A recycled window number is not the overlay.
+        XCTAssertFalse(NativeDesktopDecoration.isDecoration(id: 47, pid: 231, title: nil, host: nil))
+        for value in ["", "231", "231:0", "0:47", "-1:47", "231:47:1", "231::47", "231:4294967296"] {
+            XCTAssertNil(NativeDesktopDecoration.PassiveWindow(value))
+        }
+    }
+
     @MainActor func testWindowOrderIgnoresTheAgentPointerButRetainsAnotherPanelFromTheSameDriver() {
         let frame = CGRect(x: 5, y: 5, width: 240, height: 90).dictionaryRepresentation
         func row(_ id: CGWindowID, _ pid: pid_t) -> [String: Any] {

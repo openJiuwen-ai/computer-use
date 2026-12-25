@@ -108,14 +108,16 @@ def test_native_fingerprint_tracks_pointer_build_inputs(checkout):
     linux = artifacts.fingerprint(checkout, "linux-x86_64")
     with (checkout / "computer_use_engine/paths.py").open("a") as stream:
         stream.write("\n# SDK runtime path change\n")
-    generated = checkout / "os_adapter/macos/Sources/Preview/AgentPointerAssets.swift"
+    generated = checkout / "os_adapter/macos/Sources/AgentPointer/AgentPointerAssets.swift"
     generated.write_text("// regenerated during native build\n", encoding="utf-8")
     assert artifacts.fingerprint(checkout, target) == original
 
     pointer_inputs = (
         "computer_use_engine/json.py",
         "computer_use_engine/interaction/read/presentation/formatting.py",
-        "os_adapter/assets/agent-pointer/cursor.svg",
+        "os_adapter/macos/Resources/agent-pointer/cursor.svg",
+        "os_adapter/macos/Resources/agent-pointer/roles.json",
+        "os_adapter/macos/Resources/agent-pointer/glyphs/text.png",
     )
     for name in pointer_inputs:
         path = checkout / name
@@ -131,6 +133,7 @@ def test_pointer_compiler_runs_without_an_sdk_extension(monkeypatch):
         raise RuntimeError("Rust read engine is not built on the native driver builder")
 
     monkeypatch.setattr(read_engine, "require_read_engine", unavailable)
+    pointer.generate_pointer_assets(check=True, root=ROOT)
     source = ROOT / "os_adapter/assets/agent-pointer"
     asset = pointer.compile_assets(
         (source / "cursor.svg").read_text(encoding="utf-8"),

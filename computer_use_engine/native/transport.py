@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure, pipeline_diagnostic
 from computer_use.errors import ComputerUseError
+from computer_use.frames.ring import new_ring_name
+from computer_use.frames.window import use_window_frames
 from computer_use.interaction.read.accessibility._native import require_read_engine
 from computer_use.interaction.read.accessibility.frame import NativeReadCapture, NativeReadFrame
 from computer_use.native.contracts import (
@@ -48,7 +50,12 @@ from computer_use.native.legacy_intents import legacy_macos_observation_intent, 
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.observation_frames import ObservationFrames
 from computer_use.native.preview import follow_input_preview
-from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
+from computer_use.native.queries import (
+    NativeNodeQuery,
+    reading_foreground_tree,
+    reading_write_result,
+    remaining_observation_budget_ms,
+)
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
 from computer_use.protocol.records import relation_end, relation_slots
@@ -371,6 +378,11 @@ class ConnectionPort:
                 "strict window collection requires a supporting Windows driver", "unsupported_operation"
             )
         self._check(operation)
+        if (
+            query["kind"] == "surfaces" and "profile" not in query and self.platform == "macos"
+            and reading_foreground_tree.get() and "nativeForegroundTreeV1" in self.capabilities
+        ):
+            query = dict(query, profile="foreground")
         windows_surfaces = query["kind"] == "surfaces" and self.platform == "windows"
         if windows_surfaces and reading_write_result.get() and "nativeVisualResponseV1" in self.capabilities:
             # Discover newly owned windows after the existing pixel grace.
@@ -394,7 +406,7 @@ class ConnectionPort:
                 or result["platform"] != self.platform
                 or query["kind"] == "applications" and (
                     any(result.get(key) != query.get(key)
-                        for key in ("path", "installation", "launchSelector", "runningHint"))
+                        for key in ("path", "installation", "launchSelector", "runningHint", "runningOnly"))
                     or ("endedApplications" in result) != (query.get("includeEnded") is True)
                 )
             )
@@ -421,6 +433,13 @@ class ConnectionPort:
         value = dict(kind=intent.kind, parameters=dict(intent.parameters))
         if self.platform == "macos" or isinstance(target, GlobalTarget):
             value["globalInput"] = intent.global_input
+        if (
+            intent.kind == "launch" and intent.activate_on_launch
+            and self.platform == "macos" and "nativeForegroundLaunchV1" in self.capabilities
+        ):
+            value["activateOnLaunch"] = True
+            if "nativeSpotlightLaunchV1" in self.capabilities and self.policy.allow_global_input:
+                value["preferSpotlight"] = True
         return value
 
     async def begin_read(self, target, timeout_ms, *, window_visibility=False, window_capture_catalogue=False):
@@ -869,6 +888,8 @@ class ConnectionPort:
         text_content=None,
         action_detail=None,
         focused_element=None,
+        visible_only=False,
+        viewport_lookup=False,
         strict_window=False,
         settle_result_rows_ms=None,
     ):
@@ -887,6 +908,8 @@ class ConnectionPort:
             text_content=text_content,
             action_detail=action_detail,
             focused_element=focused_element,
+            visible_only=visible_only,
+            viewport_lookup=viewport_lookup,
             strict_window=strict_window,
             settle_result_rows_ms=settle_result_rows_ms,
         )
@@ -928,6 +951,16 @@ class ConnectionPort:
                 and "nativePreservedWindowReadRefresh" in self.capabilities
             ):
                 query["preserveWindowReadRefresh"] = True
+        if request.visible_only:
+            if self.platform != "macos" or "nativeForegroundTreeV1" not in self.capabilities:
+                raise ValueError("Driver cannot collect a visible foreground tree")
+            query["visibleOnly"] = True
+            if request.viewport_lookup:
+                if "nativeViewportLookupV1" not in self.capabilities:
+                    raise ValueError("Driver cannot expand a visible tree for lookup")
+                query["viewportLookup"] = True
+            elif reading_write_result.get() and "nativeViewportFeedbackV1" in self.capabilities:
+                query["viewportFeedback"] = True
         if request.strict_window:
             if self.platform != "windows" or "nativeStrictWindowRead" not in self.capabilities:
                 raise local_failure(
@@ -1290,6 +1323,8 @@ class ConnectionPort:
             parameters["visualText"] = True
             if "nativeVisualTextConfidence" in self.capabilities:
                 parameters["visualTextConfidence"] = True
+        elif kind == "window" and max_dimension <= 2048 and use_window_frames():
+            parameters["windowFrame"] = new_ring_name()
         if "nativeCaptureRetention" in self.capabilities:
             parameters["retainedCaptures"] = sorted(self.capture_references)
         if confirm_retained_window:

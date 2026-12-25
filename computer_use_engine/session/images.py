@@ -27,7 +27,17 @@ class _Presentation:
     pixels: bytes
 
 
+@dataclass
+class _FrameBytes:
+    """Pure encoding work only. No capture IDs, mutable buffers or delivery callbacks."""
+
+    pixels: bytes
+    digest: bytes
+    rendering: tuple[ImageCoordinates, bytes] | None = None
+
+
 _sources = WeakIdentityMap()
+_frame_bytes = WeakIdentityMap()
 _byte_sources = {}
 # Private variables hold mutable session state.
 # pylint: disable-next=invalid-name
@@ -36,8 +46,27 @@ _delivery_required = False
 _delivery_epoch = 0
 
 
+def image_digest(png, *, previous=None):
+    """Retain one immutable comparison per live local frame, never its input authority."""
+    if type(png) is PNG:
+        prior = _frame_bytes.get(png)
+        if prior is not None:
+            if bytearray.__eq__(png, prior.pixels):
+                return prior.digest
+        elif getattr(png, "_window_frame", False):
+            # Even an idle stream must deliver a fresh capture. Reuse only
+            # immutable bytes after comparing the entire newly acquired frame.
+            frame = _frame_bytes.get(previous)
+            if frame is None or not bytearray.__eq__(png, frame.pixels):
+                pixels = memoryview(png).tobytes()
+                frame = _FrameBytes(pixels, hashlib.sha256(pixels).digest())
+            _frame_bytes.set(png, frame)
+            return frame.digest
+    return hashlib.sha256(png).digest()
+
+
 def _hash(png):
-    return hashlib.sha256(png).hexdigest()
+    return image_digest(png).hex()
 
 
 def require_image_delivery():
@@ -58,11 +87,17 @@ def reset_image_delivery():
     _delivery_epoch += 1
 
 
-def register_image(png, source, summarize):
+def register_image(png, source, summarize, *, presentation=None):
     previous = _sources.get(png)
     if previous is not None and "bytes" in previous:
         _byte_sources.pop(id(previous["bytes"]), None)
-    _sources.set(png, dict(source=source, hash=_hash(png), capture=weakref.ref(png), summarize=summarize))
+    # A public view already holds the immutable, exact bytes used to draw
+    # that view. Compare them directly without digesting a second large PNG.
+    exact = presentation is not None and type(presentation.pixels) is bytes
+    _sources.set(png, dict(
+        source=source, hash=None if exact else _hash(png), capture=weakref.ref(png),
+        summarize=summarize, presentation=presentation,
+    ))
     # The pipeline shares retained bindings with their owning service.
     # pylint: disable-next=protected-access
     png._bytes_copied = _bytes_copied
@@ -70,9 +105,22 @@ def register_image(png, source, summarize):
     png._displaySummary = summarize(png)
 
 
+def _matches(known, png):
+    if known["hash"] is None:
+        pixels = known["presentation"].pixels
+        if type(png) is PNG:
+            return bytearray.__eq__(png, pixels) is True
+        return type(png) is bytes and png == pixels
+    if type(png) is bytes:
+        frame = _frame_bytes.get(known["capture"]())
+        if frame is not None and frame.digest.hex() == known["hash"]:
+            return png == frame.pixels
+    return known["hash"] == _hash(png)
+
+
 def _bytes_copied(original, value):
     known = _sources.get(original)
-    if known is None or known["hash"] != _hash(value):
+    if known is None or not _matches(known, value):
         return value
     # Retain one immutable conversion per live source, not a content-addressed
     # cache. Equal pixels from different captures never share delivery authority.
@@ -102,13 +150,13 @@ def _source(png):
     known = _entry(png)
     if known is None:
         return None
-    if known["hash"] != _hash(png):
+    if not _matches(known, png):
         discard_capture_source(png)
         _sources.delete(png)
         return None
     view = known.get("presentation")
     if view is not None and (
-        _sources.get(view.capture) is not view.registration or view.registration["hash"] != _hash(view.capture)
+        _sources.get(view.capture) is not view.registration or not _matches(view.registration, view.capture)
     ):
         return None
     return known
@@ -173,9 +221,22 @@ def is_coordinate_screenshot(png):
 def presented_capture(png):
     """Return the native source of a registered SDK presentation for re-encoding."""
     known = _entry(png)
-    if known is not None and "presentation" in known and _source(png) is not None:
+    if known is not None and known.get("presentation") is not None and _source(png) is not None:
         return known["presentation"].capture
     return png
+
+
+def render_capture(png, coordinates):
+    """Draw the requested view once for identical local frame bytes and geometry."""
+    frame = _frame_bytes.get(png)
+    if frame is None or not bytearray.__eq__(png, frame.pixels):
+        return render_screenshot(png, coordinates)
+    rendered = frame.rendering
+    if rendered is not None and rendered[0] == coordinates:
+        return rendered[1]
+    pixels = render_screenshot(png, coordinates)
+    frame.rendering = (coordinates, pixels)
+    return pixels
 
 
 def screenshot_presentation(source, pixels, coordinates):
@@ -183,8 +244,9 @@ def screenshot_presentation(source, pixels, coordinates):
     known = _sources.get(source)
     png = PNG(pixels)
     bind_capture_metadata(png, source)
-    register_image(png, known["source"], known["summarize"])
-    _sources.get(png)["presentation"] = _Presentation(source, known, coordinates, pixels)
+    register_image(
+        png, known["source"], known["summarize"], presentation=_Presentation(source, known, coordinates, pixels),
+    )
     if not image_delivery_required():
         known["display_pixels"] = pixels
     return png

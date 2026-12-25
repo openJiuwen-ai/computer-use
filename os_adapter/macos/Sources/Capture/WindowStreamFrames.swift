@@ -3,6 +3,7 @@
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import CryptoKit
 import Foundation
 import VideoToolbox
 @preconcurrency import ScreenCaptureKit
@@ -55,6 +56,8 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private struct Frame {
         let pixels: CVPixelBuffer
         let geometry: Geometry
+        let capturedAt: UInt64
+        let capturedWallNs: Int64
         var validThrough: UInt64
         var observedAt: TimeInterval
     }
@@ -87,6 +90,8 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
     }
 
+    private let generation = SHA256.hash(data: Data(UUID().uuidString.utf8))
+        .map { String(format: "%02x", $0) }.joined()
     private let lock = NSLock()
     private let uptime: @Sendable () -> TimeInterval
     private let reportStop: @Sendable (SCStream, Error) -> Void
@@ -186,7 +191,10 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             switch status {
             case .complete, .started:
                 if case .observed(let geometry) = geometry, let pixels {
-                    accept(Frame(pixels: pixels, geometry: geometry, validThrough: displayedAt, observedAt: observedAt))
+                    let captureTime = FrameStreamProducer.nanoseconds(displayedAt)
+                    accept(Frame(pixels: pixels, geometry: geometry, capturedAt: displayedAt,
+                                 capturedWallNs: FrameStreamProducer.wallNanoseconds(captureTime),
+                                 validThrough: displayedAt, observedAt: observedAt))
                 } else { accept(nil) }
             case .idle:
                 // Idle means this stream's display did not change. It may omit
@@ -230,8 +238,18 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     @MainActor func image(
         after requestedAt: UInt64? = nil, mapping: WindowGeometry.WindowMapping, check: () throws -> Void,
-        waitLimit: Duration = .milliseconds(1200), prepare: (UInt64) async throws -> Void = { _ in }
+        waitLimit: Duration = .milliseconds(1200), poll: Duration = .milliseconds(15),
+        prepare: (UInt64) async throws -> Void = { _ in }
     ) async throws -> CGImage {
+        try await windowPixels(after: requestedAt, mapping: mapping, check: check,
+                               waitLimit: waitLimit, poll: poll, prepare: prepare).image
+    }
+
+    @MainActor func windowPixels(
+        after requestedAt: UInt64? = nil, mapping: WindowGeometry.WindowMapping, check: () throws -> Void,
+        waitLimit: Duration = .milliseconds(1200), poll: Duration = .milliseconds(15),
+        prepare: (UInt64) async throws -> Void = { _ in }
+    ) async throws -> WindowPixels {
         let collectionDeadline = RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity
         let read = lock.withLock {
             let read = FrameRead(requestedAt: requestedAt ?? mach_absolute_time(),
@@ -266,7 +284,14 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 guard status == noErr, let image, image.width == mapping.width, image.height == mapping.height else {
                     throw WindowCapturePending(description: "the exact window stream frame could not be decoded")
                 }
-                return image
+                // Idle samples advance confirmation without changing the frame identity.
+                let captured = FrameStreamProducer.nanoseconds(frame.capturedAt)
+                let confirmed = FrameStreamProducer.nanoseconds(frame.validThrough)
+                let epoch = frame.capturedWallNs
+                let timing = WindowPixels.StreamTiming(
+                    generation: generation, capturedNs: epoch, confirmedNs: epoch + Int64(confirmed - captured),
+                    capturedMonotonicNs: captured, confirmedMonotonicNs: confirmed)
+                return WindowPixels(image, sequence: frame.capturedAt, timing: timing)
             }
             do { try RequestDiagnostics.checkObservationBudget() }
             catch let error as ObservationBudgetExceeded {
@@ -280,7 +305,7 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 try check()
                 throw WindowCapturePending(description: "no recent window stream frame with exact geometry arrived")
             }
-            try await Task.sleep(for: min(remaining, .milliseconds(15)))
+            try await Task.sleep(for: min(remaining, poll))
         }
     }
 }

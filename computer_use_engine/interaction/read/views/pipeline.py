@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.global_input import foreground_enabled
-from computer_use.interaction.query.instances.scope import refresh, resolve, sample_directory
+from computer_use.interaction.query.instances.scope import connected_platform, refresh, resolve, sample_directory
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
@@ -25,7 +25,7 @@ from computer_use.interaction.read.app_read.startup_tree import (
 from computer_use.interaction.read.delivery import repeat as delivery_gate
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
-from computer_use.native.queries import write_result_observation
+from computer_use.native.queries import foreground_tree, write_result_observation
 from computer_use.native.query.directory import complete_surface_directory
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.pipeline.core import Control
@@ -111,6 +111,11 @@ class InterfaceReadPipeline:
         controller, instance = self.controller, ui._instance
         # Follow-up observations must not steal focus back from a newly opened window.
         foreground_read = explicit_read and foreground_enabled(controller)
+        visible = (
+            foreground_enabled(controller) and menu_path is None
+            and await connected_platform(controller) == "macos"
+            and "nativeForegroundTreeV1" in controller.transport.capabilities
+        )
         changes = getattr(related, "changes", None)
         response = getattr(changes, "response", None)
         try:
@@ -121,7 +126,10 @@ class InterfaceReadPipeline:
             # late window inventory as the automatic image. Keep its own
             # body profile and delivery options outside this narrow scope.
             joined = explicit_read and related is not None and controller.transport.platform == "windows"
-            with write_result_observation() if joined else nullcontext():
+            with (
+                write_result_observation() if joined else nullcontext(),
+                foreground_tree() if visible else nullcontext(),
+            ):
                 directory, first = await resolve(
                     controller, ui, view, lookup_installed=explicit_read and menu_path is None,
                     **({"sampled": sampled} if sampled is not None else {}),
@@ -153,12 +161,14 @@ class InterfaceReadPipeline:
             )
             if preparation is not None and not already_front:
                 # Activation and window ordering can change geometry or modal membership.
-                directory, _ = await resolve(controller, ui, view)
+                with foreground_tree() if visible else nullcontext():
+                    directory, _ = await resolve(controller, ui, view)
                 first = source.launch_receipt(first)
-            return await self.collect_resolved(
-                ui, view, full, menu_path, directory, first, preparation, related, on_observation,
-                on_related=on_related, explicit_read=explicit_read, explicit_window=explicit_window,
-            )
+            with foreground_tree() if visible else nullcontext():
+                return await self.collect_resolved(
+                    ui, view, full, menu_path, directory, first, preparation, related, on_observation,
+                    on_related=on_related, explicit_read=explicit_read, explicit_window=explicit_window,
+                )
 
     async def collect_resolved(
         self, ui, view, full, menu_path, directory, first, preparation, related, on_observation=None, *,

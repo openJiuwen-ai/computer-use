@@ -22,6 +22,7 @@ import ApplicationServices
         var queryHint: QueryHint? = nil
         var contentHost: String? = nil
         var declaredCaptureWindowID: CGWindowID? = nil
+        var foregroundObservation = false
         var confirmedParent = false
         var presentedMenuObservation: PresentedMenuObservation? = nil
 
@@ -72,6 +73,12 @@ import ApplicationServices
         var onScreenWindows: () -> Set<CGWindowID>? = { WindowServerInfo.onScreenWindows() }
         var parents: ([CGWindowID]) -> [CGWindowID: CGWindowID]? = { NativeWindowParents.read($0) }
         var isGone: (pid_t) -> Bool = { NativeProcessIdentity.isGone($0) }
+        var axWindow: (AXUIElement) -> (pid: pid_t, id: CGWindowID)? = { element in
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(element, &pid) == .success, let id = BackgroundEvents.nativeWindowID(element)
+            else { return nil }
+            return (pid, id)
+        }
         var role: (AXUIElement) -> String? = { AXAccess.read($0, kAXRoleAttribute).value as? String }
         var published: @MainActor (pid_t, TimeInterval) throws -> Bool? = NativeWindowPublication.published
     }
@@ -428,7 +435,9 @@ import ApplicationServices
 
     /// Read-only range validation uses the directory's native window identity,
     /// not a tree node or input recipient. It does not choose a different view.
-    func windowScope(instance: String, root: String?, surface id: String) throws -> (root: String, surface: Surface) {
+    func windowScope(
+        instance: String, root: String?, surface id: String, preferAX: Bool = false
+    ) throws -> (root: String, surface: Surface) {
         let entry = try state.appSelections.entry(instance)
         guard let expected = entry.root, root == nil || root == expected, let selected = surfaces[id],
             selected.owner.isEqual(entry.owner),
@@ -444,18 +453,27 @@ import ApplicationServices
             current = ancestor
         }
         // A closed root never turns an existing App into another document.
-        try validateWindow(selectedRoot)
-        if selected.window != expected { try validateWindow(selected) }
+        try validateWindow(selectedRoot, preferAX: preferAX)
+        if selected.window != expected { try validateWindow(selected, preferAX: preferAX) }
         return (expected, selected)
     }
 
-    func validateWindow(_ surface: Surface) throws {
+    func validateWindow(_ surface: Surface, preferAX: Bool = false) throws {
         try windowServices.owner(surface.owner)
         if let native = surface.native {
-            guard windowServices.process(native.process.pid) == native.process,
-                let window = windowServices.info(native.mapping.id),
+            let stale = DriverError("observed native window closed or its process changed", code: .staleTarget)
+            guard windowServices.process(native.process.pid) == native.process else { throw stale }
+            // The foreground read can confirm a declared root directly with its live provider.
+            // A proxy or missing AX evidence still uses the WindowServer. Input, pixel geometry
+            // and delivery keep their independent native checks.
+            if preferAX, surface.foregroundObservation, surface.declaredCaptureWindowID == native.mapping.id,
+                let root = surface.element, let current = windowServices.axWindow(root),
+                current.pid == native.process.pid, current.id == native.mapping.id,
+                windowServices.role(root) == kAXWindowRole
+            { return }
+            guard let window = windowServices.info(native.mapping.id),
                 (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == native.process.pid
-            else { throw DriverError("observed native window closed or its process changed", code: .staleTarget) }
+            else { throw stale }
             return
         }
         // AX-only surfaces have no independent WindowServer identity. Query the
@@ -834,8 +852,13 @@ import ApplicationServices
         let deadline = min((RequestDiagnostics.deadline ?? .infinity) - 0.2, ProcessInfo.processInfo.systemUptime + 3)
         let path: URL?, installation: NativeInstallation?, echo: [String: String]
         switch scope {
-        case .all: (path, installation, echo) = (nil, nil, [:])
-        case .preferringRunning(let hint): (path, installation, echo) = (nil, nil, ["runningHint": hint])
+        case .all, .runningOnly: (path, installation, echo) = (nil, nil, [:])
+        case .preferringRunning(let hint):
+            // A published installation already identifies one bundle, even
+            // outside the scan roots. Verify its files before reusing its path.
+            let retained = installations[hint]?.identity
+            try retained?.validate()
+            (path, installation, echo) = (retained?.url, nil, ["runningHint": hint])
         case .path(let requested):
             (path, installation, echo) = (URL(fileURLWithPath: requested), nil, ["path": requested])
         case .installation(let id):
@@ -845,8 +868,10 @@ import ApplicationServices
         var limited = false
         let includeSummary: Bool
         if case .all(_, windowSummary: true) = scope { includeSummary = true } else { includeSummary = false }
+        let runningOnly: Bool
+        if case .runningOnly = scope { runningOnly = true } else { runningOnly = false }
         let entries = state.discovery.nativeApplications(
-            path: path, windowSummary: includeSummary, runningHint: echo["runningHint"]
+            path: path, windowSummary: includeSummary, runningHint: echo["runningHint"], runningOnly: runningOnly
         ) {
             let allowed = !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline
             if !allowed { limited = true }
@@ -858,6 +883,7 @@ import ApplicationServices
         if limited { reasons.append("application catalogue time budget; installed entries may be missing") }
         if entries.count > 4096 { reasons.append("application catalogue entry limit") }
         var value = result("applications", began: began, reasons: reasons).merging(echo) { current, _ in current }
+        if runningOnly { value["runningOnly"] = true }
         if case .all(includeEnded: true, _) = scope {
             value["endedApplications"] = state.discovery.endedApplicationIDs
         }
@@ -891,7 +917,7 @@ import ApplicationServices
         }
         let began = Int64(windowServices.observationTime())
         var reasons = [String]()
-        let appChange = try changeStatus(app, application: application, arm: profile == .accessibility).stamp
+        let appChange = try changeStatus(app, application: application, arm: profile != .visual).stamp
         var rootDiscoveryComplete = true
         var provider: [String: Any] = [
             "status": "permissionUnavailable", "attribute": NSNull(), "writeStatus": NSNull()
@@ -950,7 +976,7 @@ import ApplicationServices
             return (native, ax)
         }
         var (native, ax) = try catalogue()
-        if profile == .accessibility, RequestDiagnostics.observationBudget?.boundsAXReads != true,
+        if profile != .visual, RequestDiagnostics.observationBudget?.boundsAXReads != true,
             rootDiscoveryComplete, let pending = NativeWindowPublication.pending(
                 pid: app.processIdentifier, startedAt: Double(began) / 1000, native: native ?? [], ax: ax),
             try await NativeWindowPublication.wait(
@@ -1049,7 +1075,8 @@ import ApplicationServices
                 owner: app, window: window, scope: scope, parent: parent, element: retainedElement,
                 native: retainedNative,
                 queryHint: hint, contentHost: contentHost ?? (profile == .visual ? previous?.contentHost : nil),
-                declaredCaptureWindowID: declaredCaptureWindowID, confirmedParent: !parentUnknown && parent != nil)
+                declaredCaptureWindowID: declaredCaptureWindowID, foregroundObservation: profile == .foreground,
+                confirmedParent: !parentUnknown && parent != nil)
             if profile != .visual, let menu = retainedElement, let retainedNative,
                 retainedNative.process.pid == app.processIdentifier, retainedNative.menuHost == nil,
                 retainedNative.level == Int(CGWindowLevelForKey(.popUpMenuWindow)),

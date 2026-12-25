@@ -69,7 +69,8 @@ def test_optional_observation_finishes_without_releasing_held_input(tmp_path):
         for name in [
             "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLifetime.swift",
             "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift", "Control/NativeDragPair.swift",
-            "Control/NativeDirectedInputDelay.swift", "Control/NativeDragSession.swift", "Read/NativeReadModel.swift",
+            "Control/NativeDirectedInputDelay.swift",
+            "Contracts/NativePointerActivity.swift", "Control/NativeDragSession.swift", "Read/NativeReadModel.swift",
             "Read/Passes/ResolveNativeReadRequest.swift",
         ]
     ]

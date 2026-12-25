@@ -2,7 +2,7 @@
 
 """Provider field names and capability negotiation for native observation."""
 
-from computer_use.native.queries import reading_write_result
+from computer_use.native.queries import reading_foreground_tree, reading_write_result
 from computer_use.native.semantics import (
     FIELDS,
     RAW_NODE_METADATA_FIELDS,
@@ -75,7 +75,26 @@ def read_fields(request, platform, features, options):
     if request.strict_window or strict_native_window:
         options["strict_window"] = True
     if request.fields is not None:
+        # A narrow companion tree participates in the same name lookup as
+        # the window it accompanies. The ordinary (non-viewport) AX matcher
+        # needs the provider's content edges even on empty controls.
+        if platform == "macos" and reading_foreground_tree.get() and request.scope_kind == "window":
+            contents = followed_relations(platform, features, content_only=True)
+            if contents:
+                options["follow_relations"] = list(contents)
         return request.fields
+
+    if (
+        platform == "macos" and reading_foreground_tree.get() and request.scope_kind == "window"
+        and request.children_page is None and request.relation_page is None and not request.text_page
+        and {"nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile"} <= set(features)
+    ):
+        options.update(visible_only=True, focused_element=True, action_detail="none")
+        return [
+            "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXURL", "AXDocument",
+            "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXExpanded", "AXFocused", "AXPlaceholderValue",
+            "AXHelp", "AXValueDescription", "AXRowIndexRange", "AXColumnIndexRange", "AXModal", "AXDisclosing",
+        ]
 
     relations = () if request.scope_kind == "applicationContent" else followed_relations(platform, features)
     if relations:

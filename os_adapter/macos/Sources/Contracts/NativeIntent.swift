@@ -9,6 +9,8 @@ struct NativeIntent {
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
+    let activateOnLaunch: Bool
+    let preferSpotlight: Bool
     let windowVisibility: Bool
     let windowCaptureCatalogue: Bool
     let windowCloseControl: Bool
@@ -22,9 +24,21 @@ struct NativeIntent {
     }
 
     init(_ raw: Any?, mode: String) throws {
-        let hasGlobalInput = (raw as? [String: Any])?["globalInput"] != nil
-        let value = try object(raw, keys: Set(["kind", "parameters"] + (hasGlobalInput ? ["globalInput"] : [])))
+        let keys = Set((raw as? [String: Any])?.keys.map { $0 } ?? [])
+        let hasGlobalInput = keys.contains("globalInput")
+        let value = try object(raw, keys: keys.intersection(
+            ["kind", "parameters", "globalInput", "activateOnLaunch", "preferSpotlight"]))
         kind = try string(value["kind"], label: "intent.kind")
+        activateOnLaunch = keys.contains("activateOnLaunch")
+        if activateOnLaunch {
+            guard kind == "launch", try boolean(value["activateOnLaunch"], label: "intent.activateOnLaunch")
+            else { throw DriverError("activation on launch requires an explicit launch", code: .invalidRequest) }
+        }
+        preferSpotlight = keys.contains("preferSpotlight")
+        if preferSpotlight {
+            guard activateOnLaunch, try boolean(value["preferSpotlight"], label: "intent.preferSpotlight")
+            else { throw DriverError("Spotlight requires a foreground launch", code: .invalidRequest) }
+        }
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
         guard !globalInput || mode == "write" && NativeGlobalInputKind(rawValue: kind) != nil
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }

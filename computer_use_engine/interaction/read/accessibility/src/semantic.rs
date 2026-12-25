@@ -1231,7 +1231,8 @@ fn make_node<'a>(
     let catalogue = required(source.row, "actions")?;
     if string(catalogue, "state")? != "complete" {
         put(&mut node, "actionsUnavailable", Value::Bool(true));
-        if metadata.capabilities.and_then(|caps| caps.get("observationOnly")) == Some(&Value::Bool(true))
+        if (metadata.capabilities.and_then(|caps| caps.get("observationOnly")) == Some(&Value::Bool(true))
+            || crate::facts::foreground_window(catalogue))
             && catalogue.get("state").and_then(Value::as_str) == Some("not_read")
             && seq(catalogue.get("items")).is_empty()
         {
@@ -1839,6 +1840,17 @@ pub(crate) fn project_numbered(
 mod tests {
     use super::*;
     use crate::numbering::{acquisition_aliases, SessionAliases};
+
+    #[test]
+    fn only_the_explicit_foreground_catalogue_can_skip_the_action_notice() {
+        let issue = map([("state", text("not_read")), ("detail", text("foregroundVisibleV1"))]);
+        assert!(crate::facts::foreground_window(&issue));
+        let normalized = |issues| map([("state", text("not_read")), ("issues", Value::Seq(issues))]);
+        assert!(crate::facts::foreground_window(&normalized(vec![issue.clone()])));
+        let failure = map([("state", text("timeout")), ("detail", text("unavailable"))]);
+        assert!(!crate::facts::foreground_window(&normalized(vec![issue, failure])));
+        assert!(!crate::facts::foreground_window(&map([("state", text("not_read"))])));
+    }
 
     fn words(items: &[&str]) -> Value {
         Value::Seq(items.iter().map(|item| text(*item)).collect())

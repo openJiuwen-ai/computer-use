@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hotspot": [18.9, 17.85],
+  "display": { "scale": 1.728 },
+  "move": { "minMs": 120, "maxMs": 280, "pointsPerSecond": 1800, "easing": [0.42, 0, 0.58, 1] },
+  "appearMs": 120,
+  "idle": { "delayMs": 5000, "opacity": 0.6, "fadeMs": 300, "wakeMs": 100 },
+  "press": {
+    "durationMs": 180,
+    "scales": [1, 0.885, 1],
+    "times": [0, 0.36, 1],
+    "doubleDurationMs": 360,
+    "doubleScales": [1, 0.885, 1, 0.885, 1],
+    "doubleTimes": [0, 0.2, 0.5, 0.7, 1]
+  },
+  "ripple": { "durationMs": 300, "fromRadius": 2.2, "toRadius": 12.6, "fromOpacity": 0.83, "color": "#0DAEB8", "width": 1.05 },
+  "drag": { "scale": 0.92, "transitionMs": 90, "minMs": 40, "maxMs": 80, "pointsPerSecond": 2200 },
+  "feedback": { "secondaryColor": "#7987FA", "holdMs": 460, "ringRadius": 4.2, "scrollMs": 245 },
+  "reducedMotion": { "pressedColor": "#43DCCF", "flashMs": 100, "holdUntil": 0.8 }
+}

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from computer_use.identity import WeakIdentityMap
 
-from .png import PNG, decode_png, png_size
+from .png import PNG, decode_png, png_size, rgba_png
 from .primitives import frozen
 from .schema import array, enum, identity, number, obj, string, union
 
@@ -70,7 +70,8 @@ _capture = obj(
         **_interval,
         width=number(integer=True, min=0, exclusiveMin=True),
         height=number(integer=True, min=0, exclusiveMin=True),
-        png=string(),
+        png=string().optional(),
+        windowFrame=string().optional(),
         stopReasons=array(string(nonblank=True, max=4096), max=16).optional(),
         windowState=_window_state.optional(),
         pixelSource=_pixel_source.optional(),
@@ -114,9 +115,10 @@ def _source_facts(metadata, components):
     })
 
 
-def decode_capture(value, kind, scope=None, observed=None, *, components=()):
+def decode_capture(value, kind, scope=None, observed=None, *, components=(), window_frame=None):
     metadata = _capture.parse(value)
-    base64 = metadata.pop("png")
+    base64 = metadata.pop("png", None)
+    frame = metadata.pop("windowFrame", None)
     if "stopReasons" in metadata:
         metadata["stopReasons"] = tuple(metadata["stopReasons"])
     if metadata["kind"] != kind or (scope is not None and metadata["scope"] != scope):
@@ -138,7 +140,18 @@ def decode_capture(value, kind, scope=None, observed=None, *, components=()):
         if kind != "window" or not metadata["startedAt"] <= state["sampledAt"] <= metadata["completedAt"]:
             raise ValueError("protocol: window state is outside its window capture interval")
         metadata["windowState"] = frozen(state)
-    png = decode_png(base64)
+    if frame is not None:
+        width, height = metadata["width"], metadata["height"]
+        if (
+            window_frame is None or frame != window_frame[0] or kind != "window" or base64 is not None
+            or "visualText" in metadata or max(width, height) > 2048
+        ):
+            raise ValueError("protocol: unsolicited local window frame")
+        # Only open the locally generated name. The response is never a path.
+        raw = window_frame[1](window_frame[0], width, height)
+        png = rgba_png(width, height, raw)
+    else:
+        png = decode_png(base64)
     size = png_size(png)
     if metadata["width"] != size["width"] or metadata["height"] != size["height"]:
         raise ValueError("protocol: image dimensions do not match PNG")

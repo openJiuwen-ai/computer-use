@@ -1,0 +1,946 @@
+{
+  "units": "ms",
+  "quantile": "nearest_rank",
+  "environment": {
+    "system": "26.6.1",
+    "chip": "Apple M5 Pro",
+    "model": "Mac17,8",
+    "python": "3.11.16",
+    "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)",
+    "base": "dc6df7a97d6fbf67d98678ab916d28957b035119",
+    "sdk": "computer_use_engine/__init__.py",
+    "rust_sha256": "c0b2b00c6c85b04c37dab8ad8d6c92409ed44c1c4874818b8d2e39ca4e9824a9",
+    "baseline_sha256": "a2d4cd6b28b1bcea26aaa938030f44bc67f9e8bc2a9d918c49114a2f48bb9a11",
+    "release_sha256": "7f55fd8f72c6b65844c44a919273c92cb8feffed2b90992fa704d730b5362a24",
+    "apps": {
+      "地图": ["3.0", "2921.26.4.23.12"],
+      "访达": ["26.4", "1828.6.1"],
+      "文本编辑": ["1.20", "415"],
+      "预览": ["11.0", "1113.5.3"],
+      "系统设置": ["15.0", "15.0"],
+      "活动监视器": ["10.14", "1040"],
+      "计算器": ["12.0", "225"],
+      "Safari": ["26.6", "21624.4.5.11.5"],
+      "Google Chrome": ["159.0.8154.113", "8154.113"]
+    },
+    "driver": "macOS release, parent",
+    "sdk_build": "experimental working tree",
+    "sdk_version": "0.0.1",
+    "source_delta_sha256": "b1fa831fc5f3acd98a38ebedaabc9f76dcea6fe3305cdcd6a7a43dea5796d26f",
+    "source_delta_input": "git diff --no-ext-diff HEAD -- computer_use_engine os_adapter/macos/Sources plus new frames/window.py and Capture/WindowFrameTransfer.swift in this order",
+    "date_local": "2026-12-25 +0800",
+    "final_source_delta_sha256": "84cdf55e83f93de592de866ee2288a965b63b496f40cf1d1d4f4fbec554b780e",
+    "source_delta_scope": "The nine-app suite precedes the legacy capability negotiation fix. final_source_delta_sha256 applies to the last Maps rerun and the automated tests, with the same Release driver."
+  },
+  "baseline": {
+    "地图": {
+      "window_tree": {
+        "n": 21,
+        "p50": 54.672,
+        "p95": 57.957,
+        "max": 59.907,
+        "ge100": 0,
+        "first_ms": 1270.255,
+        "p95_including_first": 59.907,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 212,
+        "max_refs": 212,
+        "tree_queries": 0,
+        "foreground": 21,
+        "gaps": {"tree.observation_incomplete": 21}
+      },
+      "window_tree_fresh": {
+        "n": 21,
+        "p50": 395.611,
+        "p95": 420.738,
+        "max": 426.769,
+        "ge100": 21,
+        "first_ms": 408.28,
+        "p95_including_first": 420.738,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 212,
+        "max_refs": 212,
+        "tree_queries": 21,
+        "foreground": 21,
+        "gaps": {"tree.observation_incomplete": 21}
+      },
+      "window_both": {
+        "n": 21,
+        "p50": 725.332,
+        "p95": 741.385,
+        "max": 742.624,
+        "ge100": 21,
+        "first_ms": 1356.577,
+        "p95_including_first": 742.624,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 214,
+        "max_refs": 214,
+        "tree_queries": 0,
+        "foreground": 21,
+        "gaps": {"tree.observation_incomplete": 21},
+        "images_decoded": 21,
+        "median_png_bytes": 1583771,
+        "sizes": ["1792x1088"]
+      }
+    },
+    "访达": {
+      "tree_fresh": {"n": 21, "p50": 90.323, "p95": 100.494, "max": 104.098, "ge100": 2},
+      "select_with_feedback": {"n": 21, "p50": 142.581, "p95": 155.089, "max": 162.084, "ge100": 21, "globalHID": 21, "feedback_text": 21}
+    }
+  },
+  "reads": {
+    "地图": {
+      "window_tree": {
+        "n": 80,
+        "p50": 9.36,
+        "p95": 16.011,
+        "max": 20.374,
+        "ge100": 0,
+        "first_ms": 132.34,
+        "p95_including_first": 16.084,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 88,
+        "max_refs": 88,
+        "tree_queries": 0,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80}
+      },
+      "window_tree_fresh": {
+        "n": 80,
+        "p50": 66.042,
+        "p95": 72.769,
+        "max": 76.983,
+        "ge100": 0,
+        "first_ms": 54.533,
+        "p95_including_first": 72.769,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 88,
+        "max_refs": 88,
+        "tree_queries": 80,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80}
+      },
+      "window_both": {
+        "n": 80,
+        "p50": 44.723,
+        "p95": 53.149,
+        "max": 85.413,
+        "ge100": 0,
+        "first_ms": 320.195,
+        "p95_including_first": 56.127,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 91,
+        "max_refs": 91,
+        "tree_queries": 2,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80},
+        "images_decoded": 80,
+        "median_png_bytes": 7800535.0,
+        "sizes": ["1792x1088"]
+      },
+      "window_both_fresh": {
+        "n": 80,
+        "p50": 86.098,
+        "p95": 95.086,
+        "max": 97.653,
+        "ge100": 0,
+        "first_ms": 94.76,
+        "p95_including_first": 95.086,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 91,
+        "max_refs": 91,
+        "tree_queries": 80,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80},
+        "images_decoded": 80,
+        "median_png_bytes": 7800535.0,
+        "sizes": ["1792x1088"]
+      },
+      "application_both": {
+        "n": 80,
+        "p50": 44.069,
+        "p95": 80.521,
+        "max": 86.657,
+        "ge100": 0,
+        "first_ms": 69.306,
+        "p95_including_first": 80.521,
+        "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+        "min_refs": 91,
+        "max_refs": 91,
+        "tree_queries": 0,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80},
+        "images_decoded": 80,
+        "median_png_bytes": 7800535.0,
+        "sizes": ["1792x1088"]
+      },
+      "window_image": {
+        "n": 80,
+        "p50": 49.3,
+        "p95": 92.403,
+        "max": 95.24,
+        "ge100": 0,
+        "first_ms": 59.181,
+        "p95_including_first": 92.403,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 7800535.0,
+        "sizes": ["1792x1088"]
+      }
+    },
+    "计算器": {
+      "window_tree_fresh": {
+        "n": 80,
+        "p50": 22.111,
+        "p95": 25.925,
+        "max": 29.639,
+        "ge100": 0,
+        "first_ms": 183.18,
+        "p95_including_first": 26.714,
+        "markers_always": ["1", "7", "9", "×", "乘", "减", "加", "模式", "清除", "等于", "计算器", "除"],
+        "min_refs": 37,
+        "max_refs": 37,
+        "tree_queries": 80,
+        "foreground": 80
+      },
+      "window_both": {
+        "n": 80,
+        "p50": 43.371,
+        "p95": 48.924,
+        "max": 53.072,
+        "ge100": 0,
+        "first_ms": 268.486,
+        "p95_including_first": 49.345,
+        "markers_always": ["1", "7", "9", "×", "乘", "减", "加", "模式", "清除", "等于", "计算器", "除"],
+        "min_refs": 40,
+        "max_refs": 40,
+        "tree_queries": 1,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 525050.0,
+        "sizes": ["294x446"]
+      },
+      "window_both_fresh": {
+        "n": 80,
+        "p50": 43.655,
+        "p95": 49.107,
+        "max": 53.006,
+        "ge100": 0,
+        "first_ms": 51.002,
+        "p95_including_first": 49.709,
+        "markers_always": ["1", "7", "9", "×", "乘", "减", "加", "模式", "清除", "等于", "计算器", "除"],
+        "min_refs": 40,
+        "max_refs": 40,
+        "tree_queries": 80,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 525050.0,
+        "sizes": ["294x446"]
+      },
+      "window_image": {
+        "n": 80,
+        "p50": 43.847,
+        "p95": 49.262,
+        "max": 52.445,
+        "ge100": 0,
+        "first_ms": 39.95,
+        "p95_including_first": 49.262,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 525050.0,
+        "sizes": ["294x446"]
+      }
+    },
+    "预览": {
+      "window_tree_fresh": {
+        "n": 80,
+        "p50": 33.379,
+        "p95": 38.209,
+        "max": 46.69,
+        "ge100": 0,
+        "first_ms": 177.235,
+        "p95_including_first": 38.462,
+        "markers_always": ["CUA Preview Page", "Page 1", "工具栏", "放大", "缩小"],
+        "min_refs": 86,
+        "max_refs": 86,
+        "tree_queries": 80,
+        "foreground": 80
+      },
+      "window_both": {
+        "n": 80,
+        "p50": 43.051,
+        "p95": 47.54,
+        "max": 58.981,
+        "ge100": 0,
+        "first_ms": 270.104,
+        "p95_including_first": 48.09,
+        "markers_always": ["CUA Preview Page", "Page 1", "工具栏", "放大", "缩小"],
+        "min_refs": 89,
+        "max_refs": 89,
+        "tree_queries": 1,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 6059966.0,
+        "sizes": ["1405x1078"]
+      },
+      "window_both_fresh": {
+        "n": 80,
+        "p50": 50.646,
+        "p95": 74.616,
+        "max": 78.943,
+        "ge100": 0,
+        "first_ms": 52.848,
+        "p95_including_first": 74.616,
+        "markers_always": ["CUA Preview Page", "Page 1", "工具栏", "放大", "缩小"],
+        "min_refs": 89,
+        "max_refs": 89,
+        "tree_queries": 80,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 6059966.0,
+        "sizes": ["1405x1078"]
+      },
+      "window_image": {
+        "n": 80,
+        "p50": 43.014,
+        "p95": 47.742,
+        "max": 48.358,
+        "ge100": 0,
+        "first_ms": 79.532,
+        "p95_including_first": 47.778,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 6059966.0,
+        "sizes": ["1405x1078"]
+      }
+    },
+    "系统设置": {
+      "window_tree_fresh": {
+        "n": 80,
+        "p50": 66.623,
+        "p95": 74.961,
+        "max": 77.826,
+        "ge100": 0,
+        "first_ms": 268.044,
+        "p95_including_first": 75.105,
+        "markers_always": ["外观", "搜索", "显示器", "网络", "蓝牙", "设置", "通用"],
+        "min_refs": 148,
+        "max_refs": 148,
+        "tree_queries": 80,
+        "foreground": 80
+      },
+      "window_both": {
+        "n": 80,
+        "p50": 43.063,
+        "p95": 49.758,
+        "max": 88.439,
+        "ge100": 0,
+        "first_ms": 294.74,
+        "p95_including_first": 50.654,
+        "markers_always": ["外观", "搜索", "显示器", "网络", "蓝牙", "设置", "通用"],
+        "min_refs": 151,
+        "max_refs": 151,
+        "tree_queries": 1,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 2088015.0,
+        "sizes": ["787x663"]
+      },
+      "window_both_fresh": {
+        "n": 80,
+        "p50": 78.86,
+        "p95": 87.176,
+        "max": 96.927,
+        "ge100": 0,
+        "first_ms": 84.305,
+        "p95_including_first": 87.176,
+        "markers_always": ["外观", "搜索", "显示器", "网络", "蓝牙", "设置", "通用"],
+        "min_refs": 151,
+        "max_refs": 151,
+        "tree_queries": 80,
+        "foreground": 80,
+        "images_decoded": 80,
+        "median_png_bytes": 2088015.0,
+        "sizes": ["787x663"]
+      }
+    },
+    "活动监视器": {
+      "window_tree_fresh": {
+        "n": 80,
+        "p50": 41.53,
+        "p95": 50.038,
+        "max": 84.651,
+        "ge100": 0,
+        "first_ms": 246.046,
+        "p95_including_first": 50.345,
+        "markers_always": ["CPU", "内存", "搜索", "磁盘", "网络", "能耗", "进程名称"],
+        "min_refs": 131,
+        "max_refs": 131,
+        "tree_queries": 80,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80}
+      },
+      "window_both": {
+        "n": 80,
+        "p50": 43.875,
+        "p95": 61.724,
+        "max": 135.806,
+        "ge100": 1,
+        "first_ms": 261.043,
+        "p95_including_first": 61.968,
+        "markers_always": ["CPU", "内存", "搜索", "磁盘", "网络", "能耗", "进程名称"],
+        "min_refs": 134,
+        "max_refs": 134,
+        "tree_queries": 5,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80},
+        "images_decoded": 80,
+        "median_png_bytes": 2778044.0,
+        "sizes": ["1024x678"]
+      },
+      "window_both_fresh": {
+        "n": 80,
+        "p50": 54.89,
+        "p95": 74.109,
+        "max": 78.353,
+        "ge100": 0,
+        "first_ms": 56.881,
+        "p95_including_first": 74.109,
+        "markers_always": ["CPU", "内存", "搜索", "磁盘", "网络", "能耗", "进程名称"],
+        "min_refs": 134,
+        "max_refs": 134,
+        "tree_queries": 80,
+        "foreground": 80,
+        "gaps": {"tree.observation_incomplete": 80},
+        "images_decoded": 80,
+        "median_png_bytes": 2778044.0,
+        "sizes": ["1024x678"]
+      }
+    }
+  },
+  "native": {
+    "访达": {
+      "tree_fresh": {"n": 70, "p50": 64.204, "p95": 74.1, "max": 75.38, "ge100": 0},
+      "select_with_feedback": {"n": 70, "p50": 77.479, "p95": 85.604, "max": 101.038, "ge100": 1, "globalHID": 70, "feedback_text": 70},
+      "both_fresh": {
+        "n": 69,
+        "p50": 79.564,
+        "p95": 89.24,
+        "max": 93.207,
+        "ge100": 0,
+        "first_ms": 336.441,
+        "p95_including_first": 90.764,
+        "images": 69
+      },
+      "select_with_live_frame": {"n": 70, "p50": 80.57, "p95": 92.215, "max": 105.836, "ge100": 1, "globalHID": 70, "feedback_text": 70},
+      "select_from_previous_feedback": {"n": 70, "p50": 77.829, "p95": 85.183, "max": 104.152, "ge100": 1, "globalHID": 70, "feedback_text": 70}
+    },
+    "文本编辑": {
+      "read": {"n": 70, "p50": 14.79, "p95": 19.068, "max": 22.444, "ge100": 0},
+      "click": {"n": 70, "p50": 41.281, "p95": 48.908, "max": 60.936, "ge100": 0, "globalHID": 70, "feedback_text": 70},
+      "select_all": {"n": 70, "p50": 53.775, "p95": 57.713, "max": 59.651, "ge100": 0, "globalHID": 70, "feedback_text": 70},
+      "type": {
+        "n": 70,
+        "p50": 54.03,
+        "p95": 60.758,
+        "max": 67.365,
+        "ge100": 0,
+        "globalHID": 70,
+        "feedback_text": 70,
+        "confirmed_by_feedback": 70
+      },
+      "both_after_type": {
+        "n": 69,
+        "p50": 51.597,
+        "p95": 67.156,
+        "max": 74.329,
+        "ge100": 0,
+        "first_ms": 243.904,
+        "p95_including_first": 67.258,
+        "images": 69
+      }
+    }
+  },
+  "browser": {
+    "Safari": {
+      "static": {
+        "buttons": 24,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 100.577,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 26.003, "p95": 30.411, "max": 33.767, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.317, "p95": 0.348, "max": 0.362, "ge100": 0},
+        "click": {"n": 60, "p50": 48.338, "p95": 55.935, "max": 76.871, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 48.664, "p95": 56.281, "max": 77.229, "ge100": 0},
+        "receipt": {"n": 60, "p50": 48.344, "p95": 55.94, "max": 76.879, "ge100": 0}
+      },
+      "overlay": {
+        "buttons": 24,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 102.07,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 26.149, "p95": 30.878, "max": 36.031, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.324, "p95": 0.361, "max": 0.437, "ge100": 0},
+        "click": {"n": 60, "p50": 48.942, "p95": 58.389, "max": 71.256, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 49.306, "p95": 58.721, "max": 71.693, "ge100": 0},
+        "receipt": {"n": 60, "p50": 48.949, "p95": 58.4, "max": 71.263, "ge100": 0}
+      },
+      "scroll": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 128.099,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 36.398, "p95": 40.031, "max": 43.016, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.363, "p95": 0.426, "max": 0.625, "ge100": 0},
+        "click": {"n": 60, "p50": 71.838, "p95": 78.713, "max": 101.773, "ge100": 1},
+        "lookup_and_click": {"n": 60, "p50": 72.196, "p95": 79.079, "max": 102.209, "ge100": 1},
+        "receipt": {"n": 60, "p50": 71.845, "p95": 78.719, "max": 101.781, "ge100": 1}
+      },
+      "move": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 120.657,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 36.579, "p95": 39.777, "max": 43.505, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.374, "p95": 0.414, "max": 0.472, "ge100": 0},
+        "click": {"n": 60, "p50": 72.935, "p95": 81.795, "max": 102.385, "ge100": 1},
+        "lookup_and_click": {"n": 60, "p50": 73.325, "p95": 82.146, "max": 102.857, "ge100": 1},
+        "receipt": {"n": 60, "p50": 72.943, "p95": 81.8, "max": 102.393, "ge100": 1}
+      },
+      "viewport": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 281.882,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "view": "both",
+        "fresh_tree": true,
+        "image_size": [1792, 1122],
+        "images": 62,
+        "mode": "scroll",
+        "read": {"n": 60, "p50": 64.848, "p95": 82.461, "max": 83.907, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.464, "p95": 0.512, "max": 0.59, "ge100": 0},
+        "click": {"n": 60, "p50": 74.158, "p95": 84.501, "max": 109.272, "ge100": 1},
+        "lookup_and_click": {"n": 60, "p50": 74.643, "p95": 84.972, "max": 109.862, "ge100": 1},
+        "receipt": {"n": 60, "p50": 74.165, "p95": 84.508, "max": 109.283, "ge100": 1}
+      }
+    },
+    "Google Chrome": {
+      "static": {
+        "buttons": 24,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 90.511,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 26.696, "p95": 32.382, "max": 34.158, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.336, "p95": 0.365, "max": 0.413, "ge100": 0},
+        "click": {"n": 60, "p50": 50.65, "p95": 59.695, "max": 71.801, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 50.981, "p95": 60.041, "max": 72.214, "ge100": 0},
+        "receipt": {"n": 60, "p50": 50.657, "p95": 59.701, "max": 71.81, "ge100": 0}
+      },
+      "overlay": {
+        "buttons": 24,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 80.293,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 27.353, "p95": 32.105, "max": 34.539, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.343, "p95": 0.376, "max": 0.406, "ge100": 0},
+        "click": {"n": 60, "p50": 52.226, "p95": 60.033, "max": 75.886, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 52.584, "p95": 60.384, "max": 76.281, "ge100": 0},
+        "receipt": {"n": 60, "p50": 52.231, "p95": 60.04, "max": 75.894, "ge100": 0}
+      },
+      "scroll": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 110.986,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 38.951, "p95": 46.455, "max": 52.652, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.396, "p95": 0.422, "max": 0.449, "ge100": 0},
+        "click": {"n": 60, "p50": 68.582, "p95": 73.761, "max": 95.023, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 68.993, "p95": 74.146, "max": 95.45, "ge100": 0},
+        "receipt": {"n": 60, "p50": 68.589, "p95": 73.767, "max": 95.032, "ge100": 0}
+      },
+      "move": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 99.35,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "read": {"n": 60, "p50": 40.801, "p95": 50.071, "max": 55.065, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.397, "p95": 0.426, "max": 0.437, "ge100": 0},
+        "click": {"n": 60, "p50": 68.211, "p95": 77.612, "max": 92.721, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 68.617, "p95": 78.003, "max": 93.158, "ge100": 0},
+        "receipt": {"n": 60, "p50": 68.218, "p95": 77.619, "max": 92.729, "ge100": 0}
+      },
+      "viewport": {
+        "buttons": 3000,
+        "requested": 60,
+        "complete": true,
+        "first_read_ms": 260.065,
+        "immediate_matches": 60,
+        "observations": {"available": 60},
+        "verified_receipts": 60,
+        "view": "both",
+        "fresh_tree": true,
+        "image_size": [1792, 1122],
+        "images": 62,
+        "mode": "scroll",
+        "read": {"n": 60, "p50": 68.239, "p95": 81.608, "max": 86.437, "ge100": 0},
+        "lookup": {"n": 60, "p50": 0.475, "p95": 0.552, "max": 0.599, "ge100": 0},
+        "click": {"n": 60, "p50": 70.839, "p95": 79.534, "max": 96.478, "ge100": 0},
+        "lookup_and_click": {"n": 60, "p50": 71.348, "p95": 80.057, "max": 97.039, "ge100": 0},
+        "receipt": {"n": 60, "p50": 70.846, "p95": 79.541, "max": 96.486, "ge100": 0}
+      }
+    }
+  },
+  "fresh_frames": {
+    "Safari": {
+      "verified": 180,
+      "requested": 180,
+      "first_read_ms": 340.594,
+      "observe": false,
+      "click": {"n": 180, "p50": 22.897, "p95": 28.232, "max": 52.385, "ge100": 0},
+      "both": {"n": 180, "p50": 64.444, "p95": 69.384, "max": 91.071, "ge100": 0},
+      "point": {"n": 180, "p50": 0.162, "p95": 0.187, "max": 0.257, "ge100": 0},
+      "click_and_read": {"n": 180, "p50": 87.962, "p95": 91.591, "max": 113.71, "ge100": 3}
+    },
+    "Google Chrome": {
+      "verified": 180,
+      "requested": 180,
+      "first_read_ms": 233.71,
+      "observe": false,
+      "click": {"n": 180, "p50": 22.204, "p95": 27.783, "max": 50.357, "ge100": 0},
+      "both": {"n": 180, "p50": 64.917, "p95": 70.947, "max": 77.101, "ge100": 0},
+      "point": {"n": 180, "p50": 0.159, "p95": 0.186, "max": 0.233, "ge100": 0},
+      "click_and_read": {"n": 180, "p50": 87.374, "p95": 94.108, "max": 111.269, "ge100": 1}
+    }
+  },
+  "window_stream": {"nominal_fps": 23, "warm_wait_limit_ms": 55, "first_wait_limit_ms": 180},
+  "fit": "foreground, same driver session, fixed window except application_both. *_fresh clears the AX batch before each call. first_ms is listed apart from the quantiles.",
+  "read_checks": {
+    "tree": "references and markers on every observation",
+    "image": "nonempty decoded PNG",
+    "feedback": "automatic observation included in action time",
+    "receipts": "trusted browser click and globalHID evidence",
+    "fresh_frames": "previous PNG point followed by immediate AX text and pixel checks before next click"
+  },
+  "test_suite": {
+    "python_pass": 5236,
+    "python_skipped": 17,
+    "swift_pass": 1433,
+    "atexit_event_loop_closed": 0,
+    "python_sets": {"pytest": 2990, "morepy": 859, "namesuite": 142, "mcpsuite": 1245},
+    "image_delivery_subset_rerun": 82,
+    "negotiation_regression": {
+      "trigger": "Simulated Windows connection with a completed handshake and no nativeFrameStreamV1. Optional streaming attempted another connection.",
+      "before_at_exit_errors": 4,
+      "extra_driver_connections": {"baseline": 4, "before": 4, "after": 0}
+    }
+  },
+  "lookup": {
+    "地图": {
+      "放大": {"n": 60, "p50": 77.127, "p95": 81.83, "max": 88.115, "ge100": 0},
+      "缩小": {"n": 60, "p50": 76.913, "p95": 82.227, "max": 85.929, "ge100": 0},
+      "路线": {"n": 60, "p50": 77.67, "p95": 84.226, "max": 92.587, "ge100": 0},
+      "指南针": {"n": 60, "p50": 77.981, "p95": 84.265, "max": 84.951, "ge100": 0}
+    },
+    "预览": {
+      "放大": {"n": 40, "p50": 0.42, "p95": 0.484, "max": 0.564, "ge100": 0},
+      "缩小": {"n": 40, "p50": 0.332, "p95": 0.37, "max": 0.381, "ge100": 0}
+    },
+    "计算器": {
+      "7": {"n": 40, "p50": 0.315, "p95": 0.351, "max": 0.374, "ge100": 0},
+      "等于": {"n": 40, "p50": 0.225, "p95": 0.271, "max": 0.283, "ge100": 0}
+    },
+    "before_expansion": {
+      "app": "地图",
+      "type": "exact name, prior experimental revision with sampled tree",
+      "keys": {
+        "放大": [240.301, 222.094, 228.787],
+        "缩小": [234.502, 239.794, 229.62],
+        "路线": [227.669, 231.723, 237.281],
+        "指南针": [218.891, 230.693, 227.027]
+      }
+    },
+    "before_companion_relations": {
+      "Safari": {
+        "lookup": {"n": 60, "p50": 828.237, "p95": 845.791, "max": 851.62, "ge100": 60},
+        "lookup_and_click": {"n": 60, "p50": 902.082, "p95": 921.306, "max": 926.792, "ge100": 60}
+      },
+      "Google Chrome": {
+        "lookup": {"n": 60, "p50": 1046.736, "p95": 1074.305, "max": 1096.997, "ge100": 60},
+        "lookup_and_click": {"n": 60, "p50": 1113.481, "p95": 1142.415, "max": 1172.934, "ge100": 60}
+      }
+    },
+    "by_reference": {
+      "系统设置": {
+        "蓝牙": {"by_number": {"n": 60, "p50": 0.195, "p95": 0.223, "max": 0.254, "ge100": 0}},
+        "通用": {"by_number": {"n": 60, "p50": 0.122, "p95": 0.146, "max": 0.164, "ge100": 0}}
+      },
+      "活动监视器": {
+        "内存": {
+          "by_number": {"n": 60, "p50": 0.189, "p95": 0.217, "max": 0.237, "ge100": 0},
+          "by_path": {"n": 60, "p50": 50.888, "p95": 52.223, "max": 54.064, "ge100": 0}
+        },
+        "能耗": {
+          "by_number": {"n": 60, "p50": 0.186, "p95": 0.209, "max": 0.22, "ge100": 0},
+          "by_path": {"n": 60, "p50": 51.156, "p95": 57.252, "max": 58.656, "ge100": 0}
+        }
+      }
+    }
+  },
+  "checks": {
+    "stream_disabled": {
+      "app": "地图",
+      "n": 5,
+      "first_ms": 685.12,
+      "sample_ms": [274.502, 277.999, 273.517, 275.405, 281.41],
+      "valid_images": 5,
+      "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"]
+    },
+    "sustained": {
+      "app": "地图",
+      "working_set_MiB": {
+        "0": [146, 66],
+        "20": [397, 67],
+        "40": [399, 67],
+        "60": [400, 68],
+        "80": [403, 68],
+        "100": [403, 68],
+        "120": [403, 68],
+        "140": [403, 68],
+        "160": [403, 68],
+        "180": [403, 68],
+        "200": [418, 68],
+        "220": [418, 68]
+      },
+      "columns": ["SDK host", "sum of descendant processes"],
+      "timing": {"n": 220, "p50": 44.3, "p95": 64.4, "max": 99.1}
+    },
+    "background_read": {
+      "foreground_kept": "地图",
+      "background_app": "计算器",
+      "tree": 3,
+      "both": 3,
+      "verified_images": 3,
+      "prepare_observation_calls": 0,
+      "foreground_tree_queries": 0,
+      "source_delta_sha256": "4217a783fc22639b17d8dd08f8bbaf45e3c190d340fbf1e18d29e834c353fe2c",
+      "first_stream_start_timeout_ms": 15001.515,
+      "capture_ms": [258.477, 65.082, 64.727]
+    },
+    "map_reads_before_name_lookup": {"n": 60, "p50": 87.479, "p95": 94.426, "max": 106.865, "ge100": 2, "first_ms": 307.62, "verified_images": 61},
+    "disk_final_match": true,
+    "finder_confirmations": 210,
+    "notes": ["The media service and application processes are outside the SDK RSS columns.", "First frame is separate. Earlier sessions with no image are recorded under first_image_failures_observed_earlier."],
+    "name_limitations": {
+      "profile": "expanded viewport diagnostic build",
+      "bare_names": {"系统设置": ["通用", "蓝牙"], "活动监视器": ["内存"]},
+      "result": "observation_incomplete",
+      "detail": "Values of static text with unavailable candidate descriptions, or multiple controls sharing one name. Use the numbered item or a role-qualified path."
+    },
+    "preview": {
+      "key": {"n": 60, "p50": 70.637, "p95": 76.647, "max": 86.712, "ge100": 0},
+      "both": {"n": 60, "p50": 74.345, "p95": 81.828, "max": 88.778, "ge100": 0},
+      "immediate_page_feedback": 60,
+      "immediate_both": 60,
+      "confirmed": 60,
+      "extra_reads": 0
+    },
+    "live_table": {
+      "case": "活动监视器, freshly read AX + PNG, then numbered and radioButton + name lookups of 内存 and 能耗, compare bindings",
+      "before": {
+        "driver_sha256": "352d121d04e7faa6b6cee8bacb5337fd9a53723bde859159c7e987ed4796847f",
+        "source_delta_sha256": "5613c579236ffbc59dc819e653f630108c499d18a9394ff8afe0909fb49a59bc",
+        "fresh_both": {
+          "n": 80,
+          "p50": 60.5,
+          "p95": 78.941,
+          "max": 384.775,
+          "ge100": 1,
+          "first_ms": 58.791,
+          "p95_including_first": 78.941,
+          "markers_always": ["CPU", "内存", "搜索", "磁盘", "网络", "能耗"],
+          "marker_misses": [{"index": 24, "ms": 384.775, "refs": 427, "missing": ["进程名称"], "nodes_ms": [304.624, 2.435]}],
+          "min_refs": 134,
+          "max_refs": 427,
+          "tree_queries": 80,
+          "foreground": 80,
+          "gaps": {"tree.observation_incomplete": 80},
+          "images_decoded": 80,
+          "median_png_bytes": 2778044.0,
+          "sizes": ["1024x678"]
+        },
+        "lookups": {
+          "attempts": 120,
+          "matched": 118,
+          "path_ms": {"n": 120, "p50": 50.904, "p95": 54.362, "max": 737.44, "ge100": 2},
+          "number_ms": {"n": 120, "p50": 0.19, "p95": 0.22, "max": 0.249, "ge100": 0},
+          "errors": [{"code": "observation_incomplete", "ms": 732.232}, {"code": "observation_incomplete", "ms": 737.44}]
+        },
+        "instrumented": {
+          "driver_sha256": "416e9c770e0bf2e0dbd1b6cb3adaab47b61a9144b1b8acf7611969182b6c61c1",
+          "lookups": {
+            "attempts": 490,
+            "matched": 485,
+            "path_ms": {"n": 490, "p50": 76.706, "p95": 83.593, "max": 815.634, "ge100": 7},
+            "number_ms": {"n": 490, "p50": 0.197, "p95": 0.221, "max": 0.262, "ge100": 0},
+            "errors": [{"code": "observation_incomplete", "ms": 815.634}, {"code": "observation_incomplete", "ms": 793.02}, {"code": "observation_incomplete", "ms": 810.185}, {"code": "observation_incomplete", "ms": 789.631}, {"code": "observation_incomplete", "ms": 795.638}]
+          },
+          "invalid_descendants": 5,
+          "ax_error": -25202,
+          "separate_fresh_both": {"n": 500, "p50": 74.174, "p95": 85.084, "max": 154.47, "ge100": 7, "all_markers": 500}
+        }
+      },
+      "after": {
+        "lookups": {
+          "attempts": 600,
+          "matched": 600,
+          "path_ms": {"n": 600, "p50": 50.947, "p95": 54.496, "max": 132.03, "ge100": 3},
+          "number_ms": {"n": 600, "p50": 0.193, "p95": 0.22, "max": 0.263, "ge100": 0},
+          "errors": []
+        },
+        "fresh_both": {
+          "n": 299,
+          "p50": 56.337,
+          "p95": 73.404,
+          "max": 125.154,
+          "ge100": 3,
+          "first_ms": 362.05,
+          "including_first": {"n": 300, "p50": 56.337, "p95": 73.404, "max": 362.05, "ge100": 4},
+          "all_markers": 300,
+          "markers_missing": [],
+          "images_decoded": 300
+        }
+      }
+    },
+    "first_image_failures_observed_earlier": [{"app": "计算器", "mode": "background", "issue": "First PNG was not decodable in a supplementary run."}, {"app": "地图", "mode": "foreground", "issue": "First read returned no screenshot in a supplementary run."}, {"app": "Safari", "mode": "foreground", "issue": "Error -3801 at first screenshot during diagnostics."}, {"app": "计算器", "mode": "background", "issue": "No first frame after stream start timed out. Capture error -3801. The next session kept Maps frontmost for 6 reads, with 3 valid PNGs."}, {"app": "地图", "mode": "foreground", "issue": "First read in the session immediately after the background check returned no image. The next session returned 61 valid images."}],
+    "new_sessions": {
+      "地图": {
+        "foreground_app": "地图",
+        "n": 12,
+        "valid": 12,
+        "timing_success": {"n": 12, "p50": 289.748, "p95": 316.299, "max": 316.299, "ge100": 12},
+        "issues": []
+      }
+    },
+    "identical_pixel_probe": {
+      "scope": "Maps, same native executable. Before and after SDK drawing reuse. All image requests get a new capture.",
+      "before": {
+        "source_delta_sha256": "4217a783fc22639b17d8dd08f8bbaf45e3c190d340fbf1e18d29e834c353fe2c",
+        "loaded_window_both_fresh": {
+          "n": 80,
+          "p50": 92.725,
+          "p95": 108.809,
+          "max": 123.283,
+          "ge100": 19,
+          "first_ms": 95.01,
+          "p95_including_first": 108.809,
+          "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+          "min_refs": 91,
+          "max_refs": 91,
+          "tree_queries": 80,
+          "foreground": 80,
+          "gaps": {"tree.observation_incomplete": 80},
+          "images_decoded": 80,
+          "median_png_bytes": 7800535.0,
+          "sizes": ["1792x1088"]
+        },
+        "window_both": {
+          "n": 80,
+          "p50": 47.309,
+          "p95": 84.999,
+          "max": 90.039,
+          "ge100": 0,
+          "first_ms": 319.182,
+          "p95_including_first": 86.107,
+          "markers_always": ["指南针", "搜索", "放大", "缩小", "路线"],
+          "min_refs": 91,
+          "max_refs": 91,
+          "tree_queries": 1,
+          "foreground": 80,
+          "gaps": {"tree.observation_incomplete": 80},
+          "images_decoded": 80,
+          "median_png_bytes": 7800535.0,
+          "sizes": ["1792x1088"]
+        },
+        "control_pairs": 81,
+        "identical": 53,
+        "different": 28,
+        "rendered": 82
+      },
+      "after": {
+        "control_pairs": 242,
+        "identical": 152,
+        "different": 90,
+        "rendered": 91,
+        "window_both_fresh": {"n": 80, "p50": 87.547, "p95": 98.772, "max": 113.393, "ge100": 3},
+        "window_both": {"n": 80, "p50": 42.663, "p95": 50.908, "max": 55.953, "ge100": 0},
+        "window_image": {"n": 80, "p50": 82.554, "p95": 92.426, "max": 99.262, "ge100": 0}
+      }
+    },
+    "final_maps": {
+      "both": {
+        "n": 100,
+        "p50": 43.895,
+        "p95": 52.82,
+        "max": 98.332,
+        "ge100": 0,
+        "first_ms": 408.891,
+        "verified_images": 101,
+        "markers": ["搜索", "放大", "缩小", "路线", "指南针"]
+      },
+      "both_fresh": {
+        "n": 100,
+        "p50": 87.785,
+        "p95": 94.845,
+        "max": 102.718,
+        "ge100": 1,
+        "first_ms": 313.343,
+        "verified_images": 101,
+        "markers": ["搜索", "放大", "缩小", "路线", "指南针"]
+      }
+    }
+  },
+  "summary": {
+    "native_read_groups": 20,
+    "native_reads": 1600,
+    "native_images_decoded": 1120,
+    "native_reads_ge100": 1,
+    "native_read_marker_misses": 0,
+    "max_native_read_p95": 95.086,
+    "max_native_read_p95_including_first": 95.086,
+    "max_finder_textedit_p95": 92.215,
+    "browser_verified_clicks": 600,
+    "browser_immediate_feedback": 600,
+    "max_browser_read_p95": 82.461,
+    "max_browser_click_p95": 84.501,
+    "max_browser_lookup_and_click_p95": 84.972,
+    "browser_click_and_fresh_image_verified": 360,
+    "max_browser_click_and_fresh_image_p95": 94.108
+  }
+}
