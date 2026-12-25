@@ -11,8 +11,10 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 
 from computer_use_agent import AgentConfig, create_agent
+from computer_use_agent.diagnosis import diagnose
 from computer_use_agent.outcome import execution_facts
 from computer_use_agent.rails import ComputerUseRail
+from computer_use_agent.script_policy import SDKScriptPolicy
 
 from .conftest import answer, tool_call
 
@@ -191,3 +193,20 @@ def test_ordinary_rail_explains_an_sdk_binding_error_using_only_worker_diagnosti
         asyncio.run(rail.after_tool_call(AgentCallbackContext(agent=None, inputs=inputs)))
         assert ("computer.list_windows(app_name=" in inputs.tool_msg.content) == trusted
         assert "finish_task" not in inputs.tool_msg.content
+
+
+def test_sdk_only_policy_uses_common_diagnosis_without_a_realtime_session():
+    policy = SDKScriptPolicy()
+    code = "app.read()"
+    assert policy.check(code) is None
+    assert policy.check("import subprocess").kind == "script_policy"
+    failure = {"code": "input_unavailable", "target": "Test window", "effect": "none"}
+    progress = {"completion": "finished", "isError": True, "receiptCount": 0, "failure": failure}
+    facts = execution_facts({"execution_progress": progress})
+    diagnosis = diagnose(code, facts, {})
+    policy.observe(code, diagnosis)
+    assert policy.check(code) is None
+    policy.observe(code, diagnosis)
+    assert policy.check("app.read( ) # retry").kind == "repeat"
+    assert policy.check("computer.list_apps()") is None
+    assert SDKScriptPolicy().check(code) is None

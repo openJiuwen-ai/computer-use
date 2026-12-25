@@ -62,17 +62,13 @@ class RealtimeMetrics:
         self._vision_recoveries = 0
         self.vision_app = ""
         self.on_vision = None
-        self.tool_source_chars = 0
         self.tool_sent_chars = 0
         self.tool_sent_bytes = 0
-        self.tool_context_reductions = 0
         self.tool_image_frames = 0
 
-    def tool_context(self, source, content, output):
-        self.tool_source_chars += len(source)
+    def tool_result(self, content, output):
         self.tool_sent_chars += len(content)
         self.tool_sent_bytes += len(output.encode("utf-8"))
-        self.tool_context_reductions += int(len(content) < len(source))
 
     def mark(self, kind, **fields):
         at = monotonic()
@@ -190,10 +186,8 @@ class RealtimeMetrics:
             "completed": completed,
             **(
                 {
-                    "tool_source_chars": self.tool_source_chars,
                     "tool_sent_chars": self.tool_sent_chars,
                     "tool_sent_bytes": self.tool_sent_bytes,
-                    "tool_context_reductions": self.tool_context_reductions,
                     "tool_image_frames": self.tool_image_frames,
                 }
                 if self.tool_sent_bytes

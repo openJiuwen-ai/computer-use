@@ -86,7 +86,7 @@ def test_non_sdk_script_rejected_before_dispatch_and_target_check(code):
     assert output["success"] is output["dispatched"] is False
     assert reply.local["script_dispatched"] is False
     assert "SDK" in output["error"] and "execution_progress" not in output
-    assert executor.recovery.refusal_kind(call) == "script_policy"
+    assert executor.policy.check(code).kind == "script_policy"
     dispatch.assert_not_called()
     executor._check_target.assert_not_awaited()
     executor._toolkit.call.assert_not_awaited()
@@ -262,7 +262,7 @@ def test_non_sdk_attribute_error_has_no_catalogue_advice(code, error):
 
 @pytest.mark.parametrize("app, auto", [("Editor", False), (None, True), (None, False)])
 def test_discovery_prompt_has_consistent_tool_session_and_window_scope(app, auto):
-    from computer_use_agent.realtime.context import desktop_instructions
+    from computer_use_agent.cli.realtime import desktop_instructions
 
     args = SimpleNamespace(app=app, window="Draft" if app else None, allow_global_input=False, auto_window=auto)
     prompt = desktop_instructions(args)

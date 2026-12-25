@@ -76,7 +76,7 @@ async def _follow(raw, *, success=True):
         assert not reset
         received.append(meta)
 
-    executor = DesktopExecutor(toolkit, visual=True, follow_window=follow)
+    executor = DesktopExecutor(toolkit, follow_window=follow)
     reply = await executor.execute(FunctionCall("1", "computer_use", {"code": "app.read()"}))
     assert "fallbackPixels" not in reply.content and "observedImage" not in reply.content
     meta = reply.local.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})

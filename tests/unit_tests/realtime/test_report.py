@@ -19,7 +19,7 @@ def _tool(*results, **kwargs):
     tool = SimpleNamespace(card=SimpleNamespace(name="computer_use", description="", input_params={}))
     toolkit = SimpleNamespace(tools=[tool], call=desktop_call(*results))
     metrics = RealtimeMetrics()
-    return DesktopExecutor(toolkit, metrics=metrics, goal_hint="PRIVATE GOAL", **kwargs), metrics
+    return DesktopExecutor(toolkit, metrics=metrics, **kwargs), metrics
 
 
 def _call(key, code="app.read(window=w)"):

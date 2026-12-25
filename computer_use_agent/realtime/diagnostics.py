@@ -118,10 +118,8 @@ _COUNTS = (
     "output_tokens",
     "uploaded_audio_ms",
     "corrections",
-    "tool_source_chars",
     "tool_sent_chars",
     "tool_sent_bytes",
-    "tool_context_reductions",
     "tool_image_frames",
 )
 _EVENTS = {

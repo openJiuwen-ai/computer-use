@@ -100,7 +100,6 @@ class RealtimeRuntime:
         self._checked_end = False
         self.dispatched = set()
         self.hint = ""
-        self.focus = ""
         self._details = 0
         self.reference = None
         self._sample_lock = asyncio.Lock()
@@ -228,13 +227,6 @@ class RealtimeRuntime:
             self.status("replanning")
             if self.dispatched.intersection(conflicts):
                 self.text("已发出的操作可能已经生效，改口无法撤回这些操作。")
-        if control:
-            # Only for local AX ranking. Never promote model-derived speech to instructions.
-            change = reply.calls[0].arguments.get("change", "")
-            if control == "REVISE":
-                self.focus = change
-            elif change:
-                self.focus = (self.focus + " " + change)[-512:]
         if control in ("EXTEND", "REVISE"):
             self.revision += 1
             fields = reply.calls[0].arguments
@@ -318,7 +310,6 @@ class RealtimeRuntime:
             if kind == "start":
                 self._checked_end = False
                 if self.idle:
-                    self.focus = ""
                     self._details = 0
                 self.idle = False
                 self.utterance += 1
@@ -345,7 +336,6 @@ class RealtimeRuntime:
                 self.metrics.mark("end", utterance=self.utterance)
             elif kind == "abort":
                 self.speaking = False
-                self.focus = ""
                 await self.session.clear_media()
                 self._pcm_pending = self._frame_pending = False
                 await self._flush_receipts()

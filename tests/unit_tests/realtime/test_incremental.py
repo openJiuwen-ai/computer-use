@@ -388,6 +388,7 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
         peer = Peer(monkeypatch)
         started, release = asyncio.Event(), asyncio.Event()
         frames = []
+        tree = "Tree: full\n" + "button 状态\n" * 1200 + "最后一项"
 
         async def capture(self):
             color = "blue" if changed and started.is_set() else "red"
@@ -402,7 +403,7 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
             assert before_dispatch()
             started.set()
             await release.wait()
-            return ToolOutput(success=True, data={"content": "ok"})
+            return ToolOutput(success=True, data={"content": tree})
 
         monkeypatch.setattr(realtime.WindowSource, "capture", capture)
         monkeypatch.setattr(realtime.WindowSource, "check_target", check)
@@ -450,6 +451,7 @@ def test_watch_during_action_then_force_frame_after_receipt(monkeypatch, changed
             assert len(json.dumps(setup, ensure_ascii=False)) < 7000
             assert "fixture" in setup["instructions"] and "no global" in setup["instructions"].lower()
             assert "task" not in peer.outputs()["tool"]
+            assert peer.outputs()["tool"]["content"] == tree
             assert metrics.outcome == "completed"
 
     asyncio.run(run())

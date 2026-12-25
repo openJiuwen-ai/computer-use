@@ -120,7 +120,7 @@ def test_direct_turn_keeps_counts_not_dynamic_data(connect, tmp_path):
     metrics.record(Response(input_tokens=25, output_tokens=2))
     metrics.frame_sent()
     metrics.tool_started()
-    metrics.tool_context(PRIVATE * 2, PRIVATE, PRIVATE)
+    metrics.tool_result(PRIVATE, PRIVATE)
     metrics.tool_image_frames += 1
     metrics.mark("tool_returned", code=PRIVATE)
     with pytest.raises(failure):
@@ -129,11 +129,8 @@ def test_direct_turn_keeps_counts_not_dynamic_data(connect, tmp_path):
     assert record["exception"] == "RuntimeError" and record["stage"] == "receive"
     assert record["tool_calls"] == record["frames_sent"] == record["responses"] == 1
     assert record["input_tokens"] == 25 and record["last_event"] == "response_requested"
-    assert record["tool_source_chars"] == len(PRIVATE) * 2 and record["tool_sent_chars"] == len(PRIVATE)
-    assert (
-        record["tool_sent_bytes"] == len(PRIVATE)
-        and record["tool_image_frames"] == record["tool_context_reductions"] == 1
-    )
+    assert record["tool_sent_chars"] == len(PRIVATE)
+    assert record["tool_sent_bytes"] == len(PRIVATE) and record["tool_image_frames"] == 1
 
 
 def test_recording_error_does_not_hide_original_exception(connect, tmp_path):

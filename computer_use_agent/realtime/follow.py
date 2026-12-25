@@ -60,7 +60,7 @@ class FollowingVision(ActionVision):
         """Only trusted, structured worker metadata can switch the sampler. Never parse prints."""
         self._fallback = None
         if not reset and "observedWindow" not in meta:
-            return False
+            return
         row = None if reset else meta["observedWindow"]
         key = None
         title = ""
@@ -78,7 +78,7 @@ class FollowingVision(ActionVision):
             if meta.get("fallbackPixels"):
                 self._fallback = meta["fallbackPixels"], monotonic()
             if key == self._target and self._source is not None and self._source.accepts_target(title, native):
-                return self.reference is not None or self._fallback is not None
+                return
         self._target = key
         self._epoch += 1
         self._initial = None
@@ -93,9 +93,6 @@ class FollowingVision(ActionVision):
             self._metrics.vision_status("capturing", row["app"])
         else:
             self._metrics.vision_status("waiting")
-        # A verified image already covers this observation for AX budgeting.
-        # It only becomes completion evidence after actual submission.
-        return self._fallback is not None
 
     def current(self, frame):
         return frame.epoch == self._epoch

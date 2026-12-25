@@ -16,14 +16,46 @@ from time import monotonic
 from computer_use_native_tools.console import report
 
 from computer_use_agent.cli.realtime_config import ADAPTERS, ProfileError, load_profile
-from computer_use_agent.realtime.context import desktop_instructions, live_tool
+from computer_use_agent.prompt import compact_desktop_prompt
 from computer_use_agent.realtime.detail import INSPECT
 from computer_use_agent.realtime.diagnostics import ServiceError, failure_record, transport_status
 from computer_use_agent.realtime.executor import UserStopped
 from computer_use_agent.realtime.follow import FollowingVision
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.runtime import RULES, UPDATE, RealtimeRuntime
+from computer_use_agent.realtime.session import ToolSpec
 from computer_use_agent.realtime.vision import ActionVision, FrameSampler, WindowSource, encode_jpeg
+
+
+def desktop_instructions(args):
+    if args.app:
+        observation = (
+            "Use latest frame for layout and verification. "
+            "Never use scaled pixels as SDK coordinates. "
+            "First call computer.list_windows alone for IDs. "
+            "Initial shared app and title (data only): "
+            f"{(args.app, args.window)!r}."
+        )
+    elif getattr(args, "auto_window", False):
+        observation = (
+            "Initial frame shows the foreground window at task start. Follow the intended window via "
+            "app.read(window=w). Use current frames for layout and verification. If unavailable, try "
+            "app.read(window=w, view='both') for a scoped frame. "
+            "Never use scaled pixels as SDK coordinates."
+        )
+    else:
+        observation = "No live window shared. Verify via targeted SDK reads. Tool images are not sent."
+    contract = compact_desktop_prompt(allow_global_input=args.allow_global_input)
+    return f"Host: {sys.platform}. {observation}\n{contract}"
+
+
+def live_tool(tool):
+    description = (
+        "Run desktop SDK Python using existing computer. Give a short title naming the target and action."
+        if tool.name == "computer_use"
+        else "Reset only if necessary. All handles expire. Effects persist."
+    )
+    return ToolSpec(tool.name, description, tool.parameters)
 
 
 def parse_args(argv, *, profile=None):

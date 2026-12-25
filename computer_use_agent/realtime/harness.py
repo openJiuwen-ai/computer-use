@@ -99,11 +99,7 @@ class RealtimeTurn:
 
         self.executor = DesktopExecutor(
             self.agent.toolkit,
-            goal_hint=args.task,
-            visual=vision is not None,
-            shared_app=args.app if vision else None,
             follow_window=getattr(vision, "follow", None),
-            window_title=args.window if vision else None,
             metrics=metrics,
             on_dispatch=before_dispatch,
             check_target=check_target,
@@ -167,9 +163,8 @@ class RealtimeTurn:
             reply = await self.runtime.next_decision()
             self._check_active()
             if self.runtime.revision != self.revision:
-                changes = [c for version, c in self.runtime.changes if version > self.revision]
                 self.revision = self.runtime.revision
-                self.executor.new_goal(extend=all(c["decision"] == "EXTEND" for c in changes))
+                self.executor.new_goal()
             handled = await self.task.review(
                 self.runtime,
                 reply.calls,
@@ -221,7 +216,6 @@ class RealtimeTurn:
                     call,
                     before_dispatch=lambda: self.runtime.before_dispatch(call.call_id),
                     early=self.runtime.pending[call.call_id].partial,
-                    focus=self.runtime.focus,
                 )
             await self.runtime.result(call, reply)
             return ToolOutput(success=reply.success, data={"content": reply.content, **reply.local})

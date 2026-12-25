@@ -210,7 +210,7 @@ def test_only_fresh_matching_receipt_can_replace_failed_live_capture(monkeypatch
         raw = circle("green")
         missing = RuntimeError("The selected window did not provide a screenshot")
         monkeypatch.setattr(realtime.WindowSource, "capture", AsyncMock(side_effect=missing))
-        assert vision.follow({"observedWindow": row, "fallbackPixels": raw})
+        vision.follow({"observedWindow": row, "fallbackPixels": raw})
         assert await vision.capture() is None  # A periodic sample cannot consume the receipt.
         frame = await vision.sample_final(force=True)
         assert frame.origin == "fallback" and frame.source == raw

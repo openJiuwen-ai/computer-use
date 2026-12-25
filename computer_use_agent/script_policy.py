@@ -1,14 +1,17 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Preflight realtime model scripts and defer repeated failures to the next decision."""
+"""Opt-in SDK-only preflight and retry checks for desktop scripts."""
 
 import ast
+from typing import NamedTuple
+
+from .diagnosis import Diagnosis
 
 _SCRIPT_POLICY = (
     "Not dispatched. Use valid Python with the existing computer and public desktop SDK only. "
     "Do not run other commands, access files or networks, import external modules, or inspect private attributes. "
     "Use computer.list_apps() and app.read() to locate the authorized target. "
-    "If the SDK cannot perform the step, finish_task with blocked."
+    "Report the blocker if the SDK cannot perform the step."
 )
 # This is a preflight for model-generated tool calls, not an isolation boundary
 # for untrusted Python. The ordinary MCP worker keeps its native Python API.
@@ -107,7 +110,7 @@ def _public_lookup(node):
 
 
 def _script_key(code):
-    """Return a formatting-independent identity, or None for unsupported realtime scripts."""
+    """Return a formatting-independent identity, or None for unsupported scripts."""
     try:
         tree = ast.parse(code)
         lookups = set()
@@ -133,37 +136,31 @@ def _script_key(code):
 
 _REPLAN = (
     "The same script failed twice. Do not repeat it unchanged. "
-    "Inspect the current target or correct the code. If no safe route remains, use finish_task with blocked."
+    "Inspect the current target or correct the code. Report the blocker if no safe route remains."
 )
 
 
-class RealtimeScriptPolicy:
-    """Allow a retry. A different script, result or request breaks the consecutive failure sequence."""
+class ScriptRefusal(NamedTuple):
+    kind: str
+    message: str
+
+
+class SDKScriptPolicy:
+    """Check SDK-only source without depending on provider calls or task protocols."""
 
     def __init__(self):
         self._last = None
         self._reason = ""
 
-    def refusal_kind(self, call):
-        if call.name != "computer_use" or not isinstance(call.arguments, dict):
-            return ""
-        code = call.arguments.get("code")
-        if not isinstance(code, str):
-            return ""
+    def check(self, code: str) -> ScriptRefusal | None:
         key = _script_key(code)
         if key is None:
-            return "script_policy"
+            return ScriptRefusal("script_policy", _SCRIPT_POLICY)
         if self._reason and key == self._last[0]:
-            return "repeat"
-        return ""
+            return ScriptRefusal("repeat", self._reason)
+        return None
 
-    def refusal(self, call):
-        kind = self.refusal_kind(call)
-        if kind == "script_policy":
-            return _SCRIPT_POLICY
-        return self._reason if kind else ""
-
-    def observe(self, code, diagnosis):
+    def observe(self, code: str, diagnosis: Diagnosis) -> str:
         previous = self._last
         self._last = None
         self._reason = ""

@@ -150,9 +150,9 @@ class DesktopTask:
             )
         elif calls:
             # A fresh observation may allow a retry, but cannot make an external script eligible.
-            kinds = [self.executor.recovery.refusal_kind(call) for call in calls]
-            first = next((i for i, kind in enumerate(kinds) if not kind), len(calls))
-            requested = sum(kind != "script_policy" for kind in kinds[first:])
+            refusals = [self.executor.refusal(call) for call in calls]
+            first = next((i for i, item in enumerate(refusals) if item is None), len(calls))
+            requested = sum(item is None or item.kind != "script_policy" for item in refusals[first:])
             if remaining is not None and requested > remaining:
                 self.outcome = "unverified"
                 self.executor.report.limit(remaining, requested)
@@ -162,8 +162,7 @@ class DesktopTask:
                 reason = "An earlier action may already have taken effect. Inspect the destination before acting again."
                 rejection = "replay"
             elif first == len(calls):
-                reason = self.executor.recovery.refusal(calls[0])
-                rejection = kinds[0]
+                rejection, reason = refusals[0]
             else:
                 return False
 

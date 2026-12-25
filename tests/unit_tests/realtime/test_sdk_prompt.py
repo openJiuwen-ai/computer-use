@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from computer_use_agent.cli.realtime import desktop_instructions
 from computer_use_agent.prompt import system_prompt
-from computer_use_agent.realtime.context import desktop_instructions
 
 
 def _streaming(*, global_input=False):

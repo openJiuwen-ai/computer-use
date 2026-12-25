@@ -16,10 +16,8 @@ from computer_use.protocol.schema import obj, string
 from ..compact import compact_observation
 from ..diagnosis import diagnose
 from ..outcome import execution_facts, user_stopped
-from .context import delivered_readback, excerpt
-from .observation import ObservationBudget
+from ..script_policy import SDKScriptPolicy
 from .report import DesktopReport
-from .script_policy import RealtimeScriptPolicy
 from .session import FunctionCall, ToolSpec
 
 if TYPE_CHECKING:
@@ -73,7 +71,7 @@ def _follow_metadata(result):
     return meta
 
 
-def _readback(data):
+def _readback(data, content):
     """Only delivered SDK reads count. Keep the MCP envelope and range metadata local."""
     raw = data.get("mcp_result", {})
     blocks = raw.get("content", ())
@@ -86,7 +84,7 @@ def _readback(data):
             text = display[index]["text"]
             if text != original and text != compact_observation(original):
                 continue
-        if text and text in data["content"]:
+        if text and text in content:
             yield text
 
 
@@ -126,11 +124,7 @@ class DesktopExecutor:
         self,
         toolkit: "ComputerUseToolkit",
         *,
-        goal_hint: str | None = None,
-        visual: bool = False,
-        shared_app: str | None = None,
         follow_window=None,
-        window_title: str | None = None,
         metrics=None,
         on_dispatch: Callable[[], None] | None = None,
         check_target: Callable[[], Awaitable[bool | None]] | None = None,
@@ -141,10 +135,7 @@ class DesktopExecutor:
             if tool.card.name in _INPUTS
         )
         self._toolkit = toolkit
-        self._goal_hint = goal_hint or ""
-        self._budget = ObservationBudget(visual, shared_app, window_title)
         self._follow_window = follow_window
-        self._window_title = window_title
         self._metrics = metrics
         self.report = DesktopReport(metrics)
         self._calls = 0
@@ -157,7 +148,7 @@ class DesktopExecutor:
         self.can_check_frame = False
         self._pending_effects = set()
         self._early_effects = set()
-        self.recovery = RealtimeScriptPolicy()
+        self.policy = SDKScriptPolicy()
 
     @property
     def dispatched(self):
@@ -170,14 +161,19 @@ class DesktopExecutor:
         self._early_effects.clear()
         self.new_goal()
 
-    def new_goal(self, *, extend=False):
+    def new_goal(self):
         # The next completion must be backed by an observation for the updated task.
-        if not extend:
-            self._goal_hint = ""
         self.readback = ()
         self.can_check_frame = False
-        self.recovery = RealtimeScriptPolicy()
+        self.policy = SDKScriptPolicy()
         self.report.clear()
+
+    def refusal(self, call):
+        if call.name == "computer_use" and isinstance(call.arguments, dict):
+            code = call.arguments.get("code")
+            if isinstance(code, str):
+                return self.policy.check(code)
+        return None
 
     def would_replay(self, call):
         code = call.arguments.get("code")
@@ -202,13 +198,11 @@ class DesktopExecutor:
                 self._early_effects.add(inputs["code"].strip())
         if result.success and not self.uncertain and not facts.progress.get("isError"):
             self.can_check_frame = True
-            self.readback = tuple(_readback(result.data))
-            if content != result.data["content"]:
-                self.readback = tuple(delivered_readback(self.readback, content))
+            self.readback = tuple(_readback(result.data, content))
             if self.readback:
                 self._pending_effects.clear()
 
-    async def execute(self, call: FunctionCall, *, before_dispatch=None, early=False, focus="") -> ToolReply:
+    async def execute(self, call: FunctionCall, *, before_dispatch=None, early=False) -> ToolReply:
         nonempty(call.call_id, "call_id")
         if call.call_id in self._seen:
             raise ValueError("duplicate desktop tool call ID")
@@ -227,10 +221,10 @@ class DesktopExecutor:
             self.report.skipped()
             # Validate every script here, including mixed batches, before any
             # target check, budget charge, status notification or MCP call.
-            refusal = self.recovery.refusal(call)
+            refusal = self.refusal(call)
             if refusal:
-                self.report.rejected(self.recovery.refusal_kind(call), 0)
-                return ToolReply.skipped(json.dumps({"success": False, "dispatched": False, "error": refusal}))
+                self.report.rejected(refusal.kind, 0)
+                return ToolReply.skipped(json.dumps({"success": False, "dispatched": False, "error": refusal.message}))
             if self._check_target is not None and await self._check_target() is False:
                 raise RuntimeError("Realtime desktop target changed")
 
@@ -250,27 +244,17 @@ class DesktopExecutor:
                 raise UserStopped
             if facts.not_sent:
                 self.report.skipped()
-                refusal = {"success": False, "dispatched": False, "error": result.data["content"]}
-                return ToolReply.skipped(json.dumps(refusal), facts.progress)
+                skipped = {"success": False, "dispatched": False, "error": result.data["content"]}
+                return ToolReply.skipped(json.dumps(skipped), facts.progress)
             image_count = len(result.data.get("multimodal", ()))
-            source = _tool_text(result.data["content"], image_count)
-            covered = None
+            content = _tool_text(result.data["content"], image_count)
             if self._follow_window:
-                covered = self._follow_window(_follow_metadata(result), reset=call.name == "computer_use_reset")
-            hint = " ".join((inputs.get("title", "")[:80], focus[-88:], self._goal_hint[:86]))
-            budget = self._budget.limit(
-                source,
-                self._metrics.last_input_tokens if self._metrics else None,
-                reset=call.name == "computer_use_reset",
-                failed=not result.success,
-                covered=covered,
-            )
-            content = excerpt(source, hint, budget=budget, window_title=self._window_title)
+                self._follow_window(_follow_metadata(result), reset=call.name == "computer_use_reset")
             self._record(call.name, inputs, result, facts, early=early, content=content)
             code = inputs.get("code", "")
             diagnosis = diagnose(code, facts, result.data.get("mcp_result") or {})
             self.report.returned(facts, result.success, diagnosis.kind, self.readback)
-            advice = self.recovery.observe(code, diagnosis)
+            advice = self.policy.observe(code, diagnosis)
 
         # Images and the raw MCP envelope stay local. Preserve partial effects and diagnostics.
         payload = {"success": result.success, "content": content}
@@ -280,8 +264,8 @@ class DesktopExecutor:
             payload["execution_progress"] = result.data["execution_progress"]
         if result.error:
             error = _tool_text(result.error, image_count)
-            payload["error"] = "See content" if error == source and content != source else excerpt(error, hint)
+            payload["error"] = "See content" if error == content else error
         output = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if self._metrics is not None:
-            self._metrics.tool_context(source, content, output)
+            self._metrics.tool_result(content, output)
         return ToolReply.returned(result, output)
