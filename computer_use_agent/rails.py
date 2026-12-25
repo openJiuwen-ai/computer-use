@@ -43,6 +43,8 @@ _IMAGE_TOKENS = 1600
 # provider's prefix KV cache across 20k-50k token accessibility snapshots. Keep
 # historical text trees append-only until estimated context crosses this rolling
 # watermark, while deduplicating multi-megabyte window screenshots per scope.
+# Delivery already shortens a reply the script narrowed, so the next turn sees
+# that shorter text without rewriting the prefix that was already sent.
 COMPACT_TOKEN_WATERMARK = 96_000
 _LOG = logging.getLogger(__name__)
 

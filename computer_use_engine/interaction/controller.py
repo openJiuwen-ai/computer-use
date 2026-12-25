@@ -183,7 +183,7 @@ class SessionController:
             error = None
             observations = current_observations(self)
             try:
-                from computer_use.client.watch import ensure_observation_frames, frame_controller
+                from computer_use.client.watch import ensure_action_frames, ensure_observation_frames, frame_controller
 
                 with frame_controller(self, request):
                     control = Control(
@@ -191,6 +191,7 @@ class SessionController:
                     )
                     async with observations.step(request) if observations is not None else nullcontext():
                         await ensure_observation_frames(self, request)
+                        await ensure_action_frames(self, request)
                         result = await self.pipeline.arun(request, control)
                         return result
             except BaseException as caught:

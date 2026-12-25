@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import warnings
 from contextlib import nullcontext
@@ -12,10 +13,15 @@ from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.global_input import foreground_enabled
-from computer_use.interaction.query.instances.scope import resolve, sample_directory
+from computer_use.interaction.query.instances.scope import refresh, resolve, sample_directory
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
+from computer_use.interaction.read.app_read.startup_tree import (
+    STARTUP_TREE_SETTLE_MS,
+    launched_view_needs_settle,
+    startup_document_unready,
+)
 from computer_use.interaction.read.delivery import repeat as delivery_gate
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
@@ -242,10 +248,37 @@ class InterfaceReadPipeline:
                             on_related(error)
                         request = replace(request, related=None)
                 observation = await self.present(ui, request, batch, source, first, presentation_control)
+                observation = await self._settle_launched_view(
+                    ui, request, directory, first, source, view, menu_path, presentation_control, observation,
+                )
                 # Decide what the caller's text delivery prints; the observation keeps its identity.
                 return delivery_gate.note(controller, instance, view, observation, full=full)
         finally:
             tree_cache.release(release)
+
+    async def _settle_launched_view(
+        self, ui, request, directory, first, source, view, menu_path, control, observation,
+    ):
+        """Re-read a just-launched window while its document text is still a startup placeholder."""
+        launch = source.launch_receipt(first)
+        text = getattr(observation, "text", "") or ""
+        if not launched_view_needs_settle(launch, view, menu_path, text):
+            return observation
+        deadline = time.monotonic() + STARTUP_TREE_SETTLE_MS / 1000
+        current = observation
+        while startup_document_unready(getattr(current, "text", "") or "") and time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            try:
+                directory = await refresh(self.controller, ui, accessibility=view != "image")
+                tree_cache.republish(directory.get("appChange") if isinstance(directory, dict) else None)
+                with tree_cache.forced():
+                    batch = await collect_window_batch(
+                        self.windows, ui, request, directory, first, source, started=time.monotonic(),
+                    )
+                current = await self.present(ui, request, batch, source, first, control)
+            except Exception:  # noqa: BLE001 - the launched observation remains usable if the later read fails
+                return observation
+        return current
 
     async def present(self, ui, request, batch, source, first, control):
         controller = self.controller

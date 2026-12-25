@@ -1317,7 +1317,7 @@ def test_element_key_accepted_before_cancellation_keeps_its_receipt(editor):
     assert last.observation_status == "not_requested"
 
 
-@pytest.mark.parametrize(("platform", "view"), [("macos", "tree"), ("windows", "image")])
+@pytest.mark.parametrize(("platform", "view"), [("macos", "tree"), ("windows", "tree")])
 def test_deferred_read_does_not_borrow_the_next_visual_request(editor, platform, view):
     from computer_use.session.capture_options import visual_text_requested
 

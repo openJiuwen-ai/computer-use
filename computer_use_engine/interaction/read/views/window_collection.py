@@ -56,6 +56,21 @@ from .window_parts import (
     remember,
 )
 
+# Related image reads keep a short cap so pixels and directory reconciliation still fit.
+RELATED_COMPONENT_BUDGET_MS = 2000
+
+
+def related_component_budget(related, *, explicit_read, view):
+    """Choose the hard cap for one related member read.
+
+    A related tree uses the enclosing post-write budget. The driver already
+    returns a partial tree when its collection slice ends; a 2000ms hard cap
+    discards that tree and the caller pays for another full read.
+    """
+    if related is None or explicit_read or view == "tree":
+        return None
+    return RELATED_COMPONENT_BUDGET_MS
+
 
 def raise_unrecoverable_observation_error(controller, session, generation, error):
     """Preserve failures that cannot be isolated to an optional component."""
@@ -486,7 +501,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     # a window whose scope changed) is collected again on purpose: its retained
                     # batch describes the state before that evidence arrived.
                     capture = tree_cache.forced() if recollecting else nullcontext()
-                    component_budget = 2000 if related is not None and not member_request.explicit_read else None
+                    component_budget = related_component_budget(
+                        related, explicit_read=member_request.explicit_read, view=member_view,
+                    )
                     with capture:
                         part = await reader.member(
                             ui,
