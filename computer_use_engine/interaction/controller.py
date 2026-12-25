@@ -22,7 +22,7 @@ from computer_use.interaction.read.acquisition.reader import (
 from computer_use.interaction.read.app import NativeAppReader
 from computer_use.interaction.read.pages import ContentPages
 from computer_use.interaction.records import ElementSnapshot
-from computer_use.interaction.requests import AppDragInput, ComputerInput, ExecuteAction, FindElement
+from computer_use.interaction.requests import AppDragInput, BrowserAction, ComputerInput, ExecuteAction, FindElement
 from computer_use.interaction.write.engine import Engine
 from computer_use.native.connection import Connection
 from computer_use.native.contracts import Binding, HostPolicy, Intent
@@ -129,6 +129,10 @@ class SessionController:
         self.interfaces = self.pipeline.interfaces
 
     @overload
+    async def run(self, request: BrowserAction) -> dict:
+        pass
+
+    @overload
     async def run(self, request: ObserveUI | ObserveDesktop | ObserveElement) -> Observation:
         pass
 
@@ -182,11 +186,11 @@ class SessionController:
                 from computer_use.client.watch import ensure_observation_frames, frame_controller
 
                 with frame_controller(self):
-                    await ensure_observation_frames(self, request)
                     control = Control(
                         remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id
                     )
                     async with observations.step(request) if observations is not None else nullcontext():
+                        await ensure_observation_frames(self, request)
                         result = await self.pipeline.arun(request, control)
                         return result
             except BaseException as caught:

@@ -52,6 +52,10 @@ def test_transient_detection():
     assert not is_transient(type("ReadTimeout", (Exception,), {})("timed out"))
     assert not is_transient(type("APITimeoutError", (Exception,), {})("request timed out"))
     assert not is_transient(type("APIStatusError", (Exception,), {})("429"))
+    rate_limited = type("RateLimitError", (Exception,), {"status_code": 429})("429")
+    bad_gateway = type("InternalServerError", (Exception,), {"status_code": 502})("502")
+    assert not is_transient(rate_limited)
+    assert is_transient(bad_gateway)
 
 
 def test_retries_until_the_first_chunk_arrives():

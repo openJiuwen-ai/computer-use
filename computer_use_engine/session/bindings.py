@@ -35,6 +35,21 @@ class SessionBindings:
             "selector": state.selection.root if state.selection is not None else state.application or state.selector
         }
 
+    def bound_running(self, selector: str, session: str):
+        """Return unique running application already bound from a launch selector in this session."""
+        key = selector.strip().casefold() if isinstance(selector, str) else ""
+        if not key:
+            return None
+        matched = {}
+        for state in self._states.values():
+            running = getattr(state, "running", None)
+            raw = getattr(state, "selector", None)
+            if running is None or running.session != session or not isinstance(raw, str):
+                continue
+            if raw.strip().casefold() == key and running.name:
+                matched[running.application] = running
+        return next(iter(matched.values())) if len(matched) == 1 else None
+
     @staticmethod
     def validate_element(target, session):
         if not isinstance(target, Binding) or target.session != session:

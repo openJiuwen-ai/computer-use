@@ -106,7 +106,8 @@ def test_after_tool_return_real_harness_takes_queued_speech_before_next_model_ca
         started, release = asyncio.Event(), asyncio.Event()
         dispatched, reports = [], []
 
-        async def call(name, inputs):
+        async def call(name, inputs, *, before_dispatch):
+            assert before_dispatch()
             dispatched.append(inputs["code"])
             started.set()
             try:

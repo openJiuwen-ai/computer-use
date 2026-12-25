@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 from mcp.types import CallToolResult, TextContent
@@ -13,13 +13,11 @@ from .conftest import answer, tool_call
 
 
 def _images(request):
-    return [
-        block
-        for message in request["messages"]
-        if isinstance(message["content"], list)
-        for block in message["content"]
-        if block.get("type") == "image_url"
-    ]
+    images = []
+    for message in request["messages"]:
+        if isinstance(message["content"], list):
+            images.extend(block for block in message["content"] if block.get("type") == "image_url")
+    return images
 
 
 def test_agent_elides_only_superseded_screenshots_between_tool_calls(model_server, tmp_path):
@@ -290,7 +288,9 @@ def test_pause_refreshes_after_user_activity_without_dispatching_stale_code(monk
             connection.assert_not_awaited()
             fresh = await toolkit.call("computer_use", {"code": "computer.read(view='tree')"})
             assert fresh.success
-            connection.assert_awaited_once_with("computer_use", {"code": "computer.read(view='tree')"})
+            connection.assert_awaited_once_with(
+                "computer_use", {"code": "computer.read(view='tree')"}, before_dispatch=ANY
+            )
 
     asyncio.run(run())
     assert [kind for kind, _ in events if kind.startswith("desktop_")] == ["desktop_paused", "desktop_resumed"]

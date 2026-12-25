@@ -37,7 +37,12 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
     calls = []
     rows = [
         {"selector": "instance:peer", "window": peer, "appIsForeground": False},
-        {"selector": "instance:owned", "window": target, "appIsForeground": True},
+        {
+            "selector": "instance:owned",
+            "window": target,
+            "appIsForeground": True,
+            "nativeIdentity": {"pid": 410321, "windowId": 590212},
+        },
     ]
     if reverse:
         rows.reverse()
@@ -76,6 +81,11 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
             assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
         new = next(row for row in catalogue.windows if row.app_is_foreground)
         old = next(row for row in catalogue.windows if not row.app_is_foreground)
+        from computer_use.session.window_catalogue import native_window_identity
+
+        assert native_window_identity(new) == (410321, 590212)
+        assert native_window_identity(old) is None
+        assert "nativeIdentity" not in new and "410321" not in str(catalogue) and "590212" not in str(catalogue)
         assert old.app_id != new.app_id and old.window_ref != new.window_ref
         assert old.title is None and old.app_is_foreground is False
         assert new.title == "project.mlt" and new.app_is_foreground is True
@@ -314,3 +324,48 @@ def test_public_window_catalogue_resolves_only_a_unique_running_bundle_alias(sce
         assert calls[2:] == [{"kind": "windowCatalogue", "appName": "文本编辑"}]
         assert "Search" in computer.app(result.app_id).read(window=result.window_ref).text
         assert native.queries and all(query[0].root_window == "config" for query in native.queries)
+
+
+def test_public_window_catalogue_resolves_bound_session_launch_name_during_supplement_busy():
+    from computer_use.native.scopes import RunningApplication
+
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.connection.platform = "windows"
+    native.capabilities.add("nativeWindowCatalogue")
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    controller = session_controller(native)
+    owned = directory(window("main"), window("save_as"), focused="save_as")
+    busy_note = "UIA desktop metadata supplement is still answering an earlier read; using native window discovery for this read."
+
+    def win_surface(window_id, title):
+        return {**surface(window_id, title), "instance": "instance:code"}
+
+    rows = [
+        {"selector": "application:code", "window": win_surface("save_as", "Save As"), "appIsForeground": False},
+        {
+            "selector": "application:code",
+            "window": win_surface("main", "Untitled-1 - Visual Studio Code"),
+            "appIsForeground": False,
+        },
+        {
+            "selector": "application:other",
+            "window": {**surface("other", "Other"), "instance": "instance:other"},
+            "appIsForeground": True,
+        },
+    ]
+
+    async def discover(_token, _binding, query, _timeout):
+        assert query["kind"] == "windowCatalogue"
+        name = query["appName"]
+        return decode_directory({
+            "kind": "windowCatalogue", "platform": "windows", "session": "session",
+            "observed": owned["observed"], "appName": name, "stopReasons": [busy_note],
+            "windows": rows if name == "Code" else [],
+        })
+
+    native.directory = discover
+    with computer_for_controller(controller) as computer:
+        app = computer.app("Visual Studio Code")
+        controller.state(app).running = RunningApplication("application:code", "Code", "session")
+        observed = computer.list_windows(app_name="Visual Studio Code")
+        assert [w.title for w in observed.windows] == ["Save As", "Untitled-1 - Visual Studio Code"]

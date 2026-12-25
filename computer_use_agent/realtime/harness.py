@@ -1,9 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Connect one committed websocket turn to the standard ComputerUseAgent tool loop."""
+"""Connect a live websocket session to the standard ComputerUseAgent tool loop."""
 
 import asyncio
 import json
-from contextlib import aclosing, nullcontext
+from collections import deque
+from contextlib import aclosing
 from contextvars import ContextVar
 from uuid import uuid4
 
@@ -18,16 +19,9 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from ..agent import create_agent
 from ..config import AgentConfig, RoutingConfig
 from ..connection import interruption
-from .executor import DesktopExecutor
-from .session import read_response
+from .executor import DesktopExecutor, ToolReply
+from .runtime import SKIPPED, RealtimeRuntime
 from .task import DesktopTask
-
-_SKIPPED = json.dumps({"success": False, "dispatched": False, "error": "Plan superseded by spoken input."})
-
-
-class _Superseded(Exception):
-    """New instructions arrived while checking the target, before tool dispatch."""
-
 
 _PROVIDER = "ComputerUseRealtime"
 _active = ContextVar("computer_use_realtime_turn")
@@ -66,17 +60,12 @@ class RealtimeTool(Tool):
 
 
 class RealtimeTurn:
-    def __init__(self, args, metrics, vision, check_target, tool_started, checking, text):
-        self.speech = getattr(args, "speech", None)
-        self.vision = vision
-        self.metrics = metrics
-        self.text = text
-        self.session = None
+    def __init__(self, args, metrics, vision, check_target, tool_started, checking):
+        self.runtime: RealtimeRuntime
+        self.revision = 0
         self.skipped = None
         self.remaining = args.max_calls
-        self.seen = set()
-        self.pending = []
-        self.results = {}
+        self.pending = deque()
         self.final_results = {}
         self.failure = None
         self.stopped = asyncio.Event()
@@ -88,24 +77,37 @@ class RealtimeTurn:
         config = AgentConfig(
             allow_global_input=args.allow_global_input,
             routing=RoutingConfig(enabled=False),
-            max_iterations=args.max_calls + 1,
         )
-        self.agent = create_agent(model, config=config, tool_adapter=lambda tool: RealtimeTool(tool, self))
+        self.agent = create_agent(
+            model,
+            config=config,
+            # A ReAct iteration can be refused before dispatch. Only DesktopTask
+            # applies the configured limit, counting calls at the MCP boundary.
+            max_iterations=None,
+            provider_managed_history=True,
+            tool_adapter=lambda tool: RealtimeTool(tool, self),
+        )
+        if getattr(args, "auto_window", False):
+            # Opt in only this local MCP worker, before opening its connection.
+            self.agent.toolkit.connection.config.env["COMPUTER_USE_REALTIME_WINDOW_CATALOGUE"] = "1"
 
         def before_dispatch():
             self._check_active()
-            if self._updated:
-                raise _Superseded
-            self.remaining -= 1
+            if self.remaining is not None:
+                self.remaining -= 1
             tool_started()
 
         self.executor = DesktopExecutor(
-            self.agent.toolkit, task=args.task, on_dispatch=before_dispatch, check_target=check_target
+            self.agent.toolkit,
+            follow_window=getattr(vision, "follow", None),
+            metrics=metrics,
+            on_dispatch=before_dispatch,
+            check_target=check_target,
         )
         self.task = DesktopTask(self.executor, checking)
 
-    async def run(self, session, query):
-        self.session = session
+    async def run(self, runtime: RealtimeRuntime, query):
+        self.runtime = runtime
         signal = interruption.set(self.stopped)
         worker = asyncio.create_task(self._consume(query))
         try:
@@ -119,14 +121,13 @@ class RealtimeTurn:
                 await asyncio.gather(worker, return_exceptions=True)
 
     async def resume(self):
-        """Only a submitted follow-up consumes the previous completion's pending calls."""
+        """The runtime settled the last decision before accepting this follow-up."""
         self.stopped = asyncio.Event()
         self._check_active()
         self.task = DesktopTask(self.executor, self.task.on_check)
         self.executor.start_follow_up()
-        results, self.final_results = self.final_results, {}
-        await self._submit(results)
-        await self.run(self.session, None)
+        self.final_results = {}
+        await self.run(self.runtime, None)
 
     def _check_active(self):
         if self.stopped.is_set():
@@ -147,28 +148,11 @@ class RealtimeTurn:
         finally:
             _active.reset(token)
 
-    @property
-    def _updated(self):
-        return bool(self.speech and self.speech.updates)
-
-    async def _submit(self, results):
-        extra = {}
-        if self._updated:
-            self.executor.new_goal()
-            extra["speech"] = self.speech.take()
-        if self.vision:
-            await self.vision.submit(self.session, results, **extra)
-        else:
-            await self.session.submit_results(results, **extra)
-
     async def next_message(self):
         self._check_active()
         if self.pending or self.task.outcome is not None:
             raise RuntimeError("Unexpected model request")
         try:
-            if self.results:
-                await self._submit(self.results)
-                self.results = {}
             return await self._decision()
         except (Exception, asyncio.CancelledError) as error:
             self.failure = error
@@ -176,20 +160,22 @@ class RealtimeTurn:
 
     async def _decision(self):
         while True:
-            reply = await read_response(self.session, self.text, self.metrics.record, self.seen)
+            reply = await self.runtime.next_decision()
             self._check_active()
-            if self._updated:
-                # Drain the old response and match every call ID, including a stale finish_task.
-                await self._submit({call.call_id: _SKIPPED for call in reply.calls})
-                continue
+            if self.runtime.revision != self.revision:
+                self.revision = self.runtime.revision
+                self.executor.new_goal()
             handled = await self.task.review(
-                self.session,
+                self.runtime,
                 reply.calls,
                 remaining=self.remaining,
-                final_frame=bool(self.vision and self.vision.final_observed),
+                final_frame=bool(self.runtime.vision and self.runtime.vision.final_observed),
             )
             if not handled:
                 break
+            if self.task.outcome == "unverified" and await self.runtime.defer_limit(reply.calls):
+                self.task.outcome = None
+                continue
             if self.task.outcome is not None:
                 accepted = self.task.outcome != "unverified"
                 receipt = json.dumps({"success": accepted, "status": self.task.outcome})
@@ -197,7 +183,7 @@ class RealtimeTurn:
                 return AssistantMessageChunk(content=self.task.message or "结果未核实。", finish_reason="stop")
         if any(call.name not in {tool.name for tool in self.executor.tools} for call in reply.calls):
             raise ValueError("Unknown realtime desktop tool")
-        self.pending = list(reply.calls)
+        self.pending.extend(enumerate(reply.calls))
         self.skipped = None
         calls = [
             ToolCall(
@@ -214,22 +200,25 @@ class RealtimeTurn:
     async def dispatch(self, name, inputs):
         self._check_active()
         try:
-            call = self.pending.pop(0)
+            index, call = self.pending.popleft()
             if name != call.name or inputs != call.arguments:
                 raise RuntimeError("Inconsistent realtime tool call")
-            if self._updated:
-                self.skipped = _SKIPPED
-            elif self.results:
+            if index:
                 self.skipped = self.skipped or self.task.pending_batch(call)
-            output = self.skipped
-            if output is None:
-                async with self.vision.during_action() if self.vision else nullcontext():
-                    try:
-                        output = await self.executor.execute(call)
-                    except _Superseded:
-                        self.skipped = output = _SKIPPED
-            self.results[call.call_id] = output
-            return ToolOutput(success=not self.skipped, data={"content": output})
+            skip = self.skipped if self.runtime.allowed(call.call_id) else SKIPPED
+            if skip is not None:
+                self.executor.report.skipped()
+                reply = ToolReply.skipped(skip)
+            else:
+                if self.runtime.vision:
+                    self.runtime.vision.final_observed = False
+                reply = await self.executor.execute(
+                    call,
+                    before_dispatch=lambda: self.runtime.before_dispatch(call.call_id),
+                    early=self.runtime.pending[call.call_id].partial,
+                )
+            await self.runtime.result(call, reply)
+            return ToolOutput(success=reply.success, data={"content": reply.content, **reply.local})
         except (Exception, asyncio.CancelledError) as error:
             self.failure = error
             raise

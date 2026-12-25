@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from computer_use_agent.cli import live, realtime
+from computer_use_agent.cli import live, realtime, realtime_ui
+from computer_use_agent.cli.models import ModelCatalog, SelectionError
+from computer_use_agent.cli.realtime_config import ProfileError, load_profile, profile_from_settings
 
 
 @pytest.fixture
@@ -26,12 +28,21 @@ def settings(tmp_path, monkeypatch):
 
 def bind_socket(monkeypatch):
     ws = AsyncMock()
-    ws.recv.side_effect = [
-        json.dumps({"type": "session.created"}),
-        json.dumps({"type": "session.updated"}),
-        json.dumps({"type": "response.output_text.delta", "delta": "done"}),
-        json.dumps({"type": "response.done", "response": {"status": "completed", "output": []}}),
-    ]
+    incoming = asyncio.Queue()
+    incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    async def respond(message):
+        event = json.loads(message)["type"]
+        if event == "session.update":
+            incoming.put_nowait(json.dumps({"type": "session.updated"}))
+        elif event == "response.create":
+            incoming.put_nowait(json.dumps({"type": "response.output_text.delta", "delta": "done"}))
+            incoming.put_nowait(
+                json.dumps({"type": "response.done", "response": {"status": "completed", "output": []}})
+            )
+
+    ws.recv.side_effect = incoming.get
+    ws.send.side_effect = respond
     connect = AsyncMock(return_value=ws)
     monkeypatch.setattr("websockets.asyncio.client.connect", connect)
     return connect, ws
@@ -97,6 +108,42 @@ def frame(**message):
     return json.dumps(message).encode() + b"\n"
 
 
+def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings, monkeypatch):
+    settings.write_text('{"provider":"openai","model":"chosen-model"}')
+    _, first = bind_socket(monkeypatch)
+    connect, second = bind_socket(monkeypatch)
+    connect.side_effect = [first, second]
+    events = []
+
+    async def done(job):
+        async with asyncio.timeout(2):
+            while events[-1].get("id") != job or events[-1]["type"] not in {"done", "error"}:
+                await asyncio.sleep(0)
+        assert events[-1]["type"] == "done"
+
+    async def commands():
+        assert events[0]["restricted"] is True
+        yield frame(action="start", id="a", kind="text", text="previous")
+        await done("a")
+        first.close.assert_awaited_once()
+        settings.write_text('{"provider":"dashscope"}')
+        yield frame(action="new_session", request="fresh")
+        assert events[-1]["type"] == "session" and events[-1]["request"] == "fresh"
+        token = events[-1]["generation"]
+        assert connect.await_count == 1
+        yield frame(action="start", id="late", kind="text", text="stale")
+        yield frame(action="start", id="b", kind="text", text="next", generation=token, execute=True)
+        assert events[-1]["type"] == "error" and "仅允许" in events[-1]["text"]
+        yield frame(action="start", id="c", kind="text", text="next", generation=token)
+        await done("c")
+
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data)), restricted=True))
+    assert connect.await_count == 2 and connect.await_args.args[0].endswith("?model=chosen-model")
+    second.close.assert_awaited_once()
+    wire = "".join(call.args[0] for call in second.send.await_args_list)
+    assert "next" in wire and "previous" not in wire and "stale" not in wire
+
+
 def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, monkeypatch):
     settings.write_text('{"provider":"openai","model":"chosen-model"}')
     events = []
@@ -111,6 +158,7 @@ def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, m
     async def commands():
         yield frame(action="switch_mode", mode="realtime", request="switch")
         assert events[-1]["mode"] == "realtime" and "chosen-model" in events[-1]["profile"]
+        assert "操作桌面" in events[-1]["text"] and not events[-1]["restricted"]
         connect.assert_not_called()
         settings.write_text('{"provider":"dashscope"}')
         yield frame(
@@ -177,7 +225,16 @@ def test_realtime_panel_only_resolves_its_own_file(settings, monkeypatch):
     monkeypatch.setattr(live, "_panel_channel", channel)
     connect, _ = bind_socket(monkeypatch)
     assert live.main(["--realtime", "--realtime-config", str(other)]) == 0
-    assert messages == [{"type": "config", "profile": "OpenAI · gpt-realtime", "configured": True, "configError": ""}]
+    assert messages == [
+        {
+            "type": "config",
+            "profile": "OpenAI · gpt-realtime",
+            "canActEarly": False,
+            "configured": True,
+            "restricted": False,
+            "configError": "",
+        }
+    ]
     connect.assert_not_called()
 
 
@@ -212,3 +269,83 @@ def test_invalid_shared_yaml_never_uses_legacy_or_echoes_yaml_excerpt(settings, 
     detail = capsys.readouterr().err
     assert "YAML" in detail and "private-value" not in detail
     connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("argument", "data"),
+    [
+        ("path", '{"interaction_mode":"manual"}'),
+        ("unified", "protocol: realtime\nmodel: voice\ninteraction_mode: continuous"),
+        ("unified", "models:\n  voice:\n    protocol: realtime\n    model: voice\n    interaction_mode: incremental"),
+    ],
+)
+def test_legacy_modes_require_explicit_migration(tmp_path, argument, data):
+    path = tmp_path / ("config.yaml" if argument == "unified" else "realtime.json")
+    path.write_text(data, encoding="utf-8")
+    with pytest.raises(ProfileError, match="删除.*interaction_mode.*提前执行"):
+        load_profile(**{argument: path})
+
+
+@pytest.mark.parametrize("mode", ["manual", "continuous", "incremental"])
+def test_removed_interaction_option_does_not_enable_execution(mode):
+    with pytest.raises(SystemExit):
+        realtime.parse_args(["--task", "text", "--mode", "execute", "--interaction-mode", mode])
+    args = realtime.parse_args(["--audio", "-"])
+    assert args.profile.supports_incremental
+    assert args.mode == "observe" and not args.allow_global_input
+    assert "interaction_mode" not in vars(args) and "interaction_mode" not in vars(args.profile)
+
+
+@pytest.mark.parametrize(("provider", "early"), [("dashscope", True), ("openai", False)])
+def test_panel_reports_adapter_capability_without_a_mode(settings, provider, early):
+    stream = realtime_ui.Stream.prepare(None, None, entry={"provider": provider})
+    assert not stream.config_error
+    assert stream.configuration["canActEarly"] is early
+    assert "interactionMode" not in stream.configuration
+
+
+def test_panel_rejects_legacy_profile_before_authorizing_tasks(tmp_path):
+    path = tmp_path / "voice.json"
+    path.write_text('{"interaction_mode":"private-value"}', encoding="utf-8")
+    stream = realtime_ui.Stream.prepare(None, path)
+    assert stream.profile is None and not stream.configuration["canActEarly"]
+    assert "interaction_mode" in stream.config_error and "提前执行" in stream.config_error
+    assert "private-value" not in stream.config_error
+
+
+def test_default_and_explicit_cli_and_panel_limits(tmp_path):
+    args = ["--task", "核对清单", "--mode", "execute"]
+    assert realtime.parse_args(args).max_calls is None
+    path = tmp_path / "profile.yaml"
+    path.write_text("protocol: realtime\nmodel: voice\nmax_calls: 12\n")
+    using_profile = [*args, "--config", str(path)]
+    assert realtime.parse_args(using_profile).max_calls == 12
+    assert realtime.parse_args([*using_profile, "--max-calls", "51"]).max_calls == 51
+    request = {"kind": "voice", "execute": True, "max_calls": 999}
+    assert realtime_ui.options(request, profile=load_profile(unified=path)).max_calls == 12
+    with pytest.raises(SystemExit):
+        realtime.parse_args([*using_profile, "--max-calls", "0"])
+
+
+def test_limits_belong_to_the_selected_realtime_model():
+    catalog = ModelCatalog.parse(
+        {
+            "models": {
+                "one": {"protocol": "realtime", "model": "one", "max_calls": 2},
+                "two": {"protocol": "realtime", "model": "two"},
+                "text": {"model": "normal"},
+            },
+            "max_iterations": 31,
+        }
+    )
+    assert profile_from_settings(catalog.realtime("one")).max_calls == 2
+    assert profile_from_settings(catalog.realtime("two")).max_calls is None
+    assert catalog.ordinary("text") == {"model": "normal", "max_iterations": 31}
+    with pytest.raises(SelectionError):
+        ModelCatalog.parse({"models": {"text": {"model": "normal", "max_calls": 5}}})
+
+
+@pytest.mark.parametrize("value", [0, -1, 0.5, True, False, "10", None])
+def test_realtime_config_requires_a_positive_integer_if_present(value):
+    with pytest.raises(ProfileError, match="max_calls"):
+        profile_from_settings({"max_calls": value})

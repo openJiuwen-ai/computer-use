@@ -5,9 +5,10 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
+from desktop_fixture import desktop_call
 
 from computer_use_agent.realtime.executor import DesktopExecutor, UserStopped
 from computer_use_agent.realtime.session import FunctionCall
@@ -26,7 +27,7 @@ def toolkit():
         tool("route_task", {}),
     ]
     output = SimpleNamespace(success=True, data={"content": "Done."}, error=None)
-    return SimpleNamespace(tools=tools, call=AsyncMock(return_value=output))
+    return SimpleNamespace(tools=tools, call=desktop_call(return_value=output))
 
 
 def _call(identifier="call-1", name="computer_use", **arguments):
@@ -52,14 +53,14 @@ def test_desktop_cards_and_partial_failure_without_media(toolkit):
         error="Disconnected",
     )
     call = _call(code="print(1)", title="  观察  ")
-    result = json.loads(asyncio.run(executor.execute(call)))
+    result = json.loads(asyncio.run(executor.execute(call)).content)
     assert result == {
         "success": False,
         "content": "OUTCOME: unconfirmed\n已派发",
         "execution_progress": progress,
         "error": "Disconnected",
     }
-    toolkit.call.assert_awaited_once_with("computer_use", {"code": "print(1)", "title": "观察"})
+    toolkit.call.assert_awaited_once_with("computer_use", {"code": "print(1)", "title": "观察"}, before_dispatch=ANY)
     assert call.arguments["title"] == "  观察  "
 
 
@@ -93,7 +94,8 @@ def test_checks_target_under_dispatch_lock_and_blocks_duplicate_id(toolkit):
     async def check():
         events.append("check")
 
-    async def run_tool(name, arguments):
+    async def run_tool(name, arguments, *, before_dispatch):
+        assert before_dispatch()
         events.append(name)
         await asyncio.sleep(0)
         events.append("done")
@@ -105,7 +107,7 @@ def test_checks_target_under_dispatch_lock_and_blocks_duplicate_id(toolkit):
         first = _call(code="print(1)")
         reset = _call("call-2", "computer_use_reset")
         outputs = await asyncio.gather(executor.execute(first), executor.execute(reset))
-        assert json.loads(outputs[1]) == {"success": True, "content": "computer_use_reset"}
+        assert json.loads(outputs[1].content) == {"success": True, "content": "computer_use_reset"}
         with pytest.raises(ValueError, match="duplicate"):
             await executor.execute(_call("call-2", code="print(2)"))
 
@@ -118,9 +120,10 @@ def test_no_replay_after_unconfirmed_dispatch(toolkit, error):
     async def run():
         executor = DesktopExecutor(toolkit)
         call = _call(code="print(1)")
-        toolkit.call.side_effect = error
+        toolkit.call = desktop_call(error)
         with pytest.raises(type(error)):
             await executor.execute(call)
+        assert executor.dispatched
         with pytest.raises(ValueError, match="duplicate"):
             await executor.execute(call)
 
@@ -148,24 +151,22 @@ def test_toolkit_image_note_does_not_claim_a_frame_was_forwarded(toolkit):
         error=None,
     )
     executor = DesktopExecutor(toolkit)
-    output = json.loads(asyncio.run(executor.execute(_call(code="print(1)"))))
+    output = json.loads(asyncio.run(executor.execute(_call(code="print(1)"))).content)
     assert output["content"] == "Receipt\n\n1 image(s) omitted from this tool result."
 
 
-def test_typed_task_repeats_goal_and_call_count_without_turning_progress_into_success(toolkit):
+def test_tool_reports_current_progress(toolkit):
     async def run():
-        executor = DesktopExecutor(toolkit, task="完成两次观察")
-        left = json.loads(await executor.execute(_call(code="pass")))
+        executor = DesktopExecutor(toolkit)
+        left = json.loads((await executor.execute(_call(code="pass"))).content)
         toolkit.call.return_value = SimpleNamespace(
             success=False,
             data={"content": "Unconfirmed", "execution_progress": {"completion": "unknown"}},
             error="Lost",
         )
-        right = json.loads(await executor.execute(_call("b", code="pass")))
-        assert left["task"] == right["task"] == "完成两次观察"
-        assert (left["tool_call_number"], right["tool_call_number"]) == (1, 2)
-        assert left["result"] == {"success": True, "content": "Done."}
-        assert right["result"] == {
+        right = json.loads((await executor.execute(_call("b", code="pass"))).content)
+        assert left == {"success": True, "content": "Done."}
+        assert right == {
             "success": False,
             "content": "Unconfirmed",
             "error": "Lost",
@@ -178,14 +179,19 @@ def test_typed_task_repeats_goal_and_call_count_without_turning_progress_into_su
 @pytest.mark.parametrize(
     "report",
     [
-        {"mcp_result": {"_meta": {"computer-use": {"scriptDispatched": False, "stopReason": "user_stopped"}}}},
+        {
+            "script_dispatched": False,
+            "mcp_result": {"_meta": {"computer-use": {"scriptDispatched": False, "stopReason": "user_stopped"}}},
+        },
         {"interrupted_progress": {"stopReason": "user_stopped"}},
     ],
 )
 def test_stop_receipt_ends_realtime_even_without_current_progress(toolkit, report):
     toolkit.call.return_value.data.update(report)
+    executor = DesktopExecutor(toolkit)
     with pytest.raises(UserStopped):
-        asyncio.run(DesktopExecutor(toolkit).execute(_call(code="print(1)")))
+        asyncio.run(executor.execute(_call(code="print(1)")))
+    assert executor.dispatched is report.get("script_dispatched", True)
 
 
 def test_compaction_preserves_only_the_delivered_sdk_readback(toolkit):
@@ -216,3 +222,40 @@ def test_compaction_preserves_only_the_delivered_sdk_readback(toolkit):
     data["content"] = display[0]["text"] = "Unrelated output"
     asyncio.run(executor.execute(_call("unrelated", code="computer.observe()")))
     assert not executor.readback
+
+
+@pytest.mark.parametrize("covered,tokens", [(False, None), (True, 32000), (True, 68000)])
+def test_realtime_delivers_exact_tool_text_regardless_of_frame_or_usage(toolkit, covered, tokens):
+    from computer_use_agent.realtime.metrics import RealtimeMetrics
+    from computer_use_agent.realtime.session import Response
+
+    tree = "Window 0, Sample\nTree: full\n" + "button 选项, Actions: AXPress\n" * 500
+    tree += "link URL: https://example.test/" + "x" * 800 + "\n最后一项"
+    meta = {"readback": [[0, 0, len(tree)]]}
+    content = tree + "\nprinted success"
+    toolkit.call.return_value.data.update(
+        content=content,
+        mcp_result={"content": [{"type": "text", "text": tree}], "_meta": {"computer-use": meta}},
+    )
+    metrics = RealtimeMetrics()
+    metrics.record(Response(input_tokens=tokens))
+    executor = DesktopExecutor(toolkit, metrics=metrics, follow_window=lambda *args, **kwargs: covered)
+    output = asyncio.run(executor.execute(_call(code="app.read()"))).content
+    assert json.loads(output)["content"] == content
+    assert executor.readback == (tree,)
+    summary = metrics.summary(completed=False)
+    assert summary["tool_sent_chars"] == len(content)
+    assert summary["tool_sent_bytes"] == len(output.encode())
+
+
+def test_large_failed_result_retains_partial_effect_and_does_not_duplicate_tree(toolkit):
+    text = "OUTCOME: partial\n" + "noise\n" * 2500 + "Error: input failed"
+    progress = {"completion": "unknown", "receipts": [{"status": "dispatched"}]}
+    toolkit.call.return_value = SimpleNamespace(
+        success=False, data={"content": text, "execution_progress": progress}, error=text
+    )
+    executor = DesktopExecutor(toolkit)
+    output = json.loads(asyncio.run(executor.execute(_call(code="act()"))).content)
+    assert output["content"] == text and output["error"] == "See content"
+    assert output["execution_progress"] == progress
+    assert executor.uncertain and not executor.readback

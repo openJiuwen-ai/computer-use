@@ -153,11 +153,11 @@ uv run --no-sync jiuwen-cua
 
 You can also double-click `Jiuwen CUA Live.command` in the checkout. The panel waits for you to type or dictate a task. To run one task directly on your desktop without opening the panel, use `jiuwen-cua --text 'Open Tencent Meeting'`.
 
-The panel builds and signs locally on first use. In both modes, it checks the driver's Accessibility, Screen Recording, and keyboard and mouse event permissions at startup. If any are missing, click **打开授权引导** to open the permission guide. The panel rechecks automatically. You can also click the refresh icon. Granting system permissions does not enable desktop control or global input.
+The panel builds and signs locally on first use. In both modes, it checks the driver's Accessibility, Screen Recording, and keyboard and mouse event permissions at startup. If any are missing, click **打开授权引导** to open the permission guide. The panel rechecks automatically. You can also click the refresh icon. System permissions and the panel’s desktop controls are managed separately.
 
 Click **本机权限** to inspect Microphone and Speech Recognition access. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Both are optional for text input.
 
-**Click the model name at the top to switch.** The [shared configuration](docs/examples/models.yaml) selects a startup entry with `default_model`. The `protocol` field selects standard mode for `chat_completions` or `responses`, and realtime mode for `realtime`. Use `--model-id voice` to start with another entry. Switch when idle with the mic off, including between two models in the same mode. A successful switch starts a fresh session, restores the selected model’s draft and clears window sharing and realtime permissions. Failed switches keep the current session.
+**Click the model name at the top to switch.** The [shared configuration](docs/examples/models.yaml) selects a startup entry with `default_model`. The `protocol` field selects standard mode for `chat_completions` or `responses`, and realtime mode for `realtime`. Use `--model-id voice` to start with another entry. Switch when idle with the mic off, including between two models in the same mode. A successful switch starts a fresh session, restores the selected model’s draft and clears window sharing and global input permissions. The new model starts with its mode’s default controls. Failed switches keep the current session.
 
 **Continuous voice is enabled by default.** Click the microphone to start. Standard mode sends the completed Mandarin transcript after a pause of about 1.2 seconds. Realtime mode sends the original audio after local speech detection.
 
@@ -184,7 +184,7 @@ uv sync --python 3.12 --no-dev --extra agent --extra realtime
 uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 
-Realtime starts in observe-only mode with no window shared. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only.
+The panel enables desktop actions when you start or switch to a realtime model. Global input starts off. **自动跟随** sends the foreground window at task start, then follows the window identified by desktop tool observations. Use this menu to pin a window or turn off frame uploads. Choose **只观察** before sending a task to disable desktop actions. Observation-only launches remain restricted. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only. In auto-follow mode, a verified image of the selected window from the current tool result can supply a missing frame. Realtime tool calls have no default count limit. Set `max_calls` in the realtime model configuration to impose one.
 
 Follow-up audio uses the same realtime connection and may incur charges. Switching from a realtime launch to standard mode uses built-in MCP with global input disabled. [Setup and tests (中文)](docs/realtime.md)
 

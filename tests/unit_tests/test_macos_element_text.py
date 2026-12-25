@@ -195,6 +195,19 @@ def text_session(variant):
     return controller, snapshot, state
 
 
+def test_only_a_paged_subtree_needs_the_explicit_descendant_depth(native_read):
+    async def run():
+        controller, snapshot, _ = text_session("container")
+        pipeline = AgentElementReadPipeline(controller)
+        await pipeline.collect(None, snapshot, max_nodes=1, text_page=True)
+        await pipeline.collect(None, snapshot)
+        text, subtree = [item["params"]["query"] for item in controller.transport.sent]
+        assert text["maxNodes"] == 1 and text["maxDepth"] == 0
+        assert subtree["childrenPage"]["limit"] > 0 and subtree["maxDepth"] == 12
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     "variant,expected",
     [

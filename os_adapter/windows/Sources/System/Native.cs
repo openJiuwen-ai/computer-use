@@ -132,12 +132,20 @@ namespace ComputerUse.Windows
         [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
         static extern uint SendInputRaw(uint count, INPUT[] inputs, int size);
         static long lastVisualInput;
+        static long lastVisualInputUtcNs;
+        internal const int VisualInputGraceMs = 100;
         // Count only events actually accepted by the OS from this driver. A
         // concurrent typist's keys are never inspected or attributed to us.
         internal static long GlobalEvents;
+        internal static long LastVisualInputUtcNs
+        {
+            get { return Interlocked.Read(ref lastVisualInputUtcNs); }
+        }
         internal static void NoteVisualInput()
         {
             Interlocked.Exchange(ref lastVisualInput, (long)Math.Ceiling(Wire.Now));
+            long utcNs = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100;
+            Interlocked.Exchange(ref lastVisualInputUtcNs, utcNs);
         }
 
         internal static uint SendInput(uint count, INPUT[] inputs, int size, bool globalInputAllowed)
@@ -163,19 +171,19 @@ namespace ComputerUse.Windows
         internal static bool RecentVisualInput()
         {
             long changed = Interlocked.Read(ref lastVisualInput);
-            return changed != 0 && Wire.Now - changed < 500;
+            return changed != 0 && Wire.Now - changed < VisualInputGraceMs;
         }
 
         internal static void SettleRecentInput(Request r)
         {
             long changed = Interlocked.Read(ref lastVisualInput);
-            if (changed == 0 || Wire.Now - changed >= 500)
+            if (changed == 0 || Wire.Now - changed >= VisualInputGraceMs)
                 return;
             // SendInput returns before the application consumes its queue and
             // paints. Give that recent request a small, bounded rendering grace
             // before pixels, without replaying input or claiming task readiness.
-            while (Wire.Now - changed < 500)
-                r.Wait(Math.Max(1, Math.Min(10, (int)Math.Ceiling(500 - (Wire.Now - changed)))));
+            while (Wire.Now - changed < VisualInputGraceMs)
+                r.Wait(Math.Max(1, Math.Min(10, (int)Math.Ceiling(VisualInputGraceMs - (Wire.Now - changed)))));
             r.Check();
             DwmFlush();
             r.Check();

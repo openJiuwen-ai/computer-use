@@ -26,10 +26,16 @@ namespace ComputerUse.Windows
         }
 
         static readonly object gate = new object ();
-        const int SupplementMs = 1200, CapturePublicationMs = 200;
+        const int SupplementMs = 1200, RetryMs = 250, BusyRestartMs = 10000, CapturePublicationMs = 200;
         static INativeWorkerProcess supplement;
         static long sequence;
         static bool unavailableForLease;
+        // A request that outlives its read stays with the worker. A cold
+        // restart for every read would pay the whole budget again while one
+        // unresponsive top-level window keeps the UIA desktop snapshot waiting.
+        static long outstanding;
+        static double outstandingSince;
+        static bool lastTimedOut;
         internal static bool RequiresRestart { get; private set; }
 
         internal static bool NeedsDesktopSupplement(string kind, string rootWindow, bool accessibility)
@@ -170,6 +176,8 @@ namespace ComputerUse.Windows
 
         static bool StopSupplement()
         {
+            outstanding = 0;
+            lastTimedOut = false;
             if (supplement == null)
                 return true;
             if (!supplement.Stop())
@@ -214,7 +222,24 @@ namespace ComputerUse.Windows
                 try
                 {
                     request.Check();
-                    double until = Math.Min(request.Deadline, Wire.Now + SupplementMs);
+                    if (outstanding != 0)
+                    {
+                        string late = supplement.Poll(0);
+                        if (late != null)
+                        {
+                            WorkerReply(late, outstanding, new Dictionary<IntPtr, long>());
+                            outstanding = 0;
+                        }
+                        else if (Wire.Now - outstandingSince < BusyRestartMs)
+                        {
+                            NativeReadStore.Note(notes, "UIA desktop metadata supplement is still answering an earlier read; using native window discovery for this read.");
+                            return null;
+                        }
+                        else if (!StopSupplement())
+                            throw new InvalidOperationException("an unresponsive directory worker could not be stopped");
+                    }
+                    double started = Wire.Now;
+                    double until = Math.Min(request.Deadline, started + (lastTimedOut ? RetryMs : SupplementMs));
                     if (captureDeadline.HasValue)
                     {
                         // Leave time for confirmed helper exit, Win32 rows, and delivery of the pixels.
@@ -226,6 +251,9 @@ namespace ComputerUse.Windows
                         }
                     }
 
+                    // Only a request given the whole budget proves the snapshot outlasts it.
+                    // A missed short retry or a trimmed budget must not pin later reads to RetryMs.
+                    bool wholeBudget = until - started >= SupplementMs;
                     var before = Native.GenerationSnapshot();
                     if (supplement == null)
                         supplement = createWorker == null ? new NativeChildProcess("--window-directory-worker") : createWorker();
@@ -239,13 +267,20 @@ namespace ComputerUse.Windows
                         if (line != null)
                         {
                             request.Check();
+                            lastTimedOut = false;
                             return WorkerReply(line, id, before);
                         }
                     }
 
-                    throw new NativeFieldUnavailable("timeout", captureDeadline.HasValue
+                    outstanding = id;
+                    outstandingSince = Wire.Now;
+                    lastTimedOut = wholeBudget;
+                    request.Check();
+                    NativeReadStore.Note(notes, "UIA desktop enumeration unavailable: " + (captureDeadline.HasValue
                         ? "UIA desktop enumeration exceeded its capture metadata budget"
-                        : "UIA desktop enumeration exceeded its isolated 1200 ms budget");
+                        : "UIA desktop enumeration exceeded its isolated read budget") +
+                        "; native window identities and independent target root collection remain available.");
+                    return null;
                 }
                 catch (Exception error)
                 {

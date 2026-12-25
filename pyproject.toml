@@ -19,12 +19,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+browser = ["playwright>=1.60,<2"]
+cdp = ["websockets>=15,<17"]
 mcp = ["mcp>=1.30,<2"]
 realtime = ["websockets>=15,<17", "python-socks[asyncio]>=2.8,<3", "pyyaml>=6.0,<7"]
 live = ["openjiuwen-computeruse[agent]"]
 agent = [
     "anyio>=4.5",
     "mcp>=1.30,<2",
+    # Imported by the Harness trajectory processor even when OTLP export is disabled.
+    "opentelemetry-exporter-otlp-proto-common>=1.45.1; python_version < '3.14'",
     "openjiuwen>=0.1.19.post3; python_version < '3.14'",
     "prompt-toolkit>=3.0.51,<4",
     "pyyaml>=6.0,<7",

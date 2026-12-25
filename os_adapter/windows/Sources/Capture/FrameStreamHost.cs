@@ -192,22 +192,21 @@ namespace ComputerUse.Windows
 
         bool WaitFresh(Request r)
         {
-            // SendInput returns before the application paints. Keep the same
-            // bounded rendering grace used by on-demand capture, then wait
-            // until the worker confirms a sample taken after that grace.
-            // A read without recent input can reuse the current confirmed frame.
-            bool recent = Native.RecentVisualInput();
+            // SendInput returns before the application paints. Settle the
+            // recent input grace, then accept a frame confirmed after that
+            // input or wait briefly for one. WGC sends no frame for a static
+            // window, so an older frame cannot tell "unchanged" from "not yet
+            // repainted"; leave that case to a capture taken after the input.
+            long inputUtcNs = Native.LastVisualInputUtcNs;
             Native.SettleRecentInput(r);
-            long baseline;
-            bool confirmedNow = ReadConfirmed(out baseline);
-            if (!recent && confirmedNow)
+            long confirmed;
+            if (ReadConfirmed(out confirmed) && (inputUtcNs == 0 || confirmed >= inputUtcNs))
                 return true;
-            int deadline = Environment.TickCount + 500;
+            int deadline = Environment.TickCount + 80;
             while (true)
             {
                 r.Check();
-                long confirmed;
-                if (ReadConfirmed(out confirmed) && confirmed > baseline)
+                if (ReadConfirmed(out confirmed) && (inputUtcNs == 0 || confirmed >= inputUtcNs))
                     return true;
                 if (Environment.TickCount - deadline >= 0)
                     return false;

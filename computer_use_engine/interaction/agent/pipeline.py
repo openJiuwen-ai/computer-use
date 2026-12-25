@@ -71,6 +71,7 @@ from computer_use.session.interfaces import (
     WindowLifetime,
 )
 from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
+from computer_use.session.window_catalogue import retain_window_identity
 from computer_use.session.windows import WindowReferences
 
 from .requests import (
@@ -153,8 +154,13 @@ class AgentInterfacePipeline:
     async def list_applications(self) -> list[AppInfo]:
         return await self.discovery.run()
 
-    async def list_windows(self, app_name: str) -> WindowCatalogue:
-        catalogue = await self._window_catalogue(app_name)
+    async def list_windows(self, app_name: str, *, focused_process: int | None = None) -> WindowCatalogue:
+        if focused_process is None:
+            catalogue = await self._window_catalogue(app_name)
+        else:
+            catalogue = await self.controller.reader.directory.window_catalogue(
+                app_name, focused_process=focused_process
+            )
         items = catalogue["windows"]
         display_name = catalogue["appName"]
         refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=display_name)
@@ -171,6 +177,8 @@ class AgentInterfacePipeline:
                     {"app_id": app_id, "window_ref": ref, "title": title, "app_is_foreground": foreground},
                     display=f"app={app_id} window={ref} {repr(title) if title else '<untitled>'} ({state})",
                 ))
+                if catalogue.get("platform") == "macos":
+                    retain_window_identity(windows[-1], item.get("nativeIdentity"))
         reasons = tuple(catalogue["stopReasons"])
         if len(windows) != len(items):
             reasons += ("Some matching windows no longer have a usable reference.",)
@@ -180,7 +188,23 @@ class AgentInterfacePipeline:
     async def _window_catalogue(self, app_name: str):
         directory = self.controller.reader.directory
         exact = await directory.window_catalogue(app_name)
-        if exact["windows"] or exact["stopReasons"]:
+        if exact["windows"]:
+            return exact
+
+        bound = self.controller.bindings.bound_running(app_name, exact["session"])
+        if bound is not None and bound.name.casefold() != app_name.strip().casefold():
+            try:
+                catalogue = await directory.window_catalogue(bound.name)
+            except ComputerUseError as error:
+                if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
+                    return exact
+                raise
+            if catalogue["session"] == exact["session"]:
+                rows = [item for item in catalogue["windows"] if item["selector"] == bound.application]
+                if rows:
+                    return {**catalogue, "appName": app_name, "windows": rows}
+
+        if exact["stopReasons"]:
             return exact
 
         try:

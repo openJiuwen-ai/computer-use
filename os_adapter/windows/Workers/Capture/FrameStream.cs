@@ -109,8 +109,6 @@ namespace ComputerUse.Windows
                 file = MemoryMappedFile.CreateOrOpen(name, bytes);
                 view = file.CreateViewAccessor(0, bytes);
                 WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
-                Console.WriteLine("ready " + width + " " + height);
-                Console.Out.Flush();
                 int stopped = 0;
                 var waiter = new Thread(() =>
                 {
@@ -132,6 +130,29 @@ namespace ComputerUse.Windows
                             "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled"))
                         session.IsCursorCaptureEnabled = false;
                     session.StartCapture();
+                    var warmup = Stopwatch.StartNew();
+                    while (seq == 0 && warmup.ElapsedMilliseconds < 60 && Volatile.Read(ref stopped) == 0)
+                    {
+                        using (var initial = pool.TryGetNextFrame())
+                        {
+                            if (initial == null)
+                            {
+                                Thread.Sleep(2);
+                                continue;
+                            }
+                            if (initial.ContentSize.Width != size.Width || initial.ContentSize.Height != size.Height)
+                                break;
+                            byte[] pixels = Crop(initial, cropX, cropY, width, height);
+                            long stamp = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100;
+                            var dirty = Dirty(previous, pixels, width, height, stride);
+                            seq++;
+                            Publish(view, slots, slotBytes, stride, height, seq, stamp, dirty, pixels);
+                            previous = pixels;
+                            next = Environment.TickCount + interval;
+                        }
+                    }
+                    Console.WriteLine("ready " + width + " " + height);
+                    Console.Out.Flush();
                     while (Volatile.Read(ref stopped) == 0)
                     {
                         if (handle != IntPtr.Zero && (!IsWindow(handle) || IsIconic(handle)))

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Alibaba Cloud Model Studio Realtime over WebSocket, manual turn detection."""
+"""Alibaba Cloud Model Studio Realtime over WebSocket, client-controlled audio commits."""
 
 import re
 from base64 import b64encode
@@ -26,7 +26,9 @@ _PCM = {
 
 
 class DashScopeRealtime(WebSocketSession):
-    """A single-use connection supporting multiple manual audio/image turns."""
+    """Request decisions on speech fragments, including while earlier tools are pending."""
+
+    supports_incremental = True
 
     def __init__(
         self,
@@ -50,6 +52,8 @@ class DashScopeRealtime(WebSocketSession):
             raise ValueError("A model is required")
         query = urlencode({"model": model})
         url = f"wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime?{query}"
+        self._guidance = ("", None)
+        self._spacing = 0
         self._typed = text is not None
         if self._typed:
             instructions = f"{instructions}\nUser task (typed, no speech): {text}".strip()
@@ -62,18 +66,15 @@ class DashScopeRealtime(WebSocketSession):
 
     async def _start_input(self):
         if self._typed:
-            # The manual DashScope protocol requires audio before a frame or commit.
+            # The DashScope protocol requires audio before a frame or commit.
             await self.push_audio(SILENT_CHUNK)
 
-    async def push_audio(self, pcm: bytes):
-        self._require("input")
-        if not pcm or len(pcm) % 2:
-            raise ValueError("Expected nonempty mono s16le PCM samples")
-        await self._send("input_audio_buffer.append", audio=b64encode(pcm).decode("ascii"))
-        self._has_audio = True
+    def _encode_audio(self, pcm):
+        self._spacing = max(0, self._spacing - len(pcm))
+        return pcm
 
     async def push_frame(self, jpeg: bytes):
-        self._require("input")
+        self._require("input", "tools", "responding", "reading")
         if not self._has_audio:
             raise RuntimeError("Append audio before frames in each turn")
         if len(jpeg) > 192 * 1024:
@@ -84,39 +85,38 @@ class DashScopeRealtime(WebSocketSession):
                 raise ValueError("Expected a JPEG up to 1080p")
         await self._send("input_image_buffer.append", image=b64encode(jpeg).decode("ascii"))
 
-    async def commit(self):
-        self._require("input")
-        if not self._has_audio:
-            raise RuntimeError("Cannot commit without audio")
-        self._state = "committing"
-        await self._send("input_audio_buffer.commit")
-        await self._wait("input_audio_buffer.committed")
-        self._has_audio = False
-        await self._request()
+    async def clear_media(self):
+        await super().clear_media()
+        self._spacing = 0
 
-    async def reprompt(self, instruction: str):
-        """Continue the original manual turn. No user audio, media or action is replayed."""
-        self._require("input")
-        if self._has_audio or self._cancelled:
-            raise RuntimeError("Cannot correct an active or cancelled input")
-        # Instructions replace the whole field. Keep the original goal, not prior reminders.
-        original = self._options.get("instructions", "")
-        self._state = "updating"
-        await self._send("session.update", session={"instructions": f"{original}\n{instruction}"})
-        await self._wait("session.updated")
-        self._state = "input"
-        await self.push_audio(SILENT_CHUNK)
-        await self.commit()
-
-    async def _continue_input(self, frames, speech):
-        # In manual-mode tests, images buffered before function_call_output were missing at inference.
-        # Space successive images on its audio timeline, without sleeping or using a mic.
-        for jpeg in frames:
+    async def _pad_frame(self):
+        while self._spacing:
             await self.push_audio(SILENT_CHUNK)
-            await self.push_frame(jpeg)
-            # Complete the last image's time slot too, or it can be absent from the response.
-            for _ in range(10):
-                await self.push_audio(SILENT_CHUNK)
-        for chunk in speech:
-            await self.push_audio(chunk)
-        await self.commit()
+
+    async def stream_frame(self, jpeg, *, on_sent=None):
+        await self._pad_frame()
+        if not self._has_audio:
+            await self.push_audio(SILENT_CHUNK)
+        await self.push_frame(jpeg)
+        self._spacing = 32000
+        if on_sent is not None:
+            on_sent()
+
+    async def decide(self, guidance="", *, available=None):
+        """Commit only new media. A tool result alone can trigger a continuation."""
+        self._require("input", "tools")
+        if not self._has_audio and not guidance and self._state != "tools":
+            raise RuntimeError("Cannot request a decision without input")
+        if (guidance, available) != self._guidance:
+            original = self._options.get("instructions", "")
+            update = {"instructions": f"{original}\n{guidance}"}
+            tools = self._options.get("tools")
+            if tools:
+                update["tools"] = [t for t in tools if available is None or t["function"]["name"] in available]
+            await self._send("session.update", session=update)
+            await self._wait("session.updated")
+            self._guidance = (guidance, available)
+        await self._pad_frame()
+        if self._has_audio:
+            await self._commit_audio()
+        await self._request()

@@ -5,5 +5,5 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _offline_profiles(isolated_realtime):
-    pass
+def _offline_profiles(isolated_realtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path / "logs"))

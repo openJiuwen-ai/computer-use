@@ -1077,7 +1077,6 @@ class ConnectionPort:
             True
             if (
                 "nativeReadEvents" not in self.capabilities
-                or self.platform != "windows"
                 or target.node is None
                 or target.capture is not None
             )

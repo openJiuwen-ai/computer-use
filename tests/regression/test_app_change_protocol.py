@@ -453,7 +453,8 @@ async def test_app_port_declared_capability_has_the_same_contract_on_each_platfo
 
 
 @pytest.mark.anyio
-async def test_windows_window_event_wait_keeps_original_target_token_and_event_contract():
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+async def test_window_event_wait_keeps_original_target_token_and_event_contract(platform):
     reply = {
         "kind": "readChange",
         "session": "session",
@@ -463,7 +464,7 @@ async def test_windows_window_event_wait_keeps_original_target_token_and_event_c
         "events": ["structure"],
         "elapsedMs": 20,
     }
-    port = app_port(reply, platform="windows", capabilities=("nativeReadEvents",))
+    port = app_port(reply, platform=platform, capabilities=("nativeReadEvents",))
     target = Binding("session", "instance", "window", "surface", "root")
     assert await port.wait_for_change("read", target, "window-generation", 100, 500) == reply
     _, parameters, options = port.connection.request.await_args.args

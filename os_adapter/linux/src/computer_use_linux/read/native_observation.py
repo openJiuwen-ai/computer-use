@@ -193,6 +193,11 @@ def encode_observation(result: dict[str, Any]) -> dict[str, Any]:
             intervalNs=[observed["startedAt"] * 1_000_000, observed["completedAt"] * 1_000_000],
             complete=not reasons and not result.get("unread"),
             issues=[dict(reason=reason) for reason in reasons],
-            details=details(surface=result["surface"], observation_id=observed["id"], requested_relations=requested),
+            details=details(
+                surface=result["surface"],
+                observation_id=observed["id"],
+                requested_relations=requested,
+                **({"change_token": result["change_token"]} if "change_token" in result else {}),
+            ),
         ),
     )

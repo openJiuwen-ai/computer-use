@@ -14,7 +14,6 @@ import io
 import json
 import os
 import wave
-from time import monotonic
 
 from PIL import Image, ImageDraw
 
@@ -40,13 +39,31 @@ async def stream_input(session, wav):
         if chunk in frames:
             await session.push_frame(frames[chunk])
         await asyncio.sleep(max(0, start + (offset + count) / 16000 - loop.time()))
-    await session.commit()
+    await session.decide()
+
+
+async def _single_call(session):
+    from computer_use_agent.realtime.session import read_response
+
+    response = await read_response(session, str, None, set())
+    if len(response.calls) != 1:
+        raise AssertionError("Expected one confirmed probe call")
+    return response.calls[0]
+
+
+async def _answer(session, call, output):
+    from computer_use_agent.realtime.session import read_response
+
+    await session.decide()
+    reply = await read_response(session, output.append, None, {call.call_id})
+    if reply.calls:
+        raise AssertionError("Unexpected second probe call")
 
 
 async def check(wav):
     from computer_use_native_tools.console import report
 
-    from computer_use_agent.realtime import DashScopeRealtime, ToolSpec, run_response
+    from computer_use_agent.realtime import DashScopeRealtime, ToolSpec
 
     tool = ToolSpec(
         "report_colors",
@@ -58,16 +75,6 @@ async def check(wav):
         },
     )
     output = []
-    reported = False
-
-    async def execute(call):
-        nonlocal reported
-        if call.name != tool.name or call.arguments != {"first": "red", "second": "blue"}:
-            raise AssertionError("Expected report_colors with red followed by blue")
-        reported = True
-        output.clear()
-        return json.dumps({"receipt": "OK-47"})
-
     async with DashScopeRealtime(
         workspace_id=os.environ["DASHSCOPE_WORKSPACE_ID"],
         api_key=os.environ["DASHSCOPE_API_KEY"],
@@ -77,8 +84,12 @@ async def check(wav):
         tools=(tool,),
     ) as session:
         await stream_input(session, wav)
-        await run_response(session, on_text=output.append, execute=execute, max_calls=1)
-    if not reported or "".join(output).strip() != "OK-47":
+        call = await _single_call(session)
+        if call.name != tool.name or call.arguments != {"first": "red", "second": "blue"}:
+            raise AssertionError("Expected report_colors with red followed by blue")
+        await session.send_tool_result(call.call_id, json.dumps({"receipt": "OK-47"}))
+        await _answer(session, call, output)
+    if "".join(output).strip() != "OK-47":
         raise AssertionError("Missing tool call or incorrect receipt")
     report("PASS  Two ordered frames, one verified tool call, receipt OK-47")
 
@@ -86,53 +97,30 @@ async def check(wav):
 async def check_text():
     from computer_use_native_tools.console import report
 
-    from computer_use_agent.realtime import DashScopeRealtime, ToolSpec, run_response
-    from computer_use_agent.realtime.dashscope_realtime import SILENT_CHUNK
-    from computer_use_agent.realtime.vision import ActionVision, Frame, FrameSampler
+    from computer_use_agent.realtime import DashScopeRealtime, ToolSpec
 
-    class Circles:
-        def __init__(self):
-            self.index = 0
-            self.frames = [circle(color) for color in ("red", "purple", "green")]
-            self.sampled = [asyncio.Event() for _ in self.frames]
-
-        async def capture(self):
-            frame = Frame(self.frames[self.index], monotonic(), (512, 384), (512, 384), 0, 0)
-            self.sampled[self.index].set()
-            return frame
-
-    source = Circles()
-    vision = ActionVision(FrameSampler(source, fps=1.0))
-    first = await vision.sampler.sample(force=True)
     tool = ToolSpec("advance", "Run the animation once.", {"type": "object", "properties": {}})
     output = []
-
-    async def execute(call):
-        if call.name != tool.name or call.arguments:
-            raise AssertionError("Expected one advance call without arguments")
-        output.clear()
-        source.index = 1
-        await asyncio.wait_for(source.sampled[1].wait(), timeout=10)
-        source.index = 2
-        return json.dumps({"completed": True})
 
     async with DashScopeRealtime(
         workspace_id=os.environ["DASHSCOPE_WORKSPACE_ID"],
         api_key=os.environ["DASHSCOPE_API_KEY"],
         instructions=(
-            "Observe the circle, then call advance exactly once. Watch the circle during and after the animation. "
+            "Observe the circle, then call advance exactly once. The next two frames show the middle and final colors. "
             "Reply only with a JSON object containing three keys initial, middle, final. "
             "Each value must be the single English color name seen at that stage."
         ),
         tools=(tool,),
     ) as session:
-        await session.push_audio(SILENT_CHUNK)
-        await session.push_frame(first.jpeg)
-        vision.submitted(first)
-        await session.commit()
-        await run_response(session, on_text=output.append, execute=execute, max_calls=1, vision=vision)
-    if not all(event.is_set() for event in source.sampled):
-        raise AssertionError("Missing tool call or animation frame")
+        await session.stream_frame(circle("red"))
+        await session.decide()
+        call = await _single_call(session)
+        if call.name != tool.name or call.arguments:
+            raise AssertionError("Expected one advance call without arguments")
+        await session.send_tool_result(call.call_id, json.dumps({"completed": True}))
+        for color in ("purple", "green"):
+            await session.stream_frame(circle(color))
+        await _answer(session, call, output)
     if json.loads("".join(output).lower()) != {"initial": "red", "middle": "purple", "final": "green"}:
         raise AssertionError("Unexpected initial, intermediate or final circle color")
     report("PASS  Text task, one tool call, all three ordered frame colors verified")
@@ -141,7 +129,7 @@ async def check_text():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--text", action="store_true", help="Check synthetic frames during and after a local tool call")
+    mode.add_argument("--text", action="store_true", help="Check a synthetic frame and two frames after a tool receipt")
     mode.add_argument("wav", nargs="?", help="16 kHz mono PCM16 WAV, at least 3.2 seconds")
     args = parser.parse_args()
     if args.text:

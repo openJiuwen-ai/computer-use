@@ -3,6 +3,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from computer_use.paths import MACOS_PARENT_DRIVER
 from computer_use_native_tools import native
 
 from computer_use_agent.cli import live
@@ -46,6 +49,43 @@ def test_local_permissions_and_explicit_guide_in_both_modes(normal, monkeypatch)
     asyncio.run(live.serve(commands(), lambda line: reports.put_nowait(json.loads(line)), normal=normal))
     assert [call.kwargs["request"] for call in probe.call_args_list] == [False, True]
     assert all(0 < call.kwargs["timeout"] <= 10 for call in probe.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("changes", "pane"),
+    [
+        ({}, "Privacy_ScreenCapture"),
+        ({"accessibility": False}, "Privacy_Accessibility"),
+        ({"input": False, "screenCapture": True}, "Privacy_Accessibility"),
+        ({"screenCapture": True}, None),
+    ],
+)
+def test_parent_panel_opens_only_the_requested_missing_settings(monkeypatch, tmp_path, changes, pane):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "private")
+    status = {**_STATUS, **changes}
+    response = {**status, "executable": str(tmp_path / MACOS_PARENT_DRIVER)}
+    monkeypatch.setattr(native, "read_permissions", Mock(return_value=response))
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "run", launch)
+    live._driver_permissions(False)
+    launch.assert_not_called()
+    result = live._driver_permissions(True)
+    if pane:
+        launch.assert_called_once()
+        assert launch.call_args.args[0] == [
+            "/usr/bin/open",
+            "x-apple.systempreferences:com.apple.preference.security?" + pane,
+        ]
+        assert "DASHSCOPE_API_KEY" not in launch.call_args.kwargs["env"]
+        assert launch.call_args.kwargs["check"] and 0 < launch.call_args.kwargs["timeout"] <= 4
+    else:
+        launch.assert_not_called()
+    assert result == {**status, "parentDriver": True}
+    launch.reset_mock()
+    response["executable"] = "/tmp/Jiuwen CUA.app/Contents/MacOS/computer-use-driver"
+    assert live._driver_permissions(True) == status
+    launch.assert_not_called()
 
 
 @pytest.mark.parametrize("status", [RuntimeError("private-info"), {"input": True}, {**_STATUS, "input": "no"}])

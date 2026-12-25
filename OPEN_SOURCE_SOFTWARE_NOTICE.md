@@ -21,6 +21,15 @@ This repository does not vendor third-party source code. Python dependencies are
 | regex | >=2024.11.6 | Apache-2.0 AND CNRI-Python | PyPI package `regex` (`https://github.com/mrabarnett/mrab-regex`) |
 | Pillow | >=12.2,<13 | MIT-CMU (HPND) | PyPI package `pillow` (`https://github.com/python-pillow/Pillow`) |
 
+### Optional browser dependencies
+
+These extras connect to a separately installed browser. The SDK does not redistribute Chrome.
+
+| Extra | Software | Version constraint | License | Provenance |
+|---|---|---|---|---|
+| browser | playwright | >=1.60,<2 | Apache-2.0 | PyPI package `playwright` (`https://github.com/microsoft/playwright-python`) |
+| cdp | websockets | >=15,<17 | BSD-3-Clause | PyPI package `websockets` (`https://github.com/python-websockets/websockets`) |
+
 ### Optional agent host dependencies
 
 | Software | License | Provenance |

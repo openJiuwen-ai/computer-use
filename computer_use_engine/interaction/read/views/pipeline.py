@@ -246,3 +246,20 @@ class InterfaceReadPipeline:
                 return delivery_gate.note(controller, instance, view, observation, full=full)
         finally:
             tree_cache.release(release)
+
+    async def present(self, ui, request, batch, source, first, control):
+        controller = self.controller
+        notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
+        if terminal is not None:
+            return terminal
+        displayed = displayed_members(batch)
+        pixels = await window_images(controller, ui, request, batch, source, displayed)
+        document = render_members(
+            controller, ui, request, batch, displayed, pixels, source.launch_receipt(first),
+            self.preparation, control,
+        )
+        # Keep the optional application root behind usable member content in the same budget.
+        application = await application_content(
+            controller, ui, request, batch.scope.directory, self.preparation, control,
+        )
+        return deliver_windows(controller, ui, request, batch, displayed, pixels, document, application, notes)

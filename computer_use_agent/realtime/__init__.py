@@ -4,7 +4,7 @@
 
 from .dashscope_realtime import DashScopeRealtime
 from .openai_realtime import OpenAIRealtime
-from .session import FunctionCall, RealtimeSession, Response, ToolSpec, run_response
+from .session import FunctionCall, RealtimeSession, Response, ToolSpec
 
 __all__ = [
     "DashScopeRealtime",
@@ -13,5 +13,4 @@ __all__ = [
     "RealtimeSession",
     "Response",
     "ToolSpec",
-    "run_response",
 ]
