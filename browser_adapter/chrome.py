@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Own an isolated Chrome process or attach only to a caller-selected local page."""
+"""Own an isolated Chromium process or attach only to a caller-selected local page."""
 
 from __future__ import annotations
 
@@ -13,31 +13,48 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def _installation_paths():
+def _installation_paths(*, edge: bool):
     if sys.platform == "darwin":
-        bundle = Path("Google Chrome.app") / "Contents" / "MacOS" / "Google Chrome"
+        name = "Microsoft Edge" if edge else "Google Chrome"
+        bundle = Path(f"{name}.app") / "Contents" / "MacOS" / name
         yield Path("/Applications") / bundle
         yield Path.home() / "Applications" / bundle
     elif sys.platform == "win32":
         # 32-bit Python on 64-bit Windows sees the native applications under ProgramW6432.
+        suffix = "Microsoft/Edge/Application/msedge.exe" if edge else "Google/Chrome/Application/chrome.exe"
         for variable in ("PROGRAMW6432", "PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
             root = os.environ.get(variable)
             if root and Path(root).is_absolute():
-                yield Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                yield Path(root) / suffix
+
+
+def _installed(*, edge: bool) -> str | None:
+    for candidate in _installation_paths(edge=edge):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    names = ("microsoft-edge-stable", "microsoft-edge", "msedge") if edge else (
+        "google-chrome", "chromium", "chromium-browser"
+    )
+    for name in names:
+        match = shutil.which(name)
+        if match:
+            # A PATH symlink outside a macOS app bundle can break its renderer launch.
+            return os.path.realpath(match) if sys.platform == "darwin" else match
+    return None
 
 
 def chrome_binary(executable: str | None) -> str:
-    """Resolve an installed Chrome without a second Playwright browser download."""
-    if executable:
+    """Prefer existing Chrome installations. An explicit selection never switches products."""
+    if executable and executable != "msedge":
         return str(Path(executable).expanduser().resolve(strict=True))
-    for candidate in _installation_paths():
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    for name in ("google-chrome", "chromium", "chromium-browser"):
-        match = shutil.which(name)
-        if match:
-            return match
-    raise FileNotFoundError("Chrome was not found. Install Chrome or pass its executable path.")
+    if executable == "msedge":
+        binary = _installed(edge=True)
+    else:
+        binary = _installed(edge=False) or _installed(edge=True)
+    if binary is None:
+        product = "Microsoft Edge" if executable else "Chrome, Chromium or Microsoft Edge"
+        raise FileNotFoundError(f"Could not find {product}. Install the browser or pass its executable path.")
+    return binary
 
 
 def check_endpoint(endpoint: str, target_id: str | None) -> None:
@@ -71,7 +88,9 @@ class ManagedChrome:
         ]
         if headless:
             # Keep the isolated desktop layout. Never resize an attached user tab.
-            args.extend(("--headless=new", "--window-size=1360,1000"))
+            # Keep the old renderer responsive until its CDP session detaches
+            # when switching tabs. Only our private headless process gets this flag.
+            args.extend(("--headless=new", "--window-size=1360,1000", "--disable-renderer-backgrounding"))
         self.process = await asyncio.create_subprocess_exec(
             *args,
             "about:blank",
@@ -80,14 +99,16 @@ class ManagedChrome:
             stderr=asyncio.subprocess.DEVNULL,
         )
         port_file = Path(self._profile.name) / "DevToolsActivePort"
-        async with asyncio.timeout(20):
+        # A cold, signed app can spend tens of seconds before publishing its port.
+        # BrowserSession still enforces the caller's shorter deadline and cancellation.
+        async with asyncio.timeout(60):
             while self.process.returncode is None:
                 if port_file.is_file():
                     lines = port_file.read_text(encoding="ascii").splitlines()
                     if len(lines) == 2 and lines[0].isdigit() and lines[1].startswith("/devtools/browser/"):
                         return f"ws://127.0.0.1:{lines[0]}{lines[1]}"
                 await asyncio.sleep(0.05)
-        raise RuntimeError("Managed Chrome exited before its debugging endpoint was ready.")
+        raise RuntimeError("Managed browser exited before its debugging endpoint was ready.")
 
     async def close(self) -> None:
         """Terminate only the process we launched; never search by profile or name."""

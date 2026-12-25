@@ -1,10 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Narrow, one-shot transfer to the system Open panel."""
 
+import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.browser import BrowserSession
+from computer_use.browser.native import Blocked, BrowserDesktop
 from computer_use_mcp.browser import BrowserWorker, input_schema
 
 ACTION = {"kind": "checkFileChooser", "target": {"by": "text", "query": "Choose image"}}
@@ -149,3 +152,23 @@ def test_chooser_fault_reports_safe_enum_only(panel, detail, reason):
     assert receipt["status"] == "unknown" and receipt["reason"] == reason
     assert receipt["writesBlocked"] and "private" not in str(receipt)
     chooser.cancel_open_panel.assert_not_awaited()
+
+
+@pytest.mark.parametrize("foreground", [True, False])
+def test_edge_window_binding_requires_the_same_focused_process(foreground):
+    edge = SimpleNamespace(app_is_foreground=foreground, app_id=7, window_ref="W")
+
+    async def catalogue(name, *, focused_process):
+        assert focused_process == ORIGIN["pid"]
+        return SimpleNamespace(windows=[edge] if name == "Microsoft Edge" else [])
+
+    desktop = BrowserDesktop()
+    try:
+        desktop.panel_controller.interfaces.list_windows = catalogue
+        if foreground:
+            assert asyncio.run(desktop.focused_window(ORIGIN))[1:] == (7, "W")
+        else:
+            with pytest.raises(Blocked, match="window_not_foreground"):
+                asyncio.run(desktop.focused_window(ORIGIN))
+    finally:
+        desktop.close()

@@ -291,7 +291,7 @@ def cli(argv=None):
     browser.add_argument("--browser-backend", choices=("playwright", "cdp"), help="Host choice for this session.")
     browser.add_argument("--browser-chooser-cancel", action="store_true",
                          help="Allow one verified Open panel check with Cancel only (Mac, headed CDP).")
-    browser.add_argument("--browser-executable", help="Host-selected Chrome executable for browser mode.")
+    browser.add_argument("--browser-executable", help="Browser path or 'msedge' for Microsoft Edge.")
     browser.add_argument(
         "--browser-timeout-ms", type=int, help="Per-action budget, including grounding (default 15000)."
     )

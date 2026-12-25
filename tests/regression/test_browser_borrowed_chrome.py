@@ -72,10 +72,12 @@ async def _call(driver, kind, **params):
     return receipt["value"]
 
 
-def test_only_host_selected_document_is_visible_and_never_owned(local_url, monkeypatch):  # noqa: F811
+def test_only_host_selected_document_is_visible_and_never_owned(
+    local_url, monkeypatch, browser_executable  # noqa: F811
+):
     async def exercise():
         owner, guest = DirectDriver(), DirectDriver()
-        await owner.start(headless=True)
+        await owner.start(headless=True, executable=browser_executable)
         try:
             first = await _call(owner, "navigate", url=local_url)
             grant = _grant(owner, first, local_url)

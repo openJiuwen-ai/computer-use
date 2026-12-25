@@ -70,14 +70,17 @@ class BrowserDesktop:
             raise Blocked("tab_not_foreground")
         if not all(identity.get(key) for key in ("pid", "windowId", "contextId", "targetId", "documentId", "bounds")):
             raise Blocked("incomplete_identity")
-        catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
-        # A cold AX connection may time out before the app publishes its focused
-        # window. Retry empty reads only, never an input or a disputed binding.
-        for delay in (0.12, 0.25, 0.4):
+        # Both name lookups are scoped to the same CDP process and its focused
+        # window. Retry empty reads only, never an ambiguous result or an input.
+        for delay in (0, 0.12, 0.25, 0.4):
+            if delay:
+                await asyncio.sleep(delay)
+            for name in ("Google Chrome", "Microsoft Edge"):
+                catalogue = await controller.interfaces.list_windows(name, focused_process=identity["pid"])
+                if catalogue.windows:
+                    break
             if catalogue.windows:
                 break
-            await asyncio.sleep(delay)
-            catalogue = await controller.interfaces.list_windows("Google Chrome", focused_process=identity["pid"])
         if len(catalogue.windows) != 1 or catalogue.windows[0].app_is_foreground is not True:
             raise Blocked("window_not_foreground")
         window = catalogue.windows[0]

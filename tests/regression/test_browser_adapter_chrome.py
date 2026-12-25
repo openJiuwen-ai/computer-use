@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from computer_use_browser import BrowserAdapter
-from computer_use_browser.chrome import chrome_binary
 from PIL import Image
 
 URL = "https://example.test/card"
@@ -41,9 +40,9 @@ async def _check_number_fields(call, page):
     assert (await call("locate", target=quantity))["value"]["value"] == "2"
 
 
-async def _exercise():
+async def _exercise(executable):
     adapter = BrowserAdapter()
-    await adapter.start(headless=True)
+    await adapter.start(headless=True, executable=executable)
     managed = adapter._managed
     try:
 
@@ -124,10 +123,6 @@ async def _exercise():
     assert not Path(managed._profile.name).exists()
 
 
-def test_isolated_headless_session_and_explicit_attach():
+def test_isolated_headless_session_and_explicit_attach(browser_executable):
     pytest.importorskip("playwright.async_api")
-    try:
-        chrome_binary(None)
-    except FileNotFoundError:
-        pytest.skip("requires Chrome or Chromium")
-    asyncio.run(_exercise())
+    asyncio.run(_exercise(browser_executable))

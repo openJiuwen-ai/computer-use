@@ -68,8 +68,8 @@ def local_url(monkeypatch):
             worker.join()
 
 
-def test_structured_canvas_structured_in_one_actor(local_url):
-    with BrowserSession(headless=True, backend="cdp") as sdk:
+def test_structured_canvas_structured_in_one_actor(local_url, browser_executable):
+    with BrowserSession(headless=True, backend="cdp", executable=browser_executable) as sdk:
 
         def call(kind, **fields):
             return sdk.perform({"kind": kind, **fields}, timeout_ms=30000)
