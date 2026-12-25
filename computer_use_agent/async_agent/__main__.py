@@ -1,0 +1,135 @@
+"""Run a DeepSeek desktop conversation using the computer_use SDK."""
+
+import argparse
+import asyncio
+import sys
+import threading
+from pathlib import Path
+
+from . import DEFAULT_FAST_EFFORT, FAST_EFFORTS, HISTORY_IMAGES, OBSERVATIONS
+from .agent import AsyncAgent
+from .common import error
+
+
+def write(text):
+    sys.stdout.write(str(text) + "\n")
+    sys.stdout.flush()
+
+
+def notify(kind, **data):
+    if kind == "side_answer":
+        write(data.get("text") or data.get("error"))
+    elif kind == "reply" and not data.get("final"):
+        write(data["text"])
+    elif kind == "accepted":
+        write("已收到")
+
+
+def input_lines(loop, queue):
+    try:
+        for line in sys.stdin:
+            loop.call_soon_threadsafe(queue.put_nowait, line.strip())
+            if line.strip() == "/quit":
+                return
+    finally:
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+
+async def conversation(agent):
+    write("输入任务，执行中可追加指令。/ask 问题 只读追问，/stop 停止，/new 新会话，/quit 退出。")
+    queue = asyncio.Queue()
+    threading.Thread(target=input_lines, args=(asyncio.get_running_loop(), queue), daemon=True).start()
+    turn = None
+    read = asyncio.create_task(queue.get())
+    try:
+        while True:
+            if turn is not None:
+                done, _ = await asyncio.wait((read, turn), return_when=asyncio.FIRST_COMPLETED)
+                if turn in done:
+                    try:
+                        result = turn.result()
+                        write(result.get("answer") or result)
+                    except Exception as exc:  # noqa: BLE001 - report a failed turn at the CLI boundary
+                        write(error(exc))
+                    turn = None
+                    if read not in done:
+                        continue
+            text = await read
+            if text is None or text == "/quit":
+                if turn:
+                    if text is not None:
+                        agent.stop()
+                    result = await turn
+                    write(result.get("answer") or result)
+                return
+            read = asyncio.create_task(queue.get())
+            if not text:
+                continue
+            if text == "/stop":
+                agent.stop()
+            elif text == "/new":
+                if turn:
+                    write("请先结束当前任务。")
+                else:
+                    agent.reset()
+                    write("已开启新会话。")
+            elif text == "/ask" or text.startswith("/ask "):
+                if agent.accepting and text[4:].strip():
+                    agent.send(text[4:].strip(), question=True)
+                else:
+                    write("请在执行中输入 /ask 和问题。")
+            elif agent.accepting:
+                agent.send(text)
+            elif turn is not None:
+                write("当前任务正在结束，未接收指令。")
+            else:
+                turn = asyncio.create_task(agent.run(text))
+                await asyncio.sleep(0)
+                if agent.log_path:
+                    write(f"会话日志目录 {agent.log_path}")
+    finally:
+        read.cancel()
+        if turn is not None and not turn.done():
+            agent.stop()
+            await asyncio.gather(turn, return_exceptions=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--desktop", action="store_true", help="允许全桌面前台操作及跨应用切换")
+    scope.add_argument("--app", help="指定应用，仅操作与 --title 匹配的窗口")
+    parser.add_argument("--title", default="", help="精确窗口标题")
+    parser.add_argument("--observation", choices=OBSERVATIONS, default="hybrid")
+    parser.add_argument("--fast-protocol", choices=(*HISTORY_IMAGES, "chat-text", "image-first"))
+    parser.add_argument("--fast-effort", choices=FAST_EFFORTS, default=DEFAULT_FAST_EFFORT)
+    parser.add_argument("--task", help="执行单个任务后退出")
+    parser.add_argument("--log-dir", type=Path, help="可选，保存包含观察、截图和模型请求的本地日志")
+    args = parser.parse_args()
+    try:
+        agent = AsyncAgent(
+            scope="desktop" if args.desktop else "window",
+            app=args.app,
+            title=args.title,
+            observation=args.observation,
+            fast_protocol=args.fast_protocol,
+            fast_effort=args.fast_effort,
+            log_dir=args.log_dir,
+            on_event=notify,
+        )
+        if args.task is None:
+            asyncio.run(conversation(agent))
+        else:
+            result = asyncio.run(agent.run(args.task))
+            write(result.get("answer") or result)
+            if agent.log_path:
+                write(f"会话日志目录 {agent.log_path}")
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except Exception as exc:  # noqa: BLE001 - report a failed turn at the CLI boundary
+        parser.exit(1, f"{error(exc)}\n")
+
+
+if __name__ == "__main__":
+    main()
