@@ -54,7 +54,9 @@ def compact_delivered_tree(text):
 
 def script_selected_view(stdout, text, captured=""):
     """Return a short delivery when the script already printed lines from this observation."""
-    if not isinstance(stdout, str) or not isinstance(text, str) or not stdout or not text:
+    if not isinstance(stdout, str) or not isinstance(text, str):
+        return None
+    if not stdout or not text:
         return None
     if len(stdout) >= len(text):
         return None

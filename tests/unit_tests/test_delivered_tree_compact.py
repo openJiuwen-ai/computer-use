@@ -28,3 +28,6 @@ def test_script_print_of_tree_lines_replaces_the_full_observation():
     assert "async_cua_test.txt" in selected
     assert "other control" not in selected
     assert script_selected_view("ctrl+n: dispatched available\n", tree) is None
+    assert script_selected_view("", tree) is None
+    assert script_selected_view(printed, "") is None
+    assert script_selected_view(None, tree) is None
