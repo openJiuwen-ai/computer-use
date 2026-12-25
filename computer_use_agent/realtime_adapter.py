@@ -7,11 +7,11 @@ from contextlib import contextmanager
 from threading import Lock
 from uuid import uuid4
 
-from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.single_agent.rail.base import AgentRail
 
 from .dispatch import ToolDispatch
+from .live.observation import RequestProjection
 from .outcome import execution_facts
 from .realtime_context import Receipt, ReferenceMarker, Session, now_ms
 
@@ -37,9 +37,9 @@ class RealtimeAdapter(AgentRail):
         self.session = session
         self.emit = emit
         self._lock = Lock()
-        self._engine = None
+        self._projection = RequestProjection()
         self._marker = None
-        self._context = self._message = self._basis = None
+        self._basis = None
         self._request_id = ""
         self._tool_id = ""
 
@@ -48,15 +48,13 @@ class RealtimeAdapter(AgentRail):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("A realtime agent cannot run overlapping turns. Use another agent for this session.")
         try:
-            if self._engine is not engine:
-                # Mutators compose with existing provider checks. Never replace another final request hook.
-                engine.register_window_mutator(self._project)
-                self._engine = engine
+            self._projection.attach(engine)
             self._marker = ReferenceMarker()
             yield
         finally:
             self._marker = None
-            self._context = self._message = self._basis = None
+            self._projection.clear()
+            self._basis = None
             self._request_id = self._tool_id = ""
             self._lock.release()
 
@@ -70,8 +68,7 @@ class RealtimeAdapter(AgentRail):
         if not self.session.is_current(view.basis):
             self._interrupt(ctx)
             return
-        self._message = UserMessage(content=parts)
-        self._context = ctx.context
+        self._projection.set(ctx.context, parts)
         self._basis = view.basis
         self._request_id = uuid4().hex
         self.emit(
@@ -83,12 +80,6 @@ class RealtimeAdapter(AgentRail):
             },
         )
 
-    async def _project(self, context, window):
-        # The framework may also rebuild a window for usage reporting. Reuse the same request cut.
-        if self._message is not None and self._context is context:
-            window.context_messages = [*window.context_messages, self._message.model_copy(deep=True)]
-        return window
-
     @staticmethod
     def _interrupt(ctx):
         ctx.request_force_finish({"result_type": "interrupted", "output": "Realtime request superseded or paused."})
@@ -99,7 +90,7 @@ class RealtimeAdapter(AgentRail):
         )
 
     async def after_model_call(self, ctx):
-        self._context = self._message = None
+        self._projection.clear()
         if self._basis is not None and not self.session.is_current(self._basis):
             for call in getattr(ctx.inputs.response, "tool_calls", None) or ():
                 self._record(f"{self._request_id}:{call.id}", "blocked", "none")

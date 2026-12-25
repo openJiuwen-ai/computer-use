@@ -13,6 +13,7 @@ struct NativeCaptureRequest {
     let retainedCaptures: Set<String>?
     let visualText: Bool
     let visualTextConfidence: Bool
+    let pixelSource: Bool
     let confirmRetainedWindow: Bool
 
     init(_ raw: Any?) throws {
@@ -20,6 +21,7 @@ struct NativeCaptureRequest {
         if (raw as? [String: Any])?["retainedCaptures"] != nil { keys.insert("retainedCaptures") }
         if (raw as? [String: Any])?["visualText"] != nil { keys.insert("visualText") }
         if (raw as? [String: Any])?["visualTextConfidence"] != nil { keys.insert("visualTextConfidence") }
+        if (raw as? [String: Any])?["pixelSource"] != nil { keys.insert("pixelSource") }
         if (raw as? [String: Any])?["confirmRetainedWindow"] != nil { keys.insert("confirmRetainedWindow") }
         let p = try object(raw, keys: keys)
         if let value = p["visualText"] {
@@ -43,6 +45,10 @@ struct NativeCaptureRequest {
             throw DriverError("unsupported capture kind", code: .invalidRequest)
         }
         self.kind = kind
+        pixelSource = try p["pixelSource"].map { try boolean($0, label: "pixelSource") } ?? false
+        if pixelSource, kind != .window {
+            throw DriverError("pixel source requires a window capture", code: .invalidRequest)
+        }
         confirmRetainedWindow = try p["confirmRetainedWindow"].map {
             try boolean($0, label: "confirmRetainedWindow")
         } ?? false

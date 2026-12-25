@@ -102,7 +102,7 @@ import ApplicationServices
 
     func capture(
         binding: [String: Any], maxDimension: Int, retainedCaptures: Set<String>? = nil,
-        visualText: Bool = false, visualTextConfidence: Bool = false,
+        visualText: Bool = false, visualTextConfidence: Bool = false, pixelSource: Bool = false,
         confirmRetainedWindow: Bool = false, catalogue: WindowCataloguePreparation? = nil,
         checkDelivery: @MainActor () throws -> Void
     ) async throws -> [String: Any] {
@@ -177,7 +177,7 @@ import ApplicationServices
         // natural crossing between observation and the first gesture can then
         // qualify the drag without an earlier SDK click.
         NativeWindowTrackingRegion.shared.observeDocument(native?.application ?? selected.owner, window: captured.window)
-        var image = captured.image.protocolValue(kind: .window, scope: scope)
+        var image = captured.image.protocolValue(kind: .window, scope: scope, includePixelSource: pixelSource)
         if visualText {
             image["visualText"] = try await ocr.read(
                 instance: instance, root: root, scope: scope, windowID: captured.window.id, frame: captured.window.frame,

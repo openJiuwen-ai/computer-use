@@ -46,6 +46,7 @@ import ApplicationServices
         state.sharing.onUserStop = { [weak self] in
             guard let self else { return }
             self.preview.stop(clearing: true)
+            FrameStreamHost.shared.revoke()
             self.state.pointer.stop()
             self.state.appObserver.stop()
             SyntheticFocusCoordinator.shared.invalidatePreparation()

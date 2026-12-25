@@ -397,7 +397,7 @@ CUA
 │  └─ APP-03 窗口关闭与重新打开 → 应用菜单、按钮或快捷键
 ├─ 看界面
 │  ├─ OBS-01 无障碍树查询与处理 → read(view="tree") / read_text()
-│  ├─ OBS-02 截图与坐标映射 → read(view="image") / point() / preview()
+│  ├─ OBS-02 截图与坐标映射 → read(view="image") / watch() / point() / preview()
 │  └─ OBS-03 OCR 与视觉引用 → read(view="both", visual="always") / VisualRef
 ├─ 输入操作
 │  ├─ INPUT-01 模拟鼠标 → click() / scroll() / drag() / begin_drag()
@@ -458,7 +458,7 @@ CUA
     </tr>
     <tr>
       <td>OBS-02 截图与坐标映射</td>
-      <td>✓ 截取应用、窗口或桌面，按图选点</td>
+      <td>✓ 截取应用、窗口或桌面，按图选点，持续观察指定窗口</td>
       <td>✓ 截取窗口或桌面，隐藏或最小化的窗口受限</td>
       <td>✓ X11 支持窗口和桌面截图、坐标映射</td>
     </tr>

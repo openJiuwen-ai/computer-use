@@ -12,11 +12,11 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
+from computer_use_agent.live.vision import ActionVision, Frame
 from computer_use_agent.realtime.metrics import RealtimeMetrics
 from computer_use_agent.realtime.openai_realtime import OpenAIRealtime
 from computer_use_agent.realtime.runtime import RealtimeRuntime
 from computer_use_agent.realtime.session import FunctionCall, Response, ToolSpec
-from computer_use_agent.realtime.vision import ActionVision, Frame
 
 
 @pytest.fixture

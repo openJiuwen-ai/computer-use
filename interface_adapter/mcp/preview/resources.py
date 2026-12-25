@@ -84,10 +84,14 @@ def register(server, stream, *, experiences=None, progress=None):
         parsed = urlsplit(address)
         if address.partition("?")[0] != FRAME_URI or parsed.fragment:
             raise ValueError("Unknown preview resource")
+        metadata = parsed.query.endswith("&metadata=1")
         current = parsed.query.startswith("current=1&")
-        after = parsed.query.removeprefix("current=1&").removeprefix("after=")
+        after = parsed.query.removesuffix("&metadata=1").removeprefix("current=1&").removeprefix("after=")
         sequence = int(after) if after.isascii() and after.isdigit() and len(after) < 20 else None
-        frame = await stream.snapshot(sequence, current=True) if current else await stream.snapshot(sequence)
+        if metadata:
+            frame = await stream.snapshot(sequence, current=current, metadata=True)
+        else:
+            frame = await stream.snapshot(sequence, current=True) if current else await stream.snapshot(sequence)
         return [ReadResourceContents(json.dumps(frame), "application/json")]
 
     if experiences is not None or progress is not None:

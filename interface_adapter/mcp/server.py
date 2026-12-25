@@ -42,7 +42,7 @@ def capabilities():
         experimental={
             "computer-use-host": dict(version=1, platform=platform),
             **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
-            "computer-use-preview": dict(version=2),
+            "computer-use-preview": {"version": 2, "metadata": True},
             "computer-use-observation-history": {"version": 1},
             "computer-use-demo-foreground": dict(version=1),
         },

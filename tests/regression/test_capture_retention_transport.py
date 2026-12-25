@@ -31,7 +31,7 @@ async def test_capture_piggybacks_current_references_only_with_native_support(su
 
     connection = SimpleNamespace(
         protocol_version=6,
-        capabilities=("nativeCaptureRetention",) if supported else (),
+        capabilities=("nativeCaptureRetention", "nativePixelSourceV1") if supported else (),
         session_identity=(1, target.session),
         request=AsyncMock(side_effect=capture),
     )
@@ -45,8 +45,10 @@ async def test_capture_piggybacks_current_references_only_with_native_support(su
         assert method == "capture" and options == {"timeoutMs": 500}
         assert parameters["target"] == encode_target(target)
         if supported:
+            assert parameters["pixelSource"] is True
             assert parameters["retainedCaptures"] == sorted(references)
         else:
+            assert "pixelSource" not in parameters
             assert "retainedCaptures" not in parameters
     assert connection.request.await_count == 2
 

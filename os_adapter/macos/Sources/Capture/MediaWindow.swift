@@ -80,7 +80,7 @@ enum MediaWindowMapping {
     }
 
     static func windows(of app: NSRunningApplication) async throws -> [MediaWindow] {
-        guard CaptureServiceChannel.isAvailable else {
+        guard CaptureServiceChannel.shared.hasWindowService() else {
             return try await localWindows(pid: app.processIdentifier).map { MediaWindow($0, catalogue: "") }
         }
         let result = try await CaptureServiceChannel.shared.call("window.catalogue", ["pid": app.processIdentifier])

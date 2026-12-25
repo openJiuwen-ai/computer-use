@@ -52,3 +52,31 @@ def test_unsupported_preview_keeps_desktop_turn_usable():
         assert not events
 
     asyncio.run(run())
+
+
+def test_ordinary_preview_consumes_only_metadata_when_supported():
+    async def run():
+        events = []
+        requests = []
+        finished = asyncio.Event()
+
+        async def read_resource(uri):
+            requests.append(str(uri))
+            index = len(requests)
+            if index > 3:
+                finished.set()
+                await asyncio.Future()
+            frame = {"available": True, "generation": 1, "sequence": index, "contentVersion": "a" if index < 3 else "b"}
+            return SimpleNamespace(contents=[SimpleNamespace(text=json.dumps(frame))])
+
+        caps = {"computer-use-preview": {"version": 2, "metadata": True}}
+        connection = SimpleNamespace(
+            session=SimpleNamespace(read_resource=read_resource),
+            info=SimpleNamespace(capabilities=SimpleNamespace(experimental=caps)),
+        )
+        async with observe(connection, lambda kind, details: events.append((kind, details)), interval=0):
+            await asyncio.wait_for(finished.wait(), 1)
+        assert all("metadata=1" in uri for uri in requests)
+        assert [row["sequence"] for _, row in events] == [1, 3]
+
+    asyncio.run(run())

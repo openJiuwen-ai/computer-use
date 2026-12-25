@@ -476,11 +476,15 @@ import ApplicationServices
             (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.process.pid
         else { throw Self.currentCaptureUnconfirmed }
         if (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true { return }
-        let root = AXUIElementCreateApplication(window.process.pid)
+        try Self.requireCaptureDeclaration(window.process.pid, window.mapping.id,
+            surface.declaredCaptureWindowID == window.mapping.id ? surface.element : nil)
+    }
+
+    static func requireCaptureDeclaration(_ pid: pid_t, _ id: CGWindowID, _ target: AXUIElement?) throws {
+        try RequestDiagnostics.checkCancellation()
+        let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.05)
-        try Self.confirmCaptureDeclaration(
-            window.mapping.id, target: surface.declaredCaptureWindowID == window.mapping.id ? surface.element : nil,
-            readWindows: { AXAccess.read(root, kAXWindowsAttribute) })
+        try confirmCaptureDeclaration(id, target: target, readWindows: { AXAccess.read(root, kAXWindowsAttribute) })
     }
 
     private static var currentCaptureUnconfirmed: DriverError {

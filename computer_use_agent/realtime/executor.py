@@ -4,12 +4,12 @@
 
 import asyncio
 import base64
-import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from computer_use.frames.output import verify_image
 from computer_use.protocol.primitives import nonempty, trim
 from computer_use.protocol.schema import obj, string
 
@@ -66,7 +66,7 @@ def _follow_metadata(result):
         pixels = base64.b64decode(block.get("data"), validate=True)
     except (TypeError, ValueError):
         return meta
-    if pixels and hashlib.sha256(pixels).hexdigest() == mark.get("sha256"):
+    if pixels and verify_image(pixels, mark.get("sha256")):
         meta["fallbackPixels"] = pixels
     return meta
 

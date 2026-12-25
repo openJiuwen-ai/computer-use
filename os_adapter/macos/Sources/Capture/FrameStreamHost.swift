@@ -1,357 +1,296 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import AppKit
-import CoreMedia
-import CoreVideo
-import Darwin
-import FrameRingBridge
 @preconcurrency import ScreenCaptureKit
 
-/// Publishes raw BGRA frames into one POSIX shared-memory ring.
+/// One authenticated peer owns a set of leases. A disconnect drops exactly
+/// those leases, including any acquisition still waiting for ScreenCaptureKit.
 @MainActor final class FrameStreamHost {
     static let shared = FrameStreamHost()
-    private var producer: FrameStreamProducer?
-    private var started: [String: Any]?
+    private var leases: [String: FrameStreamLease] = [:]
+    private var acquiring = [String: UUID]()
+    private var closed = false
+    private weak var sharing: WindowSharing?
+    let readers = FrameReaderValidity()
 
-    func run(_ raw: Any?) async throws -> [String: Any] {
-        guard let params = raw as? [String: Any], let action = params["action"] as? String else {
+    init(sharing: WindowSharing? = nil) {
+        self.sharing = sharing
+        if sharing == nil {
+            CaptureServiceChannel.shared.observe("disconnected", owner: self) { [weak self] _ in
+                self?.readers.disconnected()
+            }
+        }
+    }
+
+    func request(_ raw: Any?, access: NativeResourceAccess) async throws -> [String: Any] {
+        guard var params = raw as? [String: Any], let action = params["action"] as? String else {
             throw DriverError("frame stream request is incomplete", code: .invalidRequest)
         }
-        if action == "stop" {
-            guard var previous = started else {
-                throw DriverError("no frame stream is running", code: .invalidRequest)
+        sharing = access.sharing
+        if action != "stop" {
+            try access.sharing.checkAvailable()
+            guard !access.sharing.pickerOnly else {
+                throw DriverError("use the selected window's picker-authorized observation", code: .unsupportedOperation)
             }
-            await stop()
-            previous["stopped"] = true
-            return previous
+            if action == "start" { try FrameStreamTarget.bind(&params, directory: access.directory) }
+            guard CGPreflightScreenCaptureAccess() else {
+                throw DriverError("screen capture access is unavailable", code: .desktopUnavailable,
+                                  captureAccessUnavailable: true)
+            }
         }
-        guard action == "start", let name = params["name"] as? String, let kind = params["kind"] as? String,
-              let fps = params["fps"] as? Int, (1...60).contains(fps)
-        else { throw DriverError("frame stream action must be start or stop", code: .invalidRequest) }
-        await stop()
-        let region = params["region"] as? [String: Any]
-        let selector = params["selector"] as? String ?? ""
-        let title = params["title"] as? String ?? ""
-        let producer = try await FrameStreamProducer.start(
-            name: name, kind: kind, fps: fps, selector: selector, title: title, region: region)
-        self.producer = producer
-        let reply: [String: Any] = [
-            "name": name, "kind": kind, "width": producer.width, "height": producer.height, "fps": fps,
-        ]
-        started = reply
+        if action == "start" { return try await startReader(params) }
+        guard let token = params["subscription"] as? String else {
+            guard action == "stop" else { throw FrameStreamTarget.stale }
+            await dropAll(on: readers.releaseAll())
+            return ["stopped": true]
+        }
+        guard let page = readers[token] else {
+            if action == "stop" { return ["stopped": false] }
+            throw FrameStreamTarget.stale
+        }
+        if action == "stop" { readers.release(token) }
+        guard let wire = page.connection else { return try await run(params) }
+        // A vanished service is not a reason to reopen this token on another peer.
+        let reply = try await CaptureServiceChannel.shared.call("frame.stream", params, on: wire)
+        if action != "stop", readers[token] !== page { throw FrameStreamTarget.stale }
         return reply
     }
 
-    func stop() async {
-        let current = producer
-        producer = nil
-        started = nil
-        await current?.stop()
-    }
-}
-
-private final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    let width: Int
-    let height: Int
-    private let queue = DispatchQueue(label: "computer-use.frame-stream")
-    private let mapping: UnsafeMutableRawPointer
-    private let size: Int
-    private let fd: Int32
-    private let shmName: String
-    private let crop: CGRect?
-    private var stream: SCStream?
-    private var previous: Data?
-    private var seq: UInt64 = 0
-    private var ended = false
-    private var released = false
-    private let slots = 3
-    private let slotBytes: Int
-    private let stride: Int
-
-    private init(
-        width: Int, height: Int, mapping: UnsafeMutableRawPointer, size: Int, fd: Int32, shmName: String,
-        crop: CGRect?, stride: Int, slotBytes: Int
-    ) {
-        self.width = width
-        self.height = height
-        self.mapping = mapping
-        self.size = size
-        self.fd = fd
-        self.shmName = shmName
-        self.crop = crop
-        self.stride = stride
-        self.slotBytes = slotBytes
-    }
-
-    @MainActor static func start(
-        name: String, kind: String, fps: Int, selector: String, title: String, region: [String: Any]?
-    ) async throws -> FrameStreamProducer {
-        guard CGPreflightScreenCaptureAccess() else {
-            throw DriverError("screen capture access is unavailable", code: .desktopUnavailable)
-        }
-        let content = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true)
-        let target = try resolve(content, kind: kind, selector: selector, title: title)
-        let crop = cropRect(region, limit: target.pixelSize)
-        let width = Int(crop?.width ?? target.pixelSize.width)
-        let height = Int(crop?.height ?? target.pixelSize.height)
-        guard width > 0, height > 0 else { throw DriverError("frame stream region is empty", code: .invalidRequest) }
-        let stride = width * 4
-        let slotBytes = 160 + stride * height
-        let size = 256 + slotBytes * 3
-        let opened = try NativeFrameRing.open(name: name, size: size)
-        let producer = FrameStreamProducer(
-            width: width, height: height, mapping: opened.mapping, size: size, fd: opened.fd, shmName: opened.name,
-            crop: crop, stride: stride, slotBytes: slotBytes)
-        producer.writeHeader(
-            kind: crop == nil ? kind : "region", windowID: target.windowID, pid: target.pid, origin: target.origin,
-            scale: target.scale, crop: crop)
+    private func startReader(_ params: [String: Any]) async throws -> [String: Any] {
+        guard !closed, let token = params["name"] as? String else { throw FrameStreamTarget.stale }
+        let page = try readers.reserve(token)
+        let channel = CaptureServiceChannel.shared
         do {
-            let config = SCStreamConfiguration()
-            config.width = Int(target.pixelSize.width)
-            config.height = Int(target.pixelSize.height)
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-            config.queueDepth = 3
-            config.showsCursor = false
-            config.capturesAudio = false
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            let stream = SCStream(filter: target.filter, configuration: config, delegate: producer)
-            try stream.addStreamOutput(producer, type: .screen, sampleHandlerQueue: producer.queue)
-            let starts = ScreenCaptureReply.Starts()
-            do {
-                try await starts.start(stream)
-            } catch {
-                _ = await starts.finish()
-                throw error
+            if CaptureServiceChannel.framesAvailable {
+                // Only failure before the initial connection permits local capture.
+                do {
+                    page.connection = try await channel.connectionForPreparation(
+                        until: RequestDiagnostics.deadline ?? ProcessInfo.processInfo.systemUptime + 5)
+                    guard page.connection != nil else { throw RequestDeadlineExceeded() }
+                } catch {
+                    try RequestDiagnostics.rethrowCancellation(error)
+                    diagnose(["kind": "frame_service_unavailable"])
+                }
             }
-            producer.stream = stream
-            return producer
+            try sharing?.checkAvailable()
+            guard !closed, readers[token] === page else { throw FrameStreamTarget.stale }
+            var reply: [String: Any]
+            if let wire = page.connection {
+                reply = try await channel.call("frame.stream", params, on: wire)
+                try channel.requireCurrent(wire)
+            } else {
+                reply = try await run(params)
+            }
+            try RequestDiagnostics.checkCancellation()
+            try sharing?.checkAvailable()
+            guard !closed, readers[token] === page else { throw FrameStreamTarget.stale }
+            reply["validity"] = page.name
+            return reply
         } catch {
-            await producer.stop()
+            // An accepted start can lose its reply. Release this exact token on
+            // the original wire and never reconnect just to clean up a lease.
+            if readers[token] === page {
+                readers.release(token)
+                if let wire = page.connection {
+                    _ = RequestDiagnostics.$deadline.withValue(ProcessInfo.processInfo.systemUptime + 1) {
+                        Task { @MainActor in
+                            _ = try? await channel.call("frame.stream", ["action": "stop", "subscription": token], on: wire)
+                        }
+                    }
+                } else if let lease = leases.removeValue(forKey: token) {
+                    await lease.close()
+                }
+            }
             throw error
         }
     }
 
+    func run(_ params: [String: Any]) async throws -> [String: Any] {
+        let action = try string(params["action"], label: "action")
+        if action == "stop" {
+            if let key = params["subscription"] as? String {
+                if acquiring.removeValue(forKey: key) != nil { return ["stopped": true] }
+                guard let lease = leases.removeValue(forKey: key) else { return ["stopped": false] }
+                await lease.close()
+            } else {
+                await releaseAll()
+            }
+            return ["stopped": true]
+        }
+        guard !closed else { throw CancellationError() }
+        try sharing?.checkAvailable()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw DriverError("screen capture access is unavailable", code: .desktopUnavailable,
+                              captureAccessUnavailable: true)
+        }
+        if action == "confirm" {
+            guard let id = params["subscription"] as? String, let lease = leases[id],
+                  let raw = params["checkpoint"] as? String, let checkpoint = UInt64(raw), checkpoint > 0
+            else { return ["confirmed": false] }
+            do {
+                let confirmed = try await lease.producer.confirm(after: checkpoint)
+                try sharing?.checkAvailable()
+                return ["confirmed": confirmed && leases[id] === lease]
+            } catch {
+                await sharing?.previewInterrupted(error as NSError)
+                throw error
+            }
+        }
+        if action == "render" {
+            guard let id = params["subscription"] as? String, let lease = leases[id] else { return [:] }
+            return try lease.producer.render(params)
+        }
+        guard action == "start", let name = params["name"] as? String, !name.isEmpty,
+              leases[name] == nil, acquiring[name] == nil, let fps = params["fps"] as? Int, (1...60).contains(fps)
+        else { throw DriverError("invalid frame stream subscription", code: .invalidRequest) }
+        let ticket = UUID()
+        acquiring[name] = ticket
+        defer { if acquiring[name] == ticket { acquiring.removeValue(forKey: name) } }
+        let target = try await FrameStreamTarget.resolve(params)
+        guard acquiring[name] == ticket else { throw CancellationError() }
+        let lease = try await FrameStreamPool.acquire(target, name: name, fps: fps, sharing: sharing)
+        do {
+            try RequestDiagnostics.checkCancellation()
+            try sharing?.checkAvailable()
+            guard !closed, acquiring[name] == ticket, lease.producer.available else { throw FrameStreamTarget.stale }
+        } catch {
+            await lease.close()
+            throw error
+        }
+        leases[name] = lease
+        let producer = lease.producer
+        var result: [String: Any] = [
+            "name": producer.name, "subscription": name, "kind": target.key.kind,
+            "width": producer.width, "height": producer.height, "fps": fps, "servicePID": getpid()
+        ]
+        if let process = target.key.process {
+            result["pid"] = process.pid
+            result["incarnation"] = process.incarnation
+            result["windowId"] = target.key.id
+        }
+        return result
+    }
+
+    private func releaseAll() async {
+        acquiring.removeAll()
+        let active = leases
+        leases.removeAll()
+        for lease in active.values { await lease.close() }
+    }
+
+    /// Invalidate this peer synchronously, before any asynchronous cleanup.
+    /// Other authorized readers keep their mappings and the shared producer.
+    func revoke() {
+        closed = true
+        let wire = readers.releaseAll()
+        Task { @MainActor in await dropAll(on: wire) }
+    }
+
     func stop() async {
-        if let stream { try? await ScreenCaptureReply.stop(stream) }
-        stream = nil
-        release()
+        closed = true
+        await dropAll(on: readers.releaseAll())
     }
 
-    private func release() {
-        var shouldUnmap = false
-        queue.sync {
-            ended = true
-            if !released {
-                mapping.storeBytes(of: UInt32(1), toByteOffset: 76, as: UInt32.self)
-                released = true
-                shouldUnmap = true
-            }
-        }
-        guard shouldUnmap else { return }
-        munmap(mapping, size)
-        close(fd)
-        shm_unlink(shmName)
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        queue.async {
-            guard !self.released else { return }
-            self.mapping.storeBytes(of: UInt32(3), toByteOffset: 76, as: UInt32.self)
+    private func dropAll(on wire: CaptureWire?) async {
+        await releaseAll()
+        if let wire {
+            _ = try? await CaptureServiceChannel.shared.call("frame.stream", ["action": "stop"], on: wire)
         }
     }
+}
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !ended, !released, let pixels = sample.imageBuffer,
-              CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA
-        else { return }
-        let sourceWidth = CVPixelBufferGetWidth(pixels)
-        let sourceHeight = CVPixelBufferGetHeight(pixels)
-        let expectedWidth = crop == nil ? width : Int(crop!.origin.x) + width
-        let expectedHeight = crop == nil ? height : Int(crop!.origin.y) + height
-        if sourceWidth < expectedWidth || sourceHeight < expectedHeight
-            || (crop == nil && (sourceWidth != width || sourceHeight != height))
-        {
-            mapping.storeBytes(of: UInt32(3), toByteOffset: 76, as: UInt32.self)
-            ended = true
-            return
-        }
-        guard let packed = copy(pixels) else { return }
-        publish(packed)
+@MainActor final class FrameStreamLease {
+    let producer: FrameStreamProducer
+    let id = UUID()
+    private var active = true
+
+    init(_ producer: FrameStreamProducer) { self.producer = producer }
+
+    func close() async {
+        guard active else { return }
+        active = false
+        producer.detach(id)
+        await FrameStreamPool.release(self)
     }
+}
 
-    private func copy(_ pixels: CVPixelBuffer) -> Data? {
-        guard CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
-        let rowBytes = CVPixelBufferGetBytesPerRow(pixels)
-        let originX = Int(crop?.origin.x ?? 0)
-        let originY = Int(crop?.origin.y ?? 0)
-        var data = Data(count: stride * height)
-        data.withUnsafeMutableBytes { destination in
-            guard let out = destination.baseAddress else { return }
-            for row in 0..<height {
-                let source = base.advanced(by: (originY + row) * rowBytes + originX * 4)
-                memcpy(out.advanced(by: row * stride), source, stride)
-            }
-        }
-        return data
-    }
+/// Pool lifetime is independent of the first client. A second peer joining
+/// during startup waits for the same in-flight start, not a second SCStream.
+@MainActor enum FrameStreamPool {
+    @MainActor private final class Entry {
+        let producer: FrameStreamProducer
+        let startup: Task<Void, Error>
+        var users = [UUID: Int]()
+        var owners = [UUID: WindowSharing]()
+        var running = false
 
-    private func publish(_ pixels: Data) {
-        let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
-        if let previous, previous == pixels, seq > 0 {
-            mapping.storeBytes(of: seq, toByteOffset: 40, as: UInt64.self)
-            mapping.storeBytes(of: stamp, toByteOffset: 48, as: Int64.self)
-            return
-        }
-        let dirty = dirtyRect(previous, pixels)
-        seq += 1
-        let index = Int((seq - 1) % UInt64(slots))
-        let offset = 256 + index * slotBytes
-        mapping.storeBytes(of: UInt64(1), toByteOffset: offset, as: UInt64.self)
-        mapping.storeBytes(of: seq, toByteOffset: offset + 8, as: UInt64.self)
-        mapping.storeBytes(of: stamp, toByteOffset: offset + 16, as: Int64.self)
-        mapping.storeBytes(of: UInt32(1), toByteOffset: offset + 24, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(1), toByteOffset: offset + 28, as: UInt32.self)
-        mapping.storeBytes(of: Int32(dirty.0), toByteOffset: offset + 32, as: Int32.self)
-        mapping.storeBytes(of: Int32(dirty.1), toByteOffset: offset + 36, as: Int32.self)
-        mapping.storeBytes(of: Int32(dirty.2), toByteOffset: offset + 40, as: Int32.self)
-        mapping.storeBytes(of: Int32(dirty.3), toByteOffset: offset + 44, as: Int32.self)
-        pixels.withUnsafeBytes { source in
-            if let base = source.baseAddress {
-                memcpy(mapping.advanced(by: offset + 160), base, pixels.count)
-            }
-        }
-        mapping.storeBytes(of: UInt64(2), toByteOffset: offset, as: UInt64.self)
-        mapping.storeBytes(of: seq, toByteOffset: 56, as: UInt64.self)
-        mapping.storeBytes(of: seq, toByteOffset: 40, as: UInt64.self)
-        mapping.storeBytes(of: stamp, toByteOffset: 48, as: Int64.self)
-        mapping.storeBytes(of: seq, toByteOffset: 32, as: UInt64.self)
-        previous = pixels
-    }
-
-    private func writeHeader(
-        kind: String, windowID: UInt64, pid: UInt32, origin: CGPoint, scale: CGSize, crop: CGRect?
-    ) {
-        mapping.initializeMemory(as: UInt8.self, repeating: 0, count: 256)
-        let code: UInt32 = kind == "desktop" ? 1 : kind == "app" ? 2 : kind == "window" ? 3 : 4
-        mapping.storeBytes(of: UInt32(0x31465543), toByteOffset: 0, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(1), toByteOffset: 4, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(width), toByteOffset: 8, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(height), toByteOffset: 12, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(stride), toByteOffset: 16, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(slots), toByteOffset: 20, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(1), toByteOffset: 24, as: UInt32.self)
-        mapping.storeBytes(of: code, toByteOffset: 28, as: UInt32.self)
-        mapping.storeBytes(of: windowID, toByteOffset: 64, as: UInt64.self)
-        mapping.storeBytes(of: pid, toByteOffset: 72, as: UInt32.self)
-        let originX = origin.x + (crop?.origin.x ?? 0) / max(scale.width, 1)
-        let originY = origin.y + (crop?.origin.y ?? 0) / max(scale.height, 1)
-        mapping.storeBytes(of: Double(originX), toByteOffset: 80, as: Double.self)
-        mapping.storeBytes(of: Double(originY), toByteOffset: 88, as: Double.self)
-        mapping.storeBytes(of: Double(scale.width), toByteOffset: 96, as: Double.self)
-        mapping.storeBytes(of: Double(scale.height), toByteOffset: 104, as: Double.self)
-        mapping.storeBytes(of: UInt32(slotBytes), toByteOffset: 112, as: UInt32.self)
-        mapping.storeBytes(of: UInt32(160), toByteOffset: 116, as: UInt32.self)
-    }
-
-    private func dirtyRect(_ previous: Data?, _ current: Data) -> (Int, Int, Int, Int) {
-        guard let previous, previous.count == current.count else { return (0, 0, width, height) }
-        var left = width, top = height, right = 0, bottom = 0
-        previous.withUnsafeBytes { old in
-            current.withUnsafeBytes { new in
-                guard let a = old.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                      let b = new.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                else { return }
-                for y in 0..<height {
-                    for x in 0..<width {
-                        let i = y * stride + x * 4
-                        if a[i] == b[i], a[i + 1] == b[i + 1], a[i + 2] == b[i + 2], a[i + 3] == b[i + 3] { continue }
-                        left = min(left, x)
-                        top = min(top, y)
-                        right = max(right, x + 1)
-                        bottom = max(bottom, y + 1)
-                    }
+        init(target: FrameStreamTarget, name: String, fps: Int) throws {
+            let producer = try FrameStreamProducer(target: target, name: name, fps: fps)
+            self.producer = producer
+            startup = Task { @MainActor in try await producer.start() }
+            producer.interrupted = { [weak self] failure in
+                guard let self else { return }
+                for sharing in self.owners.values {
+                    Task { @MainActor in await sharing.previewInterrupted(failure) }
                 }
             }
         }
-        if right <= left || bottom <= top { return (0, 0, width, height) }
-        return (left, top, right - left, bottom - top)
     }
 
-    private struct Target {
-        let filter: SCContentFilter
-        let pixelSize: CGSize
-        let origin: CGPoint
-        let scale: CGSize
-        let windowID: UInt64
-        let pid: UInt32
+    private static var entries = [FrameStreamTarget.Key: Entry]()
+    private static var generations = [ObjectIdentifier: Entry]()
+
+    static func acquire(_ target: FrameStreamTarget, name: String, fps: Int, sharing: WindowSharing?) async throws
+        -> FrameStreamLease {
+        let entry: Entry
+        if let present = entries[target.key], present.producer.available {
+            entry = present
+        } else {
+            entry = try Entry(target: target, name: name, fps: fps)
+            entries[target.key] = entry
+            generations[ObjectIdentifier(entry.producer)] = entry
+        }
+        let lease = FrameStreamLease(entry.producer)
+        entry.users[lease.id] = fps
+        entry.owners[lease.id] = sharing
+        do {
+            try await entry.startup.value
+            entry.running = true
+            try RequestDiagnostics.checkCancellation()
+            try await entry.producer.setRate(entry.users.values.max() ?? fps)
+            try sharing?.checkAvailable()
+            guard entry.producer.available else { throw FrameStreamTarget.stale }
+            return lease
+        } catch {
+            await lease.close()
+            throw error
+        }
     }
 
-    private static func resolve(
-        _ content: SCShareableContent, kind: String, selector: String, title: String
-    ) throws -> Target {
-        if kind == "desktop" || (kind == "region" && selector.isEmpty && title.isEmpty) {
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
-            else { throw DriverError("desktop display unavailable", code: .desktopUnavailable) }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let scale = CGFloat(filter.pointPixelScale)
-            let frame = display.frame
-            return Target(
-                filter: filter, pixelSize: CGSize(width: frame.width * scale, height: frame.height * scale),
-                origin: frame.origin, scale: CGSize(width: scale, height: scale), windowID: 0, pid: 0)
+    static func release(_ lease: FrameStreamLease) async {
+        let producer = lease.producer
+        let id = ObjectIdentifier(producer)
+        guard let entry = generations[id] else { return }
+        entry.users.removeValue(forKey: lease.id)
+        entry.owners.removeValue(forKey: lease.id)
+        if let fps = entry.users.values.max() {
+            if entry.running { try? await producer.setRate(fps) }
+            return
         }
-        let windows = content.windows.filter { window in
-            guard window.isOnScreen, window.frame.width > 1, window.frame.height > 1 else { return false }
-            let windowTitle = window.title ?? ""
-            let appName = window.owningApplication?.applicationName ?? ""
-            let bundle = window.owningApplication?.bundleIdentifier ?? ""
-            if !title.isEmpty && windowTitle.range(of: title, options: .caseInsensitive) == nil { return false }
-            if selector.isEmpty { return !title.isEmpty }
-            return windowTitle.range(of: selector, options: .caseInsensitive) != nil
-                || appName.range(of: selector, options: .caseInsensitive) != nil
-                || bundle.range(of: selector, options: .caseInsensitive) != nil
+        generations.removeValue(forKey: id)
+        if entries[producer.key] === entry { entries.removeValue(forKey: producer.key) }
+        // Stop is independent of the cancellation or expiry of a reader.
+        let cleanup = RequestDiagnostics.$deadline.withValue(nil) {
+            Task { @MainActor in await producer.stop() }
         }
-        guard let window = windows.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
-        else { throw DriverError("no visible window matched this frame stream", code: .staleTarget) }
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let scale = CGFloat(filter.pointPixelScale)
-        return Target(
-            filter: filter,
-            pixelSize: CGSize(width: window.frame.width * scale, height: window.frame.height * scale),
-            origin: window.frame.origin, scale: CGSize(width: scale, height: scale),
-            windowID: UInt64(window.windowID), pid: UInt32(window.owningApplication?.processID ?? 0))
+        await cleanup.value
     }
 
-    private static func cropRect(_ region: [String: Any]?, limit: CGSize) -> CGRect? {
-        guard let region, let x = region["x"] as? Int, let y = region["y"] as? Int,
-              let width = region["width"] as? Int, let height = region["height"] as? Int
-        else { return nil }
-        let left = max(0, x)
-        let top = max(0, y)
-        let croppedWidth = min(width, Int(limit.width) - left)
-        let croppedHeight = min(height, Int(limit.height) - top)
-        guard croppedWidth > 0, croppedHeight > 0 else { return nil }
-        return CGRect(x: left, y: top, width: croppedWidth, height: croppedHeight)
-    }
-
-}
-
-enum NativeFrameRing {
-    static func open(name: String, size: Int) throws -> (fd: Int32, mapping: UnsafeMutableRawPointer, name: String) {
-        // Python's SharedMemory opens the POSIX name with a leading slash.
-        let path = name.hasPrefix("/") ? name : "/" + name
-        let fd = path.withCString { CUCreateFrameRing($0) }
-        guard fd >= 0 else {
-            throw DriverError("frame ring could not be created", code: .desktopUnavailable)
-        }
-        guard ftruncate(fd, off_t(size)) == 0,
-              let mapping = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
-              mapping != MAP_FAILED else {
-            close(fd)
-            shm_unlink(path)
-            throw DriverError("frame ring could not be mapped", code: .desktopUnavailable)
-        }
-        return (fd, mapping, path)
+    static func pixels(_ mapping: WindowGeometry.WindowMapping, after checkpoint: UInt64) async throws -> WindowPixels? {
+        guard let owner = NativeProcessIdentity.read(mapping.pid),
+              let entry = entries.first(where: { key, value in
+                  key.process == owner && key.id == mapping.id && key.crop == nil && value.running && value.producer.available
+              })?.value else { return nil }
+        return try await entry.producer.windowPixels(mapping, after: checkpoint)
     }
 }

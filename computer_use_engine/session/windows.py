@@ -44,6 +44,7 @@ class WindowReferences:
         self._application_selectors = {}
         self._ended_applications = set()
         self._physical = {}
+        self._native_identities = {}
         self._variants = {}
         self._target_captures = WeakKeyDictionary()
 
@@ -148,6 +149,15 @@ class WindowReferences:
         state = self._applications.get((entry.session, entry.application))
         evidence = state.evidence.get(entry.identity) if state is not None else None
         return evidence is not None and evidence.lifetime is WindowLifetime.RETIRED
+
+    def retain_native_identity(self, ref, session, application, native):
+        """Correlate a catalogue identity only with its exact registered window lifetime."""
+        if native is not None:
+            entry = self.resolve(ref, session, application=application)
+            self._native_identities.setdefault(entry.key, (native["pid"], native["windowId"]))
+
+    def native_identity(self, entry):
+        return self._native_identities.get(entry.key)
 
     def belongs(self, ref, application):
         """Application ownership comes from observed catalogues, never labels."""

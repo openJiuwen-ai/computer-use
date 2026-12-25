@@ -91,6 +91,7 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private let uptime: @Sendable () -> TimeInterval
     private let reportStop: @Sendable (SCStream, Error) -> Void
     private var latest: Frame?
+    private var idle = false
     private weak var preview: WindowPreviewDelivery?
     private var reads = [ObjectIdentifier: FrameRead]()
     private var lastDisplayTime: UInt64 = 0
@@ -121,6 +122,7 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         if let preview, imageChanged, latest != nil || frame != nil {
             preview.offer(frame == nil ? .blank : .complete, pixels: frame?.pixels)
         }
+        idle = !imageChanged
         latest = frame
         for read in reads.values { read.consider(frame) }
     }
@@ -201,6 +203,14 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 accept(unchanged, imageChanged: unchanged == nil)
             default: accept(nil)
             }
+        }
+    }
+
+    /// Raw frame consumers share the picker's SCK status, timestamp and geometry rules.
+    func snapshot() -> (pixels: CVPixelBuffer, geometry: Geometry, displayedAt: UInt64, idle: Bool)? {
+        lock.withLock {
+            guard !stopped, let latest else { return nil }
+            return (latest.pixels, latest.geometry, latest.validThrough, idle)
         }
     }
 

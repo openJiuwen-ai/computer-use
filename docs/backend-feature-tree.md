@@ -47,7 +47,7 @@ CUA 共 **6 大类、16 项能力**。先查[能力总表](#能力总表)了解�
     </tr>
     <tr>
       <td>OBS-02 截图与坐标映射</td>
-      <td>✓ 支持窗口、应用及桌面取像，并将图片位置映射到操作目标。</td>
+      <td>✓ 支持窗口、应用及桌面取像，按授权范围复用窗口帧流，并将图片位置映射到操作目标。</td>
       <td>✓ 支持窗口与桌面取像及坐标映射；隐藏、最小化等状态存在限制。</td>
       <td>✓ X11 支持窗口与桌面取像及坐标映射；Wayland 无通用取像实现。</td>
     </tr>
@@ -147,6 +147,9 @@ CUA
 │  │  └─ 读取菜单 → App.read(view="tree", menu_path=[...])
 │  ├─ OBS-02 截图与坐标映射（Screenshot / Capture）
 │  │  ├─ 获取应用、窗口或桌面图像 → App.read(view="image"或"both", window=...) / Computer.read()
+│  │  ├─ 订阅最新帧及变化区域 → App.watch() / Computer.watch() / FrameStream.wait_changed()
+│  │  ├─ 核对操作后画面 → FrameStream.checkpoint() / latest(confirmed_after=...)〔支持原生确认的 macOS 驱动〕
+│  │  ├─ 按输出限制生成 JPEG 或 PNG → Frame.render(ImageSpec(...)) / RenderedImage.source_point()
 │  │  ├─ 让用户确认共享指定窗口 → prepare_window_sharing(...)〔macOS 15.2+〕
 │  │  ├─ 按截图标尺选点 → App.point(...) / Computer.point(...) → Target
 │  │  └─ 放大 3 倍核对落点、按原图坐标修正 → Target.preview() / Target.at((x, y))
@@ -210,6 +213,39 @@ CUA
 - **OBS-01 无障碍树查询与处理**　从无障碍树查找“文件”菜单，用 `menu_path=["文件"]` 读取子菜单。遇到同名控件时，按层级、角色或标识符区分。长文本可用 `read_text()` 返回的游标接着读。
 - **OBS-02 截图与坐标映射**　拖图表前，用 `p = app.point((x, y))` 标记位置。`p.preview()` 把原图局部放大 3 倍。读出标尺上的新坐标后，用 `p = p.at((x, y))` 修正。预览沿用原图，点击前也不会每次都重新截图。界面布局变化后要重新截图选点。
 - **OBS-03 OCR 与视觉引用**　如果无障碍树里找不到“导出”，可用 `app.read(view="both", visual="always")` 请求 OCR。识别出文字和位置后，用这张图返回的编号 `n` 调用 `app.element(VisualRef(n)).click()`。换图后要重新选编号。
+
+<details>
+<summary>OBS-02 · 用 Python SDK 持续观察指定窗口</summary>
+
+在支持精确绑定的 macOS 驱动上，使用同一 `Computer` 实例中已选定的 `app` 和 `window_ref`。窗口改名后仍观察原窗口，关闭或替换后原订阅失效。同一授权范围内，多个进程可共享兼容的单窗采集器，各自独立读取和退出。
+
+```python
+from computer_use import ImageSpec
+
+spec = ImageSpec(format="jpeg", max_size=(1280, 720), max_bytes=196608)
+with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
+    first = stream.latest()
+    image = first.render(spec)
+    print(image.size, len(image.data), image.metadata.confirmed_at)
+    changed = stream.wait_changed(after=first.frame_id, timeout=0.5)
+    if changed is not None:
+        print(changed.dirty)
+```
+
+- `latest()` 取最新帧。`wait_changed()` 等待画面变化，超时返回 `None`。跳过中间帧时，`dirty` 可能覆盖全图。
+- 操作返回后立即记录 `mark = stream.checkpoint()`，再调用 `stream.latest(confirmed_after=mark, timeout=0.3)`。静止画面也能获得新确认。超时抛出 `ComputerUseError`，操作效果仍需核对画面或控件状态。
+- `render()` 按尺寸和字节上限输出 JPEG 或 PNG，同帧同规格可复用编码结果。用 `point = image.source_point((x, y))` 将输出图上的点映射回原帧，再用 `first.screen_point(*point)` 转为采集时的屏幕坐标。
+- `app.read(view="image")` 和 `app.read(view="both")` 优先复用窗口身份、几何和时间均符合要求的帧，否则按原窗口截图。没有现成帧流时，频繁读图才尝试自动订阅，空闲后释放。设置 `COMPUTER_USE_LIVE_OBSERVATION=0` 可关闭自动订阅。
+- Windows、Linux 和旧驱动保留原有取图路径。缺少精确绑定或原生时间确认时，`require_exact=True` 或 `checkpoint()` 会报告 `unsupported_operation`。
+
+`frame.metadata`、`image.metadata` 和 `app.read(...).screenshot_metadata` 都返回只读的 `ImageMetadata`。没有截图时，`screenshot_metadata` 为 `None`。元数据独立于图片字节和观察文本。
+
+- `source` 标明连续帧（`stream`）、单次截图（`native`）、合成图（`composite`）或来源未知（`unknown`）。合成图通过 `components` 分别提供各窗口的来源、时间和在原画布中的位置 `canvas_rect`。整图不沿用某个窗口的帧 ID。
+- `captured_at` 是这一版本像素的首次采样时间，`confirmed_at` 是最近一次确认时间。静止时，`frame_id` 和采集时间可以保持不变。`started_at` 和 `completed_at` 表示原生截图请求的采集区间。以上均为 Unix 秒。驱动只能提供区间时，具体采样和确认时间留空。
+- 判断操作后的新鲜度时，用同一台主机的 `confirmed_monotonic_ns` 与 `stream.checkpoint()` 比较。单调时钟单位为纳秒。缺少显示时间的原生探测使用保守的时间下界。`read_started_monotonic_ns` 只表示读取开始，不证明画面已更新。
+- `source_size`、`source_rect`、`output_size` 分别描述原图、裁剪范围和实际交付尺寸。`source_point()` 将交付图中的有效点映射回原图。订阅的 `dirty` 使用原帧像素坐标，空元组表示未变化，`None` 表示没有变化信息。
+
+</details>
 
 ### 输入操作
 

@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, NotRequired, Self, TypedDict, TypeVar, overload
 
+from .frames.metadata import ImageMetadata as ImageMetadata
+from .frames.output import ImageSpec as ImageSpec
+from .frames.output import RenderedImage as RenderedImage
+
 _AppT = TypeVar("_AppT", bound=App)
 
 __all__ = [
@@ -32,6 +36,9 @@ __all__ = [
     "Element",
     "Frame",
     "FrameStream",
+    "ImageMetadata",
+    "ImageSpec",
+    "RenderedImage",
     "ElementMatch",
     "ElementPath",
     "ElementSelector",
@@ -170,9 +177,15 @@ class Computer:
     def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
 class Frame:
+    @property
+    def metadata(self) -> ImageMetadata: ...
     frame_id: str
     captured_at: float
     confirmed_at: float
+    confirmed_monotonic: float | None
+    captured_monotonic_ns: int | None
+    confirmed_monotonic_ns: int | None
+    read_started_monotonic_ns: int | None
     changed: bool
     kind: str
     window_id: int
@@ -184,9 +197,12 @@ class Frame:
     dirty: tuple[tuple[int, int, int, int], ...]
     pixels: bytes
     def screen_point(self, x: float, y: float) -> tuple[float, float]: ...
+    def render(self, spec: ImageSpec) -> RenderedImage: ...
 
 class FrameStream:
-    def latest(self, timeout: float = 1.0) -> Frame: ...
+    def checkpoint(self) -> int: ...
+    def latest(self, timeout: float = 1.0, *, confirmed_after: int | None = None) -> Frame: ...
+    def wait_changed(self, *, after: str, timeout: float = 1.0) -> Frame | None: ...
     def close(self) -> None: ...
     def __enter__(self) -> Self: ...
     def __exit__(
@@ -288,7 +304,8 @@ class App:
     def press_key(self, key: str, *, window: int | None = None, at: Point | Target | None = None) -> ActionResult: ...
     # 开始该应用的实时帧。window 使用已观察窗口的编号；region 相对该窗口或应用画面。
     def watch(
-        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60
+        self, *, window: int | None = None, region: tuple[int, int, int, int] | None = None, fps: int = 60,
+        require_exact: bool = False,
     ) -> FrameStream: ...
 
 class Element:
@@ -343,6 +360,8 @@ class Observation:
     text: str
     screenshot: bytearray | None
     source_screenshot: bytearray | None
+    @property
+    def screenshot_metadata(self) -> ImageMetadata | None: ...
     preparation: Mapping[str, object] | None
     visual: VisualIndex | None
 

@@ -4,16 +4,11 @@
 """Fit encoded model images to the delivery budget and retain their inverse."""
 
 import hashlib
-from contextlib import closing
 from dataclasses import dataclass, replace
 from functools import cached_property
-from io import BytesIO
-from math import prod
-
-from PIL import Image
 
 from computer_use.client.images import image_output_scope
-from computer_use.interaction.read.delivery.screenshot import prepare_pixels, project_document, screenshot_coordinates
+from computer_use.interaction.read.delivery.screenshot import fit_screenshot, project_document, screenshot_coordinates
 from computer_use.protocol.png import png_size, validate_png
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.images import presented_capture
@@ -84,50 +79,16 @@ class ImageBudget:
             pending -= cost
 
 
-def _repack(png):
-    """Try lossless compression before giving up any of the displayed grid."""
-    buffer = BytesIO()
-    with closing(Image.open(BytesIO(png))) as source:
-        if source.mode == "RGBA" and source.getextrema()[3] == (255, 255):
-            with closing(source.convert("RGB")) as opaque:
-                opaque.save(buffer, format="PNG")
-        else:
-            source.save(buffer, format="PNG")
-    return buffer.getvalue()
-
-
 def fit_image(delivery, available, *, source_intact=True, visual=None):
     """Fit from the source, preserving frozen historical pixels if their source was edited."""
     if delivery.base64_bytes <= available:
         return delivery
-    max_bytes = available // 4 * 3
-    if max_bytes > 0:
-        repacked = _repack(delivery.png)
-        if len(repacked) <= max_bytes:
-            return replace(delivery, png=repacked)
-        source = delivery.source if source_intact else delivery.png
-        max_edge = max(delivery.coordinates.delivered_size)
-        area = prod(delivery.coordinates.delivered_size)
-        # Measure a proportional reduction, then leave headroom for noisy RGBA
-        # scanlines. Each attempt renders from the same pixels, never the last resize.
-        proportional = area * max_bytes // len(delivery.png)
-        if visual is not None:
-            # Render badges once at the final grid, allowing for RGBA row filters.
-            proportional = min(proportional, max_bytes * 99 // 400)
-        for pixel_limit in (proportional, max_bytes // 6, 1):
-            budget = (max_edge, max(1, min(area, pixel_limit)))
-            if visual is None:
-                encoded, coordinates = prepare_pixels(source, budget=budget)
-            else:
-                coordinates = screenshot_coordinates(source, budget=budget)
-                marked = render_marks(source, visual, coordinates=coordinates)
-                if marked is None:
-                    continue
-                encoded = memoryview(marked).tobytes()
-            if len(encoded) <= max_bytes:
-                if not source_intact:
-                    coordinates = delivery.coordinates.followed_by(coordinates)
-                return replace(delivery, png=encoded, coordinates=coordinates)
+    fitted = fit_screenshot(
+        delivery.source, delivery.png, delivery.coordinates, available // 4 * 3,
+        source_intact=source_intact, visual=visual,
+    )
+    if fitted is not None:
+        return replace(delivery, png=fitted[0], coordinates=fitted[1])
     raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this image could not fit.")
 
 

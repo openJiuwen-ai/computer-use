@@ -165,7 +165,7 @@ import CoreGraphics
                         "result": [
                             "platform": "macos", "globalInputAllowed": globalInputAllowed, "maxTimeoutMs": 120_000,
                             "capabilities": [
-                                "nativeWindowPreviewV1", "nativeFrameStreamV1",
+                                "nativeWindowPreviewV1", "nativeFrameStreamV1", "nativeFrameStreamV2",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
                                 "nativeInputActivityV1", "nativeCancelledExecuteReply", "nativeBoundContracts", "nativeUnitReadinessV2",
                                 "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath", "nativeRunningApplicationHint",
@@ -175,7 +175,7 @@ import CoreGraphics
                                 "nativeWindowCaptureCatalogueV1",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
-                                "nativeVisualText", "nativeVisualTextConfidence",
+                                "nativeVisualText", "nativeVisualTextConfidence", "nativePixelSourceV1",
                                 "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",

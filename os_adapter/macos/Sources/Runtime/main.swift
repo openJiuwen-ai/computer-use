@@ -61,6 +61,7 @@ catch {
 }
 // A picker grant belongs to its presenting process. Bundled drivers have their own TCC identity.
 CaptureServiceChannel.isAvailable = Bundle.main.bundleURL.pathExtension != "app" && !pickerStartup.enabled
+CaptureServiceChannel.framesAvailable = !pickerStartup.enabled
 let driver = Driver(pickerOnly: pickerStartup.enabled)
 
 // Terminal/session hangup must drain input cleanup just like cancellation or
