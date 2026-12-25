@@ -14,6 +14,7 @@ from computer_use.client.host import (
 )
 from computer_use.identity import Record
 from computer_use.interaction.read.presentation.document import DisplayDocument
+from computer_use.session import images as image_delivery
 from computer_use.session.events import set_observation_handler as set_session_observation_handler
 from computer_use.session.observation import lazy_observation
 from computer_use_mcp.runtime import Runtime
@@ -24,6 +25,8 @@ SHARED = "shared tab line stays visible"
 
 
 def _deliver(code):
+    previous_delivery = image_delivery.image_delivery_required()
+
     async def run():
         runtime = Runtime(lambda _event: None)
         source = Record()
@@ -65,8 +68,13 @@ def _deliver(code):
                 set_session_observation_handler,
             ):
                 setter(None)
+            # Runtime turns on the process-wide MCP delivery check. Later SDK
+            # tests click a retained image that this host never delivered.
+            image_delivery._delivery_required = previous_delivery
 
-    return asyncio.run(run())
+    delivered = asyncio.run(run())
+    assert image_delivery.image_delivery_required() is previous_delivery
+    return delivered
 
 
 def test_printed_line_still_shortens_the_observation_it_came_from():
