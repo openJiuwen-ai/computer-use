@@ -111,14 +111,38 @@ import UniformTypeIdentifiers
 /// An immutable screenshot retains its exact sequence while the sharing/UI
 /// checks finish. One-shot and picker images do not enter the stream cache.
 struct WindowPixels: Sendable {
+    struct StreamTiming: Sendable {
+        let generation: String
+        var capturedNs: Int64 = 0
+        var confirmedNs: Int64 = 0
+        var capturedMonotonicNs: UInt64 = 0
+        var confirmedMonotonicNs: UInt64 = 0
+    }
+
     let image: CGImage
     let sequence: UInt64
     private let rendering: FrameRendering?
+    private let timing: StreamTiming?
 
-    init(_ image: CGImage, sequence: UInt64 = 0, rendering: FrameRendering? = nil) {
+    init(_ image: CGImage, sequence: UInt64 = 0, rendering: FrameRendering? = nil, timing: StreamTiming? = nil) {
         self.image = image
         self.sequence = sequence
         self.rendering = rendering
+        self.timing = timing
+    }
+
+    func pixelSource(_ mapping: WindowGeometry.WindowMapping) -> CapturedImage.PixelSource {
+        guard let timing else {
+            return ["kind": "native", "pid": Int(mapping.pid), "windowId": Int(mapping.id)]
+        }
+        // Preserve nanoseconds through JSON consumers with a 53-bit integer limit.
+        return [
+            "kind": "stream", "pid": Int(mapping.pid), "windowId": Int(mapping.id),
+            "frameId": "\(timing.generation):\(sequence)",
+            "capturedNs": String(timing.capturedNs), "confirmedNs": String(timing.confirmedNs),
+            "capturedMonotonicNs": String(timing.capturedMonotonicNs),
+            "confirmedMonotonicNs": String(timing.confirmedMonotonicNs)
+        ]
     }
 
     @MainActor func encodePNG() throws -> String {

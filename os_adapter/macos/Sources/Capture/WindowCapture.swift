@@ -407,7 +407,12 @@ import ApplicationServices
         fields["claim"] = sharing?.claimForRemotePixels()
         let result = try await CaptureServiceChannel.shared.call("window.pixels", fields)
         guard let png = result["png"] as? String else { throw DriverError("capture service returned no window image") }
-        return try finishWindowImage(png: png, mapping: mapping, interval: interval, windowState: windowState)
+        let source = (result["pixelSource"] as? [String: Any])?.compactMapValues { value -> (any Sendable)? in
+            if let text = value as? String { return text }
+            return value as? Int
+        }
+        return try finishWindowImage(
+            png: png, mapping: mapping, interval: interval, windowState: windowState, pixelSource: source)
     }
 
     static func readPixels(_ window: SCWindow, mapping: WindowMapping, sharing: WindowSharing?) async throws -> WindowPixels {
@@ -486,12 +491,14 @@ import ApplicationServices
     }
 
     private func finishWindowImage(
-        png: String, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState
+        png: String, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState,
+        pixelSource: CapturedImage.PixelSource?
     ) throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkCancellation()
         try observation.validate(mapping)
         return (
-            CapturedImage(png: png, width: mapping.width, height: mapping.height, interval: interval, windowState: windowState),
+            CapturedImage(png: png, width: mapping.width, height: mapping.height, interval: interval,
+                          windowState: windowState, pixelSource: pixelSource),
             mapping
         )
     }
@@ -524,7 +531,8 @@ import ApplicationServices
         try RequestDiagnostics.checkCancellation()
         return (
             CapturedImage(
-                png: result, width: image.width, height: image.height, interval: interval, windowState: windowState),
+                png: result, width: image.width, height: image.height, interval: interval,
+                windowState: windowState, pixelSource: pixels.pixelSource(mapping)),
             mapping
         )
     }

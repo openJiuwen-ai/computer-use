@@ -78,7 +78,7 @@ import AppKit
                 try WindowCapture.requireVisiblePixels(pixels.image)
                 let metric = RequestDiagnostics.metrics?.start(.capturePNGEncoding)
                 defer { metric?.end() }
-                return ["png": try pixels.encodePNG()]
+                return ["png": try pixels.encodePNG(), "pixelSource": pixels.pixelSource(mapping)]
             }
         case "desktop.pixels":
             guard let maximum = params["maxDimension"] as? Int, let displays = params["displays"] as? [[String: Any]] else {

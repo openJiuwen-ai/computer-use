@@ -247,9 +247,10 @@ class FrameRing:
         if confirmed_monotonic_ns is None:
             confirmed_monotonic_ns = time.monotonic_ns() if captured_ns is None else 0
         if not dirty and header["latest"]:
-            struct.pack_into("<Q", self._mapping, 40, header["latest"])
+            struct.pack_into("<Q", self._mapping, 40, 0)
             struct.pack_into("<q", self._mapping, 48, now)
             struct.pack_into("<Q", self._mapping, 120, confirmed_monotonic_ns)
+            struct.pack_into("<Q", self._mapping, 40, header["latest"])
             return header["latest"], False
         seq = header["latest"] + 1
         offset = slot_offset(header, seq)
@@ -265,9 +266,11 @@ class FrameRing:
         self._mapping[start:end] = pixels
         struct.pack_into("<Q", self._mapping, offset, 2)
         struct.pack_into("<Q", self._mapping, 56, header["frames_seen"] + 1)
-        struct.pack_into("<Q", self._mapping, 40, seq)
+        struct.pack_into("<Q", self._mapping, 40, 0)
         struct.pack_into("<q", self._mapping, 48, now)
         struct.pack_into("<Q", self._mapping, 120, confirmed_monotonic_ns)
+        struct.pack_into("<Q", self._mapping, 144, confirmed_monotonic_ns)
+        struct.pack_into("<Q", self._mapping, 40, seq)
         struct.pack_into("<Q", self._mapping, 32, seq)
         return seq, True
 
@@ -278,6 +281,10 @@ class FrameRing:
             raise RuntimeError("frame stream ended")
         seq = header["latest"]
         if not seq or header["geometry"] & 1:
+            return None
+        if header["captured_monotonic_ns"] and header["confirmed"] != seq:
+            # The producer is publishing the clock pair. Do not consume a
+            # change until its timestamps also belong to this sequence.
             return None
         if after is not None and seq <= after:
             return None
@@ -294,9 +301,8 @@ class FrameRing:
         # A concurrent publish or geometry change must not mix the time or
         # coordinates of another version with the pixels just copied.
         current = self.header()
-        if current["flags"] or any(
-            current[key] != header[key] for key in ("geometry", "latest", "confirmed")
-        ):
+        fields = ("geometry", "latest", "confirmed", "confirmed_ns", "confirmed_monotonic_ns", "captured_monotonic_ns")
+        if current["flags"] or any(current[key] != header[key] for key in fields):
             return None
         self._cached = content
         slot["content_key"] = content

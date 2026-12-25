@@ -10,15 +10,29 @@ from computer_use.identity import WeakIdentityMap
 
 from .png import PNG, decode_png, png_size
 from .primitives import frozen
-from .schema import array, enum, identity, number, obj, string
+from .schema import array, enum, identity, number, obj, string, union
 
-__all__ = ["PNG", "bind_capture_metadata", "capture_metadata", "decode_capture", "decode_stamp", "discard_visual_text"]
+__all__ = [
+    "PNG", "bind_capture_metadata", "capture_metadata", "capture_source", "decode_capture", "decode_stamp",
+    "discard_capture_source", "discard_visual_text",
+]
 
 MAX_VISUAL_LINES = 64
 MAX_VISUAL_UTF16 = 8192
 
 _interval = dict(startedAt=number(min=0), completedAt=number(min=0))
 _stamp = obj(dict(id=identity, **_interval))
+_window = {"pid": number(integer=True, min=1), "windowId": number(integer=True, min=1)}
+# Keep 64-bit clocks lossless across transports that represent JSON numbers as doubles.
+_ns = string(pattern=r"^[1-9][0-9]{0,19}\Z", patternLabel="positive nanoseconds")
+_pixel_source = union(
+    obj(dict(kind=enum("native"), **_window)),
+    obj(dict(
+        kind=enum("stream"), **_window,
+        frameId=string(pattern=r"^[a-f0-9]{64}:[1-9][0-9]{0,19}\Z", patternLabel="frame version"),
+        capturedNs=_ns, confirmedNs=_ns, capturedMonotonicNs=_ns, confirmedMonotonicNs=_ns,
+    )),
+)
 _window_state = obj(
     dict(sampledAt=number(min=0), onScreen=enum(True, False).nullable(), ownerForeground=enum(True, False).nullable())
 )
@@ -59,6 +73,7 @@ _capture = obj(
         png=string(),
         stopReasons=array(string(nonblank=True, max=4096), max=16).optional(),
         windowState=_window_state.optional(),
+        pixelSource=_pixel_source.optional(),
         visualText=_visual_text.optional(),
     )
 )
@@ -67,6 +82,7 @@ _capture = obj(
 @dataclass
 class _Capture:
     metadata: Mapping
+    source: Mapping | None
 
 
 _captures = WeakIdentityMap()
@@ -79,7 +95,26 @@ def decode_stamp(value):
     return frozen(stamp)
 
 
-def decode_capture(value, kind, scope=None, observed=None):
+def _source_facts(metadata, components):
+    """Retain only pixel provenance, without holding component PNGs, OCR or surface tokens."""
+    pixels = metadata.pop("pixelSource", {})
+    if pixels:
+        if metadata["kind"] != "window" or components:
+            raise ValueError("protocol: pixel source requires a single window")
+        # A reused frame can predate the request. Only the host clock is ordered.
+        if pixels["kind"] == "stream" and int(pixels["confirmedMonotonicNs"]) < int(pixels["capturedMonotonicNs"]):
+            raise ValueError("protocol: confirmation precedes frame capture")
+    elif components or metadata["kind"] == "overview":
+        pixels = {"kind": "composite"}
+    return frozen({
+        "kind": metadata["kind"], "size": (metadata["width"], metadata["height"]),
+        "startedAt": metadata["startedAt"], "completedAt": metadata["completedAt"],
+        "pixelSource": frozen(pixels),
+        "components": tuple((capture_source(image), box) for image, box in components),
+    })
+
+
+def decode_capture(value, kind, scope=None, observed=None, *, components=()):
     metadata = _capture.parse(value)
     base64 = metadata.pop("png")
     if "stopReasons" in metadata:
@@ -97,6 +132,7 @@ def decode_capture(value, kind, scope=None, observed=None):
     )
     if invalid_metadata:
         raise ValueError("protocol: image capture is outside its observation interval")
+    source = _source_facts(metadata, components)
     if "windowState" in metadata:
         state = metadata["windowState"]
         if kind != "window" or not metadata["startedAt"] <= state["sampledAt"] <= metadata["completedAt"]:
@@ -119,7 +155,7 @@ def decode_capture(value, kind, scope=None, observed=None):
         metadata["visualText"] = frozen(
             {**visual, "lines": tuple(frozen({**line, "rect": frozen(line["rect"])}) for line in visual["lines"])}
         )
-    _captures.set(png, _Capture(frozen(metadata)))
+    _captures.set(png, _Capture(frozen(metadata), source))
     return png
 
 
@@ -133,6 +169,19 @@ def bind_capture_metadata(presentation, source):
 def capture_metadata(png):
     capture = _captures.get(png)
     return capture.metadata if capture is not None else None
+
+
+def capture_source(png):
+    """Keep SDK pixel facts separate from the observation's text and OCR payload."""
+    capture = _captures.get(png)
+    return capture.source if capture is not None else None
+
+
+def discard_capture_source(png):
+    """Retire only this modified object's provenance, preserving other presentations."""
+    capture = _captures.get(png)
+    if capture is not None:
+        _captures.set(png, _Capture(capture.metadata, None))
 
 
 def discard_visual_text(png):

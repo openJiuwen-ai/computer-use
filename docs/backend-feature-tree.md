@@ -226,7 +226,7 @@ spec = ImageSpec(format="jpeg", max_size=(1280, 720), max_bytes=196608)
 with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
     first = stream.latest()
     image = first.render(spec)
-    print(image.size, len(image.data))
+    print(image.size, len(image.data), image.metadata.confirmed_at)
     changed = stream.wait_changed(after=first.frame_id, timeout=0.5)
     if changed is not None:
         print(changed.dirty)
@@ -237,6 +237,13 @@ with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
 - `render()` 按尺寸和字节上限输出 JPEG 或 PNG，同帧同规格可复用编码结果。用 `point = image.source_point((x, y))` 将输出图上的点映射回原帧，再用 `first.screen_point(*point)` 转为采集时的屏幕坐标。
 - `app.read(view="image")` 和 `app.read(view="both")` 优先复用窗口身份、几何和时间均符合要求的帧，否则按原窗口截图。没有现成帧流时，频繁读图才尝试自动订阅，空闲后释放。设置 `COMPUTER_USE_LIVE_OBSERVATION=0` 可关闭自动订阅。
 - Windows、Linux 和旧驱动保留原有取图路径。缺少精确绑定或原生时间确认时，`require_exact=True` 或 `checkpoint()` 会报告 `unsupported_operation`。
+
+`frame.metadata`、`image.metadata` 和 `app.read(...).screenshot_metadata` 都返回只读的 `ImageMetadata`。没有截图时，`screenshot_metadata` 为 `None`。元数据独立于图片字节和观察文本。
+
+- `source` 标明连续帧（`stream`）、单次截图（`native`）、合成图（`composite`）或来源未知（`unknown`）。合成图通过 `components` 分别提供各窗口的来源、时间和在原画布中的位置 `canvas_rect`。整图不沿用某个窗口的帧 ID。
+- `captured_at` 是这一版本像素的首次采样时间，`confirmed_at` 是最近一次确认时间。静止时，`frame_id` 和采集时间可以保持不变。`started_at` 和 `completed_at` 表示原生截图请求的采集区间。以上均为 Unix 秒。驱动只能提供区间时，具体采样和确认时间留空。
+- 判断操作后的新鲜度时，用同一台主机的 `confirmed_monotonic_ns` 与 `stream.checkpoint()` 比较。单调时钟单位为纳秒。缺少显示时间的原生探测使用保守的时间下界。`read_started_monotonic_ns` 只表示读取开始，不证明画面已更新。
+- `source_size`、`source_rect`、`output_size` 分别描述原图、裁剪范围和实际交付尺寸。`source_point()` 将交付图中的有效点映射回原图。订阅的 `dirty` 使用原帧像素坐标，空元组表示未变化，`None` 表示没有变化信息。
 
 </details>
 

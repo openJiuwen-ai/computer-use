@@ -4,7 +4,7 @@
 
 from dataclasses import replace
 from io import BytesIO
-from time import monotonic
+from time import monotonic_ns
 
 from computer_use.client.watch import host_frame_sampling
 from computer_use.errors import ComputerUseError
@@ -159,7 +159,8 @@ class WindowObservation:
                 image = result.screenshot
         if not image:
             raise FrameUnavailable("The selected window did not provide a screenshot")
-        return bytes(image), single_window_size(image)
+        # Keep the PNG identity until rendering has copied its capture facts.
+        return image, single_window_size(image)
 
     def _observe(self, fps, final):
         if self._closed:
@@ -167,30 +168,38 @@ class WindowObservation:
         with display_read_results(lambda _: None):
             binding = self._bind_or_check() if self._stream is None or final else self._binding
             app_id, ref = binding
-            captured_at = monotonic()
+            read_started_ns = monotonic_ns()
             pixels, extent = self._pixels(self._computer.app(app_id), ref, fps, final)
-            if isinstance(pixels, bytes) or final:
+            if isinstance(pixels, (bytes, bytearray)) or final:
                 self._bind_or_check()
-        return pixels, captured_at, binding, extent
+        return pixels, read_started_ns, binding, extent
 
     def current_size(self, *, fps=1):
         """Recheck the pinned instance and geometry without preparing another model image."""
         pixels, _, _, extent = self._observe(fps, True)
         if extent is not None:
             return extent
-        if isinstance(pixels, bytes):
+        if isinstance(pixels, (bytes, bytearray)):
             with Image.open(BytesIO(pixels)) as image:
                 return image.size
         return pixels.width, pixels.height
 
     def read(self, spec, *, fps=1, final=False):
-        """Read only from the pinned instance, on a worker owned by the synchronous caller."""
-        pixels, captured_at, binding, extent = self._observe(fps, final)
+        """Return the image, a monotonic delivery reference in seconds, and the binding.
+
+        The legacy reference falls back to the read start for scheduling. Use
+        image.metadata for capture and confirmation evidence.
+        """
+        pixels, read_started_ns, binding, extent = self._observe(fps, final)
         self.stage = "encode"
-        output = render_image(pixels, spec) if isinstance(pixels, bytes) else pixels.render(spec)
-        if extent is not None:
-            output = replace(output, window_size=extent)
-        # Frame.captured_at is public wall time. Delivery ages use the same
-        # monotonic clock as stream.checkpoint(), including idle confirmations.
-        observed = getattr(pixels, "confirmed_monotonic", None) or captured_at
-        return output, observed, binding
+        if isinstance(pixels, (bytes, bytearray)):
+            output = render_image(pixels, spec)
+            facts = replace(output.metadata, read_started_monotonic_ns=read_started_ns)
+            output = replace(output, window_size=extent, _metadata=facts)
+            reference = (facts.confirmed_monotonic_ns or read_started_ns) / 1_000_000_000
+        else:
+            output = pixels.render(spec)
+            if extent is not None:
+                output = replace(output, window_size=extent)
+            reference = getattr(pixels, "confirmed_monotonic", None) or read_started_ns / 1_000_000_000
+        return output, reference, binding

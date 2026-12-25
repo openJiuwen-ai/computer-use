@@ -71,6 +71,7 @@ def read_header(buf):
     width, height, stride, slots, pixel_format, kind = struct.unpack_from("<6I", buf, 8)
     # V2 uses reserved V1 header space. The producer publishes geometry with a seqlock.
     monotonic_ns, geometry, producer = struct.unpack_from("<QQI", buf, 120)
+    captured_monotonic_ns, = struct.unpack_from("<Q", buf, 144)
     latest, confirmed = struct.unpack_from("<QQ", buf, 32)
     confirmed_ns, frames_seen, window_id = struct.unpack_from("<qQQ", buf, 48)
     pid, flags = struct.unpack_from("<II", buf, 72)
@@ -84,6 +85,7 @@ def read_header(buf):
         raise ValueError("frame ring slot layout does not match the header")
     return {
         "confirmed_monotonic_ns": monotonic_ns,
+        "captured_monotonic_ns": captured_monotonic_ns,
         "geometry": geometry,
         "producer": producer,
         "width": width,

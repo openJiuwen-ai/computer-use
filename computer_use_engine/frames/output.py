@@ -9,15 +9,17 @@ import hashlib
 import logging
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import WeakIdentityMap
 from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.image_coordinates import ImageCoordinates
+from computer_use.session.images import presented_capture
 from PIL import Image
 
+from .metadata import ImageMetadata, capture_facts
 from .stream import Frame
 
 
@@ -60,6 +62,18 @@ class RenderedImage:
     source_rect: tuple[int, int, int, int]
     _source: Frame | bytes = field(repr=False, compare=False)
     window_size: tuple[float, float] | None = None
+    _metadata: ImageMetadata | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def metadata(self) -> ImageMetadata:
+        # The encoding cache holds only bytes and dimensions. Each reader has
+        # its own dirty rectangles, geometry and most recent confirmation.
+        facts = self._metadata
+        if facts is None:
+            facts = self._source.metadata if isinstance(self._source, Frame) else capture_facts(
+                self._source, ImageCoordinates(self.source_size, self.source_size)
+            )
+        return replace(facts, source_rect=self.source_rect, mapping=self.mapping, content_version=self.content_version)
 
     @property
     def mapping(self):
@@ -68,8 +82,7 @@ class RenderedImage:
         return ImageCoordinates((right - left, bottom - top), self.size)
 
     def source_point(self, point):
-        x, y = self.mapping.source_point(point)
-        return x + self.source_rect[0], y + self.source_rect[1]
+        return self.metadata.source_point(point)
 
 
 def image_version(data):
@@ -186,16 +199,26 @@ def render_frame(frame: Frame, spec: ImageSpec, *, crop=None) -> RenderedImage:
 
 def render_image(data, spec: ImageSpec, *, crop=None) -> RenderedImage:
     """Accept a frame or a delivered image. Crop coordinates use 0..1000 of the original."""
-    if isinstance(data, RenderedImage):
-        data = data._source
+    retained = data if isinstance(data, RenderedImage) else None
+    if retained is not None:
+        data = retained._source
     if isinstance(data, Frame):
-        return render_frame(data, spec, crop=crop)
+        rendered = render_frame(data, spec, crop=crop)
+        if retained is not None:
+            rendered = replace(rendered, window_size=retained.window_size)
+        return rendered
+    data = presented_capture(data)
     source = bytes(data)
     with Image.open(BytesIO(source)) as image:
         size = image.size
         rect = _crop_rect(size, crop)
         encoded, delivered = _encode(image.crop(rect) if crop is not None else image, spec)
-    return RenderedImage(encoded, delivered, size, image_version(source), rect, source)
+    facts = retained.metadata if retained is not None else capture_facts(data, ImageCoordinates(size, size))
+    version = facts.content_version or image_version(source)
+    return RenderedImage(
+        encoded, delivered, size, version, rect, source,
+        window_size=retained.window_size if retained is not None else None, _metadata=facts,
+    )
 
 
 def native_renderer(controller, subscription):

@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from threading import RLock
 
 from computer_use.diagnostics import local_failure
+from computer_use.session.image_coordinates import ImageCoordinates
 
 from .layout import FLAG_ENDED, FLAG_GEOMETRY
+from .metadata import ImageMetadata
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,21 @@ class Frame:
     confirmed_monotonic: float | None = None
     _renderer: Callable | None = field(default=None, repr=False, compare=False)
     _content_key: object | None = field(default=None, repr=False, compare=False)
+    captured_monotonic_ns: int | None = field(default=None, kw_only=True)
+    confirmed_monotonic_ns: int | None = field(default=None, kw_only=True)
+    read_started_monotonic_ns: int | None = field(default=None, kw_only=True, compare=False)
+
+    @property
+    def metadata(self) -> ImageMetadata:
+        size = self.width, self.height
+        return ImageMetadata(
+            source="stream", kind=self.kind, frame_id=self.frame_id, content_version=self.frame_id,
+            source_size=size, source_rect=(0, 0, *size), mapping=ImageCoordinates(size, size),
+            window_id=self.window_id or None, pid=self.pid or None,
+            captured_at=self.captured_at, confirmed_at=self.confirmed_at,
+            captured_monotonic_ns=self.captured_monotonic_ns, confirmed_monotonic_ns=self.confirmed_monotonic_ns,
+            read_started_monotonic_ns=self.read_started_monotonic_ns, changed=self.changed, dirty=self.dirty,
+        )
 
     def screen_point(self, x, y):
         """Map a frame pixel to the screen point used by desktop clicks."""
@@ -114,7 +131,8 @@ class FrameStream:
     def _wait(self, timeout, *, after=None, confirmed_after=None):
         if not math.isfinite(timeout):
             raise local_failure("timeout must be finite")
-        started = time.monotonic()
+        started_ns = time.monotonic_ns()
+        started = started_ns / 1_000_000_000
         deadline = started + max(0.0, timeout)
         confirm = self._confirm if confirmed_after is not None else None
         while True:
@@ -138,7 +156,7 @@ class FrameStream:
                     if self._invalid:
                         self.close_ring()
                 if slot is not None:
-                    return self._frame(slot)
+                    return self._frame(slot, started_ns)
             now = time.monotonic()
             remaining = deadline - now
             if confirm is not None and now - started >= 0.025 and remaining > 0.04:
@@ -151,7 +169,7 @@ class FrameStream:
                 return None
             time.sleep(min(0.005, remaining))
 
-    def _frame(self, slot):
+    def _frame(self, slot, started_ns):
         header = slot["header"]
         seq = slot["seq"]
         changed = seq != self._seen
@@ -161,14 +179,16 @@ class FrameStream:
             # never infer that it saw every intervening update.
             dirty = ((0, 0, header["width"], header["height"]),)
         self._seen = seq
+        timed = self._monotonic and slot["confirmed"]
+        confirmed_ns = header["confirmed_monotonic_ns"] if timed else None
         return Frame(
             frame_id=f"{self._ring.generation}:{seq}",
             captured_at=slot["captured_ns"] / 1_000_000_000,
             confirmed_at=slot["confirmed_ns"] / 1_000_000_000,
-            confirmed_monotonic=(
-                header["confirmed_monotonic_ns"] / 1_000_000_000
-                if self._monotonic and slot["confirmed"] and header["confirmed_monotonic_ns"] else None
-            ),
+            confirmed_monotonic=confirmed_ns / 1_000_000_000 if confirmed_ns else None,
+            confirmed_monotonic_ns=confirmed_ns or None,
+            captured_monotonic_ns=(header["captured_monotonic_ns"] or None) if timed else None,
+            read_started_monotonic_ns=started_ns,
             changed=changed,
             kind=header["kind"],
             window_id=header["window_id"],

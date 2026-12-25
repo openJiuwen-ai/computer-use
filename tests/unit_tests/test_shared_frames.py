@@ -10,6 +10,7 @@ from multiprocessing import shared_memory
 from types import SimpleNamespace
 
 import pytest
+from computer_use import ImageSpec
 from computer_use.client.watch import ensure_capture_frames, frame_controller, stop_watch, watch
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
@@ -43,12 +44,41 @@ def test_static_confirmation_reuses_pixels_and_keeps_content_version(writer):
         assert reader.wait_changed(after=new.frame_id, timeout=0) is None
 
 
+def test_encoding_cache_never_caches_confirmation_or_reader_progress(writer):
+    pixels = b"B" * 8
+    start = 10**16 + 1
+    writer.publish(pixels, captured_ns=8_000_000_000, confirmed_monotonic_ns=start)
+    with FrameStream(FrameRing.open(writer.name), lambda: None) as reader:
+        first = reader.latest().render(ImageSpec())
+        # The wall clock can move backwards while the host clock advances.
+        writer.publish(pixels, previous=pixels, captured_ns=7_000_000_000, confirmed_monotonic_ns=start + 1)
+        frame = reader.latest(confirmed_after=start + 1, timeout=0)
+        second = frame.render(ImageSpec())
+        assert second.data is first.data
+        assert first.metadata.frame_id == second.metadata.frame_id == frame.frame_id
+        assert first.metadata.captured_at == second.metadata.captured_at == 8
+        assert first.metadata.confirmed_at == 8 and second.metadata.confirmed_at == 7
+        assert second.metadata.captured_monotonic_ns == first.metadata.confirmed_monotonic_ns == start
+        assert second.metadata.confirmed_monotonic_ns == start + 1
+        assert first.metadata.changed and first.metadata.dirty == ((0, 0, 2, 1),)
+        assert not second.metadata.changed and second.metadata.dirty == ()
+        assert second.metadata == frame.metadata
+
+
+def test_old_reader_never_invents_host_time_from_poll_or_wall_clock(writer):
+    with FrameStream(FrameRing.open(writer.name), lambda: None, monotonic=False) as reader:
+        metadata = reader.latest().metadata
+        assert metadata.captured_monotonic_ns is metadata.confirmed_monotonic_ns is None
+        assert metadata.captured_at and metadata.confirmed_at
+
+
 def test_stale_confirmation_and_torn_geometry_do_not_count_as_fresh(writer):
     with FrameStream(FrameRing.open(writer.name), lambda: None) as reader:
         first = reader.latest()
         mark = reader.checkpoint()
         writer.publish(b"B" * 8)
         struct.pack_into("<Q", writer._mapping, 40, 1)
+        assert reader.wait_changed(after=first.frame_id, timeout=0) is None
         with pytest.raises(ComputerUseError):
             reader.latest(confirmed_after=mark, timeout=0)
         struct.pack_into("<Q", writer._mapping, 40, 2)

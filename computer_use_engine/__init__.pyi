@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, NotRequired, Self, TypedDict, TypeVar, overload
 
+from .frames.metadata import ImageMetadata as ImageMetadata
 from .frames.output import ImageSpec as ImageSpec
 from .frames.output import RenderedImage as RenderedImage
 
@@ -35,6 +36,7 @@ __all__ = [
     "Element",
     "Frame",
     "FrameStream",
+    "ImageMetadata",
     "ImageSpec",
     "RenderedImage",
     "ElementMatch",
@@ -175,10 +177,15 @@ class Computer:
     def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
 class Frame:
+    @property
+    def metadata(self) -> ImageMetadata: ...
     frame_id: str
     captured_at: float
     confirmed_at: float
     confirmed_monotonic: float | None
+    captured_monotonic_ns: int | None
+    confirmed_monotonic_ns: int | None
+    read_started_monotonic_ns: int | None
     changed: bool
     kind: str
     window_id: int
@@ -353,6 +360,8 @@ class Observation:
     text: str
     screenshot: bytearray | None
     source_screenshot: bytearray | None
+    @property
+    def screenshot_metadata(self) -> ImageMetadata | None: ...
     preparation: Mapping[str, object] | None
     visual: VisualIndex | None
 

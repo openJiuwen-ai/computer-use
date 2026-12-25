@@ -308,6 +308,60 @@ def check_static(stream, result):
     raise AssertionError("fixture never became static")
 
 
+def check_metadata(app, ref, ident, result):
+    """Compare delivered PNGs and their selected layer against the independent ring."""
+    from computer_use import ImageSpec
+
+    def read(view):
+        observation = app.read(window=ref, view=view, visual="never")
+        facts = observation.screenshot_metadata
+        with Image.open(BytesIO(observation.screenshot)) as output:
+            assert facts.output_size == output.size
+        with Image.open(BytesIO(observation.source_screenshot)) as source:
+            assert facts.source_size == source.size
+        check_target(observation.screenshot)
+        if facts.source == "composite":
+            assert facts.frame_id is facts.window_id is facts.confirmed_at is None
+            result["composites"] += 1
+        target_facts, = (part for part in facts.components or (facts,) if (part.pid, part.window_id) == ident)
+        assert target_facts.started_at <= target_facts.completed_at
+        return target_facts
+
+    result.update(composites=0, live=0, native=0, same_version=0)
+    assert app.read(window=ref, view="tree").screenshot_metadata is None
+    cold = read("image")
+    assert cold.source == "native" and cold.frame_id is cold.captured_at is cold.confirmed_at is None
+    spec = ImageSpec(format="jpeg", max_size=(250, 250))
+    with app.watch(window=ref, fps=20, require_exact=True) as stream:
+        first = stream.latest(timeout=3)
+        previous = None
+        for view in ("image", "both") * 3:
+            mark = stream.checkpoint()
+            part = read(view)
+            if part.source == "native":
+                assert part.confirmed_monotonic_ns is None
+                result["native"] += 1
+                continue
+            assert part.source == "stream" and part.confirmed_monotonic_ns >= mark
+            assert part.frame_id.rpartition(":")[0] == first.frame_id.rpartition(":")[0]
+            latest = stream.latest()
+            if latest.frame_id == part.frame_id:
+                assert part.captured_monotonic_ns == latest.captured_monotonic_ns
+                assert part.captured_at == latest.captured_at
+                assert part.confirmed_monotonic_ns <= latest.confirmed_monotonic_ns
+            if previous and previous.frame_id == part.frame_id:
+                assert part.confirmed_monotonic_ns > previous.confirmed_monotonic_ns
+                result["same_version"] += 1
+            previous = part
+            result["live"] += 1
+        assert result["live"] > 0
+        still = check_static(stream, result).render(spec)
+        anchor = stream.checkpoint()
+        again = stream.latest(confirmed_after=anchor, timeout=0.6).render(spec)
+        assert again.metadata.confirmed_monotonic_ns >= anchor
+        assert still.data is again.data and still.metadata.captured_at == again.metadata.captured_at
+
+
 def check_geometry(folder, app, ref, ident, result):
     from computer_use.errors import ComputerUseError
     from computer_use.frames import ImageSpec
@@ -366,6 +420,9 @@ def verify(options):
             with Computer(allow_global_input=False) as computer:
                 app, ref, ident = target(computer, title)
                 metrics.primary = ident[1]
+                if options.only_metadata:
+                    check_metadata(app, ref, ident, result)
+                    return
                 if options.only_geometry:
                     check_geometry(folder, app, ref, ident, result)
                     return
@@ -420,6 +477,7 @@ if __name__ == "__main__":
     parser.add_argument("--child")
     parser.add_argument("--samples", type=int, default=100)
     parser.add_argument("--only-geometry", action="store_true")
+    parser.add_argument("--only-metadata", action="store_true")
     parser.add_argument("--geometry", action="store_true")
     parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()

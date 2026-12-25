@@ -175,7 +175,7 @@ import CoreGraphics
                                 "nativeWindowCaptureCatalogueV1",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
-                                "nativeVisualText", "nativeVisualTextConfidence",
+                                "nativeVisualText", "nativeVisualTextConfidence", "nativePixelSourceV1",
                                 "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",

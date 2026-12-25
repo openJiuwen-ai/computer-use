@@ -39,13 +39,21 @@ def test_one_conversion_per_content_and_spec(monkeypatch):
 
 
 def test_detail_uses_original_pixels_and_output_rect():
+    from dataclasses import replace
+
     frame = _frame()
-    small = output.render_frame(frame, output.ImageSpec(max_size=(6, 4)))
+    small = replace(output.render_frame(frame, output.ImageSpec(max_size=(6, 4))), window_size=(30, 20))
     detail = output.render_image(small, output.ImageSpec(), crop=(500, 0, 1000, 500))
     assert detail.size == (30, 20)
     assert detail.source_rect == (30, 0, 60, 20)
     assert detail.source_size == (60, 40)
     assert detail.source_point((1, 2)) == (31, 2)
+    assert detail.window_size == small.window_size
+    assert detail.metadata.source == "stream"
+    assert detail.metadata.frame_id == small.metadata.frame_id == frame.frame_id
+    assert detail.metadata.source_point((1, 2)) == detail.source_point((1, 2))
+    assert detail.metadata.output_size == detail.size
+    assert detail.metadata.source_rect == detail.source_rect
 
 
 def test_packed_budget_and_integrity():

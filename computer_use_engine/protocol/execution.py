@@ -356,6 +356,7 @@ _capture_request = obj(
         retainedCaptures=array(identity).optional(),
         visualText=boolean().optional(),
         visualTextConfidence=boolean().optional(),
+        pixelSource=boolean().optional(),
         confirmRetainedWindow=boolean().optional(),
     )
 )
@@ -371,6 +372,8 @@ def decode_capture_request(value):
         raise ValueError("protocol: capture kind and target scope disagree")
     if result.get("confirmRetainedWindow") and not window:
         raise ValueError("protocol: retained-window confirmation requires a window capture")
+    if result.get("pixelSource") and not window:
+        raise ValueError("protocol: pixel source requires a window capture")
     return result
 
 

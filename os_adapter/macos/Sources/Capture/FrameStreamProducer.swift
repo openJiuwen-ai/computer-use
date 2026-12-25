@@ -3,6 +3,7 @@
 import AppKit
 import CoreMedia
 import CoreVideo
+import CryptoKit
 import Darwin
 import FrameRingBridge
 @preconcurrency import ScreenCaptureKit
@@ -26,6 +27,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var previous: Data?
     private var seq: UInt64 = 0
     private var confirmed: UInt64 = 0
+    private var timing: WindowPixels.StreamTiming
     private var ended = false
     private var released = false
     private let slots = 3
@@ -37,7 +39,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var previews = [UUID: WindowPreviewDelivery]()
     @MainActor private var retired = [UUID: (Bool) -> Void]()
     @MainActor private let rendering = FrameRendering()
-    @MainActor private var scaled: WindowPixels?
+    @MainActor private var scaled: (sequence: UInt64, image: CGImage)?
     @MainActor private var fps: Int
     @MainActor private let filter: SCContentFilter
     @MainActor private var pulse: Task<Void, Never>?
@@ -60,7 +62,11 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         self.mapping = opened.mapping
         self.fd = opened.fd
         self.shmName = opened.name
-        self.name = String(opened.name.dropFirst())
+        let logicalName = String(opened.name.dropFirst())
+        self.name = logicalName
+        // Match FrameRing.generation without exposing the shared-memory capability.
+        let digest = SHA256.hash(data: Data(logicalName.utf8))
+        self.timing = WindowPixels.StreamTiming(generation: digest.map { String(format: "%02x", $0) }.joined())
         super.init()
         writeHeader(kind: key.kind, windowID: key.process == nil ? 0 : UInt64(key.id),
                     pid: UInt32(key.process?.pid ?? 0), origin: target.frame.origin, scale: scale, crop: crop)
@@ -293,23 +299,32 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return mach / denominator * UInt64(units.numer) + mach % denominator * UInt64(units.numer) / denominator
     }
 
+    private static func wallNanoseconds(_ ns: UInt64) -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1_000_000_000) - Int64(nanoseconds(mach_absolute_time())) + Int64(ns)
+    }
+
     /// Public V1 timestamps remain wall clock seconds. Freshness uses only the
     /// display server's host clock, never the time of a copy or a poll.
-    private func confirm(_ time: UInt64) {
+    private func confirm(_ time: UInt64, captureStamp: Int64? = nil) {
         confirmed = time
         let ns = Self.nanoseconds(time)
-        let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000_000) - Int64(Self.nanoseconds(mach_absolute_time())) + Int64(ns)
+        timing.confirmedNs = captureStamp ?? Self.wallNanoseconds(ns)
+        timing.confirmedMonotonicNs = ns
         mapping.storeBytes(of: UInt64(0), toByteOffset: 40, as: UInt64.self)
         CUFrameRingFence()
-        mapping.storeBytes(of: stamp, toByteOffset: 48, as: Int64.self)
+        if let captureStamp {
+            timing.capturedNs = captureStamp
+            timing.capturedMonotonicNs = ns
+            mapping.storeBytes(of: ns, toByteOffset: 144, as: UInt64.self)
+        }
+        mapping.storeBytes(of: timing.confirmedNs, toByteOffset: 48, as: Int64.self)
         mapping.storeBytes(of: ns, toByteOffset: 120, as: UInt64.self)
         CUFrameRingFence()
         mapping.storeBytes(of: seq, toByteOffset: 40, as: UInt64.self)
     }
 
     private func publish(_ pixels: Data, at time: UInt64) {
-        let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000_000) -
-            Int64(Self.nanoseconds(mach_absolute_time())) + Int64(Self.nanoseconds(time))
+        let stamp = Self.wallNanoseconds(Self.nanoseconds(time))
         let dirty = dirtyRect(previous, pixels)
         seq += 1
         let index = Int((seq - 1) % UInt64(slots))
@@ -332,7 +347,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         CUFrameRingFence()
         mapping.storeBytes(of: UInt64(2), toByteOffset: offset, as: UInt64.self)
         mapping.storeBytes(of: seq, toByteOffset: 56, as: UInt64.self)
-        confirm(time)
+        confirm(time, captureStamp: stamp)
         CUFrameRingFence()
         mapping.storeBytes(of: seq, toByteOffset: 32, as: UInt64.self)
         previous = pixels
@@ -394,15 +409,15 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     /// Keep a value copy of the retained Data, never a pointer into a rotating ring.
     private func snapshot(after checkpoint: UInt64, mapping: WindowGeometry.WindowMapping? = nil)
-        -> (UInt64, CGImage)? {
-        let captured = queue.sync { () -> (UInt64, Data)? in
+        -> (UInt64, CGImage, WindowPixels.StreamTiming)? {
+        let captured = queue.sync { () -> (UInt64, Data, WindowPixels.StreamTiming)? in
             guard !ended, let previous, confirmed >= checkpoint else { return nil }
             if let mapping, frame != mapping.frame || key.id != mapping.id || key.process?.pid != mapping.pid || crop != nil {
                 return nil
             }
-            return (seq, previous)
+            return (seq, previous, timing)
         }
-        guard let (sequence, data) = captured,
+        guard let (sequence, data, sample) = captured,
               let provider = CGDataProvider(data: data as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                   bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
@@ -410,12 +425,12 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
                                     .union(.byteOrder32Little),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return nil }
-        return (sequence, image)
+        return (sequence, image, sample)
     }
 
     @MainActor func render(_ params: [String: Any]) throws -> [String: Any] {
         guard let requested = params["sequence"] as? UInt64,
-              let (sequence, image) = snapshot(after: 0), sequence == requested else { return [:] }
+              let (sequence, image, _) = snapshot(after: 0), sequence == requested else { return [:] }
         let result = try rendering.render(image, sequence: sequence, params: params)
         return available ? result : [:]
     }
@@ -540,13 +555,16 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if !confirmedSince(Self.nanoseconds(checkpoint)) { requestUpdate() }
         while available {
             try RequestDiagnostics.checkObservationBudget()
-            if let (sequence, image) = snapshot(after: checkpoint, mapping: mapping) {
+            if let (sequence, image, sample) = snapshot(after: checkpoint, mapping: mapping) {
                 guard NativeProcessIdentity.read(mapping.pid) == key.process,
                       mapping.width <= width, mapping.height <= height else { return nil }
+                // Reuse scaled pixels only. An idle confirmation can advance on the same sequence.
                 if let scaled, scaled.sequence == sequence, scaled.image.width == mapping.width,
-                   scaled.image.height == mapping.height { return scaled }
+                   scaled.image.height == mapping.height {
+                    return WindowPixels(scaled.image, sequence: sequence, rendering: rendering, timing: sample)
+                }
                 if mapping.width == width && mapping.height == height {
-                    return WindowPixels(image, sequence: sequence, rendering: rendering)
+                    return WindowPixels(image, sequence: sequence, rendering: rendering, timing: sample)
                 }
                 guard let context = CGContext(data: nil, width: mapping.width, height: mapping.height, bitsPerComponent: 8,
                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -554,9 +572,8 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 context.interpolationQuality = .high
                 context.draw(image, in: CGRect(x: 0, y: 0, width: mapping.width, height: mapping.height))
                 guard let image = context.makeImage() else { return nil }
-                let pixels = WindowPixels(image, sequence: sequence, rendering: rendering)
-                scaled = pixels
-                return pixels
+                scaled = (sequence, image)
+                return WindowPixels(image, sequence: sequence, rendering: rendering, timing: sample)
             }
             guard end > ProcessInfo.processInfo.systemUptime else { break }
             try await Task.sleep(for: .milliseconds(5))
