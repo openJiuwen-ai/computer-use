@@ -4,6 +4,7 @@
 
 import struct
 from base64 import b64encode
+from collections import deque
 from dataclasses import asdict
 from io import BytesIO
 from urllib.parse import urlencode
@@ -18,6 +19,8 @@ DEFAULT_MODEL = "gpt-realtime"
 
 class OpenAIRealtime(WebSocketSession):
     """Send text and images as user messages and commit only real microphone or file audio."""
+
+    supports_incremental = False
 
     def __init__(
         self,
@@ -46,6 +49,7 @@ class OpenAIRealtime(WebSocketSession):
         super().__init__(url=url, api_key=api_key, options=options, timeout=timeout)
         self._text = text
         self._has_message = False
+        self._frames = deque(maxlen=4)
         self._previous = None
         self._odd = False
 
@@ -58,14 +62,16 @@ class OpenAIRealtime(WebSocketSession):
             await self._message({"type": "input_text", "text": self._text})
             self._text = None
 
-    async def push_frame(self, jpeg: bytes):
-        self._require("input")
+    async def stream_frame(self, jpeg: bytes, *, on_sent=None):
+        self._require("input", "tools", "responding", "reading")
         with Image.open(BytesIO(jpeg)) as image:
             if image.format != "JPEG":
                 raise ValueError("Expected a JPEG frame")
-        await self._message({"type": "input_image", "image_url": "data:image/jpeg;base64," + b64encode(jpeg).decode()})
+        # An image is a permanent conversation item here. Stage recent changes so
+        # a tool's output precedes its visual evidence and withdrawn input can be cleared.
+        self._frames.append((jpeg, on_sent))
 
-    def _pcm24(self, pcm):
+    def _encode_audio(self, pcm):
         # 16 to 24 kHz by linear interpolation. Delay 1/3 of an input sample so the
         # 3:2 converter needs no lookahead. Keep the phase across arbitrary chunks.
         output = bytearray()
@@ -79,37 +85,33 @@ class OpenAIRealtime(WebSocketSession):
             self._odd = not self._odd
         return output
 
-    async def push_audio(self, pcm: bytes):
-        self._require("input")
-        if not pcm or len(pcm) % 2:
-            raise ValueError("Expected nonempty mono s16le PCM samples")
-        await self._send("input_audio_buffer.append", audio=b64encode(self._pcm24(pcm)).decode("ascii"))
-        self._has_audio = True
+    async def clear_media(self):
+        await super().clear_media()
+        self._frames.clear()
+        self._previous = None
+        self._odd = False
 
-    async def commit(self):
-        self._require("input")
-        if not self._has_message and not self._has_audio:
+    async def decide(self, guidance="", *, available=None):
+        self._require("input", "tools")
+        if self._pending:
+            raise RuntimeError("Cannot decide with pending tool calls")
+        if self._state == "input" and not (self._has_message or self._has_audio or self._frames or guidance):
             raise RuntimeError("Cannot commit an empty turn")
-        self._state = "committing"
+        while self._frames:
+            jpeg, on_sent = self._frames.popleft()
+            url = "data:image/jpeg;base64," + b64encode(jpeg).decode("ascii")
+            await self._message({"type": "input_image", "image_url": url})
+            if on_sent is not None:
+                on_sent()
         if self._has_audio:
-            await self._send("input_audio_buffer.commit")
-            await self._wait("input_audio_buffer.committed")
-            self._has_audio = False
+            await self._commit_audio()
             self._previous = None
             self._odd = False
         self._has_message = False
-        await self._request()
-
-    async def _continue_input(self, frames, speech):
-        for jpeg in frames:
-            await self.push_frame(jpeg)
-        for chunk in speech:
-            await self.push_audio(chunk)
-        await self.commit()
-
-    async def reprompt(self, instruction: str):
-        self._require("input")
-        if self._has_message or self._has_audio or self._cancelled:
-            raise RuntimeError("Cannot correct an active or cancelled input")
-        original = self._options.get("instructions", "")
-        await self._request(response={"instructions": f"{original}\n{instruction}".strip()})
+        response = {}
+        if guidance:
+            original = self._options.get("instructions", "")
+            response["instructions"] = f"{original}\n{guidance}".strip()
+        if available is not None and self._options.get("tools"):
+            response["tools"] = [tool for tool in self._options["tools"] if tool["name"] in available]
+        await self._request(**({"response": response} if response else {}))

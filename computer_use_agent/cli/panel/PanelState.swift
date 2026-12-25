@@ -45,6 +45,107 @@ struct SharedWindow {
     let title: String
 }
 
+/// The panel and SDK have independent window references. Only a native identity crosses that boundary.
+@MainActor final class ForegroundTracker {
+    struct Owner: Equatable {
+        let pid: Int32
+        let name: String
+        let launch: Date?
+    }
+
+    struct Window {
+        let number: UInt32
+        let title: String
+    }
+
+    enum Failure: String, Error {
+        case noApp = "no_foreground_window"
+        case panel = "panel_foreground"
+        case unavailable = "window_list_unavailable"
+        case hidden = "no_visible_windows"
+        case replaced = "window_replaced"
+        case changed = "foreground_changed"
+    }
+
+    typealias Selection = Result<(Owner, Window), Failure>
+    typealias Completion = (Selection) -> Void
+    typealias Lookup = (Int32, @escaping ([Window]?) -> Void) -> Void
+    private let panel: Int32
+    private let front: () -> Owner?
+    private let lookup: Lookup
+    private let running: (Owner) -> Bool
+    private var recent: (owner: Owner, number: UInt32)?
+    private var revision = 0
+    var schedule: (Int, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { work() }
+    }
+
+    init(panel: Int32, front: @escaping () -> Owner?, running: @escaping (Owner) -> Bool, lookup: @escaping Lookup) {
+        self.panel = panel
+        self.front = front
+        self.running = running
+        self.lookup = lookup
+    }
+
+    /// Remember only an external app that was still foreground when its metadata was read.
+    func remember() {
+        guard let owner = front(), owner.pid != panel else { return }
+        revision += 1
+        let snapshot = revision
+        if recent?.owner != owner { recent = nil }
+        lookup(owner.pid) { [weak self] rows in
+            guard let self, snapshot == self.revision, self.front() == owner, let rows else { return }
+            self.recent = rows.first.map { (owner, $0.number) }
+        }
+    }
+
+    func resolve(_ complete: @escaping Completion) {
+        let initial = front()
+        let fromCache = initial == nil || initial?.pid == panel
+        guard let owner = fromCache ? recent?.owner : initial else {
+            return complete(.failure(initial == nil ? .noApp : .panel))
+        }
+        let cached = recent?.owner == owner ? recent?.number : nil
+        let snapshot = revision
+        var finished = false
+        func finish(_ result: Selection) {
+            guard !finished else { return }
+            finished = true
+            complete(result)
+        }
+        func unchanged() -> Bool {
+            guard snapshot == revision, let current = front() else { return false }
+            if let initial { return current == initial }
+            return current == owner || current.pid == panel
+        }
+        func attempt(retry: Bool) {
+            guard !finished else { return }
+            guard unchanged() else {
+                if front() != nil { return finish(.failure(.changed)) }
+                if !retry { return finish(.failure(.noApp)) }
+                return schedule(60) { attempt(retry: false) }
+            }
+            lookup(owner.pid) { [weak self] rows in
+                guard let self, !finished else { return }
+                guard unchanged() else { return finish(.failure(.changed)) }
+                guard self.running(owner) else { return finish(.failure(.replaced)) }
+                // A retry may recover the original window but never choose a new one.
+                let exact = fromCache || !retry
+                let selected = exact ? rows?.first(where: { $0.number == cached }) : rows?.first
+                if let selected {
+                    self.recent = (owner, selected.number)
+                    return finish(.success((owner, selected)))
+                }
+                if retry && cached != nil { return self.schedule(60) { attempt(retry: false) } }
+                if let rows { finish(.failure(rows.isEmpty ? .hidden : .replaced)) }
+                else { finish(.failure(.unavailable)) }
+            }
+        }
+        attempt(retry: true)
+        if !finished { schedule(300) { finish(.failure(.unavailable)) } }
+    }
+}
+
 struct PanelModel: Identifiable {
     let id: String
     let label: String
@@ -79,6 +180,17 @@ struct PanelModel: Identifiable {
     }
 
     @Published private(set) var phase = Phase.idle
+    @Published private(set) var realtimeActivity: Phase?
+    @Published private(set) var toolRunning = false
+    @Published private(set) var canActEarly = false
+
+    // While the first utterance is open, phase controls capture, not remote progress.
+    private func progress(_ activity: Phase) {
+        realtimeActivity = activity
+        if phase != .listening && phase != .awaitingSpeech && phase != .permission {
+            phase = activity
+        }
+    }
     @Published private(set) var draft = ""
     @Published private(set) var question = ""
     @Published private(set) var reply = ""
@@ -92,6 +204,11 @@ struct PanelModel: Identifiable {
     @Published private(set) var configError = ""
     @Published private(set) var summary = ""
     @Published var target: SharedWindow?
+    @Published var autoWindow = true
+    var foregroundWindow: (@escaping ForegroundTracker.Completion) -> Void = { $0(.failure(.noApp)) }
+    private var resolvingWindow = false
+    @Published private var visionStatus = ""
+    var followsWindow: Bool { autoWindow && target == nil && execute && !restricted }
     @Published var execute = false
     @Published var globalInput = false
     @Published private(set) var choices: [String] = []
@@ -111,6 +228,8 @@ struct PanelModel: Identifiable {
     @Published private(set) var realtime = false
     @Published private(set) var restricted = false
     @Published private(set) var switching: String?
+    @Published private(set) var sessionReady = false
+    private var startingSession = false
     @Published private(set) var models = [PanelModel]()
     @Published private(set) var currentModel: PanelModel?
     private var requestedModel: PanelModel?
@@ -156,6 +275,12 @@ struct PanelModel: Identifiable {
     static func panelHeight(_ result: CGFloat) -> CGFloat { 275 + (result > 0 ? result + 13 : 0) }
     var resultHeight: CGFloat { Self.resultHeight(question) }
     var busy: Bool { phase != .idle || !pending.isEmpty || !deferred.isEmpty }
+    var windowHint: String {
+        if busy && !visionStatus.isEmpty { return visionStatus }
+        if busy && (followsWindow || target != nil) { return "等待首帧" }
+        if let target { return "已选 " + target.app }
+        return followsWindow ? "先发前台 · 跟随目标" : "未共享画面"
+    }
     var canMonitor: Bool {
         realtime && [.sending, .thinking, .executing, .checking, .responding, .followup].contains(phase)
             && (phase != .followup || monitor != .off)
@@ -164,7 +289,15 @@ struct PanelModel: Identifiable {
     var canManageResult: Bool { realtime ? !busy : remotePhase == .idle }
     var canStart: Bool { switching == nil && (realtime ? configured && !busy && !loading : !dictating) }
     var canSwitch: Bool { !busy && !loading && !dictating && monitor == .off && remaining == nil && switching == nil }
-    var switchTitle: String { models.isEmpty ? "切换模式" : "切换模型" }
+    var canNewSession: Bool {
+        if canSwitch { return !realtime || configured }
+        return realtime && phase == .followup && remaining != nil && monitor == .armed && pending.isEmpty
+            && switching == nil
+    }
+    var switchTitle: String {
+        if startingSession { return "开启新会话" }
+        return models.isEmpty ? "切换模式" : "切换模型"
+    }
     var modeHint: String {
         if switching != nil { return "正在\(switchTitle)，请稍候。" }
         if dictating || monitor != .off { return "请先关麦并等待任务结束，再\(switchTitle)。" }
@@ -181,6 +314,44 @@ struct PanelModel: Identifiable {
         question = ""
         reply = ""
         notice = ""
+    }
+
+    private func beginGeneration(_ version: String) {
+        generation = version
+        normalID = ""
+        minimumRevision = 0
+        token = ""
+        prefix = ""
+        clearResult()
+    }
+
+    func newSession() {
+        guard canNewSession else { return }
+        let request = UUID().uuidString
+        startingSession = true
+        switching = request
+        if phase == .followup {
+            // Wait for done after the old socket closes. Never discard a pending spoken update.
+            endMonitoring()
+        } else {
+            send(["action": "new_session", "request": request])
+        }
+    }
+
+    private func acknowledgeSession(_ event: [String: Any]) {
+        guard startingSession, let switching, event["request"] as? String == switching else { return }
+        startingSession = false
+        self.switching = nil
+        guard let version = event["generation"] as? String, version != generation else {
+            if question.isEmpty { question = "新会话未开启" }
+            notice = event["text"] as? String ?? "请稍后重试。"
+            return
+        }
+        beginGeneration(version)
+        sessionReady = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            if self?.generation == version { self?.sessionReady = false }
+        }
     }
 
     private func fits(_ event: [String: Any]) -> Bool {
@@ -225,16 +396,24 @@ struct PanelModel: Identifiable {
         currentModel = selected
     }
 
-    private func applyConfiguration(_ event: [String: Any]) {
+    private func applyConfiguration(_ event: [String: Any], enteringModel: Bool) {
         readModels(event)
         configured = event["configured"] as? Bool == true
+        restricted = event["restricted"] as? Bool ?? restricted
+        let canExecute = realtime && configured && !restricted
+        // A repeated config must respect a manual switch to observation.
+        if enteringModel || !canExecute {
+            execute = canExecute
+            globalInput = false
+        }
+        canActEarly = realtime && event["canActEarly"] as? Bool == true
         realtimeProfile = realtime ? event["profile"] as? String ?? "" : ""
         configError = realtime && !configured ? event["configError"] as? String ?? "" : ""
     }
 
     private func acknowledge(_ event: [String: Any]) {
-        guard let switching, event["request"] as? String == switching, let mode = event["mode"] as? String,
-            ["normal", "realtime"].contains(mode)
+        guard !startingSession, let switching, event["request"] as? String == switching,
+            let mode = event["mode"] as? String, ["normal", "realtime"].contains(mode)
         else { return }
         let version = event["generation"] as? String
         let nextRealtime = mode == "realtime"
@@ -250,15 +429,13 @@ struct PanelModel: Identifiable {
         }
         self.switching = nil
         requestedModel = nil
-        if changed {
+        if changed, let version {
             inputs[inputKey] = (draft, automatic)
-            generation = version
+            beginGeneration(version)
+            sessionReady = false
             realtime = nextRealtime
-            applyConfiguration(event)
-            restricted = event["restricted"] as? Bool == true
+            applyConfiguration(event, enteringModel: true)
             (draft, automatic) = inputs.removeValue(forKey: inputKey) ?? ("", true)
-            execute = false
-            globalInput = false
             target = nil
             choices = []
             catalogApp = ""
@@ -266,10 +443,6 @@ struct PanelModel: Identifiable {
             settings = false
             picker = false
             confirm = false
-            normalID = ""
-            minimumRevision = 0
-            token = ""
-            clearResult()
         }
         if let text = event["text"] as? String, !text.isEmpty {
             if question.isEmpty { question = changed ? "当前权限范围" : (models.isEmpty ? "模式切换失败" : "模型切换失败") }
@@ -278,6 +451,7 @@ struct PanelModel: Identifiable {
     }
 
     func receive(_ event: [String: Any]) {
+        if event["type"] as? String == "session" { return acknowledgeSession(event) }
         if event["type"] as? String == "mode" { return acknowledge(event) }
         guard event["generation"] as? String == generation else { return }
         if realtime {
@@ -615,11 +789,12 @@ extension PanelState {
     }
 
     private func request(id: String, voice: Bool) -> [String: Any] {
-        [
+        return [
             "action": "start", "id": id, "kind": voice ? "voice" : "text", "text": voice ? "" : draft,
             "continuous": voice, "execute": execute && !restricted,
             "globalInput": execute && globalInput && !restricted, "app": target?.app ?? "",
-            "window": target?.title ?? ""
+            "window": target?.title ?? "", "autoWindow": followsWindow,
+            "frontApp": "", "frontTitle": ""
         ]
     }
 
@@ -627,6 +802,7 @@ extension PanelState {
         guard realtime && canStart && (voice || hasText) else { return }
         let id = UUID().uuidString
         let event = request(id: id, voice: voice)
+        visionStatus = ""
         clearResult()
         // Bound the actual UTF-8 frame (including JSON escapes) to the Python reader limit.
         guard fits(event) else {
@@ -639,11 +815,37 @@ extension PanelState {
         phase = .connecting
         question = voice ? "语音任务" : draft
         if !voice { draft = "" }
-        media(event)
+        guard followsWindow else { return media(event) }
+        resolvingWindow = true
+        foregroundWindow { [weak self] selection in
+            guard let self, self.resolvingWindow, self.token == id else { return }
+            var request = event
+            switch selection {
+            case .success(let (owner, window)):
+                request["frontApp"] = owner.name
+                request["frontTitle"] = window.title
+                request["frontPid"] = owner.pid
+                request["frontWindow"] = window.number
+            case .failure(let reason):
+                request["frontFailure"] = reason.rawValue
+            }
+            // A long title is optional when the exact process and window numbers are known.
+            if !self.fits(request) { request["frontTitle"] = "" }
+            guard self.fits(request) else { return self.cancelMedia("内容过长，请缩短任务后重试。") }
+            self.resolvingWindow = false
+            self.media(request)
+        }
     }
 
     func cancelMedia(_ message: String = "") {
         guard busy && phase != .stopping else { return }
+        if resolvingWindow {
+            resolvingWindow = false
+            phase = .idle
+            if !voice && draft.isEmpty { draft = question }
+            notice = message.isEmpty ? "已停止。" : message
+            return
+        }
         phase = .stopping
         notice = message
         closeMicrophone()
@@ -662,7 +864,7 @@ extension PanelState {
             awaitReceipt(utterance)
         } else {
             guard phase == .listening else { return }
-            phase = .sending
+            phase = realtimeActivity ?? .sending
             media(["action": "finish", "id": token])
         }
         armMonitor(afterSpeech: interval?.endedInSilence == false)
@@ -783,6 +985,7 @@ extension PanelState {
         if !final.isEmpty { reply = final }
         switch event["outcome"] as? String {
         case "completed": summary = "模型核对通过  ·  " + summary
+        case "partial": summary = "部分完成  ·  " + summary
         case "needs_input": summary = "待补充信息  ·  " + summary
         case "blocked": summary = "执行受阻  ·  " + summary
         case "answered": summary = "已回答  ·  " + summary
@@ -796,11 +999,53 @@ extension PanelState {
         if reply.isEmpty && notice.isEmpty { notice = "会话结束，模型没有返回文字。" }
     }
 
+    private func updateVision(_ event: [String: Any]) {
+        let frames = event["frames"] as? Int ?? 0
+        let app = event["app"] as? String ?? ""
+        switch event["state"] as? String {
+        case "sent":
+            let source = event["source"] as? String == "fallback" ? "工具截图" : app
+            let recovery = event["recovered"] as? Bool == true ? "画面已恢复 · " : ""
+            visionStatus = recovery + (source.isEmpty ? "" : source + " · ") + "已发 \(frames) 帧"
+        case "capturing": visionStatus = "正在采集 " + app
+        case "unavailable":
+            let reason = visionFailure(event["reason"] as? String) ?? "采集失败"
+            visionStatus = frames == 0 ? "首帧不可用 · " + reason : reason + " · 已发 \(frames) 帧"
+        default: visionStatus = frames == 0 ? "等待首帧" : "等待目标 · 已发 \(frames) 帧"
+        }
+    }
+
+    private func visionFailure(_ reason: String?) -> String? {
+        switch reason {
+        case "no_visible_windows": return "窗口不可见，请恢复到当前桌面"
+        case "window_replaced": return "原窗口已不在可见列表"
+        case "window_not_unique": return "未找到唯一匹配的窗口"
+        case "missing_window_image": return "窗口未返回画面"
+        case "permission_required": return "采集权限不足"
+        case "no_foreground_window": return "未识别到前台窗口"
+        case "panel_foreground": return "悬浮窗在前台，未绑定应用"
+        case "window_list_unavailable": return "暂时无法读取窗口列表"
+        case "window_identity_unavailable": return "无法核对窗口身份，请检查驱动版本"
+        case "foreground_changed": return "前台应用已切换"
+        default: return nil
+        }
+    }
+
+    private func showDetails(_ event: [String: Any]) {
+        var details = [String]()
+        if let detail = event["detail"] as? String, !detail.isEmpty { details.append(detail) }
+        if event["visionState"] as? String == "unavailable" {
+            details.append(visionFailure(event["visionError"] as? String)
+                           ?? "未能采集当前窗口画面，请检查窗口是否可见以及屏幕录制权限。")
+        }
+        if !details.isEmpty { notice = ([notice] + details).filter { !$0.isEmpty }.joined(separator: "\n") }
+    }
+
     private func receiveMedia(_ event: [String: Any]) {
         guard let kind = event["type"] as? String else { return }
         let text = event["text"] as? String ?? ""
         if kind == "config" {
-            applyConfiguration(event)
+            applyConfiguration(event, enteringModel: !configured)
             return
         }
         if kind == "list" {
@@ -811,8 +1056,14 @@ extension PanelState {
             return
         }
         guard busy, event["id"] as? String == token else { return }
+        if kind == "vision" {
+            updateVision(event)
+            return
+        }
         if ["result", "done", "error", "cancelled"].contains(kind) {
             if kind == "result" && (phase == .stopping || monitor == .off) { return }
+            realtimeActivity = nil
+            toolRunning = false
             let calls = event["calls"] as? Int ?? 0
             let frames = event["frames"] as? Int ?? 0
             summary = "\(calls) 次工具调用  ·  \(frames) 帧画面"
@@ -820,6 +1071,7 @@ extension PanelState {
                 notice = ""
                 phase = .followup
                 finishReply(event, text: text)
+                showDetails(event)
                 startDeadline()
                 return
             }
@@ -832,9 +1084,18 @@ extension PanelState {
                 if !text.isEmpty { notice = text }
                 if notice.isEmpty { notice = "已停止。" }
             }
-            if kind != "done" && calls > 0 { notice += " 已派发的操作可能生效，请先核对。" }
+            if kind != "done" && calls > 0 && event["detail"] == nil { notice += " 已派发的操作可能生效，请先核对。" }
             if kind != "done" && !voice && draft.isEmpty { draft = question }
             if kind == "done" { finishReply(event, text: text) }
+            showDetails(event)
+            if startingSession, let switching {
+                if kind == "done" {
+                    send(["action": "new_session", "request": switching])
+                } else {
+                    startingSession = false
+                    self.switching = nil
+                }
+            }
             return
         }
         guard phase != .stopping else { return }
@@ -845,14 +1106,19 @@ extension PanelState {
         case "speech": acknowledgePhrase(event)
         case "replanning":
             resetDeadline()
-            phase = .thinking
+            progress(.thinking)
             summary = ""
-            reply = ""
             notice = ""
-        case "thinking": phase = .thinking
-        case "executing": phase = .executing
-        case "checking": phase = .checking
-        case "responding": phase = .responding
+        case "thinking": progress(.thinking)
+        case "executing":
+            toolRunning = true
+            progress(.executing)
+        case "tool_finished":
+            toolRunning = false
+            if realtimeActivity == .executing { progress(.thinking) }
+        case "listening": realtimeActivity = nil
+        case "checking": progress(.checking)
+        case "responding": progress(.responding)
         case "text": reply += text
         default: break
         }

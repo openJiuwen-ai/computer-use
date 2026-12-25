@@ -120,6 +120,7 @@ import CoreGraphics
                 }
                 windows.append([
                     "selector": selector, "window": retainWindow(native, app),
+                    "nativeIdentity": ["pid": Int(native.process.pid), "windowId": Int(native.mapping.id)],
                     "appIsForeground": frontmost.map { app.isEqual($0) } as Any? ?? NSNull(),
                 ])
             } else if let geometry {

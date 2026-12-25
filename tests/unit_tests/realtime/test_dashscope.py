@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Check the manual WebSocket wire contract without a cloud account."""
+"""Check the DashScope WebSocket wire contract without a cloud account."""
 
 import asyncio
 import json
@@ -8,12 +8,14 @@ import tomllib
 from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
 
-from computer_use_agent.realtime import DashScopeRealtime, FunctionCall, Response, ToolSpec, run_response
+from computer_use_agent.realtime import DashScopeRealtime, FunctionCall, Response, ToolSpec
+from computer_use_agent.realtime.session import read_response
 
 
 def event(kind, **kwargs):
@@ -27,6 +29,10 @@ DONE = event("response.done", response={"id": "r", "status": "completed", "outpu
 
 def client(**options):
     return DashScopeRealtime(workspace_id="test-workspace", api_key="test-token", **options)
+
+
+def test_provider_supports_decisions_during_active_speech():
+    assert client().supports_incremental is True
 
 
 @pytest.fixture
@@ -54,7 +60,23 @@ def image(fmt="JPEG"):
     return buffer.getvalue()
 
 
-def test_manual_media_tool_continuation_and_next_turn(socket):
+def test_only_successfully_written_qwen_frames_trigger_the_upload_callback(socket):
+    uploads = []
+
+    async def run():
+        async with client() as session:
+            await session.stream_frame(image(), on_sent=lambda: uploads.append("first"))
+            assert uploads == ["first"]
+            await session.push_audio(bytes(32000))
+            socket.send.side_effect = OSError("upload interrupted")
+            with pytest.raises(OSError):
+                await session.stream_frame(image(), on_sent=lambda: uploads.append("second"))
+
+    asyncio.run(run())
+    assert uploads == ["first"]
+
+
+def test_media_tool_continuation_and_next_turn(socket):
     tool = ToolSpec("lookup", "Find", {"type": "object"})
     socket.events.extend(
         [
@@ -88,13 +110,17 @@ def test_manual_media_tool_continuation_and_next_turn(socket):
             await session.push_audio(b"ab")
             await session.push_frame(image())
             await session.push_audio(b"cd")
-            await session.commit()
-            await run_response(session, on_text=output.append, execute=execute, on_response=replies.append)
+            await session.decide()
+            reply = await read_response(session, output.append, replies.append, set())
+            (call,) = reply.calls
+            await session.send_tool_result(call.call_id, await execute(call))
+            await session.decide()
+            await read_response(session, output.append, replies.append, set())
             with pytest.raises(RuntimeError, match="audio"):
                 await session.push_frame(image())
             await session.push_audio(b"ef")
-            await session.commit()
-            await run_response(session, on_text=output.append)
+            await session.decide()
+            await read_response(session, output.append, None, set())
 
     asyncio.run(run())
     assert output == ["ok", "second"]
@@ -134,7 +160,7 @@ def test_bad_inputs_are_not_sent(socket):
     async def run():
         async with client() as session:
             with pytest.raises(RuntimeError):
-                await session.commit()
+                await session.decide()
             with pytest.raises(ValueError):
                 await session.push_audio(b"x")
             await session.push_audio(b"ab")
@@ -161,8 +187,10 @@ def test_incomplete_tool_call_never_dispatched(socket, ending):
     async def run():
         async with client() as session:
             await session.push_audio(b"ab")
-            await session.commit()
-            await run_response(session, on_text=str, execute=execute)
+            await session.decide()
+            reply = await read_response(session, str, None, set())
+            for call in reply.calls:
+                await execute(call)
 
     with pytest.raises(RuntimeError) as error:
         asyncio.run(run())
@@ -177,10 +205,10 @@ def test_interrupt_race_discards_even_a_completed_response(socket):
     async def run():
         async with client() as session:
             await session.push_audio(b"ab")
-            await session.commit()
+            await session.decide()
             await session.interrupt()
             await session.interrupt()
-            await run_response(session, on_text=str)
+            await read_response(session, str, None, set())
 
     with pytest.raises(RuntimeError, match="cancelled"):
         asyncio.run(run())
@@ -221,8 +249,10 @@ def test_no_action_from_superseded_or_discarded_arguments(socket, replace):
     async def run():
         async with client() as session:
             await session.push_audio(b"ab")
-            await session.commit()
-            await run_response(session, on_text=str, execute=execute)
+            await session.decide()
+            reply = await read_response(session, str, None, set())
+            for call in reply.calls:
+                await execute(call)
 
     with pytest.raises(RuntimeError, match="Inconsistent|Unrelated"):
         asyncio.run(run())
@@ -248,8 +278,12 @@ def test_cannot_replay_call_id_in_next_turn(socket):
         async with client() as session:
             for _ in range(2):
                 await session.push_audio(b"ab")
-                await session.commit()
-                await run_response(session, on_text=str, execute=execute)
+                await session.decide()
+                reply = await read_response(session, str, None, set())
+                (call,) = reply.calls
+                await session.send_tool_result(call.call_id, await execute(call))
+                await session.decide()
+                await read_response(session, str, None, set())
 
     with pytest.raises(RuntimeError, match="repeated"):
         asyncio.run(run())
@@ -270,11 +304,14 @@ def test_tool_output_precedes_visual_input_and_one_confirmed_continuation(socket
     async def run():
         async with client() as session:
             await session.push_audio(bytes(3200))
-            await session.commit()
+            await session.decide()
             async for reply in session.response():
                 assert reply.calls
-            await session.submit_results({"id": "ok"}, frames=(image(), image()))
-            await run_response(session, on_text=str)
+            await session.send_tool_result("id", "ok")
+            await session.stream_frame(image())
+            await session.stream_frame(image())
+            await session.decide()
+            await read_response(session, str, None, set())
 
     asyncio.run(run())
     requests = sent(socket)
@@ -324,31 +361,28 @@ def test_realtime_uses_system_socks_proxy(monkeypatch):
     assert connect.await_args.args[:2] == ("test-workspace.cn-beijing.maas.aliyuncs.com", 443)
 
 
-def test_reprompt_uses_existing_session_without_replaying_input_or_overwriting_the_task(socket):
-    socket.events.extend([ACK, DONE, event("session.updated"), ACK, DONE, event("session.updated"), ACK, DONE])
+def test_guidance_uses_existing_session_without_replaying_input_or_overwriting_the_task(socket):
+    socket.events.extend([ACK, DONE, event("session.updated"), DONE, event("session.updated"), DONE])
 
     async def run():
         async with client(instructions="original goal") as session:
             await session.push_audio(b"ab")
-            await session.commit()
-            await run_response(session, on_text=str)
+            await session.decide()
+            await read_response(session, str, None, set())
             for reminder in ("first check", "second check"):
-                await session.reprompt(reminder)
-                await run_response(session, on_text=str)
+                await session.decide(reminder)
+                await read_response(session, str, None, set())
 
     asyncio.run(run())
     messages = sent(socket)
-    for offset, reminder in ((4, "first check"), (8, "second check")):
-        stop = offset + 4
-        update, sound, commit, request = messages[offset:stop]
+    for offset, reminder in ((4, "first check"), (6, "second check")):
+        update, request = messages[offset], messages[offset + 1]
         assert update["type"] == "session.update"
         assert update["session"] == {"instructions": "original goal\n" + reminder}
-        assert sound["type"] == "input_audio_buffer.append" and b64decode(sound["audio"]) == bytes(3200)
-        assert commit["type"] == "input_audio_buffer.commit"
         assert request["type"] == "response.create"
 
 
-def test_reprompt_never_consumes_inflight_audio_or_bypasses_pending_tool(socket):
+def test_decision_rejects_a_second_active_response_and_unmatched_tool_output(socket):
     socket.events.extend(
         [ACK, event("response.done", response={"status": "completed", "output": [{"type": "function_call", **CALL}]})]
     )
@@ -356,16 +390,18 @@ def test_reprompt_never_consumes_inflight_audio_or_bypasses_pending_tool(socket)
     async def run():
         async with client() as session:
             await session.push_audio(b"ab")
+            await session.decide()
             with pytest.raises(RuntimeError):
-                await session.reprompt("invalid")
-            await session.commit()
-            async for _ in session.response():
-                pass
-            with pytest.raises(RuntimeError):
-                await session.reprompt("invalid")
+                await session.decide("invalid")
+            await read_response(session, str, None, set())
+            with pytest.raises(ValueError):
+                await session.send_tool_result("unmatched", "bad")
+            await session.send_tool_result("id", "ok")
+            with pytest.raises(ValueError):
+                await session.send_tool_result("id", "bad")
 
     asyncio.run(run())
-    assert sum(msg["type"] == "session.update" for msg in sent(socket)) == 1
+    assert [event["item"]["output"] for event in sent(socket) if "item" in event] == ["ok"]
 
 
 def test_typed_input_uses_dashscope_instructions_and_audio_primer(socket):
@@ -374,11 +410,45 @@ def test_typed_input_uses_dashscope_instructions_and_audio_primer(socket):
     async def run():
         async with client(instructions="Answer briefly", text="Question") as session:
             await session.push_frame(image())
-            await session.commit()
-            await run_response(session, on_text=str)
+            await session.decide()
+            await read_response(session, str, None, set())
 
     asyncio.run(run())
     requests = sent(socket)
     assert requests[0]["session"]["instructions"] == "Answer briefly\nUser task (typed, no speech): Question"
     assert b64decode(requests[1]["audio"]) == bytes(3200)
     assert requests[2]["type"] == "input_image_buffer.append"
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_offline_probe_uses_one_confirmed_call_and_no_desktop(monkeypatch, typed):
+    from manual import qwen_realtime
+    from peer import Peer
+
+    peer = Peer(monkeypatch)
+    requests = []
+
+    def answer():
+        requests.append(len(peer.outgoing))
+        if len(requests) == 1:
+            arguments = {} if typed else {"first": "red", "second": "blue"}
+            peer.complete(("advance" if typed else "report_colors", "probe", arguments))
+        else:
+            result = json.dumps({"initial": "red", "middle": "purple", "final": "green"}) if typed else "OK-47"
+            peer.reply("response.text.delta", delta=result)
+            peer.complete()
+
+    peer.on_request = answer
+    if typed:
+        asyncio.run(qwen_realtime.check_text())
+    else:
+
+        async def no_pacing(_delay):
+            return None
+
+        monkeypatch.setattr(qwen_realtime.asyncio, "sleep", no_pacing)
+        wav = SimpleNamespace(getnframes=lambda: 51200, readframes=lambda count: bytes(2 * count))
+        asyncio.run(qwen_realtime.check(wav))
+    assert len(requests) == 2 and peer.closed
+    assert peer.outputs() == {"probe": {"completed": True} if typed else {"receipt": "OK-47"}}
+    assert sum(item["type"] == "input_image_buffer.append" for item in peer.outgoing) == (3 if typed else 2)

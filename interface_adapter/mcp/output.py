@@ -21,15 +21,91 @@ from computer_use.interaction.read.delivery.coverage import has_unconfirmed_miss
 from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument, scoped_note_offsets
 from computer_use.interaction.read.delivery.diff.model import DeliverySelection
 from computer_use.interaction.read.delivery.diff.pipeline import DeliverySelectionPipeline
+from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.interaction.read.presentation.headers import ImageHeader, InterfaceHeader
 from computer_use.interaction.read.presentation.rendering.document import prepare_document
 from computer_use.interaction.read.presentation.rendering.document.formatting import format_document
 from computer_use.json import dumps, utf8
 from computer_use.pipeline.core import Control
 from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.observation import ObservationDocument
 from computer_use.session.observation_data import observation_data
 
 from .baseline_store import DeliveredBaselineStore
+
+
+def _single_header(document: ObservationDocument | None, kind: str):
+    if not isinstance(document, DisplayDocument):
+        return None
+    headings = [part.values[0] for part in document.parts if isinstance(part, DisplayText) and part.kind == kind]
+    return headings[0] if len(headings) == 1 else None
+
+
+def observed_window(document: ObservationDocument | None, *, catalogue=False):
+    """Return one captured SDK window for the local host, independent of rendered text."""
+    header = _single_header(document, "interface_header")
+    if not isinstance(header, InterfaceHeader):
+        return None
+    if header.application_ref is None or not header.application.strip():
+        return None
+    # A reported keyboard focus or a detailed AX tree cannot select one of
+    # several app windows. A scoped request can include attached descendants.
+    # A native-only window has no AX role, but its exact physical member can
+    # still be selected by an SDK read and verified against the live catalogue.
+    physical = set()
+    if catalogue:
+        physical = {
+            item["window"]
+            for item in header.directory.get("surfaces", ())
+            if item["kind"] == "window" and item["nativeWindow"]
+        }
+    candidates = []
+    for item in header.scoped:
+        if item.content_host is not None:
+            continue
+        native_only = item.content_kind == "unknown" and item.native_window in physical
+        if item.content_kind == "window" or native_only:
+            candidates.append(item)
+    if header.scope == "window":
+        candidates = [item for item in candidates if item.ref == header.scope_root]
+    if len(candidates) != 1:
+        return None
+    window = candidates[0]
+    if window.scope_confirmed is False:
+        return None
+    if not window.title.strip():
+        # During navigation AX can briefly omit the title. A catalogue lookup
+        # still has an exact SDK identity, independent of screenshot delivery.
+        if not catalogue and (header.scope != "window" or not scoped_window_image(document, window.ref)):
+            return None
+    elif not catalogue and any(item.ref != window.ref and item.title == window.title for item in header.windows):
+        return None
+    return {
+        "app": header.application,
+        "title": window.title,
+        "appId": header.application_ref,
+        "windowRef": window.ref,
+    }
+
+
+def scoped_window_image(document: ObservationDocument, window_ref: int) -> bool:
+    """A window observation may include the root's confirmed attached content."""
+    image = _single_header(document, "image_header")
+    interface = _single_header(document, "interface_header")
+    if not isinstance(image, ImageHeader) or not isinstance(interface, InterfaceHeader):
+        return False
+    if image.kind not in ("single", "composite") or window_ref not in image.windows:
+        return False
+    if image.kind == "composite" and (interface.scope != "window" or interface.scope_root != window_ref):
+        return False
+    # SDK scope membership is already restricted to the root and proved descendants.
+    # Public references can alias a popup to its host, so also check each native member.
+    members = {item.native_window: item.ref for item in interface.scoped}
+    displayed = [item for item in image.captures if item["displayed"]]
+    if not all(item["scopeConfirmed"] is True and item["window"] in members for item in displayed):
+        return False
+    return any(members[item["window"]] == window_ref and item["ref"] == window_ref for item in displayed)
 
 
 @dataclass

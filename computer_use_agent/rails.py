@@ -8,11 +8,11 @@ import logging
 import re
 
 from computer_use.protocol.primitives import is_exact_type
-from computer_use_mcp.progress import unconfirmed_posts
 from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.single_agent.rail.base import AgentRail, ModelCallInputs, ToolCallInputs
 
 from .connection import turn_updates
+from .diagnosis import diagnose
 from .history import (
     MAX_TOOL_CHARS,
     ScopedImage,
@@ -25,7 +25,7 @@ from .history import (
     tree_evidence,
     trim_tool_text,
 )
-from .outcome import has_input_receipt, user_stopped
+from .outcome import execution_facts, user_stopped
 from .state import TaskState, publish_state
 
 _ADVISE_AFTER = 3
@@ -151,8 +151,12 @@ class ComputerUseRail(AgentRail):
             if isinstance(raw, dict):
                 remember_observations(inputs.tool_msg, raw, stopped=stopped, display_blocks=data.get("display_blocks"))
             return
-        metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
-        note = self._failure_advisory(data.get("execution_progress") or {}, metadata)
+        facts = execution_facts(data)
+        note = self._failure_advisory(facts)
+        # Providers with a compact result have already rendered the guidance.
+        if not note and isinstance(raw, dict) and "content" in raw:
+            args = inputs.tool_args if isinstance(inputs.tool_args, dict) else {}
+            note = diagnose(args.get("code", ""), facts, raw).advice
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + note
         still = self._frame_advisory(data)
@@ -165,8 +169,7 @@ class ComputerUseRail(AgentRail):
             if inputs.tool_msg is not None:
                 self._required_trees.update(tree_evidence((inputs.tool_msg,)))
         content = inputs.tool_msg.content if inputs.tool_msg is not None else ""
-        receipts = metadata.get("receipts") if isinstance(metadata, dict) else ()
-        self._state.observe_tool(content if isinstance(content, str) else "", receipts)
+        self._state.observe_tool(content if isinstance(content, str) else "", facts.receipts)
 
     def _frame_advisory(self, data):
         """Report unchanged pixels without contradicting the action receipt.
@@ -238,24 +241,22 @@ class ComputerUseRail(AgentRail):
                 self._still_streak.pop(scope, None)
         return _STILL_MARKER if repeated else None
 
-    def _failure_advisory(self, progress, metadata=None):
-        metadata = metadata or {}
+    def _failure_advisory(self, facts):
+        progress = facts.progress
         if progress.get("stopReason") == "user_stopped":
             self._no_effect_failures.clear()
             return None
-        failure = progress.get("failure") or {}
-        if progress.get("completion") == "unknown" or failure.get("effect") in ("possible", "partial"):
+        failure = facts.failure
+        if facts.failed_with_possible_input:
             self._no_effect_failures.clear()
             return "Observe the affected state before retrying. This call may already have changed it."
-        if has_input_receipt(progress, metadata) or unconfirmed_posts(progress):
+        if facts.has_input or facts.unconfirmed:
             # An earlier native post may have no SDK receipt when the reply was lost.
             self._no_effect_failures.clear()
             return None
-        finished_with_error = progress.get("completion") == "finished" and progress.get("isError")
         code, target = failure.get("code"), failure.get("target")
-        no_effect_failure = finished_with_error and failure.get("effect") == "none"
         identified_failure = isinstance(code, str) and isinstance(target, str) and target not in ("", "request")
-        if no_effect_failure and identified_failure:
+        if facts.failed_without_input and identified_failure:
             # Script edits, printed text and reads alone do not establish input progress.
             identity = (code, target)
             count = self._no_effect_failures.get(identity, 0) + 1

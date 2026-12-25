@@ -186,7 +186,8 @@ def test_reset_keeps_the_interrupted_step_despite_long_output(tmp_path, case):
         holding = confirming or case in ("caught", "evicted")
         code += "step('hold')" if holding else "step('posted')"
 
-        async def send(name, inputs):
+        async def send(name, inputs, *, before_dispatch):
+            assert before_dispatch()
             pending = host.execute(inputs["code"])
             if inputs["code"] == code:
                 async with asyncio.timeout(10):
@@ -293,7 +294,8 @@ def test_cooperative_esc_keeps_input_posts_without_repeating_the_stop(tmp_path, 
 
         replies = []
 
-        async def send(name, inputs):
+        async def send(name, inputs, *, before_dispatch):
+            assert before_dispatch()
             task = host.execute(inputs["code"])
             if inputs["code"] == code:
                 async with asyncio.timeout(10):

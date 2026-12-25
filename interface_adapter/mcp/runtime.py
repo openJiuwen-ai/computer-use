@@ -70,14 +70,23 @@ from computer_use.session.operations import (
     OperationDeadlineExceeded,
     application_activity_scope,
     current_operation_budget,
+    operation_budget,
 )
 from computer_use.session.results import display_read_results, is_text_page, read_value_text
+from computer_use.session.window_catalogue import native_window_identity
 from computer_use.types import DragFeedback
 
 from .drag_presentation import drag_result_record
 from .image_delivery import ImageBudget, fit_image, prepare_image, project_document, visual_coordinates
 from .image_presentation import PresentationImages, prepare_reprint
-from .output import ObservationOutput, ObservationPresenter, OutputBuffer, OutputReservation
+from .output import (
+    ObservationOutput,
+    ObservationPresenter,
+    OutputBuffer,
+    OutputReservation,
+    observed_window,
+    scoped_window_image,
+)
 from .preview.targets import PreviewTargets
 from .receipts import failure_evidence, failure_text, receipt_evidence
 from .receipts import receipt_summary as _receipt_summary
@@ -90,6 +99,45 @@ _LOG = logging.getLogger(__name__)
 _CAPTURED_IMAGE_BYTES = 32 * 1024 * 1024
 _CAPTURED_OBSERVATIONS = 128
 _RECEIPT_NOTICE_CHARS = 1024
+_CATALOGUE_TIMEOUT_MS = 1200
+
+
+def _observed_image(run, content, acknowledged):
+    """Find the exact admitted image after deduplication and final block placement."""
+    delivery = run.get("observedDelivery")
+    if delivery is None or id(delivery) not in acknowledged:
+        return None
+    for image in run["imageOutputs"].values():
+        if not any(member is delivery for member in image["deliveries"]):
+            continue
+        metadata = image["metadata"]
+        if metadata.get("superseded") or not metadata.get("observationScope"):
+            return None
+        for index, block in enumerate(content):
+            if block is image["block"]:
+                return {"index": index, "imageId": metadata["imageId"], "sha256": delivery.digest.hex()}
+    return None
+
+
+def _catalogue_target(list_windows, target):
+    """Match the observed SDK identity, never an AX caption or a script-provided string."""
+    with display_read_results(lambda _: None):
+        catalogue = list_windows(app_name=target["app"])
+    rows = [
+        item for item in catalogue.windows if item.app_id == target["appId"] and item.window_ref == target["windowRef"]
+    ]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    match = {"catalogueTitle": ""}
+    identity = native_window_identity(row)
+    if identity is not None:
+        match["nativeIdentity"] = {"pid": identity[0], "windowId": identity[1]}
+    # No cross-session binding by an ambiguous caption, even if a second
+    # window closes between this lookup and the host's next capture.
+    if row.title and sum(item.title == row.title for item in catalogue.windows) == 1:
+        match["catalogueTitle"] = row.title
+    return match
 
 
 def _receipt_notice(run):
@@ -170,6 +218,14 @@ class Runtime:
             set_preview_handler(latest_preview_sink(preview))
         with execution_scope(self.executor):
             self.task_namespace = self.namespace()
+        # Retain the host's original handle independently of later script assignments.
+        self._list_windows = None
+        if os.environ.get("COMPUTER_USE_REALTIME_WINDOW_CATALOGUE") == "1":
+            computer = self.task_namespace["computer"]
+            self._list_windows = computer.list_windows
+            # The same numbers in a second Computer belong to a different namespace.
+            # pylint: disable-next=protected-access
+            self._catalogue_source = computer._controller
 
     @staticmethod
     def guard():
@@ -345,6 +401,10 @@ class Runtime:
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"], reserved=reserved)
                 else:
+                    # A superseded, missing or unrelated observation cannot
+                    # keep an earlier window selected for the host.
+                    run["observedWindow"] = None
+                    run["observedDelivery"] = None
                     absent_ref = absent.get(id(entry))
                     if absent_ref is not None:
                         note = (
@@ -444,6 +504,16 @@ class Runtime:
                 if context:
                     mark["context"] = {key: required_item(context, key) for key in ("id", "mode", "requires")}
                 run.setdefault("publishedObservations", {})[id(run["output"].content[-1])] = (text, mark)
+                if readback:
+                    document = observation.get("document")
+                    window = run["observedWindow"] = observed_window(document, catalogue=self._list_windows is not None)
+                    if window and self._list_windows is not None:
+                        # Missing or hidden windows cannot lend their AX caption to a
+                        # different visible window. Existing hosts can keep a pinned ID.
+                        matched = observation is run.get("catalogueObservation")
+                        window.update(run["catalogueTarget"] if matched else {"catalogueTitle": ""})
+                    if window and delivery is not None and scoped_window_image(document, window["windowRef"]):
+                        run["observedDelivery"] = delivery
                 if readback and observation["view"] != "image":
                     run["output"].mark_readback(text)
                 self.presenter.delivered(observation, context=context)
@@ -1421,6 +1491,13 @@ class Runtime:
             return marked
 
         meta = result["_meta"]["computer-use"]
+        if "observedWindow" in run and not result.get("isError"):
+            window = run["observedWindow"]
+            image = _observed_image(run, result["content"], acknowledged)
+            identified = window and (window["title"].strip() or "catalogueTitle" in window)
+            meta["observedWindow"] = window if image or identified else None
+            if image:
+                meta["observedImage"] = image
         meta["observationBlocks"] = marks(run.get("publishedObservations", {}))
         contexts = []
         for mark in meta["observationBlocks"]:
@@ -1540,6 +1617,33 @@ class Runtime:
             finally:
                 sys.settrace(previous)
 
+    async def lookup_catalogue_target(self, run):
+        """Resolve only the last live observation once, with a separate bounded read."""
+        if run["pending"] or run["cancellation"].cancelled.is_set():
+            return
+        self.flush_observations(run)
+        start = run["readbackStart"]
+        for entry in reversed(run["outputEntries"][start:]):
+            if entry["kind"] == "observation":
+                break
+        else:
+            return
+        observation = entry["observation"]
+        if entry["superseded"] or observation["source"] is not self._catalogue_source:
+            return
+        target = observed_window(observation.get("document"), catalogue=True)
+        if not target:
+            return
+        try:
+            with execution_scope(self.executor, run["cancellation"]), operation_budget(_CATALOGUE_TIMEOUT_MS):
+                match = await asyncio.to_thread(_catalogue_target, self._list_windows, target)
+        except (ComputerUseError, OSError, RuntimeError, ValueError):
+            # Catalogue absence must not turn a completed desktop operation into a failure.
+            return
+        if match is not None:
+            run["catalogueObservation"] = observation
+            run["catalogueTarget"] = match
+
     async def cancel_worker(self, worker, cancellation):
         cancellation.cancel()
 
@@ -1642,6 +1746,9 @@ class Runtime:
                     # thread. First stop SDK admission, then settle native work
                     # and the script before publishing a result.
                     script_error = await asyncio.shield(worker)
+                    if script_error is None and self._list_windows is not None:
+                        worker = asyncio.create_task(self.lookup_catalogue_target(run))
+                        await asyncio.shield(worker)
                 except asyncio.CancelledError:
                     await self.cancel_worker(worker, run["cancellation"])
                     raise

@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import suppress
 
 from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
+from ..realtime.diagnostics import ServiceError, transport_status
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
@@ -45,13 +46,31 @@ def options(request, *, profile=None):
         argv.extend(["--mode", "execute"])
         if request.get("globalInput") is True:
             argv.append("--allow-global-input")
-    return realtime.parse_args(argv, profile=profile)
+    args = realtime.parse_args(argv, profile=profile)
+    args.panel = True
+    args.auto_window = request.get("autoWindow") is True and not app and args.mode == "execute"
+    if args.auto_window:
+        args.front_app = request.get("frontApp") or ""
+        args.front_title = request.get("frontTitle") or ""
+        args.front_pid = request.get("frontPid")
+        args.front_window = request.get("frontWindow")
+        if "frontPid" in request or "frontWindow" in request:
+            for value in (args.front_pid, args.front_window):
+                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                    raise ValueError("Invalid foreground window identity")
+        args.front_failure = request.get("frontFailure") or ""
+    return args
 
 
 def failure(error):
     # Neither raw SDK exceptions nor provider diagnostics belong in the panel.
     if isinstance(error, ProfileError):
         return str(error)
+    if isinstance(error, ServiceError):
+        return error.message
+    status = transport_status(error)
+    if status:
+        return f"实时服务连接失败（{status}）。"
     if isinstance(error, ImportError):
         if error.name == "python_socks" or "python-socks" in str(error):
             return "当前连接使用 SOCKS 代理，缺少 python-socks。请更新 realtime 组件后重启悬浮窗。"
@@ -64,9 +83,11 @@ def failure(error):
         return "连接中断或超时，请检查网络及服务。"
     if isinstance(error, ValueError) and str(error) == "No audio received":
         return "没有收到音频，请检查麦克风。"
+    if isinstance(error, RuntimeError) and str(error) == "The selected window did not provide a screenshot":
+        return "未能采集共享窗口画面，请确认窗口仍可见并检查屏幕录制权限。"
     if any(s in str(error).lower() for s in ("window", "screen recording", "accessibility")):
         return "无法继续读取窗口，请检查权限、标题和窗口大小，并重新选择。"
-    return "会话未完成，请检查实时模型配置、网络和本机权限。"
+    return "实时会话异常结束。"
 
 
 class _VoiceInput:
@@ -138,6 +159,7 @@ class Stream:
         return {
             "profile": self.profile.label if self.profile else "",
             "configError": self.config_error,
+            "canActEarly": bool(self.profile and self.profile.supports_incremental),
         }
 
     @property
@@ -147,9 +169,16 @@ class Stream:
     def _finish(self, kind, **fields):
         self._voice = None
         self.speech = None
-        self.send(dict(type=kind, id=self.token, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields))
+        self._report(kind, calls=len(self.metrics.actions), frames=self.metrics.frames, **fields)
 
     def _report(self, kind, **values):
+        if kind in {"done", "result", "error", "cancelled"}:
+            if self.metrics.failure_detail and values.get("outcome") not in {"completed", "answered"}:
+                values["detail"] = self.metrics.failure_detail
+            if self.metrics.vision_mode != "off":
+                values["visionState"] = self.metrics.vision_state
+                if self.metrics.vision_state == "unavailable":
+                    values["visionError"] = self.metrics.last_vision_error
         self.send(dict(type=kind, id=self.token, **values))
 
     async def _run(self, request, voice):
@@ -169,6 +198,8 @@ class Stream:
             message = failure(error)
             if isinstance(error, TimeoutError) and voice is not None and voice.uploading:
                 message = "语音输入传输超时，录音已停止。请检查网络及服务。"
+            if self.metrics.diagnostic_id:
+                message += f" 诊断号 {self.metrics.diagnostic_id}。"
             self._finish("error", text=message)
         else:
             if self.metrics.outcome:
@@ -195,7 +226,12 @@ class Stream:
                 return
             self.token = event["id"]
             self.metrics = RealtimeMetrics()
-            self.speech = PendingSpeech(self.metrics, self._report, monitoring=event.get("continuous") is True)
+            self.metrics.on_vision = self._report
+            self.speech = PendingSpeech(
+                self.metrics,
+                self._report,
+                monitoring=event.get("continuous") is True,
+            )
             self._voice = _VoiceInput() if event["kind"] == "voice" else None
             self.job = asyncio.create_task(self._run(event, self._voice))
         elif action == "list" and not self.busy:
@@ -210,9 +246,15 @@ class Stream:
             if action == "cancel":
                 await self._cancel()
             elif action in ("monitor_on", "end_listening"):
-                self.speech.monitor(action == "monitor_on")
+                try:
+                    self.speech.monitor(action == "monitor_on")
+                except asyncio.QueueFull:
+                    await self._cancel("音频发送积压，已停止任务。")
             elif action.startswith("speech_"):
-                self.speech.receive(event)
+                try:
+                    self.speech.receive(event)
+                except asyncio.QueueFull:
+                    await self._cancel("音频发送积压，已停止任务。")
             elif self._voice is not None and action == "finish":
                 self._voice.finish()
                 self._voice = None

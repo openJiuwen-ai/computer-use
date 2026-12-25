@@ -25,9 +25,11 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
     original_connect = client.connect
     connections, calls, receipts, events = [], [], [], []
     streamed = asyncio.Event()
+    pcm = b"\x00\x10" * 1600
 
-    async def dispatch(self, name, inputs):
+    async def dispatch(self, name, inputs, *, before_dispatch):
         assert not self.config.allow_global_input and self.connection._turn.get() is not None
+        assert before_dispatch()
         calls.append((name, inputs))
         return SimpleNamespace(success=True, data={"content": "42"}, error=None)
 
@@ -37,6 +39,9 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
         async def receive(kind):
             data = json.loads(await peer.recv())
             assert data["type"] == kind
+            if kind in {"session.update", "response.create"}:
+                assert "update_intent" not in str(data)
+                assert "Speech arrives in fragments" not in str(data)
             return data
 
         async def emit(kind, **fields):
@@ -69,11 +74,14 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
         await receive("response.create")
         await call("two", "finish_task", status="needs_input", message="Where next?")
         await receipt("two")
-        assert b64decode((await receive("input_audio_buffer.append"))["audio"]) == bytes(4800)
+        # Pass the incremental audio threshold without a premature OpenAI commit.
+        for _ in range(16):
+            assert b64decode((await receive("input_audio_buffer.append"))["audio"]) == b"\x00\x10" * 2400
         await receive("input_audio_buffer.commit")
         await emit("input_audio_buffer.committed")
         await receive("response.create")
         await call("three", "finish_task", status="answered", message="42")
+        await receipt("three")
         await peer.wait_closed()
 
     async def run():
@@ -98,7 +106,8 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
                 if event["type"] == "result":
                     if event["outcome"] == "needs_input":
                         send("speech_start", utterance="followup")
-                        send("speech_audio", utterance="followup", pcm=b64encode(bytes(3200)).decode())
+                        for _ in range(16):
+                            send("speech_audio", utterance="followup", pcm=b64encode(pcm).decode())
                         send("speech_finish", utterance="followup")
                     else:
                         send("end_listening")
@@ -111,8 +120,9 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
     asyncio.run(run())
     assert connections == ["wss://api.openai.com/v1/realtime?model=local-test"]
     assert calls == [("computer_use", {"code": "print(42)"})]
-    assert receipts[0]["result"] == {"success": True, "content": "42"}
+    assert receipts[0] == {"success": True, "content": "42"}
     assert receipts[1] == {"success": True, "status": "needs_input"}
+    assert receipts[2] == {"success": True, "status": "answered"}
     assert [item["text"] for item in events if item["type"] == "result"] == ["Where next?", "42"]
     assert events[-1]["type"] == "done" and events[-1]["outcome"] == "answered"
     assert "test-key" not in str(events)

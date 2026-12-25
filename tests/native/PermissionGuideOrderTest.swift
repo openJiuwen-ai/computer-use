@@ -6,12 +6,14 @@ func diagnose(_ message: String) {}
 @main struct PermissionGuideOrderTest {
     static func main() {
         var order = PermissionGuideOrder()
-        precondition(order.needsPlacement(guideIndex: nil, settingsIndex: 1), "attach the guide when it first appears")
-        precondition(!order.needsPlacement(guideIndex: nil, settingsIndex: 1), "polling must not repeatedly order the guide")
+        precondition(order.placement(guideIndex: nil, settingsIndex: 1) == .show, "show a hidden guide explicitly")
+        precondition(order.placement(guideIndex: nil, settingsIndex: 1) == .keep, "polling must not reorder the guide")
         order.refresh()
-        precondition(!order.needsPlacement(guideIndex: 0, settingsIndex: 2), "a panel already above Settings can stay put")
+        precondition(order.placement(guideIndex: 0, settingsIndex: 2) == .keep, "already above Settings")
         order.refresh()
-        precondition(order.needsPlacement(guideIndex: 2, settingsIndex: 1), "restore the guide after Settings is raised")
-        precondition(!order.needsPlacement(guideIndex: 2, settingsIndex: 1), "request a single repair while Settings settles")
+        precondition(order.placement(guideIndex: 2, settingsIndex: 1) == .raise, "only raise a visible guide")
+        precondition(order.placement(guideIndex: 2, settingsIndex: 1) == .keep, "repair just once")
+        order.refresh()
+        precondition(order.placement(guideIndex: nil, settingsIndex: 1) == .show, "show again after a Space switch")
     }
 }

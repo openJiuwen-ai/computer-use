@@ -37,7 +37,12 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
     calls = []
     rows = [
         {"selector": "instance:peer", "window": peer, "appIsForeground": False},
-        {"selector": "instance:owned", "window": target, "appIsForeground": True},
+        {
+            "selector": "instance:owned",
+            "window": target,
+            "appIsForeground": True,
+            "nativeIdentity": {"pid": 410321, "windowId": 590212},
+        },
     ]
     if reverse:
         rows.reverse()
@@ -76,6 +81,11 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
             assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
         new = next(row for row in catalogue.windows if row.app_is_foreground)
         old = next(row for row in catalogue.windows if not row.app_is_foreground)
+        from computer_use.session.window_catalogue import native_window_identity
+
+        assert native_window_identity(new) == (410321, 590212)
+        assert native_window_identity(old) is None
+        assert "nativeIdentity" not in new and "410321" not in str(catalogue) and "590212" not in str(catalogue)
         assert old.app_id != new.app_id and old.window_ref != new.window_ref
         assert old.title is None and old.app_is_foreground is False
         assert new.title == "project.mlt" and new.app_is_foreground is True
@@ -326,6 +336,7 @@ def test_public_window_catalogue_resolves_bound_session_launch_name_during_suppl
     controller = session_controller(native)
     owned = directory(window("main"), window("save_as"), focused="save_as")
     busy_note = "UIA desktop metadata supplement is still answering an earlier read; using native window discovery for this read."
+
     def win_surface(window_id, title):
         return {**surface(window_id, title), "instance": "instance:code"}
 

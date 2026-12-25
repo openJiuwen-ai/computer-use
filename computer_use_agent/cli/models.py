@@ -10,9 +10,11 @@ class SelectionError(ValueError):
     """Configuration diagnostic safe to display without echoing user input."""
 
 
+MODE_MIGRATION = "请删除配置中的 interaction_mode。新版实时模型按服务能力处理语音，开启桌面操作后可提前执行明确的指令。"
 _MODES = {"chat_completions": "normal", "responses": "normal", "realtime": "realtime"}
 _CONNECTION_KEYS = {
     "protocol",
+    "max_calls",
     "provider",
     "model",
     "label",
@@ -44,6 +46,8 @@ class ModelCatalog:
 
     @classmethod
     def parse(cls, data):
+        if "interaction_mode" in data:
+            raise SelectionError(MODE_MIGRATION)
         if "models" not in data:
             if "protocol" not in data:
                 return None  # Legacy flat Agent configuration retains its environment overrides.
@@ -62,11 +66,15 @@ class ModelCatalog:
         for key, entry in entries.items():
             if not _name(key) or not isinstance(entry, dict) or not _name(entry.get("model")):
                 raise SelectionError("模型 ID 和 model 必须是非空字符串。")
+            if "interaction_mode" in entry:
+                raise SelectionError(MODE_MIGRATION)
             if "label" in entry and not _name(entry["label"]):
                 raise SelectionError("模型显示名称 label 必须是非空字符串。")
             protocol = entry.get("protocol", "chat_completions")
             if not isinstance(protocol, str) or protocol not in _MODES:
                 raise SelectionError("protocol 仅支持 chat_completions、responses、realtime。")
+            if "max_calls" in entry and protocol != "realtime":
+                raise SelectionError("max_calls 仅适用于实时模型。")
             if entry.keys() - _MODEL_KEYS:
                 raise SelectionError("请检查模型条目中的字段，桌面权限和 MCP 应在顶层设置。")
         return cls(entries, default, {k: v for k, v in data.items() if k not in {"models", "default_model"}})

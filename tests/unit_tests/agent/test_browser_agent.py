@@ -37,7 +37,8 @@ def test_browser_agent_preserves_image_and_continuation(model_server, tmp_path, 
     )
     calls, events = [], []
 
-    async def perform(name, arguments):
+    async def perform(name, arguments, *, before_dispatch):
+        assert before_dispatch()
         calls.append((name, arguments))
         if arguments["kind"] == "click":
             return project(
@@ -145,12 +146,14 @@ cli(["--browser-headless"])
 """
     import computer_use_mcp
 
-    root = str(Path(computer_use_mcp.__file__).parent.parent)
+    # With an editable install, interface_adapter/mcp would shadow the third-party
+    # mcp SDK on PYTHONPATH. Let the same interpreter resolve its editable mapping.
+    package = Path(computer_use_mcp.__file__).parent
     config = McpConfig(
         command=sys.executable,
         args=("-c", script),
         cwd=str(tmp_path),
-        env={"PYTHONPATH": root},
+        env={"PYTHONPATH": str(package.parent)} if package.name == "computer_use_mcp" else {},
     )
 
     async def wait_for(name):
@@ -206,7 +209,8 @@ def test_browser_cli_sends_receipt_but_omits_page_data_from_event_log(model_serv
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL", "API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
 
-    async def perform(self, name, arguments):
+    async def perform(self, name, arguments, *, before_dispatch):
+        assert before_dispatch()
         assert name == "browser_action" and arguments == {"kind": "snapshot"}
         assert "--browser-headless" in self.config.args and "32000" in self.config.args
         return project({"status": "ok", "actionId": "a", "attempts": [], "value": "private preview"})
