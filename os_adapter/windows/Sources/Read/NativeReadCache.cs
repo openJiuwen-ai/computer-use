@@ -406,7 +406,7 @@ namespace ComputerUse.Windows
                 check();
                 var cached = snapshot.ReadCachedChildren(UnavailableArrayMember);
                 check();
-                if (cached == null)
+                if (!NativeReadChildRoutes.UsePrefetchedChildren(cached))
                     return false;
                 children = new NativeReadChildren(CachedChildren(cached), true);
                 return true;

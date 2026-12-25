@@ -52,6 +52,24 @@ def compact_delivered_tree(text):
     return compacted
 
 
+def observation_stdout(entries, index):
+    """Return stdout printed while this observation was the latest capture.
+
+    A plain print does not flush the queued observation, so the printed block
+    can sit in front of that observation in the output list. The capture serial
+    is what binds the printed line to the observation it came from.
+    """
+    observation = entries[index].get("observation") or {}
+    serial = observation.get("deliverySerial")
+    if not serial:
+        return ""
+    chunks = []
+    for entry in entries:
+        if entry.get("kind") == "block" and entry.get("stdout") and entry.get("observationSerial") == serial:
+            chunks.append(entry["block"].get("text") or "")
+    return "\n".join(chunks)
+
+
 def script_selected_view(stdout, text, captured=""):
     """Return a short delivery when the script already printed lines from this observation."""
     if not isinstance(stdout, str) or not isinstance(text, str):

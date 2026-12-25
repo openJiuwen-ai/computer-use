@@ -2,7 +2,7 @@
 
 """Delivered trees stay short when a line is huge or the script already printed the needed lines."""
 
-from computer_use_mcp.output import compact_delivered_tree, script_selected_view
+from computer_use_mcp.output import compact_delivered_tree, observation_stdout, script_selected_view
 
 
 def test_delivered_tree_caps_oversized_lines_and_keeps_short_lines():
@@ -31,3 +31,14 @@ def test_script_print_of_tree_lines_replaces_the_full_observation():
     assert script_selected_view("", tree) is None
     assert script_selected_view(printed, "") is None
     assert script_selected_view(None, tree) is None
+
+
+def test_observation_stdout_keeps_each_capture_separate():
+    entries = [
+        {"kind": "block", "stdout": True, "observationSerial": 1, "block": {"text": "printed from the first capture"}},
+        {"kind": "observation", "observation": {"deliverySerial": 1}},
+        {"kind": "block", "stdout": True, "observationSerial": 2, "block": {"text": "printed from the later capture"}},
+        {"kind": "observation", "observation": {"deliverySerial": 2}},
+    ]
+    assert observation_stdout(entries, 1) == "printed from the first capture"
+    assert observation_stdout(entries, 3) == "printed from the later capture"

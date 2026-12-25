@@ -85,6 +85,7 @@ from .output import (
     OutputBuffer,
     OutputReservation,
     compact_delivered_tree,
+    observation_stdout,
     observed_window,
     scoped_window_image,
     script_selected_view,
@@ -326,7 +327,10 @@ class Runtime:
                 self.send({"executionId": run["id"], "receipt": summary, "receiptNotice": run["receiptNotice"]})
             raise
         if not run["publishing"]:
-            run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
+            run["outputEntries"].append({
+                "kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout,
+                "observationSerial": run.get("observationSerial", 0),
+            })
         output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
         if stdout:
@@ -373,11 +377,6 @@ class Runtime:
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
-        run["scriptStdout"] = "\n".join(
-            entry["block"].get("text") or ""
-            for entry in entries
-            if entry.get("kind") == "block" and entry.get("stdout")
-        )
         absent = run["observations"].absent_transients(run["observationEntries"], run["lastWrite"]) if complete else {}
 
         # The remaining text in each merge group needs one full block. Charge
@@ -422,7 +421,10 @@ class Runtime:
                         if run["output"].admits(block, reserved=reserved):
                             self.emit(block)
                     elif not entry["superseded"]:
-                        self.publish_observation(run, entry["observation"], reserved, readback=readback)
+                        self.publish_observation(
+                            run, entry["observation"], reserved, readback=readback,
+                            stdout=observation_stdout(entries, index),
+                        )
                 if readback and entry.get("readback"):
                     run["output"].mark_readback(entry["block"]["text"])
             except Exception as error:  # noqa: BLE001 - retain later receipts, then rethrow the rendering failure
@@ -466,7 +468,7 @@ class Runtime:
                     f"print({name}.read_details())"
                 )
 
-    def publish_observation(self, run, observation, reserved, *, readback):
+    def publish_observation(self, run, observation, reserved, *, readback, stdout=""):
         gap = observation.get("presentationGap")
         context = {}
         text = gap or self.presenter.text(observation, context=context)
@@ -474,7 +476,7 @@ class Runtime:
         if not gap:
             captured = getattr(observation.get("sourceState") or observation.get("state"), "text", "")
             captured_text = captured if isinstance(captured, str) else ""
-            selected = script_selected_view(run.get("scriptStdout", ""), text, captured_text)
+            selected = script_selected_view(stdout, text, captured_text)
             if selected is not None:
                 # The model sees the printed lines. Do not acknowledge a tree
                 # baseline it did not receive, or the next reply becomes a diff.
@@ -644,7 +646,9 @@ class Runtime:
             return False
         if entry["kind"] == "read":
             run["output"].pin_read(index)
-            entry.update(kind="block", merge=True, stdout=True)
+            entry.update(
+                kind="block", merge=True, stdout=True, observationSerial=run.get("observationSerial", 0),
+            )
             self.send({"pinRead": index, "executionId": run["id"]})
         return True
 
@@ -792,6 +796,9 @@ class Runtime:
                 imageScope=cached[4] if ready is not None else None,
             )
         run["presentations"][id(observation["state"])] = presented
+        if "deliverySerial" not in presented:
+            run["observationSerial"] = run.get("observationSerial", 0) + 1
+            presented["deliverySerial"] = run["observationSerial"]
         run["observations"].observe(presented)
         run["observationLogs"].append(observation)
         data = dict(kind="observation_captured", scope=observation["scope"], view=observation["view"])

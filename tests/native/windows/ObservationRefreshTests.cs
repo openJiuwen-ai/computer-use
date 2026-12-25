@@ -48,6 +48,10 @@ namespace ComputerUse.Windows
             if (next.First != null || next.UseSnapshot || probes != 4 || batches != 3)
                 throw new Exception("Do not batch a live leaf.");
             current = new object();
+            if (NativeReadChildRoutes.UsePrefetchedChildren(new object[0]) ||
+                NativeReadChildRoutes.UsePrefetchedChildren<object>(null) ||
+                !NativeReadChildRoutes.UsePrefetchedChildren(new[] { current }))
+                throw new Exception("An empty subtree child list must fall back to the live child route.");
             children = new[] { current };
             next = NativeReadChildRoutes.Inspect(first, batch, failed, failed);
             if (!next.UseSnapshot || next.Cached[0] != current || probes != 5 || batches != 4)

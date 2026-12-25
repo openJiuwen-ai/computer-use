@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = (
     ROOT / "os_adapter/windows/Sources/Read/NativeReadPrefetch.cs",
     ROOT / "os_adapter/windows/Sources/Read/NativeReadParentBoundary.cs",
+    ROOT / "os_adapter/windows/Sources/Read/NativeReadChildRoute.cs",
 )
 
 
@@ -36,6 +37,10 @@ static class Program
         if (ComputerUse.Windows.NativeReadPrefetch.Retry(365, 1200) ||
             ComputerUse.Windows.NativeReadPrefetch.Retry(1800, 2000))
             throw new Exception("A slow or late prefetch failure must keep the per-node collection path.");
+        if (ComputerUse.Windows.NativeReadChildRoutes.UsePrefetchedChildren(new object[0]) ||
+            ComputerUse.Windows.NativeReadChildRoutes.UsePrefetchedChildren<object>(null) ||
+            !ComputerUse.Windows.NativeReadChildRoutes.UsePrefetchedChildren(new object[] { "child" }))
+            throw new Exception("An empty subtree child list must fall back to the live child route.");
         return 0;
     }
 }
@@ -47,3 +52,7 @@ static class Program
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+    cache = (ROOT / "os_adapter/windows/Sources/Read/NativeReadCache.cs").read_text(encoding="utf-8")
+    start = cache.index("bool TryPrefetchedChildren")
+    body = cache[start : cache.index("IEnumerable<UiaElement> CachedChildren")]
+    assert "UsePrefetchedChildren(cached)" in body
