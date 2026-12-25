@@ -32,9 +32,11 @@ from openjiuwen.core.runner.runner import Runner
 from .activity import DesktopPause, build_idle_probe
 from .compact import compact_blocks
 from .config import AgentConfig
-from .connection import McpConnection, interruption, turn_updates
+from .connection import McpConnection
+from .diagnosis import terminal_diagnostic
+from .dispatch import ToolDispatch, not_dispatched
 from .history import observation_marks, observed_text
-from .outcome import annotate_result, has_input_receipt, unconfirmed_input, user_stopped
+from .outcome import annotate_result, execution_facts, script_not_dispatched, unconfirmed_input, user_stopped
 from .prompt import BROWSER_INSTRUCTIONS, system_prompt
 from .recovery import WindowRecovery
 from .routing import (
@@ -68,18 +70,18 @@ def _meta_receipts(raw):
 
 def _script_delivery(raw, receipts):
     """Classify worker dispatch and uncertainty of the current script's effects."""
-    metadata = (raw.get("_meta") or {}).get("computer-use") or {}
-    progress = metadata.get("progress") or {}
-    completion = progress.get("completion")
-    if completion == "not_started" or metadata.get("scriptDispatched") is False:
+    facts = execution_facts({"mcp_result": raw})
+    completion = facts.progress.get("completion")
+    if facts.not_sent:
         return False, False
     failed = raw.get("isError")
-    if failed and not (completion in ("finished", "unknown") or receipts or metadata.get("failure")):
+    if failed and not (completion in ("finished", "unknown") or receipts or facts.failure):
         return None, True
-    uncertain = (
-        completion == "unknown" or progress.get("stopReason") == "user_stopped"
-        or bool(failed and (unconfirmed_input(raw) or has_input_receipt(progress, metadata)))
-    )
+    # A successful route can supply independent verification after a native
+    # post. A failed script cannot use that path to dismiss an earlier write.
+    uncertain = completion == "unknown" or facts.progress.get("stopReason") == "user_stopped"
+    if failed:
+        uncertain |= facts.uncertain or facts.has_input or unconfirmed_input(raw)
     return True, uncertain
 
 
@@ -160,16 +162,6 @@ def _route_observation(meta, blocks, captures, worker):
             # cannot establish a match spanning prints or unrelated frames.
             searchable.append((None, text))
     return ObservationOutput(tuple(displayed), tuple(searchable), incomplete, tuple(aliases)), deferred
-
-
-def _route_terminal(meta, blocks):
-    """Only the producer identifies the diagnostic inside the printed text."""
-    diagnostic = meta.get("terminalDiagnostic")
-    if diagnostic:
-        return diagnostic
-    chars = meta.get("terminalSuffixChars")
-    tail = blocks[-1].get("text", "") if blocks else ""
-    return tail[-chars:] if is_exact_type(chars, int) and 0 < chars <= len(tail) else ""
 
 
 def _route_diagnostic(meta, terminal):
@@ -463,7 +455,11 @@ class ComputerUseToolkit:
         if self.config.browser:
             return BROWSER_INSTRUCTIONS
         has_routes = bool(self.routing.registry.all()) if self.routing is not None else False
-        prompt = system_prompt(routing=self.routing is not None, has_registered_routes=has_routes)
+        prompt = system_prompt(
+            routing=self.routing is not None,
+            has_registered_routes=has_routes,
+            allow_global_input=self.config.allow_global_input,
+        )
         if self.config.allow_global_input:
             if sys.platform == "win32":
                 prompt += (
@@ -531,24 +527,19 @@ class ComputerUseToolkit:
                     self.emit("desktop_check_failed", {"error": detail[-1000:] or "Application catalogue unavailable."})
             self._desktop_checked = True
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, before_dispatch=None):
         if self.config.browser and name != BROWSER_TOOL:
             raise ValueError("Only browser_action is available in browser mode.")
-        # A route can bypass MCP entirely. Check the originating turn before entering any dispatch path.
-        stopped = interruption.get()
-        if stopped is not None and stopped.is_set():
-            raise asyncio.CancelledError
-        if turn_updates.get():
-            message = "用户已补充要求，本次调用未派发。请结合已有结果和新要求继续。"
-            return ToolOutput(success=False, data={"content": message, "script_dispatched": False}, error=message)
-        return await self._tracked_call(self._call, name, inputs)
+        return await self._tracked_call(self._call, name, inputs, before_dispatch=before_dispatch)
 
-    async def _tracked_call(self, execute, name, inputs):
+    async def _tracked_call(self, execute, name, inputs, *, before_dispatch=None):
         if self.realtime is not None:
-            return await self.realtime.call(execute, name, inputs)
-        return await execute(name, inputs)
+            dispatch = self.realtime.dispatch(before_dispatch)
+        else:
+            dispatch = ToolDispatch(before_dispatch)
+        return await dispatch.run(execute, name, inputs)
 
-    async def _call(self, name, inputs, *, before_dispatch=None):
+    async def _call(self, name, inputs, *, dispatch=None):
         code = inputs.get("code") if isinstance(inputs, dict) else None
         watch = name == "computer_use" and isinstance(code, str)
         if not watch:
@@ -557,13 +548,13 @@ class ComputerUseToolkit:
             message = self.recovery.before(code)
             if message:
                 self.emit("desktop_recovery", {"reason": "repeated_cycle"})
-                return ToolOutput(success=False, data={"content": message}, error=message)
+                return not_dispatched(message)
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
-            if before_dispatch is not None and not before_dispatch():
+            if dispatch is not None and not dispatch():
                 error = "Realtime request superseded. Route not dispatched."
                 self.emit("tool_result", {"name": name, "result": {"success": False, "error": error}})
-                return ToolOutput(success=False, data={"content": error}, error=error)
+                return not_dispatched(error)
             output = await self.route_task(inputs)
             self.emit(
                 "tool_result",
@@ -578,16 +569,16 @@ class ComputerUseToolkit:
                 },
             )
             return output
-        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use", before_dispatch=before_dispatch)
+        output = await self._call_mcp(name, inputs, sample_gui=name == "computer_use", dispatch=dispatch)
         if watch and isinstance(output.data, dict):
-            advisory = self.recovery.observe(code, output.data.get("execution_progress"))
+            advisory = self.recovery.observe(code, execution_facts(output.data))
             if advisory:
                 reason, guidance = advisory
                 self.emit("desktop_recovery", {"reason": reason})
                 output.data["content"] += "\n\n" + guidance
         return output
 
-    async def _call_mcp(self, name, inputs, *, sample_gui, before_dispatch=None):
+    async def _call_mcp(self, name, inputs, *, sample_gui, dispatch=None):
         # Never send user-entered values, page contents or window images to observers in browser mode.
         arguments = {"kind": inputs.get("kind")} if self.config.browser else inputs
         self.emit("tool_call", {"name": name, "arguments": arguments})
@@ -604,19 +595,21 @@ class ComputerUseToolkit:
             if advisory is not None:
                 result = {"isError": True, "content": [{"type": "text", "text": advisory}]}
                 self.emit("tool_result", {"name": name, "result": result})
-                return ToolOutput(success=False, data={"content": advisory, "script_dispatched": False}, error=advisory)
+                return not_dispatched(advisory)
         started = time.monotonic()
         try:
-            options = {"before_dispatch": before_dispatch} if before_dispatch else {}
+            options = {"before_dispatch": dispatch} if dispatch is not None else {}
             result = await self.connection.call(name, inputs, **options)
         except asyncio.CancelledError:
-            self.emit("tool_cancelled", {"name": name, "effect": "possible"})
-            self._record_gui_sample(sample_gui, inputs, started, None)
+            effect = "none" if dispatch is not None and not dispatch.sent else "possible"
+            self.emit("tool_cancelled", {"name": name, "effect": effect})
+            self._record_gui_sample(sample_gui and effect == "possible", inputs, started, None)
             raise
         except Exception as error:
             logger.exception("Computer Use tool transport failed")
-            self.emit("tool_error", {"name": name, "error": str(error), "effect": "possible"})
-            self._record_gui_sample(sample_gui, inputs, started, None)
+            effect = "none" if dispatch is not None and not dispatch.sent else "possible"
+            self.emit("tool_error", {"name": name, "error": str(error), "effect": effect})
+            self._record_gui_sample(sample_gui and effect == "possible", inputs, started, None)
             raise
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -667,6 +660,8 @@ class ComputerUseToolkit:
                 data["content"] = body + text[len(original):]
                 data["display_blocks"] = display
         progress = tool_metadata.get("progress") if isinstance(tool_metadata, dict) else None
+        if isinstance(tool_metadata, dict) and script_not_dispatched(tool_metadata, progress or {}):
+            data["script_dispatched"] = False
         if isinstance(progress, dict) and _integer(progress.get("executionId")):
             data["execution_progress"] = progress
             if pause is not None:
@@ -766,7 +761,7 @@ class ComputerUseToolkit:
                 block["text"] for index, block in enumerate(blocks) if block["type"] == "text" and index not in deferred
             )
         capture = ("\n\n" if output.success else "\n").join(note for _, note in captures)
-        terminal = _route_terminal(meta, blocks) if not output.success else ""
+        terminal = terminal_diagnostic(meta, blocks) if not output.success else ""
         if captures:
             # Move the marked suffix of the actual worker text. Image and
             # recovery notes are outside that text, as is a separate error.

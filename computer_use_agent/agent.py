@@ -36,6 +36,7 @@ class ComputerUseAgent(DeepAgent):
         card: AgentCard | None = None,
         rails=None,
         realtime: Session | None = None,
+        provider_managed_history: bool = False,
         include_desktop_tools: bool = True,
         on_event=None,
         tool_adapter=None,
@@ -58,18 +59,23 @@ class ComputerUseAgent(DeepAgent):
         if realtime is not None:
             self.toolkit.realtime = RealtimeAdapter(realtime, self.toolkit.emit)
             rails = [*(rails or []), self.toolkit.realtime]
-        context = ContextProcessorRail(
-            preset=True,
-            processors=[
-                (
-                    "DialogueCompressor",
-                    DialogueCompressorConfig(
-                        model=model.model_config,
-                        model_client=model.model_client_config,
-                    ),
-                )
-            ],
-        )
+        # Keep tool-pair repair and task-state hooks. Preset compressors would
+        # consume the next decision on a provider-owned realtime connection.
+        if provider_managed_history:
+            context = ContextProcessorRail(preset=False)
+        else:
+            context = ContextProcessorRail(
+                preset=True,
+                processors=[
+                    (
+                        "DialogueCompressor",
+                        DialogueCompressorConfig(
+                            model=model.model_config,
+                            model_client=model.model_client_config,
+                        ),
+                    )
+                ],
+            )
         desktop_tools = self.toolkit.tools if include_desktop_tools else []
         if tool_adapter is not None:
             desktop_tools = [tool_adapter(tool) for tool in desktop_tools]

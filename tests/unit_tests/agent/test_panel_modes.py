@@ -153,3 +153,49 @@ def test_switch_to_external_mcp_reports_server_input_policy():
     active = SimpleNamespace(agent=SimpleNamespace(toolkit=SimpleNamespace(config=config)))
     hint = live._scope_hint(active, "normal", False)
     assert "MCP" in hint and "禁止全局" not in hint
+
+
+def test_new_session_replaces_ordinary_agent_and_conversation_only_after_ack(monkeypatch):
+    requests, events, closed = [], [], []
+
+    class Agent:
+        def __init__(self):
+            self.toolkit = SimpleNamespace(on_event=None)
+
+        async def stream(self, message):
+            requests.append((self, message))
+            yield SimpleNamespace(type="answer", payload={"content": "完成"})
+
+    @asynccontextmanager
+    async def create(*args, **kwargs):
+        agent = Agent()
+        try:
+            yield agent
+        finally:
+            closed.append(agent)
+
+    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr(live, "build", lambda *_args, **_kwargs: (object(), object()))
+
+    async def wait_for_answer(count):
+        async with asyncio.timeout(2):
+            while sum(e.get("text") == "完成" for e in events) < count:
+                await asyncio.sleep(0)
+
+    async def commands():
+        yield frame(type="text", text="第一项")
+        yield frame(action="new_session", request="busy")
+        assert events[-1]["request"] == "busy" and events[-1]["text"] and "generation" not in events[-1]
+        await wait_for_answer(1)
+        yield frame(action="new_session", request="fresh")
+        assert events[-1]["type"] == "session" and events[-1]["request"] == "fresh"
+        token = events[-1]["generation"]
+        assert closed == [requests[0][0]]
+        yield frame(type="text", text="过期指令")
+        yield frame(type="text", text="第二项", generation=token)
+        await wait_for_answer(2)
+
+    asyncio.run(live.serve(commands(), lambda b: events.append(json.loads(b)), normal=lambda s: live._ordinary({}, s)))
+    assert [item["query"] for _, item in requests] == ["第一项", "第二项"]
+    assert len({item["conversation_id"] for _, item in requests}) == 2
+    assert len(set(closed)) == 2

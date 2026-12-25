@@ -72,7 +72,7 @@ struct PermissionStrip: View {
             permissions.openGuide()
         } label: {
             HStack(spacing: 4) {
-                Text("打开授权引导")
+                Text(permissions.desktop?.parentDriver == true ? "打开系统设置" : "打开授权引导")
                 Image(systemName: "arrow.up.right")
             }.font(.system(size: 11, weight: .semibold)).foregroundStyle(.orange)
         }.fixedSize().disabled(permissions.checking)
@@ -86,6 +86,10 @@ struct PermissionStrip: View {
                 if permissions.needsGuide { guideButton }
             }
             if let desktop = permissions.desktop {
+                if desktop.parentDriver {
+                    Text("开发模式使用启动悬浮窗的终端或开发工具的权限。请在系统设置中为它授权。")
+                        .fixedSize(horizontal: false, vertical: true).font(.caption)
+                }
                 entry("辅助功能", granted: desktop.accessibility)
                 entry("屏幕录制", granted: desktop.screenCapture)
                 entry("键鼠输入", granted: desktop.input)

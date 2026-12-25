@@ -11,7 +11,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from computer_use_agent.realtime.vision import FrameSampler, WindowSource, encode_jpeg
 
@@ -43,6 +43,33 @@ def test_transparent_pixels_do_not_expose_hidden_colors():
         assert image.getpixel((16, 16)) == (255, 255, 255)
 
 
+def test_colored_one_pixel_strokes_keep_their_color():
+    source = Image.new("RGB", (320, 160), "white")
+    draw = ImageDraw.Draw(source)
+    draw.line((10, 8, 10, 100), "blue")
+    draw.line((20, 8, 20, 100), "red")
+    out = io.BytesIO()
+    source.save(out, "PNG")
+    with Image.open(io.BytesIO(encode_jpeg(out.getvalue()))) as image:
+        assert image.getpixel((10, 50))[2] > 220
+        assert image.getpixel((20, 50))[0] > 220
+
+
+def test_dense_grid_preserves_small_controls_at_full_resolution_within_wire_budget():
+    source = Image.new("RGB", (1920, 1080), "white")
+    draw = ImageDraw.Draw(source)
+    for y in range(8, 1060, 20):
+        for x in range(8, 1810, 160):
+            draw.rectangle((x, y, x + 10, y + 10), outline="#0879ce")
+            draw.line((x + 20, y + 6, x + 100, y + 6), fill="#222222")
+    out = io.BytesIO()
+    source.save(out, "PNG")
+    encoded = encode_jpeg(out.getvalue())
+    assert len(base64.b64encode(encoded)) <= 256 * 1024
+    with Image.open(io.BytesIO(encoded)) as image:
+        assert image.size == source.size
+
+
 def test_noisy_image_fits_the_base64_wire_budget():
     out = io.BytesIO()
     Image.effect_noise((1920, 1080), 120).save(out, "PNG")
@@ -51,6 +78,13 @@ def test_noisy_image_fits_the_base64_wire_budget():
     with Image.open(io.BytesIO(encoded)) as image:
         image.load()
         assert image.width / image.height == pytest.approx(16 / 9, abs=0.005)
+
+
+def test_noisy_rgb_image_can_exceed_jpeg_optimizer_buffer():
+    source = Image.merge("RGB", tuple(Image.effect_noise((640, 480), 120) for _ in range(3)))
+    out = io.BytesIO()
+    source.save(out, "PNG")
+    assert len(base64.b64encode(encode_jpeg(out.getvalue()))) <= 256 * 1024
 
 
 def window(app_id=0, ref=0, title="Report"):
@@ -103,6 +137,16 @@ def test_frame_uses_exact_window_and_preserves_input_and_wire_dimensions():
     asyncio.run(scenario())
 
 
+def test_frame_retains_only_its_own_immutable_local_source_for_detail_views():
+    desktop = Desktop()
+    original = bytes(desktop.image)
+    frame = asyncio.run(WindowSource(desktop, "Editor", "Report").capture())
+    desktop.image[:] = png(color="blue")
+    assert frame.source == original
+    assert "source=" not in repr(frame)
+    assert frame.same_image(replace(frame, source=None))
+
+
 @pytest.mark.parametrize("choices", [(), (window(title="Report 2"),), (window(), window(ref=2))])
 def test_missing_or_ambiguous_title_never_captures(choices):
     desktop = Desktop()
@@ -112,7 +156,37 @@ def test_missing_or_ambiguous_title_never_captures(choices):
     assert not desktop.captures
 
 
-@pytest.mark.parametrize("replacement", [window(app_id=1), window(ref=1), window(title="Other")])
+@pytest.mark.parametrize("title", ["Search results", None, "Report"])
+def test_navigation_keeps_original_window_when_another_takes_its_title(title):
+    async def scenario():
+        desktop = Desktop()
+        source = WindowSource(desktop, "Editor", "Report")
+        first = await source.capture()
+        desktop.windows = (window(ref=4), window(title=title))
+        desktop.image = png(color="blue")
+        await source.check_target(first)
+        latest = await source.capture()
+        assert latest.binding == first.binding and latest.jpeg != first.jpeg
+        assert desktop.captures == [0, 0, 0]
+
+    asyncio.run(scenario())
+
+
+def test_title_can_change_while_the_first_frame_is_captured():
+    desktop = Desktop()
+    read = desktop.read
+
+    def navigate(**kwargs):
+        pixels = read(**kwargs)
+        desktop.windows = (window(title="Details"),)
+        return pixels
+
+    desktop.read = navigate
+    frame = asyncio.run(WindowSource(desktop, "Editor", "Report").capture())
+    assert frame.binding == (0, 0)
+
+
+@pytest.mark.parametrize("replacement", [window(app_id=1), window(ref=1), window(ref=1, title="Other")])
 def test_cannot_rebind_a_window_during_capture_or_action(replacement):
     async def scenario():
         desktop = Desktop()
@@ -128,6 +202,31 @@ def test_cannot_rebind_a_window_during_capture_or_action(replacement):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("returning_ref", [0, 9])
+def test_pinned_window_rechecks_empty_catalogue_without_rebinding(returning_ref):
+    desktop = Desktop()
+    source = WindowSource(desktop, "Editor", "Report")
+    original = desktop.list_windows
+    listings = iter([(window(),), (), (window(ref=returning_ref),), (window(ref=returning_ref),)])
+
+    def catalogue(**kwargs):
+        desktop.windows = next(listings)
+        return original(**kwargs)
+
+    async def scenario():
+        desktop.list_windows = catalogue
+        await source.pin()
+        if returning_ref == 0:
+            assert (await source.capture()).binding == (0, 0)
+            assert desktop.captures == [0]
+        else:
+            with pytest.raises(RuntimeError, match="replaced"):
+                await source.capture()
+            assert not desktop.captures
+
+    asyncio.run(scenario())
+
+
 def test_window_replaced_while_reading_never_returns_an_image():
     desktop = Desktop()
     read = desktop.read
@@ -138,8 +237,13 @@ def test_window_replaced_while_reading_never_returns_an_image():
         return pixels
 
     desktop.read = replace_window
+    source = WindowSource(desktop, "Editor", "Report")
     with pytest.raises(RuntimeError, match="during capture"):
-        asyncio.run(WindowSource(desktop, "Editor", "Report").capture())
+        asyncio.run(source.capture())
+    # A retry must never silently capture the replacement, even if it has the original title.
+    with pytest.raises(RuntimeError):
+        asyncio.run(source.capture())
+    assert desktop.captures == [0]
 
 
 def test_missing_pixels_and_incomplete_discovery_never_fall_back_to_desktop():
@@ -261,5 +365,41 @@ def test_final_sample_ignores_interval_but_still_omits_duplicate_pixels(monkeypa
         assert await sampler.sample() is None
         assert (await sampler.sample(final=True)).jpeg != first.jpeg
         assert await sampler.sample(force=True) is not None
+
+    asyncio.run(scenario())
+
+
+def test_sampler_does_not_start_a_second_native_stream(monkeypatch):
+    from computer_use.client.watch import _live_observation_enabled
+
+    monkeypatch.delenv("COMPUTER_USE_LIVE_OBSERVATION", raising=False)
+    desktop = Desktop()
+    read = desktop.read
+
+    def read_pixels(**options):
+        assert not _live_observation_enabled()
+        return read(**options)
+
+    desktop.read = read_pixels
+    source = WindowSource(desktop, "Editor", "Report")
+    assert _live_observation_enabled()
+    asyncio.run(source.capture())
+    assert _live_observation_enabled()
+
+
+def test_hidden_window_reports_empty_catalogue_then_recovers_on_same_binding():
+    from computer_use_agent.realtime.diagnostics import capture_failure
+
+    async def scenario():
+        desktop = Desktop()
+        source = WindowSource(desktop, "Editor", "Report")
+        await source.pin()
+        desktop.windows = ()
+        with pytest.raises(RuntimeError) as error:
+            await source.capture()
+        assert capture_failure(source.stage, error.value) == ("catalogue", "RuntimeError", "no_visible_windows")
+        desktop.windows = (window(),)
+        assert (await source.capture()).binding == (0, 0)
+        assert desktop.captures == [0]
 
     asyncio.run(scenario())

@@ -63,11 +63,18 @@ struct PanelView: View {
 
     private var phaseLabel: String {
         if state.switching != nil { return "正在" + state.switchTitle }
+        if state.sessionReady && !state.busy && state.question.isEmpty { return "新会话已就绪" }
         if let left = state.remaining {
             if state.hearingFollowup { return "正在听追问" }
             return left > 0 ? "可继续提问 · \(left) 秒" : "正在处理语音"
         }
-        if state.realtime && state.phase == .listening { return "正在听 · 上传中" }
+        if state.realtime && state.phase != .stopping {
+            let listening = state.phase == .listening || state.hearingFollowup || state.monitor == .armed
+            if state.toolRunning && listening { return "操作中 · 正在听" }
+            if state.phase == .listening {
+                return "正在听 · " + (state.realtimeActivity?.rawValue ?? "上传中")
+            }
+        }
         if state.hearingFollowup { return "正在听 · 任务继续" }
         if state.monitor == .armed { return state.phase.rawValue + " · 正在听" }
         if state.monitor == .opening { return "正在打开麦克风" }
@@ -76,8 +83,8 @@ struct PanelView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
+        HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if let logo {
                     Image(nsImage: logo).resizable().interpolation(.high).scaledToFill().frame(width: 42, height: 42)
                         .frame(width: 38, height: 38).clipShape(RoundedRectangle(cornerRadius: 9)).overlay {
@@ -95,6 +102,13 @@ struct PanelView: View {
                 Spacer(minLength: 0)
             }.overlay(DragArea())
             modeMenu
+            Button(action: state.newSession) {
+                Text("新会话").font(.system(size: 12, weight: .medium)).foregroundStyle(
+                    state.canNewSession ? accent : muted
+                ).padding(.horizontal, 7).frame(height: 28).background(.white.opacity(0.07), in: Capsule())
+                    .contentShape(Rectangle())
+            }.fixedSize().disabled(!state.canNewSession).keyboardShortcut("n", modifiers: .command).help(
+                state.canNewSession ? "清除对话上下文，保留草稿和当前设置（⌘N）" : "请先结束任务、录音或窗口读取")
             if state.realtime {
                 Button {
                     state.settings.toggle()
@@ -102,7 +116,6 @@ struct PanelView: View {
                     icon("gearshape")
                 }.help("实时模式设置").popover(isPresented: $state.settings) { preferences }
             }
-            if state.canManageResult && !state.question.isEmpty { resultMenu }
             Button(action: close) { icon("xmark") }.help("关闭悬浮窗并停止任务").accessibilityLabel("关闭悬浮窗并停止任务")
         }
     }
@@ -131,9 +144,7 @@ struct PanelView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(verbatim: current.label).lineLimit(1).truncationMode(.middle)
                         Text(mode).font(.system(size: 10)).foregroundStyle(muted)
-                    }.frame(
-                        minWidth: 64, maxWidth: state.canManageResult && !state.question.isEmpty ? 94 : 120,
-                        alignment: .leading)
+                    }.frame(minWidth: 64, maxWidth: state.realtime ? 94 : 120, alignment: .leading)
                 } else {
                     Text(mode)
                 }
@@ -168,8 +179,11 @@ struct PanelView: View {
     private var result: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(state.summary.isEmpty ? state.question : state.summary).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(muted).lineLimit(1).truncationMode(.tail).frame(
-                    maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(muted).lineLimit(1).truncationMode(.tail).padding(
+                    .trailing, state.canManageResult ? 30 : 0
+                ).frame(maxWidth: .infinity, alignment: .leading).overlay(alignment: .trailing) {
+                    if state.canManageResult { resultMenu }
+                }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -303,7 +317,8 @@ struct PanelView: View {
             if state.realtime {
                 Label(mediaHint, systemImage: "waveform").foregroundStyle(state.monitor == .armed ? accent : muted)
                 Spacer()
-                Text(state.target == nil ? "未共享画面" : "共享 " + (state.target?.app ?? "")).lineLimit(1)
+                Text(verbatim: state.windowHint).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(state.target != nil || state.followsWindow ? accent : muted)
             } else if state.dictating {
                 Label(state.automatic ? "本机听写 · 自动追加文字" : "本机转写普通话", systemImage: "waveform").foregroundStyle(accent)
                 Spacer()
@@ -320,6 +335,9 @@ struct PanelView: View {
     private var mediaHint: String {
         if !state.configured { return "请在设置中查看实时模式配置" }
         if state.phase == .awaitingSpeech { return "本机检测中 · 尚未上传音频" }
+        if state.canActEarly && state.execute {
+            return state.busy ? "边听边做 · Esc 停止任务" : "说完前即可执行已明确的操作"
+        }
         if state.phase == .listening { return state.automatic ? "原始语音上传中 · 停顿 1.2 秒自动提交" : "原始语音上传中 · 点 ↑ 提交本句" }
         if state.monitor == .armed { return "自动追加语音 · Esc 停止任务" }
         if state.hearingFollowup { return "正在听补充 · 原任务继续" }
@@ -345,8 +363,9 @@ struct PanelView: View {
                 state.list()
                 state.picker = true
             } label: {
-                chip("macwindow", state.target?.title ?? "共享窗口", selected: state.target != nil)
-            }.help(state.target.map { $0.app + " · " + $0.title } ?? "只共享一个选定窗口").disabled(state.busy).popover(
+                chip("macwindow", state.target?.title ?? (state.followsWindow ? "自动跟随" : "共享窗口"),
+                     selected: state.target != nil || state.followsWindow)
+            }.help(state.target.map { $0.app + " · " + $0.title } ?? "选择自动跟随、固定窗口或关闭画面上传").disabled(state.busy).popover(
                 isPresented: $state.picker
             ) { windowPicker }
             Spacer(minLength: 1)
@@ -409,7 +428,7 @@ struct PanelView: View {
             Text("语音和桌面操作").font(.headline)
             Toggle("停顿后自动发送本句", isOn: $state.automatic)
             Toggle("允许全局键鼠输入", isOn: $state.globalInput).disabled(!state.execute)
-            Text("全局输入作用于当前焦点。共享窗口只限制采样范围。")
+            Text("全局输入作用于当前焦点。自动跟随会先发送任务开始时的前台窗口画面，再跟随桌面工具定位到的窗口。可在画面菜单中关闭上传。")
             Divider()
             Text(
                 "开麦后持续监听，任务结束后再听 5 秒。检测到讲话后，原始语音（含最近最多 3 秒的缓存）会发给当前实时模型。后续语句会自动追加，包括旁人讲话。文字、所选画面和工具结果也会发给该模型，可能额外计费。立即停止请按 Esc 或点击停止。"
@@ -430,10 +449,19 @@ struct PanelView: View {
                 }
                 Text(state.catalogApp.isEmpty ? "选择应用" : state.catalogApp).font(.headline).lineLimit(1)
                 Spacer()
-                Button("取消共享") {
+                Button("关闭画面") {
                     state.target = nil
+                    state.autoWindow = false
                     state.picker = false
                 }
+            }
+            if state.execute && !state.restricted {
+                Button("自动跟随") {
+                    state.target = nil
+                    state.autoWindow = true
+                    state.picker = false
+                }
+                Text("先上传前台窗口，随后跟随操作目标。下方可固定共享一个窗口。").font(.caption)
             }
             Divider()
             if state.loading {

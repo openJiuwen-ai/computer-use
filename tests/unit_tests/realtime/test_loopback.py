@@ -7,10 +7,11 @@ import json
 
 from websockets.asyncio import client, server
 
-from computer_use_agent.realtime import DashScopeRealtime, run_response
+from computer_use_agent.realtime import DashScopeRealtime
+from computer_use_agent.realtime.session import read_response
 
 
-def test_loopback_manual_response(monkeypatch):
+def test_loopback_text_delta(monkeypatch):
     connect = client.connect
     events = []
 
@@ -46,9 +47,9 @@ def test_loopback_manual_response(monkeypatch):
             monkeypatch.setattr(client, "connect", local)
             async with DashScopeRealtime(workspace_id="fixture", api_key="test-key", timeout=2) as session:
                 await session.push_audio(bytes(3200))
-                await session.commit()
+                await session.decide()
                 output = []
-                await run_response(session, on_text=output.append)
+                await read_response(session, output.append, None, set())
                 assert output == ["received"]
 
     asyncio.run(run())
@@ -88,11 +89,14 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
         await send("session.created")
         config = await receive("session.update")
         tools = {spec["function"]["name"] for spec in config["session"]["tools"]}
+        assert tools == {"computer_use", "computer_use_reset", "finish_task", "update_intent"}
         await send("session.updated")
         assert (await receive("input_audio_buffer.append"))["audio"] == pcm
+        complete = (await receive("session.update"))["session"]
+        assert {spec["function"]["name"] for spec in complete["tools"]} == tools - {"update_intent"}
+        await send("session.updated")
         await receive("input_audio_buffer.commit")
         await send("input_audio_buffer.committed")
-        assert tools == {"computer_use", "computer_use_reset", "finish_task"}
         await respond("computer_use", "first", {"code": "print(21 * 2)"})
         item = (await receive("conversation.item.create"))["item"]
         assert item["call_id"] == "first"
@@ -105,6 +109,9 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
         await receive("input_audio_buffer.commit")
         await send("input_audio_buffer.committed")
         await respond("finish_task", "answer", {"status": "answered", "message": "The calculation was 42."})
+        item = (await receive("conversation.item.create"))["item"]
+        assert item["call_id"] == "answer"
+        completed.append(json.loads(item["output"]))
         await peer.wait_closed()
 
     async def run():
@@ -139,7 +146,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
             send("start", kind="voice", execute=True, continuous=True)
             await asyncio.wait_for(live.serve(reader, receive), 30)
             assert [e["text"] for e in events if e["type"] == "result"] == ["Which window?", "The calculation was 42."]
-            assert completed == [{"success": True, "status": "needs_input"}]
+            assert completed == [{"success": True, "status": "needs_input"}, {"success": True, "status": "answered"}]
             assert events[-1].get("outcome") == "answered", events
             assert events[-1]["text"] == "The calculation was 42."
             assert events[-1]["calls"] == 1 and len(receipts) == 1
@@ -167,8 +174,11 @@ def test_panel_followup_keeps_observation_session(monkeypatch):
         async def send(kind, **fields):
             await peer.send(json.dumps({"type": kind, **fields}))
 
-        async def turn():
+        async def turn(*, first=False):
             audio = (await receive("input_audio_buffer.append"))["audio"]
+            if first:
+                assert "tools" not in (await receive("session.update"))["session"]
+                await send("session.updated")
             await receive("input_audio_buffer.commit")
             await send("input_audio_buffer.committed")
             await receive("response.create")
@@ -177,7 +187,7 @@ def test_panel_followup_keeps_observation_session(monkeypatch):
         await send("session.created")
         config = (await receive("session.update"))["session"]
         await send("session.updated")
-        sessions.append(await turn())
+        sessions.append(await turn(first=True))
         assert "tools" not in config
         speaking.set()
         await approved.wait()

@@ -56,6 +56,7 @@ import Speech
         checkEarlySpeech()
         checkModeSwitching()
         checkModelSwitching()
+        checkNewSession()
         await checkSpeechPermission()
         checkListeningDuringExecution()
         checkContinuousVoice()
@@ -313,6 +314,34 @@ import Speech
         precondition(!panel.dictating && events.last?["action"] == "end_listening")
     }
 
+    @MainActor private static func checkNewSession() {
+        var events = [[String: String]]()
+        let panel = PanelState(dictation: StubDictation()) { events.append($0) }
+        panel.editDraft("旧任务")
+        panel.submit()
+        panel.newSession()
+        precondition(events.count == 1)
+        panel.receive(["type": "status", "id": "9", "busy": false, "text": "已完成"])
+        panel.editDraft("未发送")
+        panel.newSession()
+        panel.newSession()
+        panel.submit()
+        precondition(events.count == 2 && events.last?["action"] == "new_session")
+        precondition(!panel.canStart && !panel.canSwitch && panel.reply == "已完成")
+        panel.receive(["type": "session", "request": "stale", "generation": "stale"])
+        precondition(!panel.canStart)
+        panel.receive(["type": "session", "request": events.last!["request"]!, "text": "暂不可用"])
+        precondition(panel.canStart && panel.notice == "暂不可用" && panel.reply == "已完成")
+        panel.newSession()
+        panel.receive(["type": "session", "request": events.last!["request"]!, "generation": "B"])
+        panel.receive(["type": "status", "id": "10", "busy": true, "text": "过期"])
+        precondition(panel.canStart && panel.draft == "未发送" && panel.question.isEmpty && panel.notice.isEmpty)
+        panel.submit()
+        precondition(events.last?["generation"] == "B" && events.last?["text"] == "未发送")
+        panel.receive(["type": "status", "generation": "B", "id": "1", "busy": false, "text": "新结果"])
+        precondition(panel.reply == "新结果" && !panel.busy)
+    }
+
     @MainActor private static func checkModelSwitching() {
         let microphone = Microphone { _ in fatalError("Switching models must not request microphone access") }
         var events = [[String: Any]]()
@@ -357,10 +386,9 @@ import Speech
         precondition(panel.draft == "草稿一" && !panel.automatic)
         panel.switchModel("c")
         confirm("c", "realtime", "C")
-        precondition(panel.draft.isEmpty && panel.automatic)
+        precondition(panel.draft.isEmpty && panel.automatic && panel.execute && !panel.globalInput)
 
         panel.editDraft("实时草稿")
-        panel.execute = true
         panel.globalInput = true
         panel.target = SharedWindow(app: "Calendar", title: "日历")
         panel.switchModel("d")
@@ -372,7 +400,7 @@ import Speech
         precondition(panel.target != nil && panel.globalInput && panel.execute && panel.draft == "实时草稿")
         panel.switchModel("d")
         confirm("d", "realtime", "D")
-        precondition(panel.draft.isEmpty && !panel.execute && !panel.globalInput && panel.target == nil)
+        precondition(panel.draft.isEmpty && panel.execute && !panel.globalInput && panel.target == nil)
         panel.receive(["type": "config", "generation": "C", "configured": false, "modelId": "c"])
         precondition(panel.canStart && panel.currentModel?.id == "d")
         panel.editDraft("当前任务")
@@ -383,7 +411,7 @@ import Speech
         panel.receive(["type": "done", "generation": "D", "id": task["id"]!, "text": "已完成"])
         panel.switchModel("c")
         confirm("c", "realtime", "C2")
-        precondition(panel.draft == "实时草稿" && !panel.execute && panel.target == nil)
+        precondition(panel.draft == "实时草稿" && panel.execute && panel.target == nil)
         panel.switchModel("b")
         confirm("b", "normal", "B2")
         precondition(panel.draft == "草稿二" && panel.reply.isEmpty)
@@ -410,7 +438,7 @@ import Speech
             "type": "mode", "request": second, "mode": "realtime", "generation": "A", "configured": true,
             "restricted": true, "text": "仅观察", "profile": "服务 A · 模型一"
         ])
-        precondition(panel.realtime && panel.automatic && panel.draft.isEmpty && panel.restricted)
+        precondition(panel.realtime && panel.automatic && panel.draft.isEmpty && panel.restricted && !panel.execute)
         precondition(panel.realtimeProfile == "服务 A · 模型一")
         panel.execute = true
         panel.globalInput = true
