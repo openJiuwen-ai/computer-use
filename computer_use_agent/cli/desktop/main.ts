@@ -4,7 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
-import { nativePort } from "./native";
+import { nativePort, windowsVoicePort } from "./native";
 
 const dev = process.argv.includes("--dev");
 const mac = process.platform === "darwin";
@@ -60,8 +60,13 @@ function launch() {
     else if (!win.isDestroyed()) win.webContents.send("event", frame);
   }
   const nativeIndex = process.argv.indexOf("--native");
+  const voiceIndex = process.argv.indexOf("--voice-host");
   const native =
-    mac && nativeIndex > 0 ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame)) : undefined;
+    mac && nativeIndex > 0
+      ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame))
+      : windows && voiceIndex > 0
+        ? windowsVoicePort(process.argv[voiceIndex + 1], (frame) => bridge.native(frame))
+        : undefined;
   const bridge: Bridge = new Bridge(
     {
       view,

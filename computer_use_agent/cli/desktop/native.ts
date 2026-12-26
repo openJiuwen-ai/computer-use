@@ -81,3 +81,48 @@ export function nativePort(bundle: string, receive: (frame: Frame) => Promise<vo
   }
   return { send, foreground, close };
 }
+
+// Windows has no signed macOS helper. The same Python process that launched the panel owns local dictation.
+export function windowsVoicePort(python: string, receive: (frame: Frame) => Promise<void>) {
+  const child = spawn(python, ["-m", "computer_use_agent.voice.native"], {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  let closed = false;
+  const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+  let sequence = Promise.resolve();
+  lines.on("line", (line) => {
+    try {
+      const msg: Frame = JSON.parse(line);
+      sequence = sequence.then(() => receive(msg)).catch(failed);
+    } catch {
+      failed();
+    }
+  });
+  child.once("error", failed);
+  child.once("exit", failed);
+  function close() {
+    if (closed) return;
+    closed = true;
+    lines.close();
+    child.stdin?.end();
+    child.kill();
+  }
+  function failed() {
+    if (!closed) {
+      close();
+      void receive({ type: "unavailable" });
+    }
+  }
+  function send(frame: Frame) {
+    if (closed || !child.stdin?.writable) {
+      if (frame.action === "listen") void receive({ type: "unavailable" });
+      return;
+    }
+    child.stdin.write(JSON.stringify(frame) + "\n");
+  }
+  async function foreground(): Promise<Frame> {
+    return {};
+  }
+  return { send, foreground, close };
+}

@@ -55,7 +55,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| 三端文字输入，macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
+| 三端文字输入，macOS 与 Windows 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -135,7 +135,7 @@ with Computer() as computer:
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，语音输入目前仅在 macOS 提供。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
+macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，macOS 和 Windows 支持语音输入。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra agent
@@ -162,7 +162,7 @@ uv run --no-sync jiuwen-cua --dev
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**macOS 语音。** 手动开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。
+**语音。** macOS 和 Windows 都用 `uv run --no-sync jiuwen-cua` 打开悬浮窗，再手动开麦。开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。Windows 首次使用普通听写或人声检测时，模型下载到 `~/.computer-use/voice`。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
@@ -171,7 +171,7 @@ uv run --no-sync jiuwen-cua --dev
 **运行选项**
 
 - 悬浮窗和 `--text` 均可运行脚本、跨应用操作，遵循 Agent 配置和系统权限。仅连接可信的模型服务。需要禁用全局输入时在配置中设置 `allow_global_input: false`。SDK 仍可通过 `app.read(window=ref)` 等方法指定单次操作的窗口。
-- Linux 沿用 SDK 能力。X11 可通过 `xprop` 读取前台窗口，Wayland 仅提供已有的无障碍能力。
+- Linux 沿用 SDK 能力。X11 可通过 `xprop` 读取前台窗口，Wayland 仅提供已有的无障碍能力。Windows 语音与 macOS 使用同一条 `jiuwen-cua` 命令，开麦后在本机听写或发送原始语音。
 - 两个入口都可通过 `--config` 指定 `.yaml`、`.yml` 或 `.json` 文件。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
 - 单模型旧配置继续支持 `API_KEY` 等环境变量和原有的 `realtime.json`，仍可用模型菜单。新增多个模型时，将各自的连接配置放到 `models` 中，普通模型用 `api_key_env` 指定密钥变量名。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 仅用于本机回环服务。
