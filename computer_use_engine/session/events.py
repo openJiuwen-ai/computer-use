@@ -148,8 +148,28 @@ def observation_after_receipt(receipt, *, shared=False):
         _after_receipt.reset(token)
 
 
+_internal_read = ContextVar("computer_use_internal_read", default=False)
+
+
+@contextmanager
+def internal_read():
+    """Keep helper-session snapshots out of the host's model delivery stream."""
+    token = _internal_read.set(True)
+    try:
+        yield
+    finally:
+        _internal_read.reset(token)
+
+
+def sdk_delivers_observation():
+    """Host renderers commit their own baselines. Helper reads never reach the user."""
+    return _observation_handler is None and not _internal_read.get()
+
+
 def observation_completed(observation):
-    if _observation_handler:
+    if _internal_read.get():
+        return
+    if _observation_handler is not None:
         origin = _after_receipt.get()
         if origin is not None:
             receipt, shared = origin

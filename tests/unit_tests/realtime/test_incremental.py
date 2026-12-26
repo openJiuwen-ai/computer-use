@@ -42,6 +42,7 @@ def test_interleaved_ack_preserves_response(monkeypatch):
 def test_early_action_and_targeted_revision_during_tool(monkeypatch):
     async def run():
         peer, stream, emit, events = stream_fixture(monkeypatch)
+        stream.dev = True
         actions = []
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -56,7 +57,7 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
 
         async with asyncio.timeout(10):
-            await emit("start", kind="voice", execute=True, continuous=True)
+            await emit("start", kind="voice", execute=True, listening=True)
             await speak(emit)
             await peer.requests.get()
             assert "finish_task" not in peer.visible_tools()
@@ -77,6 +78,12 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
             release.set()
             await wait_output(peer, "cylinders")
             assert actions == ["launch", "cylinders"]
+            trace = [e for e in events if e["type"] == "trace"]
+            assert [e["callId"] for e in trace if e["kind"] == "tool_start"] == ["launch", "cylinders"]
+            start, end = [e for e in trace if e["callId"] == "launch" and e["kind"] in ("tool_start", "result")]
+            review = next(e for e in trace if e["kind"] == "model_start" and e["round"] == 2)
+            assert start["round"] == end["round"] == 1
+            assert start["atMs"] < review["atMs"] < end["atMs"]
             assert peer.outputs()["launch"]["intent_updates"] == [{"decision": "REVISE", "change": "改成德国"}]
             assert peer.outputs()["origin"]["dispatched"] is False
             while stream.busy:
@@ -140,9 +147,9 @@ def test_streaming_on_followup_and_stop(monkeypatch):
         peer, _stream, emit, events = stream_fixture(monkeypatch)
 
         async with asyncio.timeout(5):
-            await emit("start", kind="text", text="look", continuous=True)
+            await emit("start", kind="text", text="look", listening=True)
             await peer.requests.get()
-            peer.complete()
+            peer.complete(("finish_task", "answer", {"status": "answered", "message": "ok"}))
             while not any(e["type"] == "result" for e in events):
                 await asyncio.sleep(0.001)
             await emit("speech_start", utterance="follow")
@@ -419,8 +426,8 @@ def test_initial_window_capture_cannot_hold_back_audio(monkeypatch):
 
         monkeypatch.setattr(realtime.WindowSource, "capture", capture)
         async with asyncio.timeout(5):
-            stream.identities["key"] = ("demo", "demo", (42, 8))
-            await emit("start", kind="voice", app="demo", window="demo", windowKey="key")
+            monkeypatch.setattr(realtime.WindowSource, "pin", AsyncMock())
+            await emit("start", kind="voice", frontApp="demo", frontTitle="demo", frontPid=42, frontWindow=8)
             await speak(emit)
             await started.wait()
             await emit("finish")
@@ -433,7 +440,7 @@ def test_initial_window_capture_cannot_hold_back_audio(monkeypatch):
             release.set()
             await peer.requests.get()
             assert any(m["type"] == "input_image_buffer.append" for m in peer.outgoing)
-            peer.complete()
+            peer.complete(("finish_task", "finish", {"status": "answered", "message": "ok"}))
             await stream.job
             assert events[-1]["type"] == "done"
 

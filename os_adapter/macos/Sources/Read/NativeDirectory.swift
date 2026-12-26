@@ -256,10 +256,14 @@ import ApplicationServices
         } else { change = .init(stamp: nil, reason: "unavailable", events: [], elapsedMs: 0) }
         try windowServices.owner(owner)
         try RequestDiagnostics.checkCancellation()
-        return ["kind": "waitAppChange", "session": session, "application": application,
+        var result: [String: Any] = ["kind": "waitAppChange", "session": session, "application": application,
             "incarnation": change.stamp?.incarnation as Any? ?? NSNull(),
             "token": change.stamp?.token as Any? ?? NSNull(), "reason": change.reason,
             "events": change.events, "elapsedMs": change.elapsedMs]
+        if let node = change.sourceNode { result["sourceNode"] = node }
+        if let node = state.applications.valueSource(change.valueSourceNodes) { result["valueSourceNode"] = node }
+        if let node = change.focusSourceNode { result["focusSourceNode"] = node }
+        return result
     }
 
     /// Application UI such as the menu bar is not a document window. When a

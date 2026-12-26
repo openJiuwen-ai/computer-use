@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.agent.requests import ActOnElement, ObserveUI, ResolveElement, UIKeyboard, UIPointer
+from computer_use.interaction.agent.requests import (
+    ActOnElement,
+    ObserveElement,
+    ObserveUI,
+    ResolveElement,
+    UIKeyboard,
+    UIPointer,
+)
 from computer_use.interaction.query.instances.membership import ancestor, retained_window_node
 from computer_use.interaction.query.instances.scope import refresh, sample_directory
 from computer_use.native.contracts import Binding
@@ -38,12 +45,23 @@ if TYPE_CHECKING:
 
     from computer_use.interaction.read.views.related import RelatedRead
     from computer_use.interaction.records import UIHandle
+    from computer_use.interaction.write.request.local_edit import LocalEdit
     from computer_use.interaction.write.request.model import ObservedAction
     from computer_use.protocol.records import Record
 
 
 # A worker inherits the registry, never a subsequent tool invocation's pending read.
 _script = ContextVar("computer_use_script_observations", default=None)
+
+
+@contextmanager
+def independent_reads():
+    """Do not flush or reuse a parent script's deferred observations in a reader."""
+    token = _script.set(None)
+    try:
+        yield
+    finally:
+        _script.reset(token)
 
 
 def current_observations(controller):
@@ -104,6 +122,7 @@ class _Capture:
     observe: Callable
     result: PendingObservation
     outcome: ObservedAction | None = None
+    edit: LocalEdit | None = None
 
     def covers(self, request):
         """Decide only whether a following request needs this UI before proceeding."""
@@ -120,6 +139,11 @@ class _Capture:
             return (
                 isinstance(request, ObserveUI) and request.menu_path is None
                 and member is not None and WindowIdentity.of(member) == self.related.context_root
+            )
+        if self.edit is not None and isinstance(request, ObserveElement):
+            return (
+                request.cursor is None and request.until_text is not None
+                and request.snapshot["binding"] == self.edit.target
             )
         if isinstance(request, ObserveUI):
             return request.menu_path is None
@@ -395,7 +419,7 @@ class ScriptObservations:
             checked=pending.related.checked if related.original == pending.related.original else None,
         )
 
-    def defer(self, request, session, receipt, related, observe):
+    def defer(self, request, session, receipt, related, observe, *, edit=None):
         if self.pending is not None:
             # A verified no-op did not consume the preceding input. Both
             # results can reference the same UI, with distinct receipts.
@@ -403,6 +427,7 @@ class ScriptObservations:
         result = PendingObservation(self.finish)
         self.pending = _Capture(
             _app(request.owner), session, receipt, current_operation_budget().operation_id, related, observe, result,
+            edit=edit,
         )
         return result
 

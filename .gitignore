@@ -44,3 +44,6 @@ os_adapter/linux/.venv/
 /computer_use_engine/interaction/read/accessibility/_ax_read.pyd
 /computer_use_engine/interaction/read/accessibility/_ax_read.*.pyd
 /computer_use_engine/interaction/read/accessibility/_ax_read_licenses/
+
+/computer_use_agent/cli/desktop/node_modules/
+/computer_use_agent/cli/desktop/dist/

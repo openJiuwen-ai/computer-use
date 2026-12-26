@@ -23,6 +23,9 @@ import ApplicationServices
     ) {
         self.pointer = pointer
         self.applications = applications
+        appObserver.resolveSource = { [weak applications] element, owner in
+            applications?.eventNode(element, owner: owner)
+        }
         self.appSelections = appSelections
         self.sharing = sharing
     }

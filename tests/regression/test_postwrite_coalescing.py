@@ -4,12 +4,13 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from compat_application_fixtures import setup
 from computer_use import ComputerUseError
 from computer_use.client.execution import execution_scope
+from computer_use.interaction.write.request import observation as write_observation
 from computer_use.native.contracts import Binding
 from computer_use.session.events import listen_to_actions
 from computer_use.session.interfaces import WindowIdentity
@@ -2078,3 +2079,21 @@ def test_read_of_a_sheet_parent_shares_its_close_observation_but_another_documen
     assert dismissed.window_lifecycle == "closed"
     assert (dismissed.observation is latest) == (requested == 0)
     assert editor.events == ["input", "read"] + (["read"] if requested == 1 else [])
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_only_final_click_probes_and_falls_back_once(editor, monkeypatch, confirmed):
+    sample = lazy_observation(CapturedTextDocument("Updated control only"))
+    retain_observation_data(sample, (), (), directory=editor.app._instance.directory, partial=True)
+    probe = SimpleNamespace(observe=AsyncMock(return_value=sample if confirmed else None))
+    candidate = Mock(return_value=probe)
+    monkeypatch.setattr(write_observation, "local_edit", candidate)
+    with execution_scope(editor.app._executor):
+        first = editor.first.click(observe=False)
+        candidate.assert_not_called()
+        last = editor.second.click()
+    candidate.assert_called_once()
+    probe.observe.assert_awaited_once()
+    assert editor.events == (["input", "input"] if confirmed else ["input", "input", "read"])
+    assert first.observation_status == "not_requested"
+    assert (last.observation is sample) == confirmed

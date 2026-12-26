@@ -55,7 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Typing and microphone input on macOS | **Jiuwen CUA** | [Start the floating panel](#jiuwen-cua-floating-panel-macos-13) |
+| Desktop text input and macOS voice | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime / OpenAI Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -137,9 +137,9 @@ With the macOS parent driver, a host can set `COMPUTER_USE_MACOS_PASSIVE_WINDOW`
 
 On macOS the Frostwing paper plane shows click, drag and scroll feedback. During global pointer input, the renderer can temporarily hide the system cursor once it has drawn the marker. Moving the mouse or trackpad restores the cursor immediately. Only a new global action after at least one second without user movement can hide it again. The cursor stays visible if motion monitoring or background hiding is unavailable. Set `COMPUTER_USE_POINTER=0` to disable both visual feedback and temporary hiding.
 
-### Jiuwen CUA floating panel (macOS 13+)
+### openJiuwen CUA floating panel
 
-The panel, one-shot text entry and `computer-use-agent` share ComputerUseAgent, the openJiuwen Harness, model configuration and MCP tools. Type or dictate in Mandarin on device. Install the Xcode command line tools and use Python 3.11–3.13. Skip initialization if you already have an Agent configuration.
+macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Voice input is currently available on macOS. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra agent
@@ -153,29 +153,32 @@ Initialization preserves an existing `config.json`. Both entry points prefer `co
 
 ```zsh
 uv run --no-sync jiuwen-cua
+uv run --no-sync jiuwen-cua --dev
 ```
 
-You can also double-click `Jiuwen CUA Live.command` in the checkout. The panel waits for you to type or dictate a task. To run one task directly on your desktop without opening the panel, use `jiuwen-cua --text 'Open Tencent Meeting'`.
+Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. It hides replies, dictation, window sources and upload details. Use `--dev` to inspect existing public output, tool arguments, receipts, events and reported usage by round without extra model calls. Double-click the title to collapse. The Close button is at the top right on Windows and the top left on macOS and Linux. Closing cancels the task and exits. On macOS you can also double-click `openJiuwen CUA Live.command`. For one task directly on your desktop use `jiuwen-cua --text 'Open Tencent Meeting'`.
 
-The panel builds and signs locally on first use. In both modes, it checks the driver's Accessibility, Screen Recording, and keyboard and mouse event permissions at startup. If any are missing, click **打开授权引导** to open the permission guide. The panel rechecks automatically. You can also click the refresh icon. System permissions and the panel’s desktop controls are managed separately.
+The first launch installs locked dependencies and compiles the app under `~/.computer-use/desktop/`. Later launches reuse the cached build. Set `ELECTRON_MIRROR` if your network needs a mirror. macOS also builds and signs a local speech and foreground-window helper. Both views use a translucent white background with blur on macOS and higher opacity on Windows and Linux. Reduced transparency and high contrast use a solid surface.
 
-Click **本机权限** to inspect Microphone and Speech Recognition access. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Both are optional for text input.
+In **调试 → 耗时**, blue bars show model requests and green bars show tool calls. The legend updates each category’s cumulative duration and share of the combined call time as the task runs. Overlapping calls count separately. Click **最长** or a completed step to inspect the round in **轨迹**. Hover or copy to see time ranges and tool call IDs. Standard mode measures between Agent hooks. Realtime mode measures model requests through the full response and desktop dispatch through the local result. The chart starts when host tracing begins. The footer clock starts when the panel starts the task. Gaps are uninstrumented. Unfinished steps are excluded from the longest duration.
 
-**Click the model name at the top to switch.** The [shared configuration](docs/examples/models.yaml) selects a startup entry with `default_model`. The `protocol` field selects standard mode for `chat_completions` or `responses`, and realtime mode for `realtime`. Use `--model-id voice` to start with another entry. Switch when idle with the mic off, including between two models in the same mode. A successful switch starts a fresh session, restores the selected model’s draft and clears window sharing and global input permissions. The new model starts with its mode’s default controls. Failed switches keep the current session.
+Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. macOS offers authorization guidance and a refresh action. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Text input requires neither.
 
-**Continuous voice is enabled by default.** Click the microphone to start. Standard mode sends the completed Mandarin transcript after a pause of about 1.2 seconds. Realtime mode sends the original audio after local speech detection.
+**Switch models** through **更多操作 → 模型** or click the model name in the developer view. The menu displays `label`, falling back to `model`. In the [shared configuration](docs/examples/models.yaml), `default_model` selects the startup entry. The protocol is `chat_completions` or `responses` for standard mode and `realtime` for realtime mode. Use `--model-id voice` to choose a startup model. Switch while idle with the microphone off. Success starts a fresh session and restores the model’s draft. Failure preserves the previous session.
+
+**Voice on macOS.** Click the mic to start continuous listening. Pausing for about 1.2 seconds submits the phrase. Standard mode sends the final on-device Mandarin transcript. Realtime mode streams original audio after local speech detection.
 
 - Each complete phrase during execution adds to the current task. Listening continues for five seconds after the answer. A phrase started in that interval can finish. Nearby voices may also become task input. Text tasks leave the microphone off.
 - Muting stops capture while the task continues. In standard mode, 停止任务 stops the task without changing microphone state. The next phrase starts a new task. Esc cancels the task and mutes the microphone. Check the desktop for any actions already dispatched.
-- Turn off 连续语音 for one-shot dictation in standard mode. After the task ends, use the More menu to copy the reply or clear the display.
+- Muting during the first realtime recording cancels that unfinished phrase. In the developer view you can copy the reply or clear the display after a task ends.
 
 **Launch options**
 
 - Both the panel and `--text` can run scripts and work across applications within your Agent configuration and system permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input. SDK calls such as `app.read(window=ref)` can still target a specific window.
-- On Windows and Linux, use the `computer-use-agent` CLI.
+- Linux follows the existing SDK capabilities. X11 can use `xprop` to identify the active window. Wayland support is limited to accessibility.
 - Use `--config` with either entry point to select a `.yaml`, `.yml`, or `.json` file. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
-- Legacy flat configurations still support `API_KEY`, a separate `realtime.json` and the mode selector. For multiple models, put each connection under `models` and use `api_key_env` to name the standard model’s credential variable. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+- Legacy flat configurations still support `API_KEY`, a separate `realtime.json` and the model menu. For multiple models, put each connection under `models` and use `api_key_env` to name the standard model’s credential variable. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
 In standard mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
 
@@ -188,7 +191,7 @@ uv sync --python 3.12 --no-dev --extra agent --extra realtime
 uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 
-The panel enables desktop actions when you start or switch to a realtime model. Global input starts off. **自动跟随** sends the foreground window at task start, then follows the window identified by desktop tool observations. Use this menu to pin a window or turn off frame uploads. Choose **只观察** before sending a task to disable desktop actions. Observation-only launches remain restricted. If you share a window, selected frames are sent during the task. Desktop execution uses the same ComputerUseAgent and Harness. Window selection limits capture only. In auto-follow mode, a verified image of the selected window from the current tool result can supply a missing frame. Realtime tool calls have no default count limit. Set `max_calls` in the realtime model configuration to impose one.
+Realtime panel tasks enable desktop actions and follow the initial foreground window, then the window identified by tool observations. A verified target screenshot from the tool receipt can supply a missing frame. The host controls global input. Realtime tasks require explicit authorization through top-level `allow_global_input: true` in the shared configuration. Set `max_calls` to limit realtime tool calls.
 
 Follow-up audio uses the same realtime connection and may incur charges. Switching from a realtime launch to standard mode uses built-in MCP with global input disabled. [Setup and tests (中文)](docs/realtime.md)
 
@@ -533,7 +536,7 @@ CUA
 
 ## Benchmark
 
-You can use Jiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
+You can use openJiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
 
 ### OS-Omni v1
 
@@ -546,9 +549,9 @@ OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross
 | Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
 | DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
 | Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
-| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| **openJiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
-In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
+In a separate macOS evaluation, openJiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
 
 ### OSWorld v1.0 · OSWorld-Verified
 

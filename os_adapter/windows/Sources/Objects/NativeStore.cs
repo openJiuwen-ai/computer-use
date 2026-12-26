@@ -191,6 +191,15 @@ namespace ComputerUse.Windows
 
         // Encoding borrows the identity already retained during collection;
         // reading this value performs no provider query or scope preparation.
+        internal string EventNode(string surface, string runtime)
+        {
+            string id = NativeObservationAuthority.EventReference(identities, surface, runtime);
+            if (id == null) return null;
+            NativeNodeRecord node;
+            return nodes.TryGetValue(id, out node) && node.Surface == surface && node.Runtime == runtime &&
+                node.Element.Accessible == null ? id : null;
+        }
+
         internal int[] ObservedRuntime(string id)
         {
             NativeNodeRecord node;

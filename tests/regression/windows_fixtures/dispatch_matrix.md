@@ -7,15 +7,15 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Computer.document(topic) | SDK | local reference | read | compatibility/public_sync_sdk |
 | Computer.close() | session | release held pairs, finish and retire | cleanup | windows_worker_input |
 | Computer.list_apps() | desktop | live application inventory | discover | windows_application_directory |
-| Computer.wait_for_window(app_name,title,timeout_ms) | application selector | poll the HWND catalogue for a matching title or a change until the deadline | discover read | ../unit_tests/wait_for_window |
 | Computer.list_windows(app_name) | application selector | HWND catalogue, retained identities | discover | windows_application_directory |
+| Computer.wait_for_window(app_name,title,timeout_ms) | application selector | poll the window catalogue for a title match or title list change until the deadline | discover observe | ../unit_tests/wait_for_window |
 | Computer.show_window(window) | retained session window | requires nativeGlobalInput:showWindow, unavailable on Windows | bind prepare | ../unit_tests/global_window_click |
 | Computer.app(selector,app_class) | index or application | live instance, launch and bind | discover bind | windows_query_root |
 | Computer.app(window_title,app_class) | title | matching live windows and their application | discover bind | compat_windows_title_scope |
 | Computer.read(view,full,visual) | desktop | roots, captured desktop and optional visual index | read | windows_query_root |
 | Computer.watch(region,fps) | desktop or screen region | native frame stream and shared ring | bind prepare read | ../unit_tests/frame_stream |
-| Frame.metadata() | retained stream frame | report sample and confirmation times, dirty regions and mapping | read | ../unit_tests/shared_frames |
 | Frame.screen_point(x,y) | captured frame pixel | apply frame origin and scale | read | ../unit_tests/frame_stream |
+| Frame.metadata() | retained frame | read capture timing, identity and pixel mapping from the frame | read | ../unit_tests/shared_frames |
 | Frame.render(spec) | retained frame | encode retained pixels under output bounds | read | ../unit_tests/frame_output |
 | FrameStream.checkpoint() | active capture stream | native monotonic confirmation requires a V2 driver | observe | ../unit_tests/shared_frames |
 | FrameStream.latest(timeout,confirmed_after) | active capture stream | read latest committed slot, reject unsupported confirmation on V1 | read | ../unit_tests/frame_stream |
@@ -79,5 +79,5 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | VisualElement.read_text(length) | delivered visual evidence | label slice | read | visual_read_query_binding |
 | VisualElementInfo.center() | delivered visual evidence | center point | bind | windows_visual_fallback |
 | VisualIndex.element(ref) | delivered visual index | exact reference | bind | visual_read_query_binding |
-| Observation.screenshot_metadata() | delivered screenshot | read validated capture provenance, timing and coordinate mapping | read | ../unit_tests/screenshot_metadata |
 | Observation.read_details(element,cursor,length) | delivered observation | page or retained detail | bind read | windows_query_root |
+| Observation.screenshot_metadata() | delivered observation | read the attached screenshot facts and pixel mapping when available | read | ../unit_tests/screenshot_metadata |

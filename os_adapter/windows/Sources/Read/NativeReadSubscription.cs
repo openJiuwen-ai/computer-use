@@ -5,6 +5,26 @@ using System.Threading;
 
 namespace ComputerUse.Windows
 {
+    // Called under the listener lock. Only a single uninterrupted source
+    // since the caller's token permits a local observation.
+    internal sealed class NativeEventSource
+    {
+        string current;
+        long start, last;
+
+        internal void Record(long sequence, string runtime)
+        {
+            if (runtime != current) start = last;
+            last = sequence + 1;
+            current = runtime;
+        }
+
+        internal string Since(long version, long sequence)
+        {
+            return version >= start && version < last && last <= sequence ? current : null;
+        }
+    }
+
     // UIA requires serial registration/removal on one MTA. Removing an event
     // handler can outlive the entire tree read, even with a transaction timeout.
     // Keep only the newest request. A cold or switching listener has no token,

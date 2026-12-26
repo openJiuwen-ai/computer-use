@@ -8,8 +8,37 @@ namespace ComputerUse.Windows
 {
     internal static class ObservationRefreshTests
     {
+        static void ChangedRegion()
+        {
+            var nodes = new Dictionary<string, string> { { "a:input:42.1", "known" } };
+            if (NativeObservationAuthority.EventReference(nodes, "a", "42.1") != "known" ||
+                NativeObservationAuthority.EventReference(nodes, "b", "42.1") != null)
+                throw new Exception("UIA runtime identities must stay in their observed window.");
+            nodes.Add("a:observation:42.1", "other");
+            if (NativeObservationAuthority.EventReference(nodes, "a", "42.1") != null)
+                throw new Exception("An ambiguous runtime identity cannot select a controller.");
+            var source = new NativeEventSource();
+            source.Record(0, "42.1");
+            source.Record(1, "42.1");
+            if (source.Since(0, 2) != "42.1" || source.Since(2, 2) != null)
+                throw new Exception("Only new events for one retained UIA identity can route locally.");
+            source.Record(2, "42.2");
+            source.Record(3, "42.1");
+            if (source.Since(0, 4) != null || source.Since(3, 4) != "42.1")
+                throw new Exception("Mixed UIA sources require a window refresh.");
+            var values = new NativeEventSource();
+            values.Record(1, "counter");
+            values.Record(4, "other");
+            if (values.Since(1, 5) != null || values.Since(2, 5) != "other" || values.Since(5, 8) != null)
+                throw new Exception("Interleaved focus events cannot extend or invalidate value evidence.");
+            source.Record(4, null);
+            if (source.Since(4, 5) != null)
+                throw new Exception("An unknown UIA source cannot reuse the previous runtime ID.");
+        }
+
         internal static void Run()
         {
+            ChangedRegion();
             RepeatEvidence();
             CurrentProjections();
             ParentBoundary();

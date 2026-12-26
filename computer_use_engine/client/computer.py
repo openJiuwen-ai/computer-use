@@ -645,6 +645,23 @@ class App:
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
 
+    def supports_read_events(self):
+        """Whether this session can wait for window accessibility changes."""
+        return "nativeReadEvents" in self._controller.port.capabilities
+
+    @_on_bound_app
+    def observe(self, *, refresh=5.0):
+        """Wait for accessible text in this app's session between script actions."""
+        from .observation_feed import observe_app
+
+        return observe_app(self, refresh, self._wait_for_change)
+
+    @synchronous
+    async def _wait_for_change(self, stamp, delay_ms):
+        from computer_use.interaction.read.views import freshness
+
+        return await freshness.await_changes(self._controller, stamp, delay_ms=delay_ms)
+
     @_on_bound_app
     @synchronous
     async def watch(self, *, window=None, region=None, fps=60, require_exact=False):
@@ -1206,6 +1223,14 @@ class Element:
         self._controller, self._owner, self._snapshot = controller, owner, snapshot
         self._executor = executor_for_controller(controller)
         handle_created(self, dict(kind="Element", controller=controller, owner=owner, snapshot=snapshot, query=None))
+
+    def belongs_to(self, app):
+        """Check ownership without resolving a new element."""
+        return self._owner is app
+
+    def matches_binding(self, binding):
+        """Check the original capture before reading an event source."""
+        return self._snapshot["binding"] == binding
 
     def state_in(self, observation):
         """Return this control's reported state in one specific capture, without a new UI read.

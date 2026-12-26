@@ -149,7 +149,7 @@ import XCTest
                     XCTFail("Layout input cannot qualify a Unicode client")
                     return true
                 },
-                layoutPlan: asciiLayout, read: { _, _, _, _ in
+                layoutPlan: { self.asciiLayout($0) }, read: { _, _, _, _ in
                     .init(interpreter: .init(kind: .localWeb, area: area, complete: true))
                 }))
         }
@@ -281,7 +281,7 @@ import XCTest
                 kind: .insert, text: "Northwind Sync", state: state, textEditor: { leaf in
                     XCTAssertTrue(CFEqual(leaf, editor))
                     return true
-                }, layoutPlan: asciiLayout, read: { selected, original, _, _ in
+                }, layoutPlan: { self.asciiLayout($0) }, read: { selected, original, _, _ in
                     try .init(interpreter: NativeKeyboardInterpreterEvidence.classify(
                         editor: selected, window: original, presenter: presenter, same: CFEqual,
                         role: { node in
@@ -336,7 +336,7 @@ import XCTest
                     XCTAssertTrue(CFEqual(leaf, editor) && CFEqual(document, area) && CFEqual(original, window))
                     return .init(original: identity(originalID), editor: identity(editorID), area: identity(areaID),
                                  linksAgree: linksAgree, provedForwardMembership: forward)
-                }, textEditor: { _ in true }, layoutPlan: asciiLayout, read: { selected, original, _, _ in
+                }, textEditor: { _ in true }, layoutPlan: { self.asciiLayout($0) }, read: { selected, original, _, _ in
                     try .init(interpreter: NativeKeyboardInterpreterEvidence.classify(
                         editor: selected, window: original, presenter: presenter, same: { CFEqual($0, $1) },
                         role: { node in
@@ -392,7 +392,7 @@ import XCTest
                 localScope: { leaf, document, original in
                     XCTAssertTrue(CFEqual(leaf, editor) && CFEqual(document, area) && CFEqual(original, window))
                     return facts
-                }, textEditor: { _ in hosted }, layoutPlan: asciiLayout
+                }, textEditor: { _ in hosted }, layoutPlan: { self.asciiLayout($0) }
             ) { selected, original, _, _ in
                 try .init(interpreter: NativeKeyboardInterpreterEvidence.classify(
                     editor: selected, window: original, presenter: presenter, same: { CFEqual($0, $1) },

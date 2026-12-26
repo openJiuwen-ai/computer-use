@@ -140,7 +140,7 @@ def test_wait_continues_the_sampled_token_within_the_protocol_limit():
         {
             "operation": "operation",
             "application": "Example",
-            "timeout_ms": 450,
+            "timeout_ms": 700,
             "after": "inc:7",
             "delay_ms": 400,
         }

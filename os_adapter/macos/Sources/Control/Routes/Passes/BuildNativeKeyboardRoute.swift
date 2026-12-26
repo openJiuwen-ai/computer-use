@@ -211,7 +211,7 @@ import ApplicationServices
             var restoredAtCount = 0
             let allowsHandoff = keyboard.kind == .insert && unconstrained && unit.windowCommandScope
                 && !(bound["capture"] is String)
-            let input: @MainActor () async throws -> Bool = {
+            @MainActor func input() async throws -> Bool {
                 let check: @MainActor () throws -> Void = {
                     try boundary.check()
                     try handoffScope?.validateLocalWindowSelection(requireSelected: true)
