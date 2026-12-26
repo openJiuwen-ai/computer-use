@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from computer_use_agent.cli import desktop_build
 
 
-def test_mac_panel_uses_installed_python_for_zipformer(monkeypatch):
+def test_mac_panel_uses_installed_python_for_sensevoice(monkeypatch):
     monkeypatch.setattr(desktop_build, "_prepare", lambda: ("desktop", "electron"))
     monkeypatch.setattr(desktop_build, "panel_executable", lambda: Path("CUA.app/Contents/MacOS/CUA"))
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -32,7 +32,7 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
         def reset(self):
             self.audio = b""
 
-        def feed(self, audio, *, final=False):
+        def feed(self, audio, *, final=False, pause=False):
             self.audio += audio
             return self.audio.decode() if final else "打开"
 
@@ -59,31 +59,53 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
 def test_ordinary_decoder_downloads_once_and_verifies_cache(monkeypatch, tmp_path):
     import hashlib
     import io
-    from types import SimpleNamespace
 
-    from computer_use_agent.cli import voice_model, zipformer
+    from computer_use_agent.cli import dictation
+    from computer_use_agent.voice import model
 
-    target = tmp_path / "cache" / "model"
-    monkeypatch.setattr(voice_model, "MODEL_DIR", target)
-    monkeypatch.setattr(voice_model, "HASHES", {"encoder.int8.onnx": hashlib.sha256(b"valid").hexdigest()})
-    download = Mock(side_effect=lambda *a, **k: io.BytesIO(b"valid"))
-    monkeypatch.setattr(voice_model, "urlopen", download)
-    create = Mock(return_value="loaded")
-    monkeypatch.setitem(
-        sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=create))
+    monkeypatch.setattr(model, "voice_dir", lambda: tmp_path)
+    monkeypatch.setattr(model, "SENSEVOICE_SHA256", "")
+    names = ("model.int8.onnx", "tokens.txt")
+    files = [(name, "https://example.invalid/" + name, hashlib.sha256(b"valid").hexdigest()) for name in names]
+    monkeypatch.setattr(model, "SENSEVOICE_FILES", files)
+
+    def download(*args, **kwargs):
+        response = io.BytesIO(b"valid")
+        response.headers = {"Content-Length": "5"}
+        return response
+
+    fetch = Mock(side_effect=download)
+    monkeypatch.setattr("urllib.request.urlopen", fetch)
+    sherpa = Mock()
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa)
+    events = []
+    monkeypatch.setattr(dictation, "send_event", events.append)
+    dictation.load_recognizer()
+    dictation.load_recognizer()
+    root = tmp_path / model.SENSEVOICE_NAME
+    create = sherpa.OfflineRecognizer.from_sense_voice
+    assert create.call_count == 2
+    create.assert_called_with(
+        model=str(root / names[0]),
+        tokens=str(root / names[1]),
+        num_threads=2,
+        language="zh",
+        use_itn=True,
+        provider="cpu",
     )
-    assert zipformer.load_recognizer() == zipformer.load_recognizer() == "loaded"
-    download.assert_called_once()
-    (target / "encoder.int8.onnx").write_bytes(b"bad")
-    assert zipformer.load_recognizer() == "loaded"
-    assert download.call_count == 2
+    assert fetch.call_count == 2
+    assert [e["downloading"] for e in events] == [True, False, False]
+    (root / names[0]).write_bytes(b"bad")
+    dictation.load_recognizer()
+    assert fetch.call_count == 3
 
 
 def test_import_voice_without_agent_setup_or_network(monkeypatch, tmp_path):
-    from computer_use_agent.cli import live, voice_model
+    from computer_use_agent.cli import live
+    from computer_use_agent.voice import model
 
     imported = []
-    monkeypatch.setattr(voice_model, "prepare", lambda source: imported.append(source))
+    monkeypatch.setattr(model, "import_sensevoice", lambda source: imported.append(source))
     monkeypatch.setattr(live, "_select_model", Mock(side_effect=AssertionError("Unexpected Agent startup")))
 
     assert live.main(["--import-voice", str(tmp_path)]) == 0
@@ -96,18 +118,19 @@ def test_interrupted_download_can_be_retried_offline(monkeypatch, tmp_path):
 
     import pytest
 
-    from computer_use_agent.cli import voice_model, zipformer
+    from computer_use_agent.cli import dictation
+    from computer_use_agent.voice import model
 
-    target = tmp_path / "cache" / "model"
     events = []
-    monkeypatch.setattr(voice_model, "MODEL_DIR", target)
-    monkeypatch.setattr(voice_model, "HASHES", {"tokens.txt": hashlib.sha256(b"ok").hexdigest()})
-    monkeypatch.setattr(voice_model, "urlopen", Mock(side_effect=IncompleteRead(b"o")))
-    monkeypatch.setattr(zipformer, "send_event", events.append)
+    monkeypatch.setattr(model, "voice_dir", lambda: tmp_path)
+    files = [("tokens.txt", "https://example.invalid/tokens.txt", hashlib.sha256(b"ok").hexdigest())]
+    monkeypatch.setattr(model, "SENSEVOICE_FILES", files)
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=IncompleteRead(b"o")))
+    monkeypatch.setattr(dictation, "send_event", events.append)
     monkeypatch.setitem(sys.modules, "sherpa_onnx", Mock())
     with pytest.raises(ValueError, match="--import-voice"):
-        zipformer.load_recognizer()
+        dictation.load_recognizer()
     assert [event["downloading"] for event in events] == [True, False]
-    assert not target.exists()
+    assert not (tmp_path / model.SENSEVOICE_NAME / "tokens.txt").exists()
     (tmp_path / "tokens.txt").write_bytes(b"ok")
-    assert voice_model.prepare(tmp_path) == target
+    assert model.import_sensevoice(tmp_path) == tmp_path / model.SENSEVOICE_NAME

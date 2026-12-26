@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import shutil
 import sys
 import tarfile
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 _LOG = logging.getLogger(__name__)
 
@@ -109,17 +112,37 @@ def _extract_archive(archive: Path, destination: Path) -> None:
             bundle.extractall(destination)
 
 
-def ensure_sensevoice(progress=None) -> tuple[Path, Path]:
+def import_sensevoice(source: Path) -> Path:
+    """Verify the complete offline set before replacing any cached file."""
+    root = voice_dir() / SENSEVOICE_NAME
+    with TemporaryDirectory(dir=root.parent) as folder:
+        stage = Path(folder)
+        for name, _, digest in SENSEVOICE_FILES:
+            cached = root / name
+            if cached.is_file() and _digest(cached) == digest:
+                continue
+            shutil.copyfile(source / name, stage / name)
+            if _digest(stage / name) != digest:
+                raise ValueError(f"{name} 校验失败，请核对 SenseVoice Small 模型版本。")
+        root.mkdir(exist_ok=True)
+        for file in stage.iterdir():
+            file.replace(root / file.name)
+    return root
+
+
+def ensure_sensevoice(progress=None, *, on_missing=None) -> tuple[Path, Path]:
     root = voice_dir() / SENSEVOICE_NAME
     model, tokens = root / "model.int8.onnx", root / "tokens.txt"
     if _installed(root):
         return model, tokens
+    if on_missing is not None:
+        on_missing()
     archive = voice_dir() / f"{SENSEVOICE_NAME}.tar.bz2"
     if SENSEVOICE_SHA256:
         try:
             ensure_file(archive, SENSEVOICE_URL, SENSEVOICE_SHA256, progress)
             _extract_archive(archive, voice_dir().resolve())
-        except (OSError, tarfile.TarError, RuntimeError):
+        except (OSError, tarfile.TarError, RuntimeError, HTTPException, EOFError):
             archive.unlink(missing_ok=True)
     if not _installed(root):
         for name, url, digest in SENSEVOICE_FILES:

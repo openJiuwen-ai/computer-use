@@ -20,17 +20,17 @@ from computer_use_agent.cli import desktop_build
 
 @pytest.mark.parametrize("encoding", ["cp1252", "gbk"])
 def test_voice_events_survive_windows_pipe_encoding(monkeypatch, encoding):
-    from computer_use_agent.cli import zipformer
+    from computer_use_agent.cli import dictation
 
     pipe = io.BytesIO()
     output = io.TextIOWrapper(pipe, encoding=encoding, newline="\r\n")
-    monkeypatch.setattr(zipformer, "sys", SimpleNamespace(stdout=output))
+    monkeypatch.setattr(dictation, "sys", SimpleNamespace(stdout=output))
     events = [
         {"type": "transcript", "text": "打开飞书日历", "final": True},
         {"type": "failure", "error": "未听清，请重试。"},
     ]
     for event in events:
-        zipformer.send_event(event)
+        dictation.send_event(event)
     assert [json.loads(line) for line in pipe.getvalue().decode("utf-8").splitlines()] == events
 
 
@@ -89,34 +89,44 @@ def test_voice_dependencies_belong_to_the_windows_panel():
 
 
 def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatch):
-    from computer_use_agent.cli import voice_model
+    from computer_use_agent.voice import model
 
     src = tmp_path / "本地模型"
     src.mkdir()
-    monkeypatch.setattr(voice_model, "MODEL_DIR", tmp_path / "cache" / "version")
-    monkeypatch.setattr(voice_model, "HASHES", {"encoder.onnx": hashlib.sha256(b"model").hexdigest()})
-    file = src / "encoder.onnx"
-    file.write_bytes(b"bad")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(model, "voice_dir", lambda: cache)
+    files = [(name, "", hashlib.sha256(name.encode()).hexdigest()) for name in ("model.int8.onnx", "tokens.txt")]
+    monkeypatch.setattr(model, "SENSEVOICE_FILES", files)
+    weights = src / "model.int8.onnx"
+    weights.write_bytes(weights.name.encode())
+    tokens = src / "tokens.txt"
+    tokens.write_bytes(b"bad")
     with pytest.raises(ValueError, match="校验"):
-        voice_model.prepare(src)
-    assert not voice_model.MODEL_DIR.exists()
-    file.write_bytes(b"model")
-    target = voice_model.prepare(src) / file.name
-    file.unlink()
-    assert voice_model.prepare(src) == target.parent
-    target.write_bytes(b"bad")
-    file.write_bytes(b"model")
-    voice_model.prepare(src)
-    assert target.read_bytes() == b"model"
+        model.import_sensevoice(src)
+    assert not (cache / model.SENSEVOICE_NAME).exists()
+    tokens.write_bytes(tokens.name.encode())
+    root = model.import_sensevoice(src)
+    weights.unlink()
+    assert model.import_sensevoice(src) == root
+    (root / tokens.name).write_bytes(b"bad")
+    model.import_sensevoice(src)
+    assert (root / tokens.name).read_bytes() == tokens.name.encode()
+    assert model.ensure_sensevoice() == (root / weights.name, root / tokens.name)
 
 
 class Decoder:
     def __init__(self):
         self.audio = []
+        self.frames = 0
 
-    def feed(self, audio, *, final=False):
+    def feed(self, audio, *, final=False, pause=False):
         self.audio.append(audio)
-        return "打开浏览器" if final else "打开"
+        if final:
+            self.frames = 0
+            return "打开浏览器"
+        self.frames += 1
+        return "打开" if self.frames <= 2 else None
 
 
 def phrase():

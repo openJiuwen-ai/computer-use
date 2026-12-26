@@ -58,11 +58,15 @@ import Foundation
 @MainActor private final class TestPhrase: SpeechPhrase {
     let report: (DictationEvent) -> Void
     var pcm = Data()
+    var pauses = [Int]()
     var finishes = 0
     var cancelled = false
 
     init(_ report: @escaping (DictationEvent) -> Void) { self.report = report }
-    func append(_ data: Data) throws { pcm.append(data) }
+    func append(_ data: Data, pause: Bool) throws {
+        pcm.append(data)
+        if pause { pauses.append(pcm.count / 32) }
+    }
     func finish() { finishes += 1 }
     func cancel() { cancelled = true }
 }
@@ -159,6 +163,7 @@ import Foundation
         test.mic.feed(0, count: 4)
         let pauses = test.messages.filter { $0["type"] as? String == "pause" }
         precondition(pauses.compactMap { $0["quietMs"] as? Int } == [200, 400])
+        precondition(phrase.pauses == [400, 600])
         precondition(phrase.finishes == 0 && test.phrases.count == 1)
         test.mic.feed(1, count: 2)
         test.mic.feed(0, count: 12)

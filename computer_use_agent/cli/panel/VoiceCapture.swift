@@ -6,7 +6,7 @@ import Foundation
 @MainActor final class VoiceCapture {
     private let microphone: PanelMicrophone
     private let local: LocalDictation
-    private let decoder: Zipformer
+    private let decoder: DictationDecoder
     private let send: ([String: Any]) -> Void
     private var capture = ""
     private var interval: SpeechInterval?
@@ -22,7 +22,7 @@ import Foundation
          detector: @escaping VoiceDetectorFactory = systemVoiceDetector,
          send: @escaping ([String: Any]) -> Void) {
         self.microphone = microphone
-        let decoder = Zipformer(send: send)
+        let decoder = DictationDecoder(send: send)
         self.decoder = decoder
         self.local = local ?? LocalDictation(microphone: microphone, open: decoder.open)
         self.detector = detector
