@@ -314,6 +314,7 @@ test("ordinary punctuation updates one cumulative utterance while listening", as
 
 test("no duplicate on final, and follow-up starts even when the model finished before silence", async () => {
   const { host, audio, bridge, native } = setup();
+  await audio("transcript", { text: "继续", final: false });
   await audio("transcript", { text: "继续！", final: false });
   bridge.host({ type: "status", id: "1", busy: false });
   await audio("transcript", { text: "继续。", final: true });
@@ -340,6 +341,7 @@ test("numbers, website names and bare delimiters do not submit fragments", async
 
 test("a provisional change holds the previous version and final takes precedence", async () => {
   const { host, audio } = setup();
+  await audio("transcript", { text: "打开日历", final: false });
   await audio("transcript", { text: "打开日历，", final: false });
   await audio("transcript", { text: "打开日记，", final: false });
   assert.equal(host[1].event, "hold");
@@ -352,6 +354,7 @@ test("a provisional change holds the previous version and final takes precedence
 
 test("stop discards the remainder of a partially sent phrase, skip resets the prefix", async () => {
   const { host, audio, cmd } = setup();
+  await audio("transcript", { text: "打开日历", final: false });
   await audio("transcript", { text: "打开日历，", final: false });
   cmd("stop");
   await audio("transcript", { text: "打开日历，新建日程", final: true });
@@ -359,6 +362,7 @@ test("stop discards the remainder of a partially sent phrase, skip resets the pr
     host.map((m) => m.type),
     ["speech", "stop"],
   );
+  await audio("transcript", { text: "继续", final: false });
   await audio("transcript", { text: "继续？", final: false });
   await audio("skipped", { error: "识别失败" });
   await audio("transcript", { text: "继续？", final: true });
@@ -370,6 +374,7 @@ test("stop discards the remainder of a partially sent phrase, skip resets the pr
 
 test("close capture keeps ordered tail and an overlapping new mic holds dispatch", async () => {
   const { bridge, cmd, host, view, native, audio } = setup();
+  await audio("transcript", { text: "发给小黄", utterance: "u", final: false });
   await audio("transcript", { text: "发给小黄，", utterance: "u", final: false });
   cmd("mic");
   assert.equal(native.at(-1).action, "drain");
@@ -408,6 +413,7 @@ test("a drained capture can start the first task from its final but Esc cancels 
 test("silent reopen waits for audio readiness, then releases just the new capture", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { bridge, cmd, host, native, audio } = setup();
+  await audio("transcript", { text: "继续", final: false });
   await audio("transcript", { text: "继续，", final: false });
   cmd("mic");
   cmd("mic");
@@ -484,6 +490,7 @@ test("text submitted during drain runs once after the spoken task settles", asyn
 
 test("an oversized supplemental final releases a pending correction as failed", async () => {
   const { audio, host } = setup();
+  await audio("transcript", { text: "查小王", final: false });
   await audio("transcript", { text: "查小王，", final: false });
   await audio("transcript", { text: "查小黄，", final: false });
   await audio("transcript", { text: "查小黄，" + "字".repeat(24000), final: true });
@@ -509,6 +516,7 @@ test("developer receives pre-submit drafts, pauses, decision and final on one cl
     await send("transcript", { text: "打开" });
     await send("transcript", { text: "打开日历" });
     await send("pause", { quietMs: 200 });
+    await send("transcript", { text: "打开日历" });
     await send("pause", { quietMs: 400 });
     await send("transcript", { text: "打开日历。", final: true });
     assert.deepEqual(
@@ -528,11 +536,11 @@ test("developer receives pre-submit drafts, pauses, decision and final on one cl
     const points = traces.flatMap((m) => m.points);
     assert.deepEqual(
       points.map((p) => p.kind),
-      ["activity", "partial", "partial", "pause", "update", "pause", "final"],
+      ["activity", "partial", "partial", "pause", "partial", "update", "pause", "final"],
     );
     assert.equal(points[1].text, "打开");
     assert.equal(points[3].quietMs, 200);
-    assert.equal(points[4].reason, "短停顿");
+    assert.equal(points[5].reason, "短停顿");
     assert.ok(points[0].atMs <= 0 && points.at(-1).atMs >= 0);
     assert.ok(!JSON.stringify(host).includes("points"));
   }
@@ -542,6 +550,8 @@ test("late transcript during silence uses the audio boundary, speech resumption 
   const { host, audio } = setup();
   await audio("activity");
   await audio("pause", { quietMs: 200, utterance: "u" });
+  await audio("transcript", { text: "打开通讯录", utterance: "u" });
+  assert.equal(host.length, 0);
   await audio("transcript", { text: "打开通讯录", utterance: "u" });
   assert.equal(host[0].text, "打开通讯录");
   await audio("pause", { quietMs: 0, utterance: "u" });
@@ -560,6 +570,7 @@ test("a pause of the wrong utterance or a cancelled phrase cannot restart a task
   await audio("pause", { quietMs: 400, utterance: "old" });
   assert.equal(host.length, 0);
   await audio("pause", { quietMs: 200, utterance: "new" });
+  await audio("transcript", { text: "打开日历", utterance: "new" });
   cmd("stop");
   await audio("transcript", { text: "打开日历然后查看周末", utterance: "new" });
   await audio("pause", { quietMs: 400, utterance: "new" });
@@ -592,6 +603,8 @@ test("Windows warms once and submits stable clauses, corrections and the matchin
   await send("ready");
   await send("transcript", { text: "打开日历" });
   await send("pause", { quietMs: 200 });
+  assert.deepEqual(host.map(m => m.type), ["mic_open"]);
+  await send("transcript", { text: "打开日历" });
   await send("pause", { quietMs: 0 });
   await send("transcript", { text: "打开提醒" });
   await send("transcript", { text: "打开提醒" });

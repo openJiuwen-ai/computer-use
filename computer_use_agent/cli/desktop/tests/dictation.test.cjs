@@ -3,7 +3,12 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Dictation } = require("../dist/dictation.js");
 
-test("submit complete clauses immediately, preserving cumulative text and only the unsent draft", () => {
+function submit(d, words) {
+  assert.equal(d.advance(words, false).event, undefined);
+  assert.equal(d.advance(words, false).event, "update");
+}
+
+test("submit confirmed clauses, preserving cumulative text and only the unsent draft", () => {
   const d = new Dictation();
   assert.equal(d.submitted, false);
   assert.deepEqual(d.advance("打开日历", false), { draft: "打开日历", version: 0 });
@@ -11,6 +16,7 @@ test("submit complete clauses immediately, preserving cumulative text and only t
   assert.equal(d.submitted, true);
   assert.deepEqual(d.advance("打开日历，切到月", false), { draft: "切到月", version: 1 });
   const text = "打开日历, 切到周视图。看明天；";
+  assert.equal(d.advance(text + "再", false).event, undefined);
   assert.deepEqual(d.advance(text + "再", false), { event: "update", text, draft: "再", version: 2 });
   assert.deepEqual(d.advance(text + "再", false), { draft: "再", version: 2 });
   assert.deepEqual(d.advance("打开日历切到周视图，看明天再", false), { draft: "再", version: 2 });
@@ -19,6 +25,7 @@ test("submit complete clauses immediately, preserving cumulative text and only t
 
 test("a final confirmation survives punctuation and spacing changes without replay", () => {
   const d = new Dictation();
+  assert.equal(d.advance("Go now", false).event, undefined);
   assert.deepEqual(d.advance("Go, now!", false), { event: "update", text: "Go, now!", draft: "", version: 1 });
   assert.deepEqual(d.advance("Go now。", false), { draft: "", version: 1 });
   assert.deepEqual(d.advance("Go now.", true), { event: "final", text: "Go now.", draft: "", version: 1 });
@@ -27,17 +34,19 @@ test("a final confirmation survives punctuation and spacing changes without repl
 
 test("hold once and accept a stable replacement even while the following clause grows", () => {
   const d = new Dictation();
-  d.advance("打开通讯录，找到小王，", false);
+  submit(d, "打开通讯录，找到小王，");
   assert.deepEqual(d.advance("打开通讯录，找到小张，发", false).event, "hold");
   assert.equal(d.advance("打开通讯录，找到小李，发消", false).event, undefined);
   const text = "打开通讯录，找到小李，发消息。";
-  assert.deepEqual(d.advance(text + "内容", false), { event: "update", text, draft: "内容", version: 2 });
-  assert.deepEqual(d.advance(text, true), { event: "final", text, draft: "", version: 2 });
+  assert.deepEqual(d.advance(text + "内容", false), {
+    event: "update", text: "打开通讯录，找到小李，", draft: "发消息。内容", version: 2,
+  });
+  assert.deepEqual(d.advance(text, true), { event: "final", text, draft: "", version: 3 });
 });
 
 test("an incomplete correction cannot resubmit the unaffected first clause", () => {
   const d = new Dictation();
-  d.advance("打开通讯录，找到小王，", false);
+  submit(d, "打开通讯录，找到小王，");
   assert.equal(d.advance("打开通讯录，找到小张", false).event, "hold");
   assert.equal(d.advance("打开通讯录，找到小张", false).event, undefined);
   const text = "打开通讯录，找到小张";
@@ -46,7 +55,7 @@ test("an incomplete correction cannot resubmit the unaffected first clause", () 
 
 test("a transient name rewrite resumes the previous version without replay", () => {
   const d = new Dictation();
-  d.advance("找小王，", false);
+  submit(d, "找小王，");
   assert.equal(d.advance("找小李，", false).event, "hold");
   assert.deepEqual(d.advance("找小王。继续", false), { event: "resume", draft: "继续", version: 1 });
   assert.deepEqual(d.advance("找小王。继续", false), { draft: "继续", version: 1 });
@@ -60,7 +69,7 @@ test("empty or punctuation-only input cannot submit a command and a missing fina
     assert.deepEqual(d.advance(text, false), { draft: "", version: 0 });
     assert.deepEqual(new Dictation().advance(text, true), { draft: "", version: 0 });
   }
-  d.advance("继续！", false);
+  submit(d, "继续！");
   assert.deepEqual(d.advance("  ", true), { event: "failed", draft: "", version: 1 });
 });
 
@@ -76,12 +85,13 @@ test("numeric punctuation, domains and query parameters stay inside one clause",
     assert.deepEqual(d.advance(draft, false), { draft, version: 0 });
   }
   const text = "输入3.14和1,000到example.com；";
+  assert.equal(d.advance(text.slice(0, -1), false).event, undefined);
   assert.deepEqual(d.advance(text + "下一步", false), { event: "update", text, draft: "下一步", version: 1 });
 });
 
 test("a decimal point is meaningful when comparing revisions", () => {
   const d = new Dictation();
-  d.advance("输入1.5，", false);
+  submit(d, "输入1.5，");
   assert.equal(d.advance("输入15，", false).event, "hold");
   assert.deepEqual(d.advance("输入15。", true), { event: "final", text: "输入15。", draft: "", version: 2 });
 });
@@ -96,6 +106,7 @@ test("quoted body punctuation stays literal, including when the quote is still o
     const body = "输入" + open + "你好，世界！";
     assert.deepEqual(d.advance(body, false), { draft: body, version: 0 });
     const text = body + close + "，";
+    assert.equal(d.advance(body + close, false).event, undefined);
     assert.deepEqual(d.advance(text, false), { event: "update", text, draft: "", version: 1 });
     assert.equal(d.advance(text.replace("你好，", "你好。"), true).version, 2);
   }
@@ -108,7 +119,7 @@ test("an apostrophe inside a word does not end a single-quoted body", () => {
 
 test("a longer name sharing a prefix is a second rewrite, not confirmation", () => {
   const d = new Dictation();
-  d.advance("找王明，", false);
+  submit(d, "找王明，");
   assert.equal(d.advance("找李明，", false).event, "hold");
   assert.equal(d.advance("找李明华，", false).event, undefined);
   const text = "找李明华，";
@@ -117,7 +128,7 @@ test("a longer name sharing a prefix is a second rewrite, not confirmation", () 
 
 test("a stable deletion of a previously submitted clause revises the text", () => {
   const d = new Dictation();
-  d.advance("打开通讯录，找小王，", false);
+  submit(d, "打开通讯录，找小王，");
   const text = "打开通讯录，";
   assert.equal(d.advance(text, false).event, "hold");
   assert.deepEqual(d.advance(text, false), { event: "update", text, draft: "", version: 2 });
@@ -147,11 +158,13 @@ test("short pauses submit complete instructions without ending recognition", () 
   const d = new Dictation();
   d.advance("打开日历", false);
   assert.equal(d.pause(100).event, undefined);
-  assert.deepEqual(d.pause(200), { event: "update", text: "打开日历", version: 1, draft: "" });
+  assert.equal(d.pause(200).event, undefined);
+  assert.deepEqual(d.advance("打开日历", false, 200), { event: "update", text: "打开日历", version: 1, draft: "" });
   assert.equal(d.pause(400).event, undefined);
   assert.equal(d.advance("打开日历，", false).event, undefined);
   assert.equal(d.advance("打开日历，切换到周视图", false).event, undefined);
-  assert.equal(d.pause(200).text, "打开日历，切换到周视图");
+  assert.equal(d.pause(200).event, undefined);
+  assert.equal(d.advance("打开日历，切换到周视图", false, 200).text, "打开日历，切换到周视图");
   assert.equal(d.advance("打开日历切换到周视图。", true).version, 2);
 });
 
@@ -162,7 +175,8 @@ test("a stable action can start without silence but an arbitrary common prefix c
   const other = new Dictation();
   other.advance("搜索充电", false);
   assert.equal(other.advance("搜索充电宝", false).event, undefined);
-  assert.equal(other.pause(200).text, "搜索充电宝");
+  assert.equal(other.pause(200).event, undefined);
+  assert.equal(other.advance("搜索充电宝", false, 200).text, "搜索充电宝");
 });
 
 test("soft cuts avoid unfinished language, quoted commands, URLs, units and numbers", () => {
@@ -190,7 +204,7 @@ test("soft cuts avoid unfinished language, quoted commands, URLs, units and numb
 
 test("silence never counts as the second observation of a rewrite", () => {
   const d = new Dictation();
-  d.advance("打开相册", false);
+  submit(d, "打开相册");
   assert.equal(d.pause(200).version, 1);
   assert.equal(d.advance("打开相机", false).event, "hold");
   assert.equal(d.pause(400).event, undefined);
@@ -200,7 +214,7 @@ test("silence never counts as the second observation of a rewrite", () => {
 
 test("pending correction never commits the unchanged action preceding a partial name", () => {
   const d = new Dictation();
-  d.advance("打开通讯录然后找到小王，", false);
+  submit(d, "打开通讯录然后找到小王，");
   assert.equal(d.advance("打开通讯录然后找到小张", false).event, "hold");
   assert.equal(d.advance("打开通讯录然后找到小张的", false).event, undefined);
   assert.equal(d.advance("打开通讯录然后找到小张的电话", true).version, 2);
@@ -209,11 +223,13 @@ test("pending correction never commits the unchanged action preceding a partial 
 test("a short pause carries through a delayed transcript and an incomplete clause waits", () => {
   const d = new Dictation();
   assert.equal(d.advance("帮我去", false, 200).event, undefined);
-  assert.equal(d.advance("帮我去图书馆", false, 200).event, "update");
+  assert.equal(d.advance("帮我去图书馆", false, 200).event, undefined);
+  assert.equal(d.advance("帮我去图书馆", false, 400).event, "update");
   assert.equal(d.advance("帮我去图书馆", true).version, 1);
   const noun = new Dictation();
   noun.advance("蓝色帆布包", false);
   assert.equal(noun.pause(200).event, undefined);
+  assert.equal(noun.advance("蓝色帆布包", false, 200).event, undefined);
   assert.equal(noun.pause(400).event, "update");
 });
 
@@ -225,6 +241,65 @@ test("verbs inside a search query are not separate commands", () => {
     const d = new Dictation();
     d.advance(head, false);
     assert.equal(d.advance(head + rest, false).event, undefined);
-    assert.equal(d.pause(200).text, head + rest);
+    assert.equal(d.pause(200).event, undefined);
+    assert.equal(d.advance(head + rest, false, 200).text, head + rest);
   }
+});
+
+test("a SenseVoice window can invent terminal punctuation before the object is audible", () => {
+  const d = new Dictation();
+  assert.deepEqual(d.advance("找开信。", false), { draft: "找开信。", version: 0 });
+  assert.equal(d.pause(200).event, undefined);
+  assert.equal(d.advance("打开系统设置。", false).event, undefined);
+  assert.equal(d.pause(400).event, undefined);
+  assert.deepEqual(d.advance("打开系统设置，然后打开微信。", false), {
+    event: "update", text: "打开系统设置，", draft: "然后打开微信。", version: 1,
+  });
+  assert.deepEqual(d.advance("打开系统设置，然后打开微信。", true), {
+    event: "final", text: "打开系统设置，然后打开微信。", draft: "", version: 2,
+  });
+});
+
+test("a correction must not carry a fresh unconfirmed clause along with it", () => {
+  const d = new Dictation();
+  d.advance("打开日记。", false);
+  d.advance("打开日记。", false);
+  assert.equal(d.advance("打开日历。", false).event, "hold");
+  assert.equal(d.advance("打开日历，发消息。", false).text, "打开日历，");
+  assert.equal(d.advance("打开日历。", true).version, 2);
+});
+
+test("a pause alone cannot promote a changing command", () => {
+  const d = new Dictation();
+  d.advance("打开", false);
+  d.advance("打开日历", false);
+  assert.equal(d.pause(200).event, undefined);
+  assert.equal(d.pause(400).event, undefined);
+  assert.equal(d.advance("打开日历", false, 400).text, "打开日历");
+});
+
+test("window-final punctuation cannot complete a missing object or a partial time", () => {
+  for (const words of ["帮我打开。", "把会议改到明天下午3点。", "帮我搜索。"]) {
+    const d = new Dictation();
+    assert.equal(d.advance(words, false).event, undefined);
+    assert.equal(d.advance(words, false, 400).event, undefined);
+    assert.equal(d.pause(400).event, undefined);
+    assert.equal(d.advance(words, true).event, "final");
+  }
+});
+
+test("a shorter corrected name needs its own confirmation before the following clause", () => {
+  const d = new Dictation();
+  submit(d, "找王明，");
+  assert.equal(d.advance("找李明华。", false).event, "hold");
+  assert.equal(d.advance("找李明，发消息。", false).event, undefined);
+  assert.equal(d.advance("找李明，发消息给他。", false).text, "找李明，");
+});
+
+test("an empty decode breaks confirmation, including for automatic punctuation", () => {
+  const d = new Dictation();
+  assert.equal(d.advance("打开日历。", false).event, undefined);
+  assert.equal(d.advance("", false).event, undefined);
+  assert.equal(d.advance("打开日历。", false).event, undefined);
+  assert.equal(d.advance("打开日历。", false).event, "update");
 });

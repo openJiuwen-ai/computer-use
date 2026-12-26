@@ -74,7 +74,7 @@ const heading = withClose(
 function micButton() {
   if (!voiceEnabled()) return "";
   if (voiceState.preparing) return button("mic", spinner, "正在准备本机语音，点击取消准备", dev ? "mic" : "round");
-  if (voiceState.downloading) return button("mic", spinner, "正在下载中文听写模型", dev ? "mic" : "round", true);
+  if (voiceState.downloading) return button("mic", spinner, "正在下载 SenseVoice Small 听写模型", dev ? "mic" : "round", true);
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
   if (on && !dev && !voiceState.preparing) {
@@ -203,7 +203,7 @@ function audioStatus() {
   if (voiceState.preparing) return voiceState.preparationText || "正在准备语音";
   if (!voiceState.active) return "麦克风已关";
   if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
-  if (!isRealtime()) return "本机听写 · Zipformer";
+  if (!isRealtime()) return "本机听写 · SenseVoice Small";
   return voiceState.speaking ? "原声上传中" : "本机检测中";
 }
 function pictureStatus() {
@@ -339,15 +339,16 @@ function popup() {
         body += note(
           (isRealtime()
             ? "停顿约 1.2 秒自动发送。"
-            : "听写出现标点、稳定短语或短暂停顿时可提前提交，停顿约 1.2 秒定稿。") +
+            : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
             "任务进行中可继续补充，结束后再听 5 秒。",
         );
         body += note(
           isRealtime()
             ? "检测到人声后上传原始语音。附近的人声也可能被发送。"
-            : "普通话在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
+            : "普通话和中英混说在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
         );
-        if (bridge.windows) body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
+        if (!isRealtime() || bridge.windows)
+          body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
       }
       body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务" + (voiceEnabled() ? "并关麦。" : "。"));
       break;

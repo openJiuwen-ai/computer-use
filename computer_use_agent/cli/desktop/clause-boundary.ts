@@ -1,7 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-// These are boundary cues, not a list of supported actions. Explicit punctuation
-// and the final transcript don't depend on this heuristic.
+// These cues apply only to interim text. The final transcript is authoritative.
 const action =
   /^(?:打开|启动|切换到|转到|进入|访问|找到|查找|查看|搜索|搜一下|选择|点击|新建|创建|设置|改成|换成|关闭|返回|复制|粘贴|写入|输入|发给|发送给|用|使用|通过|去|到|在|找|搜|查)/u;
 const transition =
@@ -13,10 +12,15 @@ const incomplete =
 const literal = /^(?:输入|写入|填写|粘贴|键入|内容是|正文是|标题是)/u;
 const numberEnd = /[\d零〇一二三四五六七八九十百千万亿两点]$/u;
 
+export function unfinishedTail(text: string) {
+  const clause = text.replace(/\s+/gu, "").replace(/[，。！？；,.!?;]+$/u, "").replace(lead, "");
+  return !clause || incomplete.test(clause) || numberEnd.test(clause);
+}
+
 // 0: incomplete or ambiguous, 1: phrase, 2: action with a plausible object.
 function shape(text: string) {
+  if (unfinishedTail(text)) return 0;
   const clause = text.replace(/\s+/gu, "").replace(lead, "");
-  if (!clause || incomplete.test(clause) || numberEnd.test(clause)) return 0;
   if (/^(?:继续|返回|撤销|取消|停下|暂停|停止|刷新|重试|下一页|上一页)$/u.test(clause)) return 2;
   const verb = action.exec(clause)?.[0];
   if (!verb) return clause.length >= 4 && /\p{Script=Han}/u.test(clause) ? 1 : 0;
@@ -32,7 +36,8 @@ export function softBoundary(words: string, previous: string, from: number, quie
   while (stable < words.length && words[stable] === previous[stable]) stable++;
   const body = rest.trim().replace(lead, "");
   const value = shape(rest);
-  if (value && quietMs >= (value === 2 ? 200 : 400)) return { end: words.length, reason: "短停顿" };
+  if (value && words === previous && quietMs >= (value === 2 ? 200 : 400))
+    return { end: words.length, reason: "短停顿" };
   if (value === 2 && body.length >= 3 && previous === words && !literal.test(body))
     return { end: words.length, reason: "连续稳定" };
   if (stable <= from || literal.test(body)) return;

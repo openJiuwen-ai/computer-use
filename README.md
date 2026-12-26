@@ -139,7 +139,7 @@ On macOS the Frostwing paper plane shows click, drag and scroll feedback. During
 
 ### openJiuwen CUA floating panel
 
-macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device Mandarin dictation in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
+macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device dictation for Mandarin and mixed Chinese-English speech in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra live
@@ -166,9 +166,9 @@ Check driver status in **更多操作 → 本机权限** or click the permission
 
 **Switch models** through **更多操作 → 模型** or click the model name in the developer view. The menu displays `label`, falling back to `model`. In the [shared configuration](docs/examples/models.yaml), `default_model` selects the startup entry. The protocol is `chat_completions` or `responses` for standard mode and `realtime` for realtime mode. Use `--model-id voice` to choose a startup model. Switch while idle with the microphone off. Success starts a fresh session and restores the model’s draft. Failure preserves the previous session.
 
-**Dictation model on macOS and Windows.** The first standard-mode launch downloads and verifies the Mandarin Zipformer model (about 167 MB) in the background. Text input stays available. For [offline setup](docs/realtime.md#普通话听写模型), run `openjiuwen-cua --import-voice DIR`. Recognition runs locally on the CPU without an API key. Agent warmup and task requests may incur charges.
+**Dictation model on macOS and Windows.** The first standard-mode launch downloads and verifies SenseVoice Small (about 240 MB) for Mandarin and mixed Chinese-English speech in the background. Text input stays available. For [offline setup](docs/realtime.md#本机听写模型), run `openjiuwen-cua --import-voice DIR`. Recognition runs locally on the CPU without an API key. Agent warmup and task requests may incur charges.
 
-**Dictation.** Click the mic to start continuous listening. On Windows and macOS, standard mode shares clause detection, transcript corrections and model warmup. Stable clauses can be submitted during speech or short pauses. A pause of about 1.2 seconds finalizes the phrase. Press Ctrl+Enter on Windows or ⌘ Enter on macOS to finish early. Muting still lets the decoder finish captured audio. On both platforms, realtime mode streams original audio after local speech detection. On Windows, the first realtime mic session prepares the Silero voice detector separately.
+**Dictation.** Click the mic to start continuous listening. On Windows and macOS, standard mode shares clause detection, transcript corrections and model warmup. A clause can be submitted during speech or a short pause once two consecutive transcripts agree on it. A pause of about 1.2 seconds finalizes the phrase. Press Ctrl+Enter on Windows or ⌘ Enter on macOS to finish early. Muting still lets the decoder finish captured audio. On both platforms, realtime mode streams original audio after local speech detection. On Windows, the first realtime mic session prepares the Silero voice detector separately.
 
 - Each complete phrase during execution adds to the current task. Listening continues for five seconds after the answer. A phrase started in that interval can finish. Nearby voices may also become task input. Text tasks leave the microphone off.
 - Muting stops capture while the task continues. In standard mode, 停止任务 stops the task without changing microphone state. The next phrase starts a new task. Esc cancels the task and mutes the microphone. Check the desktop for any actions already dispatched.
