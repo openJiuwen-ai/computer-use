@@ -41,6 +41,72 @@ def test_punctuation_only_transcript_is_not_submitted():
     assert not usable("。")
 
 
+def test_panel_listen_shows_download_progress_before_capture():
+    sent = []
+    gate = asyncio.Event()
+
+    started = asyncio.Event()
+
+    async def prepare(progress):
+        progress("听写模型", 1, 2)
+        started.set()
+        await gate.wait()
+
+    async def mic():
+        yield b"\x00\x00"
+        await asyncio.sleep(3600)
+
+    async def scenario():
+        voice = PanelVoice(
+            sent.append,
+            mic=mic,
+            speech=lambda _pcm, waiting: False,
+            dictation=Dictation("打开"),
+            prepare=prepare,
+        )
+        task = asyncio.create_task(voice.listen("one", False, False))
+        await started.wait()
+        assert {"type": "prepare", "capture": "one", "text": "正在下载听写模型 50%"} in sent
+        assert all(frame["type"] != "ready" for frame in sent)
+        gate.set()
+        await task
+        assert any(frame["type"] == "ready" for frame in sent)
+        await voice.stop()
+
+    asyncio.run(scenario())
+
+
+def test_closing_the_mic_during_download_does_not_start_capture():
+    sent = []
+    gate = asyncio.Event()
+    opened = []
+
+    async def prepare(_progress):
+        await gate.wait()
+
+    async def mic():
+        opened.append(True)
+        yield b"\x00\x00"
+
+    async def scenario():
+        voice = PanelVoice(
+            sent.append,
+            mic=mic,
+            speech=lambda _pcm, waiting: False,
+            dictation=Dictation("打开"),
+            prepare=prepare,
+        )
+        task = asyncio.create_task(voice.listen("one", False, False))
+        await asyncio.sleep(0)
+        await voice.stop()
+        gate.set()
+        await task
+        assert opened == []
+        assert all(frame["type"] != "ready" for frame in sent)
+
+    asyncio.run(scenario())
+
+
 def test_realtime_panel_voice_sends_audio_only_after_speech_starts():
     sent = []
     voice = PanelVoice(sent.append)

@@ -230,6 +230,7 @@ function voiceUpdate(event: PanelEvent) {
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
+  voiceState.preparing = voiceState.active ? asText(event.preparing) : "";
   window.clearInterval(countdown);
   if (dev && voiceState.remaining > 1) {
     // Countdown is presentation only. The host alone closes the microphone.

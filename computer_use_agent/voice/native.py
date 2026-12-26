@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from .capture import MicrophoneError, microphone
 from .detect import load_speech
 from .endpoint import Endpoint
+from .model import prepare_voice_models, progress_text
 
 _FOLLOW_UP = 5.0
 _PCM_CHUNK = 40000
@@ -30,11 +31,15 @@ class PanelVoice:
         mic: Callable[[], AsyncIterator[bytes]] = microphone,
         speech: Callable | None = None,
         dictation=None,
+        prepare=None,
     ):
         self.send = send
         self.mic = mic
         self.speech = speech
         self.dictation = dictation
+        self.prepare = prepare
+        self.preparing = ""
+        self._prepare_task: asyncio.Task | None = None
         self.capture = ""
         self.realtime = False
         self.endpoint: Endpoint | None = None
@@ -72,6 +77,54 @@ class PanelVoice:
         elif action == "finish":
             await self.finish()
 
+    def start_prepare(self) -> None:
+        if self.prepare is None and self.speech is not None:
+            return
+        task = self._prepare_task
+        if task is not None and task.done() and (task.cancelled() or task.exception() is not None):
+            self._prepare_task = None
+        if self._prepare_task is None:
+            self._prepare_task = asyncio.create_task(self._prepare())
+
+    async def _prepare(self) -> None:
+        if self.prepare is not None:
+            await self.prepare(self._progress)
+            return
+        loop = asyncio.get_running_loop()
+
+        def report(label: str, done: int, total: int) -> None:
+            loop.call_soon_threadsafe(self._progress, label, done, total)
+
+        await asyncio.to_thread(prepare_voice_models, report)
+
+    def _progress(self, label: str, done: int, total: int) -> None:
+        text = progress_text(label, done, total)
+        if text == self.preparing:
+            return
+        self.preparing = text
+        if self.capture:
+            self._emit("prepare", {"text": self.preparing})
+
+    async def _await_prepare(self, capture: str, realtime: bool) -> bool:
+        self.start_prepare()
+        task = self._prepare_task
+        if task is None:
+            return True
+        if not task.done():
+            self._emit("prepare", {"text": self.preparing or "正在准备本机语音模型。"})
+        failed = False
+        try:
+            await task
+        except Exception:  # noqa: BLE001 - realtime can keep going with voice detection alone
+            failed = True
+        if self.capture != capture:
+            return False
+        if failed and not realtime:
+            self._emit("failure", {"error": "本机语音模型准备失败，请检查网络后重新开麦。"})
+            await self.stop()
+            return False
+        return True
+
     async def listen(self, capture: str, realtime: bool, active_task: bool) -> None:
         await self.stop()
         self.capture = capture
@@ -80,6 +133,8 @@ class PanelVoice:
         self.deadline = 0.0
         self.onset = 0.0
         self._phrase = bytearray()
+        if not await self._await_prepare(capture, realtime):
+            return
         speech = self.speech if self.speech is not None else await asyncio.to_thread(load_speech)
         self.endpoint = Endpoint(speech, auto=realtime and not active_task)
         if not realtime and self.dictation is None:
@@ -197,6 +252,7 @@ async def _serve() -> None:
         sys.stdout.flush()
 
     voice = PanelVoice(send)
+    voice.start_prepare()
     while True:
         line = await asyncio.to_thread(sys.stdin.readline)
         if not line:

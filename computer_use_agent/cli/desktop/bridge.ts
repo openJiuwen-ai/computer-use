@@ -24,6 +24,7 @@ export class Bridge {
   private speaking = false;
   private utterance = "";
   private text = "";
+  private preparing = "";
   private waiting = false;
   private grants: Frame = {};
   private local: Frame = {};
@@ -62,6 +63,7 @@ export class Bridge {
       speaking: this.speaking,
       recordingFirst: this.realtime && this.speaking && !this.utterance,
       text: this.dev ? this.text : undefined,
+      preparing: this.preparing,
       error,
       remaining: this.waiting ? 5 : undefined,
     });
@@ -95,6 +97,7 @@ export class Bridge {
     }
     this.capture = this.utterance = "";
     this.speaking = false;
+    this.preparing = "";
     this.clearDeadline();
     this.listen(error);
     this.text = "";
@@ -189,6 +192,7 @@ export class Bridge {
         if (this.switching) return;
         this.ports.releaseFocus();
         this.capture = randomUUID();
+        this.preparing = "";
         this.listen();
         if (this.busy && this.realtime) this.write({ action: "monitor_on", id: this.token });
         this.ports.native({ action: "listen", realtime: this.realtime, activeTask: this.busy, capture: this.capture });
@@ -203,6 +207,10 @@ export class Bridge {
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
     if (msg.type === "ready") this.ports.native({ action: "permissions" });
+    if (msg.type === "ready" && this.capture && msg.capture === this.capture) {
+      this.preparing = "";
+      this.listen();
+    }
     if (msg.type === "permissions") {
       this.local = { microphone: msg.microphone, speech: msg.speech };
       if (this.grants.type) this.ports.view({ ...this.grants, ...this.local, request: undefined });
@@ -212,6 +220,10 @@ export class Bridge {
     if (msg.type === "start" && this.opening) await this.opening;
     if (!this.capture || msg.capture !== this.capture) return;
     switch (msg.type) {
+      case "prepare":
+        this.preparing = String(msg.text || "正在准备本机语音模型。");
+        this.listen();
+        break;
       case "expired":
         if (this.waiting) this.mute();
         break;

@@ -18,6 +18,7 @@ from .asr import LocalDictation
 from .capture import MicrophoneError, microphone
 from .detect import load_speech
 from .endpoint import Endpoint
+from .model import prepare_voice_models, progress_text
 
 _FOLLOW_UP = 5.0
 _EOF = object()
@@ -230,13 +231,26 @@ async def run(serve, args, settings) -> None:
     if getattr(args, "realtime", False) and catalog is None:
         mode = "realtime"
     dictation = None
+    shown = ""
+
+    def download(label: str, done: int, total: int) -> None:
+        nonlocal shown
+        text = progress_text(label, done, total)
+        if text != shown:
+            report(text)
+            shown = text
+
+    report("正在准备本机语音模型。首次使用会下载到用户目录，之后直接复用。")
+    try:
+        await asyncio.to_thread(prepare_voice_models, download, dictation=mode == "normal")
+    except Exception:  # noqa: BLE001 - typed commands stay available when the local model cannot start
+        if mode == "normal":
+            report("本机听写暂不可用，仍可直接输入文字。")
     if mode == "normal":
-        report("正在准备本机听写。")
         try:
             dictation = await asyncio.to_thread(LocalDictation)
         except Exception:  # noqa: BLE001 - typed commands stay available when the local model cannot start
             report("本机听写暂不可用，仍可直接输入文字。")
-    report("正在准备人声检测。")
     speech = await asyncio.to_thread(load_speech)
     endpoint = Endpoint(speech)
     incoming: asyncio.Queue[dict] = asyncio.Queue()

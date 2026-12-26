@@ -75,7 +75,7 @@ function micButton() {
   if (!bridge.voice) return "";
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
-  if (on && !dev) {
+  if (on && !dev && !voiceState.preparing) {
     return button("mic", bars(), offLabel, voiceState.speaking ? "round listening speaking" : "round listening");
   }
   const style = dev ? (on ? "mic live" : "mic") : running() || editor.value.trim() ? "round mute" : "round";
@@ -119,6 +119,7 @@ function inputHint() {
   if (dev && running()) return "输入下一条任务…";
   if (dev && visibleTask()) return "继续提问…";
   if (ui.folded || !bridge.voice) return "输入任务…";
+  if (voiceState.preparing) return voiceState.preparing;
   if (dev && voiceState.active) return isRealtime() ? "请说话…" : "请说普通话…";
   return dev ? "输入任务，或点麦克风说话…" : "输入任务，或点麦克风…";
 }
@@ -177,6 +178,9 @@ function environment() {
 }
 
 function issueView() {
+  if (voiceState.active && voiceState.preparing) {
+    return `<div class="issue">${symbolPath("mic", 15)}<span>${escapeText(voiceState.preparing)}</span></div>`;
+  }
   const { missing, label } = permissionSummary();
   const error = settings.notice || settings.configError;
   const showMissing = !dev && missing.some((name) => !["麦克风", "语音识别"].includes(name));
@@ -186,6 +190,7 @@ function issueView() {
 }
 function audioStatus() {
   if (!voiceState.active) return "麦克风已关";
+  if (voiceState.preparing) return voiceState.preparing;
   if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
   if (!isRealtime()) return "本机听写";
   return voiceState.speaking ? "原声上传中" : "本机检测中";
@@ -225,7 +230,7 @@ function developerTask() {
 }
 function developerStrip() {
   const task = visibleTask();
-  const phase = task?.phase || (voiceState.active ? "正在听" : "就绪");
+  const phase = task?.phase || (voiceState.preparing ? "准备中" : voiceState.active ? "正在听" : "就绪");
   const description = task?.running
     ? task.count
       ? `${task.count} 次工具调用`
@@ -318,6 +323,7 @@ function popup() {
             ? "检测到人声后上传原始语音。附近的人声也可能被发送。"
             : "普通话在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
         );
+        if (bridge.windows) body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
       }
       body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务" + (bridge.voice ? "并关麦。" : "。"));
       break;

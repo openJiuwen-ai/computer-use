@@ -12,7 +12,7 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, timingShares, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, developerStrip, timingShares, audioStatus, issueView, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -304,4 +304,15 @@ test("release changes the mic in place while listening, speaking, running and aw
     voiceState.remaining = 0;
     assert.equal(inputControls(), mic);
   }
+});
+
+test("first-run model download is shown as progress instead of listening", () => {
+  const { inputHint, inputControls, voiceState, audioStatus, issueView } = panel(false, true);
+  voiceState.active = true;
+  voiceState.preparing = "正在下载听写模型 42%";
+  assert.equal(inputHint(), "正在下载听写模型 42%");
+  assert.equal(audioStatus(), "正在下载听写模型 42%");
+  assert.match(issueView(), /正在下载听写模型 42%/);
+  assert.doesNotMatch(inputControls(), /class="wave"/);
+  assert.match(inputControls(), /data-act="mic"/);
 });

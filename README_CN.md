@@ -162,7 +162,7 @@ uv run --no-sync jiuwen-cua --dev
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**语音。** macOS 和 Windows 都用 `uv run --no-sync jiuwen-cua` 打开悬浮窗，再手动开麦。开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。Windows 首次使用普通听写或人声检测时，模型下载到 `~/.computer-use/voice`。
+**语音。** macOS 和 Windows 都用 `uv run --no-sync jiuwen-cua` 打开悬浮窗，再手动开麦。开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。`uv sync` 只安装运行库。Windows 首次打开悬浮窗时，会在后台把约 230 MB 的本机语音模型下载到 `~/.computer-use/voice`，并校验后复用；文字任务可以同时进行。如果这时开麦，面板会显示下载进度，完成后再开始收音。也可提前执行 `uv run --no-sync python -m computer_use_agent.voice.model`。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。

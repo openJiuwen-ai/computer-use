@@ -96,6 +96,22 @@ test("a multi-frame tool result reaches the developer view only once", () => {
   );
 });
 
+test("an unavailable voice helper turns the microphone off", async () => {
+  const { bridge, view } = setup();
+  await bridge.native({ type: "unavailable" });
+  assert.equal(view.at(-1).active, false);
+  assert.equal(view.at(-1).error, "本机语音组件不可用。");
+});
+
+test("model download progress is shown before the microphone is ready", async () => {
+  const { audio, view } = setup();
+  await audio("prepare", { text: "正在下载听写模型 42%" });
+  assert.equal(view.at(-1).active, true);
+  assert.equal(view.at(-1).preparing, "正在下载听写模型 42%");
+  await audio("ready");
+  assert.equal(view.at(-1).preparing, "");
+});
+
 test("an old capture cannot deliver audio or close a later follow-up", async () => {
   const { cmd, host, audio, view } = setup(true);
   await audio("start");

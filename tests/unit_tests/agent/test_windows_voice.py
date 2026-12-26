@@ -3,12 +3,14 @@
 
 import hashlib
 import math
+import subprocess
+import sys
 from array import array
 
 from computer_use_agent.voice.capture import _Resampler, to_mono
 from computer_use_agent.voice.console import Console
 from computer_use_agent.voice.endpoint import FRAME, RATE, Endpoint
-from computer_use_agent.voice.model import VAD_SHA256, _installed, ensure_file
+from computer_use_agent.voice.model import VAD_SHA256, _installed, ensure_file, progress_text
 
 
 def pcm(seconds, amplitude=0, freq=220):
@@ -89,8 +91,65 @@ def test_wasapi_frames_become_16k_mono():
     assert list(samples) == [600, 0]
 
 
+def test_windows_speech_runtime_loads_beside_the_system_onnxruntime():
+    if sys.platform != "win32":
+        return
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sherpa_onnx; from computer_use_agent.voice.detect import load_speech; load_speech()",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_published_silero_digest_is_pinned():
     assert VAD_SHA256 == "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+
+
+def test_download_progress_is_reported_for_a_missing_model(tmp_path, monkeypatch):
+    path = tmp_path / "silero_vad.onnx"
+    payload = b"fresh-vad"
+    digest = hashlib.sha256(payload).hexdigest()
+    seen = []
+
+    class Response:
+        def __init__(self):
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            self._data = payload
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _size):
+            data, self._data = self._data, b""
+            return data
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
+    assert (
+        ensure_file(
+            path,
+            "https://example.invalid/silero_vad.onnx",
+            digest,
+            lambda done, total: seen.append((done, total)),
+        )
+        == path
+    )
+    assert seen[0] == (0, len(payload))
+    assert seen[-1] == (len(payload), len(payload))
+    assert path.read_bytes() == payload
+
+
+def test_progress_text_uses_percent_when_the_size_is_known():
+    assert progress_text("听写模型", 114, 228) == "正在下载听写模型 50%"
 
 
 def test_matching_cached_model_is_not_downloaded_again(tmp_path, monkeypatch):

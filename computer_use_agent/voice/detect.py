@@ -7,9 +7,7 @@ from array import array
 from pathlib import Path
 
 from .endpoint import EnergySpeech
-from .model import VAD_SHA256, ensure_file, voice_dir
-
-_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+from .model import VAD_SHA256, VAD_URL, ensure_file, voice_dir
 
 
 class SileroSpeech:
@@ -43,7 +41,7 @@ class SileroSpeech:
 def load_speech():
     """Return a voiced(pcm, waiting) callable. Energy detection is used if Silero cannot start."""
     try:
-        model = ensure_file(voice_dir() / "silero_vad.onnx", _VAD_URL, VAD_SHA256)
+        model = ensure_file(voice_dir() / "silero_vad.onnx", VAD_URL, VAD_SHA256)
         detector = SileroSpeech(model)
     except Exception:  # noqa: BLE001 - a missing model or runtime must not block the energy fallback
         energy = EnergySpeech()
