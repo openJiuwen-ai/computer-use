@@ -342,6 +342,28 @@ test("numbers, website names and bare delimiters do not submit fragments", async
   assert.equal(host[0].text, "输入3.14和1,000到example.com；");
 });
 
+test("empty previews never pause submitted work on either platform, but a missing final still fails", async () => {
+  for (const windows of [false, true]) {
+    const host = [], native = [];
+    const bridge = new Bridge({
+      host: m => host.push(m), native: m => native.push(m), view() {}, releaseFocus() {},
+    }, false, false, windows);
+    bridge.command({ action: "mic" });
+    const capture = native.at(-1).capture;
+    const send = (type, fields = {}) => bridge.native({ type, capture, utterance: "1", ...fields });
+    await send("ready");
+    await send("transcript", { text: "打开日历" });
+    await send("transcript", { text: "打开日历，" });
+    await send("transcript", { text: "" });
+    await send("pause", { quietMs: 400 });
+    await send("transcript", { text: "打开日历。" });
+    await send("transcript", { text: "，！" });
+    assert.deepEqual(host.map(m => m.event ?? m.type), ["mic_open", "update"]);
+    await send("skipped");
+    assert.deepEqual(host.slice(1).map(m => [m.event, m.seq, m.version]), [["update", 1, 1], ["failed", 2, 1]]);
+  }
+});
+
 test("a provisional change holds the previous version and final takes precedence", async () => {
   const { host, audio } = setup();
   await audio("transcript", { text: "打开日历", final: false });

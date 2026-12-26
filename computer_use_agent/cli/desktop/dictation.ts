@@ -50,14 +50,15 @@ function scan(words: string, sent: string, previous?: Hypothesis) {
       if (isPause(token, before, after)) {
         // The next partial can turn "3." or "1," into "3.14" or "1,000".
         if (!after && /\d/.test(before) && (token === "." || token === ",")) continue;
-        // SenseVoice punctuates even a truncated recording. Only the part
-        // already heard in the last decode can cross a clause boundary.
-        if (!after && /[。！？.!?]/u.test(token) && unfinishedTail(key)) continue;
+        // SenseVoice can append several marks to a truncated recording.
+        // A second mark is not evidence that the next clause has started.
+        const continued = after && meaningful.test(words.slice(index + 1));
+        if (!continued && unfinishedTail(key, token)) continue;
         boundaries.add(key.length);
         // A shorter replacement (e.g. 李明 after 李明华) needs its own
         // confirmation, even if the next clause has already started.
         const aligned = key.startsWith(sent) || previous?.boundaries.has(key.length);
-        if (key === previous?.key || (after && aligned && previous?.key.startsWith(key))) {
+        if (key === previous?.key || (continued && aligned && previous?.key.startsWith(key))) {
           complete = key;
           end = index + 1;
         }
@@ -112,11 +113,13 @@ export class Dictation {
     this.hypothesis = current;
     const { key, complete, end, tail } = current;
     const version = this.version;
-    if (final) {
-      if (meaningful.test(key)) return this.commit("final", key, words, "");
-      if (this.submitted) return { event: "failed", draft: "", version };
+    // A blank preview breaks consecutive evidence above. It says nothing
+    // about the submitted text, so it cannot start or release a hold.
+    if (!meaningful.test(key)) {
+      if (final && this.submitted) return { event: "failed", draft: "", version };
       return { draft: "", version };
     }
+    if (final) return this.commit("final", key, words, "");
 
     const held = this.held;
     const draft = words.slice(end).trimStart();

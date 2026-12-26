@@ -12,9 +12,13 @@ const incomplete =
 const literal = /^(?:输入|写入|填写|粘贴|键入|内容是|正文是|标题是)/u;
 const numberEnd = /[\d零〇一二三四五六七八九十百千万亿两点]$/u;
 
-export function unfinishedTail(text: string) {
+export function unfinishedTail(text: string, mark = "") {
   const clause = text.replace(/\s+/gu, "").replace(/[，。！？；,.!?;]+$/u, "").replace(lead, "");
-  return !clause || incomplete.test(clause) || numberEnd.test(clause);
+  if (!clause || incomplete.test(clause)) return true;
+  // A clause separator can finish an explicit decimal value for dictation.
+  // A pause or an automatic full stop alone cannot disambiguate a number.
+  if (/[，,；;]/u.test(mark) && literal.test(clause) && /\d\.\d+$/u.test(clause)) return false;
+  return numberEnd.test(clause);
 }
 
 // 0: incomplete or ambiguous, 1: phrase, 2: action with a plausible object.

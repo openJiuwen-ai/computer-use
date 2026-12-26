@@ -303,3 +303,45 @@ test("an empty decode breaks confirmation, including for automatic punctuation",
   assert.equal(d.advance("打开日历。", false).event, undefined);
   assert.equal(d.advance("打开日历。", false).event, "update");
 });
+
+test("an empty preview interrupts consecutive evidence without creating or releasing a real hold", () => {
+  const d = new Dictation();
+  submit(d, "打开日历。");
+  assert.deepEqual(d.advance("  ", false), { draft: "", version: 1 });
+  assert.equal(d.advance("打开日记。", false).event, "hold");
+  assert.deepEqual(d.advance("", false), { draft: "", version: 1 });
+  assert.equal(d.pause(400).event, undefined);
+  assert.equal(d.advance("打开日记。", false).event, undefined);
+  assert.deepEqual(d.advance("打开日记。", false), {
+    event: "update", text: "打开日记。", draft: "", version: 2,
+  });
+  assert.equal(d.advance("打开相册。", false).event, "hold");
+  assert.equal(d.advance("", false).event, undefined);
+  assert.deepEqual(d.advance("打开日记。", false), { event: "resume", draft: "", version: 2 });
+});
+
+test("a trailing comma or semicolon cannot supply a missing object or finish a partial time", () => {
+  for (const mark of ["，", ",", "；", ";"]) {
+    for (const fragment of ["帮我打开", "帮我搜索", "把会议改到明天下午3点"]) {
+      const d = new Dictation();
+      const words = fragment + mark;
+      assert.equal(d.advance(words, false).event, undefined);
+      assert.equal(d.advance(words, false, 400).event, undefined, words);
+      assert.equal(d.pause(400).event, undefined);
+      assert.equal(d.advance(words, true).event, "final");
+    }
+    const ready = new Dictation();
+    submit(ready, "打开日历" + mark);
+    assert.equal(ready.advance("打开日历" + mark, true).version, 1);
+  }
+});
+
+test("a run of pause marks does not count as a continuation of an incomplete command", () => {
+  for (const words of ["帮我打开，。", "帮我搜索, ;", "帮我打开；；"]) {
+    const d = new Dictation();
+    assert.equal(d.advance(words, false).event, undefined);
+    assert.equal(d.advance(words, false, 400).event, undefined, words);
+    assert.equal(d.advance("帮我打开日历。", false).event, undefined);
+    assert.equal(d.advance("帮我打开日历。", false).event, "update");
+  }
+});
