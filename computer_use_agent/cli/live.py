@@ -26,6 +26,38 @@ from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_comm
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 
+_SPEECH = """Speech: each numbered utterance replaces earlier versions of that utterance only.
+Even 终稿 can contain homophones, misspellings, omissions or misplaced sentence breaks.
+Use context and the current UI to silently correct clear transcription errors in speech only. Preserve typed input.
+If ambiguity could change the action, target, amount or exact wording, ask before acting on it.
+Apply later instructions to earlier goals, including cancellations. Keep unaffected goals.
+While 未定稿, immediately do clear, authorized, reversible steps. Judge reversibility by actual effects.
+Separate them from hard-to-undo steps (send, publish, delete, etc.) which MUST wait for 终稿.
+End with WAIT alone only while awaiting 终稿. Never infer consent from finalization.
+After corrections inspect actual effects. Repair only verified reversible changes you made, preserving user edits.
+For irreversible or uncertain effects ask before remediation. Never repeat an effect.
+On 识别失败 preserve progress, never use the failed text as final, ask only for missing input."""
+
+_COMMANDS = (
+    _SPEECH
+    + """
+Compact panel output rules override prose reporting instructions. Use tool calls alone.
+Never narrate, greet or summarize. Keep requested edits and verification.
+End with one control line: DONE for verified completion, BLOCKED for an obstacle, UNVERIFIED for uncertain
+effects or partial results. Only when user input is required, return ASK followed by a space and one short
+question in the user's language. Example: ASK 要打开哪个文件？"""
+)
+
+
+def _command_result(text):
+    line = text.strip()
+    question = line[4:].strip()
+    if line.startswith("ASK ") and len(line.splitlines()) == 1 and question:
+        return {"outcome": "needs_input", "text": question}
+    if line == "DONE":
+        return {"text": ""}
+    return {"outcome": "blocked" if line == "BLOCKED" else "unverified", "text": ""}
+
 
 def child_environment():
     """Keep model credentials out of the panel launcher."""
@@ -92,11 +124,14 @@ async def _commands(reader):
 
 async def _normal_command(session, event):
     text = event.get("text")
-    if event.get("type") == "stop":
+    if event.get("type") == "mic_open":
+        if getattr(session, "warmup", None):
+            session.warmup.open(event.get("capture"), session.busy)
+    elif event.get("type") == "stop":
         session.submit(None)
     elif event.get("type") == "text" and isinstance(text, str) and text.strip():
         session.submit(text.strip())
-    elif event.get("type") == "speech" or event.get("action") == "end_listening":
+    elif event.get("type") in ("speech", "speech_gate"):
         await session.receive(event)
 
 
@@ -131,17 +166,21 @@ def _from_realtime(settings):
 
 
 @asynccontextmanager
-async def _ordinary(settings, send, *, dev=False):
+async def _ordinary(settings, send, *, dev=False, command_only=True):
     from computer_use_agent import create_agent
 
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
     extra = {}
+    if command_only:
+        extra["output_instructions"] = _SPEECH if dev else _COMMANDS
     trace = None
     if dev and not getattr(config, "browser", False):
         from .panel_trace import ordinary_trace
 
         def forward(event):
-            if session.current and not session.pending and not session.closed:
+            if session.pending or session.closed:
+                return
+            if session.current or event.get("kind") == "cache":
                 send(dict(event, id=str(session.revision)))
 
         trace, rail = ordinary_trace(forward)
@@ -154,11 +193,20 @@ async def _ordinary(settings, send, *, dev=False):
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
             if step:
                 event["step"] = True
-            if not busy and session.unconfirmed:
+            compact = command_only and not dev
+            if compact and not busy and not session.unconfirmed:
+                event.update(_command_result(text))
+            elif not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)
 
-        session = Session(agent, publish, report=send, trace=trace)
+        session = Session(agent, publish, report=send, trace=trace, stream_text=dev or not command_only)
+        if command_only and callable(getattr(model, "stream", None)):
+            from .voice_cache import Warmup, supported
+
+            prompt = getattr(agent, "desktop_prompt", None)
+            if prompt and supported(settings) and not config.browser:
+                session.warmup = Warmup(model, agent.toolkit, trace, prompt=prompt)
         session.model_name = settings.get("model")
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
@@ -430,11 +478,12 @@ async def launch(args, settings):
     extra = {"dev": True} if getattr(args, "dev", False) and args.text is None else {}
 
     def normal(send, key=None):
+        options = {"command_only": False} if args.text is not None else extra
         if not catalog:
-            return _ordinary(settings, send, **extra)
+            return _ordinary(settings, send, **options)
         value = catalog.ordinary(key)
         value.setdefault("continuous_observation", True)
-        return _ordinary(_from_realtime(value) if realtime else value, send, **extra)
+        return _ordinary(_from_realtime(value) if realtime else value, send, **options)
 
     if args.text is not None:
         async with normal(lambda _: None, selected) as session:
@@ -519,8 +568,19 @@ def main(argv=None):
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
+    parser.add_argument("--import-voice", type=Path, metavar="DIR", help="从本机目录校验并导入中文听写模型后退出")
     parser.add_argument("--voice", action="store_true", help="用控制台进入语音模式，不打开悬浮窗")
     args = parser.parse_args(argv)
+    if args.import_voice is not None:
+        from .voice_model import prepare
+
+        try:
+            path = prepare(args.import_voice)
+        except (OSError, ValueError) as exc:
+            report(f"中文模型导入失败：{exc}", stream=sys.stderr)
+            return 1
+        report(f"中文听写模型已就绪：{path}")
+        return 0
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
     if args.voice and args.text is not None:
@@ -550,7 +610,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        report("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", stream=sys.stderr)
+        extra = "agent" if args.text is not None else "live"
+        report(f"请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra {extra}。", stream=sys.stderr)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
         report(error, stream=sys.stderr)

@@ -10,6 +10,7 @@ import sys
 import tarfile
 from array import array
 
+from computer_use_agent.cli.panel_input import SpeechInput
 from computer_use_agent.voice.capture import MicrophoneError, _Resampler, microphone, to_mono
 from computer_use_agent.voice.console import Console
 from computer_use_agent.voice.endpoint import FRAME, RATE, Endpoint
@@ -18,9 +19,9 @@ from computer_use_agent.voice.model import (
     _extract_archive,
     _installed,
     ensure_file,
-    main as prepare_models,
     progress_text,
 )
+from computer_use_agent.voice.model import main as prepare_models
 
 
 def pcm(seconds, amplitude=0, freq=220):
@@ -245,6 +246,7 @@ def test_console_routes_ordinary_and_realtime_phrases():
     ordinary.receive({"type": "status", "id": "3", "busy": True, "text": "正在处理"})
     ordinary.submit_text("打开计算器")
     assert sent[-1]["type"] == "speech" and sent[-1]["id"] == "3"
+    assert SpeechInput().receive(sent[-1]) is True
 
     sent.clear()
     live = Console(sent.append, mode="realtime")

@@ -23,8 +23,10 @@ SENSEVOICE_URL = (
 SENSEVOICE_FILES = (
     (
         "model.int8.onnx",
-        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
-        "resolve/main/model.int8.onnx",
+        (
+            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
+            "resolve/main/model.int8.onnx"
+        ),
         "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
     ),
     (

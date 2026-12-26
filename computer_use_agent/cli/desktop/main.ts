@@ -4,6 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
+import { macVoicePort } from "./mac-voice";
 import { nativePort, windowsVoicePort } from "./native";
 
 const dev = process.argv.includes("--dev");
@@ -60,13 +61,13 @@ function launch() {
     else if (!win.isDestroyed()) win.webContents.send("event", frame);
   }
   const nativeIndex = process.argv.indexOf("--native");
-  const voiceIndex = process.argv.indexOf("--voice-host");
-  const native =
-    mac && nativeIndex > 0
-      ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame))
-      : windows && voiceIndex > 0
-        ? windowsVoicePort(process.argv[voiceIndex + 1], (frame) => bridge.native(frame))
-        : undefined;
+  const realtime = process.argv.includes("--realtime");
+  const receive = (frame: Frame) => bridge.native(frame);
+  const helper = nativeIndex > 0 ? process.argv[nativeIndex + 1] : undefined;
+  const voiceIndex = process.argv.indexOf("--voice-python");
+  const native = helper && mac && voiceIndex > 0
+    ? macVoicePort(process.argv[voiceIndex + 1], receive, (callback) => nativePort(helper, callback))
+    : helper && windows ? windowsVoicePort(helper, receive) : undefined;
   const bridge: Bridge = new Bridge(
     {
       view,
@@ -84,8 +85,10 @@ function launch() {
       foreground: async () => (native ? native.foreground() : {}),
     },
     dev,
-    process.argv.includes("--realtime"),
+    realtime,
+    windows,
   );
+  if (!realtime) native?.send({ action: "warm" });
   // On Windows Electron can expose an already-ended process.stdin even while the inherited pipe is live.
   const hostInput = windows ? new Socket({ fd: 0, readable: true, writable: false }) : process.stdin;
   const input = createInterface({ input: hostInput, crlfDelay: Infinity });

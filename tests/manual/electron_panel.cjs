@@ -24,7 +24,8 @@ app.on("browser-window-created", (_, win) => {
       );
     const checkFrame = async (folded) => {
       const windows = process.platform === "win32";
-      const bar = folded ? (dev ? ".strip" : ".mini") : ".head";
+      const foldedBar = dev ? ".strip" : ".mini";
+      const bar = folded ? foldedBar : ".head";
       const bounds = (selector) => run(`document.querySelector("${bar} ${selector}").getBoundingClientRect().toJSON()`);
       const close = await bounds("[data-act=close]");
       const adjacent = await bounds(folded ? "[data-act=fold]" : "[data-act=commands]");
@@ -48,11 +49,12 @@ app.on("browser-window-created", (_, win) => {
       assert.equal(win.getTitle(), "openJiuwen CUA");
       assert.equal(await run('document.querySelector(".head .title").firstChild.textContent'), "openJiuwen CUA");
       if (process.platform === "darwin") assert(!report.focus);
-      assert.equal(await run('!!document.querySelector("[data-act=mic]")'), process.platform === "darwin");
+      const voice = process.platform === "darwin" || process.platform === "win32";
+      assert.equal(await run('!!document.querySelector("[data-act=mic]")'), voice);
       if (process.platform === "darwin") {
         // Use the same simulated permission state for snapshots regardless of the test machine's grants.
-        await run('receive({...settings.permissions, request: "", microphone: true, speech: true})');
-        await until('permissionSummary().label === "权限 5/5"');
+        await run('receive({...settings.permissions, request: "", microphone: true})');
+        await until('permissionSummary().label === "权限 4/4"');
       }
       await checkFrame(false);
       if (dev) {
@@ -67,7 +69,7 @@ app.on("browser-window-created", (_, win) => {
       await checkFrame(true);
       await run('act("fold")');
       await wait(180);
-      if (!dev && process.platform === "darwin") {
+      if (!dev && voice) {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
         const initial = await micBounds();
@@ -112,14 +114,34 @@ app.on("browser-window-created", (_, win) => {
         assert(await run('roundText(activeTask.selected).includes("42")'));
         await wait(180);
         fs.writeFileSync(result + "-call.png", (await win.capturePage()).toPNG());
+        await run(
+          'receive({type:"dictation", id:"1", points:[' +
+            '{kind:"partial", atMs:-600, text:"打开日历"},' +
+            '{kind:"pause", atMs:-1, quietMs:200},' +
+            '{kind:"update", atMs:0, reason:"短停顿", text:"打开日历", version:1},' +
+            '{kind:"final", atMs:900, text:"打开日历。", version:1}]});act("tab-4")',
+        );
+        await until('document.querySelectorAll(".speechPoint").length===4');
+        assert(await run('timingText(activeTask).includes("提前提交 · 短停顿")'));
+        assert(await run('document.querySelector(".timings [data-step]").viewBox.baseVal.x===-600'));
+        await wait(180);
+        fs.writeFileSync(result + "-speech.png", (await win.capturePage()).toPNG());
         await run('act("debug")');
       }
       const buttonBounds = (action) =>
         run(`document.querySelector("[data-act=${action}]").getBoundingClientRect().toJSON()`);
+      await submit("打开文件");
+      await until('activeTask?.id==="2" && !activeTask.running');
+      assert.equal(await run("activeTask.reply"), "要打开哪个文件？");
+      if (!dev) {
+        assert(await run('document.querySelector("#task").innerText.includes("要打开哪个文件？")'));
+        await run('act("clear")');
+        await wait(180);
+      }
       if (!dev) await run('editor.value="你好";editor.dispatchEvent(new Event("input"))');
       const sendBounds = dev ? null : await buttonBounds("submit");
       await submit("你好");
-      await until('activeTask?.id==="2" && activeTask.running');
+      await until('activeTask?.id==="3" && activeTask.running');
       await wait(280);
       if (!dev) {
         assert.deepEqual(win.getSize(), report.size);

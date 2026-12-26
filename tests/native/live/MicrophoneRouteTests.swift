@@ -113,5 +113,15 @@ final class AVAudioEngine: NSObject {
         try await Task.sleep(nanoseconds: 200_000_000)
         precondition(AVAudioEngine.active == nil && AVAudioEngine.starts == 8)
         precondition(errors.count == 2 && events.suffix(2) == ["ready", "pcm-3200"])
+
+        // The user may close the mic while the tap's first main-queue notification is still pending.
+        begin()
+        let short = try await waitForEngine()
+        let prior = events.count
+        short.emit()
+        mic.stop()
+        await Task.yield()
+        precondition(events.dropFirst(prior) == ["pcm-3200"], "Stop discarded PCM captured before ready")
+        precondition(AVAudioEngine.active == nil && short.inputNode.tap == nil)
     }
 }

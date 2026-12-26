@@ -1284,3 +1284,10 @@ html.windows[data-material="solid"] .toast {
 .timingLegend > span:last-child::before {
   background: #078577;
 }
+.timingRow.speechPoint,
+.timingRow.speechPoint svg {
+  color: var(--accent-ink);
+}
+.log .last {
+  overflow-wrap: anywhere;
+}

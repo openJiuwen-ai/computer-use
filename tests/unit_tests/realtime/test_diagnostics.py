@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -37,9 +38,11 @@ def connect(tmp_path, monkeypatch):
 
 def single_record(tmp_path, output):
     (path,) = (tmp_path / "realtime").glob("*.jsonl")
-    content = path.read_text()
-    assert not path.stat().st_mode & 0o077
-    assert not path.parent.stat().st_mode & 0o077
+    content = path.read_text(encoding="utf-8")
+    # Windows st_mode does not represent the access control list.
+    if os.name == "posix":
+        assert not path.stat().st_mode & 0o077
+        assert not path.parent.stat().st_mode & 0o077
     assert PRIVATE not in output + content and str(tmp_path) not in output + content
     record = json.loads(content)
     assert record["id"] in output and record["id"] in path.name

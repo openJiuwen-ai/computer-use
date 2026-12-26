@@ -6,6 +6,7 @@ import Foundation
 @MainActor final class VoiceCapture {
     private let microphone: PanelMicrophone
     private let local: LocalDictation
+    private let decoder: Zipformer
     private let send: ([String: Any]) -> Void
     private var capture = ""
     private var interval: SpeechInterval?
@@ -17,48 +18,30 @@ import Foundation
     var now = { ProcessInfo.processInfo.systemUptime }
     private var detector: VoiceDetectorFactory
 
-    init(microphone: PanelMicrophone, detector: @escaping VoiceDetectorFactory = systemVoiceDetector,
+    init(microphone: PanelMicrophone, local: LocalDictation? = nil,
+         detector: @escaping VoiceDetectorFactory = systemVoiceDetector,
          send: @escaping ([String: Any]) -> Void) {
         self.microphone = microphone
-        self.local = LocalDictation(microphone: microphone)
+        let decoder = Zipformer(send: send)
+        self.decoder = decoder
+        self.local = local ?? LocalDictation(microphone: microphone, open: decoder.open)
         self.detector = detector
         self.send = send
     }
 
-    private func emit(_ type: String, _ fields: [String: Any] = [:]) {
+    private func emit(_ type: String, _ fields: [String: Any] = [:], for key: String? = nil) {
+        let capture = key ?? self.capture
         guard !capture.isEmpty else { return }
         send(fields.merging(["capture": capture, "type": type]) { _, new in new })
     }
 
     func start(_ key: String, realtime: Bool, activeTask: Bool = false) {
-        stop()
+        if !capture.isEmpty { mute(capture) }
         self.realtime = realtime
         capture = key
         initialSilence = realtime && !activeTask
         if !realtime {
-            local.begin { [weak self] event in
-                guard let self, self.capture == key else { return }
-                switch event {
-                case .ready: self.emit("ready")
-                case .activity(let time, let audible, let confirmed):
-                    self.track(time, audible: audible)
-                    if confirmed && self.eligible {
-                        self.speaking = true
-                        self.emit("activity")
-                    }
-                case .transcript(let text, let final):
-                    guard self.eligible else { return }
-                    self.speaking = !final
-                    if final { self.onset = nil }
-                    self.emit("transcript", ["text": text, "final": final])
-                case .skipped(let message):
-                    self.speaking = false
-                    self.onset = nil
-                    self.emit("skipped", ["error": message])
-                case .failure(let message): self.fail(message)
-                case .finishing: break
-                }
-            }
+            dictation(key)
             return
         }
         microphone.start(onChunk: { [weak self] data, level in
@@ -82,6 +65,67 @@ import Foundation
             self.emit("ready")
             self.arm(first: true)
         })
+    }
+
+    func decoded(_ frame: [String: Any]) {
+        if let error = frame["error"] as? String { local.failAll(error) }
+        else { decoder.receive(frame) }
+    }
+
+    private func dictation(_ key: String) {
+        var utterance = UUID().uuidString
+        local.begin(key) { [weak self] event in
+            guard let self else { return }
+            let active = self.capture == key
+            switch event {
+            case .ready: if active { self.emit("ready") }
+            case .activity(let time, let audible, let confirmed):
+                guard active else { return }
+                self.track(time, audible: audible)
+                if confirmed && self.eligible {
+                    self.speaking = true
+                    self.emit("activity")
+                }
+            case .pause(let quietMs):
+                guard !active || self.eligible else { return }
+                self.emit("pause", ["quietMs": quietMs, "utterance": utterance], for: key)
+            case .transcript(let text, let final):
+                guard !active || self.eligible else { return }
+                if active {
+                    self.speaking = !final
+                    if final { self.onset = nil }
+                }
+                self.emit("transcript", ["text": text, "final": final, "utterance": utterance], for: key)
+                if final { utterance = UUID().uuidString }
+            case .skipped(let message):
+                if active {
+                    self.speaking = false
+                    self.onset = nil
+                }
+                self.emit("skipped", ["error": message, "utterance": utterance], for: key)
+                utterance = UUID().uuidString
+            case .failure(let message):
+                self.emit("failure", ["error": message], for: key)
+                if active { self.clear() } else { self.emit("drained", for: key) }
+            case .drained: self.emit("drained", for: key)
+            case .finishing: break
+            }
+        }
+    }
+
+    func control(_ action: String, capture key: String) {
+        guard !key.isEmpty else { return }
+        if action == "mute" { return mute(key) }
+        guard key == capture else { return }
+        switch action {
+        case "deadline": followUp()
+        case "resume": resume()
+        case "finish": finish()
+        case "drain" where !realtime:
+            clear()
+            local.drain()
+        default: break
+        }
     }
 
     // Decide eligibility on the capture clock. Only an onset before the deadline
@@ -117,15 +161,16 @@ import Foundation
                 return
             }
         }
+        let key = capture
         DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left : 0.05)) { [weak self] in
-            guard self?.deadline == deadline else { return }
+            guard self?.capture == key, self?.deadline == deadline else { return }
             self?.checkDeadline()
         }
     }
 
     private func fail(_ message: String) {
         emit("failure", ["error": message])
-        stop()
+        mute(capture)
     }
 
     private func audio(_ data: Data) {
@@ -163,13 +208,25 @@ import Foundation
         commit()
     }
 
+    private func mute(_ key: String) {
+        if key == capture {
+            clear()
+            if realtime { return microphone.stop() }
+        }
+        local.cancel(key)
+    }
+
     func stop() {
+        if !capture.isEmpty { mute(capture) }
+        local.cancelAll()
+    }
+
+    private func clear() {
         capture = ""
         deadline = nil
         onset = nil
         speaking = false
         interval?.stop()
         interval = nil
-        local.cancel()
     }
 }
