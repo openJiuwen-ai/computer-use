@@ -6,7 +6,7 @@ import { createServer, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import type { Frame } from "./bridge";
 
-// macOS Launch Services must attribute Speech and Microphone to the signed helper, not the terminal.
+// macOS Launch Services must attribute Microphone to the signed helper, not the terminal.
 export function nativePort(bundle: string, receive: (frame: Frame) => Promise<void>) {
   const folder = mkdtempSync("/tmp/jiuwen-cua-");
   const address = folder + "/native";
@@ -82,48 +82,104 @@ export function nativePort(bundle: string, receive: (frame: Frame) => Promise<vo
   return { send, foreground, close };
 }
 
-// Windows has no signed macOS helper. The same Python process that launched the panel owns local dictation.
+// Windows uses a private Python process so native inference cannot stall the panel or the Agent.
 export function windowsVoicePort(python: string, receive: (frame: Frame) => Promise<void>) {
-  const child = spawn(python, ["-m", "computer_use_agent.voice.native"], {
-    stdio: ["pipe", "pipe", "ignore"],
-    windowsHide: true,
-    env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-  });
-  let closed = false;
-  const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-  let sequence = Promise.resolve();
-  lines.on("line", (line) => {
-    try {
-      const msg: Frame = JSON.parse(line);
-      sequence = sequence.then(() => receive(msg)).catch(failed);
-    } catch {
-      failed();
-    }
-  });
-  child.once("error", failed);
-  child.once("exit", failed);
-  function close() {
-    if (closed) return;
-    closed = true;
-    lines.close();
-    child.stdin?.end();
-    child.kill();
-  }
-  function failed() {
-    if (!closed) {
+  let realtime = false;
+  function start(streamAudio: boolean) {
+    realtime = streamAudio;
+    const worker = realtime ? "computer_use_agent.voice.native" : "computer_use_agent.cli.windows_voice";
+    const proc = spawn(python, ["-I", "-u", "-X", "utf8", "-m", worker], {
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const failed = () => {
+      if (child !== proc) return;
       close();
       void receive({ type: "unavailable" });
-    }
+    };
+    proc.on("error", failed);
+    proc.on("close", failed);
+    proc.stdin.on("error", failed);
+    const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    let sequence = Promise.resolve();
+    lines.on("error", failed);
+    lines.on("line", (line) => {
+      if (child !== proc) return;
+      try {
+        const frame = JSON.parse(line);
+        if (frame.type === "voice_model") {
+          void receive(frame).catch(failed);
+          return;
+        }
+        const capture = frame.capture;
+        if (!captures.has(capture)) return;
+        if (streamAudio) {
+          // Resolve the foreground for "start" before forwarding buffered PCM.
+          sequence = sequence.then(() => {
+            if (child === proc && captures.has(capture)) return receive(frame);
+          }).catch(failed);
+          return;
+        }
+        if (frame.type === "failure" || frame.type === "drained") {
+          forget(capture);
+          // Re-enumerate devices after a disconnect, without closing a newer recording.
+          if (frame.type === "failure" && !captures.size) close();
+        } else if (frame.type === "ready" && !draining.has(capture)) {
+          clearTimeout(captures.get(capture));
+          captures.set(capture, undefined);
+        }
+        void receive(frame).catch(failed);
+      } catch {
+        failed();
+      }
+    });
+    return proc;
+  }
+  let child: ReturnType<typeof start> | undefined;
+  // Each old capture can still deliver a final while a new mic is opening.
+  const captures = new Map<unknown, NodeJS.Timeout | undefined>();
+  const draining = new Set<unknown>();
+  function forget(capture: unknown) {
+    clearTimeout(captures.get(capture));
+    captures.delete(capture);
+    draining.delete(capture);
+  }
+  function close() {
+    for (const capture of captures.keys()) forget(capture);
+    const proc = child;
+    child = undefined;
+    if (!proc) return;
+    proc.stdin.end();
+    const force = setTimeout(() => proc.kill(), 2500);
+    force.unref();
+    proc.once("exit", () => clearTimeout(force));
   }
   function send(frame: Frame) {
-    if (closed || !child.stdin?.writable) {
-      if (frame.action === "listen") void receive({ type: "unavailable" });
-      return;
+    if (frame.action === "permissions") return;
+    if (frame.action === "unload") return close();
+    if (frame.action === "warm" || frame.action === "listen") {
+      const streamAudio = frame.realtime === true;
+      if (child && realtime !== streamAudio) close();
+      child ??= start(streamAudio);
     }
+    if (!child || frame.action === "warm") return;
+    const capture = frame.capture;
+    if (realtime && frame.action === "listen") {
+      captures.set(capture, undefined);
+    } else if (frame.action === "listen" || frame.action === "drain") {
+      const drain = frame.action === "drain";
+      if (drain) draining.add(capture);
+      clearTimeout(captures.get(capture));
+      const timer = setTimeout(() => {
+        forget(capture);
+        if (!captures.size) close();
+        else child?.stdin.write(JSON.stringify({ action: "mute", capture }) + "\n");
+        const error = drain ? "未收到最终转写，请核对已执行的操作。" : "听写准备超时，请重新开麦。";
+        void receive({ type: "failure", capture, error });
+      }, drain ? 4000 : 30000);
+      captures.set(capture, timer);
+    } else if (frame.action === "mute") forget(capture);
     child.stdin.write(JSON.stringify(frame) + "\n");
   }
-  async function foreground(): Promise<Frame> {
-    return {};
-  }
-  return { send, foreground, close };
+  return { send, foreground: async () => ({}), close };
 }

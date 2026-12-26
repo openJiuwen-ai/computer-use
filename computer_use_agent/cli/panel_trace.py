@@ -2,7 +2,7 @@
 """Developer-only adapter for existing public replies and tool receipts."""
 
 import json
-from time import monotonic
+from time import perf_counter
 from uuid import uuid4
 
 
@@ -22,17 +22,17 @@ class Trace:
 
     def __init__(self, send):
         self.send = send
-        self.origin = monotonic()
+        self.origin = perf_counter()
         self.calls = {}
         self.round = 0
 
     def reset(self):
-        self.origin = monotonic()
+        self.origin = perf_counter()
         self.calls.clear()
         self.round = 0
 
     def emit(self, kind, value, *, key="", name="", number=None, **usage):
-        at_ms = (monotonic() - self.origin) * 1000
+        at_ms = (perf_counter() - self.origin) * 1000
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
         self.send(
             {

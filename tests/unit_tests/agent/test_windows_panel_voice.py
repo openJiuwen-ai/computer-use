@@ -11,39 +11,20 @@ from pathlib import Path
 
 from computer_use_agent.cli import desktop_build
 from computer_use_agent.voice import native
-from computer_use_agent.voice.native import PanelVoice, usable
-
-
-class Dictation:
-    def __init__(self, text):
-        self.text = text
-
-    def transcribe(self, _pcm):
-        return self.text
+from computer_use_agent.voice.native import PanelVoice
 
 
 def test_windows_panel_launch_uses_the_local_voice_helper(monkeypatch):
     monkeypatch.setattr(desktop_build.sys, "platform", "win32")
     monkeypatch.setattr(desktop_build.sys, "executable", "python-voice")
     monkeypatch.setattr(desktop_build, "_prepare", lambda: (Path("app"), Path("electron")))
-    assert desktop_build.desktop_command()[-2:] == ["--voice-host", "python-voice"]
+    assert desktop_build.desktop_command()[-2:] == ["--native", "python-voice"]
 
 
-def test_ordinary_panel_voice_sends_only_a_final_transcript():
-    sent = []
-    voice = PanelVoice(sent.append, dictation=Dictation("打开计算器"))
-    voice.capture = "one"
-    asyncio.run(voice._finish_phrase(b"\x00\x00"))
-    assert sent == [{"type": "transcript", "capture": "one", "text": "打开计算器", "final": True}]
-
-
-def test_punctuation_only_transcript_is_not_submitted():
-    sent = []
-    voice = PanelVoice(sent.append, dictation=Dictation("。"))
-    voice.capture = "one"
-    asyncio.run(voice._finish_phrase(b"\x00\x00"))
-    assert sent[0]["type"] == "skipped"
-    assert not usable("。")
+def test_realtime_worker_does_not_open_the_mic_for_ordinary_dictation():
+    voice = PanelVoice(lambda frame: None)
+    asyncio.run(voice.receive({"action": "listen", "capture": "ordinary", "realtime": False}))
+    assert voice._listen_task is None
 
 
 def test_panel_listen_shows_download_progress_before_capture():
@@ -53,7 +34,7 @@ def test_panel_listen_shows_download_progress_before_capture():
     started = asyncio.Event()
 
     async def prepare(progress):
-        progress("听写模型", 1, 2)
+        progress("人声检测模型", 1, 2)
         started.set()
         await gate.wait()
 
@@ -66,12 +47,11 @@ def test_panel_listen_shows_download_progress_before_capture():
             sent.append,
             mic=mic,
             speech=lambda _pcm, waiting: False,
-            dictation=Dictation("打开"),
             prepare=prepare,
         )
-        task = asyncio.create_task(voice.listen("one", False, False))
+        task = asyncio.create_task(voice.listen("one", False))
         await started.wait()
-        assert {"type": "prepare", "capture": "one", "text": "正在下载听写模型 50%"} in sent
+        assert {"type": "prepare", "capture": "one", "text": "正在下载人声检测模型 50%"} in sent
         assert all(frame["type"] != "ready" for frame in sent)
         gate.set()
         await task
@@ -98,10 +78,9 @@ def test_closing_the_mic_during_download_does_not_start_capture():
             sent.append,
             mic=mic,
             speech=lambda _pcm, waiting: False,
-            dictation=Dictation("打开"),
             prepare=prepare,
         )
-        task = asyncio.create_task(voice.listen("one", False, False))
+        task = asyncio.create_task(voice.listen("one", False))
         await asyncio.sleep(0)
         await voice.stop()
         gate.set()
@@ -129,10 +108,9 @@ def test_mute_during_download_is_handled_before_listen_finishes():
             sent.append,
             mic=mic,
             speech=lambda _pcm, waiting: False,
-            dictation=Dictation("打开"),
             prepare=prepare,
         )
-        await voice.receive({"action": "listen", "capture": "one", "realtime": False, "activeTask": False})
+        await voice.receive({"action": "listen", "capture": "one", "realtime": True, "activeTask": False})
         await asyncio.sleep(0)
         await voice.receive({"action": "mute", "capture": "one"})
         gate.set()
@@ -156,7 +134,6 @@ def test_realtime_panel_voice_sends_audio_only_after_speech_starts():
     sent = []
     voice = PanelVoice(sent.append)
     voice.capture = "live"
-    voice.realtime = True
     pcm = b"\x01\x00" * 8
     asyncio.run(voice._events([("start", b""), ("audio", pcm), ("end", pcm)]))
     assert [frame["type"] for frame in sent] == ["start", "pcm", "finish"]
@@ -178,10 +155,9 @@ def test_stopping_the_mic_does_not_report_capture_failure():
             sent.append,
             mic=mic,
             speech=lambda _pcm, waiting: False,
-            dictation=Dictation("打开"),
             prepare=prepare,
         )
-        await voice.listen("one", False, False)
+        await voice.listen("one", False)
         await voice.stop()
         assert all(frame["type"] != "failure" for frame in sent)
 
@@ -226,8 +202,8 @@ def test_panel_voice_helper_writes_utf8_chinese_under_the_windows_panel_environm
     assert json.loads(result.stdout.decode("utf-8"))["text"] == "新建一个文件夹"
 
 
-def test_windows_voice_port_starts_the_helper_with_utf8():
-    source = Path(__file__).resolve().parents[3] / "computer_use_agent" / "cli" / "desktop" / "native.ts"
-    text = source.read_text(encoding="utf-8")
-    assert 'PYTHONUTF8: "1"' in text
-    assert 'PYTHONIOENCODING: "utf-8"' in text
+def test_windows_realtime_prepares_only_speech_detection(monkeypatch):
+    requested = []
+    monkeypatch.setattr(native, "prepare_voice_models", lambda report, *, dictation=True: requested.append(dictation))
+    asyncio.run(PanelVoice(lambda frame: None)._prepare())
+    assert requested == [False]

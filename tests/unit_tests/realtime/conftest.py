@@ -13,6 +13,8 @@ import pytest
 @pytest.fixture(autouse=True)
 def _offline_profiles(isolated_realtime, tmp_path, monkeypatch):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path / "logs"))
+    # Loopback audio tests have no real foreground. Window tests provide their own target.
+    monkeypatch.setattr("computer_use_agent.cli.desktop_focus.foreground", lambda: None)
 
 
 @pytest.fixture

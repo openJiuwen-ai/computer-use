@@ -10,6 +10,7 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 from computer_use_agent import ComputerUseToolkit
+from computer_use_agent.cli.panel_input import SpeechInput
 from computer_use_agent.connection import turn_updates
 from computer_use_agent.realtime_adapter import RealtimeAdapter
 from computer_use_agent.realtime_context import Goal, Scope, open_session
@@ -62,7 +63,7 @@ def test_change_while_waiting_for_the_connection_precedes_the_final_hook(host):
     async def run():
         toolkit = _toolkit()
         hook = Mock(return_value=True)
-        updates = []
+        updates = SpeechInput()
         token = turn_updates.set(updates)
         try:
             session = await _bind(toolkit) if host else None
@@ -71,7 +72,7 @@ def test_change_while_waiting_for_the_connection_precedes_the_final_hook(host):
                 if session:
                     session.publish(Goal(session.scope, 1, 1, "new target"))
                 else:
-                    updates.append("change target")
+                    updates.changed = True
 
             toolkit.connection.start.side_effect = change
             result = await toolkit.call("computer_use", {"code": "lookup()"}, before_dispatch=hook)
