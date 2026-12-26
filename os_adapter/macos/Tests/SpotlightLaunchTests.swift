@@ -54,6 +54,20 @@ extension SpotlightLaunchTests {
         }
     }
 
+    func testSpotlightRequiresCompleteAbsolutePathsForEveryMatch() {
+        let app = "/Applications/Editor.app"
+        for incomplete: String? in [nil, "", "Editor.app"] {
+            XCTAssertTrue(SpotlightIndex.installationPaths([app, incomplete]).isEmpty)
+        }
+    }
+
+    func testSpotlightDeduplicatesPathsButKeepsDistinctInstallations() {
+        let app = "/Applications/Editor.app"
+        let other = "/Applications/Tools/Editor.app"
+        let hits: [String?] = [app, "/Applications/./Editor.app", other]
+        XCTAssertEqual(SpotlightIndex.installationPaths(hits), [app, other])
+    }
+
     @MainActor func testAfterReturnOnlyObserveRegistrationAndKeepUncertaintyOnTimeout() async throws {
         var observations = 0
         let app = try await NativeLaunchUnit.awaitSubmittedLaunch(registered: nil, check: {}, lookup: {

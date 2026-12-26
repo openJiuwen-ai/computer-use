@@ -11,16 +11,25 @@ enum SpotlightIndex {
             name.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "\"\\*?"))) == nil
         else { return [] }
         let predicate = "(kMDItemDisplayName == \"\(name)\"c) && (kMDItemContentType == 'com.apple.application-bundle')"
-        guard let query = MDQueryCreate(nil, predicate as CFString, nil, nil),
-            MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue))
-        else { return [] }
+        guard let query = MDQueryCreate(nil, predicate as CFString, nil, nil) else { return [] }
+        let mode = CFOptionFlags(kMDQuerySynchronous.rawValue)
+        guard MDQueryExecute(query, mode) else { return [] }
+
+        let indices = 0..<MDQueryGetResultCount(query)
+        return installationPaths(indices.lazy.map { index -> String? in
+            guard let result = MDQueryGetResultAtIndex(query, index) else { return nil }
+            let item = Unmanaged<MDItem>.fromOpaque(result).takeUnretainedValue()
+            return MDItemCopyAttribute(item, kMDItemPath) as? String
+        })
+    }
+
+    /// Dropping a single unreadable hit could make an ambiguous name look unique.
+    static func installationPaths(_ hits: some Sequence<String?>) -> Set<String> {
         var paths = Set<String>()
-        for index in 0..<MDQueryGetResultCount(query) {
-            guard let raw = MDQueryGetResultAtIndex(query, index),
-                let path = MDItemCopyAttribute(
-                    Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue(), kMDItemPath) as? String
-            else { return [] }
-            paths.insert(URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path)
+        for hit in hits {
+            guard let path = hit, path.hasPrefix("/") else { return [] }
+            let bundle = URL(fileURLWithPath: path, isDirectory: true)
+            paths.insert(bundle.standardizedFileURL.resolvingSymlinksInPath().path)
         }
         return paths
     }
