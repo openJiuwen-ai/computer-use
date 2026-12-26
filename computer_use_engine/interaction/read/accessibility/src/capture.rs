@@ -155,17 +155,21 @@ impl ReadCapture {
     }
 
     pub(super) fn from_query(
-        query: facts::query::Query, semantic: Option<facts::query::Query>,
+        query: &mut facts::query::Query, semantic: Option<facts::query::Query>,
         scope_kind: Option<String>, features: Vec<String>,
     ) -> Result<Arc<Self>, CaptureError> {
         let snapshot = if let Some(semantic) = semantic {
             let mut snapshot = facts::normalize_query(semantic)?;
-            snapshot.query = query.facts;
+            snapshot.query = std::mem::replace(&mut query.facts, Value::Null);
             snapshot
         } else {
-            facts::normalize_query(query)?
+            facts::normalize_retaining(query)?
         };
         Self::from_snapshot(snapshot, scope_kind, features)
+    }
+
+    pub(super) fn refresh(&self, query: &mut facts::query::Query) -> Result<Arc<Self>, CaptureError> {
+        Self::from_query(query, None, self.scope_kind.clone(), self.features.clone())
     }
 
     fn from_snapshot(

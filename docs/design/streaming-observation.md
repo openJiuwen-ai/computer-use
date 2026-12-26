@@ -170,7 +170,17 @@ full      <现有全量树与截图>
 
 ## 开关与回退
 
-环境开关两个，均已落地：`COMPUTER_USE_TREE_CACHE`（树侧按代次复用整窗快照）与 `COMPUTER_USE_DELIVERY_GATE`（未变化的重复观测折叠）。两者都按 `os.environ.get(...) == "1"` 判断，`0`／空值／其他值均关闭，默认先关；TTL 固定 `30 s`，树缓存最多 8 条、交付门最多 8 个键，均不可配置。关闭时完全走现有一次性采集与全量交付，语义不变。开启后只在"无事发生"时省：任何一层拿不到证据（代次缺失、观察者未就绪、基线缺失）都必须回落 `full`，不得返回 `unchanged`；显式 `full` 请求也不折叠。
+Tree Cache 与 Delivery Gate 默认开启，分别用 `COMPUTER_USE_TREE_CACHE=0` 和 `COMPUTER_USE_DELIVERY_GATE=0` 关闭。缓存按驱动提供的新鲜度证据选择路径。
+
+- 有应用级 `appChange` 时按应用代次复用，通常最长 30 秒。
+- 缺少应用代次时，支持 `nativeReadEvents` 的驱动可在整窗读取时验证上次的窗口令牌。只有确认无事件才复用，最长 1 秒，命中不续期。缺少令牌或无法确认时重新采集。
+- 实验开关 `COMPUTER_USE_TREE_INCREMENTAL=1` 依赖 Tree Cache 和新版 Rust 扩展，将缓存期限限制到 1 秒。仅当事件唯一指向已有叶节点、局部采集只改变值且复查通过时，才发布新快照。来源不明、结构变化或期间出现新事件时回退整窗读取。该开关不改变交付格式。
+
+### 跨平台复用条件
+
+缓存和交付层按驱动能力选择证据，平台差异留在驱动适配层。新增后端应通过同一组能力测试，包括没有已知平台名称的驱动。
+
+开启 `COMPUTER_USE_TREE_FRESHNESS=1` 后，SDK 的普通 tree 读取可以验证上次交付的依据。应用级事件可在查询目录前验证。只有窗口级事件时，先重新查询目录，要求完整目录中唯一窗口及其元数据与上次一致，再验证 Tree Cache 中同一批次的令牌。只接受无事件、无新令牌的超时结果。显式全量读取、截图、多窗口、部分结果和写后关联读取均不走这条窗口回放路径。无法回放时仍可在采集后按文本摘要折叠重复内容。
 
 ## 开放问题
 
@@ -219,7 +229,7 @@ Python 侧 `protocol/directory.py` 与 `views/changes.py` 早已解析并比较�
   `facts/passes/collect_native_facts.py` 先查缓存，命中就直接返回上批结果是，跳过 `nodes`。
 - 三条硬约束：读取写结果（`reading_write_result`）时永不命中；分页/严格窗口读不缓存；写入后 token 必然前进。
 
-开关 `COMPUTER_USE_TREE_CACHE=1`（默认关）。
+开关 `COMPUTER_USE_TREE_CACHE=1`（当前默认开启）。
 
 A/B 实测（同进程先关后开，`experiments/tree_cache_ab.py`）：
 

@@ -1,33 +1,25 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Bounded reuse of one collected native tree batch while the application generation is unchanged.
+"""Reuse native whole-window facts only against a matching generation.
 
-The driver already keeps a process-lifetime ``NativeAppObserver`` per application and stamps
-every ``roots``/``surfaces`` reply with ``appChange.token`` (``<incarnation>:<epoch>``). The
-epoch advances only on real AX notifications, so the token is a change signal, never a read
-counter. This module turns that token into a cache key for the expensive full-window
-``nodes`` walk: the same generation means "nothing was reported since the last collection",
-so the previous batch may be replayed instead of walking the tree again.
-
-Correctness boundaries:
-    * The token is only necessary evidence, not sufficient: applications that do not post
-      notifications can keep one epoch while their content changes. The caller therefore
-      only reuses a batch when no write happened in this read (``reading_write_result``) and
-      the observation is still within its short lifetime.
-    * Only whole-window collections are reusable. Element-scoped, paged and post-write reads
-      always collect fresh facts.
+A directory appChange stamp permits a direct lookup. A driver exposing only
+nativeReadEvents must confirm the saved window's opaque change token on the
+current lease before every hit. Neither path extends the entry's lifetime.
+Without either source, a read always collects new facts.
 """
 
 from __future__ import annotations
 
-import os
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from threading import RLock
 from typing import TYPE_CHECKING, NamedTuple
 
 from computer_use.diagnostics import diagnostic
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.read.cache_policy import enabled, incremental
 
 if TYPE_CHECKING:
     from computer_use.interaction.read.acquisition.facts.model import CollectedFacts
@@ -38,6 +30,12 @@ GENERATION: ContextVar[dict | None] = ContextVar("native_tree_generation", defau
 FORCED: ContextVar[bool] = ContextVar("native_tree_forced", default=False)
 
 _TTL_S = 30.0
+# A window subscription can omit provider notifications. Bound that risk
+# independently of the directory generation and reserve time for a real walk.
+_WINDOW_TTL_S = 1.0
+_MIN_PROBE_BUDGET_MS = 100
+_write_epoch = object()
+_lock = RLock()
 _MAX_ENTRIES = 8
 _entries: dict[tuple, tuple[float, CollectedFacts]] = {}
 _hits = 0
@@ -49,15 +47,6 @@ _TRANSIENT_HINTS = (
     "budget", "deadline", "timeout", "timed out", "time limit", "clock",
     "exhausted", "unread", "not collected", "incomplete", "still collecting",
 )
-
-
-def enabled() -> bool:
-    """Whether tree reuse is switched on for this process.
-
-    Reuse is on unless the operator sets ``COMPUTER_USE_TREE_CACHE=0``: an unchanged
-    interface must not be captured twice, so the default has to be the cheap path.
-    """
-    return os.environ.get("COMPUTER_USE_TREE_CACHE", "1") != "0"
 
 
 def generation() -> dict | None:
@@ -105,18 +94,20 @@ def forced_generation() -> bool:
 
 def clear() -> None:
     """Drop every retained batch, for example when the driver session is replaced."""
-    _entries.clear()
+    with _lock:
+        _entries.clear()
 
 
 def discard(instance: str, *, session: str | None = None) -> int:
     """Drop the retained batches of one application instance and return how many were removed."""
-    stale = [
-        entry
-        for entry in _entries
-        if entry[3] == instance and (session is None or entry[0] == session)
-    ]
-    for entry in stale:
-        _entries.pop(entry, None)
+    with _lock:
+        stale = [
+            entry
+            for entry in _entries
+            if entry[3] == instance and (session is None or entry[0] == session)
+        ]
+        for entry in stale:
+            _entries.pop(entry, None)
     if stale:
         diagnostic({"kind": "native_tree_cache", "result": "discard", "instance": instance, "entries": len(stale)})
     return len(stale)
@@ -131,6 +122,11 @@ def forget_target(target) -> int:
     dispatched keeps the next read from replaying values from before the write, including paths
     where the write has no automatic post-write observation.
     """
+    # The writer and observer connections have independent instance names.
+    # No pending probe may publish a pre-input batch after this boundary.
+    global _write_epoch
+    with _lock:
+        _write_epoch = object()
     instance = getattr(target, "instance", None)
     if not isinstance(instance, str) or not instance:
         return 0
@@ -167,7 +163,7 @@ def stats() -> dict:
 
 
 class CacheKey(NamedTuple):
-    """Identity of one whole-window collection inside an unchanged application generation."""
+    """Identity of a whole-window collection with app or window freshness evidence."""
 
     session: object
     token: object
@@ -181,28 +177,205 @@ class CacheKey(NamedTuple):
     max_depth: object
     scope_kind: object
     options: str
+    window_epoch: object = None
+    application: object = None
 
 
-def lookup(key: CacheKey | tuple, plan) -> CollectedFacts | None:
-    """Return the retained batch for this key while it is fresh and its generation still matches."""
-    global _hits, _misses
-    expired = [entry for entry, (expiry, _) in _entries.items() if expiry <= time.monotonic()]
-    for entry in expired:
-        _entries.pop(entry, None)
-    retained = _entries.get(key)
-    if retained is None:
-        _misses += 1
-        return None
+def window_epoch():
+    """Invalidate window probes across independent observer and writer sessions."""
+    return _write_epoch
+
+
+def _requires_probe(key) -> bool:
+    return isinstance(key, CacheKey) and key.window_epoch is not None
+
+
+def _candidate(key):
+    with _lock:
+        now = time.monotonic()
+        for entry in [name for name, (expiry, _) in _entries.items() if expiry <= now]:
+            _entries.pop(entry, None)
+        return _entries.get(key)
+
+
+def _hit(retained, plan):
+    global _hits
     _hits += 1
-    # The profile carries the current request scope; the batch itself is the retained one.
     diagnostic({"kind": "native_tree_cache", "result": "hit", "entries": len(_entries), "hits": _hits})
     return replace(retained[1], profile=plan)
 
 
+def lookup(key: CacheKey | tuple, plan) -> CollectedFacts | None:
+    """Return the retained batch for this key while it is fresh and its generation still matches."""
+    global _misses
+    retained = None if _requires_probe(key) else _candidate(key)
+    if retained is None:
+        _misses += 1
+        return None
+    return _hit(retained, plan)
+
+
+def _window_token(key, facts):
+    capture = getattr(facts.reply, "capture", None)
+    if capture is None or capture.session != key.session or capture.surface != key.surface:
+        return None
+    if tuple(capture.roots) != (key.node,):
+        return None
+    token = capture.change_token
+    return token if isinstance(token, str) and token else None
+
+
+def recoverable_probe_error(error):
+    return error.scope_cleanup is None and error.code in {
+        "stale_target",
+        "observation_incomplete",
+        "unsupported_operation",
+        "blocked_by_modal",
+    }
+
+
+def unchanged(result):
+    return (
+        result.get("reason") == "timeout"
+        and result.get("events") in ([], ())
+        and not result.get("nextToken")
+    )
+
+
+def previous_window(target, stamp):
+    """Find the latest same-session baseline for a new application stamp."""
+    if not stamp.get("application") or stamp.get("session") != target.session:
+        return None
+    if not stamp.get("incarnation") or not stamp.get("token"):
+        return None
+    with _lock:
+        for key, entry in reversed(_entries.items()):
+            if not isinstance(key, CacheKey) or key.scope_kind != "window":
+                continue
+            if key.application != stamp["application"]:
+                continue
+            if key.incarnation != stamp["incarnation"] or entry[1].profile.scope.target != target:
+                continue
+            if entry[0] > time.monotonic() and stamp["token"] != key.token:
+                return key, entry
+            break
+    return None
+
+
+def promote(key, entry, updated, reply, epoch):
+    """Publish only if neither a write nor a replacement intervened. Keep the old expiry."""
+    with _lock:
+        if epoch is not _write_epoch or _candidate(key) is not entry:
+            return None
+        if updated != key and updated in _entries:
+            return None
+        del _entries[key]
+        facts = replace(entry[1], reply=reply)
+        _entries[updated] = (entry[0], facts)
+    diagnostic({"kind": "native_tree_cache", "result": "refresh", "entries": len(_entries)})
+    return facts
+
+
+def invalidate(key, expected=None):
+    """Discard a contradicted batch even if its replacement is incomplete."""
+    with _lock:
+        if expected is None or _entries.get(key) is expected:
+            _entries.pop(key, None)
+
+
+async def lookup_verified(key: CacheKey, plan, port, timeout_ms: int) -> CollectedFacts | None:
+    """Probe with the same read lease. A change, expired subscription or write forces collection."""
+    global _misses
+    if forced_generation():
+        invalidate(key)
+        return None
+    if not _requires_probe(key):
+        return lookup(key, plan)
+    entry = _candidate(key)
+    if entry is not None:
+        token = _window_token(key, entry[1])
+        read = plan.scope.request.read
+        if token and timeout_ms >= _MIN_PROBE_BUDGET_MS:
+            try:
+                result = await port.wait_for_change(read.token, plan.scope.target, token, 1, timeout_ms)
+            except ComputerUseError as error:
+                if not recoverable_probe_error(error):
+                    raise
+                result = {}
+            if incremental() and result.get("reason") == "event":
+                from computer_use.interaction.read.acquisition.facts.refresh import window_reply
+
+                reply = await window_reply(port, plan, entry, result)
+                if reply is not None:
+                    updated = promote(key, entry, key, reply, key.window_epoch)
+                    if updated is not None:
+                        return replace(updated, profile=plan)
+            with _lock:
+                valid = unchanged(result) and key.window_epoch is _write_epoch and _candidate(key) is entry
+            if valid:
+                return _hit(entry, plan)
+        invalidate(key, entry)
+    _misses += 1
+    return None
+
+
 def store(key: CacheKey | tuple, facts: CollectedFacts) -> None:
     """Retain this batch for the current generation, bounding both age and entry count."""
-    while len(_entries) >= _MAX_ENTRIES:
-        oldest = min(_entries, key=lambda entry: _entries[entry][0])
-        _entries.pop(oldest, None)
-    _entries[key] = (time.monotonic() + _TTL_S, facts)
-    diagnostic({"kind": "native_tree_cache", "result": "store", "entries": len(_entries), "token": key[1]})
+    window = _requires_probe(key)
+    token = _window_token(key, facts) if window else key[1]
+    lifetime = min(_WINDOW_TTL_S, _TTL_S) if window or incremental() else _TTL_S
+    with _lock:
+        if window and (key.window_epoch is not _write_epoch or not token):
+            return
+        while len(_entries) >= _MAX_ENTRIES and key not in _entries:
+            oldest = min(_entries, key=lambda entry: _entries[entry][0])
+            _entries.pop(oldest, None)
+        _entries[key] = (time.monotonic() + lifetime, facts)
+    diagnostic({"kind": "native_tree_cache", "result": "store", "entries": len(_entries), "token": token})
+
+
+_tracked = ContextVar("delivery_window_batches", default=None)
+
+
+@contextmanager
+def track_window():
+    """Scope evidence to this publication, including child collection tasks."""
+    reset = _tracked.set([])
+    try:
+        yield
+    finally:
+        _tracked.reset(reset)
+
+
+def record_batch(key, facts):
+    batches = _tracked.get()
+    if batches is not None and len(batches) < 2:
+        batches.append((key, facts.reply))
+    return facts
+
+
+def window_evidence():
+    """Only one complete, still retained batch can authorize window replay."""
+    batches = _tracked.get()
+    if not batches or len(batches) != 1:
+        return None
+    key, reply = batches[0]
+    if not _requires_probe(key):
+        return None
+    entry = _candidate(key)
+    if entry is None or entry[1].reply is not reply:
+        return None
+    return {
+        "target": entry[1].profile.scope.target,
+        "token": _window_token(key, entry[1]),
+        "cache_key": key,
+        "expiry": entry[0],
+    }
+
+
+def current_window(evidence):
+    key = evidence["cache_key"]
+    if not enabled() or key.window_epoch is not window_epoch():
+        return False
+    entry = _candidate(key)
+    return entry is not None and entry[0] == evidence["expiry"] and _window_token(key, entry[1]) == evidence["token"]

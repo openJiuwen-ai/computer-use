@@ -4,6 +4,7 @@
 
 import json
 
+from computer_use.interaction.read.cache_policy import incremental
 
 
 def _callback_body(raw):
@@ -50,6 +51,8 @@ class NativeReadFrame:
 
     def capture(self, scope_kind, features):
         if self._raw is None:
+            if scope_kind == "window" and hasattr(self._native, "capture_window") and incremental():
+                return self._native.capture_window(features)
             return self._native.capture(scope_kind, features)
         if self._native.has_semantic_urls:
             # The semantic URL view interprets the complete current result.
