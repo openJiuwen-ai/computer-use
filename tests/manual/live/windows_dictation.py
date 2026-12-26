@@ -43,10 +43,10 @@ async def preview(send, key):
         await session.close()
 
 
-async def main():
+async def main(*, dev=True):
     catalog = ModelCatalog.parse({"models": {"local": {"model": "本机听写预览"}}})
-    async with live._panel_channel(dev=True) as (reader, write):
-        await live.serve(reader, write, normal=preview, catalog=catalog, dev=True)
+    async with live._panel_channel(dev=dev) as (reader, write):
+        await live.serve(reader, write, normal=preview, catalog=catalog, dev=dev)
 
 
 if __name__ == "__main__":
