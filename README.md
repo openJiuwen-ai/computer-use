@@ -156,7 +156,7 @@ MCP returns text diffs by default to reduce repeated context. To discover, write
 
 ## Feature tree
 
-The feature tree covers **16 capabilities in 6 categories**. You can manage apps and windows, inspect the UI, send input, watch actions as they run, integrate an agent, and use an isolated desktop. Compare [platform support](#platform-support) across macOS, Windows and Linux.
+The feature tree covers **24 capabilities in 8 categories**. It covers apps and windows, UI observation, input, live previews, agent integration and isolated desktops. It also shows how agents use models to decide what to do next and how to save a procedure as a reusable app method. Compare [platform support](#platform-support) across macOS, Windows and Linux.
 
 [View the full feature tree (Chinese)](docs/backend-feature-tree.md)
 
@@ -182,8 +182,18 @@ CUA
 │  ├─ RUN-02 MCP → computer_use / computer_use_reset
 │  ├─ RUN-03 DeepAgent → computer-use-agent / ComputerUseToolkit
 │  └─ RUN-04 Host plugin → No standalone package
-└─ Isolated desktop (Windows only)
-   └─ DESK-01 Isolated desktop session → computer-use-mcp --desktop isolated
+├─ Isolated desktop (Windows only)
+│  └─ DESK-01 Isolated desktop session → computer-use-mcp --desktop isolated
+├─ Agent decisions and model interaction
+│  ├─ DEC-01 Decision and execution loop → ComputerUseAgent.invoke() / stream()
+│  ├─ DEC-02 Model input and context → conversation_id / compact()
+│  ├─ DEC-03 Check results and adjust → ComputerUseRail.after_tool_call()
+│  ├─ DEC-04 Choose an execution path → PathRegistry / route_task()
+│  └─ DEC-05 Pause or stop a task → --pause-on-user-input / Ctrl+C
+└─ Compile and reuse app methods
+   ├─ CMP-01 Write and bind app methods → Computer.document("compile") / app_class
+   ├─ CMP-02 Verify, publish and roll back → verify / publish / rollback
+   └─ CMP-03 Find and reuse published methods → ExperienceLibrary / Computer(app_provider=...)
 ```
 
 ### Platform support
@@ -294,6 +304,42 @@ CUA
       <td>— Unavailable</td>
       <td>✓ Run and preview tasks in a Windows child session</td>
       <td>— Unavailable</td>
+    </tr>
+    <tr>
+      <td rowspan="5" align="center" valign="middle">Agent decisions and model interaction</td>
+      <td>DEC-01 Decision and execution loop</td>
+      <td colspan="3">✓ The model chooses the next step based on the task and previous results. The agent runs the tools and reports back. You can limit the number of iterations.</td>
+    </tr>
+    <tr>
+      <td>DEC-02 Model input and context</td>
+      <td colspan="3">✓ The agent condenses repeated accessibility trees and keeps recent screenshots. You can ask follow-up questions in the same conversation.</td>
+    </tr>
+    <tr>
+      <td>DEC-03 Check results and adjust</td>
+      <td colspan="3">✓ If the effect of an action is unclear, the agent prompts the model to check the UI. If repeated attempts make no progress, it suggests a different approach.</td>
+    </tr>
+    <tr>
+      <td>DEC-04 Choose an execution path</td>
+      <td colspan="3">✓ The router weighs success rate, latency and cost when choosing between registered CLI, API or SDK paths and GUI interaction.</td>
+    </tr>
+    <tr>
+      <td>DEC-05 Pause or stop a task</td>
+      <td>✓ Optionally pause on user input via Core Graphics.</td>
+      <td>✓ Optionally pause on user input via <code>GetLastInputInfo</code>.</td>
+      <td>✓ Pausing on user input requires X11.</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">Compile and reuse app methods</td>
+      <td>CMP-01 Write and bind app methods</td>
+      <td colspan="3">✓ Turn a working procedure into a method on a Python <code>App</code> subclass. Pass values such as file names as arguments.</td>
+    </tr>
+    <tr>
+      <td>CMP-02 Verify, publish and roll back</td>
+      <td colspan="3">✓ Check the actual result with a verification function. Publish the verified revision or restore a previously published one.</td>
+    </tr>
+    <tr>
+      <td>CMP-03 Find and reuse published methods</td>
+      <td colspan="3">✓ Look up published methods by platform and app ID, then call them with new arguments in another session.</td>
     </tr>
   </tbody>
 </table>
