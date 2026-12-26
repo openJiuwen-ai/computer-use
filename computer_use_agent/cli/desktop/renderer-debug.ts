@@ -105,7 +105,7 @@ function timingView(task?: PanelTask) {
         "round-" + longest.round,
         `<span>最长</span><span class="ellipsis">第 ${longest.round} 轮 · ${escapeText(stepLabel(longest.call))}</span>${gap}
          <strong class="mono">${escapeText(durationLabel(longestMs))}</strong>${symbolPath("right", 12)}`,
-        `查看第 ${longest.round} 轮原文`,
+        `查看第 ${longest.round} 轮轨迹`,
         "slowest",
       )
     : "";
@@ -117,7 +117,7 @@ function timingView(task?: PanelTask) {
       ${bar}<span class="mono">${escapeText(value)}</span>`;
     const style = `timingRow${step.call ? " tool" : ""}${step === longest ? " hot" : ""}`;
     if (!step.call && elapsed === undefined) return `<div class="${style}" title="${escapeText(title)}">${body}</div>`;
-    return button("round-" + step.round, body, title + " · 查看原文", style);
+    return button("round-" + step.round, body, title + " · 查看轨迹", style);
   });
   return `${summary}<div class="timingRow scale"><span>轮</span><span>步骤</span>
     <span class="mono" title="从后端开始记录到最近一次计时">0s<span data-axis="${axis}">${durationLabel(axis)}</span></span><span>耗时</span></div>
@@ -137,7 +137,7 @@ function sessionView(task?: PanelTask) {
   );
 }
 function debugView() {
-  const labels = ["逐轮原文", "事件", bridge.voice ? "音视频" : "画面", "会话", "耗时"];
+  const labels = ["轨迹", "事件", bridge.voice ? "音视频" : "画面", "会话", "耗时"];
   const tabs = labels.map((name, j) => button("tab-" + j, name, name, ui.tab === j ? "active" : "")).join("");
   const task = visibleTask();
   let content = "";
@@ -162,7 +162,7 @@ function debugView() {
   }
   const metric = (name: string, value: string, unit = "") =>
     `<span>${name} <strong class="mono">${value}</strong> ${unit}</span>`;
-  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? "复制本轮原文" : "复制当前调试信息")}</div>
+  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? "复制本轮轨迹" : "复制当前调试信息")}</div>
     <div id="details">${content}<div class="metrics">${metric("工具", valueOfMetric(task?.count), "次")}${divider}
       ${metric("纠偏", valueOfMetric(task?.corrections), "次")}${divider}${metric("Token", valueOfMetric(task?.tokens))}${divider}
       ${metric("耗时", "<span data-duration>—</span>")}</div></div></aside>`;

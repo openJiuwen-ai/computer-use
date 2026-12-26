@@ -50,6 +50,8 @@ test("timings use actual starts, preserve overlapping rounds and ignore unexecut
   trace(1, "result", 2000, "b");
   task.receive({ type: "done" });
   const html = debugView();
+  assert.match(html, /data-act="tab-0"[^>]*>轨迹</);
+  assert.match(html, /查看第 1 轮轨迹/);
   assert.match(html, /最长[^]*第 1 轮[^]*&lt;read&gt;[^]*1\.40s/);
   assert.match(html, /300ms/);
   assert.match(html, /200ms/);
