@@ -1,16 +1,26 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Replay utterances through the Windows voice endpoint without a microphone."""
 
+import asyncio
 import hashlib
+import io
 import math
 import subprocess
 import sys
+import tarfile
 from array import array
 
-from computer_use_agent.voice.capture import _Resampler, to_mono
+from computer_use_agent.voice.capture import MicrophoneError, _Resampler, microphone, to_mono
 from computer_use_agent.voice.console import Console
 from computer_use_agent.voice.endpoint import FRAME, RATE, Endpoint
-from computer_use_agent.voice.model import VAD_SHA256, _installed, ensure_file, main as prepare_models, progress_text
+from computer_use_agent.voice.model import (
+    VAD_SHA256,
+    _extract_archive,
+    _installed,
+    ensure_file,
+    main as prepare_models,
+    progress_text,
+)
 
 
 def pcm(seconds, amplitude=0, freq=220):
@@ -65,6 +75,7 @@ def test_steady_noise_after_speech_ends_the_phrase():
     endpoint = Endpoint(auto=False)
     events = endpoint.feed(pcm(0.3) + pcm(0.5, amplitude=12000) + pcm(1.0, amplitude=1800))
     assert "end" in kinds(events)
+    assert "start" not in kinds(endpoint.feed(pcm(0.6, amplitude=1800)))
 
 
 def test_short_silence_waits_for_the_full_pause():
@@ -78,6 +89,14 @@ def test_quiet_event_arrives_before_the_final_pause():
     endpoint = Endpoint(auto=False)
     events = endpoint.feed(pcm(0.2) + pcm(0.4, amplitude=9000) + pcm(0.3))
     assert "quiet" in kinds(events)
+    assert "end" not in kinds(events)
+
+
+def test_speech_after_a_short_pause_resumes_the_phrase():
+    endpoint = Endpoint(auto=False)
+    events = endpoint.feed(pcm(0.2) + pcm(0.4, amplitude=9000) + pcm(0.3) + pcm(0.3, amplitude=9000))
+    assert "quiet" in kinds(events)
+    assert "resume" in kinds(events)
     assert "end" not in kinds(events)
 
 
@@ -236,3 +255,56 @@ def test_console_routes_ordinary_and_realtime_phrases():
     live.receive({"type": "result", "text": "已完成"})
     live._realtime_start()
     assert sent[-1]["action"] == "speech_start"
+
+
+def test_finished_task_does_not_keep_a_follow_up_utterance(monkeypatch):
+    sent = []
+    live = Console(sent.append, mode="realtime")
+    live._realtime_start()
+    live.receive({"type": "status", "id": live.token, "busy": True, "text": "正在处理"})
+    live._realtime_start()
+    assert live._follow is True
+    live.receive({"type": "done", "id": live.token})
+    sent.clear()
+    live._realtime_audio(b"\x00\x01" * FRAME)
+    asyncio.run(live._finish(b"\x00\x01" * FRAME))
+    assert sent == []
+    assert live._follow is False
+
+
+def test_missing_input_device_raises_microphone_error(monkeypatch):
+    class BrokenDevice:
+        def query_hostapis(self):
+            raise ValueError("no input device")
+
+    monkeypatch.setitem(sys.modules, "sounddevice", BrokenDevice())
+
+    async def first_chunk():
+        await microphone().__anext__()
+
+    try:
+        asyncio.run(first_chunk())
+    except MicrophoneError as error:
+        assert "无法打开麦克风" in str(error)
+    else:
+        raise AssertionError("device query failure must become MicrophoneError")
+
+
+def test_archive_link_outside_the_voice_directory_is_rejected(tmp_path):
+    archive = tmp_path / "model.tar.bz2"
+    with tarfile.open(archive, "w:bz2") as bundle:
+        payload = b"model"
+        member = tarfile.TarInfo("model.int8.onnx")
+        member.size = len(payload)
+        bundle.addfile(member, io.BytesIO(payload))
+        link = tarfile.TarInfo("escape")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../outside"
+        bundle.addfile(link)
+    try:
+        _extract_archive(archive, tmp_path / "voice")
+    except RuntimeError as error:
+        assert "不安全路径" in str(error)
+    else:
+        raise AssertionError("archive link outside the voice directory must be rejected")
+    assert not (tmp_path / "outside").exists()

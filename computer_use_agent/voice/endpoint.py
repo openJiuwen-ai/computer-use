@@ -56,7 +56,9 @@ class EnergySpeech:
 
     def raise_floor(self, level: float) -> None:
         self.floor = max(self.floor, level)
-        self.limit = max(self.limit, level)
+        # voiced() treats a frame as speech when measured >= limit. The same steady
+        # noise must stay below the new gate.
+        self.limit = max(self.limit, level * 2)
 
 
 class Endpoint:
@@ -143,9 +145,12 @@ class Endpoint:
         self._audio.extend(frame)
         events = [("audio", frame)]
         db = _db(level)
+        resumed = False
         if voiced:
             self._quiet = 0
-            self._early = False
+            if self._early:
+                self._early = False
+                resumed = True
             self._peak = max(self._peak, db)
         else:
             self._quiet += FRAME
@@ -164,11 +169,11 @@ class Endpoint:
             self.reset_wait()
             events.append(("end", audio))
             return events
-        if not self._early and self._quiet >= EARLY:
+        if resumed:
+            events.append(("resume", b""))
+        elif not self._early and self._quiet >= EARLY:
             self._early = True
             events.append(("quiet", bytes(self._audio)))
-        elif self._early and voiced:
-            events.append(("resume", b""))
         return events
 
     def _track_steady(self, db: float) -> None:

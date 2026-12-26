@@ -339,6 +339,8 @@ test("release shows the task and only the current step while a task is running",
   assert.doesNotMatch(releaseTask(), /查看当前桌面应用|文件已经保存到桌面|操作中/);
   task.receive({ type: "resumed", text: "保存到桌面" });
   assert.equal(task.question, "在 VS Code 里新建文件\n保存到桌面");
+  task.receive({ type: "speech", accepted: true, text: "已收到补充，正在继续处理。" });
+  assert.equal(task.question, "在 VS Code 里新建文件\n保存到桌面");
   assert.match(releaseTask(), /保存到桌面/);
   assert.match(releaseTask(), /正在核对操作结果/);
   task.receive({ type: "status", busy: true, step: true, text: "打开 Visual Studio Code" });

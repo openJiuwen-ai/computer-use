@@ -112,6 +112,46 @@ def test_closing_the_mic_during_download_does_not_start_capture():
     asyncio.run(scenario())
 
 
+def test_mute_during_download_is_handled_before_listen_finishes():
+    sent = []
+    gate = asyncio.Event()
+    opened = []
+
+    async def prepare(_progress):
+        await gate.wait()
+
+    async def mic():
+        opened.append(True)
+        yield b"\x00\x00"
+
+    async def scenario():
+        voice = PanelVoice(
+            sent.append,
+            mic=mic,
+            speech=lambda _pcm, waiting: False,
+            dictation=Dictation("打开"),
+            prepare=prepare,
+        )
+        await voice.receive({"action": "listen", "capture": "one", "realtime": False, "activeTask": False})
+        await asyncio.sleep(0)
+        await voice.receive({"action": "mute", "capture": "one"})
+        gate.set()
+        if voice._listen_task is not None:
+            await asyncio.gather(voice._listen_task, return_exceptions=True)
+        assert opened == []
+        assert all(frame["type"] != "ready" for frame in sent)
+
+    asyncio.run(scenario())
+
+
+def test_follow_up_deadline_expires_after_a_finished_phrase():
+    voice = PanelVoice(lambda _frame: None)
+    voice.onset = 1.0
+    voice.deadline = 2.0
+    voice.speaking = False
+    assert voice._expired() is True
+
+
 def test_realtime_panel_voice_sends_audio_only_after_speech_starts():
     sent = []
     voice = PanelVoice(sent.append)

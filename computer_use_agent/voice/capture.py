@@ -100,7 +100,10 @@ async def microphone() -> AsyncIterator[bytes]:
         def callback(indata, frames, time, status, target=queue):
             loop.call_soon_threadsafe(target.put_nowait, bytes(indata))
 
-        device, extra, rate, channels = _wasapi_input(sd)
+        try:
+            device, extra, rate, channels = _wasapi_input(sd)
+        except Exception as error:
+            raise MicrophoneError("无法打开麦克风，请检查系统麦克风权限和默认输入设备。") from error
         resampler = _Resampler(rate)
         try:
             stream = sd.RawInputStream(

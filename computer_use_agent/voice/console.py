@@ -79,6 +79,8 @@ class Console:
         elif kind in {"done", "error", "cancelled"}:
             self.busy = False
             self.token = ""
+            self._follow = False
+            self._utterance = ""
             if self.listening:
                 self.follow_until = time.monotonic() + _FOLLOW_UP
 
@@ -172,6 +174,8 @@ class Console:
         self.emit({"action": "speech_start", "id": self.token, "utterance": self._utterance})
 
     def _realtime_audio(self, pcm: bytes) -> None:
+        if not self.token:
+            return
         encoded = base64.b64encode(pcm).decode("ascii")
         if self._follow:
             self.emit({"action": "speech_audio", "id": self.token, "utterance": self._utterance, "pcm": encoded})
@@ -189,6 +193,9 @@ class Console:
 
     async def _finish(self, pcm: bytes) -> None:
         if self.mode == "realtime":
+            if not self.token:
+                self._follow = False
+                return
             if self._follow:
                 self.emit({"action": "speech_finish", "id": self.token, "utterance": self._utterance})
             else:
@@ -221,6 +228,10 @@ class Console:
             if self.mode == "realtime" and self.token:
                 self.emit({"action": "end_listening", "id": self.token})
             report("追问时间已过，已停止收音。按回车可再次开始。")
+
+
+def _mic_stopped(mic_task, audio) -> bool:
+    return mic_task is not None and mic_task.done() and audio.empty()
 
 
 async def _lines():
@@ -306,8 +317,12 @@ async def run(serve, args, settings) -> None:
         try:
             async for chunk in mic:
                 await audio.put(chunk)
+        except asyncio.CancelledError:
+            raise
         except MicrophoneError as error:
             await audio.put(error)
+        except Exception:  # noqa: BLE001 - a dead microphone task must not leave listening stuck
+            await audio.put(MicrophoneError("无法打开麦克风，请检查系统麦克风权限和默认输入设备。"))
         finally:
             await mic.aclose()
 
@@ -320,6 +335,12 @@ async def run(serve, args, settings) -> None:
             console.expire_follow_up()
             if console.listening and mic_task is None:
                 mic_task = asyncio.create_task(read_mic())
+            if console.listening and _mic_stopped(mic_task, audio):
+                if mic_task is not None and not mic_task.cancelled():
+                    mic_task.exception()
+                mic_task = None
+                console.listening = False
+                report("无法打开麦克风，请检查系统麦克风权限和默认输入设备。")
             if not console.listening and mic_task is not None:
                 mic_task.cancel()
                 await asyncio.gather(mic_task, return_exceptions=True)

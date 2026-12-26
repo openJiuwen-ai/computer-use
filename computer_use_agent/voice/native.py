@@ -57,6 +57,7 @@ class PanelVoice:
         self.deadline = 0.0
         self.onset = 0.0
         self._task: asyncio.Task | None = None
+        self._listen_task: asyncio.Task | None = None
         self._phrase = bytearray()
 
     def permissions(self) -> None:
@@ -77,7 +78,12 @@ class PanelVoice:
         if action == "permissions":
             self.permissions()
         elif action == "listen" and isinstance(frame.get("capture"), str):
-            await self.listen(frame["capture"], frame.get("realtime") is True, frame.get("activeTask") is True)
+            await self.stop()
+            capture = frame["capture"]
+            self._listen_task = asyncio.create_task(
+                self.listen(capture, frame.get("realtime") is True, frame.get("activeTask") is True)
+            )
+            self._listen_task.add_done_callback(_listen_finished)
         elif action == "deadline":
             self.deadline = time.monotonic() + _FOLLOW_UP
         elif action == "resume":
@@ -145,6 +151,8 @@ class PanelVoice:
         if not await self._await_prepare(capture, realtime):
             return
         speech = self.speech if self.speech is not None else await asyncio.to_thread(load_speech)
+        if self.capture != capture:
+            return
         self.endpoint = Endpoint(speech, auto=realtime and not active_task)
         if not realtime and self.dictation is None:
             try:
@@ -171,6 +179,11 @@ class PanelVoice:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        listen = self._listen_task
+        if listen is not None and listen is not asyncio.current_task():
+            self._listen_task = None
+            listen.cancel()
+            await asyncio.gather(listen, return_exceptions=True)
         self.endpoint = None
 
     def _emit(self, kind: str, fields: dict | None = None) -> None:
@@ -203,8 +216,6 @@ class PanelVoice:
 
     def _expired(self) -> bool:
         if not self.deadline or self.speaking:
-            return False
-        if self.onset and self.onset < self.deadline:
             return False
         return time.monotonic() >= self.deadline
 
@@ -252,6 +263,11 @@ class PanelVoice:
             self._emit("skipped", {"error": "未识别到完整指令，本句未发送。"})
             return
         self._emit("transcript", {"text": text, "final": True})
+
+
+def _listen_finished(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 def _prepare_failed(task: asyncio.Task | None) -> bool:

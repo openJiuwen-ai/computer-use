@@ -33,9 +33,9 @@ SENSEVOICE_FILES = (
         "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
     ),
 )
-# Filled after the archive hash is measured. An empty value skips the archive check and still
-# requires the extracted model and tokens to be present.
-SENSEVOICE_SHA256 = ""
+# GitHub release digest for the official archive. An empty value skips the archive and uses
+# the per-file downloads, whose hashes are already pinned.
+SENSEVOICE_SHA256 = "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
 
 
 def voice_dir() -> Path:
@@ -82,23 +82,43 @@ def _installed(root: Path) -> bool:
     return all((root / name).is_file() and _digest(root / name) == digest for name, digest in expected.items())
 
 
+def _inside(destination: Path, target: Path) -> bool:
+    return target == destination or destination in target.parents
+
+
+def _check_archive(bundle: tarfile.TarFile, destination: Path) -> None:
+    for member in bundle.getmembers():
+        target = (destination / member.name).resolve()
+        if not _inside(destination, target):
+            raise RuntimeError("模型压缩包包含不安全路径")
+        if member.issym() or member.islnk():
+            link = Path(member.linkname)
+            linked = link if link.is_absolute() else target.parent / link
+            if not _inside(destination, linked.resolve()):
+                raise RuntimeError("模型压缩包包含不安全路径")
+
+
+def _extract_archive(archive: Path, destination: Path) -> None:
+    with tarfile.open(archive, "r:bz2") as bundle:
+        _check_archive(bundle, destination)
+        if hasattr(tarfile, "data_filter"):
+            bundle.extractall(destination, filter="data")
+        else:
+            bundle.extractall(destination)
+
+
 def ensure_sensevoice(progress=None) -> tuple[Path, Path]:
     root = voice_dir() / SENSEVOICE_NAME
     model, tokens = root / "model.int8.onnx", root / "tokens.txt"
     if _installed(root):
         return model, tokens
     archive = voice_dir() / f"{SENSEVOICE_NAME}.tar.bz2"
-    try:
-        ensure_file(archive, SENSEVOICE_URL, SENSEVOICE_SHA256, progress)
-        destination = voice_dir().resolve()
-        with tarfile.open(archive, "r:bz2") as bundle:
-            for member in bundle.getmembers():
-                target = (destination / member.name).resolve()
-                if destination not in target.parents and target != destination:
-                    raise RuntimeError("模型压缩包包含不安全路径")
-            bundle.extractall(destination)
-    except (OSError, tarfile.TarError, RuntimeError):
-        archive.unlink(missing_ok=True)
+    if SENSEVOICE_SHA256:
+        try:
+            ensure_file(archive, SENSEVOICE_URL, SENSEVOICE_SHA256, progress)
+            _extract_archive(archive, voice_dir().resolve())
+        except (OSError, tarfile.TarError, RuntimeError):
+            archive.unlink(missing_ok=True)
     if not _installed(root):
         for name, url, digest in SENSEVOICE_FILES:
             ensure_file(root / name, url, digest, progress)

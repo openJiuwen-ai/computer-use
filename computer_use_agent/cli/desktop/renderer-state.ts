@@ -255,8 +255,8 @@ class PanelTask {
       this.end = undefined;
       this.dismissed = false;
       this.outcome = this.reply = "";
-      // Busy status is the current step. Only a supplement or a new plan adds to the task text.
-      if (resumed || type === "replanning") {
+      // Busy status is the current step. The host speech receipt is not the spoken supplement.
+      if (type === "resumed") {
         const spoken = asText(message.text);
         if (spoken) this.question = [this.question, spoken].filter(Boolean).join("\n");
       }
