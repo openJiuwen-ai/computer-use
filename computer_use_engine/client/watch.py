@@ -602,7 +602,9 @@ async def ensure_observation_frames(controller, request):
 
 async def ensure_action_frames(controller, request):
     """Start the target window stream before input, so the post-write read can reuse a later frame."""
-    if not _live_observation_enabled():
+    # An independent click with observe=False has no automatic read to prewarm.
+    # Leave existing subscriptions and any later explicit capture alone.
+    if not getattr(request, "observe", True) or not _live_observation_enabled():
         return
     target = getattr(request, "target", None)
     if target is None or not getattr(target, "root_window", None):

@@ -14,16 +14,32 @@
 
 import asyncio
 from contextlib import nullcontext
+from contextvars import ContextVar
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 
 import computer_use
 import pytest
-from computer_use.interaction.read.acquisition.change_events import remember_window
+from computer_use.client import observation_feed as sdk_feed
+from computer_use.interaction.read.acquisition.change_events import (
+    element_baseline,
+    index_source,
+    remember_application,
+    remember_window,
+    window_events,
+)
 from computer_use.interaction.read.views import freshness
 from computer_use.native.contracts import Binding
-from observation_feed import ObservationFeed, ObservedApp, RefreshPolicy, native_samples
+from observation_feed import (
+    DeltaCursor,
+    ObservationFeed,
+    ObservedApp,
+    RefreshPolicy,
+    Snapshot,
+    native_samples,
+    read_tree,
+)
 
 
 def test_slow_subscriber_skips_old_samples():
@@ -259,3 +275,274 @@ def test_immediate_event_skips_redundant_window_probe():
 
     app = SimpleNamespace(wait_for_change=lambda stamp, delay: freshness.Freshness(True, "event"))
     assert RefreshPolicy(1, 0, current).wait(app, {"token": "t"}, Event(), ()) == ("event", ())
+
+
+def sample_tree(version, *, owner="Demo", changes=()):
+    lines = [f"{index} button Item {index}" for index in range(30)]
+    for index in changes:
+        lines[index] += " selected"
+    return Snapshot(version, 0, 1, "Window Demo\n" + "\n".join(lines), "event", owner)
+
+
+def test_delta_uses_only_acknowledged_snapshot(monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "1")
+    cursor = DeltaCursor()
+    first = cursor.prepare(sample_tree(1))
+    assert first.mode == "full"
+    cursor.acknowledge(first)
+    failed = cursor.prepare(sample_tree(2, changes=(1,)))
+    current = sample_tree(5, changes=(1, 2))
+    update = cursor.prepare(current)
+    assert (update.mode, update.base_version) == ("patch", 1)
+    assert "~ 1 button" in update.text and "~ 2 button" in update.text
+    assert DeltaCursor().prepare(current).mode == "full"
+    with pytest.raises(ValueError, match="pending"):
+        cursor.acknowledge(failed)
+    cursor.acknowledge(update)
+    assert cursor.prepare(sample_tree(6, changes=(1, 2))).mode == "unchanged"
+    cursor.reset()
+    assert cursor.prepare(current).mode == "full"
+
+
+def test_delta_respects_sdk_fallbacks(monkeypatch):
+    cursor = DeltaCursor()
+    cursor.acknowledge(cursor.prepare(sample_tree(1)))
+    assert cursor.prepare(sample_tree(2, owner="Other")).mode == "full"
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "1")
+    assert cursor.prepare(sample_tree(3, changes=range(12))).mode == "patch"
+    assert cursor.prepare(sample_tree(4, changes=range(13))).mode == "full"
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "0")
+    assert cursor.prepare(sample_tree(4, changes=(1,))).mode == "full"
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_GATE", "0")
+    assert cursor.prepare(sample_tree(5)).mode == "full"
+
+
+def test_replay_summary_is_not_a_snapshot():
+    app = SimpleNamespace(read=lambda **kwargs: freshness.UnchangedObservation("summary"))
+    stamp = {"token": "inc:1"}
+    assert read_tree(app, stamp, full=False) == (None, stamp)
+
+
+def test_feed_inherits_execution_context():
+    run = ContextVar("test_run", default=None)
+
+    def source(name, stop, refresh):
+        yield monotonic(), monotonic(), run.get(), "initial"
+        stop.wait(2)
+
+    token = run.set("current script")
+    try:
+        with ObservationFeed("test", source=source) as feed:
+            assert feed.wait(timeout=1).text == "current script"
+    finally:
+        run.reset(token)
+
+
+def test_script_returns_the_matching_read_without_recollecting():
+    ready = SimpleNamespace(text="ready")
+    results = iter([SimpleNamespace(text="loading"), ready])
+    stamp = {"session": "s", "application": "a", "incarnation": "inc", "token": "inc:1"}
+    waits = []
+
+    def read(**kwargs):
+        assert kwargs == {"view": "tree", "full": True}
+        assert not sdk_feed.tree_cache.forced_generation()
+        remember_application(stamp)
+        return next(results)
+
+    def wait(baseline, delay):
+        assert baseline == stamp
+        waits.append(delay)
+        return freshness.Freshness(len(waits) == 2, "timeout" if len(waits) == 1 else "event")
+
+    with sdk_feed.observe_app(SimpleNamespace(read=read), 5, wait) as observer:
+        assert observer.wait_until("ready", timeout=1) is ready
+    assert len(waits) == 2
+    with pytest.raises(RuntimeError, match="ended"):
+        observer.wait_until("ready")
+
+
+def test_script_wait_timeout_and_cancellation(monkeypatch):
+    app = SimpleNamespace(read=lambda **kw: SimpleNamespace(text="loading"))
+    with sdk_feed.observe_app(app, 1, None) as observer:
+        with pytest.raises(ValueError):
+            observer.wait_until(" ")
+        monkeypatch.setattr(sdk_feed, "host_cancelled", lambda: True)
+        with pytest.raises(InterruptedError):
+            observer.wait_until("ready")
+        monkeypatch.setattr(sdk_feed, "host_cancelled", lambda: False)
+        with pytest.raises(TimeoutError):
+            observer.wait_until("ready", timeout=0.01)
+
+
+def test_script_periodic_fallback_forces_a_fresh_read():
+    flags = []
+
+    def read(**kwargs):
+        flags.append(sdk_feed.tree_cache.forced_generation())
+        return SimpleNamespace(text="ready" if flags[-1] else "loading")
+
+    with sdk_feed.observe_app(SimpleNamespace(read=read), 0.01, None) as observer:
+        assert observer.wait_until("ready", timeout=1).text == "ready"
+    assert flags == [False, True]
+
+
+def test_wait_in_bound_element(monkeypatch):
+    app = object()
+    element = object.__new__(computer_use.Element)
+    element._owner = app
+    seen = []
+
+    def read(self, *, until_text, timeout_ms):
+        assert self is element and until_text == "ready"
+        assert 0 < timeout_ms <= 1000
+        seen.append(self)
+        return SimpleNamespace(text="ready")
+
+    monkeypatch.setattr(computer_use.Element, "read", read)
+    with sdk_feed.observe_app(app, 1, None) as observer:
+        assert observer.wait_until("ready", element=element, timeout=1).text == "ready"
+    assert seen == [element]
+
+
+def test_element_wait_is_scoped_and_fails_closed(monkeypatch):
+    app = SimpleNamespace(read=lambda **kwargs: pytest.fail("unexpected window read"))
+    element = object.__new__(computer_use.Element)
+    element._owner = object()
+    with sdk_feed.observe_app(app, 1, None) as observer:
+        with pytest.raises(ValueError, match="this App"):
+            observer.wait_until("ready", element=element)
+        element._owner = app
+        monkeypatch.setattr(element, "read", lambda **kwargs: SimpleNamespace(text="loading"))
+        with pytest.raises(TimeoutError):
+            observer.wait_until("ready", element=element)
+        monkeypatch.setattr(sdk_feed, "host_cancelled", lambda: True)
+        with pytest.raises(InterruptedError):
+            observer.wait_until("ready", element=element)
+
+
+def test_bound_wait_uses_application_events_only_for_matching_session():
+    running = SimpleNamespace(session="a", application="test")
+    target = SimpleNamespace(session="a")
+    lease = SimpleNamespace(token="operation", target=target, remaining=lambda: 160)
+    calls = SimpleNamespace(claim=nullcontext, operation=lambda *_: nullcontext(lease))
+    capabilities = {"nativeAppChangeEvents"}
+
+    async def sample(operation, scope, application, remaining):
+        assert (operation, scope, application, remaining) == ("operation", target, "test", 160)
+        return {"token": "sample"}
+
+    controller = SimpleNamespace(
+        transport=SimpleNamespace(capabilities=capabilities),
+        state=lambda _: SimpleNamespace(running=running),
+        port=SimpleNamespace(calls=calls, app_changes=sample),
+    )
+
+    def baseline():
+        return asyncio.run(element_baseline(controller, None, target, 200))
+
+    assert not baseline()
+    with window_events():
+        assert baseline() == {"token": "sample"}
+        running.session = "b"
+        assert not baseline()
+        running.session = "a"
+        capabilities.add("nativeReadEvents")
+        assert not baseline()
+
+
+@pytest.mark.parametrize("event", ["text", "property", "AXValueChanged"])
+def test_event_routes_to_existing_reference_without_second_window_read(event):
+    binding = Binding("s", "app", "root", "surface", "node")
+    reads = []
+    local = SimpleNamespace(text="ready")
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        index_source("7", binding)
+        if event.startswith("AX"):
+            remember_application({"session": "s", "application": "app", "incarnation": "inc", "token": "inc:1"})
+        else:
+            remember_window(binding, SimpleNamespace(session="s", surface="surface", change_token="t"))
+        return SimpleNamespace(text="loading")
+
+    def element(ref):
+        assert ref == 7
+        return SimpleNamespace(_snapshot={"binding": binding}, read=lambda **kwargs: local)
+
+    def wait(stamp, delay):
+        return freshness.Freshness(True, "event", (event,), source_node="node")
+
+    with sdk_feed.observe_app(SimpleNamespace(read=read, element=element), 1, wait) as observer:
+        assert observer.wait_until("ready", timeout=1) is local
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("reason", ["structure", "missing", "wrong_surface", "rebound", "miss", "stale"])
+def test_event_falls_back_to_window(reason):
+    binding = Binding("s", "a", "r", "w", "node")
+    other = Binding("s", "a", "r", "other", "node")
+    reads = []
+
+    def read(**kwargs):
+        reads.append(sdk_feed.tree_cache.forced_generation())
+        index_source("7", other if reason == "wrong_surface" else binding)
+        remember_window(binding, SimpleNamespace(session="s", surface="w", change_token="t"))
+        return SimpleNamespace(text="ready" if len(reads) > 1 else "loading")
+
+    def element(ref):
+        assert reason in ("rebound", "miss", "stale")
+        if reason == "stale":
+            raise sdk_feed.ComputerUseError(
+                {"code": "stale_target", "effect": "none", "target": None, "detail": "retired"}
+            )
+        return SimpleNamespace(
+            _snapshot={"binding": other if reason == "rebound" else binding},
+            read=lambda **kwargs: SimpleNamespace(text="loading"),
+        )
+
+    def wait(stamp, delay):
+        kind = "structure" if reason == "structure" else "text"
+        return freshness.Freshness(True, "event", (kind,), source_node=None if reason == "missing" else "node")
+
+    with sdk_feed.observe_app(SimpleNamespace(read=read, element=element), 1, wait) as observer:
+        assert observer.wait_until("ready", timeout=1).text == "ready"
+    assert reads == [False, True]
+
+
+def test_region_stream_continues_from_event_token_and_never_diffs_subtrees():
+    binding = Binding("s", "a", "r", "w", "node")
+    tokens = []
+
+    def wait(stamp, delay):
+        tokens.append(stamp["token"])
+        return freshness.Freshness(True, "event", ("property",), token=str(len(tokens)), source_node="node")
+
+    element = SimpleNamespace(_snapshot={"binding": binding}, read=lambda **kw: SimpleNamespace(text="changed"))
+    with window_events() as stamp:
+        index_source("5", binding)
+        remember_window(binding, SimpleNamespace(session="s", surface="w", change_token="0"))
+    app = SimpleNamespace(element=lambda ref: element)
+    with sdk_feed.observe_app(app, 1, wait) as observer:
+        stream = sdk_feed._changed_regions(observer, stamp, "demo", Event(), monotonic() + 1)
+        cursor = DeltaCursor()
+        for version in (1, 2):
+            sample = Snapshot(version, *next(stream))
+            message = cursor.prepare(sample)
+            assert message.mode == "subtree" and message.base_version is None
+            cursor.acknowledge(message)
+            assert cursor.previous is None
+    assert tokens == ["0", "1"]
+
+
+def test_missing_window_token_retries_once_then_returns_to_refresh_interval(monkeypatch):
+    app = object.__new__(ObservedApp)
+    app._controller = SimpleNamespace(port=SimpleNamespace(capabilities={"nativeReadEvents"}))
+    now = [0.0]
+    monkeypatch.setattr(sdk_feed, "monotonic", lambda: now[0])
+    monkeypatch.setattr(sdk_feed, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    with sdk_feed.observe_app(app, 2, None) as observer:
+        assert observer._wait({}, 4) is None
+        assert now[0] == pytest.approx(0.1)
+        assert observer._wait({}, 4) is None
+        assert now[0] == pytest.approx(2.1)

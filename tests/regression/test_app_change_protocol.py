@@ -511,3 +511,17 @@ async def test_window_event_wait_rejects_capture_scope_before_send_and_drift_aft
     with pytest.raises(ValueError, match="changed its observed session, window or token"):
         await port.wait_for_change("read", target, "window-generation", 100, 500)
     port.connection.request.assert_awaited_once()
+
+
+def test_event_source_hints_require_live_events_and_advancing_tokens():
+    windows = {
+        "kind": "readChange", "session": "session", "surface": "surface", "after": "v1",
+        "reason": "event", "events": ["property"], "elapsedMs": 3, "sourceNode": "node", "nextToken": "v2",
+    }
+    mac = {**waited(), "events": ["AXValueChanged"], "sourceNode": "node"}
+    for payload in (windows, mac):
+        assert decode_execution_result("inspect", payload) == payload
+        with pytest.raises(ValueError):
+            decode_execution_result("inspect", {**payload, "reason": "timeout", "events": []})
+    with pytest.raises(ValueError):
+        decode_execution_result("inspect", {**windows, "nextToken": "v1"})

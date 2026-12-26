@@ -22,6 +22,9 @@ import ApplicationServices
         sharing: WindowSharing = WindowSharing()
     ) {
         self.applications = applications
+        appObserver.resolveSource = { [weak applications] element, owner in
+            applications?.eventNode(element, owner: owner)
+        }
         self.appSelections = appSelections
         self.sharing = sharing
     }

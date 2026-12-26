@@ -307,10 +307,25 @@ import ApplicationServices
     // receive value copies or explicit operations, never mutable dictionaries.
     func target(_ token: String) -> Target? { elements.target(token) }
     func text(_ token: String) -> ObservedElements<Identity, Evidence, Target>.TextSnapshot? { elements.text(token) }
+    // Bounded hints only. A retired token never resolves to a replacement.
+    private var eventNodes = [AXUIElement: String]()
+    func eventNode(_ element: AXUIElement, owner: NSRunningApplication) -> String? {
+        guard let id = eventNodes[element], let target = elements.target(id),
+            target.application.isEqual(owner), CFEqual(target.element, element) else { return nil }
+        return id
+    }
+
     func observe(_ key: Identity, evidence: Evidence, value: Target) -> String {
         var evidence = evidence
         evidence.providerKnown = evidence.providerKnown || value.providerKnown || value.provider != nil
-        return elements.observe(key, evidence: evidence, value: value)
+        let id = elements.observe(key, evidence: evidence, value: value)
+        if eventNodes.count >= 16384 { eventNodes.removeAll(keepingCapacity: true) }
+        if let old = eventNodes[value.element], old != id, elements.target(old) != nil || old.isEmpty {
+            eventNodes[value.element] = ""
+        } else {
+            eventNodes[value.element] = id
+        }
+        return id
     }
     func observed(_ key: Identity) -> (id: String, value: Target)? { elements.observed(key) }
     func retire(_ lifetime: String) { elements.retire(lifetime) }

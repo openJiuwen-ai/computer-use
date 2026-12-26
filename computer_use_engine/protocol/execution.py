@@ -999,6 +999,9 @@ _wait_app_change = obj(
         "token": nullable_id,
         "reason": enum("event", "timeout", "unavailable"),
         "events": array(identity, max=32),
+        "sourceNode": identity.optional(),
+        "valueSourceNode": identity.optional(),
+        "focusSourceNode": identity.optional(),
         "elapsedMs": number(min=0).optional(),
     }
 )
@@ -1009,6 +1012,10 @@ _read_change = obj(
         surface=identity,
         after=identity,
         reason=enum("event", "timeout", "unavailable"),
+        sourceNode=identity.optional(),
+        valueSourceNode=identity.optional(),
+        focusSourceNode=identity.optional(),
+        nextToken=identity.optional(),
         events=array(enum("focus", "property", "structure", "text", "selection"), max=5),
         elapsedMs=number(integer=True, min=0, max=120_000),
     )
@@ -1026,6 +1033,46 @@ _desktop_capture = obj(
 )
 
 
+def _decode_window_wait(value):
+    result = _read_change.parse(value)
+    events = set(result["events"])
+    if "valueSourceNode" in result and not events.intersection({"text", "property"}):
+        raise ValueError("protocol: missing value event")
+    if "focusSourceNode" in result and "focus" not in events:
+        raise ValueError("protocol: missing focus event")
+    for key in ("valueSourceNode", "focusSourceNode"):
+        if key in result and result.get("sourceNode", result[key]) != result[key]:
+            raise ValueError("protocol: conflicting window event sources")
+    source = result.get("sourceNode") or result.get("valueSourceNode")
+    if "nextToken" in result and (not source or result["nextToken"] == result["after"]):
+        raise ValueError("protocol: a local observation requires an advancing event token")
+    if "sourceNode" in result and result["reason"] != "event":
+        raise ValueError("protocol: only events can identify a changed node")
+    if len(set(result["events"])) != len(result["events"]) or (result["reason"] == "event") != bool(
+        result["events"]
+    ):
+        raise ValueError("protocol: wait event hints contradict their wake reason")
+    return result
+
+
+def _decode_app_wait(value):
+    result = _wait_app_change.parse(value)
+    for key, event in (("valueSourceNode", "AXValueChanged"), ("focusSourceNode", "AXFocusedUIElementChanged")):
+        if key not in result:
+            continue
+        if event not in result["events"] or result.get("sourceNode", result[key]) != result[key]:
+            raise ValueError("protocol: inconsistent application event source")
+    if "sourceNode" in result and result["reason"] != "event":
+        raise ValueError("protocol: only events can identify a changed node")
+    if len(set(result["events"])) != len(result["events"]) or (result["reason"] == "event") != bool(
+        result["events"]
+    ):
+        raise ValueError("protocol: application event hints contradict their wake reason")
+    if result["reason"] == "event" and any(result[key] is None for key in ("incarnation", "token")):
+        raise ValueError("protocol: application events require an observer incarnation and token")
+    return result
+
+
 def decode_execution_result(method, value, *, retain_observation=False):
     if method == "dragState":
         return decode_drag_state(value)
@@ -1035,21 +1082,9 @@ def decode_execution_result(method, value, *, retain_observation=False):
             raise ValueError("protocol: available application changes require an observer incarnation and token")
         return result
     if method == "inspect" and isinstance(value, dict) and value.get("kind") == "waitAppChange":
-        result = _wait_app_change.parse(value)
-        if len(set(result["events"])) != len(result["events"]) or (result["reason"] == "event") != bool(
-            result["events"]
-        ):
-            raise ValueError("protocol: application event hints contradict their wake reason")
-        if result["reason"] == "event" and any(result[key] is None for key in ("incarnation", "token")):
-            raise ValueError("protocol: application events require an observer incarnation and token")
-        return result
+        return _decode_app_wait(value)
     if method == "inspect" and isinstance(value, dict) and value.get("kind") == "readChange":
-        result = _read_change.parse(value)
-        if len(set(result["events"])) != len(result["events"]) or (result["reason"] == "event") != bool(
-            result["events"]
-        ):
-            raise ValueError("protocol: wait event hints contradict their wake reason")
-        return result
+        return _decode_window_wait(value)
     if method == "capture" and isinstance(value, dict) and value.get("kind") == "desktopCapture":
         result = _desktop_capture.parse(value)
         if any(result["binding"][key] is not None for key in ("instance", "rootWindow", "surface", "node", "capture")):

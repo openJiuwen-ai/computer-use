@@ -646,6 +646,19 @@ class App:
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
 
     @_on_bound_app
+    def observe(self, *, refresh=5.0):
+        """Wait for accessible text in this app's session between script actions."""
+        from .observation_feed import observe_app
+
+        return observe_app(self, refresh, self._wait_for_change)
+
+    @synchronous
+    async def _wait_for_change(self, stamp, delay_ms):
+        from computer_use.interaction.read.views import freshness
+
+        return await freshness.await_changes(self._controller, stamp, delay_ms=delay_ms)
+
+    @_on_bound_app
     @synchronous
     async def watch(self, *, window=None, region=None, fps=60, require_exact=False):
         """Observe this app or one retained window. A fixed window never follows its title."""

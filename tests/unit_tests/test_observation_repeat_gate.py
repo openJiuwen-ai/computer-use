@@ -2,10 +2,16 @@
 
 """Verify a repeated observation asks the text delivery to print an unchanged summary."""
 
+import asyncio
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+from computer_use.interaction.read.acquisition.change_events import window_events
+from computer_use.interaction.read.acquisition.change_events import window_events
 from computer_use.interaction.read.delivery import repeat
+from computer_use.interaction.read.views import freshness, pipeline
+from computer_use.session import events
 from computer_use.session.results import _observation_text
 
 FIRST = 'Window 0: "Calculator"; computer.app(id).read(window=0).\nTree: full\n\t12 button 7'
@@ -163,10 +169,7 @@ def test_only_the_reported_capture_interval_is_normalized():
 
 def test_a_control_title_that_reads_like_a_timestamp_is_still_compared_exactly():
     controller_state, instance = controller(), app()
-    titled = (
-        'Window 0: "Preview"; computer.app(id).read(window=0).\n'
-        "\t12 button Duration 1.0 native ns"
-    )
+    titled = 'Window 0: "Preview"; computer.app(id).read(window=0).\n\t12 button Duration 1.0 native ns'
 
     repeat.note(controller_state, instance, "tree", observation(titled))
     retitled = titled.replace("Duration 1.0 native ns", "Duration 2.0 native ns")
@@ -184,3 +187,58 @@ def test_retained_keys_are_bounded():
         repeat.note(controller_state, app(f"instance:{index}"), "tree", observation(FIRST))
 
     assert len(repeat._LAST) <= repeat._MAX_KEYS
+
+
+def test_replay_requires_a_verified_timeout(monkeypatch):
+    state, instance = controller(), app()
+    monkeypatch.setenv("COMPUTER_USE_TREE_FRESHNESS", "1")
+    stamp = {"token": "inc:1", "incarnation": "inc", "session": "S1", "application": "test"}
+    repeat.note(state, instance, "tree", observation(FIRST), full=True, generation=stamp)
+    verdicts = iter(
+        [
+            freshness.Freshness(True, "event"),
+            freshness.Freshness(True, "insufficient_allowance"),
+            freshness.Freshness(False, "timeout", token="inc:1"),
+        ]
+    )
+
+    async def wait(controller, sampled):
+        assert sampled == stamp
+        return next(verdicts)
+
+    monkeypatch.setattr(freshness, "await_changes", wait)
+    assert asyncio.run(repeat.replay(state, instance, "tree", full=True)) is None
+    assert asyncio.run(repeat.replay(state, instance, "tree", full=False)) is None
+    assert asyncio.run(repeat.replay(state, instance, "tree", full=False)) is None
+    result = asyncio.run(repeat.replay(state, instance, "tree", full=False))
+    assert isinstance(result, freshness.UnchangedObservation)
+    assert result.retained_token == "inc:1"
+
+
+@pytest.mark.parametrize("mode", ["sdk", "host", "internal", "partial", "window"])
+def test_only_sdk_full_scope_updates_repeat_baseline(mode, monkeypatch):
+    monkeypatch.setattr(events, "_observation_handler", print if mode == "host" else None)
+    reader = pipeline.InterfaceReadPipeline(controller())
+    instance = app()
+    request = SimpleNamespace(view="tree", full=False, explicit_window=mode == "window")
+    published = observation(FIRST)
+    data = {"directory": {"appChange": {"token": "latest"}}, "partial": mode == "partial"}
+    monkeypatch.setattr(pipeline, "observation_data", lambda _: data)
+    scope = events.internal_read() if mode == "internal" else nullcontext()
+    with scope, window_events() as baseline:
+        assert reader._deliver_text(instance, request, published) is published
+        assert baseline == data["directory"]["appChange"]
+    assert bool(repeat._LAST) == (mode == "sdk")
+
+
+def test_non_launch_read_keeps_observation_lazy():
+    class Lazy:
+        @property
+        def text(self):
+            raise AssertionError("A regular read should not render text to check startup readiness")
+
+    reader = pipeline.InterfaceReadPipeline(controller())
+    source = SimpleNamespace(launch_receipt=lambda _: None)
+    sample = Lazy()
+    result = asyncio.run(reader._settle_launched_view(None, None, None, None, source, "tree", None, None, sample))
+    assert result is sample

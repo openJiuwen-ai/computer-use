@@ -17,7 +17,7 @@ and view, and, when the difference is small, reports only that difference:
     ~ 12 button "Kind"
 
 It is deliberately conservative:
-    * off unless ``COMPUTER_USE_DELIVERY_PATCH=1``;
+    * enabled unless ``COMPUTER_USE_DELIVERY_PATCH=0``;
     * the mode only ever takes the place of a *full* delivery -- a read the gate already
       collapsed to ``unchanged`` is never turned into a patch;
     * a patch is refused when either text carries a paging or truncation hint, because a
@@ -42,7 +42,7 @@ _PAGED = re.compile(r"read\(\)|showing \d+ of \d+|\(partial:")
 _TTL_S = 60.0
 _MAX_KEYS = 8
 _MAX_CHANGES = 12
-_MAX_SHARE = 0.2
+_MAX_SHARE = 0.4
 _LAST: dict[tuple, tuple[float, str, list[str]]] = {}
 
 
@@ -104,10 +104,21 @@ def patch(key: tuple, text: str, *, now: float | None = None) -> str | None:
     retained = _LAST.get(key)
     if retained is None or retained[0] <= now:
         return None
+    return _render(retained[1], retained[2], text)
+
+
+def from_baseline(previous: str, text: str, *, age: float) -> str | None:
+    """Compare against a consumer-owned baseline without updating the SDK cache."""
+    if not enabled() or age >= _TTL_S or not acceptable(previous):
+        return None
+    return _render(header_of(previous), lines_of(previous), text)
+
+
+def _render(previous_header: str, baseline: list[str], text: str) -> str | None:
     if not acceptable(text):
         return None
-    header, baseline = header_of(text), retained[2]
-    if not baseline or header != retained[1]:
+    header = header_of(text)
+    if not baseline or header != previous_header:
         # A different window is a different tree: nothing here can stand in for it.
         return None
     previous = _map(baseline)
@@ -139,8 +150,8 @@ def patch(key: tuple, text: str, *, now: float | None = None) -> str | None:
     return "\n".join(
         [
             header,
-            f"Tree: patch -- {len(unchanged)} unchanged, {len(added)} added, "
-            f"{len(changed)} changed, {len(removed)} removed.",
+            (f"Tree: patch -- {len(unchanged)} unchanged, {len(added)} added, "
+            f"{len(changed)} changed, {len(removed)} removed."),
             "Element references not shown are unchanged and still address the same elements.",
             *body,
         ]

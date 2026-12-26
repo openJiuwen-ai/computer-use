@@ -295,7 +295,21 @@ namespace ComputerUse.Windows
         }
         internal string IdentityKey(string surface, string runtime)
         {
-            return surface + ":" + (ObservationOnly ? "observation:" : "input:") + runtime;
+            return IdentityKey(surface, runtime, ObservationOnly);
+        }
+
+        static string IdentityKey(string surface, string runtime, bool observationOnly)
+        {
+            return surface + ":" + (observationOnly ? "observation:" : "input:") + runtime;
+        }
+
+        internal static string EventReference(Dictionary<string, string> identities, string surface, string runtime)
+        {
+            if (String.IsNullOrEmpty(runtime)) return null;
+            string input, observation;
+            bool hasInput = identities.TryGetValue(IdentityKey(surface, runtime, false), out input);
+            bool hasObservation = identities.TryGetValue(IdentityKey(surface, runtime, true), out observation);
+            return hasInput == hasObservation ? null : input ?? observation;
         }
         internal void RequireInput()
         {

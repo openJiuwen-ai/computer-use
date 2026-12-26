@@ -45,6 +45,9 @@ import ApplicationServices
         let reason: String
         let events: [String]
         let elapsedMs: Double
+        var sourceNode: String? = nil
+        var valueSourceNodes: [String] = []
+        var focusSourceNode: String? = nil
     }
     struct Registration {
         let observer: AXObserver?
@@ -68,6 +71,46 @@ import ApplicationServices
         let root: AXUIElement
         var epoch: UInt64?
     }
+    // The last event from a different source bounds the range of tokens
+    // for which all events of this kind identify one retained element.
+    private struct EventSource {
+        var node: String?
+        var last: UInt64 = 0
+        var boundary: UInt64 = 0
+
+        mutating func record(_ source: String?, at epoch: UInt64) {
+            if source != node {
+                boundary = last
+                node = source
+            }
+            last = epoch
+        }
+
+        func since(_ after: UInt64) -> String? {
+            after >= boundary && after < last ? node : nil
+        }
+    }
+    // Keep at most a control and its document echo. Older cursors crossing
+    // an unknown or evicted source cannot establish a unique value change.
+    private struct ValueSources {
+        var last = [String: UInt64]()
+        var overflow: UInt64 = 0
+
+        mutating func record(_ source: String?, at epoch: UInt64) {
+            guard let source else { overflow = epoch; return }
+            last[source] = epoch
+            if last.count > 2, let oldest = last.min(by: { $0.value < $1.value }) {
+                overflow = max(overflow, oldest.value)
+                last.removeValue(forKey: oldest.key)
+            }
+        }
+
+        func since(_ after: UInt64) -> [String] {
+            guard after >= overflow else { return [] }
+            return last.compactMap { $0.value > after ? $0.key : nil }.sorted()
+        }
+    }
+
     private final class Record {
         let owner: NSRunningApplication
         let process: NativeProcessIdentity
@@ -76,6 +119,9 @@ import ApplicationServices
         let incarnation = UUID().uuidString
         let registration: Registration
         var epoch: UInt64 = 0
+        var source = EventSource()
+        var valueSource = ValueSources()
+        var focusSource = EventSource()
         var last = [String: UInt64]()
         weak var field: FieldWatch?
         var windowLayouts = [WindowLayout]()
@@ -100,6 +146,7 @@ import ApplicationServices
         let continuation: CheckedContinuation<Change, Error>
         var timer: Task<Void, Never>?
     }
+    var resolveSource: ((AXUIElement, NSRunningApplication) -> String?)?
     private let services: Services
     private var records = [pid_t: Record]()
     private var waiters = [UUID: Waiter]()
@@ -271,7 +318,11 @@ import ApplicationServices
     func recordEvent(pid: pid_t, incarnation: String, name: String, element: AXUIElement? = nil) {
         guard let record = records[pid], record.incarnation == incarnation,
             record.registration.notifications.contains(name) else { return }
+        let source = element.flatMap { resolveSource?($0, record.owner) }
         record.epoch += 1
+        record.source.record(source, at: record.epoch)
+        if name == "AXValueChanged" { record.valueSource.record(source, at: record.epoch) }
+        if name == "AXFocusedUIElementChanged" { record.focusSource.record(source, at: record.epoch) }
         record.last[name] = record.epoch
         if name == "AXValueChanged", let field = record.field, let element, CFEqual(field.element, element) {
             field.changedAt = ProcessInfo.processInfo.systemUptime
@@ -298,7 +349,9 @@ import ApplicationServices
             throw DriverError("App change token belongs to another process incarnation", code: .staleTarget)
         }
         if record.epoch > after {
-            return Change(stamp: record.stamp(), reason: "event", events: record.events(after: after), elapsedMs: 0)
+            return Change(stamp: record.stamp(), reason: "event", events: record.events(after: after),
+                elapsedMs: 0, sourceNode: record.source.since(after),
+                valueSourceNodes: record.valueSource.since(after), focusSourceNode: record.focusSource.since(after))
         }
         let metric = RequestDiagnostics.metrics?.start(.appObserverWait)
         defer { metric?.end() }
@@ -330,7 +383,10 @@ import ApplicationServices
         waiter.continuation.resume(returning: Change(
             stamp: record?.stamp(), reason: record == nil ? "unavailable" : reason,
             events: reason == "event" ? record?.events(after: waiter.after) ?? [] : [],
-            elapsedMs: max(0, (ProcessInfo.processInfo.systemUptime - waiter.started) * 1000)))
+            elapsedMs: max(0, (ProcessInfo.processInfo.systemUptime - waiter.started) * 1000),
+            sourceNode: reason == "event" ? record?.source.since(waiter.after) : nil,
+            valueSourceNodes: reason == "event" ? (record?.valueSource.since(waiter.after) ?? []) : [],
+            focusSourceNode: reason == "event" ? record?.focusSource.since(waiter.after) : nil))
     }
     private func cancel(_ id: UUID) {
         guard let waiter = waiters.removeValue(forKey: id) else { return }

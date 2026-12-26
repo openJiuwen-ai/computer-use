@@ -21,6 +21,23 @@ import ApplicationServices
         self.facts = NativeFactCollector(registry: registry, inspection: inspection, peerQuery: AXPeerRead.read)
     }
 
+    func eventNode(_ element: AXUIElement, owner: NSRunningApplication) -> String? {
+        registry.eventNode(element, owner: owner)
+    }
+
+    func valueSource(_ ids: [String]) -> String? {
+        if ids.count == 1 { return ids.first }
+        guard ids.count == 2 else { return nil }
+        for index in 0...1 {
+            guard let doc = registry.target(ids[index]), doc.role == "AXWebArea",
+                let leaf = registry.target(ids[1 - index]), leaf.role != "AXWebArea",
+                leaf.scope == doc.scope, leaf.application.isEqual(doc.application),
+                leaf.ancestors.contains(where: { CFEqual($0, doc.element) }) else { continue }
+            return ids[1 - index]
+        }
+        return nil
+    }
+
     func retainNode(_ ref: String) -> (() -> Void)? { registry.retain(ref) }
 
     /// Only an existing window boundary may constrain a movement. A sheet,

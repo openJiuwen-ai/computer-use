@@ -20,6 +20,7 @@ from computer_use.interaction.read.views.close_transition import captured_close_
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.request.foreground_return import complete_return, watch_foreground_return
+from computer_use.interaction.write.request.local_edit import local_edit
 from computer_use.interaction.write.request.menu_observation import observed_menu_window
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
@@ -315,8 +316,9 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 if watched is None:
                     return await self.observe(request, outcome, progress, session_identity, related)
                 related = watched
-            observe = partial(self.observe, request, outcome, progress, session_identity, related)
-            pending = observations.defer(request, session_identity, receipt, related, observe)
+            edit = local_edit(request, related, receipt) if observations.pending is None else None
+            observe = partial(self.observe, request, outcome, progress, session_identity, related, edit=edit)
+            pending = observations.defer(request, session_identity, receipt, related, observe, edit=edit)
             has_owner = owner is not None and owner.operation is not None
             has_changes = has_owner and related.changes is not None
             if has_changes and related.changes.response is not None and owner.receipt is receipt:
@@ -336,7 +338,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         progress: str,
         session_identity: tuple[int, str] | None,
         related: RelatedRead | None = None,
-        *, observed=None,
+        *, observed=None, edit=None,
     ) -> ObservedAction:
         """Publish a bounded related read for a completed or uncertain write.
 
@@ -381,7 +383,10 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ):
                     options = {"related": related} if related is not None and not strict_window else {}
                     try:
-                        observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
+                        if edit is not None:
+                            observed = await edit.observe(self.controller, request, session_identity)
+                        if observed is None:
+                            observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
                     except ComputerUseError as error:
                         if not self.close_confirmation_pending(request, outcome, error, session_identity):
                             raise

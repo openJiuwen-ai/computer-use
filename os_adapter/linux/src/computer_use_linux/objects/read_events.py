@@ -46,10 +46,16 @@ class ReadEvents:
             self.epoch = token("events")
             self.sequence = 0
             self.latest.clear()
+            self.source = None
+            self.source_start = 0
         return f"{self.epoch}:{self.sequence}"
 
     def record(self, key, name):
         if (self.surface, key) in self.keys:
+            source = None if event_kind(name) == "structure" else self.keys[self.surface, key]
+            if source != self.source:
+                self.source_start = self.sequence
+                self.source = source
             self.sequence += 1
             self.latest[event_kind(name)] = self.sequence
 
@@ -79,7 +85,7 @@ class ReadEvents:
                 reason = "event" if events else "timeout"
                 break
             sleep(min(left, 0.01))
-        return {
+        result = {
             "kind": "readChange",
             "session": scope.target["session"],
             "surface": surface,
@@ -88,3 +94,7 @@ class ReadEvents:
             "events": events,
             "elapsedMs": int((monotonic() - started) * 1000),
         }
+        if reason == "event" and version >= self.source_start and self.source:
+            result["sourceNode"] = self.source
+            result["nextToken"] = f"{self.epoch}:{self.sequence}"
+        return result

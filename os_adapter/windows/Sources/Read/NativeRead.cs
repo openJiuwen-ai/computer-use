@@ -1866,7 +1866,7 @@ namespace ComputerUse.Windows
                 return Nodes(target, query);
             if (kind == "readChange")
                 return events.Wait(session, store.Validate(target, r, true), Wire.Str(query, "after"),
-                                   (int)Wire.Num(query, "timeoutMs", 1, 400, true), r);
+                                   (int)Wire.Num(query, "timeoutMs", 1, 400, true), r, store);
             if (kind == "capturedText")
                 return Wire.Obj("kind", kind, "session", session, "textRef", Wire.Str(query, "textRef"), "page",
                                 texts.Page(Wire.Str(query, "textRef"),

@@ -21,6 +21,7 @@ A timeout establishes only that no change was reported during this wait.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -38,6 +39,15 @@ _EVENT_WAIT_MAX_MS = 400
 _RESERVE_MS = 50
 
 
+# Structure events invalidate the window inventory, not just the content of one subtree.
+_WINDOW_EVENTS = frozenset({"AXWindowCreated", "AXSheetCreated", "AXUIElementDestroyed"})
+
+
+def enabled() -> bool:
+    """Whether a read may consult the app generation before collecting anything."""
+    return os.environ.get("COMPUTER_USE_TREE_FRESHNESS") == "1"
+
+
 @dataclass(frozen=True)
 class Freshness:
     """Verdict for one wait: True when the retained tree must be re-read."""
@@ -48,6 +58,59 @@ class Freshness:
     token: str | None = None
     epoch: int | None = None
     elapsed_ms: int = 0
+    source_node: str | None = None
+    value_source: str | None = None
+    focus_source: str | None = None
+
+    @property
+    def window_events(self) -> bool:
+        """Whether the awaited events name a window-structure change rather than content."""
+        return not _WINDOW_EVENTS.isdisjoint(self.events)
+
+
+@dataclass(frozen=True)
+class UnchangedObservation:
+    """Observation delivered when no event advanced the generation the caller already saw.
+
+    It carries no element lines: the retained numbers still address the same elements, so the
+    caller keeps the references from the message that produced ``retained_text``.
+    """
+
+    text: str
+    retained_token: str | None = None
+
+    @property
+    def preparation(self):
+        """An unchanged read performed no foreground preparation."""
+        return None
+
+    @property
+    def screenshot(self):
+        """An unchanged read has no new pixels to deliver."""
+        return None
+
+    @property
+    def visual(self):
+        """An unchanged read has no new frame-scoped references."""
+        return None
+
+    def read_details(self, *, element: int | None = None, cursor: str | None = None, length: int = 4096):
+        """Page the unchanged summary; it is shorter than any page size."""
+        _ = element, cursor, length
+        return _TextPage(self.text)
+
+
+@dataclass(frozen=True)
+class _TextPage:
+    text: str
+
+    @property
+    def total(self) -> int:
+        return 1
+
+    @property
+    def next(self) -> str | None:
+        return None
 
 
 def classify(sampled: Mapping, waited: Mapping) -> Freshness:
@@ -69,6 +132,9 @@ def classify(sampled: Mapping, waited: Mapping) -> Freshness:
         changed=True,
         reason=str(reason) if reason else "unknown",
         events=events,
+        source_node=waited.get("sourceNode"),
+        value_source=waited.get("valueSourceNode"),
+        focus_source=waited.get("focusSourceNode"),
         token=waited.get("token"),
         epoch=app_change_epoch(waited, waited.get("token")),
         elapsed_ms=int(waited.get("elapsedMs") or 0),
@@ -92,14 +158,25 @@ def valid_baseline(sampled: Mapping) -> bool:
     return app_change_epoch(sampled, token) is not None
 
 
+def _wait_budget(delay):
+    # A standalone observer can share the MCP event loop with a foreground
+    # render. Allow for scheduling and IPC without lengthening the native wait.
+    margin = 300 if current_operation_budget() is None else _RESERVE_MS
+    return delay + margin
+
+
 async def _window_changes(port, sampled, delay):
-    with port.calls.claim(delay + _RESERVE_MS) as remaining:
+    with port.calls.claim(_wait_budget(delay)) as remaining:
         async with port.calls.operation(sampled["target"], remaining) as read:
             result = await port.wait_for_change(read.token, read.target, sampled["token"], delay, read.remaining())
     return Freshness(
         changed=result["reason"] != "timeout",
         reason=result["reason"],
         events=tuple(result["events"]),
+        source_node=result.get("sourceNode"),
+        value_source=result.get("valueSourceNode"),
+        focus_source=result.get("focusSourceNode"),
+        token=result.get("nextToken"),
         elapsed_ms=result.get("elapsedMs", 0),
     )
 
@@ -122,7 +199,7 @@ async def await_changes(controller, sampled: Mapping, *, delay_ms: int = 120) ->
     if "target" in sampled:
         return await _window_changes(controller.port, sampled, delay)
     started = monotonic()
-    with controller.port.calls.claim(delay + _RESERVE_MS) as remaining:
+    with controller.port.calls.claim(_wait_budget(delay)) as remaining:
         async with controller.port.calls.operation(None, remaining) as read:
             waited = await controller.port.app_changes(
                 read.token,
