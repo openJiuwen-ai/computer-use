@@ -49,6 +49,7 @@ def test_close_waits_for_retirement_before_returning(kind):
             owner.executor = executor
             owner.presenter = ObservationPresenter()
             owner.presentation_images = PresentationImages()
+            owner._image_clients = {}
             owner._captured_images = deque()
             for transport in transports:
                 executor.register(SimpleNamespace(transport=transport))
