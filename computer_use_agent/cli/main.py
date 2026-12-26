@@ -40,16 +40,27 @@ def parser():
         "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,
         help="Pause desktop dispatch while the user is active (default: disabled).",
     )
+    browser = result.add_mutually_exclusive_group()
+    browser.add_argument("--browser", action="store_true", help="Use the browser-only agent with a managed window.")
+    browser.add_argument(
+        "--browser-headless", action="store_true", help="Use web controls and web pixels without desktop input."
+    )
+    result.add_argument("--browser-backend", choices=("playwright", "cdp"))
+    result.add_argument("--browser-executable")
+    result.add_argument("--browser-timeout-ms", type=int)
     result.add_argument("--max-iterations", type=int)
     result.add_argument("--debug", action="store_true")
     return result
 
 
 async def turn(agent, message, conversation_id, terminal, journal):
-    journal.record("user", {"content": message, "conversation_id": conversation_id})
+    browser = agent.toolkit.config.browser
+    journal.record("user", {"conversation_id": conversation_id, **({} if browser else {"content": message})})
     streamed = False
     async for chunk in agent.stream({"query": message, "conversation_id": conversation_id}):
-        journal.record("agent", chunk.model_dump(mode="json") if hasattr(chunk, "model_dump") else str(chunk))
+        # Browser chunks may contain form values, continuation tokens and private page contents.
+        if not browser:
+            journal.record("agent", chunk.model_dump(mode="json") if hasattr(chunk, "model_dump") else str(chunk))
         payload = getattr(chunk, "payload", None)
         if (
             getattr(chunk, "type", "") == "answer"
@@ -99,9 +110,9 @@ async def converse(agent, *, task, terminal, journal):
                 result = await agent.compact(conversation_id=conversation_id)
                 journal.record("compaction", {"result": result})
                 code = result.get("result") if isinstance(result, dict) else result
-                terminal.line(
-                    "已压缩上下文；Python 会话保持。" if code == "compressed" else "当前无需压缩；Python 会话保持。"
-                )
+                state = "已压缩上下文" if code == "compressed" else "当前无需压缩"
+                session = "浏览器" if agent.toolkit.config.browser else "Python "
+                terminal.line(f"{state}；{session}会话保持。")
                 continue
             if command == "/help":
                 terminal.line("/debug · /normal · /compact · /new · /exit\n回车发送；Ctrl+J 或 Alt+回车换行。")
@@ -145,6 +156,11 @@ async def main(argv=None):
                 "provider": args.provider,
                 "api_base": args.api_base,
                 "allow_global_input": args.allow_global_input,
+                "browser": True if args.browser or args.browser_headless else None,
+                "browser_headless": args.browser_headless if args.browser or args.browser_headless else None,
+                "browser_executable": args.browser_executable,
+                "browser_backend": args.browser_backend,
+                "browser_timeout_ms": args.browser_timeout_ms,
                 "check_desktop": args.desktop_check,
                 "pause_on_user_input": args.pause_on_user_input,
                 "max_iterations": args.max_iterations,
@@ -181,9 +197,10 @@ async def main(argv=None):
                 journal.record(kind, data)
                 terminal.event(kind, data)
 
+            allow_global = config.allow_global_input and not config.browser
             terminal.line(
                 f"Computer Use · DeepAgent\n模型：{settings['model']}\n"
-                f"全局输入授权：{config.allow_global_input if config.mcp is None else '由目标 MCP 配置'}\n"
+                f"全局输入授权：{allow_global if config.mcp is None else '由目标 MCP 配置'}\n"
                 f"运行记录：{journal.directory}\n"
                 "回车发送 · Ctrl+J / Alt+回车换行 · /help 查看命令 · Ctrl+C 中断并退出",
                 style="cyan",
@@ -192,7 +209,7 @@ async def main(argv=None):
                 "start",
                 {
                     "model": settings["model"],
-                    "allow_global_input": config.allow_global_input if config.mcp is None else None,
+                    "allow_global_input": allow_global if config.mcp is None else None,
                     "check_desktop": config.check_desktop,
                     "pause_on_user_input": config.pause_on_user_input,
                 },

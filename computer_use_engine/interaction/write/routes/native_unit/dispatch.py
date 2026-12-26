@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -19,13 +21,31 @@ if TYPE_CHECKING:
     from computer_use.native.port import NativePort
 
 
+_before_send = ContextVar("computer_use_before_native_send", default=None)
+
+
+@contextmanager
+def before_native_send(check):
+    """Revalidate externally owned evidence after SDK preparation, immediately before sending."""
+    token = _before_send.set(check)
+    try:
+        yield
+    finally:
+        _before_send.reset(token)
+
+
 async def send_native_unit(invocation: NativeInvocation, native: NativePort, state: WriteRunState) -> AttemptOutcome:
     """Execute one native command and pair its receipt with the resolved write."""
     plan, command = invocation.unit.plan, invocation.unit.command
     bound = plan.resolved.bound
+    budget = invocation.budget
+    check = _before_send.get()
+    if check is not None:
+        await check()
+        budget = min(budget, bound.remaining())
     state.steps.append(RecordedStep(command))
     try:
-        step = await native.execute(bound.operation, len(state.steps), command, invocation.budget)
+        step = await native.execute(bound.operation, len(state.steps), command, budget)
     except BaseException as error:
         if isinstance(error, asyncio.CancelledError) and "_terminal_reply" in vars(error):
             step = vars(error).pop("_terminal_reply")

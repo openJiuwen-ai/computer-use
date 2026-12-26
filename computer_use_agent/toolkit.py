@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
+from computer_use_mcp.browser import description as browser_description
+from computer_use_mcp.browser import input_schema as browser_input_schema
 from computer_use_mcp.instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
@@ -20,7 +23,7 @@ from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
 from .outcome import annotate_result
-from .prompt import system_prompt
+from .prompt import BROWSER_INSTRUCTIONS, system_prompt
 from .routing import (
     GUI_FALLBACK_ID,
     OutcomeRecord,
@@ -121,13 +124,34 @@ class ComputerUseToolkit:
     def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
-        self.connection = McpConnection(self.config.mcp_config(), stderr=stderr)
+        mcp = self.config.mcp_config()
+        self.connection = McpConnection(mcp, stderr=stderr, browser=self.config.browser)
         self.on_event = on_event
         self._closing = None
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
-        self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
+        pause = self.config.pause_on_user_input and not self.config.browser_headless
+        self._pause = DesktopPause(build_idle_probe()) if pause else None
         self._route_depth = 0
+        if self.config.browser:
+            self.routing = None
+            chooser = "--browser-chooser-cancel" in mcp.args
+            if chooser and (self.config.browser_headless or self.config.browser_backend != "cdp"):
+                raise ValueError("Chooser cancellation requires headed CDP")
+            schema = browser_input_schema(headless=self.config.browser_headless, chooser_cancel=chooser)
+            self.tools = [
+                DesktopTool(
+                    self,
+                    name=BROWSER_TOOL,
+                    description=browser_description(
+                        headless=self.config.browser_headless, backend=self.config.browser_backend,
+                        chooser_cancel=chooser,
+                    ),
+                    properties=schema["properties"],
+                    required=schema["required"],
+                )
+            ]
+            return
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -208,6 +232,8 @@ class ComputerUseToolkit:
 
     @property
     def system_prompt(self):
+        if self.config.browser:
+            return BROWSER_INSTRUCTIONS
         return system_prompt(routing=self.routing is not None)
 
     def emit(self, kind, data):
@@ -218,7 +244,7 @@ class ComputerUseToolkit:
                 logger.exception("Computer Use observer failed after %s", kind)
 
     async def check_desktop(self):
-        if not self.config.check_desktop or self._desktop_checked:
+        if self.config.browser or not self.config.check_desktop or self._desktop_checked:
             return
         async with self._desktop_check_lock:
             if self._desktop_checked:
@@ -238,6 +264,8 @@ class ComputerUseToolkit:
             self._desktop_checked = True
 
     async def call(self, name, inputs):
+        if self.config.browser and name != BROWSER_TOOL:
+            raise ValueError("Only browser_action is available in browser mode.")
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
             output = await self.route_task(inputs)
@@ -254,8 +282,10 @@ class ComputerUseToolkit:
                 },
             )
             return output
-        self.emit("tool_call", {"name": name, "arguments": inputs})
-        pause = self._pause if name == "computer_use" else None
+        # Never send user-entered values, page contents or window images to observers in browser mode.
+        arguments = {"kind": inputs.get("kind")} if self.config.browser else inputs
+        self.emit("tool_call", {"name": name, "arguments": arguments})
+        pause = self._pause if name in ("computer_use", BROWSER_TOOL) else None
         if pause is not None:
             try:
                 advisory = await pause.wait(self.emit)
@@ -284,7 +314,11 @@ class ComputerUseToolkit:
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         self._record_gui_sample(name, inputs, started, result.isError is False, _meta_receipts(raw))
-        self.emit("tool_result", {"name": name, "result": raw})
+        if self.config.browser:
+            status = (result.structuredContent or {}).get("status", "unknown")
+            self.emit("tool_result", {"name": name, "result": {"isError": result.isError, "status": status}})
+        else:
+            self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
         # The MCP extractor wraps text-only failures in a result envelope.
@@ -315,6 +349,9 @@ class ComputerUseToolkit:
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
+        if self.config.browser:
+            data["receipt"] = result.structuredContent
+            return ToolOutput(success=not result.isError, data=data, error=data["content"] if result.isError else None)
         data, error = annotate_result(data, getattr(converted, "error", None))
         return ToolOutput(success=not result.isError, data=data, error=error)
 
@@ -384,6 +421,11 @@ class ComputerUseToolkit:
         )
 
     async def reset(self):
+        if self.config.browser:
+            # /new explicitly starts a new conversation. Never do this between tool calls.
+            await self.connection.close()
+            self.connection = McpConnection(self.config.mcp_config(), stderr=self.connection.stderr, browser=True)
+            return ToolOutput(success=True, data={"content": "Browser session closed."})
         return await self.call("computer_use_reset", {})
 
     async def close(self):
@@ -394,7 +436,7 @@ class ComputerUseToolkit:
     async def _close(self):
         try:
             await self.connection.cancel_current()
-            if self.connection.session is not None:
+            if not self.config.browser and self.connection.session is not None:
                 async with asyncio.timeout(10):
                     await self.reset()
         finally:

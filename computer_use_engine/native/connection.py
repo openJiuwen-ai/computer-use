@@ -34,6 +34,8 @@ from computer_use.protocol.execution import (
     decode_finish_request,
     decode_inspect_query,
     decode_observation_preparation_request,
+    decode_open_panel_origin,
+    decode_open_panel_ticket,
     decode_operation_token,
     decode_point_location_request,
     decode_unit_command,
@@ -66,6 +68,9 @@ async def _confirmed_windows_exit(child, watcher):
 
 _MAX_FRAME_BYTES = 64 * 1024 * 1024
 _OPERATION_DECODERS = {
+    "prepareOpenPanel": decode_open_panel_origin,
+    "observeOpenPanel": decode_open_panel_ticket,
+    "cancelOpenPanel": decode_open_panel_ticket,
     "prepareObservation": decode_observation_preparation_request,
     "reopenApplication": decode_operation_token,
     "finish": decode_finish_request,
@@ -632,7 +637,9 @@ class Connection:
             self.close(error)
             raise error
         capability = (
-            "nativeHeldDragStateV1"
+            "nativeOpenPanelV1"
+            if method in ("prepareOpenPanel", "observeOpenPanel", "cancelOpenPanel")
+            else "nativeHeldDragStateV1"
             if method == "dragState"
             else "nativePostwriteForegroundReturn"
             if method == "finishForegroundReturn" or method == "finish" and "afterObservation" in params
@@ -838,6 +845,8 @@ class Connection:
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
         diagnostic_params = params
+        if method in ("observeOpenPanel", "cancelOpenPanel"):
+            diagnostic_params = {"ticket": "redacted"}
         if method == "begin" and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste"):
             # Diagnostic sinks need the intent kind, never the input text
             # or chord, including legacy and explicitly global operations.
@@ -1045,7 +1054,7 @@ class Connection:
                 desktop_capture = (
                     pending["method"] == "capture" and result is not None and result.get("kind") == "desktopCapture"
                 )
-                summary = result
+                summary = {"ticket": "redacted"} if pending["method"] == "prepareOpenPanel" else result
                 from computer_use.protocol.observation.adapters.wire import DecodedDriverObservation
 
                 if isinstance(result, DecodedDriverObservation):
