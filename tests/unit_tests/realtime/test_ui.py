@@ -76,9 +76,11 @@ def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
 @pytest.mark.parametrize("running", [True, False])
 def test_stop_before_or_during_action_joins_once(monkeypatch, running):
     events = []
+    started = asyncio.Event()
 
     async def run(args, metrics, **kw):
         metrics.tool_started()
+        started.set()
         try:
             await asyncio.Event().wait()
         finally:
@@ -91,7 +93,7 @@ def test_stop_before_or_during_action_joins_once(monkeypatch, running):
         bridge = ui.Stream(events.append)
         await bridge.receive(start())
         if running:
-            await asyncio.sleep(0)
+            await asyncio.wait_for(started.wait(), 2)
         await bridge.receive({"action": "cancel", "id": "stale"})
         await bridge.receive({"action": "cancel", "id": "a"})
         await bridge.close()

@@ -37,6 +37,7 @@ def speech_chunks(peer):
     return [chunk for chunk in chunks if chunk.strip(b"\0")]
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_stop_phrase_only_appends_without_a_classification_request(monkeypatch):
     """The fixture marks an utterance as '停止'. The panel must never decide to cancel it."""
     events = []
@@ -159,6 +160,7 @@ def test_follow_up_reuses_completed_turn_only_when_requested(monkeypatch, phase)
     run(scenario)
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_panel_appends_in_order_and_ignores_stale_or_incomplete_phrases(monkeypatch):
     peer = Peer(monkeypatch)
     events = []

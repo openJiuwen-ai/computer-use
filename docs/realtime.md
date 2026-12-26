@@ -1,6 +1,6 @@
 # 用实时模型观察窗口或调用桌面工具
 
-Jiuwen CUA 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共用 `~/.computer-use/agent/config.yaml`。在悬浮窗「更多操作」中点击「模型」或在开发版点击模型名，选择普通或实时模型。系统按所选条目的 `protocol` 决定语音和画面的发送方式。
+openJiuwen CUA 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共用 `~/.computer-use/agent/config.yaml`。在悬浮窗「更多操作」中点击「模型」或在开发版点击模型名，选择普通或实时模型。系统按所选条目的 `protocol` 决定语音和画面的发送方式。
 
 ## 在一个文件中配置多个模型
 
@@ -77,7 +77,7 @@ uv run --no-sync computer-use-realtime --realtime-config docs/examples/realtime-
 
 旧实时配置按 `--realtime-config`、`JIUWEN_CUA_REALTIME_CONFIG`、`~/.computer-use/agent/realtime.json` 的顺序选择。使用统一清单时请用 `--config` 和 `--model-id`。实时单次任务还支持 `--provider`、`--model`、`--region` 临时覆盖。切换服务时不会继承原服务的模型和地域。
 
-## Jiuwen CUA 悬浮窗
+## openJiuwen CUA 悬浮窗
 
 macOS、Windows、Linux 共用 Electron + TypeScript 界面，Python 保留模型连接、凭据和桌面工具。先按[构建指南](build-from-source.md)准备平台依赖，安装 Node.js 22.12+ 和 npm。首次启动按锁文件构建，后续复用 `~/.computer-use/desktop/` 下的缓存。macOS 13+ 还会用 Xcode 命令行工具构建签名的原生组件。
 

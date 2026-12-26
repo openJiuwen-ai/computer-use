@@ -10,7 +10,7 @@ const dev = process.argv.includes("--dev");
 const mac = process.platform === "darwin";
 const windows = process.platform === "win32";
 const wayland = process.platform === "linux" && !!process.env.WAYLAND_DISPLAY;
-app.setName("Jiuwen CUA");
+app.setName("openJiuwen CUA");
 app.commandLine.appendSwitch("disable-background-networking");
 app.dock?.hide();
 
@@ -21,7 +21,7 @@ function launch() {
   const acrylic = !opaque && windows && Number(release().split(".")[2]) >= 22621;
   const material = opaque ? "solid" : mac || acrylic ? "glass" : "translucent";
   const win = new BrowserWindow({
-    title: "Jiuwen CUA",
+    title: "openJiuwen CUA",
     width,
     height: dev ? 161 : 91,
     x: work.x + work.width - width - 26,

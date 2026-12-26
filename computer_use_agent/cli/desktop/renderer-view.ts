@@ -61,7 +61,7 @@ function bars() {
 
 const closeButton = button("close", `<span>${symbolPath("close", 10)}</span>`, "关闭悬浮窗并停止任务", "windowClose");
 const expandButton = icon("fold", "expand", "展开悬浮窗");
-const heading = `${closeButton}<div class="title">Jiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`;
+const heading = `${closeButton}<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`;
 
 function micButton() {
   if (!bridge.voice) return "";

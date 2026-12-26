@@ -1,7 +1,7 @@
 {
   "name": "jiuwen-cua",
   "version": "0.0.1",
-  "productName": "Jiuwen CUA",
+  "productName": "openJiuwen CUA",
   "private": true,
   "main": "dist/main.js",
   "scripts": {

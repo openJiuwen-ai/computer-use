@@ -61,6 +61,7 @@ def panel_error(*, dev=True):
 
 
 @pytest.mark.parametrize("kind", ["error", "response.failed", "response.done"])
+@pytest.mark.usefixtures("panel_protocol")
 def test_panel_service_failure_has_one_safe_reference(connect, kind, tmp_path):
     service = {"code": "context_length_exceeded", "message": PRIVATE}
     response = {"status": "failed", "status_details": {"error": service}}
@@ -74,6 +75,7 @@ def test_panel_service_failure_has_one_safe_reference(connect, kind, tmp_path):
     assert "上下文" in message
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_release_error_omits_reference_but_retains_diagnostic(connect, tmp_path):
     connect(json.dumps({"type": "error", "error": {"code": "context_length_exceeded", "message": PRIVATE}}))
     message = panel_error(dev=False)
@@ -92,6 +94,7 @@ def test_cli_closed_transport_redacts_reason(connect, tmp_path, capsys):
     assert record["websocket_code"] == 1009 and record["stage"] == "receive"
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_panel_handshake_rejection(monkeypatch, connect, tmp_path):
     error = InvalidStatus(HTTPResponse(401, PRIVATE, Headers({"Authorization": PRIVATE})))
     monkeypatch.setattr("websockets.asyncio.client.connect", AsyncMock(side_effect=error))
@@ -115,6 +118,7 @@ def test_untrusted_error_code_not_stored(connect, tmp_path, capsys):
     assert single_record(tmp_path, capsys.readouterr().err)["provider_code"] == "unknown"
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_partial_tool_call_logged_without_arguments(connect, tmp_path):
     item = {"type": "function_call", "status": "incomplete", "arguments": PRIVATE}
     connect(json.dumps({"type": "response.done", "response": {"status": "completed", "output": [item]}}))
@@ -198,6 +202,7 @@ def test_capture_failure_has_safe_reason_and_targeted_panel_message(tmp_path, mo
     assert "画面" in realtime_ui.failure(error)
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_connect_reset_keeps_category_without_private_endpoint(monkeypatch, connect, tmp_path):
     error = ConnectionResetError(54, PRIVATE)
     monkeypatch.setattr("websockets.asyncio.client.connect", AsyncMock(side_effect=error))

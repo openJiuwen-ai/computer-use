@@ -108,6 +108,7 @@ def frame(**message):
     return json.dumps(message).encode() + b"\n"
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings, monkeypatch):
     settings.write_text('{"provider":"openai","model":"chosen-model"}')
     _, first = bind_socket(monkeypatch)
@@ -142,6 +143,7 @@ def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings,
     assert "next" in wire and "previous" not in wire and "stale" not in wire
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_panel_uses_validated_selection_through_task_and_mode_switch(settings, monkeypatch):
     settings.write_text('{"provider":"openai","model":"chosen-model"}')
     events = []

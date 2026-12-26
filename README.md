@@ -55,7 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Desktop text input and macOS voice | **Jiuwen CUA** | [Start the floating panel](#jiuwen-cua-floating-panel) |
+| Desktop text input and macOS voice | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime / OpenAI Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -133,7 +133,7 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
-### Jiuwen CUA floating panel
+### openJiuwen CUA floating panel
 
 macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Voice input is currently available on macOS. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
@@ -152,7 +152,7 @@ uv run --no-sync jiuwen-cua
 uv run --no-sync jiuwen-cua --dev
 ```
 
-Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. It hides replies, dictation, window sources and upload details. Use `--dev` to inspect existing public output, tool arguments, receipts, events and reported usage by round without extra model calls. Double-click the title to collapse. Closing cancels the task and exits. On macOS you can also double-click `Jiuwen CUA Live.command`. For one task directly on your desktop use `jiuwen-cua --text 'Open Tencent Meeting'`.
+Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. It hides replies, dictation, window sources and upload details. Use `--dev` to inspect existing public output, tool arguments, receipts, events and reported usage by round without extra model calls. Double-click the title to collapse. Closing cancels the task and exits. On macOS you can also double-click `openJiuwen CUA Live.command`. For one task directly on your desktop use `jiuwen-cua --text 'Open Tencent Meeting'`.
 
 The first launch installs locked dependencies and compiles the app under `~/.computer-use/desktop/`. Later launches reuse the cached build. Set `ELECTRON_MIRROR` if your network needs a mirror. macOS also builds and signs a local speech and foreground-window helper. Both views use the same translucent white background, increasing opacity without blur and using a solid surface for reduced transparency or high contrast.
 
@@ -530,7 +530,7 @@ CUA
 
 ## Benchmark
 
-You can use Jiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
+You can use openJiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
 
 ### OS-Omni v1
 
@@ -543,9 +543,9 @@ OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross
 | Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
 | DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
 | Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
-| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| **openJiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
-In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
+In a separate macOS evaluation, openJiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
 
 ### OSWorld v1.0 · OSWorld-Verified
 

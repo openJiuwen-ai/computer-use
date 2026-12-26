@@ -28,8 +28,16 @@ app.on("browser-window-created", (_, win) => {
       report.size = win.getSize();
       report.focus = win.isFocused();
       assert.equal(report.size[0], dev ? 424 : 300);
+      assert.equal(app.getName(), "openJiuwen CUA");
+      assert.equal(win.getTitle(), "openJiuwen CUA");
+      assert.equal(await run('document.querySelector(".head .title").firstChild.textContent'), "openJiuwen CUA");
       if (process.platform === "darwin") assert(!report.focus);
       assert.equal(await run('!!document.querySelector("[data-act=mic]")'), process.platform === "darwin");
+      if (process.platform === "darwin") {
+        // Use the same simulated permission state for snapshots regardless of the test machine's grants.
+        await run('receive({...settings.permissions, request: "", microphone: true, speech: true})');
+        await until('permissionSummary().label === "权限 5/5"');
+      }
       fs.writeFileSync(result + ".png", (await win.capturePage()).toPNG());
       if (!dev && process.platform === "darwin") {
         // Replay renderer events only. Do not start capture or request system permissions.

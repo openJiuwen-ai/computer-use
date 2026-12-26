@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import shutil
 import sys
 
 import pytest
@@ -95,8 +96,17 @@ def test_x11_frontmost_only_and_wayland_no_fallback(monkeypatch):
     active = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x84"
     info = 'WM_CLASS(STRING) = "editor", "Editor"\n_NET_WM_NAME(UTF8_STRING) = "报告"'
     output = iter([active, info, active, active, info, active + "1"])
-    monkeypatch.setattr(desktop_focus.subprocess, "check_output", lambda *a, **kw: next(output))
+
+    def read(command, **kwargs):
+        assert command[0] == "/usr/bin/xprop"
+        return next(output)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(desktop_focus.subprocess, "check_output", read)
     assert desktop_focus.foreground() == ("Editor", "报告")
     assert desktop_focus.foreground() is None
     monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    assert desktop_focus.foreground() is None
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     assert desktop_focus.foreground() is None

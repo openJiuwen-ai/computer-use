@@ -55,7 +55,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| 三端文字输入，macOS 语音输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#jiuwen-cua-悬浮窗) |
+| 三端文字输入，macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -133,7 +133,7 @@ with Computer() as computer:
 
 </details>
 
-### Jiuwen CUA 悬浮窗
+### openJiuwen CUA 悬浮窗
 
 macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，语音输入目前仅在 macOS 提供。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
@@ -152,7 +152,7 @@ uv run --no-sync jiuwen-cua
 uv run --no-sync jiuwen-cua --dev
 ```
 
-上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，不展示回复正文、听写文字、窗口来源或上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起，左上角关闭会停止当前任务并退出。macOS 也可双击 `Jiuwen CUA Live.command`。单次文字任务可用 `jiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
+上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，不展示回复正文、听写文字、窗口来源或上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起，左上角关闭会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `jiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
 
 首次打开时按锁文件下载依赖并编译，后续复用 `~/.computer-use/desktop/` 下的版本缓存。Electron 下载受限时可先设置环境变量 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。macOS 另行构建并签名本机语音和前台窗口组件。两版共用白色半透明背景，系统不支持毛玻璃时提高不透明度，减少透明度或高对比度模式下使用实色。
 
@@ -530,7 +530,7 @@ CUA
 
 ## Benchmark
 
-Jiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
+openJiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
 
 ### OS-Omni v1
 
@@ -543,9 +543,9 @@ OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备�
 | Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
 | DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
 | Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
-| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| **openJiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
-在单独的 macOS 评测中，Jiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
+在单独的 macOS 评测中，openJiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
 
 ### OSWorld v1.0 · OSWorld-Verified
 

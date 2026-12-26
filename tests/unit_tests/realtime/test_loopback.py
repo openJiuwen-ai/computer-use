@@ -5,6 +5,7 @@
 import asyncio
 import json
 
+import pytest
 from websockets.asyncio import client, server
 
 from computer_use_agent.realtime import DashScopeRealtime
@@ -59,8 +60,6 @@ def test_loopback_text_delta(monkeypatch):
 def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
     """Drive the panel wire protocol without microphone access or native desktop actions."""
     import base64
-
-    import pytest
 
     pytest.importorskip("openjiuwen")
     from computer_use_agent.cli import live
@@ -155,6 +154,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("panel_protocol")
 def test_panel_followup_keeps_execution_session(monkeypatch):
     from computer_use_agent.cli import realtime_ui
 

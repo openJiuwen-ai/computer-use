@@ -4,6 +4,7 @@
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import PureWindowsPath
@@ -35,16 +36,22 @@ def _windows():
         if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length)):
             return None
         user.GetWindowTextW(window, title, len(title))
-        if window == user.GetForegroundWindow():
-            return PureWindowsPath(path.value).stem, title.value
+        if window != user.GetForegroundWindow():
+            return None
+        return PureWindowsPath(path.value).stem, title.value
     finally:
         kernel.CloseHandle(handle)
 
 
 def _x11():
+    executable = shutil.which("xprop")
+    if not executable:
+        return None
+    executable = os.path.abspath(executable)
+
     def properties(*args):
         return subprocess.check_output(
-            ["xprop", *args], timeout=0.4, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace"
+            [executable, *args], timeout=0.4, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace"
         )
 
     key = properties("-root", "_NET_ACTIVE_WINDOW")
@@ -56,6 +63,7 @@ def _x11():
     title = re.search(r'^_NET_WM_NAME.*?= "(.*)"$', info, re.MULTILINE)
     if app and key == properties("-root", "_NET_ACTIVE_WINDOW"):
         return app[1], title[1] if title else ""
+    return None
 
 
 def foreground():

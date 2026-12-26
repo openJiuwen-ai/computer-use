@@ -499,7 +499,7 @@ def _select_model(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Jiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
+        description="openJiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
         allow_abbrev=False,
     )
     parser.add_argument(

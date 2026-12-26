@@ -13,12 +13,12 @@ from unittest.mock import Mock
 import pytest
 
 import computer_use_agent
-from computer_use_agent.cli import live
+from computer_use_agent.cli import live, panel_trace
 
 
 @pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="Finder launcher uses zsh")
 def test_double_click_invokes_panel_without_a_task(tmp_path):
-    launcher = Path(__file__).resolve().parents[2] / "Jiuwen CUA Live.command"
+    launcher = Path(__file__).resolve().parents[2] / "openJiuwen CUA Live.command"
     script = tmp_path / launcher.name
     shutil.copy(launcher, script)
     python = tmp_path / ".venv/bin/python"
@@ -71,6 +71,7 @@ sys.exit(int(sys.argv[1]))
 
     # Replacing the module attribute via getattr would load the optional Agent before the fake is installed.
     monkeypatch.setitem(vars(computer_use_agent), "create_agent", create)
+    monkeypatch.setattr(panel_trace, "ordinary_trace", lambda send: (panel_trace.Trace(send), Mock()))
     monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
     args = Namespace(text=None, realtime_config=None, dev=dev)
     run = asyncio.wait_for(live._serve_media(dev=dev) if realtime else live.launch(args, {}), timeout=4)

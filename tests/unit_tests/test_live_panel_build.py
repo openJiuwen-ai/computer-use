@@ -58,9 +58,9 @@ def test_signed_bundle_is_cached_by_source_and_target(mac, monkeypatch):
     first = panel_build.panel_executable()
     assert first.is_file() and os.access(first, os.X_OK)
     plist = plistlib.loads((first.parents[1] / "Info.plist").read_bytes())
-    assert first.parents[2].name == "Jiuwen CUA.app"
+    assert first.parents[2].name == "openJiuwen CUA.app"
     assert first.name == "JiuwenCUA"
-    assert plist["CFBundleName"] == "Jiuwen CUA"
+    assert plist["CFBundleName"] == "openJiuwen CUA"
     assert plist["CFBundleExecutable"] == first.name
     assert plist["CFBundleIdentifier"] == "com.openjiuwen.cua.panel"
     resources = first.parents[1] / "Resources"

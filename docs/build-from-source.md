@@ -20,6 +20,6 @@
 - [Windows 本地开发](build-from-source/windows.md#本地开发)
 - [Linux 本地开发](build-from-source/linux.md#本地开发)
 
-## 可选的 Jiuwen CUA 悬浮窗
+## 可选的 openJiuwen CUA 悬浮窗
 
-[启动与平台范围](../README_CN.md#jiuwen-cua-悬浮窗)。wheel 包含前端源码、npm 锁文件和 macOS 适配器源码。首次从目标系统运行 `jiuwen-cua` 时，使用本机 Node.js 22.12+ 和 npm 安装与系统架构匹配的 Electron 并编译 TypeScript，随后从用户缓存启动。macOS 还需要 Xcode 命令行工具。开发版添加 `--dev`。直接使用命令行或 SDK 不需要准备前端。
+[启动与平台范围](../README_CN.md#openjiuwen-cua-悬浮窗)。wheel 包含前端源码、npm 锁文件和 macOS 适配器源码。首次从目标系统运行 `jiuwen-cua` 时，使用本机 Node.js 22.12+ 和 npm 安装与系统架构匹配的 Electron 并编译 TypeScript，随后从用户缓存启动。macOS 还需要 Xcode 命令行工具。开发版添加 `--dev`。直接使用命令行或 SDK 不需要准备前端。

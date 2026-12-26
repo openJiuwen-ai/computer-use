@@ -20,7 +20,7 @@ _EXECUTABLE = Path("Contents/MacOS/JiuwenCUA")
 _INFO = plistlib.dumps(
     {
         "CFBundleIdentifier": _BUNDLE_ID,
-        "CFBundleName": "Jiuwen CUA",
+        "CFBundleName": "openJiuwen CUA",
         "CFBundleExecutable": _EXECUTABLE.name,
         "CFBundleIconFile": "JiuwenCUA.icns",
         "CFBundlePackageType": "APPL",
@@ -82,7 +82,7 @@ def panel_executable() -> Path:
     for name, data in sources.items():
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
     cache = Path.home() / "Library/Caches" / _BUNDLE_ID / digest.hexdigest()
-    bundle = cache / "Jiuwen CUA.app"
+    bundle = cache / "openJiuwen CUA.app"
     binary = bundle / _EXECUTABLE
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary
