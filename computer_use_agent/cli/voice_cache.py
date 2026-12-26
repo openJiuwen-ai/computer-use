@@ -34,9 +34,10 @@ def _tool_info(toolkit):
 class Prefix:
     """One instance per configured model, account and session. Never retain request history."""
 
-    def __init__(self, toolkit):
+    def __init__(self, toolkit, prompt):
         self.toolkit = toolkit
-        self.text = self.tools = None
+        self.text = prompt
+        self.tools = None
         self.expiry = self.backoff = 0
         self.disabled = False
 
@@ -48,9 +49,9 @@ class Prefix:
 
     def warm_request(self):
         # All task-specific data stays outside this constructor.
-        text, tools = self.toolkit.system_prompt, _tool_info(self.toolkit)
-        if self.text != text or self.tools != tools:
-            self.text, self.tools = text, tools
+        tools = _tool_info(self.toolkit)
+        if self.tools != tools:
+            self.tools = tools
             self.expiry = self.backoff = 0
         if self.disabled or monotonic() < max(self.expiry, self.backoff):
             return None
@@ -58,7 +59,7 @@ class Prefix:
 
     def project(self, request):
         messages = request["messages"]
-        if self.disabled or not self.text:
+        if self.disabled or self.tools is None:
             return request
         if not messages or not request.get("tools"):
             return request
@@ -147,8 +148,8 @@ def _detail(counts):
 class Warmup:
     """One optional, isolated prefix request. No Agent, history, tools or business retries."""
 
-    def __init__(self, model, toolkit, trace):
-        self.prefix = Prefix(toolkit)
+    def __init__(self, model, toolkit, trace, *, prompt):
+        self.prefix = Prefix(toolkit, prompt)
         self.model = model
         self.original = model.stream
         self.trace = trace

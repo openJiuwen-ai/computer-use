@@ -27,6 +27,9 @@ from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 
 _SPEECH = """Speech: each numbered utterance replaces earlier versions of that utterance only.
+Even 终稿 can contain homophones, misspellings, omissions or misplaced sentence breaks.
+Use context and the current UI to silently correct clear transcription errors in speech only. Preserve typed input.
+If ambiguity could change the action, target, amount or exact wording, ask before acting on it.
 Apply later instructions to earlier goals, including cancellations. Keep unaffected goals.
 While 未定稿, immediately do clear, authorized, reversible steps. Judge reversibility by actual effects.
 Separate them from hard-to-undo steps (send, publish, delete, etc.) which MUST wait for 终稿.
@@ -200,7 +203,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             from .voice_cache import Warmup, supported
 
             if supported(settings) and not config.browser:
-                session.warmup = Warmup(model, agent.toolkit, trace)
+                session.warmup = Warmup(model, agent.toolkit, trace, prompt=agent.desktop_prompt)
         session.model_name = settings.get("model")
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event

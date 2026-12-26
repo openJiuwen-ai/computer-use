@@ -15,7 +15,8 @@ from .conftest import answer, tool_call
 from .test_voice_versions import host, speech
 
 
-def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch):
+@pytest.mark.parametrize("dev", [False, True])
+def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch, dev):
     server = model_server([tool_call("must_not_run()"), answer("DONE")])
     model = server.model()
     monkeypatch.setattr(live, "build", lambda *a, **k: (model, AgentConfig(workspace=str(tmp_path))))
@@ -27,7 +28,7 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch):
     events = []
 
     async def run():
-        async with live._ordinary(settings, events.append, dev=True) as panel:
+        async with live._ordinary(settings, events.append, dev=dev) as panel:
             for _ in range(2):
                 await live._normal_command(panel, {"type": "mic_open", "capture": "a"})
             for _ in range(100):
@@ -45,10 +46,15 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch):
     fixed = warm["messages"][0]["content"]
     assert fixed[0]["cache_control"] == {"type": "ephemeral"}
     assert fixed[0] == real["messages"][0]["content"][0]
+    assert "homophones" in fixed[0]["text"] and "typed input" in fixed[0]["text"]
+    assert sum(block["text"].count(live._SPEECH) for block in real["messages"][0]["content"]) == 1
     assert warm["max_tokens"] == 1
     assert "私人内容示例" not in str(warm) and "私人内容示例" in str(real)
     assert "must_not_run" not in str(events)
     markers = [e for e in events if e.get("kind") == "cache"]
+    if not dev:
+        assert not markers
+        return
     assert [e["point"] for e in markers][:2] == ["mic_open", "warm_start"]
     assert markers[0]["offsetMs"] < 0 and "私人内容示例" not in str(markers)
     assert any(e["point"] == "cache_use" for e in markers)
@@ -57,8 +63,8 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch):
 def warm_fixture(stream):
     model = SimpleNamespace(stream=stream)
     card = SimpleNamespace(name="test", description="fixed", input_params={"type": "object"})
-    toolkit = SimpleNamespace(system_prompt="fixed", tools=[SimpleNamespace(card=card)])
-    warm = Warmup(model, toolkit, None)
+    toolkit = SimpleNamespace(tools=[SimpleNamespace(card=card)])
+    warm = Warmup(model, toolkit, None, prompt="fixed")
     return warm, model
 
 
@@ -255,7 +261,7 @@ def test_closing_warmup_preserves_a_replaced_client_parser():
     original = SimpleNamespace(_parse_stream_chunk=str)
     replacement = SimpleNamespace(_parse_stream_chunk=int)
     model = SimpleNamespace(stream=object(), _client=original)
-    warm = Warmup(model, None, None)
+    warm = Warmup(model, None, None, prompt="fixed")
     model._client = replacement
     asyncio.run(warm.close())
     assert original._parse_stream_chunk is str
