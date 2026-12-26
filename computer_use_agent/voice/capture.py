@@ -33,7 +33,8 @@ class _Resampler:
             usable = len(self._pending) - len(self._pending) % factor
             averaged = array("h")
             for index in range(0, usable, factor):
-                averaged.append(int(sum(self._pending[index : index + factor]) / factor))
+                end = index + factor
+                averaged.append(int(sum(self._pending[index:end]) / factor))
             del self._pending[:usable]
             return averaged.tobytes()
         self._pending.extend(mono)
@@ -59,7 +60,8 @@ def to_mono(pcm: bytes, channels: int) -> array:
         return samples
     mono = array("h")
     for index in range(0, len(samples), channels):
-        frame = samples[index : index + channels]
+        end = index + channels
+        frame = samples[index:end]
         mono.append(int(sum(frame) / channels))
     return mono
 

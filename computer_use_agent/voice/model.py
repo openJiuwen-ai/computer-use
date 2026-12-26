@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import sys
 import tarfile
 import urllib.request
 from pathlib import Path
+
+_LOG = logging.getLogger(__name__)
 
 VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
@@ -20,7 +23,8 @@ SENSEVOICE_URL = (
 SENSEVOICE_FILES = (
     (
         "model.int8.onnx",
-        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
+        "resolve/main/model.int8.onnx",
         "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
     ),
     (
@@ -126,15 +130,19 @@ def progress_text(label: str, done: int, total: int) -> str:
 
 
 def main() -> None:
-    def report(label: str, done: int, total: int) -> None:
-        sys.stdout.write(progress_text(label, done, total) + "\n")
-        sys.stdout.flush()
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    _LOG.handlers.clear()
+    _LOG.addHandler(handler)
+    _LOG.setLevel(logging.INFO)
+    _LOG.propagate = False
 
-    sys.stdout.write("正在准备 Windows 本机语音模型。\n")
-    sys.stdout.flush()
+    def report(label: str, done: int, total: int) -> None:
+        _LOG.info("%s", progress_text(label, done, total))
+
+    _LOG.info("正在准备 Windows 本机语音模型。")
     prepare_voice_models(report)
-    sys.stdout.write(f"模型已就绪：{voice_dir()}\n")
-    sys.stdout.flush()
+    _LOG.info("模型已就绪：%s", voice_dir())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -15,6 +16,7 @@ from .detect import load_speech
 from .endpoint import Endpoint
 from .model import prepare_voice_models, progress_text
 
+_LOG = logging.getLogger(__name__)
 _FOLLOW_UP = 5.0
 _PCM_CHUNK = 40000
 
@@ -88,8 +90,7 @@ class PanelVoice:
     def start_prepare(self) -> None:
         if self.prepare is None and self.speech is not None:
             return
-        task = self._prepare_task
-        if task is not None and task.done() and (task.cancelled() or task.exception() is not None):
+        if _prepare_failed(self._prepare_task):
             self._prepare_task = None
         if self._prepare_task is None:
             self._prepare_task = asyncio.create_task(self._prepare())
@@ -192,8 +193,6 @@ class PanelVoice:
         except MicrophoneError as error:
             if self.capture == capture:
                 self._emit("failure", {"error": str(error)})
-        except asyncio.CancelledError:
-            raise
         except Exception:  # noqa: BLE001 - keep the panel alive when capture fails
             if self.capture == capture:
                 self._emit("failure", {"error": "无法打开麦克风，请检查系统麦克风权限和默认输入设备。"})
@@ -233,7 +232,8 @@ class PanelVoice:
 
     def _pcm(self, pcm: bytes) -> None:
         for start in range(0, len(pcm), _PCM_CHUNK):
-            chunk = pcm[start : start + _PCM_CHUNK]
+            end = start + _PCM_CHUNK
+            chunk = pcm[start:end]
             self._emit("pcm", {"pcm": base64.b64encode(chunk).decode("ascii")})
 
     async def _finish_phrase(self, pcm: bytes) -> None:
@@ -254,12 +254,29 @@ class PanelVoice:
         self._emit("transcript", {"text": text, "final": True})
 
 
-async def _serve() -> None:
-    def send(frame: dict) -> None:
-        sys.stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+def _prepare_failed(task: asyncio.Task | None) -> bool:
+    if task is None or not task.done():
+        return False
+    if task.cancelled():
+        return True
+    return task.exception() is not None
 
-    voice = PanelVoice(send)
+
+def emit_frame(frame: dict) -> None:
+    """Write one helper frame. The panel reads stdout as JSON lines."""
+    handler = next((item for item in _LOG.handlers if isinstance(item, logging.StreamHandler)), None)
+    if handler is None:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        _LOG.addHandler(handler)
+        _LOG.setLevel(logging.INFO)
+        _LOG.propagate = False
+    handler.setStream(sys.stdout)
+    _LOG.info("%s", json.dumps(frame, ensure_ascii=False))
+
+
+async def _serve() -> None:
+    voice = PanelVoice(emit_frame)
     voice.start_prepare()
     while True:
         line = await asyncio.to_thread(sys.stdin.readline)

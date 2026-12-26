@@ -123,6 +123,38 @@ def test_realtime_panel_voice_sends_audio_only_after_speech_starts():
     assert base64.b64decode(sent[1]["pcm"]) == pcm
 
 
+def test_stopping_the_mic_does_not_report_capture_failure():
+    sent = []
+
+    async def prepare(_progress):
+        return None
+
+    async def mic():
+        yield b"\x00\x00"
+        await asyncio.sleep(3600)
+
+    async def scenario():
+        voice = PanelVoice(
+            sent.append,
+            mic=mic,
+            speech=lambda _pcm, waiting: False,
+            dictation=Dictation("打开"),
+            prepare=prepare,
+        )
+        await voice.listen("one", False, False)
+        await voice.stop()
+        assert all(frame["type"] != "failure" for frame in sent)
+
+    asyncio.run(scenario())
+
+
+def test_voice_helper_frame_is_one_json_line(capsys):
+    native.emit_frame({"type": "transcript", "text": "新建一个文件夹", "final": True})
+    line = capsys.readouterr().out
+    assert line.endswith("\n")
+    assert json.loads(line) == {"type": "transcript", "text": "新建一个文件夹", "final": True}
+
+
 def test_voice_helper_main_switches_stdio_to_utf8(monkeypatch):
     seen = []
     monkeypatch.setattr(native, "use_utf8_stdio", lambda: seen.append("utf8"))

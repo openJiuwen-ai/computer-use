@@ -10,7 +10,7 @@ from array import array
 from computer_use_agent.voice.capture import _Resampler, to_mono
 from computer_use_agent.voice.console import Console
 from computer_use_agent.voice.endpoint import FRAME, RATE, Endpoint
-from computer_use_agent.voice.model import VAD_SHA256, _installed, ensure_file, progress_text
+from computer_use_agent.voice.model import VAD_SHA256, _installed, ensure_file, main as prepare_models, progress_text
 
 
 def pcm(seconds, amplitude=0, freq=220):
@@ -186,6 +186,38 @@ def test_console_prints_streamed_answer_once(monkeypatch):
         "画面已更新，正在核对…",
         "文件已保存到桌面，格式为 Plain Text、UTF-8。",
     ]
+
+
+def test_model_command_reports_download_progress(monkeypatch, capsys):
+    def prepare(progress=None, **_kwargs):
+        progress("听写模型", 1, 2)
+
+    monkeypatch.setattr("computer_use_agent.voice.model.prepare_voice_models", prepare)
+    monkeypatch.setattr("computer_use_agent.voice.model.voice_dir", lambda: "voice-cache")
+    prepare_models()
+    assert capsys.readouterr().out.splitlines() == [
+        "正在准备 Windows 本机语音模型。",
+        "正在下载听写模型 50%",
+        "模型已就绪：voice-cache",
+    ]
+
+
+def test_idle_follow_up_stops_listening_after_the_window(monkeypatch):
+    lines = []
+    monkeypatch.setattr("computer_use_agent.voice.console.report", lines.append)
+    monkeypatch.setattr("computer_use_agent.voice.console.time.monotonic", lambda: 10)
+    console = Console(lambda _event: None, mode="normal")
+    console.listening = True
+    console.follow_until = 9
+    console.expire_follow_up()
+    assert console.listening is False
+    assert lines == ["追问时间已过，已停止收音。按回车可再次开始。"]
+
+    console.listening = True
+    console.follow_until = 9
+    console.busy = True
+    console.expire_follow_up()
+    assert console.listening is True
 
 
 def test_console_routes_ordinary_and_realtime_phrases():

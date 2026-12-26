@@ -49,6 +49,8 @@ class Console:
         self._phrase = bytearray()
         self._shown = ""
         self._draft = ""
+        self._follow = False
+        self._utterance = ""
 
     def emit(self, event: dict) -> None:
         if self.generation:
@@ -171,7 +173,7 @@ class Console:
 
     def _realtime_audio(self, pcm: bytes) -> None:
         encoded = base64.b64encode(pcm).decode("ascii")
-        if getattr(self, "_follow", False):
+        if self._follow:
             self.emit({"action": "speech_audio", "id": self.token, "utterance": self._utterance, "pcm": encoded})
         else:
             self.emit({"action": "audio", "id": self.token, "pcm": encoded})
@@ -187,7 +189,7 @@ class Console:
 
     async def _finish(self, pcm: bytes) -> None:
         if self.mode == "realtime":
-            if getattr(self, "_follow", False):
+            if self._follow:
                 self.emit({"action": "speech_finish", "id": self.token, "utterance": self._utterance})
             else:
                 self.emit({"action": "finish", "id": self.token})
@@ -207,8 +209,13 @@ class Console:
         report(text)
         self.submit_text(text)
 
+    def _follow_up_expired(self) -> bool:
+        if not self.listening or not self.follow_until or self.busy:
+            return False
+        return time.monotonic() >= self.follow_until
+
     def expire_follow_up(self) -> None:
-        if self.listening and self.follow_until and time.monotonic() >= self.follow_until and not self.busy:
+        if self._follow_up_expired():
             self.listening = False
             self.follow_until = 0.0
             if self.mode == "realtime" and self.token:
