@@ -190,20 +190,20 @@ def previous_indicators(instance, request, directory, permitted):
     and an explicit read still probes it before omitting any requested pixels.
     """
     related = request.related
-    if (
-        not reading_foreground_tree.get() or request.explicit_read or request.view != "tree"
-        or related is None or related.menu_origin is not None or directory.get("platform") != "macos"
-        or directory.get("focusedWindow") != related.original.root_window
-    ):
+    if not reading_foreground_tree.get() or request.explicit_read or request.view != "tree":
+        return {}
+    if related is None or related.menu_origin is not None or directory.get("platform") != "macos":
+        return {}
+    if directory.get("focusedWindow") != related.original.root_window:
         return {}
     prior = getattr(instance, "lookup_observations", {})
     hints = {}
     for item in permitted.values():
-        if (
-            item["kind"] != "dialog" or item["modal"] is not False or item["parentState"] != "known"
-            or item["parent"] != related.original.root_window or item["surface"] == related.original.surface
-            or not item.get("node") or item.get("accessibility") is not True
-        ):
+        if item["kind"] != "dialog" or item["modal"] is not False or item["parentState"] != "known":
+            continue
+        if item["parent"] != related.original.root_window or item["surface"] == related.original.surface:
+            continue
+        if not item.get("node") or item.get("accessibility") is not True:
             continue
         identity = WindowIdentity.of(item)
         observed = prior.get(scope_key(member_target(instance, item)))

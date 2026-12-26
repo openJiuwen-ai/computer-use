@@ -34,10 +34,8 @@ def background_routes_only(request: SelectionRequest) -> bool:
 
 def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool:
     policy = request.policy
-    if (
-        request.facts.platform == "macos" and request.intent.kind == "launch" and request.intent.activate_on_launch
-        and isinstance(command.target, ApplicationBinding) and command.primitive.unit == "launch_application"
-    ):
+    launch = request.facts.platform == "macos" and request.intent.kind == "launch" and request.intent.activate_on_launch
+    if launch and isinstance(command.target, ApplicationBinding) and command.primitive.unit == "launch_application":
         return requires_global_input(command) and (policy is None or not policy.allow_global_input)
     directed = background_routes_only(request)
     # macOS qualifies legacy raw events at dispatch. A Windows object

@@ -755,6 +755,7 @@ def test_output_limit_acknowledges_only_observation_components_actually_emitted(
     assert not any(block["type"] == "image" for block in result["content"])
     assert ("Parent content" in original) == (failed_component == "image")
 
+
 @pytest.mark.parametrize("root_available,tree_success", [(True, True), (False, False), (True, False)])
 def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
     monkeypatch, root_available, tree_success

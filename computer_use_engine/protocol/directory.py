@@ -202,12 +202,11 @@ def decode_directory(value):
             if not native_metadata or item["selector"] in foreground and item["appIsForeground"] is not True:
                 raise ValueError("protocol: window catalogue requires native metadata for the exact instance")
     elif result["kind"] == "applications":
-        if "runningOnly" in result and (
-            result["platform"] != "macos" or result["runningOnly"] is not True
-            or set(result) - _common.keys() - {"kind", "applications", "runningOnly"}
-            or any(not item["isRunning"] for item in result["applications"])
-        ):
-            raise ValueError("protocol: invalid running-only application directory")
+        if "runningOnly" in result:
+            extra = set(result) - _common.keys() - {"kind", "applications", "runningOnly"}
+            running_only = result["platform"] == "macos" and result["runningOnly"] is True
+            if not running_only or extra or any(not item["isRunning"] for item in result["applications"]):
+                raise ValueError("protocol: invalid running-only application directory")
         if "runningHint" in result:
             scope_fields = (
                 "path", "installation", "scope", "windowTitle", "endedApplications",

@@ -142,6 +142,22 @@ def test_only_the_requested_frame_becomes_a_fresh_capture():
         read()
 
 
+def test_reinitialized_png_uses_the_regular_renderer(monkeypatch):
+    from computer_use.protocol.png import rgba_png
+    from computer_use.session.image_coordinates import ImageCoordinates
+    from computer_use.visual import rulers
+
+    png = rgba_png(1, 1, bytes([1, 2, 3, 255]))
+    replacement = BytesIO()
+    Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(replacement, format="PNG")
+    png.__init__(replacement.getvalue())
+    coordinates = ImageCoordinates((2, 2), (4, 4), (0, 0))
+    fast_encoder = Mock(wraps=rgba_png)
+    monkeypatch.setattr(rulers, "rgba_png", fast_encoder)
+    assert validate_png(rulers.render_screenshot(png, coordinates)) == (4, 4)
+    fast_encoder.assert_not_called()
+
+
 def test_presenting_local_frame_retains_pixels_and_skips_the_slow_png_encoder(monkeypatch):
     from computer_use.protocol.png import rgba_png
     from computer_use.session.image_coordinates import ImageCoordinates

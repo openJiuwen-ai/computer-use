@@ -159,7 +159,8 @@ def tree_document(
         (target.session, target.instance, target.root_window, target.surface, target.node)
     )
     if not details and reading_foreground_tree.get():
-        document = DisplayDocument.join(("Foreground view. Content scoped to the viewport. Action discovery skipped.", document))
+        note = "Foreground view. Content scoped to the viewport. Action discovery skipped."
+        document = DisplayDocument.join((note, document))
     if snapshot.capture.web_body_unobserved():
         document = DisplayDocument.join(("No web area in AX. Check the window image for page content.", document))
     if not details:

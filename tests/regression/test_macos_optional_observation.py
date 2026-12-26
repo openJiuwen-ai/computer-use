@@ -64,16 +64,14 @@ def test_optional_observation_finishes_without_releasing_held_input(tmp_path):
 }
 """
     )
-    sources = [
-        native / name
-        for name in [
-            "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLifetime.swift",
-            "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift", "Control/NativeDragPair.swift",
-            "Control/NativeDirectedInputDelay.swift",
-            "Contracts/NativePointerActivity.swift", "Control/NativeDragSession.swift", "Read/NativeReadModel.swift",
-            "Read/Passes/ResolveNativeReadRequest.swift",
-        ]
+    names = [
+        "Runtime/Failure.swift", "Runtime/Protocol.swift", "Runtime/RequestLifetime.swift",
+        "Runtime/NativeMetrics.swift", "Runtime/ObservationBudget.swift", "Control/NativeDragPair.swift",
+        "Control/NativeDirectedInputDelay.swift",
+        "Contracts/NativePointerActivity.swift", "Control/NativeDragSession.swift", "Read/NativeReadModel.swift",
+        "Read/Passes/ResolveNativeReadRequest.swift",
     ]
+    sources = [native / name for name in names]
     sources += [root / "tests/native/NativeOptionalObservationTest.swift", production]
     executable = tmp_path / "native-optional-observation-test"
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()

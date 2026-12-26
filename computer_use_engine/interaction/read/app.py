@@ -25,7 +25,12 @@ from computer_use.interaction.read.acquisition.images.overview import NativeOver
 from computer_use.interaction.read.acquisition.menus.query import MenuRead, NativeMenus
 from computer_use.interaction.read.acquisition.reader import NativeReader
 from computer_use.interaction.read.delivery.image_caption import window_state_summary
-from computer_use.interaction.read.model import AppObservation, MenuAppObservation, PreparedWindow, WindowSelectionRequired
+from computer_use.interaction.read.model import (
+    AppObservation,
+    MenuAppObservation,
+    PreparedWindow,
+    WindowSelectionRequired,
+)
 from computer_use.interaction.read.numbering.helpers import snapshot_session
 from computer_use.interaction.read.numbering.pipeline import number_snapshots
 from computer_use.interaction.read.numbering.references import DisplayReferences, read_references

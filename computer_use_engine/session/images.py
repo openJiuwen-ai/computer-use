@@ -15,6 +15,7 @@ from computer_use.protocol.captures import (
     discard_capture_source,
 )
 from computer_use.protocol.png import PNG, png_size
+from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.visual.rulers import render_screenshot
 
@@ -48,7 +49,7 @@ _delivery_epoch = 0
 
 def image_digest(png, *, previous=None):
     """Retain one immutable comparison per live local frame, never its input authority."""
-    if type(png) is PNG:
+    if is_exact_type(png, PNG):
         prior = _frame_bytes.get(png)
         if prior is not None:
             if bytearray.__eq__(png, prior.pixels):
@@ -93,7 +94,7 @@ def register_image(png, source, summarize, *, presentation=None):
         _byte_sources.pop(id(previous["bytes"]), None)
     # A public view already holds the immutable, exact bytes used to draw
     # that view. Compare them directly without digesting a second large PNG.
-    exact = presentation is not None and type(presentation.pixels) is bytes
+    exact = presentation is not None and is_exact_type(presentation.pixels, bytes)
     _sources.set(png, dict(
         source=source, hash=None if exact else _hash(png), capture=weakref.ref(png),
         summarize=summarize, presentation=presentation,
@@ -108,10 +109,10 @@ def register_image(png, source, summarize, *, presentation=None):
 def _matches(known, png):
     if known["hash"] is None:
         pixels = known["presentation"].pixels
-        if type(png) is PNG:
+        if is_exact_type(png, PNG):
             return bytearray.__eq__(png, pixels) is True
-        return type(png) is bytes and png == pixels
-    if type(png) is bytes:
+        return is_exact_type(png, bytes) and png == pixels
+    if is_exact_type(png, bytes):
         frame = _frame_bytes.get(known["capture"]())
         if frame is not None and frame.digest.hex() == known["hash"]:
             return png == frame.pixels

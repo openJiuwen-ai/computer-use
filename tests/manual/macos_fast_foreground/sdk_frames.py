@@ -7,6 +7,7 @@ import time
 from io import BytesIO
 from pathlib import Path
 
+from bench import has_global_hid
 from computer_use import Computer
 from computer_use.session.results import display_read_results
 from PIL import Image, ImageChops, ImageFilter
@@ -88,12 +89,7 @@ def exercise(computer, title, events, args, report):
             # must not give the compositor any extra time before collection.
             data, row["both"] = measure(read)
             row["click_and_read"] = round((time.perf_counter() - started) * 1000, 3)
-            if not action.impact or not any(
-                effect.transport == "globalHID"
-                for attempt in action.impact.attempts
-                if attempt.actual
-                for effect in attempt.actual.effects
-            ):
+            if not has_global_hid(action):
                 raise ValueError(f"No HID evidence at step {i}")
             if events.get(timeout=2) != str(i) or not events.empty():
                 raise ValueError(f"Wrong browser receipt at step {i}")

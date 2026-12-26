@@ -677,7 +677,8 @@ def csharp_source(asset, digest):
         if node["fill"]:
             emit(f"using (var brush = {brush(node['fill'])})", depth + 1)
             emit("graphics.FillPath(brush, path);", depth + 2)
-        if stroke := node["stroke"]:
+        stroke = node["stroke"]
+        if stroke:
             if "color" in stroke:
                 stroke_paint = paint_color(stroke["color"], node["opacity"])
             else:

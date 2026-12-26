@@ -134,11 +134,11 @@ class CollectionPlan:
                 if key in newly_seen or permitted[key]["modal"] is True or transient_content(permitted[key])
             ]
         if self.previous_indicators:
-            attached = [
-                key for key in attached
-                if self.previous_indicators.get(WindowIdentity.of(permitted[key]))
-                != sharing_control_context(permitted[key], directory, self.principal)
-            ]
+            def changed_indicator(item):
+                prior = self.previous_indicators.get(WindowIdentity.of(item))
+                return prior != sharing_control_context(item, directory, self.principal)
+
+            attached = [key for key in attached if changed_indicator(permitted[key])]
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]

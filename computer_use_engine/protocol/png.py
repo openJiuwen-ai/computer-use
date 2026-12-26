@@ -18,6 +18,10 @@ from computer_use.protocol.primitives import is_exact_type
 class PNG(bytearray):
     """Image bytes with identity; a registered observer can track bytes()."""
 
+    def __init__(self, *args, window_frame=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._window_frame = window_frame
+
     def __bytes__(self):
         value = memoryview(self).tobytes()
         copied = getattr(self, "_bytes_copied", None)
@@ -199,7 +203,7 @@ def rgba_png(width: int, height: int, pixels: bytes) -> PNG:
     for y in range(height):
         start = y * (stride + 1) + 1  # Zero filter byte, followed by unmodified RGBA.
         rows[start:start + stride] = data[y * stride:(y + 1) * stride]
-    png = PNG(_SIGNATURE)
+    png = PNG(_SIGNATURE, window_frame=True)
 
     def chunk(tag, payload):
         png.extend(struct.pack(">I", len(payload)))
@@ -210,7 +214,6 @@ def rgba_png(width: int, height: int, pixels: bytes) -> PNG:
     chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
     chunk(b"IDAT", zlib.compress(rows, 0))
     chunk(b"IEND", b"")
-    png._window_frame = True
     return png
 
 

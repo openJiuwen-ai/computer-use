@@ -21,13 +21,14 @@ def receipt(fixture, page):
 
 
 def buttons(frame, *, witnessed=True):
-    return {
-        int(row["item"]["label"][6:])
-        for row in frame["items"]
-        if (not witnessed or row.get("witness"))
-        and row["item"]["role"] == "AXButton"
-        and row["item"]["label"].startswith("Probe-")
-    }
+    result = set()
+    for row in frame["items"]:
+        if witnessed and not row.get("witness"):
+            continue
+        item = row["item"]
+        if item["role"] == "AXButton" and item["label"].startswith("Probe-"):
+            result.add(int(item["label"][6:]))
+    return result
 
 
 def measure(args):

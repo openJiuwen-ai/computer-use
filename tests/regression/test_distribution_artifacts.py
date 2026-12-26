@@ -185,15 +185,13 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
     (checkout / "local/build").mkdir(parents=True)
     output = checkout / "os_adapter/windows/.build"
     output.mkdir()
-    files = [
-        output / name
-        for name in (
-            "computer-use-driver.exe",
-            "computer-use-capture.exe",
-            "computer-use-child-session.exe",
-            "Interop.NativeUIA.dll",
-        )
-    ]
+    names = (
+        "computer-use-driver.exe",
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    )
+    files = [output / name for name in names]
     for path in files:
         path.write_bytes(b"test binary")
     archive = tmp_path / (artifacts.artifact_name(checkout, target) + ".zip")

@@ -73,6 +73,13 @@ def visible(frame, pid, page):
     return targets
 
 
+def has_global_hid(result):
+    if not result.impact:
+        return False
+    attempts = (attempt.actual for attempt in result.impact.attempts if attempt.actual)
+    return any(effect.transport == "globalHID" for actual in attempts for effect in actual.effects)
+
+
 def input_and_check(client, reader, fixture, node, key, expected):
     start = clock()
     left, top, width, height = node["rect"]
@@ -91,12 +98,7 @@ def input_and_check(client, reader, fixture, node, key, expected):
         raise RuntimeError(f"Expected {expected} at {(x, y)}, received id/page/origin/cursor {receipt}")
     if not key and (x, y) != receipt[4:]:
         raise RuntimeError(f"Pointer moved from {(x, y)}, received id/page/origin/cursor {receipt}")
-    if not result.impact or not any(
-        effect.transport == "globalHID"
-        for attempt in result.impact.attempts
-        if attempt.actual
-        for effect in attempt.actual.effects
-    ):
+    if not has_global_hid(result):
         raise RuntimeError("Missing global input evidence")
     return sdk_ms, duration
 

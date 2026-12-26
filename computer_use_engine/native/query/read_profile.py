@@ -67,6 +67,14 @@ def _ax_fields(fields, request, features, options):
     return [*fields, "AXDocument"]
 
 
+def _foreground_window_query(request, platform, features):
+    if platform != "macos" or not reading_foreground_tree.get() or request.scope_kind != "window":
+        return False
+    if request.children_page is not None or request.relation_page is not None or request.text_page:
+        return False
+    return {"nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile"} <= set(features)
+
+
 def read_fields(request, platform, features, options):
     """Select native fields without spending the common observation budget."""
     strict_native_window = (
@@ -84,11 +92,7 @@ def read_fields(request, platform, features, options):
                 options["follow_relations"] = list(contents)
         return request.fields
 
-    if (
-        platform == "macos" and reading_foreground_tree.get() and request.scope_kind == "window"
-        and request.children_page is None and request.relation_page is None and not request.text_page
-        and {"nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile"} <= set(features)
-    ):
+    if _foreground_window_query(request, platform, features):
         options.update(visible_only=True, focused_element=True, action_detail="none")
         return [
             "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXURL", "AXDocument",

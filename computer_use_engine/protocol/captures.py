@@ -142,10 +142,9 @@ def decode_capture(value, kind, scope=None, observed=None, *, components=(), win
         metadata["windowState"] = frozen(state)
     if frame is not None:
         width, height = metadata["width"], metadata["height"]
-        if (
-            window_frame is None or frame != window_frame[0] or kind != "window" or base64 is not None
-            or "visualText" in metadata or max(width, height) > 2048
-        ):
+        requested = window_frame is not None and frame == window_frame[0] and kind == "window"
+        exclusive = base64 is None and "visualText" not in metadata
+        if not requested or not exclusive or max(width, height) > 2048:
             raise ValueError("protocol: unsolicited local window frame")
         # Only open the locally generated name. The response is never a path.
         raw = window_frame[1](window_frame[0], width, height)

@@ -256,6 +256,22 @@ async def reconcile_close(controller, related, directory, error):
     )
 
 
+def _use_foreground_member(plan, directory, item, view):
+    """Only the current native main window can replace a full app-root read."""
+    if not reading_foreground_tree.get() or item["window"] != plan.principal:
+        return False
+    if plan.principal != directory.get("focusedWindow") or item["node"] is None or not item["nativeWindow"]:
+        return False
+    if plan.related is None:
+        if not plan.explicit_read or plan.menu_origin is not None or item["kind"] != "window":
+            return False
+        return not any(member["modal"] is True for member in directory["surfaces"])
+    if plan.explicit_read or view != "tree" or item["modal"] is True:
+        return False
+    original = plan.related.original
+    return plan.principal == original.root_window and directory["session"] == original.session
+
+
 class MacWindowSource(PreparedWindowSource):
     foreground_read_warning = "macOS reads stay in the background. Use app.reopen() if the running app needs a window."
     capture_omitted = staticmethod(capture_omitted)
@@ -333,25 +349,9 @@ class MacWindowSource(PreparedWindowSource):
         # A new independent modal can publish its AX root before visual mapping. Read its
         # two components as an exact member first, bypassing the app reader's modal following.
         related = plan.related
-        # The foreground viewport needs only the current main window. The
-        # full app root also walks the menu bar and repeats window discovery.
-        # Leave explicit menus and modal/focus transitions with the app reader.
-        if (
-            reading_foreground_tree.get() and related is None and plan.explicit_read
-            and plan.menu_origin is None and item["window"] == plan.principal == directory.get("focusedWindow")
-            and item["node"] is not None and item["nativeWindow"] and item["kind"] == "window"
-            and not any(member["modal"] is True for member in directory["surfaces"])
-        ):
-            return False
-        # The foreground write already selected this exact, still focused window.
-        # Collect it with its companions and reconcile once at the end of the
-        # batch. Keep the app reader for a new focus, modal or stale root.
-        if (
-            reading_foreground_tree.get() and related is not None and not plan.explicit_read and view == "tree"
-            and item["window"] == plan.principal == related.original.root_window == directory.get("focusedWindow")
-            and directory["session"] == related.original.session and item["node"] is not None
-            and item["nativeWindow"] and item["modal"] is not True
-        ):
+        # Avoid a second walk of the menu bar and windows. A focus change,
+        # modal transition or stale root still needs the app reader.
+        if _use_foreground_member(plan, directory, item, view):
             return False
         return not (
             related is not None and view == "both" and item["window"] == anchor == plan.principal

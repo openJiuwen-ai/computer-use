@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from secrets import token_hex
 
+from bench import has_global_hid
 from computer_use import Computer
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.session.results import display_read_results
@@ -188,10 +189,7 @@ def exercise(args, computer, title, events, report):
             row["receipt"] = round((time.perf_counter() - start) * 1000, 3)
             if actual != str(index) or not events.empty():
                 raise RuntimeError(f"Unexpected browser receipt, requested {index}, received {actual}")
-            if not result.impact or not any(
-                effect.transport == "globalHID"
-                for attempt in result.impact.attempts if attempt.actual for effect in attempt.actual.effects
-            ):
+            if not has_global_hid(result):
                 raise RuntimeError("Missing globalHID dispatch evidence")
             expected = f"Result {index} end"
         if args.delta:

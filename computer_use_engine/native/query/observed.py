@@ -97,7 +97,8 @@ class _CapturedPort:
     def __init__(self, platform, capabilities):
         self.platform, self.capabilities = platform, capabilities
 
-    async def query_relation(self, *args, **kwargs):
+    @staticmethod
+    async def query_relation(*args, **kwargs):
         raise LookupFactsUnavailable()
 
 

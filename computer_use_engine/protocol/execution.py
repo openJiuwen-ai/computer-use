@@ -373,11 +373,10 @@ def decode_capture_request(value):
     window = result["kind"] == "window"
     if any((target[key] is not None) != window for key in ("instance", "rootWindow", "surface")):
         raise ValueError("protocol: capture kind and target scope disagree")
-    if "windowFrame" in result and (
-        not window or result.get("visualText") or result["maxDimension"] > 2048
-        or not re.fullmatch(r"cua[0-9a-f]{16}", result["windowFrame"])
-    ):
-        raise ValueError("protocol: invalid local window frame request")
+    if "windowFrame" in result:
+        eligible = window and not result.get("visualText") and result["maxDimension"] <= 2048
+        if not eligible or not re.fullmatch(r"cua[0-9a-f]{16}", result["windowFrame"]):
+            raise ValueError("protocol: invalid local window frame request")
     if result.get("confirmRetainedWindow") and not window:
         raise ValueError("protocol: retained-window confirmation requires a window capture")
     if result.get("pixelSource") and not window:

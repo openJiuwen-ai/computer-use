@@ -378,10 +378,8 @@ class ConnectionPort:
                 "strict window collection requires a supporting Windows driver", "unsupported_operation"
             )
         self._check(operation)
-        if (
-            query["kind"] == "surfaces" and "profile" not in query and self.platform == "macos"
-            and reading_foreground_tree.get() and "nativeForegroundTreeV1" in self.capabilities
-        ):
+        default_surfaces = query["kind"] == "surfaces" and "profile" not in query and self.platform == "macos"
+        if default_surfaces and reading_foreground_tree.get() and "nativeForegroundTreeV1" in self.capabilities:
             query = dict(query, profile="foreground")
         windows_surfaces = query["kind"] == "surfaces" and self.platform == "windows"
         if windows_surfaces and reading_write_result.get() and "nativeVisualResponseV1" in self.capabilities:
@@ -433,10 +431,8 @@ class ConnectionPort:
         value = dict(kind=intent.kind, parameters=dict(intent.parameters))
         if self.platform == "macos" or isinstance(target, GlobalTarget):
             value["globalInput"] = intent.global_input
-        if (
-            intent.kind == "launch" and intent.activate_on_launch
-            and self.platform == "macos" and "nativeForegroundLaunchV1" in self.capabilities
-        ):
+        activate = intent.kind == "launch" and intent.activate_on_launch
+        if activate and self.platform == "macos" and "nativeForegroundLaunchV1" in self.capabilities:
             value["activateOnLaunch"] = True
             if "nativeSpotlightLaunchV1" in self.capabilities and self.policy.allow_global_input:
                 value["preferSpotlight"] = True

@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from computer_use.protocol.primitives import is_exact_type
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
@@ -41,7 +43,7 @@ class OptionalObservationBudgetExceeded(TimeoutError):
 @contextmanager
 def optional_observation_budget(timeout_ms: int) -> Iterator[None]:
     """Share a soft collection allowance without shortening input/resource lifetimes."""
-    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 120000:
+    if not is_exact_type(timeout_ms, int) or not 1 <= timeout_ms <= 120000:
         raise ValueError("Invalid optional observation budget")
     deadline = time.monotonic() + timeout_ms / 1000
     previous = _observation_deadline.get()

@@ -96,15 +96,13 @@ def artifact_name(root, target):
 MAC_BUNDLE = "os_adapter/macos/.build/Jiuwen CUA.app"
 MAC_DRIVER = f"{MAC_BUNDLE}/Contents/MacOS/computer-use-driver"
 MAC_INFO = f"{MAC_BUNDLE}/Contents/Info.plist"
-WINDOWS_REQUIRED = {
-    f"os_adapter/windows/.build/{name}"
-    for name in (
-        "computer-use-driver.exe",
-        "computer-use-capture.exe",
-        "computer-use-child-session.exe",
-        "Interop.NativeUIA.dll",
-    )
-}
+_WINDOWS_BINARIES = (
+    "computer-use-driver.exe",
+    "computer-use-capture.exe",
+    "computer-use-child-session.exe",
+    "Interop.NativeUIA.dll",
+)
+WINDOWS_REQUIRED = {f"os_adapter/windows/.build/{name}" for name in _WINDOWS_BINARIES}
 
 
 def payload_allowed(name, target):

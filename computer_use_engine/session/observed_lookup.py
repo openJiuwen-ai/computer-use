@@ -102,11 +102,11 @@ class ObservedLookupScope:
             # A sampled prefix alone never proves uniqueness. Recheck every
             # visible name in this window and accept only the same numbered
             # binding. Other scopes, invalidations and live fallback still apply.
-            if (
-                expand is None or error.code != "observation_incomplete" or self.facts.backend != "macos"
-                or len(path) != 1 or "name" not in path[0] or not self.target.root_window
-                or self.facts.capture.complete_content(self.target.node)
-            ):
+            if expand is None or error.code != "observation_incomplete" or self.facts.backend != "macos":
+                raise
+            if len(path) != 1 or "name" not in path[0] or not self.target.root_window:
+                raise
+            if self.facts.capture.complete_content(self.target.node):
                 raise
             try:
                 target = await expand(self.target, path, remaining)
