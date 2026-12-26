@@ -54,9 +54,19 @@ def test_developer_rail_observes_real_calls_without_an_extra_request(model_serve
 
     asyncio.run(run())
     assert len(server.requests) == 2
-    assert [(f["kind"], f["round"]) for f in frames] == [("output", 1), ("call", 1), ("result", 1), ("output", 2)]
-    assert frames[1]["callId"] == frames[2]["callId"]
-    assert "print(42)" in frames[1]["text"] and "42" in frames[2]["text"]
+    assert [(f["kind"], f["round"]) for f in frames] == [
+        ("model_start", 1),
+        ("output", 1),
+        ("call", 1),
+        ("tool_start", 1),
+        ("result", 1),
+        ("model_start", 2),
+        ("output", 2),
+    ]
+    assert 0 <= frames[0]["atMs"] < frames[1]["atMs"] <= frames[3]["atMs"] < frames[4]["atMs"]
+    assert frames[4]["atMs"] <= frames[5]["atMs"] < frames[6]["atMs"]
+    assert frames[2]["callId"] == frames[3]["callId"] == frames[4]["callId"]
+    assert "print(42)" in frames[2]["text"] and "42" in frames[4]["text"]
     assert frames[-1]["text"] == "四十二"
 
 

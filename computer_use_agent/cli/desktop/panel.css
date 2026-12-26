@@ -1089,3 +1089,94 @@ textarea {
 .mini textarea {
   max-height: 21px;
 }
+.slowest {
+  width: 100%;
+  padding: 0 7px;
+  gap: 7px;
+  background: #e9971517;
+  color: var(--amber);
+  font-size: 12px;
+}
+.slowest > :first-child {
+  font-weight: 600;
+  flex: none;
+}
+.timings {
+  max-height: 156px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.timingRow {
+  display: grid;
+  grid-template-columns: 22px 116px minmax(0, 1fr) 60px;
+  align-items: center;
+  width: 100%;
+  padding: 0 5px 0 0;
+  min-height: 26px;
+  gap: 6px;
+  text-align: left;
+  font-size: 12px;
+}
+.timingRow > :first-child {
+  text-align: center;
+}
+.timingRow > :last-child {
+  text-align: right;
+}
+.timingRow.hot {
+  background-color: #e9971510;
+}
+.timingRow.hot > :last-child {
+  color: var(--amber);
+  font-weight: 600;
+}
+.timingRow svg {
+  width: 100%;
+  height: 10px;
+  border-radius: 3px;
+  background: #617e9b12;
+  color: #237acb;
+}
+.timingRow.tool svg {
+  color: #078577;
+}
+.timingRow rect {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-linejoin: round;
+}
+.timingRow.scale {
+  font-size: 11px;
+  color: var(--quiet);
+}
+.scale .mono {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+}
+.timingLegend {
+  display: grid;
+  grid-template-columns: repeat(2, 152px);
+  justify-content: center;
+  gap: 18px;
+  margin-top: 6px;
+  color: var(--quiet);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.timingLegend b {
+  color: var(--ink);
+  font: 500 10.5px var(--mono);
+}
+.timingLegend > span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 4px;
+  border-radius: 2px;
+  background: #237acb;
+}
+.timingLegend > span:last-child::before {
+  background: #078577;
+}

@@ -67,8 +67,7 @@ class Session:
         if self.closed:
             return
         if self.trace:
-            self.trace.calls.clear()
-            self.trace.round = 0
+            self.trace.reset()
         self.revision += 1
         self._goal = text or ""
         self._answer = ""

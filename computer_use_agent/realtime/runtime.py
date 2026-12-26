@@ -266,7 +266,7 @@ class RealtimeRuntime:
         return decision, keys
 
     async def _deliver(self, key, output, *, desktop=False):
-        if self.trace:
+        if self.trace and not desktop:
             self.trace.receipt(key, output)
         if not self.session.supports_incremental:
             # This adapter orders images after the results and commits speech at sentence end.
@@ -502,6 +502,8 @@ class RealtimeRuntime:
         self.status("thinking")
         if self.metrics.committed is None:
             self.metrics.commit_started()
+        if self.trace:
+            self.trace.model_start(cut.index)
         await self.session.decide(guidance, available=available)
         if self._phrase_end is not None:
             self._phrase_end.set()
@@ -656,6 +658,8 @@ class RealtimeRuntime:
         if not self.allowed(key):
             return False
         self.dispatched.add(key)
+        if self.trace:
+            self.trace.tool_start(key)
         self.metrics.mark("dispatch", decision=self.pending[key].index, revision=self.revision)
         return True
 
@@ -684,6 +688,9 @@ class RealtimeRuntime:
         if updates and sent:
             output = json.dumps({**json.loads(output), "intent_updates": updates}, ensure_ascii=False)
             self.review_skipped = True
+        # Record the local result before the media sender queues or defers delivery.
+        if self.trace:
+            self.trace.receipt(key, output)
         await self.commands.put(("receipt", (key, output)))
         if self.vision and sent:
             # The call remains pending until the post-result image is queued.
