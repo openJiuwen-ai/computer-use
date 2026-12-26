@@ -86,7 +86,7 @@ def test_large_tool_receipt_uses_bounded_frames():
     assert all(part.get("more") for part in chunks[:-1]) and not chunks[-1].get("more")
 
 
-def test_x11_frontmost_only_and_wayland_no_fallback(monkeypatch):
+def test_x11_frontmost_only_and_wayland_no_fallback(monkeypatch, tmp_path):
     from computer_use_agent.cli import desktop_focus
 
     monkeypatch.setattr(sys, "platform", "linux")
@@ -96,12 +96,13 @@ def test_x11_frontmost_only_and_wayland_no_fallback(monkeypatch):
     active = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x84"
     info = 'WM_CLASS(STRING) = "editor", "Editor"\n_NET_WM_NAME(UTF8_STRING) = "报告"'
     output = iter([active, info, active, active, info, active + "1"])
+    xprop = tmp_path / "xprop"
 
     def read(command, **kwargs):
-        assert command[0] == "/usr/bin/xprop"
+        assert command[0] == str(xprop)
         return next(output)
 
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
     monkeypatch.setattr(desktop_focus.subprocess, "check_output", read)
     assert desktop_focus.foreground() == ("Editor", "报告")
     assert desktop_focus.foreground() is None

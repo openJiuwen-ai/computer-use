@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from "electron";
 
 contextBridge.exposeInMainWorld("panel", {
   dev: process.argv.includes("--cua-dev"),
+  windows: process.platform === "win32",
   voice: process.platform === "darwin",
   material: process.argv.find((value) => value.startsWith("--material="))?.split("=")[1],
   send: (message: Record<string, unknown>) => ipcRenderer.send("command", message),

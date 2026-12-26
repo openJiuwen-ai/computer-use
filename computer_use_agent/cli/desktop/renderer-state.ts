@@ -4,6 +4,7 @@ type PanelEvent = Record<string, unknown>;
 interface Window {
   panel: {
     dev: boolean;
+    windows: boolean;
     voice: boolean;
     material: "glass" | "translucent" | "solid";
     send(message: PanelEvent): void;

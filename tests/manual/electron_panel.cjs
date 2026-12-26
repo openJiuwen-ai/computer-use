@@ -22,11 +22,27 @@ app.on("browser-window-created", (_, win) => {
           JSON.stringify(text) +
           ';editor.dispatchEvent(new Event("input"));document.querySelector("[data-act=submit]").click()',
       );
+    const checkFrame = async (folded) => {
+      const windows = process.platform === "win32";
+      const bar = folded ? (dev ? ".strip" : ".mini") : ".head";
+      const bounds = (selector) => run(`document.querySelector("${bar} ${selector}").getBoundingClientRect().toJSON()`);
+      const close = await bounds("[data-act=close]");
+      const adjacent = await bounds(folded ? "[data-act=fold]" : "[data-act=commands]");
+      const image = await win.capturePage();
+      fs.writeFileSync(result + (folded ? "-folded.png" : ".png"), image.toPNG());
+      if (windows) {
+        assert.ok(adjacent.right <= close.left && close.right <= win.getSize()[0]);
+        if (!folded) assert.ok((await bounds(".title")).right <= adjacent.left);
+      } else {
+        assert.ok(close.right <= adjacent.left);
+      }
+    };
     try {
       await until('settings.configured && settings.permissions.type==="permissions"');
       await wait(300);
       report.size = win.getSize();
       report.focus = win.isFocused();
+      report.transparent = process.platform === "win32" || (await run("bridge.material !== 'solid'"));
       assert.equal(report.size[0], dev ? 424 : 300);
       assert.equal(app.getName(), "openJiuwen CUA");
       assert.equal(win.getTitle(), "openJiuwen CUA");
@@ -38,7 +54,19 @@ app.on("browser-window-created", (_, win) => {
         await run('receive({...settings.permissions, request: "", microphone: true, speech: true})');
         await until('permissionSummary().label === "权限 5/5"');
       }
-      fs.writeFileSync(result + ".png", (await win.capturePage()).toPNG());
+      await checkFrame(false);
+      if (dev) {
+        const label = 'document.querySelector(".env .model .name")';
+        assert.ok(await run(`${label}.clientWidth === ${label}.offsetWidth`), "model label has a scrollbar");
+        await run('document.querySelector(".env .model").click()');
+        await until('ui.menu === "model" && !!document.querySelector("#menu .pop")');
+        await run('act("back")');
+      }
+      await run('act("fold")');
+      await wait(180);
+      await checkFrame(true);
+      await run('act("fold")');
+      await wait(180);
       if (!dev && process.platform === "darwin") {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');

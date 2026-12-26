@@ -59,9 +59,17 @@ function bars() {
   return `<span aria-hidden="true" class="wave">${"<b></b>".repeat(dev ? 8 : 5)}</span>`;
 }
 
-const closeButton = button("close", `<span>${symbolPath("close", 10)}</span>`, "关闭悬浮窗并停止任务", "windowClose");
+const closeButton = button(
+  "close",
+  bridge.windows ? symbolPath("close", 17) : `<span>${symbolPath("close", 10)}</span>`,
+  "关闭悬浮窗并停止任务",
+  bridge.windows ? "winClose" : "windowClose",
+);
+const withClose = (content: string) => (bridge.windows ? content + closeButton : closeButton + content);
 const expandButton = icon("fold", "expand", "展开悬浮窗");
-const heading = `${closeButton}<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`;
+const heading = withClose(
+  `<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`,
+);
 
 function micButton() {
   if (!bridge.voice) return "";
@@ -223,11 +231,11 @@ function developerStrip() {
       ? `${task.count} 次工具调用`
       : task.progress || (bridge.voice ? audioStatus() : "正在处理")
     : task?.question || "点击展开，输入指令";
-  return `${closeButton}<div class="grow"><div class="row">
+  return withClose(`<div class="grow"><div class="row">
       <span class="status ${task?.warning ? "warn" : "accent-ink"}">${task?.running ? spinner : ""}${phase}</span>
       <span class="ellipsis">${escapeText(modelName(settings.current))}</span>${task ? '<span class="mono muted" data-clock></span>' : ""}</div>
       <div class="desc ellipsis">${escapeText(description)}</div></div>
-      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
+      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`);
 }
 function releaseTask() {
   const task = visibleTask();

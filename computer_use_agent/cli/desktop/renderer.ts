@@ -289,6 +289,10 @@ editor.addEventListener("input", () => {
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;
+if (bridge.windows) {
+  document.documentElement.classList.add("windows");
+  element("content").append(element("miniClose"));
+}
 bridge.onEvent(receive);
 if (dev) window.setInterval(tick, 100);
 checkPermissions();

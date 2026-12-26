@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Run explicitly with pytest in a graphical session. Opens two windows without using voice or an external model."""
+"""Run explicitly with pytest in a graphical session, without using voice or an external model."""
 
 import asyncio
 import json
@@ -9,8 +9,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from computer_use_agent.cli import live
+
+
+def test_panel_startup_and_host_disconnect():
+    """A live host gets the renderer's first request. Closing its pipe then exits Electron cleanly."""
+
+    async def exercise():
+        async with live._panel_channel() as (reader, _):
+            message = await asyncio.wait_for(anext(live._commands(reader), None), 10)
+            assert message and message.get("action") == "check_permissions"
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("dev", [False, True])
@@ -47,7 +59,15 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
     try:
         asyncio.run(asyncio.wait_for(live.launch(SimpleNamespace(text=None, dev=dev), settings), 60))
         result = json.loads(report.read_text(encoding="utf-8"))
+        assert "error" not in result, result.get("error")
         assert result.get("stop") and result.get("newSession"), result
         assert len(server.requests) == 3
+        if result["transparent"]:
+            for suffix in (".png", "-folded.png"):
+                with Image.open(str(report) + suffix) as snapshot:
+                    alpha = snapshot.getchannel("A")
+                    for x in (0, alpha.width - 1):
+                        for y in (0, alpha.height - 1):
+                            assert alpha.getpixel((x, y)) == 0, (suffix, x, y)
     finally:
         server.close()

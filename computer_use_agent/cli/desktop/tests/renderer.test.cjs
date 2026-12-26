@@ -5,16 +5,28 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-function panel(dev = true, voice = false) {
-  const context = vm.createContext({ window: { panel: { dev, voice } }, performance, editor: { value: "" } });
+function panel(dev = true, voice = false, windows = false) {
+  const context = vm.createContext({ window: { panel: { dev, voice, windows } }, performance, editor: { value: "" } });
   for (const file of ["renderer-state", "renderer-view", "renderer-debug"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, deferText, editor, voiceState, setTask: t=>activeTask=t})",
+    "({PanelTask, roundText, roundView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+      "deferText, editor, voiceState, heading, developerStrip, setTask: t=>activeTask=t})",
     context,
   );
 }
+
+test("close follows other controls only on Windows in both views", () => {
+  for (const dev of [false, true]) {
+    for (const [voice, windows] of [[true, false], [false, false], [false, true]]) {
+      const { heading, developerStrip } = panel(dev, voice, windows);
+      const actions = (html) => Array.from(html.matchAll(/data-act="([^"]+)"/g), (m) => m[1]);
+      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
+      if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
+    }
+  }
+});
 
 test("group raw tool results by call id across rounds and retain pure replies", () => {
   const { PanelTask, roundText, roundView, ui } = panel();

@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
+import { Socket } from "node:net";
 import { join } from "node:path";
-import { release } from "node:os";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
 import { nativePort } from "./native";
@@ -18,8 +18,9 @@ function launch() {
   const width = dev ? 424 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
-  const acrylic = !opaque && windows && Number(release().split(".")[2]) >= 22621;
-  const material = opaque ? "solid" : mac || acrylic ? "glass" : "translucent";
+  // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
+  const material = opaque ? "solid" : mac ? "glass" : "translucent";
+  const transparent = windows || !opaque;
   const win = new BrowserWindow({
     title: "openJiuwen CUA",
     width,
@@ -28,17 +29,16 @@ function launch() {
     y: work.y + 42,
     frame: false,
     show: false,
-    transparent: !opaque,
-    hasShadow: true,
+    transparent,
+    hasShadow: !windows,
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
     fullscreenable: false,
-    backgroundColor: opaque ? "#fafcff" : "#00000000",
+    backgroundColor: transparent ? "#00000000" : "#fafcff",
     ...(mac
       ? { type: "panel", vibrancy: opaque ? undefined : ("popover" as const), visualEffectState: "active" as const }
       : {}),
-    ...(acrylic ? { backgroundMaterial: "acrylic" as const } : {}),
     webPreferences: {
       preload: join(__dirname, "preload.js"),
       sandbox: true,
@@ -81,7 +81,10 @@ function launch() {
     dev,
     process.argv.includes("--realtime"),
   );
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  // On Windows Electron can expose an already-ended process.stdin even while the inherited pipe is live.
+  const hostInput = windows ? new Socket({ fd: 0, readable: true, writable: false }) : process.stdin;
+  const input = createInterface({ input: hostInput, crlfDelay: Infinity });
+  input.on("error", () => app.quit());
   input.on("line", (line) => {
     let message;
     try {
@@ -117,13 +120,20 @@ function launch() {
     win.setBounds({ x, y, width, height });
   });
   win.once("ready-to-show", () => (wayland ? win.show() : win.showInactive()));
+  let closing = false;
+  win.once("close", () => {
+    closing = true;
+  });
   win.on("closed", () => {
     native?.close();
     input.close();
     app.quit();
   });
   win.webContents.on("render-process-gone", () => app.exit(1));
-  void win.loadFile(join(__dirname, "../index.html")).catch(() => app.exit(1));
+  void win.loadFile(join(__dirname, "../index.html")).catch(() => {
+    // Host disconnect can cancel navigation after the renderer has sent its first request.
+    if (!closing) app.exit(1);
+  });
 }
 app
   .whenReady()

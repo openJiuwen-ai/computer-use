@@ -16,7 +16,9 @@ from computer_use_agent.cli import panel_build
 
 
 @pytest.fixture
-def mac(tmp_path, monkeypatch):
+def mac(tmp_path_factory, monkeypatch):
+    # Keep the nested bundle and source digest within Windows path limits.
+    tmp_path = tmp_path_factory.mktemp("mac")
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(panel_build.platform, "mac_ver", lambda: ("14.0", (), "arm64"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
