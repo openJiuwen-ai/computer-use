@@ -736,9 +736,15 @@ button.windowClose {
   padding: 0 8px;
   white-space: nowrap;
 }
-.commands button:hover {
+.commands button:not(:disabled):hover {
   background: #006bc9;
   color: #fff;
+}
+.commands button:disabled {
+  opacity: 0.7;
+}
+.commands button:disabled .shortcut {
+  opacity: 1;
 }
 .commands hr {
   margin: 4px;
@@ -804,11 +810,9 @@ button.mic:not(.live):hover,
   font-size: 14px;
   color: var(--ink);
   caret-color: var(--accent-ink);
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
   scrollbar-width: thin;
-}
-.release textarea::placeholder {
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 textarea::placeholder {
   color: #536176;
@@ -957,7 +961,6 @@ textarea::placeholder {
 }
 .release .pop.commands {
   width: 215px;
-  top: 35px;
 }
 .release .pop.commands .shortcut {
   max-width: 104px;
@@ -965,25 +968,14 @@ textarea::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.release .task {
-  padding: 8px 8px 4px;
+.commands .issue .icon {
+  flex: none;
+  width: 27px;
+  justify-content: center;
 }
-.release .question {
-  font-size: 13px;
-  line-height: 20px;
-  max-height: 60px;
-}
-.release .progress .status {
-  min-width: 0;
-  max-width: 100%;
-}
-.release .step {
-  min-width: 0;
-  font-size: 13px;
-  font-weight: 520;
-}
-.release .pop {
-  top: 36px;
+.release .clarification {
+  color: var(--ink);
+  padding: 6px 4px 0 8px;
 }
 .release .pop.left {
   left: auto;
@@ -1129,6 +1121,7 @@ textarea {
   --line: rgb(255 255 255 / 12%);
   --hover: rgb(255 255 255 / 8%);
   --accent-ink: #8ec8ff;
+  --amber: #ffc47a;
   color-scheme: dark;
   font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
 }

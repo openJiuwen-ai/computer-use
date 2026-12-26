@@ -6,13 +6,18 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 function panel(dev = true, voice = false, windows = false) {
-  const context = vm.createContext({ window: { panel: { dev, voice, windows } }, performance, editor: { value: "" } });
+  const context = vm.createContext({
+    window: { panel: { dev, voice, windows } },
+    navigator: { platform: windows ? "Win32" : "MacIntel" },
+    performance,
+    editor: { value: "" },
+  });
   for (const file of ["renderer-state", "renderer-view", "renderer-debug"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, timingShares, permissionItems, audioStatus, issueView, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, developerStrip, developerTask, timingShares, permissionItems, audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -96,7 +101,7 @@ test("Windows offers both microphone modes without macOS permissions", () => {
   ui.voiceState.preparing = false;
   ui.configure({ mode: "realtime" });
   assert.match(ui.inputControls(), /data-act="mic"/);
-  assert.match(ui.inputHint(), /麦克风/);
+  assert.match(ui.inputControls(), /开启麦克风/);
 });
 
 test("close follows other controls only on Windows in both views", () => {
@@ -141,7 +146,7 @@ test("do not promote a streaming claim when the terminal outcome is unverified",
   assert.equal(task.phase, "结果未核实");
   assert.doesNotMatch(task.reply, /已经成功/);
 });
-test("release omits spoken instructions, foreground application and developer data", () => {
+test("release omits submitted instructions, foreground application and developer data", () => {
   const { PanelTask } = panel(false);
   const task = new PanelTask("1", { kind: "voice", text: "dictation", frontApp: "app name" });
   task.receive({ type: "vision", app: "app name", state: "sent" });
@@ -152,7 +157,7 @@ test("release omits spoken instructions, foreground application and developer da
   assert.equal(task.rounds.length, 0);
   assert.equal(task.timings.length, 0);
   assert.equal(task.events.length, 0);
-  assert.equal(new PanelTask("2", { kind: "text", text: "typed" }).question, "typed");
+  assert.equal(new PanelTask("2", { kind: "text", text: "typed" }).question, "");
 });
 test("use label when available and preserve legacy model names", () => {
   const { configure, settings, modelName } = panel();
@@ -229,18 +234,17 @@ test("release returns to the idle input and can resume the same task without sho
     task.receive({ type: "speech", accepted: false });
     assert.equal(task.running, false);
     task.receive({ type: "resumed" });
-    assert.match(releaseTask(), /操作中/);
+    assert.equal(releaseTask(), "");
     task.receive({ type: "status", busy: true, step: true, text: "查看当前桌面应用" });
-    assert.match(releaseTask(), /查看当前桌面应用/);
-    assert.doesNotMatch(releaseTask(), /操作中|old result|已回复|复制回复/);
+    assert.equal(releaseTask(), "");
     assert.match(inputControls(), /data-act="stop"/);
     task.receive({ ...terminal, text: "new result" });
     assert.equal(releaseTask(), "");
   }
 });
 
-test("release preserves actionable task states without rendering a reply", () => {
-  const { PanelTask, releaseTask, setTask, ui } = panel(false);
+test("release keeps task warnings in More without rendering a reply above the editor", () => {
+  const { PanelTask, releaseTask, setTask, ui, popup } = panel(false);
   for (const outcome of ["stopped", "blocked", "partial", "unverified", "error"]) {
     const task = new PanelTask("1", { kind: "text" });
     setTask(task);
@@ -248,11 +252,14 @@ test("release preserves actionable task states without rendering a reply", () =>
     task.receive({ type: "done", outcome, text: "final reply" });
     for (const folded of [true, false]) {
       ui.folded = folded;
-      assert.ok(releaseTask().includes(task.phase));
-      assert.doesNotMatch(releaseTask(), /final reply|interim|查看回复|复制回复/);
+      assert.equal(releaseTask(), "");
     }
+    ui.menu = "commands";
+    assert.ok(popup().includes(task.phase));
+    assert.doesNotMatch(popup(), /final reply|interim|查看回复|复制回复/);
     task.dismissed = true;
-    assert.equal(releaseTask(), "");
+    assert.ok(!popup().includes(task.phase));
+    ui.menu = "";
   }
 });
 
@@ -262,19 +269,14 @@ test("release keeps the input and replaces only send with stop during execution"
     settings.configured = true;
     settings.current.mode = mode;
     editor.value = "你好";
-    const hint = inputHint();
     assert.match(inputControls(), /data-act="submit"/);
     const task = new PanelTask("1", { kind: "text", text: editor.value });
     setTask(task);
     editor.value = "";
-    assert.equal(inputHint(), hint);
     for (const folded of [false, true]) {
       ui.folded = folded;
-      if (folded) assert.equal(releaseTask(), "");
-      else {
-        assert.match(releaseTask(), /你好/);
-        assert.match(releaseTask(), /操作中/);
-      }
+      assert.equal(inputHint(), "");
+      assert.equal(releaseTask(), "");
       assert.match(inputControls(), /data-act="stop"/);
       if (!folded) assert.match(inputControls(), /停止/);
       editor.value = "下一条草稿";
@@ -303,7 +305,7 @@ test("release changes the mic in place while listening, speaking, running and aw
     for (const speaking of [false, true]) {
       voiceState.speaking = speaking;
       assert.equal(releaseTask(), "");
-      assert.match(inputHint(), speaking ? /正在听写|正在发送语音/ : /正在听/);
+      assert.equal(inputHint(), "");
       assert.match(inputControls(), /data-act="mic"/);
       assert.match(inputControls(), /class="wave"/);
       assert.match(inputControls(), /M9 5a3 3 0 1 1 6 0v6/);
@@ -318,11 +320,8 @@ test("release changes the mic in place while listening, speaking, running and aw
     voiceState.transcript = "";
     for (const folded of [false, true]) {
       ui.folded = folded;
-      if (folded) assert.equal(releaseTask(), "");
-      else {
-        assert.doesNotMatch(releaseTask(), /新建一个文件夹|transcript/);
-        assert.match(releaseTask(), /操作中/);
-      }
+      assert.equal(inputHint(), "");
+      assert.equal(releaseTask(), "");
       assert.match(inputControls(), /class="wave"/);
       assert.match(inputControls(), /data-act="stop"/);
       assert.equal(inputControls().match(/<button/g).length, 2);
@@ -338,6 +337,7 @@ test("release changes the mic in place while listening, speaking, running and aw
     voiceState.active = false;
     voiceState.remaining = 0;
     assert.equal(inputControls(), mic);
+    assert.equal(inputHint(), hint);
   }
 });
 
@@ -405,38 +405,81 @@ test("warmup is visible before speech submission without adding a business round
   assert.match(html, /data-model-time>100ms/);
 });
 
-test("release shows typed instructions and the current step without spoken supplements", () => {
-  const { PanelTask, releaseTask, setTask } = panel(false);
-  const task = new PanelTask("1", { kind: "text", text: "在 VS Code 里新建文件" });
-  setTask(task);
-  assert.match(releaseTask(), /在 VS Code 里新建文件/);
-  assert.match(releaseTask(), /操作中/);
-  task.receive({ type: "status", busy: true, step: true, text: "查看当前桌面应用" });
-  task.receive({ type: "status", busy: true, step: true, text: "正在核对操作结果…" });
-  task.receive({ type: "status", busy: true, text: "文件已经保存到桌面，接下来核对窗口标题" });
-  assert.equal(task.question, "在 VS Code 里新建文件");
-  assert.match(releaseTask(), /在 VS Code 里新建文件/);
-  assert.match(releaseTask(), /正在核对操作结果/);
-  assert.doesNotMatch(releaseTask(), /查看当前桌面应用|文件已经保存到桌面|操作中/);
-  task.receive({ type: "resumed", text: "保存到桌面" });
-  assert.equal(task.question, "在 VS Code 里新建文件");
-  task.receive({ type: "speech", accepted: true, text: "已收到补充，正在继续处理。" });
-  assert.equal(task.question, "在 VS Code 里新建文件");
-  assert.doesNotMatch(releaseTask(), /保存到桌面/);
-  assert.match(releaseTask(), /正在核对操作结果/);
-  task.receive({ type: "status", busy: true, step: true, text: "打开 Visual Studio Code" });
-  assert.match(releaseTask(), /在 VS Code 里新建文件/);
-  assert.match(releaseTask(), /打开 Visual Studio Code/);
-  assert.doesNotMatch(releaseTask(), /正在核对操作结果|查看当前桌面应用/);
+test("the mic and stop button leave the release editor free of hints and progress on both platforms", () => {
+  for (const windows of [false, true]) {
+    const { PanelTask, releaseTask, inputHint, inputControls, voiceState, setTask, ui } = panel(false, true, windows);
+    assert.equal(inputHint(), "输入任务…");
+    voiceState.active = true;
+    const task = new PanelTask("1", { kind: "voice" });
+    setTask(task);
+    task.receive({ type: "status", busy: true, step: true, text: "正在处理…" });
+    for (const folded of [false, true]) {
+      ui.folded = folded;
+      assert.equal(inputHint(), "");
+      assert.equal(releaseTask(), "");
+      assert.match(inputControls(), /class="wave"/);
+      assert.match(inputControls(), /data-act="stop"/);
+    }
+    voiceState.active = false;
+    assert.equal(inputHint(), "");
+  }
 });
 
-test("first-run model download is shown as progress instead of listening", () => {
-  const { inputHint, inputControls, voiceState, audioStatus, issueView } = panel(false, true);
+test("release puts device and configuration errors in More alongside permission settings", () => {
+  for (const windows of [false, true]) {
+    const { settings, ui, popup, releaseTask } = panel(false, true, windows);
+    settings.permissions = { accessibility: false };
+    settings.configError = "未配置模型";
+    settings.notice = "设备异常 <样本>";
+    assert.equal(releaseTask(), "");
+    assert.equal(popup(), "");
+    ui.menu = "commands";
+    assert.match(popup(), /设备异常 &lt;样本&gt;/);
+    assert.match(popup(), /需授权/);
+    settings.notice = "";
+    assert.match(popup(), /未配置模型/);
+    ui.menu = "perms";
+    assert.match(popup(), /未授权/);
+  }
+});
+
+test("release explains unavailable session actions in the menu only while blocked", () => {
+  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true);
+  ui.menu = "commands";
+  const task = new PanelTask("1", { kind: "voice" });
+  setTask(task);
+  voiceState.active = true;
+  assert.match(popup(), /data-act="new"[^>]*disabled[^]*请先停止并关麦/);
+  task.receive({ type: "done", outcome: "completed" });
+  assert.match(popup(), /请先关麦/);
+  voiceState.active = false;
+  assert.doesNotMatch(popup(), /请先|disabled/);
+});
+
+test("developer still shows progress, dictation hints and errors", () => {
+  const { PanelTask, developerTask, setTask, settings, voiceState, inputHint, issueView } = panel(true, true);
+  voiceState.active = true;
+  assert.match(inputHint(), /正在听/);
+  const task = new PanelTask("1", { kind: "text", text: "新建文件" });
+  setTask(task);
+  task.receive({ type: "status", busy: true, step: true, text: "正在核对操作结果…" });
+  assert.match(developerTask(), /新建文件/);
+  assert.match(developerTask(), /正在核对操作结果/);
+  settings.notice = "设备异常";
+  assert.match(issueView(), /设备异常/);
+});
+
+test("first-run download uses the release mic spinner and keeps details in More", () => {
+  const { inputHint, inputControls, voiceState, popup, ui } = panel(false, true);
+  voiceState.downloading = true;
+  assert.equal(inputHint(), "");
+  assert.match(inputControls(), /正在下载 SenseVoice Small/);
+  voiceState.downloading = false;
   voiceState.preparing = true;
   voiceState.preparationText = "正在下载听写模型 42%";
-  assert.equal(inputHint(), "正在下载听写模型 42%");
-  assert.equal(audioStatus(), "正在下载听写模型 42%");
-  assert.match(issueView(), /正在下载听写模型 42%/);
+  assert.equal(inputHint(), "");
+  ui.menu = "commands";
+  assert.match(popup(), /正在下载听写模型 42%/);
   assert.doesNotMatch(inputControls(), /class="wave"/);
   assert.match(inputControls(), /data-act="mic"/);
 });
@@ -450,7 +493,7 @@ test("developer captions replace corrected clauses and keep other phrases", () =
   assert.equal(task.question, "查小黄。\n看明天");
 });
 
-test("release hides voice drafts and follow-ups while keeping typed instructions and clarification", () => {
+test("release keeps drafts and clarification without repeating submitted instructions", () => {
   for (const windows of [false, true]) {
     const { PanelTask, releaseTask, editor, voiceState, setTask } = panel(false, true, windows);
     editor.value = "留着手写草稿";
@@ -460,8 +503,7 @@ test("release hides voice drafts and follow-ups while keeping typed instructions
     const task = new PanelTask("1", { kind: "text", text: "文字指令" });
     setTask(task);
     task.receive({ type: "resumed", capture: "m", utterance: "1", text: "语音补充" });
-    assert.match(releaseTask(), /文字指令/);
-    assert.doesNotMatch(releaseTask(), /未提交的听写|语音补充|transcript/);
+    assert.equal(releaseTask(), "");
     task.receive({ type: "done", outcome: "needs_input", text: "选哪个文件？" });
     assert.match(releaseTask(), /选哪个文件？/);
     assert.equal(editor.value, "留着手写草稿");

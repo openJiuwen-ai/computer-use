@@ -185,8 +185,10 @@ class PanelTask {
     readonly id: string,
     message: PanelEvent,
   ) {
-    if (dev || message.kind === "text") this.addInstruction(message);
-    if (dev) this.source = asText(message.frontApp);
+    if (dev) {
+      this.addInstruction(message);
+      this.source = asText(message.frontApp);
+    }
     this.record(message);
   }
   get question() {
@@ -340,7 +342,7 @@ class PanelTask {
       }
     }
     if (dev && type === "text") this.partial += asText(message.text);
-    if (type === "status" && message.busy && (dev || message.step === true)) {
+    if (dev && type === "status" && message.busy) {
       const step = asText(message.text);
       if (step) this.progress = step;
     }

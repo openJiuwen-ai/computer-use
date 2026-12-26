@@ -76,7 +76,7 @@ function fitWindow() {
   let height = Math.round(rootPanel.getBoundingClientRect().height);
   const pop = document.querySelector<HTMLElement>(".pop");
   if (pop) {
-    if (running()) pop.style.top = height + "px";
+    if (!dev || running()) pop.style.top = height + "px";
     height = Math.max(height, pop.offsetTop + pop.offsetHeight + 9);
   }
   const size = width + "x" + height;
@@ -88,7 +88,7 @@ function render() {
   headerBar.hidden = ui.folded;
   update(headerBar, heading);
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), ui.folded ? "" : issueView());
+  update(element("issue"), dev && !ui.folded ? issueView() : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
   update(element("miniClose"), mini ? closeButton : "");
@@ -97,7 +97,7 @@ function render() {
     element("task"),
     dev ? (ui.folded ? `<div class="row strip">${developerStrip()}</div>` : developerTask()) : releaseTask(),
   );
-  const hideInput = mini && !running() && (!!visibleTask() || !!permissionSummary().missing.length);
+  const hideInput = mini && visibleTask()?.outcome === "needs_input";
   element("editor").hidden = dev ? ui.folded : hideInput;
   element("editor").className = dev ? "compose" : "field";
   editor.placeholder = inputHint();
@@ -116,8 +116,9 @@ function checkPermissions(guide = false) {
 }
 function selectModel(model?: ModelChoice) {
   if (settings.switching) return;
-  if (running() || voiceState.active || voiceState.preparing) {
-    tell(voiceEnabled() ? "请先结束任务并关麦" : "请先结束任务");
+  const restriction = sessionRestriction();
+  if (restriction) {
+    if (dev) tell(restriction);
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -226,7 +227,7 @@ function acknowledge(message: PanelEvent) {
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
     settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
-    tell("已开启新会话");
+    if (dev) tell("已开启新会话");
   }
 }
 let countdown = 0;
@@ -325,6 +326,8 @@ editor.addEventListener("input", () => {
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;
+// A clarification can grow downward without moving the editor or its microphone.
+if (!dev) element("editor").after(element("task"));
 if (bridge.windows) {
   document.documentElement.classList.add("windows");
   element("content").append(element("miniClose"));
