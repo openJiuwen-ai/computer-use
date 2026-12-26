@@ -32,7 +32,7 @@ test("ordinary stop followed by a new phrase before acknowledgement starts a fre
   bridge.host({ type: "status", id: "2", busy: false });
   assert.equal(host.at(-1).type, "text");
   assert.equal(view.filter((m) => m.type === "started").at(-1).id, "3");
-  assert.ok(!JSON.stringify(view).includes("next"));
+  assert.equal(view.filter((m) => m.type === "started").at(-1).text, "next");
 });
 test("ordinary speech accepted across task completion is still stoppable", async () => {
   const { bridge, host, cmd, audio } = setup();
@@ -94,6 +94,32 @@ test("a multi-frame tool result reaches the developer view only once", () => {
     view.filter((m) => m.type === "trace"),
     [{ ...frame, text: "大回执" }],
   );
+});
+
+test("an unavailable voice helper turns the microphone off", async () => {
+  const { bridge, view } = setup();
+  await bridge.native({ type: "unavailable" });
+  assert.equal(view.at(-1).active, false);
+  assert.equal(view.at(-1).error, "本机语音组件不可用。");
+});
+
+test("ordinary dictation text is visible on the release panel", async () => {
+  const { audio, view } = setup();
+  await audio("activity");
+  assert.equal(view.at(-1).speaking, true);
+  await audio("transcript", { text: "新建一个文件夹", final: true });
+  assert.equal(view.find((m) => m.type === "started").text, "新建一个文件夹");
+  assert.equal(view.at(-1).type, "voice");
+  assert.equal(view.at(-1).active, true);
+});
+
+test("model download progress is shown before the microphone is ready", async () => {
+  const { audio, view } = setup();
+  await audio("prepare", { text: "正在下载听写模型 42%" });
+  assert.equal(view.at(-1).active, true);
+  assert.equal(view.at(-1).preparing, "正在下载听写模型 42%");
+  await audio("ready");
+  assert.equal(view.at(-1).preparing, "");
 });
 
 test("an old capture cannot deliver audio or close a later follow-up", async () => {

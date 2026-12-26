@@ -12,7 +12,7 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, timingShares, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, developerStrip, timingShares, audioStatus, issueView, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -124,13 +124,13 @@ test("do not promote a streaming claim when the terminal outcome is unverified",
   assert.equal(task.phase, "结果未核实");
   assert.doesNotMatch(task.reply, /已经成功/);
 });
-test("release drops dictation, foreground application and developer data", () => {
+test("release keeps the spoken task and drops foreground application and developer data", () => {
   const { PanelTask } = panel(false);
   const task = new PanelTask("1", { kind: "voice", text: "dictation", frontApp: "app name" });
   task.receive({ type: "vision", app: "app name", state: "sent" });
   task.receive({ type: "trace", kind: "model_start", round: 1, atMs: 1 });
   task.receive({ type: "trace", kind: "output", text: "debug answer", round: 1 });
-  assert.equal(task.question, "");
+  assert.equal(task.question, "dictation");
   assert.equal(task.source, "");
   assert.equal(task.rounds.length, 0);
   assert.equal(task.timings.length, 0);
@@ -212,7 +212,10 @@ test("release returns to the idle input and can resume the same task without sho
     task.receive({ type: "speech", accepted: false });
     assert.equal(task.running, false);
     task.receive({ type: "resumed" });
-    assert.equal(releaseTask(), "");
+    assert.match(releaseTask(), /操作中/);
+    task.receive({ type: "status", busy: true, step: true, text: "查看当前桌面应用" });
+    assert.match(releaseTask(), /查看当前桌面应用/);
+    assert.doesNotMatch(releaseTask(), /操作中|old result|已回复|复制回复/);
     assert.match(inputControls(), /data-act="stop"/);
     task.receive({ ...terminal, text: "new result" });
     assert.equal(releaseTask(), "");
@@ -250,8 +253,13 @@ test("release keeps the input and replaces only send with stop during execution"
     assert.equal(inputHint(), hint);
     for (const folded of [false, true]) {
       ui.folded = folded;
-      assert.equal(releaseTask(), "");
+      if (folded) assert.equal(releaseTask(), "");
+      else {
+        assert.match(releaseTask(), /你好/);
+        assert.match(releaseTask(), /操作中/);
+      }
       assert.match(inputControls(), /data-act="stop"/);
+      if (!folded) assert.match(inputControls(), /停止/);
       editor.value = "下一条草稿";
       assert.doesNotMatch(inputControls(), /data-act="submit"|data-act="edit"/);
       assert.equal(deferText(), true);
@@ -278,23 +286,33 @@ test("release changes the mic in place while listening, speaking, running and aw
     for (const speaking of [false, true]) {
       voiceState.speaking = speaking;
       assert.equal(releaseTask(), "");
-      assert.equal(inputHint(), hint);
-      assert.match(inputControls(), /data-act="mic".*class="wave"/);
-      assert.doesNotMatch(inputControls(), /data-act="finish_voice"|正在听|请说话/);
+      assert.match(inputHint(), speaking ? /正在听写|正在发送语音/ : /正在听/);
+      assert.match(inputControls(), /data-act="mic"/);
+      assert.match(inputControls(), /class="wave"/);
+      assert.match(inputControls(), /M9 5a3 3 0 1 1 6 0v6/);
+      assert.doesNotMatch(inputControls(), /data-act="finish_voice"/);
       assert.equal(inputControls().match(/<button/g).length, 1);
     }
     editor.value = "保留草稿";
-    const task = new PanelTask("voice", { kind: "voice" });
+    voiceState.transcript = "新建一个文件夹";
+    assert.match(releaseTask(), /新建一个文件夹/);
+    const task = new PanelTask("voice", { kind: "voice", text: "新建一个文件夹" });
     setTask(task);
+    voiceState.transcript = "";
     for (const folded of [false, true]) {
       ui.folded = folded;
-      assert.equal(releaseTask(), "");
+      if (folded) assert.equal(releaseTask(), "");
+      else {
+        assert.match(releaseTask(), /新建一个文件夹/);
+        assert.match(releaseTask(), /操作中/);
+      }
       assert.match(inputControls(), /class="wave"/);
       assert.match(inputControls(), /data-act="stop"/);
       assert.equal(inputControls().match(/<button/g).length, 2);
     }
     task.receive({ type: "result", outcome: "answered" });
     voiceState.speaking = false;
+    voiceState.transcript = "";
     voiceState.remaining = 5;
     assert.equal(releaseTask(), "");
     assert.match(inputControls(), /class="wave"/);
@@ -304,4 +322,40 @@ test("release changes the mic in place while listening, speaking, running and aw
     voiceState.remaining = 0;
     assert.equal(inputControls(), mic);
   }
+});
+
+test("release shows the task and only the current step while a task is running", () => {
+  const { PanelTask, releaseTask, setTask } = panel(false);
+  const task = new PanelTask("1", { kind: "voice", text: "在 VS Code 里新建文件" });
+  setTask(task);
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
+  assert.match(releaseTask(), /操作中/);
+  task.receive({ type: "status", busy: true, step: true, text: "查看当前桌面应用" });
+  task.receive({ type: "status", busy: true, step: true, text: "正在核对操作结果…" });
+  task.receive({ type: "status", busy: true, text: "文件已经保存到桌面，接下来核对窗口标题" });
+  assert.equal(task.question, "在 VS Code 里新建文件");
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
+  assert.match(releaseTask(), /正在核对操作结果/);
+  assert.doesNotMatch(releaseTask(), /查看当前桌面应用|文件已经保存到桌面|操作中/);
+  task.receive({ type: "resumed", text: "保存到桌面" });
+  assert.equal(task.question, "在 VS Code 里新建文件\n保存到桌面");
+  task.receive({ type: "speech", accepted: true, text: "已收到补充，正在继续处理。" });
+  assert.equal(task.question, "在 VS Code 里新建文件\n保存到桌面");
+  assert.match(releaseTask(), /保存到桌面/);
+  assert.match(releaseTask(), /正在核对操作结果/);
+  task.receive({ type: "status", busy: true, step: true, text: "打开 Visual Studio Code" });
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
+  assert.match(releaseTask(), /打开 Visual Studio Code/);
+  assert.doesNotMatch(releaseTask(), /正在核对操作结果|查看当前桌面应用/);
+});
+
+test("first-run model download is shown as progress instead of listening", () => {
+  const { inputHint, inputControls, voiceState, audioStatus, issueView } = panel(false, true);
+  voiceState.active = true;
+  voiceState.preparing = "正在下载听写模型 42%";
+  assert.equal(inputHint(), "正在下载听写模型 42%");
+  assert.equal(audioStatus(), "正在下载听写模型 42%");
+  assert.match(issueView(), /正在下载听写模型 42%/);
+  assert.doesNotMatch(inputControls(), /class="wave"/);
+  assert.match(inputControls(), /data-act="mic"/);
 });

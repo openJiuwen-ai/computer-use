@@ -150,8 +150,10 @@ async def _ordinary(settings, send, *, dev=False):
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
 
-        def publish(text, busy):
+        def publish(text, busy, step=False):
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
+            if step:
+                event["step"] = True
             if not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)
@@ -437,6 +439,11 @@ async def launch(args, settings):
     if args.text is not None:
         async with normal(lambda _: None, selected) as session:
             return await session.run(args.text.strip())
+    if getattr(args, "voice", False):
+        from computer_use_agent.voice.console import run
+
+        await run(serve, args, settings)
+        return None
     async with _panel_channel(realtime=realtime, **extra) as (reader, write):
         await serve(
             reader,
@@ -512,19 +519,27 @@ def main(argv=None):
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
+    parser.add_argument("--voice", action="store_true", help="用控制台进入语音模式，不打开悬浮窗")
     args = parser.parse_args(argv)
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
+    if args.voice and args.text is not None:
+        parser.error("语音模式和 --text 不能同时使用")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
         args.catalog = _select_model(args)
-        if args.realtime and not args.catalog:
+        if args.realtime and not args.catalog and not args.voice:
             return _realtime_panel(args.realtime_config, **({"dev": True} if args.dev else {}))
         settings = None if args.catalog else settings_for(args)
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
-        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        # The optional voice console is itself the terminal, so its prompts must stay visible.
+        voice_console = args.text is None and args.voice
+        if voice_console:
             result = asyncio.run(launch(args, settings))
+        else:
+            with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                result = asyncio.run(launch(args, settings))
         if result:
             report(result)
     except DesktopBuildError as exc:

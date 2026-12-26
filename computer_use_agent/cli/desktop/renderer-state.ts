@@ -61,7 +61,7 @@ const settings = {
   configError: "",
   notice: "",
 };
-const voiceState = { active: false, speaking: false, recordingFirst: false, transcript: "", remaining: 0 };
+const voiceState = { active: false, speaking: false, recordingFirst: false, transcript: "", remaining: 0, preparing: "" };
 const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "" };
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
@@ -149,7 +149,7 @@ class PanelTask {
     readonly id: string,
     message: PanelEvent,
   ) {
-    if (message.kind === "text" || dev) this.question = asText(message.text);
+    if (message.kind === "text" || message.kind === "voice" || dev) this.question = asText(message.text);
     if (dev) this.source = asText(message.frontApp);
     this.record(message);
   }
@@ -255,6 +255,11 @@ class PanelTask {
       this.end = undefined;
       this.dismissed = false;
       this.outcome = this.reply = "";
+      // Busy status is the current step. The host speech receipt is not the spoken supplement.
+      if (type === "resumed") {
+        const spoken = asText(message.text);
+        if (spoken) this.question = [this.question, spoken].filter(Boolean).join("\n");
+      }
     }
     this.record(message);
     if (type === "trace") {
@@ -274,7 +279,10 @@ class PanelTask {
       }
     }
     if (dev && type === "text") this.partial += asText(message.text);
-    if (dev && type === "status" && message.busy) this.progress = asText(message.text);
+    if (type === "status" && message.busy && (dev || message.step === true)) {
+      const step = asText(message.text);
+      if (step) this.progress = step;
+    }
     if (type === "speech" && message.accepted === false) settings.notice = asText(message.text);
     if (
       type === "result" ||

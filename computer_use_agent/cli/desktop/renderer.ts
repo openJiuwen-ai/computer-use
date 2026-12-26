@@ -61,7 +61,7 @@ function tick() {
   }
 }
 function fitWindow() {
-  const width = dev ? 424 : ui.folded ? 246 : 300;
+  const width = dev ? 424 : ui.folded ? 246 : bridge.windows ? 380 : 300;
   rootPanel.style.width = width + "px";
   if (!element("editor").hidden) {
     editor.style.height = "21px";
@@ -230,6 +230,7 @@ function voiceUpdate(event: PanelEvent) {
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
+  voiceState.preparing = voiceState.active ? asText(event.preparing) : "";
   window.clearInterval(countdown);
   if (dev && voiceState.remaining > 1) {
     // Countdown is presentation only. The host alone closes the microphone.
@@ -239,12 +240,10 @@ function voiceUpdate(event: PanelEvent) {
       render();
     }, 1000);
   }
-  // Release never stores dictation in the editor, its draft cache or the render tree.
-  if (dev) {
-    const text = asText(event.text);
-    voiceState.transcript = voiceState.active ? text : "";
-    if (!voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
-  }
+  // Keep dictation out of the editor draft. The caption and task line show what was heard.
+  const text = asText(event.text);
+  voiceState.transcript = voiceState.active ? text : "";
+  if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
   settings.notice = asText(event.error);
 }
 function receive(message: PanelEvent) {
