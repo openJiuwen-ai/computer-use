@@ -2,13 +2,57 @@
 """Exercise Windows local dictation without network, microphones or model downloads."""
 
 import hashlib
+import importlib.util
+import json
+import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from computer_use_agent.cli import desktop_build
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows stdin and native module initialization")
+def test_worker_reports_ready_while_command_pipe_stays_open():
+    """Do not close stdin to unblock loading NumPy. The live panel keeps it open for the entire capture."""
+    if not all(importlib.util.find_spec(name) for name in ("numpy", "webrtcvad")):
+        pytest.skip("requires the Windows live extra")
+    script = """
+from types import SimpleNamespace
+from computer_use_agent.cli import windows_voice as voice
+
+def microphone(callback):
+    timing = SimpleNamespace(currentTime=0, inputBufferAdcTime=0)
+    callback(bytes(640), 320, timing, SimpleNamespace(input_overflow=False))
+    return SimpleNamespace(samplerate=16000, channels=1, close=lambda: None)
+
+voice.load_recognizer = lambda: SimpleNamespace(create_stream=object)
+voice.open_microphone = microphone
+voice.main()
+"""
+    with (
+        ThreadPoolExecutor(max_workers=1) as reader,
+        subprocess.Popen(
+            [sys.executable, "-u", "-X", "utf8", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as process,
+    ):
+        try:
+            process.stdin.write(b'{"action":"listen","capture":"test"}\n')
+            process.stdin.flush()
+            line = reader.submit(process.stdout.readline).result(timeout=8)
+            assert json.loads(line) == {"type": "ready", "capture": "test"}
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        assert process.returncode == 0
 
 
 def test_windows_voice_uses_the_installed_interpreter(monkeypatch):

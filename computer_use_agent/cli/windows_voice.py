@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from collections import deque
+from importlib import import_module
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
@@ -330,6 +331,17 @@ def main():
             worker.requested = ""
             worker.stopped.set()
 
+    # On Windows, loading NumPy's native core can block until a concurrent stdin read returns.
+    # Initialize it before the long-lived control pipe and before any microphone callbacks.
+    try:
+        import_module("numpy")
+    except (ImportError, OSError):
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if msg.get("action") == "listen":
+                send({"type": "failure", "capture": msg["capture"], "error": _COMPONENT_ERROR})
+                return
+        return
     Thread(target=commands, daemon=True).start()
     worker.run()
 
