@@ -100,7 +100,13 @@ class ModelCatalog:
         return {
             "modelId": selected,
             "models": [
-                {"id": key, "label": entry.get("label", entry["model"]), "mode": self.mode(key)}
+                {
+                    "id": key,
+                    "label": entry.get("label", entry["model"]),
+                    "mode": self.mode(key),
+                    "model": entry["model"],
+                    "protocol": entry.get("protocol", "chat_completions"),
+                }
                 for key, entry in self.entries.items()
             ],
         }

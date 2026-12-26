@@ -28,12 +28,12 @@ def start(**fields):
     } | fields
 
 
-def test_panel_scope_cannot_widen_a_pinned_or_observation_request():
+def test_panel_always_follows_actual_foreground_not_stale_selection():
     options = realtime_ui.options
     assert options(start()).auto_window
-    assert not options(start(execute=False)).auto_window
-    assert not options(start(app="Calendar", window="Schedule")).auto_window
-    assert not options(start(autoWindow="true")).auto_window
+    assert options(start(execute=False)).auto_window
+    assert options(start(app="Calendar", window="Schedule")).auto_window
+    assert options(start(autoWindow="true")).auto_window
     assert not options(start()).allow_global_input
 
 

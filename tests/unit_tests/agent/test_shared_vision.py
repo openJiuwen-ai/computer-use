@@ -13,49 +13,45 @@ from computer_use_agent.cli import realtime_ui
 from computer_use_agent.live.vision import Frame, FrameSampler
 
 
-def test_panel_retains_the_selected_instance_before_a_same_title_replacement(monkeypatch):
+def test_automatic_follow_retains_the_foreground_identity_before_a_same_title_replacement(monkeypatch):
+    import pytest
+
+    from computer_use_agent.live.vision import WindowSource
+
     computer = MagicMock()
-    monkeypatch.setattr("computer_use.Computer", computer)
-    catalogue = computer.return_value.__enter__.return_value.list_windows
-    window = FrozenRecord({"title": "Draft", "app_id": 0, "window_ref": 1})
-    retain_window_identity(window, {"pid": 73, "windowId": 8})
-    catalogue.return_value = SimpleNamespace(windows=(window,), stop_reasons=())
+    replacement = FrozenRecord({"title": "Draft", "app_id": 0, "window_ref": 2})
+    retain_window_identity(replacement, {"pid": 73, "windowId": 9})
+    computer.list_windows.return_value = SimpleNamespace(windows=(replacement,), stop_reasons=())
     args = []
 
     async def run_turn(options, *_args, **_kwargs):
-        args.append(options.selected_identity)
+        key = options.front_pid, options.front_window
+        args.append(key)
+        source = WindowSource(computer, options.front_app, options.front_title, foreground=True, native_identity=key)
+        with pytest.raises(RuntimeError, match="replaced"):
+            await source.pin()
 
     monkeypatch.setattr(realtime_ui.realtime, "run_turn", run_turn)
 
     async def run():
         events = []
         bridge = realtime_ui.Stream(events.append)
-        await bridge.receive({"action": "list", "app": "Editor"})
-        assert events[-1]["items"] == ["Draft"]
-        key = events[-1]["windowKeys"]["Draft"]
-        # The picker is reopened and dismissed. The previous selection must survive
-        # even if a replacement with the same title now appears in the list.
-        replacement = FrozenRecord({"title": "Draft", "app_id": 0, "window_ref": 2})
-        retain_window_identity(replacement, {"pid": 73, "windowId": 9})
-        catalogue.return_value = SimpleNamespace(windows=(replacement,), stop_reasons=())
-        await bridge.receive({"action": "list", "app": "Editor", "windowKey": key})
-        assert events[-1]["windowKeys"]["Draft"] != key
         await bridge.receive(
             {
                 "action": "start",
                 "id": "task",
                 "kind": "text",
                 "text": "go",
-                "app": "Editor",
-                "window": "Draft",
+                "frontApp": "Editor",
+                "frontTitle": "Draft",
                 "frontPid": 73,
-                "windowKey": key,
-                "frontWindow": 9,
+                "frontWindow": 8,
             }
         )
         await bridge.job
         assert args == [(73, 8)]
-        assert catalogue.call_count == 2
+        assert events[-1]["type"] == "done"
+        assert computer.list_windows.call_count == 2
 
     asyncio.run(run())
 

@@ -61,7 +61,7 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
         assert peer.request.headers["Authorization"] == "Bearer test-key"
         await emit("session.created")
         config = (await receive("session.update"))["session"]
-        assert {tool["name"] for tool in config["tools"]} == {"computer_use", "computer_use_reset", "finish_task"}
+        assert {tool["name"] for tool in config["tools"]} == {"computer_use", "computer_use_reset", "inspect_region", "finish_task"}
         await emit("session.updated")
         message = (await receive("conversation.item.create"))["item"]
         assert message["content"] == [{"type": "input_text", "text": "calculate"}]
@@ -114,7 +114,7 @@ def test_openai_panel_streams_executes_and_accepts_spoken_followup(tmp_path, mon
                 if event["type"] in {"done", "error", "cancelled"}:
                     reader.feed_eof()
 
-            send("start", kind="text", text="calculate", execute=True, continuous=True)
+            send("start", kind="text", text="calculate", execute=True, listening=True)
             await asyncio.wait_for(live.serve(reader, receive, realtime_config=profile), 30)
 
     asyncio.run(run())

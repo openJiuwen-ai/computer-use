@@ -21,3 +21,6 @@ recursive-include interface_adapter/mcp/preview *.js package.json
 include computer_use_agent/cli/config.example.yaml
 recursive-include computer_use_agent/cli/panel *.swift
 include computer_use_agent/cli/panel/JiuwenCUA.png
+
+include computer_use_agent/cli/desktop/*.ts computer_use_agent/cli/desktop/*.css
+include computer_use_agent/cli/desktop/*.html computer_use_agent/cli/desktop/*.json

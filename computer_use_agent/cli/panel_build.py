@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Build the macOS realtime panel on demand, independently of the desktop driver."""
+"""Build the macOS microphone and foreground adapter on demand, independently of the desktop driver."""
 
 import errno
 import hashlib
@@ -20,7 +20,7 @@ _EXECUTABLE = Path("Contents/MacOS/JiuwenCUA")
 _INFO = plistlib.dumps(
     {
         "CFBundleIdentifier": _BUNDLE_ID,
-        "CFBundleName": "Jiuwen CUA",
+        "CFBundleName": "openJiuwen CUA",
         "CFBundleExecutable": _EXECUTABLE.name,
         "CFBundleIconFile": "JiuwenCUA.icns",
         "CFBundlePackageType": "APPL",
@@ -29,7 +29,7 @@ _INFO = plistlib.dumps(
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,
         "NSMicrophoneUsageDescription": "普通模式使用麦克风在本机听写。实时模式录音时将原始语音发送给模型。",
-        "NSSpeechRecognitionUsageDescription": "在本机将普通话语音转成可编辑的指令，转写过程不会上传音频。",
+        "NSSpeechRecognitionUsageDescription": "在本机将普通话语音转成指令，转写过程不会上传音频。",
     }
 )
 
@@ -50,7 +50,7 @@ def _build(bundle: Path, flags: list[str], sources: dict[str, bytes], logo: byte
     binary = bundle / _EXECUTABLE
     binary.parent.mkdir(parents=True)
     (bundle / "Contents/Info.plist").write_bytes(_INFO)
-    # Preserve the original logo for SwiftUI. Finder uses the multi-resolution icon.
+    # Retain the icon and bundle identity for macOS permission settings.
     resources = bundle / "Contents/Resources"
     resources.mkdir()
     png = resources / "JiuwenCUA.png"
@@ -82,7 +82,7 @@ def panel_executable() -> Path:
     for name, data in sources.items():
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
     cache = Path.home() / "Library/Caches" / _BUNDLE_ID / digest.hexdigest()
-    bundle = cache / "Jiuwen CUA.app"
+    bundle = cache / "openJiuwen CUA.app"
     binary = bundle / _EXECUTABLE
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary
