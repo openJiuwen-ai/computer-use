@@ -18,7 +18,7 @@ async def speak(panel, key, *, pcm=b"ab", actions=("speech_start", "speech_audio
 
 
 def start(**values):
-    return {"action": "start", "id": "task", "kind": "text", "text": "观察", "continuous": True, **values}
+    return {"action": "start", "id": "task", "kind": "text", "text": "观察", "listening": True, **values}
 
 
 def run(scenario):
@@ -51,12 +51,12 @@ def test_stop_phrase_only_appends_without_a_classification_request(monkeypatch):
         assert events[-1]["accepted"] and events[-1]["utterance"] == "x"
         while not speech_chunks(peer):
             await asyncio.sleep(0)
-        assert not peer.outgoing[0]["session"].get("tools")
+        assert peer.outgoing[0]["session"].get("tools")
         assert peer.requests.empty() and panel.busy and not peer.closed
         await end(panel)
         peer.complete()
         await peer.requests.get()
-        peer.complete()
+        peer.complete(("finish_task", "last", {"status": "answered", "message": "ok"}))
         await panel.job
         assert speech_chunks(peer) == [marker] and events[-1]["type"] == "done"
         assert peer.connect.await_count == 1 and panel.metrics.responses == 2
@@ -159,13 +159,13 @@ def test_follow_up_reuses_completed_turn_only_when_requested(monkeypatch, phase)
     run(scenario)
 
 
-def test_observe_appends_in_order_and_ignores_stale_or_incomplete_phrases(monkeypatch):
+def test_panel_appends_in_order_and_ignores_stale_or_incomplete_phrases(monkeypatch):
     peer = Peer(monkeypatch)
     events = []
 
     async def scenario():
         panel = realtime_ui.Stream(events.append)
-        await panel.receive(start(continuous=False))
+        await panel.receive(start(listening=False))
         await peer.requests.get()
         await speak(panel, "disabled")
         await panel.receive({"action": "monitor_on", "id": "task"})

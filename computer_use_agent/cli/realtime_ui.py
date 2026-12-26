@@ -1,12 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Launch the macOS panel. Only this process connects to the model or runs desktop tools."""
+"""Serve the Electron panel. Only this process connects to the model or runs desktop tools."""
 
 import asyncio
 import base64
-from collections import Counter
+import sys
 from contextlib import suppress
-from uuid import uuid4
 
 from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
 from ..realtime.diagnostics import ServiceError, transport_status
@@ -15,49 +14,7 @@ from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
 
 
-def catalogue(app, identities, keep=None):
-    from computer_use import Computer
-    from computer_use.session.results import display_read_results
-    from computer_use.session.window_catalogue import native_window_identity
-
-    # Bound the table to the new list and the user's previous selection.
-    # Browsing and dismissing another list must never retarget that selection.
-    previous = identities.get(keep) if isinstance(keep, str) else None
-    identities.clear()
-    if previous:
-        identities[keep] = previous
-
-    with display_read_results(lambda _: None), Computer(allow_global_input=False) as computer:
-        if not app:
-            apps = {a.display_name for a in computer.list_apps() if a.is_running and a.display_name}
-            return sorted(apps), {}
-        result = computer.list_windows(app_name=app)
-        if result.stop_reasons:
-            raise RuntimeError("Incomplete window catalogue")
-        counts = Counter(w.title for w in result.windows)
-        keys = {}
-        for window in result.windows:
-            title = window.title
-            if not title or not title.strip() or counts[title] != 1:
-                continue
-            identity = native_window_identity(window)
-            if identity:
-                key = uuid4().hex
-                keys[title] = key
-                identities[key] = app, title, identity
-        return list(keys), keys
-
-
-def selection(event, identities):
-    """Resolve only a choice issued to this panel, independent of later titles."""
-    key = event.get("windowKey")
-    target = identities.get(key) if isinstance(key, str) else None
-    if target and target[:2] == (event.get("app"), event.get("window")):
-        return target[2]
-    return None
-
-
-def options(request, *, profile=None):
+def options(request, *, profile=None, allow_global_input=False):
     argv = []
     kind = request["kind"]
     if kind == "text" and request["text"].strip():
@@ -66,28 +23,21 @@ def options(request, *, profile=None):
         argv.extend(["--audio", "-"])
     else:
         raise ValueError("Missing task")
-    app, window = request.get("app"), request.get("window")
-    if bool(app) != bool(window):
-        raise ValueError("Missing target")
-    if app:
-        argv.extend(["--app=" + app, "--window=" + window])
-    if request.get("execute") is True:
-        argv.extend(["--mode", "execute"])
-        if request.get("globalInput") is True:
-            argv.append("--allow-global-input")
+    argv.extend(["--mode", "execute"])
+    if allow_global_input:
+        argv.append("--allow-global-input")
     args = realtime.parse_args(argv, profile=profile)
     args.panel = True
-    args.auto_window = request.get("autoWindow") is True and not app and args.mode == "execute"
-    if args.auto_window:
-        args.front_app = request.get("frontApp") or ""
-        args.front_title = request.get("frontTitle") or ""
-        args.front_pid = request.get("frontPid")
-        args.front_window = request.get("frontWindow")
-        if "frontPid" in request or "frontWindow" in request:
-            for value in (args.front_pid, args.front_window):
-                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                    raise ValueError("Invalid foreground window identity")
-        args.front_failure = request.get("frontFailure") or ""
+    args.auto_window = True
+    args.front_app = request.get("frontApp") or ""
+    args.front_title = request.get("frontTitle") or ""
+    args.front_pid = request.get("frontPid")
+    args.front_window = request.get("frontWindow")
+    if "frontPid" in request or "frontWindow" in request:
+        for value in (args.front_pid, args.front_window):
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError("Invalid foreground window identity")
+    args.front_failure = request.get("frontFailure") or ""
     return args
 
 
@@ -166,7 +116,8 @@ class Stream:
         self.config_error = ""
         self.job = None
         self.token = None
-        self.identities = {}
+        self.dev = False
+        self.allow_global_input = False
         self._voice = None
         self.metrics = None
         self.speech = None
@@ -213,12 +164,18 @@ class Stream:
 
     async def _run(self, request, voice):
         try:
-            args = options(request, profile=self.profile)
+            args = options(request, profile=self.profile, allow_global_input=self.allow_global_input)
+            if sys.platform in {"win32", "linux"} and not args.front_app and not args.front_failure:
+                from .desktop_focus import foreground
+
+                active = await asyncio.to_thread(foreground)
+                if active:
+                    args.front_app, args.front_title = active
             args.speech = self.speech
-            if args.app:
-                args.selected_identity = selection(request, self.identities)
-                if not args.selected_identity:
-                    raise ValueError("Select the original window again")
+            if self.dev:
+                from .panel_trace import Trace
+
+                args.trace = Trace(lambda event: self.send(dict(event, id=self.token)))
             final = await realtime.run_turn(
                 args,
                 self.metrics,
@@ -232,7 +189,7 @@ class Stream:
             message = failure(error)
             if isinstance(error, TimeoutError) and voice is not None and voice.uploading:
                 message = "语音输入传输超时，录音已停止。请检查网络及服务。"
-            if self.metrics.diagnostic_id:
+            if self.dev and self.metrics.diagnostic_id:
                 message += f" 诊断号 {self.metrics.diagnostic_id}。"
             self._finish("error", text=message)
         else:
@@ -264,18 +221,10 @@ class Stream:
             self.speech = PendingSpeech(
                 self.metrics,
                 self._report,
-                monitoring=event.get("continuous") is True,
+                monitoring=event.get("listening") is True,
             )
             self._voice = _VoiceInput() if event["kind"] == "voice" else None
             self.job = asyncio.create_task(self._run(event, self._voice))
-        elif action == "list" and not self.busy:
-            app = event.get("app", "")
-            try:
-                items, keys = await asyncio.to_thread(catalogue, app, self.identities, event.get("windowKey"))
-            except Exception:  # noqa: BLE001 - avoid exposing local window names in errors
-                self.send({"type": "list", "app": app, "items": [], "text": "读取失败，请检查桌面驱动和辅助功能权限。"})
-            else:
-                self.send({"type": "list", "app": app, "items": items, "windowKeys": keys})
         elif self.busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()

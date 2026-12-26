@@ -1,0 +1,124 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+const { app } = require("electron"),
+  fs = require("node:fs"),
+  assert = require("node:assert/strict");
+const dev = process.argv.includes("--dev"),
+  result = process.argv[3];
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { dev };
+app.on("browser-window-created", (_, win) => {
+  win.webContents.once("did-finish-load", async () => {
+    const run = (str) => win.webContents.executeJavaScript(str);
+    const until = async (str) => {
+      for (let i = 0; i < 150; i++) {
+        if (await run(str)) return;
+        await wait(80);
+      }
+      throw Error("timeout " + str);
+    };
+    const submit = async (text) =>
+      run(
+        "editor.focus();editor.value=" +
+          JSON.stringify(text) +
+          ';editor.dispatchEvent(new Event("input"));document.querySelector("[data-act=submit]").click()',
+      );
+    try {
+      await until('settings.configured && settings.permissions.type==="permissions"');
+      await wait(300);
+      report.size = win.getSize();
+      report.focus = win.isFocused();
+      assert.equal(report.size[0], dev ? 424 : 300);
+      if (process.platform === "darwin") assert(!report.focus);
+      assert.equal(await run('!!document.querySelector("[data-act=mic]")'), process.platform === "darwin");
+      fs.writeFileSync(result + ".png", (await win.capturePage()).toPNG());
+      if (!dev && process.platform === "darwin") {
+        // Replay renderer events only. Do not start capture or request system permissions.
+        const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
+        const initial = await micBounds();
+        assert.deepEqual([initial.width, initial.height], [30, 30]);
+        assert.equal(await run('document.querySelector("[data-act=mic] svg").getBoundingClientRect().width'), 16);
+        const checkVoice = async (fields) => {
+          await run(`receive(${JSON.stringify({ type: "voice", active: true, text: "听写内容", ...fields })})`);
+          await wait(140);
+          assert.deepEqual(win.getSize(), report.size);
+          assert.deepEqual(await micBounds(), initial);
+          assert(await run('editor.offsetHeight > 0 && !!document.querySelector("#controls [data-act=mic] .wave")'));
+          assert.equal(await run('document.querySelector("#task").innerText'), "");
+        };
+        await checkVoice({});
+        fs.writeFileSync(result + "-listening.png", (await win.capturePage()).toPNG());
+        await checkVoice({ speaking: true });
+        assert.equal(await run("editor.value"), "");
+        await run('editor.value="草稿";editor.dispatchEvent(new Event("input"))');
+        const draftBounds = await micBounds();
+        await run('receive({type:"voice", active:true, remaining:5})');
+        assert.deepEqual(await micBounds(), draftBounds);
+        await run('receive({type:"voice", active:false})');
+        assert.equal(await run("editor.value"), "草稿");
+        assert.deepEqual(await micBounds(), draftBounds);
+        assert(await run('!!document.querySelector("[data-act=mic] svg")'));
+      }
+      await submit("计算 6 × 7");
+      await until('activeTask?.id==="1" && !activeTask.running');
+      if (dev) {
+        assert.equal(await run("activeTask.reply"), "四十二");
+      } else {
+        assert.equal(await run('document.querySelector("#task").innerText'), "");
+        assert(await run('!document.querySelector("#editor").hidden'));
+        await wait(180);
+        assert.deepEqual(win.getSize(), report.size);
+      }
+      report.rounds = await run("activeTask.rounds.length");
+      assert.equal(report.rounds, dev ? 2 : 0);
+      if (dev) {
+        await run('act("debug");act("earlier")');
+        await until('document.body.innerText.includes("print(42)")');
+        assert(await run('roundText(activeTask.selected).includes("42")'));
+        await wait(180);
+        fs.writeFileSync(result + "-call.png", (await win.capturePage()).toPNG());
+        await run('act("debug")');
+      }
+      const buttonBounds = (action) =>
+        run(`document.querySelector("[data-act=${action}]").getBoundingClientRect().toJSON()`);
+      if (!dev) await run('editor.value="你好";editor.dispatchEvent(new Event("input"))');
+      const sendBounds = dev ? null : await buttonBounds("submit");
+      await submit("你好");
+      await until('activeTask?.id==="2" && activeTask.running');
+      await wait(280);
+      if (!dev) {
+        assert.deepEqual(win.getSize(), report.size);
+        assert.equal(await run('document.querySelector("#task").innerText'), "");
+        assert(await run('editor.offsetHeight > 0 && !!editor.parentElement.querySelector("[data-act=stop]")'));
+        assert.deepEqual(await buttonBounds("stop"), sendBounds);
+        fs.writeFileSync(result + "-running.png", (await win.capturePage()).toPNG());
+        await run(
+          'editor.value="下一条草稿";editor.dispatchEvent(new Event("input"));' +
+            'editor.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))',
+        );
+        assert(await run('!document.querySelector("[data-act=submit]")'));
+      }
+      await run('document.querySelector(".head .title").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+      await until('ui.folded && activeTask.running && !!document.querySelector("[data-act=stop]")');
+      report.fold = win.getSize();
+      await run('document.querySelector("[data-act=stop]").click()');
+      await until('activeTask?.outcome==="stopped"');
+      if (!dev) {
+        await run('act("fold")');
+        assert.equal(await run("editor.value"), "下一条草稿");
+        assert(await run('!!document.querySelector("[data-act=submit]")'));
+        await run('act("fold")');
+      }
+      report.stop = true;
+      await run('act("fold");act("new")');
+      await until("!settings.switching && !activeTask");
+      report.newSession = true;
+    } catch (e) {
+      report.error = String(e);
+      report.text = await run("document.body.innerText.slice(0,300)");
+    } finally {
+      fs.writeFileSync(result, JSON.stringify(report));
+      win.close();
+    }
+  });
+});
+require(process.argv[2] + "/dist/main.js");

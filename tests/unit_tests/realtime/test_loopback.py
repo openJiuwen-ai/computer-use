@@ -89,11 +89,11 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
         await send("session.created")
         config = await receive("session.update")
         tools = {spec["function"]["name"] for spec in config["session"]["tools"]}
-        assert tools == {"computer_use", "computer_use_reset", "finish_task", "update_intent"}
+        assert tools == {"computer_use", "computer_use_reset", "inspect_region", "finish_task", "update_intent"}
         await send("session.updated")
         assert (await receive("input_audio_buffer.append"))["audio"] == pcm
         complete = (await receive("session.update"))["session"]
-        assert {spec["function"]["name"] for spec in complete["tools"]} == tools - {"update_intent"}
+        assert {spec["function"]["name"] for spec in complete["tools"]} == tools - {"update_intent", "inspect_region"}
         await send("session.updated")
         await receive("input_audio_buffer.commit")
         await send("input_audio_buffer.committed")
@@ -143,7 +143,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
                 if event["type"] in ("done", "error", "cancelled"):
                     reader.feed_eof()
 
-            send("start", kind="voice", execute=True, continuous=True)
+            send("start", kind="voice", execute=True, listening=True)
             await asyncio.wait_for(live.serve(reader, receive), 30)
             assert [e["text"] for e in events if e["type"] == "result"] == ["Which window?", "The calculation was 42."]
             assert completed == [{"success": True, "status": "needs_input"}, {"success": True, "status": "answered"}]
@@ -155,7 +155,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
     asyncio.run(run())
 
 
-def test_panel_followup_keeps_observation_session(monkeypatch):
+def test_panel_followup_keeps_execution_session(monkeypatch):
     from computer_use_agent.cli import realtime_ui
 
     connect = client.connect
@@ -177,7 +177,7 @@ def test_panel_followup_keeps_observation_session(monkeypatch):
         async def turn(*, first=False):
             audio = (await receive("input_audio_buffer.append"))["audio"]
             if first:
-                assert "tools" not in (await receive("session.update"))["session"]
+                assert "tools" in (await receive("session.update"))["session"]
                 await send("session.updated")
             await receive("input_audio_buffer.commit")
             await send("input_audio_buffer.committed")
@@ -188,13 +188,19 @@ def test_panel_followup_keeps_observation_session(monkeypatch):
         config = (await receive("session.update"))["session"]
         await send("session.updated")
         sessions.append(await turn(first=True))
-        assert "tools" not in config
+        assert "tools" in config
         speaking.set()
         await approved.wait()
         await send("response.done", response={"status": "completed", "output": []})
         assert await turn() == "Y2Q="
         await send("response.text.delta", delta="新的答复")
-        await send("response.done", response={"status": "completed", "output": []})
+        final = {
+            "type": "function_call",
+            "call_id": "ok",
+            "name": "finish_task",
+            "arguments": json.dumps({"status": "answered", "message": "新的答复"}),
+        }
+        await send("response.done", response={"status": "completed", "output": [final]})
         await peer.wait_closed()
 
     async def scenario():
@@ -213,7 +219,7 @@ def test_panel_followup_keeps_observation_session(monkeypatch):
                     approved.set()
 
             panel = realtime_ui.Stream(report)
-            await panel.receive({"action": "start", "id": "one", "kind": "voice", "continuous": True})
+            await panel.receive({"action": "start", "id": "one", "kind": "voice", "listening": True})
             await panel.receive({"action": "audio", "id": "one", "pcm": "YWI="})
             await panel.receive({"action": "finish", "id": "one"})
             await speaking.wait()

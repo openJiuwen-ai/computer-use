@@ -18,14 +18,16 @@ _UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
 class Session:
     """Keep one conversation and at most one running tool producer across updates."""
 
-    def __init__(self, agent, publish, *, report=None):
+    def __init__(self, agent, publish, *, report=None, trace=None):
         self.agent = agent
         self.publish = publish
         self.report = report
+        self.trace = trace
         self.conversation = uuid4().hex
         self.worker = self.current = self.pending = None
         self.signal = asyncio.Event()
         self.closed = False
+        self.unconfirmed = False
         self.revision = 0
         self.recovery = None
         self._updates = []
@@ -64,6 +66,9 @@ class Session:
     def submit(self, text):
         if self.closed:
             return
+        if self.trace:
+            self.trace.calls.clear()
+            self.trace.round = 0
         self.revision += 1
         self._goal = text or ""
         self._answer = ""
@@ -95,6 +100,7 @@ class Session:
     async def _consume(self):
         while (self.pending or self._updates) and not self.closed:
             revision, text = self._next()
+            self.unconfirmed = False
             result = _STOPPED
             if text is not None:
                 self.recovery = None
@@ -106,6 +112,7 @@ class Session:
                 except asyncio.CancelledError:
                     pass
                 except Exception:  # noqa: BLE001 - model and transport errors are private to the host
+                    self.unconfirmed = True
                     result = self.recovery or _UNCONFIRMED
                 finally:
                     self.current = None
@@ -126,6 +133,7 @@ class Session:
             interruption.reset(token)
 
     async def _stream(self, text, revision):
+        start_round = self.trace.round if self.trace else 0
         fragments = []
         answer = ""
         async with aclosing(self.agent.stream({"query": text, "conversation_id": self.conversation})) as chunks:
@@ -145,7 +153,12 @@ class Session:
                     self.publish("".join(fragments), True)
                 elif chunk.type == "answer":
                     answer = content
-        return answer or "".join(fragments) or self.recovery or _UNCONFIRMED
+        result = answer or "".join(fragments)
+        current_result = result and revision == self.revision
+        if self.trace and current_result and self.trace.round == start_round:
+            self.trace.response(start_round + 1, result, ())
+        self.unconfirmed = not result
+        return result or self.recovery or _UNCONFIRMED
 
     def event(self, kind, data):
         if self.closed or self.pending or not self.current:

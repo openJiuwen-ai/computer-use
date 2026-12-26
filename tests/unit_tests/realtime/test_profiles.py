@@ -122,7 +122,7 @@ def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings,
         assert events[-1]["type"] == "done"
 
     async def commands():
-        assert events[0]["restricted"] is True
+        assert events[0]["restricted"] is False
         yield frame(action="start", id="a", kind="text", text="previous")
         await done("a")
         first.close.assert_awaited_once()
@@ -132,12 +132,10 @@ def test_new_session_keeps_profile_and_waits_for_next_input_to_connect(settings,
         token = events[-1]["generation"]
         assert connect.await_count == 1
         yield frame(action="start", id="late", kind="text", text="stale")
-        yield frame(action="start", id="b", kind="text", text="next", generation=token, execute=True)
-        assert events[-1]["type"] == "error" and "仅允许" in events[-1]["text"]
         yield frame(action="start", id="c", kind="text", text="next", generation=token)
         await done("c")
 
-    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data)), restricted=True))
+    asyncio.run(live.serve(commands(), lambda data: events.append(json.loads(data))))
     assert connect.await_count == 2 and connect.await_args.args[0].endswith("?model=chosen-model")
     second.close.assert_awaited_once()
     wire = "".join(call.args[0] for call in second.send.await_args_list)
@@ -232,6 +230,7 @@ def test_realtime_panel_only_resolves_its_own_file(settings, monkeypatch):
             "canActEarly": False,
             "configured": True,
             "restricted": False,
+            "globalInput": False,
             "configError": "",
         }
     ]

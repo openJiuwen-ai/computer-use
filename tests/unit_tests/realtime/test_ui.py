@@ -4,7 +4,6 @@
 
 import asyncio
 import base64
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -22,7 +21,7 @@ def test_type_and_stream(monkeypatch):
 
     async def run(args, metrics, *, audio_chunks, on_text, on_status):
         assert audio_chunks is None and not args.allow_global_input
-        assert args.task == "观察窗口" and args.mode == "observe" and args.app is None
+        assert args.task == "观察窗口" and args.mode == "execute" and args.app is None
         on_status("ready")
         on_status("thinking")
         on_text("第")
@@ -47,7 +46,12 @@ def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
 
     async def run(args, metrics, *, audio_chunks, on_text, on_status):
         assert args.audio == "-" and args.task is None
-        assert (args.app, args.window, args.mode, args.allow_global_input) == ("Editor", "Report", "execute", True)
+        assert (args.front_app, args.front_title, args.mode, args.allow_global_input) == (
+            "Editor",
+            "Report",
+            "execute",
+            True,
+        )
         on_status("ready")
         assert [chunk async for chunk in audio_chunks] == [b"ab", b"cd"]
 
@@ -55,10 +59,8 @@ def test_live_mic_ignores_stale_frames_and_sends_once(monkeypatch):
 
     async def scenario():
         bridge = ui.Stream(events.append)
-        bridge.identities["key"] = ("Editor", "Report", (42, 8))
-        await bridge.receive(
-            start("voice", app="Editor", window="Report", windowKey="key", execute=True, globalInput=True)
-        )
+        bridge.allow_global_input = True
+        await bridge.receive(start("voice", frontApp="Editor", frontTitle="Report", frontPid=42, frontWindow=8))
         await asyncio.sleep(0)
         await bridge.receive(start(id="duplicate"))
         for label, data in [("old", b"xx"), ("a", b"ab"), ("a", b"cd")]:
@@ -115,36 +117,10 @@ def test_failure_does_not_expose_input_or_credentials(monkeypatch):
     assert events[-1]["type"] == "error" and "sensitive" not in str(events)
 
 
-def test_only_explicit_mode_enables_dispatch():
-    args = ui.options(start(execute="true", globalInput=True))
-    assert args.mode == "observe" and not args.allow_global_input
-    with pytest.raises(ValueError):
-        ui.options(start(app="Editor"))
-
-
-def test_catalogue_only_lists_running_apps_and_unique_titles(monkeypatch):
-    import computer_use
-
-    instance = MagicMock()
-    monkeypatch.setattr(computer_use, "Computer", instance)
-    mock = instance.return_value.__enter__.return_value
-    mock.list_apps.return_value = [
-        SimpleNamespace(display_name="Editor", is_running=True),
-        SimpleNamespace(display_name="Closed", is_running=False),
-    ]
-    from computer_use.identity import FrozenRecord
-    from computer_use.session.window_catalogue import retain_window_identity
-
-    windows = [FrozenRecord({"title": t}) for t in ["Report", "Other", None, "Other", " ", "Unverified"]]
-    for index, row in enumerate(windows[:-1], 1):
-        retain_window_identity(row, {"pid": 77, "windowId": index})
-    mock.list_windows.return_value = SimpleNamespace(stop_reasons=(), windows=windows)
-    identities = {}
-    assert ui.catalogue("", identities) == (["Editor"], {})
-    titles, keys = ui.catalogue("Editor", identities)
-    assert titles == ["Report"] and identities[keys["Report"]] == ("Editor", "Report", (77, 1))
-    mock.app.assert_not_called()
-    mock.read.assert_not_called()
+def test_sender_cannot_enable_global_input_or_pick_a_pinned_window():
+    args = ui.options(start(globalInput=True, app="Untrusted", window="Window", windowKey="old"))
+    assert args.mode == "execute" and not args.allow_global_input
+    assert args.auto_window and not args.app and not args.window
 
 
 def test_finish_before_consumer_scheduled_keeps_audio(monkeypatch):
@@ -308,6 +284,7 @@ def test_native_process_isolated_from_provider_credentials(monkeypatch):
             "type": "config",
             "configured": True,
             "restricted": False,
+            "globalInput": False,
             "configError": "",
             "profile": "百炼 · qwen3.8-omni-flash-realtime",
             "canActEarly": True,

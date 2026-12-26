@@ -46,11 +46,12 @@ def single_record(tmp_path, output):
     return record
 
 
-def panel_error():
+def panel_error(*, dev=True):
     events = []
 
     async def run():
         bridge = realtime_ui.Stream(events.append)
+        bridge.dev = dev
         await bridge.receive({"action": "start", "id": "a", "kind": "text", "text": PRIVATE})
         await bridge.job
 
@@ -71,6 +72,15 @@ def test_panel_service_failure_has_one_safe_reference(connect, kind, tmp_path):
     assert record["event"] == kind
     assert record["provider"] == "dashscope"
     assert "上下文" in message
+
+
+def test_release_error_omits_reference_but_retains_diagnostic(connect, tmp_path):
+    connect(json.dumps({"type": "error", "error": {"code": "context_length_exceeded", "message": PRIVATE}}))
+    message = panel_error(dev=False)
+    (path,) = (tmp_path / "realtime").glob("*.jsonl")
+    record = json.loads(path.read_text())
+    assert "上下文" in message and record["id"] not in message
+    assert record["id"] in path.name and PRIVATE not in message + path.read_text()
 
 
 def test_cli_closed_transport_redacts_reason(connect, tmp_path, capsys):

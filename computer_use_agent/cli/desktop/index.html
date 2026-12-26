@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'" />
+    <title>Jiuwen CUA</title>
+    <link rel="stylesheet" href="panel.css" />
+    <script defer src="dist/renderer-state.js"></script>
+    <script defer src="dist/renderer-view.js"></script>
+    <script defer src="dist/renderer-debug.js"></script>
+    <script defer src="dist/renderer.js"></script>
+  </head>
+  <body>
+    <main>
+      <section class="panel">
+        <header class="head"></header>
+        <div id="environment"></div>
+        <div id="issue" role="alert"></div>
+        <div id="content">
+          <div id="miniClose"></div>
+          <div id="task"></div>
+          <div id="editor">
+            <textarea rows="1" aria-label="任务输入"></textarea>
+            <div id="controls"></div>
+          </div>
+          <div id="miniExpand"></div>
+        </div>
+        <div id="foot"></div>
+        <div id="debug"></div>
+        <div id="menu"></div>
+      </section>
+    </main>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </body>
+</html>

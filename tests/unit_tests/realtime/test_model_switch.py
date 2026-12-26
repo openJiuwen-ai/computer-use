@@ -97,7 +97,13 @@ def test_panel_switches_models_within_and_across_protocols(panel):
     first = panel.events[0]
     assert first["type"] == "status" and first["modelId"] == "work"
     catalog = {entry["id"]: entry for entry in first["models"]}
-    assert catalog["work"] == {"id": "work", "label": "Work", "mode": "normal"}
+    assert catalog["work"] == {
+        "id": "work",
+        "label": "Work",
+        "mode": "normal",
+        "model": "ordinary",
+        "protocol": "chat_completions",
+    }
     assert {name: item["mode"] for name, item in catalog.items()} == {
         "work": "normal",
         "review": "normal",

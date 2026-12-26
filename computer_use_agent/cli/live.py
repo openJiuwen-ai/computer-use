@@ -9,7 +9,6 @@ import subprocess
 import sys
 from contextlib import (
     AsyncExitStack,
-    ExitStack,
     asynccontextmanager,
     redirect_stderr,
     redirect_stdout,
@@ -17,21 +16,43 @@ from contextlib import (
 )
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from computer_use_native_tools.console import report
 
 from computer_use_agent.cli.config import build, load, read
+from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
-from computer_use_agent.cli.panel_build import panel_executable
 from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
 
 
 def child_environment():
     """Keep model credentials out of the panel launcher."""
-    return {key: os.environ[key] for key in ("HOME", "USER", "TMPDIR", "LANG", "PATH") if key in os.environ}
+    keys = (
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "LANG",
+        "PATH",
+        "LC_ALL",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+    )
+    return {key: os.environ[key] for key in keys if key in os.environ}
 
 
 def settings_for(args):
@@ -80,71 +101,28 @@ async def _normal_command(session, event):
 
 
 @asynccontextmanager
-async def _panel_channel(*, realtime=False):
-    # Launch the bundle via Launch Services so macOS checks the panel's own
-    # speech and microphone descriptions, even when our CLI runs inside an IDE.
-    bundle = panel_executable().parents[2]
-    loop = asyncio.get_running_loop()
-    with TemporaryDirectory(prefix="jiuwen-cua-") as folder, ExitStack() as stack:
-        status, events = Path(folder) / "status", Path(folder) / "events"
-        for pipe in (status, events):
-            os.mkfifo(pipe, 0o600)
-
-        # Keep both ends open while Launch Services connects the app by path.
-        ready = stack.enter_context(status.open("r+b", buffering=0))
-        stack.enter_context(events.open("r+b", buffering=0))
-        reader = asyncio.StreamReader()
-        incoming, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), events.open("rb"))
-        stack.callback(incoming.close)
-        # Status messages may exceed the FIFO buffer. Keep blocking writes off the event loop.
-        output = stack.enter_context(status.open("wb", buffering=0))
-        updates = asyncio.Queue()
-
-        async def send_updates():
-            while True:
-                data = await updates.get()
-                if not data:
-                    return
-                await asyncio.to_thread(output.write, data)
-
-        child = await asyncio.create_subprocess_exec(
-            "/usr/bin/open",
-            "-n",
-            "-W",
-            "-g",
-            "--stdin",
-            str(status),
-            "--stdout",
-            str(events),
-            str(bundle),
-            *(["--args", "--realtime"] if realtime else []),
-            env=child_environment(),
-        )
-
-        async def watch():
-            try:
-                return await child.wait()
-            finally:
-                incoming.close()
-                reader.feed_eof()
-
-        exited = asyncio.create_task(watch())
-        sender = asyncio.create_task(send_updates())
+async def _panel_channel(*, realtime=False, dev=False):
+    command = await asyncio.to_thread(desktop_command, dev=dev, realtime=realtime)
+    child = await asyncio.create_subprocess_exec(
+        *command,
+        env=child_environment(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        limit=65536,
+    )
+    try:
+        # StreamWriter buffers in the event loop. The command stream stays independent of large replies.
+        yield child.stdout, child.stdin.write
+    finally:
+        child.stdin.close()
         try:
-            yield reader, updates.put_nowait
-        finally:
-            sender.cancel()
-            with suppress(asyncio.CancelledError, BrokenPipeError):
-                await sender
-            output.close()
-            ready.close()
-            try:
-                await asyncio.wait_for(asyncio.shield(exited), 4)
-            except TimeoutError:
-                child.kill()
-                await exited
-        if child.returncode:
-            raise RuntimeError("悬浮窗已退出")
+            await asyncio.wait_for(child.wait(), 4)
+        except TimeoutError:
+            child.kill()
+            await child.wait()
+    if child.returncode:
+        raise RuntimeError("悬浮窗已退出")
 
 
 def _from_realtime(settings):
@@ -153,16 +131,33 @@ def _from_realtime(settings):
 
 
 @asynccontextmanager
-async def _ordinary(settings, send):
+async def _ordinary(settings, send, *, dev=False):
     from computer_use_agent import create_agent
 
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
-    async with create_agent(model, config=config, completion_timeout=settings.get("model_timeout", 600)) as agent:
+    extra = {}
+    trace = None
+    if dev and not getattr(config, "browser", False):
+        from .panel_trace import ordinary_trace
+
+        def forward(event):
+            if session.current and not session.pending and not session.closed:
+                send(dict(event, id=str(session.revision)))
+
+        trace, rail = ordinary_trace(forward)
+        extra["rails"] = [rail]
+    async with create_agent(
+        model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
+    ) as agent:
 
         def publish(text, busy):
-            send({"type": "status", "id": str(session.revision), "busy": busy, "text": text})
+            event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
+            if not busy and session.unconfirmed:
+                event["outcome"] = "unverified"
+            send(event)
 
-        session = Session(agent, publish, report=send)
+        session = Session(agent, publish, report=send, trace=trace)
+        session.model_name = settings.get("model")
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
         try:
@@ -175,6 +170,17 @@ async def _ordinary(settings, send):
 def _send(write, generation, event):
     if generation:
         event = dict(event, generation=generation)
+    # One synchronous writer keeps the fragments of a receipt contiguous. Reserve room
+    # for JSON escaping (up to six bytes per character) and the event envelope.
+    if event.get("type") == "trace" and len(event.get("text", "")) > 10000:
+        text = event["text"]
+        for start in range(0, len(text), 10000):
+            end = start + 10000
+            part = dict(event, text=text[start:end])
+            if end < len(text):
+                part["more"] = True
+            write(json.dumps(part, ensure_ascii=False).encode() + b"\n")
+        return
     write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
 
@@ -185,6 +191,14 @@ def _driver_permissions(guide):
     status = read_permissions(request=guide, timeout=4)
     # Keep the actual executable path local. A source-checkout driver inherits its
     # host's grants and only checks them, even when a guide was requested.
+    if sys.platform == "win32" and "ready" in status:
+        return {"ready": status["ready"] is True, "desktopState": status.get("desktopState", "unknown")}
+    if sys.platform == "linux" and "ready" in status:
+        return {
+            key: status[key]
+            for key in ("ready", "accessibility", "screenCapture", "input")
+            if isinstance(status.get(key), bool)
+        }
     flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
     if not all(isinstance(value, bool) for value in flags.values()):
         raise ValueError("Invalid driver permission response")
@@ -243,7 +257,7 @@ async def _switch(key, active, open_model, write):
 
 
 async def _media_command(active, event, restricted):
-    if restricted and event.get("action") == "start" and event.get("execute"):
+    if restricted and event.get("action") == "start":
         active.send({"type": "error", "id": event.get("id"), "text": "当前启动范围仅允许实时观察。"})
     elif isinstance(event.get("action"), str):
         await active.receive(event)
@@ -260,7 +274,9 @@ def _selection(event, selected, modes, catalog):
     return key
 
 
-async def serve(reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None):
+async def serve(
+    reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None, dev=False
+):
     """One command reader. Only a successful selection replaces the current Session or Stream."""
     if catalog:
         modes = {key: catalog.mode(key) for key in catalog.entries}
@@ -279,7 +295,9 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
                 if key != selected or ordinary_settings is None:
                     ordinary_settings = _from_realtime(settings_for(argparse.Namespace(config=None)))
-                return await stack.enter_async_context(_ordinary(ordinary_settings, send))
+                return await stack.enter_async_context(
+                    _ordinary(ordinary_settings, send, **({"dev": True} if dev else {}))
+                )
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
@@ -290,8 +308,26 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
         else:
             entry = catalog.realtime(key) if catalog else None
             bridge = Stream.prepare(send, realtime_config, entry=entry)
+        bridge.dev = dev
+        bridge.allow_global_input = bool(
+            catalog and catalog.common.get("allow_global_input") is True and not restricted
+        )
         stack.push_async_callback(bridge.close)
         return bridge
+
+    def panel_fields():
+        fields = catalog.panel(selected) if catalog else {}
+        if dev and getattr(active, "conversation", None):
+            fields["conversation"] = active.conversation
+        if mode == "normal":
+            config = getattr(getattr(getattr(active, "agent", None), "toolkit", None), "config", None)
+            if config is not None and not config.mcp:
+                fields["globalInput"] = config.allow_global_input
+            if not catalog and getattr(active, "model_name", None):
+                fields["model"] = active.model_name
+        else:
+            fields["globalInput"] = active.allow_global_input
+        return fields
 
     mode = modes[selected]
     generation = None
@@ -301,7 +337,7 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
         send = partial(_send, write, generation)
         active = await open_model(stack, selected, send)
         configured = mode == "normal" or not active.config_error
-        fields = catalog.panel(selected) if catalog else {}
+        fields = panel_fields()
         if mode == "normal":
             hint = "请输入或听写指令"
             send({"type": "status", "busy": False, "text": hint, **fields})
@@ -327,20 +363,26 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
                     ready, reason = await _switch(key, active, open_model, write)
                 if ready:
                     previous = stack
-                    if fresh and getattr(active, "identities", None):
-                        ready[0].identities = active.identities.copy()
                     active, generation, stack = ready
                     await previous.aclose()
                     selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
-                    if catalog:
-                        fields = catalog.panel(selected)
+                    fields = panel_fields()
                 if fresh:
-                    send({"type": "session", "request": event.get("request"), "text": reason})
+                    send(
+                        {
+                            "type": "session",
+                            "success": bool(ready),
+                            "request": event.get("request"),
+                            "text": reason,
+                            "conversation": fields.get("conversation") if ready else None,
+                        }
+                    )
                     continue
                 send(
                     {
                         "type": "mode",
+                        "success": bool(ready),
                         "request": event.get("request"),
                         "mode": mode,
                         "configured": configured,
@@ -363,7 +405,11 @@ async def serve(reader, write, *, normal=None, restricted=False, realtime_config
 
 def _scope_hint(active, mode, restricted):
     if mode == "realtime":
-        return "仅观察 · 未共享窗口" if restricted else "操作桌面 · 全局键鼠关闭 · 画面范围见下方"
+        return (
+            "仅观察 · 未共享窗口"
+            if restricted
+            else ("操作桌面 · 全局键鼠开启" if active.allow_global_input else "操作桌面 · 全局键鼠关闭")
+        )
     if restricted:
         return "普通模式 · 仅限原指定窗口"
     config = active.agent.toolkit.config
@@ -379,17 +425,19 @@ async def launch(args, settings):
     selected = getattr(args, "model_id", None)
     realtime = bool(catalog and catalog.mode(selected) == "realtime")
 
+    extra = {"dev": True} if getattr(args, "dev", False) and args.text is None else {}
+
     def normal(send, key=None):
         if not catalog:
-            return _ordinary(settings, send)
+            return _ordinary(settings, send, **extra)
         value = catalog.ordinary(key)
         value.setdefault("continuous_observation", True)
-        return _ordinary(_from_realtime(value) if realtime else value, send)
+        return _ordinary(_from_realtime(value) if realtime else value, send, **extra)
 
     if args.text is not None:
         async with normal(lambda _: None, selected) as session:
             return await session.run(args.text.strip())
-    async with _panel_channel(realtime=realtime) as (reader, write):
+    async with _panel_channel(realtime=realtime, **extra) as (reader, write):
         await serve(
             reader,
             write,
@@ -397,23 +445,26 @@ async def launch(args, settings):
             realtime_config=getattr(args, "realtime_config", None),
             catalog=catalog,
             selected=selected,
+            **extra,
         )
     return None
 
 
-async def _serve_media(realtime_config=None):
-    async with _panel_channel(realtime=True) as (reader, write):
-        await serve(reader, write, realtime_config=realtime_config)
+async def _serve_media(realtime_config=None, **extra):
+    async with _panel_channel(realtime=True, **extra) as (reader, write):
+        await serve(reader, write, realtime_config=realtime_config, **extra)
 
 
-def _realtime_panel(realtime_config):
+def _realtime_panel(realtime_config, **extra):
     try:
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            asyncio.run(_serve_media(realtime_config))
+            asyncio.run(_serve_media(realtime_config, **extra))
     except KeyboardInterrupt:
         return 130
+    except DesktopBuildError:
+        raise
     except (ImportError, OSError, RuntimeError):
-        report("实时悬浮窗启动失败，请检查 macOS 工具链以及 realtime 和 agent 组件。", stream=sys.stderr)
+        report("实时悬浮窗启动失败，请检查 Electron 环境以及 realtime 和 agent 组件。", stream=sys.stderr)
         return 1
     return 0
 
@@ -454,11 +505,12 @@ def main(argv=None):
     parser.add_argument(
         "--realtime",
         action="store_true",
-        help="实时悬浮窗，录音时发送原始语音。默认允许操作桌面，模型可在说完前执行明确指令，全局键鼠关闭",
+        help="实时悬浮窗，检测到人声后发送原始语音。模型可在说完前执行明确指令，全局键鼠遵循宿主授权",
     )
     parser.add_argument("--realtime-config", type=Path, help="实时模式专用的模型配置 JSON，进入实时模式时读取")
     parser.add_argument("--config", type=Path, help="与 computer-use-agent 共用的模型配置")
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
+    parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
     args = parser.parse_args(argv)
     if args.text is not None and not args.text.strip():
@@ -467,7 +519,7 @@ def main(argv=None):
     try:
         args.catalog = _select_model(args)
         if args.realtime and not args.catalog:
-            return _realtime_panel(args.realtime_config)
+            return _realtime_panel(args.realtime_config, **({"dev": True} if args.dev else {}))
         settings = None if args.catalog else settings_for(args)
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
@@ -475,6 +527,9 @@ def main(argv=None):
             result = asyncio.run(launch(args, settings))
         if result:
             report(result)
+    except DesktopBuildError as exc:
+        report(str(exc), stream=sys.stderr)
+        return 1
     except SelectionError as exc:
         parser.error(str(exc))
     except KeyboardInterrupt:

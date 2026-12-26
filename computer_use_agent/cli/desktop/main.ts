@@ -1,0 +1,131 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
+import { join } from "node:path";
+import { release } from "node:os";
+import { createInterface } from "node:readline";
+import { Bridge, Frame } from "./bridge";
+import { nativePort } from "./native";
+
+const dev = process.argv.includes("--dev");
+const mac = process.platform === "darwin";
+const windows = process.platform === "win32";
+const wayland = process.platform === "linux" && !!process.env.WAYLAND_DISPLAY;
+app.setName("Jiuwen CUA");
+app.commandLine.appendSwitch("disable-background-networking");
+app.dock?.hide();
+
+function launch() {
+  const width = dev ? 424 : 300;
+  const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
+  const acrylic = !opaque && windows && Number(release().split(".")[2]) >= 22621;
+  const material = opaque ? "solid" : mac || acrylic ? "glass" : "translucent";
+  const win = new BrowserWindow({
+    title: "Jiuwen CUA",
+    width,
+    height: dev ? 161 : 91,
+    x: work.x + work.width - width - 26,
+    y: work.y + 42,
+    frame: false,
+    show: false,
+    transparent: !opaque,
+    hasShadow: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    fullscreenable: false,
+    backgroundColor: opaque ? "#fafcff" : "#00000000",
+    ...(mac
+      ? { type: "panel", vibrancy: opaque ? undefined : ("popover" as const), visualEffectState: "active" as const }
+      : {}),
+    ...(acrylic ? { backgroundMaterial: "acrylic" as const } : {}),
+    webPreferences: {
+      preload: join(__dirname, "preload.js"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+      devTools: false,
+      additionalArguments: ["--material=" + material, ...(dev ? ["--cua-dev"] : [])],
+    },
+  });
+  if (!mac) win.removeMenu();
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event) => event.preventDefault());
+  win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  const queued: Frame[] = [];
+  let listening = false;
+  function view(frame: Frame) {
+    if (!listening) queued.push(frame);
+    else if (!win.isDestroyed()) win.webContents.send("event", frame);
+  }
+  const nativeIndex = process.argv.indexOf("--native");
+  const native =
+    mac && nativeIndex > 0 ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame)) : undefined;
+  const bridge: Bridge = new Bridge(
+    {
+      view,
+      host: (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
+      native: (frame) => native?.send(frame),
+      releaseFocus() {
+        if (win.isFocused()) {
+          if (wayland) win.blur();
+          else {
+            win.hide();
+            win.showInactive();
+          }
+        }
+      },
+      foreground: async () => (native ? native.foreground() : {}),
+    },
+    dev,
+    process.argv.includes("--realtime"),
+  );
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  input.on("line", (line) => {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message && typeof message.type === "string") bridge.host(message);
+  });
+  input.on("close", () => app.quit());
+  process.stdout.on("error", () => app.quit());
+
+  ipcMain.once("listening", () => {
+    listening = true;
+    for (const frame of queued.splice(0)) view(frame);
+  });
+  ipcMain.on("command", (_event, msg: Frame) => {
+    if (msg.action === "mic" && !native) return;
+    bridge.command(msg);
+  });
+  ipcMain.on("close-panel", () => win.close());
+  ipcMain.on("copy-text", (_event, text) => {
+    if (typeof text === "string") clipboard.writeText(text);
+  });
+  ipcMain.on("resize-panel", (_event, w, h) => {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return;
+    const previous = win.getBounds();
+    const area = screen.getDisplayMatching(previous).workArea;
+    const width = Math.min(w, area.width),
+      height = Math.min(h, area.height);
+    const x = Math.max(area.x, Math.min(previous.x + previous.width - width, area.x + area.width - width));
+    const y = Math.max(area.y, Math.min(previous.y, area.y + area.height - height));
+    win.setBounds({ x, y, width, height });
+  });
+  win.once("ready-to-show", () => (wayland ? win.show() : win.showInactive()));
+  win.on("closed", () => {
+    native?.close();
+    input.close();
+    app.quit();
+  });
+  win.webContents.on("render-process-gone", () => app.exit(1));
+  void win.loadFile(join(__dirname, "../index.html")).catch(() => app.exit(1));
+}
+app
+  .whenReady()
+  .then(launch)
+  .catch(() => app.exit(1));

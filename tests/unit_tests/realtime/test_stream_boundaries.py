@@ -128,7 +128,7 @@ def test_withdrawn_fragment_cannot_act_or_revise(monkeypatch, revise):
 
         monkeypatch.setattr(ComputerUseToolkit, "call", call)
         async with asyncio.timeout(8):
-            await emit("start", kind="text", text="look", continuous=True, execute=True)
+            await emit("start", kind="text", text="look", listening=True, execute=True)
             await peer.requests.get()
             if revise:
                 peer.complete(
