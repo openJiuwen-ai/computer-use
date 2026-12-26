@@ -214,7 +214,7 @@ class ObservedApp(App):
         return "nativeAppChangeEvents" in self._controller.port.capabilities
 
     def window_generation(self, baseline):
-        return baseline if "nativeReadEvents" in self._controller.port.capabilities else None
+        return baseline if self.supports_read_events() else None
 
     def sample_generation(self):
         if not self.supports_events():
@@ -330,7 +330,7 @@ def _read_source(app, match, deadline):
     try:
         with internal_read(), display_read_results(lambda result: None), tree_cache.forced():
             element = app.element(int(ref))
-            if element._snapshot["binding"] != binding:
+            if not element.matches_binding(binding):
                 return None
             budget = min(1000, int((deadline - monotonic()) * 1000))
             if budget > 0:
@@ -356,7 +356,7 @@ class ScriptObserver:
     def close(self):
         self._active = False
 
-    def _wait(self, stamp, deadline, stop=None):
+    def wait_for_event(self, stamp, deadline, stop=None):
         """Return the event hint or None for a periodic forced refresh."""
         limit = min(deadline, monotonic() + self._refresh)
         available = freshness.valid_baseline(stamp)
@@ -366,7 +366,7 @@ class ScriptObserver:
             self._cold_retry = True
         elif self._cold_retry and isinstance(self._app, App):
             self._cold_retry = False
-            if "nativeReadEvents" in self._app._controller.port.capabilities:
+            if self._app.supports_read_events():
                 limit = min(limit, monotonic() + 0.1)
         while monotonic() < limit and (stop is None or not stop.is_set()):
             if host_cancelled():
@@ -384,7 +384,7 @@ class ScriptObserver:
 
     def _wait_element(self, element, text, deadline):
         """Keep the original binding even when another control has the same label."""
-        if not isinstance(element, Element) or element._owner is not self._app:
+        if not isinstance(element, Element) or not element.belongs_to(self._app):
             raise ValueError("Expected an element bound to this App")
         while monotonic() < deadline:
             if host_cancelled():
@@ -430,13 +430,30 @@ class ScriptObserver:
                 observation = self._app.read(view="tree", full=True)
             if monotonic() <= deadline and text in observation.text:
                 return observation
-            verdict = self._wait(stamp, deadline)
+            verdict = self.wait_for_event(stamp, deadline)
             match = stamp.resolve(verdict) if verdict else None
             local = _read_source(self._app, match, deadline)
             if local is not None and monotonic() <= deadline and text in local.text:
                 return local
             recover = verdict is None or bool(verdict.events)
         raise TimeoutError("Expected text was not confirmed before the deadline")
+
+    def changed_regions(self, stamp, name, stop, deadline):
+        """Continue from the exact event epoch, including events during the local read."""
+        while not stop.is_set() and monotonic() < deadline:
+            verdict = self.wait_for_event(stamp, deadline, stop)
+            if verdict is None or stop.is_set():
+                return "periodic"
+            match = stamp.resolve(verdict)
+            if not match or not verdict.token or verdict.token == stamp["token"]:
+                return "recovery"
+            started = monotonic()
+            result = _read_source(self._app, match, deadline)
+            if result is None:
+                return "recovery"
+            stamp["token"] = verdict.token
+            yield started, monotonic(), result.text, "subtree", name, (), verdict.events
+        return "periodic"
 
 
 @contextmanager
@@ -464,22 +481,4 @@ def _region_samples(name, stop, refresh):
             with window_events() as stamp, tree_cache.forced():
                 full = app.read(view="tree", full=True)
             yield started, monotonic(), full.text, reason, name
-            reason = yield from _changed_regions(observer, stamp, name, stop, monotonic() + refresh)
-
-
-def _changed_regions(observer, stamp, name, stop, deadline):
-    """Continue from the exact event epoch, including events during the local read."""
-    while not stop.is_set() and monotonic() < deadline:
-        verdict = observer._wait(stamp, deadline, stop)
-        if verdict is None or stop.is_set():
-            return "periodic"
-        match = stamp.resolve(verdict)
-        if not match or not verdict.token or verdict.token == stamp["token"]:
-            return "recovery"
-        started = monotonic()
-        result = _read_source(observer._app, match, deadline)
-        if result is None:
-            return "recovery"
-        stamp["token"] = verdict.token
-        yield started, monotonic(), result.text, "subtree", name, (), verdict.events
-    return "periodic"
+            reason = yield from observer.changed_regions(stamp, name, stop, monotonic() + refresh)

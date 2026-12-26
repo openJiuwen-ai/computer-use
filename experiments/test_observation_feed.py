@@ -387,10 +387,14 @@ def test_script_periodic_fallback_forces_a_fresh_read():
     assert flags == [False, True]
 
 
+class BoundElement(computer_use.Element):
+    def __init__(self, owner, binding=None):
+        super().__init__(SimpleNamespace(_executor=object()), owner, {"binding": binding}, _internal=True)
+
+
 def test_wait_in_bound_element(monkeypatch):
     app = object()
-    element = object.__new__(computer_use.Element)
-    element._owner = app
+    element = BoundElement(app)
     seen = []
 
     def read(self, *, until_text, timeout_ms):
@@ -407,12 +411,11 @@ def test_wait_in_bound_element(monkeypatch):
 
 def test_element_wait_is_scoped_and_fails_closed(monkeypatch):
     app = SimpleNamespace(read=lambda **kwargs: pytest.fail("unexpected window read"))
-    element = object.__new__(computer_use.Element)
-    element._owner = object()
+    element = BoundElement(object())
     with sdk_feed.observe_app(app, 1, None) as observer:
         with pytest.raises(ValueError, match="this App"):
             observer.wait_until("ready", element=element)
-        element._owner = app
+        element = BoundElement(app)
         monkeypatch.setattr(element, "read", lambda **kwargs: SimpleNamespace(text="loading"))
         with pytest.raises(TimeoutError):
             observer.wait_until("ready", element=element)
@@ -468,7 +471,7 @@ def test_event_routes_to_existing_reference_without_second_window_read(event):
 
     def element(ref):
         assert ref == 7
-        return SimpleNamespace(_snapshot={"binding": binding}, read=lambda **kwargs: local)
+        return SimpleNamespace(matches_binding=lambda target: target == binding, read=lambda **kwargs: local)
 
     def wait(stamp, delay):
         return freshness.Freshness(True, "event", (event,), source_node="node")
@@ -497,7 +500,7 @@ def test_event_falls_back_to_window(reason):
                 {"code": "stale_target", "effect": "none", "target": None, "detail": "retired"}
             )
         return SimpleNamespace(
-            _snapshot={"binding": other if reason == "rebound" else binding},
+            matches_binding=lambda target: target == (other if reason == "rebound" else binding),
             read=lambda **kwargs: SimpleNamespace(text="loading"),
         )
 
@@ -518,13 +521,16 @@ def test_region_stream_continues_from_event_token_and_never_diffs_subtrees():
         tokens.append(stamp["token"])
         return freshness.Freshness(True, "event", ("property",), token=str(len(tokens)), source_node="node")
 
-    element = SimpleNamespace(_snapshot={"binding": binding}, read=lambda **kw: SimpleNamespace(text="changed"))
+    element = SimpleNamespace(
+        matches_binding=lambda target: target == binding,
+        read=lambda **kwargs: SimpleNamespace(text="changed"),
+    )
     with window_events() as stamp:
         index_source("5", binding)
         remember_window(binding, SimpleNamespace(session="s", surface="w", change_token="0"))
     app = SimpleNamespace(element=lambda ref: element)
     with sdk_feed.observe_app(app, 1, wait) as observer:
-        stream = sdk_feed._changed_regions(observer, stamp, "demo", Event(), monotonic() + 1)
+        stream = observer.changed_regions(stamp, "demo", Event(), monotonic() + 1)
         cursor = DeltaCursor()
         for version in (1, 2):
             sample = Snapshot(version, *next(stream))
@@ -537,12 +543,12 @@ def test_region_stream_continues_from_event_token_and_never_diffs_subtrees():
 
 def test_missing_window_token_retries_once_then_returns_to_refresh_interval(monkeypatch):
     app = object.__new__(ObservedApp)
-    app._controller = SimpleNamespace(port=SimpleNamespace(capabilities={"nativeReadEvents"}))
+    monkeypatch.setattr(app, "supports_read_events", lambda: True)
     now = [0.0]
     monkeypatch.setattr(sdk_feed, "monotonic", lambda: now[0])
     monkeypatch.setattr(sdk_feed, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
     with sdk_feed.observe_app(app, 2, None) as observer:
-        assert observer._wait({}, 4) is None
+        assert observer.wait_for_event({}, 4) is None
         assert now[0] == pytest.approx(0.1)
-        assert observer._wait({}, 4) is None
+        assert observer.wait_for_event({}, 4) is None
         assert now[0] == pytest.approx(2.1)

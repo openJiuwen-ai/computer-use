@@ -39,6 +39,8 @@ class ReadEvents:
         self.epoch = None
         self.sequence = 0
         self.latest = {}
+        self.source = None
+        self.source_start = 0
 
     def observe(self, surface):
         if self.surface != surface:

@@ -386,7 +386,9 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                         if edit is not None:
                             observed = await edit.observe(self.controller, request, session_identity)
                         if observed is None:
-                            observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
+                            observed = await self.controller.interfaces.read(
+                                related_owner, view, False, None, **options
+                            )
                     except ComputerUseError as error:
                         if not self.close_confirmation_pending(request, outcome, error, session_identity):
                             raise

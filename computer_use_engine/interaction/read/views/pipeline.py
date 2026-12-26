@@ -116,10 +116,8 @@ class InterfaceReadPipeline:
         foreground_read = explicit_read and foreground_enabled(controller)
         changes = getattr(related, "changes", None)
         response = getattr(changes, "response", None)
-        if (
-            sdk_delivers_observation() and not foreground_read
-            and not explicit_window and not tree_cache.forced_generation()
-        ):
+        allow_replay = sdk_delivers_observation() and not foreground_read and not explicit_window
+        if allow_replay and not tree_cache.forced_generation():
             replayed = await delivery_gate.replay(
                 controller, instance, view, full=full, menu_path=menu_path, related=related,
             )

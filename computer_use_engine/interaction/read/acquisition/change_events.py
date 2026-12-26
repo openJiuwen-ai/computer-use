@@ -53,7 +53,9 @@ class EventBaseline(dict):
 
 def index_source(ref, binding):
     baseline = _active.get()
-    if baseline is None or not binding.node or not binding.surface or binding.capture is not None:
+    if baseline is None or binding.capture is not None:
+        return
+    if not binding.node or not binding.surface:
         return
     previous = baseline.sources.get(binding.node)
     if binding.node in baseline.sources and (not previous or previous[1] != binding):

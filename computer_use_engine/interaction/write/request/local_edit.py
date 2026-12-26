@@ -26,6 +26,7 @@ from computer_use.interaction.read.acquisition.view_facts import captured_node
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views import freshness
 from computer_use.interaction.read.views.publication import publish, tree_document
+from computer_use.interaction.records import instance_state
 from computer_use.native.contracts import Binding
 from computer_use.native.query.directory import complete_surface_directory
 from computer_use.session.interfaces import LookupContext, WindowIdentity
@@ -87,7 +88,9 @@ def local_edit(request, related, receipt):
 
 def _candidate(request, related):
     target = request.target
-    if not isinstance(target, Binding) or not target.node or target.capture or request.intent.global_input:
+    if request.intent.global_input or not isinstance(target, Binding):
+        return None
+    if not target.node or target.capture:
         return None
     if related.original != target or related.context_root:
         return None
@@ -96,7 +99,7 @@ def _candidate(request, related):
     snapshot = request.snapshot
     if not snapshot or snapshot["binding"] != target or snapshot.get("scope_kind") != "window":
         return None
-    prior = request.owner._instance.directory
+    prior = instance_state(request.owner).directory
     if not stable_window(prior, target, prior):
         return None
     return LocalEdit(target, prior)
@@ -199,7 +202,7 @@ class ButtonProbe:
         if not node or node == request.target.node:
             return None
         ref = self.tree.aliases.get(node)
-        snapshot = request.owner._instance.refs.get(str(ref)) if ref is not None else None
+        snapshot = instance_state(request.owner).refs.get(str(ref)) if ref is not None else None
         target = replace(request.target, node=node)
         if not snapshot or snapshot.get("binding") != target or snapshot.get("scope_kind") != "window":
             return None
@@ -247,8 +250,8 @@ class LocalEdit:
                     return None
                 probe, change = located
                 edit = LocalEdit(probe.target, self.prior, toggle=change)
-                return await edit._confirmed(controller, probe, session)
-            return await self._confirmed(controller, request, session)
+                return await edit.confirm_result(controller, probe, session)
+            return await self.confirm_result(controller, request, session)
         except ComputerUseError as error:
             recoverable = {"stale_target", "observation_incomplete", "blocked_by_modal", "unsupported_operation"}
             if error.code not in recoverable:
@@ -257,7 +260,7 @@ class LocalEdit:
                 raise
             return None
 
-    async def _confirmed(self, controller, request, session):
+    async def confirm_result(self, controller, request, session):
         tree = await self.collect(controller, request)
         if not confirms(tree, self.target, request.intent.parameters.get("text"), toggle=self.toggle):
             return None
