@@ -202,6 +202,17 @@ def test_panel_voice_helper_becomes_ready_while_stdin_stays_open():
         proc.wait(timeout=5)
 
 
+def test_voice_helper_preloads_speech_modules_without_dunder_import():
+    source = Path(native.__file__).read_text(encoding="utf-8")
+    assert "__import__" not in source
+    if sys.platform != "win32":
+        return
+    native.preload_native_speech()
+    assert "numpy" in sys.modules
+    assert "sherpa_onnx" in sys.modules
+    assert "sounddevice" in sys.modules
+
+
 def test_voice_helper_frame_is_one_json_line(capsys):
     native.emit_frame({"type": "transcript", "text": "新建一个文件夹", "final": True})
     line = capsys.readouterr().out

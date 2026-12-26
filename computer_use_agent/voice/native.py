@@ -238,11 +238,18 @@ def preload_native_speech() -> None:
     """
     if sys.platform != "win32":
         return
-    for module in ("numpy", "sherpa_onnx", "sounddevice"):
-        try:
-            __import__(module)
-        except ImportError:
-            continue
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        import sherpa_onnx  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        import sounddevice  # noqa: F401
+    except ImportError:
+        pass
 
 
 def emit_frame(frame: dict) -> None:
