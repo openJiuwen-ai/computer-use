@@ -12,6 +12,19 @@ final class AgentPointerTests: XCTestCase {
             .appendingPathComponent("Resources/agent-pointer")
     }
 
+    @MainActor func testPaperPlaneMatchesStandardCursorSizeInScreenPoints() {
+        let host = CALayer()
+        let view = AgentPointerAppearance(folder: folder)
+        host.addSublayer(view.layer)
+        // Measure the visible body without the translucent halo or canvas padding.
+        let body = AgentPointerAssets.path().boundingBoxOfPath
+        for scale: CGFloat in [1, 2] {
+            view.moveTo(.zero, animated: false, scale: scale)
+            let frame = view.layer.convert(body, to: host)
+            XCTAssertEqual(max(frame.width, frame.height), 16, accuracy: 2)
+        }
+    }
+
     @MainActor func testDisplayScaleKeepsThePaperPlaneAndTextHotspotsFixed() throws {
         let host = CALayer()
         let view = AgentPointerAppearance(folder: folder)
