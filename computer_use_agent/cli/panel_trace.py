@@ -2,6 +2,7 @@
 """Developer-only adapter for existing public replies and tool receipts."""
 
 import json
+from time import monotonic
 from uuid import uuid4
 
 
@@ -21,22 +22,38 @@ class Trace:
 
     def __init__(self, send):
         self.send = send
+        self.origin = monotonic()
         self.calls = {}
         self.round = 0
 
+    def reset(self):
+        self.origin = monotonic()
+        self.calls.clear()
+        self.round = 0
+
     def emit(self, kind, value, *, key="", name="", number=None, **usage):
+        at_ms = (monotonic() - self.origin) * 1000
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
         self.send(
             {
                 "type": "trace",
                 "round": number or self.round,
                 "kind": kind,
+                "atMs": at_ms,
                 "text": text,
                 "callId": key,
                 "name": name,
                 **usage,
             }
         )
+
+    def model_start(self, number):
+        self.emit("model_start", "", number=number)
+
+    def tool_start(self, key):
+        pair = self.calls.get(key)
+        if pair:
+            self.emit("tool_start", "", key=key, name=pair[1], number=pair[0])
 
     def response(self, number, text, calls, **usage):
         self.round = number
@@ -57,6 +74,9 @@ def ordinary_trace(send):
     from openjiuwen.core.single_agent.rail.base import AgentRail
 
     class PanelRail(AgentRail):
+        async def before_model_call(self, ctx):
+            trace.model_start(trace.round + 1)
+
         async def after_model_call(self, ctx):
             reply = ctx.inputs.response
             usage = getattr(reply, "usage_metadata", None) or {}
@@ -68,11 +88,17 @@ def ordinary_trace(send):
                 **({"tokens": tokens} if isinstance(tokens, int) else {}),
             )
 
+        @staticmethod
+        def _key(inputs):
+            key = getattr(inputs.tool_call, "id", None)
+            return key or next((k for k, (_, name) in trace.calls.items() if name == inputs.tool_name), None)
+
+        async def before_tool_call(self, ctx):
+            trace.tool_start(self._key(ctx.inputs))
+
         async def after_tool_call(self, ctx):
             inputs = ctx.inputs
-            key = getattr(inputs.tool_call, "id", None)
-            if not key:
-                key = next((k for k, (_, name) in trace.calls.items() if name == inputs.tool_name), None)
+            key = self._key(inputs)
             data = getattr(inputs.tool_result, "data", None)
             result = data.get("mcp_result") if isinstance(data, dict) else None
             if result is None:

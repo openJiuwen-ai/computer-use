@@ -11,11 +11,78 @@ function panel(dev = true, voice = false, windows = false) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, setTask: t=>activeTask=t})",
+    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+      "deferText, editor, voiceState, heading, developerStrip, timingShares, setTask: t=>activeTask=t})",
     context,
   );
 }
+
+test("live timing shares follow the active call and freeze when it ends", () => {
+  const { timingShares } = panel();
+  const tool = { start: 800, call: { id: "a", name: "read" } };
+  const steps = [{ start: 100, end: 700 }, tool];
+  assert.equal(timingShares(steps, 800).model, "100%");
+  assert.equal(timingShares(steps, 800).toolTime, "0ms");
+  assert.equal(timingShares(steps, 1000).tool, "25%");
+  assert.equal(timingShares(steps, 1000).toolTime, "200ms");
+  assert.equal(timingShares(steps, 1400).modelTime, "600ms");
+  assert.equal(timingShares(steps, 1400).model, "50%");
+  tool.end = 1400;
+  assert.equal(timingShares(steps, 2500).model, "50%");
+  assert.equal(timingShares(steps, 2500).toolTime, "600ms");
+});
+
+test("timings use actual starts, preserve overlapping rounds and ignore unexecuted calls", () => {
+  const { PanelTask, debugView, ui, setTask } = panel();
+  const task = new PanelTask("1", { kind: "text" });
+  setTask(task);
+  ui.tab = 4;
+  const trace = (round, kind, atMs, callId, name) =>
+    task.receive({ type: "trace", round, kind, atMs, callId, name, text: "private" });
+  trace(1, "model_start", 0);
+  trace(1, "output", 300);
+  trace(1, "call", 301, "a", "<read>");
+  trace(1, "call", 302, "b", "skipped");
+  trace(1, "tool_start", 500, "a");
+  trace(2, "model_start", 600);
+  trace(2, "output", 800);
+  trace(1, "result", 1900, "a");
+  trace(1, "result", 2000, "b");
+  task.receive({ type: "done" });
+  const html = debugView();
+  assert.match(html, /最长[^]*第 1 轮[^]*&lt;read&gt;[^]*1\.40s/);
+  assert.match(html, /300ms/);
+  assert.match(html, /200ms/);
+  assert.match(html, /x="500" y="1" width="1400"/);
+  assert.match(html, /x="600" y="1" width="200"/);
+  assert.match(html, /data-model-share>26\.3%/);
+  assert.match(html, /data-tool-share>73\.7%/);
+  assert.match(html, /data-model-time>500ms/);
+  assert.match(html, /data-tool-time>1\.40s/);
+  assert.match(html, /class="timings"[^]*<\/div>\s*<div class="timingLegend"[^]*class="metrics"/);
+  assert.match(html, /data-act="round-2"/);
+  assert.doesNotMatch(html, /skipped|private|<read>/);
+  assert.equal(task.count, 2);
+});
+
+test("missing boundaries never become completed durations", () => {
+  const { PanelTask, debugView, ui, setTask } = panel();
+  const task = new PanelTask("1", { kind: "text" });
+  setTask(task);
+  ui.tab = 4;
+  task.receive({ type: "trace", kind: "output", round: 1, atMs: 500 });
+  assert.match(debugView(), /暂无.*计时/);
+  task.receive({ type: "trace", kind: "model_start", round: 2, atMs: 800 });
+  assert.match(debugView(), /进行中/);
+  task.receive({ type: "cancelled" });
+  assert.match(debugView(), /未完成/);
+  assert.match(debugView(), /data-model-share>—/);
+  assert.match(debugView(), /data-tool-share>—/);
+  assert.match(debugView(), /data-model-time>—/);
+  assert.doesNotMatch(debugView(), /最长|进行中/);
+  task.receive({ type: "resumed" });
+  assert.doesNotMatch(debugView(), /进行中/);
+});
 
 test("close follows other controls only on Windows in both views", () => {
   for (const dev of [false, true]) {
@@ -59,10 +126,12 @@ test("release drops dictation, foreground application and developer data", () =>
   const { PanelTask } = panel(false);
   const task = new PanelTask("1", { kind: "voice", text: "dictation", frontApp: "app name" });
   task.receive({ type: "vision", app: "app name", state: "sent" });
+  task.receive({ type: "trace", kind: "model_start", round: 1, atMs: 1 });
   task.receive({ type: "trace", kind: "output", text: "debug answer", round: 1 });
   assert.equal(task.question, "");
   assert.equal(task.source, "");
   assert.equal(task.rounds.length, 0);
+  assert.equal(task.timings.length, 0);
   assert.equal(task.events.length, 0);
   assert.equal(new PanelTask("2", { kind: "text", text: "typed" }).question, "typed");
 });

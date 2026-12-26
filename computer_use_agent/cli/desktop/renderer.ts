@@ -19,13 +19,14 @@ function tell(text: string) {
 const markup = new WeakMap<HTMLElement, string>();
 function update(target: HTMLElement, html: string) {
   if (markup.get(target) === html) return;
-  const previous = target.querySelector(".originals, .timeline");
+  const previous = target.querySelector(".originals, .timeline, .timings");
   const position = previous?.scrollTop || 0;
   const follow = !previous || previous.scrollTop + previous.clientHeight >= previous.scrollHeight - 2;
   target.innerHTML = html;
   markup.set(target, html);
-  const next = target.querySelector(".originals, .timeline");
-  if (next) next.scrollTop = next.classList.contains("timeline") && follow ? next.scrollHeight : position;
+  const next = target.querySelector(".originals, .timeline, .timings");
+  if (next && previous?.className === next.className) next.scrollTop = position;
+  if (next?.matches(".timeline, .timings") && follow) next.scrollTop = next.scrollHeight;
   for (const wave of target.querySelectorAll(".wave")) {
     const heights = dev ? [4, 9, 15, 8, 12, 6, 10, 4] : [6, 11, 16, 10, 6];
     wave.querySelectorAll("b").forEach((bar, j) => {
@@ -40,6 +41,24 @@ function tick() {
   const duration = rootPanel.querySelector("[data-duration]");
   if (clock) clock.textContent = timeLabel(activeTask.elapsed);
   if (duration) duration.textContent = activeTask.elapsed.toFixed(1) + "s";
+  const axis = rootPanel.querySelector<HTMLElement>("[data-axis]");
+  const steps = activeTask.timings;
+  if (axis && activeTask.running && steps.some((step) => step.end === undefined && !step.interrupted)) {
+    // Only extrapolate open bars. Completed spans and their offsets use the host clock exclusively.
+    const ms = Number(axis.dataset.axis) + (performance.now() - activeTask.lastTimingAt);
+    axis.textContent = durationLabel(ms);
+    const shares = timingShares(steps, ms);
+    rootPanel.querySelector("[data-model-share]")!.textContent = shares.model;
+    rootPanel.querySelector("[data-tool-share]")!.textContent = shares.tool;
+    rootPanel.querySelector("[data-model-time]")!.textContent = shares.modelTime;
+    rootPanel.querySelector("[data-tool-time]")!.textContent = shares.toolTime;
+    rootPanel.querySelectorAll(".timings svg").forEach((bar, i) => {
+      bar.setAttribute("viewBox", `0 0 ${ms} 10`);
+      if (steps[i].end === undefined && !steps[i].interrupted) {
+        bar.firstElementChild!.setAttribute("width", String(ms - steps[i].start));
+      }
+    });
+  }
 }
 function fitWindow() {
   const width = dev ? 424 : ui.folded ? 246 : 300;
@@ -143,7 +162,9 @@ function act(action: string) {
       copyText(activeTask?.reply || "");
       break;
     case "copyLog":
-      copyText(ui.tab === 0 ? roundText(visibleTask()?.selected) : element("details").innerText);
+      if (ui.tab === 0) copyText(roundText(visibleTask()?.selected));
+      else if (ui.tab === 4) copyText(visibleTask()?.timings.map((step) => timingDetails(step).title).join("\n") || "");
+      else copyText(element("details").innerText);
       break;
     case "dismiss":
       settings.notice = settings.configError = "";
@@ -176,6 +197,10 @@ function act(action: string) {
     default:
       if (action.startsWith("model-")) selectModel(settings.models[Number(action.slice(6))]);
       if (action.startsWith("tab-")) ui.tab = Number(action.slice(4));
+      if (action.startsWith("round-")) {
+        ui.round = Number(action.slice(6));
+        ui.tab = 0;
+      }
   }
   render();
 }
