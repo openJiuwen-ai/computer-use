@@ -103,7 +103,7 @@ class Session:
             result = _STOPPED
             if text is not None:
                 self.recovery = None
-                self.publish("正在处理…", True)
+                self.publish("正在处理…", True, True)
                 self.signal = asyncio.Event()
                 self.current = asyncio.create_task(self.run(text, revision))
                 try:
@@ -163,18 +163,18 @@ class Session:
         if self.closed or self.pending or not self.current:
             return
         if kind == "tool_call":
-            self.publish(data.get("arguments", {}).get("title") or "正在操作…", True)
+            self.publish(data.get("arguments", {}).get("title") or "正在操作…", True, True)
         elif kind == "preview_changed" and data["same_target"]:
-            self.publish("画面已更新，正在核对…", True)
+            self.publish("画面已更新，正在核对…", True, True)
         elif kind == "desktop_recovery" and data.get("reason") in _RECOVERY:
             self.recovery = _RECOVERY[data["reason"]]
-            self.publish(self.recovery, True)
+            self.publish(self.recovery, True, True)
         elif kind == "tool_result":
             result = data.get("result") or {}
             meta = (result.get("_meta") or {}).get("computer-use") or {}
             if any(item.get("status") == "verified" for item in meta.get("receipts", ())):
                 self.recovery = None
-            self.publish("正在核对操作结果…", True)
+            self.publish("正在核对操作结果…", True, True)
 
     async def close(self):
         self.closed = True

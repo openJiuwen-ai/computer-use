@@ -4,7 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
-import { nativePort } from "./native";
+import { nativePort, windowsVoicePort } from "./native";
 
 const dev = process.argv.includes("--dev");
 const mac = process.platform === "darwin";
@@ -15,7 +15,7 @@ app.commandLine.appendSwitch("disable-background-networking");
 app.dock?.hide();
 
 function launch() {
-  const width = dev ? 424 : 300;
+  const width = dev ? 424 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
   // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
@@ -60,8 +60,13 @@ function launch() {
     else if (!win.isDestroyed()) win.webContents.send("event", frame);
   }
   const nativeIndex = process.argv.indexOf("--native");
+  const voiceIndex = process.argv.indexOf("--voice-host");
   const native =
-    mac && nativeIndex > 0 ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame)) : undefined;
+    mac && nativeIndex > 0
+      ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame))
+      : windows && voiceIndex > 0
+        ? windowsVoicePort(process.argv[voiceIndex + 1], (frame) => bridge.native(frame))
+        : undefined;
   const bridge: Bridge = new Bridge(
     {
       view,
