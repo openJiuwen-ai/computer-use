@@ -55,7 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Desktop text input and macOS voice | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
+| Desktop text input and voice on Windows and macOS | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime / OpenAI Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -139,10 +139,10 @@ On macOS the Frostwing paper plane shows click, drag and scroll feedback. During
 
 ### openJiuwen CUA floating panel
 
-macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Voice input is currently available on macOS. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
+macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device Mandarin dictation in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra agent
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
 uv run --no-sync computer-use-agent --init-config
 ```
@@ -152,21 +152,23 @@ The panel and CLI share `~/.computer-use/agent/config.yaml`. Set the model name 
 Initialization preserves an existing `config.json`. Both entry points prefer `config.yaml` and read JSON only when the YAML file is absent.
 
 ```zsh
-uv run --no-sync jiuwen-cua
-uv run --no-sync jiuwen-cua --dev
+uv run --no-sync openjiuwen-cua
+uv run --no-sync openjiuwen-cua --dev
 ```
 
-Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. While a task runs, it shows the task and the current step. You can draft the next task and send it after the current task ends. It hides replies, dictation, window sources and upload details. Use `--dev` to inspect existing public output, tool arguments, receipts, events and reported usage by round without extra model calls. Double-click the title to collapse. The Close button is at the top right on Windows and the top left on macOS and Linux. Closing cancels the task and exits. On macOS you can also double-click `openJiuwen CUA Live.command`. For one task directly on your desktop use `jiuwen-cua --text 'Open Tencent Meeting'`.
+Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. It shows dictation, the current task and step, and any clarification questions. Other replies, window sources and upload details stay hidden. Use `--dev` to inspect existing public output, tool arguments, receipts, events and reported usage by round without extra model calls. Double-click the title to collapse. The Close button is at the top right on Windows and the top left on macOS and Linux. Closing cancels the task and exits. On macOS you can also double-click `openJiuwen CUA Live.command`. For one task directly on your desktop use `openjiuwen-cua --text 'Open Tencent Meeting'`.
 
 The first launch installs locked dependencies and compiles the app under `~/.computer-use/desktop/`. Later launches reuse the cached build. Set `ELECTRON_MIRROR` if your network needs a mirror. macOS also builds and signs a local speech and foreground-window helper. Both views use a translucent white background with blur on macOS and higher opacity on Windows and Linux. Reduced transparency and high contrast use a solid surface.
 
 In **调试 → 耗时**, blue bars show model requests and green bars show tool calls. The legend updates each category’s cumulative duration and share of the combined call time as the task runs. Overlapping calls count separately. Click **最长** or a completed step to inspect the round in **轨迹**. Hover or copy to see time ranges and tool call IDs. Standard mode measures between Agent hooks. Realtime mode measures model requests through the full response and desktop dispatch through the local result. The chart starts when host tracing begins. The footer clock starts when the panel starts the task. Gaps are uninstrumented. Unfinished steps are excluded from the longest duration.
 
-Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. macOS offers authorization guidance and a refresh action. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Text input requires neither.
+Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. Standard dictation on macOS only needs Microphone access. On Windows, allow desktop apps to access the microphone. Text input requires neither.
 
 **Switch models** through **更多操作 → 模型** or click the model name in the developer view. The menu displays `label`, falling back to `model`. In the [shared configuration](docs/examples/models.yaml), `default_model` selects the startup entry. The protocol is `chat_completions` or `responses` for standard mode and `realtime` for realtime mode. Use `--model-id voice` to choose a startup model. Switch while idle with the microphone off. Success starts a fresh session and restores the model’s draft. Failure preserves the previous session.
 
-**Voice on macOS.** Click the mic to start continuous listening. Pausing for about 1.2 seconds submits the phrase. Standard mode sends the final on-device Mandarin transcript. Realtime mode streams original audio after local speech detection.
+**Dictation model on macOS and Windows.** The first standard-mode launch downloads and verifies the Mandarin Zipformer model (about 167 MB) in the background. Text input stays available. For [offline setup](docs/realtime.md#普通话听写模型), run `openjiuwen-cua --import-voice DIR`. Recognition runs locally on the CPU without an API key. Agent warmup and task requests may incur charges.
+
+**Dictation.** Click the mic to start continuous listening. On Windows and macOS, standard mode shares clause detection, transcript corrections and model warmup. Stable clauses can be submitted during speech or short pauses. A pause of about 1.2 seconds finalizes the phrase. Press Ctrl+Enter on Windows or ⌘ Enter on macOS to finish early. Muting still lets the decoder finish captured audio. On both platforms, realtime mode streams original audio after local speech detection. On Windows, the first realtime mic session prepares the Silero voice detector separately.
 
 - Each complete phrase during execution adds to the current task. Listening continues for five seconds after the answer. A phrase started in that interval can finish. Nearby voices may also become task input. Text tasks leave the microphone off.
 - Muting stops capture while the task continues. In standard mode, 停止任务 stops the task without changing microphone state. The next phrase starts a new task. Esc cancels the task and mutes the microphone. Check the desktop for any actions already dispatched.
@@ -187,8 +189,8 @@ In standard mode, raw audio stays local. Instructions, conversation history and 
 The example lets you switch between Qwen4, Qwen Omni and OpenAI Realtime. Model Studio uses `DASHSCOPE_API_KEY` and also needs `DASHSCOPE_WORKSPACE_ID` for realtime. OpenAI Realtime uses `OPENAI_REALTIME_API_KEY`. Only the selected account needs credentials.
 
 ```sh
-uv sync --python 3.12 --no-dev --extra agent --extra realtime
-uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
+uv sync --python 3.12 --no-dev --extra live --extra realtime
+uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
 ```
 
 Realtime panel tasks enable desktop actions and follow the initial foreground window, then the window identified by tool observations. A verified target screenshot from the tool receipt can supply a missing frame. The host controls global input. Realtime tasks require explicit authorization through top-level `allow_global_input: true` in the shared configuration. Set `max_calls` to limit realtime tool calls.

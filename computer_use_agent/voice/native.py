@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Windows voice helper for the Electron panel. It speaks the macOS helper frames."""
+"""Windows realtime voice helper for the Electron panel. It speaks the macOS helper frames."""
 
 from __future__ import annotations
 
@@ -29,10 +29,6 @@ def use_utf8_stdio() -> None:
             reconfigure(encoding="utf-8")
 
 
-def usable(text: str) -> bool:
-    return any(char.isalnum() for char in text)
-
-
 class PanelVoice:
     def __init__(
         self,
@@ -40,25 +36,21 @@ class PanelVoice:
         *,
         mic: Callable[[], AsyncIterator[bytes]] = microphone,
         speech: Callable | None = None,
-        dictation=None,
         prepare=None,
     ):
         self.send = send
         self.mic = mic
         self.speech = speech
-        self.dictation = dictation
         self.prepare = prepare
         self.preparing = ""
         self._prepare_task: asyncio.Task | None = None
         self.capture = ""
-        self.realtime = False
         self.endpoint: Endpoint | None = None
         self.speaking = False
         self.deadline = 0.0
         self.onset = 0.0
         self._task: asyncio.Task | None = None
         self._listen_task: asyncio.Task | None = None
-        self._phrase = bytearray()
 
     def permissions(self) -> None:
         microphone_ok = True
@@ -77,11 +69,11 @@ class PanelVoice:
         action = frame.get("action")
         if action == "permissions":
             self.permissions()
-        elif action == "listen" and isinstance(frame.get("capture"), str):
+        elif action == "listen" and frame.get("realtime") is True and isinstance(frame.get("capture"), str):
             await self.stop()
             capture = frame["capture"]
             self._listen_task = asyncio.create_task(
-                self.listen(capture, frame.get("realtime") is True, frame.get("activeTask") is True)
+                self.listen(capture, frame.get("activeTask") is True)
             )
             self._listen_task.add_done_callback(_listen_finished)
         elif action == "deadline":
@@ -110,7 +102,7 @@ class PanelVoice:
         def report(label: str, done: int, total: int) -> None:
             loop.call_soon_threadsafe(self._progress, label, done, total)
 
-        await asyncio.to_thread(prepare_voice_models, report)
+        await asyncio.to_thread(prepare_voice_models, report, dictation=False)
 
     def _progress(self, label: str, done: int, total: int) -> None:
         text = progress_text(label, done, total)
@@ -120,49 +112,31 @@ class PanelVoice:
         if self.capture:
             self._emit("prepare", {"text": self.preparing})
 
-    async def _await_prepare(self, capture: str, realtime: bool) -> bool:
+    async def _await_prepare(self, capture: str) -> bool:
         self.start_prepare()
         task = self._prepare_task
         if task is None:
             return True
         if not task.done():
             self._emit("prepare", {"text": self.preparing or "正在准备本机语音模型。"})
-        failed = False
         try:
-            await task
-        except Exception:  # noqa: BLE001 - realtime can keep going with voice detection alone
-            failed = True
-        if self.capture != capture:
-            return False
-        if failed and not realtime:
-            self._emit("failure", {"error": "本机语音模型准备失败，请检查网络后重新开麦。"})
-            await self.stop()
-            return False
-        return True
+            await asyncio.shield(task)
+        except Exception:  # noqa: BLE001 - load_speech can still use the energy gate
+            self.preparing = ""
+        return self.capture == capture
 
-    async def listen(self, capture: str, realtime: bool, active_task: bool) -> None:
+    async def listen(self, capture: str, active_task: bool) -> None:
         await self.stop()
         self.capture = capture
-        self.realtime = realtime
         self.speaking = False
         self.deadline = 0.0
         self.onset = 0.0
-        self._phrase = bytearray()
-        if not await self._await_prepare(capture, realtime):
+        if not await self._await_prepare(capture):
             return
         speech = self.speech if self.speech is not None else await asyncio.to_thread(load_speech)
         if self.capture != capture:
             return
-        self.endpoint = Endpoint(speech, auto=realtime and not active_task)
-        if not realtime and self.dictation is None:
-            try:
-                from .asr import LocalDictation
-
-                self.dictation = await asyncio.to_thread(LocalDictation)
-            except Exception:  # noqa: BLE001 - the panel needs a local failure, not a helper crash
-                self._emit("failure", {"error": "本机听写暂不可用。"})
-                await self.stop()
-                return
+        self.endpoint = Endpoint(speech, auto=not active_task)
         self._emit("ready")
         self._task = asyncio.create_task(self._capture(capture))
 
@@ -229,40 +203,18 @@ class PanelVoice:
                 self.speaking = True
                 self.onset = time.monotonic()
                 self.deadline = 0.0
-                self._phrase = bytearray()
-                if self.realtime:
-                    self._emit("start", {"capturedAt": self.onset})
-                else:
-                    self._emit("activity")
-            elif kind == "audio":
-                self._phrase.extend(pcm)
-                if self.realtime and self.speaking:
-                    self._pcm(pcm)
+                self._emit("start", {"capturedAt": self.onset})
+            elif kind == "audio" and self.speaking:
+                self._pcm(pcm)
             elif kind == "end":
-                await self._finish_phrase(pcm)
+                self.speaking = False
+                self._emit("finish")
 
     def _pcm(self, pcm: bytes) -> None:
         for start in range(0, len(pcm), _PCM_CHUNK):
             end = start + _PCM_CHUNK
             chunk = pcm[start:end]
             self._emit("pcm", {"pcm": base64.b64encode(chunk).decode("ascii")})
-
-    async def _finish_phrase(self, pcm: bytes) -> None:
-        self.speaking = False
-        if self.realtime:
-            self._emit("finish")
-            return
-        text = ""
-        if self.dictation is not None:
-            try:
-                text = await asyncio.to_thread(self.dictation.transcribe, pcm)
-            except Exception:  # noqa: BLE001 - a failed phrase should not close the helper
-                text = ""
-        text = (text or "").strip()
-        if not usable(text):
-            self._emit("skipped", {"error": "未识别到完整指令，本句未发送。"})
-            return
-        self._emit("transcript", {"text": text, "final": True})
 
 
 def _listen_finished(task: asyncio.Task) -> None:

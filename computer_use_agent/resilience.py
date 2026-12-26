@@ -24,6 +24,9 @@ wrapper re-raises instead.
 """
 
 import asyncio
+from contextvars import ContextVar
+
+preheating = ContextVar("model_preheating", default=False)
 
 #: Exceptions that mean "the connection failed", not "the model said no".
 #: The SDKs raise their own classes and do not share a common base, so the
@@ -80,7 +83,9 @@ def install_stream_retry(model, attempts: int = 3, delays=(2.0, 5.0)) -> bool:
                 return
             except Exception as exc:
                 last = attempt == attempts - 1
-                if produced or last or not is_transient(exc):
+                if produced or last or preheating.get():
+                    raise
+                if not is_transient(exc):
                     raise
                 await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
 

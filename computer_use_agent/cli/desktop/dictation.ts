@@ -1,0 +1,147 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import { softBoundary } from "./clause-boundary";
+
+type Change = {
+  draft: string;
+  event?: "update" | "hold" | "resume" | "final" | "failed";
+  text?: string;
+  version: number;
+};
+
+const quotes = new Map([
+  ["“", "”"],
+  ["‘", "’"],
+  ["「", "」"],
+  ["『", "』"],
+  ['"', '"'],
+  ["'", "'"],
+]);
+// Keep URL paths and queries together, including those after a bare domain.
+const tokens = /(?:https?:\/\/|www\.|\.[a-z]{2,}(?=[/?#]))[^\s，。！？；“”‘’「」『』"']+(?<![,.!?;])|./gisu;
+const meaningful = /[\p{L}\p{N}\p{S}]/u;
+
+function isPause(mark: string, before: string, after: string) {
+  if (mark === "." && after && !/\s/u.test(after)) return false; // decimal, domain or filename
+  if ((mark === "," || mark === "，") && /\d/.test(before) && /\d/.test(after)) return false;
+  return /^[，。！？；,.!?;]$/u.test(mark);
+}
+
+// The decoder replaces the whole transcript. Compare spoken content but keep offsets in
+// the original text, since spacing and pause marks may move across updates.
+function scan(words: string, sent: string, pending?: string) {
+  let key = "";
+  let complete = "";
+  let end = 0;
+  let tail = words.length;
+  let confirmed = false;
+  let closing: string | undefined;
+  for (const match of words.matchAll(tokens)) {
+    const token = match[0];
+    const index = match.index;
+    const before = words[index - 1] ?? "";
+    const after = words[index + 1] ?? "";
+    if (closing) {
+      const apostrophe = (token === "'" || token === "’") && /[a-z]/i.test(before) && /[a-z]/i.test(after);
+      if (token === closing && !apostrophe) closing = undefined;
+    } else {
+      if (/^\s$/u.test(token)) continue;
+      if (isPause(token, before, after)) {
+        // The next partial can turn "3." or "1," into "3.14" or "1,000".
+        if (!after && /\d/.test(before) && (token === "." || token === ",")) continue;
+        complete = key;
+        end = index + 1;
+        if (pending && key === pending) confirmed = true;
+        continue;
+      }
+      if (token !== "'" || !/[a-z]/i.test(before)) closing = quotes.get(token);
+    }
+    if (key.length === sent.length) tail = index;
+    key += token;
+  }
+  return { key, complete, end, tail, confirmed };
+}
+
+export class Dictation {
+  private sent = "";
+  private version = 0;
+  private pending?: string;
+  private words = "";
+  private previous = "";
+  reason = "";
+
+  // A silence notification is not another ASR hypothesis. It may advance a
+  // stable phrase but must never validate a provisional rewrite.
+  pause(quietMs: number): Change {
+    this.reason = "";
+    const { end, tail } = scan(this.words, this.sent);
+    if (!this.words || this.pending !== undefined || quietMs < 200 || quietMs >= 1200)
+      return { draft: this.words.slice(tail), version: this.version };
+    return this.infer(Math.max(end, tail), quietMs) ?? { draft: this.words.slice(tail), version: this.version };
+  }
+
+  private infer(from: number, quietMs: number): Change | undefined {
+    const cut = softBoundary(this.words, this.previous, from, quietMs);
+    if (!cut) return;
+    const text = this.words.slice(0, cut.end).trimEnd();
+    const { key } = scan(text, this.sent);
+    if (!meaningful.test(key.slice(this.sent.length))) return;
+    this.reason = cut.reason;
+    return this.commit("update", key, text, this.words.slice(cut.end).trimStart());
+  }
+
+  get submitted() {
+    return this.version > 0;
+  }
+
+  advance(words: string, final: boolean, quietMs = 0): Change {
+    this.previous = this.words;
+    this.words = words = words.trim();
+    this.reason = final ? "终稿" : "标点";
+    const { key, complete, end, tail, confirmed } = scan(words, this.sent, this.pending);
+    const version = this.version;
+    if (final) {
+      if (meaningful.test(key)) return this.commit("final", key, words, "");
+      if (this.submitted) return { event: "failed", draft: "", version };
+      return { draft: "", version };
+    }
+
+    const held = this.pending !== undefined;
+    const draft = words.slice(end).trimStart();
+    if (!key.startsWith(this.sent)) {
+      // Confirm the changed clause, independent of a growing tail. A break
+      // before the changed words cannot confirm an incomplete correction.
+      const changed = !this.sent.startsWith(complete) || key === complete;
+      const candidate = changed && meaningful.test(complete) ? complete : "";
+      if (candidate && confirmed) return this.commit("update", complete, words.slice(0, end), draft);
+      if (held && !complete) {
+        const cut = softBoundary(words, this.previous, 0, 0);
+        if (cut && this.previous.startsWith(words.slice(0, cut.end))) {
+          const text = words.slice(0, cut.end);
+          const replacement = scan(text, this.sent).key;
+          if (!this.sent.startsWith(replacement) || replacement === key) {
+            this.reason = "稳定更正";
+            return this.commit("update", replacement, text, words.slice(cut.end).trimStart());
+          }
+        }
+      }
+      this.pending = candidate;
+      return held ? { draft, version } : { event: "hold", draft, version };
+    }
+    this.pending = undefined;
+    if (meaningful.test(complete.slice(this.sent.length))) {
+      return this.commit("update", complete, words.slice(0, end), draft);
+    }
+    const inferred = this.infer(Math.max(end, tail), quietMs);
+    if (inferred) return inferred;
+    const remaining = meaningful.test(key.slice(this.sent.length)) ? words.slice(tail) : "";
+    return held ? { event: "resume", draft: remaining, version } : { draft: remaining, version };
+  }
+
+  private commit(event: "update" | "final", key: string, text: string, draft: string): Change {
+    this.pending = undefined;
+    if (this.sent !== key) this.version++;
+    this.sent = key;
+    return { event, text, draft, version: this.version };
+  }
+}

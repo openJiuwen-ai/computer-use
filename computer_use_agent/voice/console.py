@@ -103,7 +103,19 @@ class Console:
             return
         if self.mode == "normal":
             if self.busy and self.task_id:
-                self.emit({"type": "speech", "text": text, "utterance": uuid4().hex, "id": self.task_id})
+                # A console supplement arrives as one complete phrase, without intermediate revisions.
+                self.emit(
+                    {
+                        "type": "speech",
+                        "event": "final",
+                        "id": self.task_id,
+                        "capture": uuid4().hex,
+                        "utterance": uuid4().hex,
+                        "seq": 1,
+                        "version": 1,
+                        "text": text,
+                    }
+                )
             else:
                 self.emit({"type": "text", "text": text})
             return
@@ -290,10 +302,10 @@ async def run(serve, args, settings) -> None:
         from computer_use_agent.cli.live import _from_realtime, _ordinary
 
         if not catalog:
-            return _ordinary(settings, send_status)
+            return _ordinary(settings, send_status, command_only=False)
         value = catalog.ordinary(key)
         value.setdefault("continuous_observation", True)
-        return _ordinary(_from_realtime(value) if realtime else value, send_status)
+        return _ordinary(_from_realtime(value) if realtime else value, send_status, command_only=False)
 
     server = asyncio.create_task(
         serve(

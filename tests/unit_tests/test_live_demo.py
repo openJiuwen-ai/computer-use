@@ -116,3 +116,11 @@ def test_live_cli_preserves_answer_and_error_channels(monkeypatch, capsys):
     assert live.main(["--text", "测试"]) == 1
     out, err = capsys.readouterr()
     assert not out and "uv sync --extra agent" in err and "secret" not in err
+
+
+def test_panel_missing_dependencies_recommends_live(monkeypatch, capsys):
+    monkeypatch.setattr(live, "settings_for", lambda _: {})
+    monkeypatch.setattr(live, "launch", AsyncMock(side_effect=ModuleNotFoundError("secret")))
+    assert live.main([]) == 1
+    out, err = capsys.readouterr()
+    assert not out and "uv sync --extra live" in err and "secret" not in err

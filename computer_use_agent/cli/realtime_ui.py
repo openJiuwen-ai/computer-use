@@ -176,6 +176,12 @@ class Stream:
                 from .panel_trace import Trace
 
                 args.trace = Trace(lambda event: self.send(dict(event, id=self.token)))
+            else:
+                args.instructions = (
+                    "Compact panel: output tool calls only, with no narration or conversational reply. "
+                    "In finish_task use the status code as message, except for needs_input: "
+                    "ask one short question in the user's language. Keep all required evidence and remaining fields."
+                )
             final = await realtime.run_turn(
                 args,
                 self.metrics,

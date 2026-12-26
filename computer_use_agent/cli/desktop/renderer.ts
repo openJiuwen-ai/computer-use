@@ -45,15 +45,21 @@ function tick() {
   const steps = activeTask.timings;
   if (axis && activeTask.running && steps.some((step) => step.end === undefined && !step.interrupted)) {
     // Only extrapolate open bars. Completed spans and their offsets use the host clock exclusively.
-    const ms = Number(axis.dataset.axis) + (performance.now() - activeTask.lastTimingAt);
+    const origin = Number(axis.dataset.origin);
+    const ms = Math.max(
+      Number(axis.dataset.axis),
+      activeTask.lastTimingMs + performance.now() - activeTask.lastTimingAt,
+    );
     axis.textContent = durationLabel(ms);
     const shares = timingShares(steps, ms);
     rootPanel.querySelector("[data-model-share]")!.textContent = shares.model;
     rootPanel.querySelector("[data-tool-share]")!.textContent = shares.tool;
     rootPanel.querySelector("[data-model-time]")!.textContent = shares.modelTime;
     rootPanel.querySelector("[data-tool-time]")!.textContent = shares.toolTime;
-    rootPanel.querySelectorAll(".timings svg").forEach((bar, i) => {
-      bar.setAttribute("viewBox", `0 0 ${ms} 10`);
+    rootPanel.querySelectorAll(".timings svg").forEach((bar) => {
+      bar.setAttribute("viewBox", `${origin} 0 ${ms - origin} 10`);
+      if (!bar.hasAttribute("data-step")) return;
+      const i = Number(bar.getAttribute("data-step"));
       if (steps[i].end === undefined && !steps[i].interrupted) {
         bar.firstElementChild!.setAttribute("width", String(ms - steps[i].start));
       }
@@ -110,8 +116,8 @@ function checkPermissions(guide = false) {
 }
 function selectModel(model?: ModelChoice) {
   if (settings.switching) return;
-  if (running() || voiceState.active) {
-    tell(bridge.voice ? "请先结束任务并关麦" : "请先结束任务");
+  if (running() || voiceState.active || voiceState.preparing) {
+    tell(voiceEnabled() ? "请先结束任务并关麦" : "请先结束任务");
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -163,7 +169,7 @@ function act(action: string) {
       break;
     case "copyLog":
       if (ui.tab === 0) copyText(roundText(visibleTask()?.selected));
-      else if (ui.tab === 4) copyText(visibleTask()?.timings.map((step) => timingDetails(step).title).join("\n") || "");
+      else if (ui.tab === 4) copyText(timingText(visibleTask()));
       else copyText(element("details").innerText);
       break;
     case "dismiss":
@@ -225,12 +231,13 @@ function acknowledge(message: PanelEvent) {
 }
 let countdown = 0;
 function voiceUpdate(event: PanelEvent) {
-  if (!bridge.voice) return;
+  if (!voiceEnabled()) return;
   voiceState.active = event.active === true;
+  voiceState.preparing = event.preparing === true;
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
-  voiceState.preparing = voiceState.active ? asText(event.preparing) : "";
+  voiceState.preparationText = asText(event.preparationText);
   window.clearInterval(countdown);
   if (dev && voiceState.remaining > 1) {
     // Countdown is presentation only. The host alone closes the microphone.
@@ -250,6 +257,10 @@ function receive(message: PanelEvent) {
   switch (message.type) {
     case "fold":
       return act("fold");
+    case "voice_model":
+      voiceState.downloading = message.downloading === true;
+      if (message.error) settings.notice = asText(message.error);
+      break;
     case "voice":
       voiceUpdate(message);
       break;

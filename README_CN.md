@@ -55,7 +55,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| 三端文字输入，macOS 与 Windows 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
+| 三端文字输入，Windows 和 macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -139,10 +139,10 @@ macOS 上的霜青纸飞机光标会显示点击、拖动和滚动反馈。执�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，macOS 和 Windows 支持语音输入。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
+macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持本机普通话听写。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra agent
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
 uv run --no-sync computer-use-agent --init-config
 ```
@@ -152,21 +152,23 @@ uv run --no-sync computer-use-agent --init-config
 如果已有 `config.json`，初始化命令会保留它。两个文件同时存在时优先读取 `config.yaml`，仅当 YAML 文件不存在时才读取 JSON。
 
 ```zsh
-uv run --no-sync jiuwen-cua
-uv run --no-sync jiuwen-cua --dev
+uv run --no-sync openjiuwen-cua
+uv run --no-sync openjiuwen-cua --dev
 ```
 
-上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为写有“停止”的按钮，下一条草稿在任务结束后可手动发送。执行中显示任务和当前步骤。开麦后显示正在听和听写结果，不展示回复正文、窗口来源或上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `jiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
+上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，显示听写文字、当前任务和步骤。除必要追问外，隐藏回复正文、窗口来源和上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `openjiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
 
 首次打开时按锁文件下载依赖并编译，后续复用 `~/.computer-use/desktop/` 下的版本缓存。Electron 下载受限时可先设置环境变量 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。macOS 另行构建并签名本机语音和前台窗口组件。macOS 和 Linux 使用白色半透明背景，macOS 使用毛玻璃。Windows 正式版使用深色胶囊条，便于看清麦克风、听写状态和停止按钮。减少透明度或高对比度模式下使用实色。
 
 在开发版打开「调试 → 耗时」，蓝条表示模型请求，绿条表示工具调用。图例实时显示两类调用各自的累计耗时及其占两类调用总耗时的比例，重叠区间分别计入。点击「最长」或已完成的步骤可跳转到「轨迹」查看该轮详情，悬停或复制可查看起止时间和调用 ID。普通模式按 Agent 的调用前后回调计时，实时模式记录模型请求到完整回复、桌面工具派发到本地返回的区间。横轴从后端开始记录算起，底部总耗时从面板启动任务算起。空白表示没有对应计时，缺少结束记录的步骤不参与最长耗时比较。
 
-从「更多操作」查看「本机权限」，开发版也可点权限状态。按驱动实际返回值显示。macOS 可打开授权引导并重新检查。首次开麦才请求麦克风权限，本机听写还需语音识别权限。文字输入无需语音授权。
+从「更多操作」查看「本机权限」，开发版也可点权限状态。macOS 可打开授权引导并重新检查，普通模式听写只需麦克风权限。Windows 请允许桌面应用访问麦克风。文字输入无需语音授权。
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**语音。** macOS 和 Windows 都用 `uv run --no-sync jiuwen-cua` 打开悬浮窗，再手动开麦。开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。`uv sync` 只安装运行库。Windows 首次打开悬浮窗时，会在后台把约 230 MB 的本机语音模型下载到 `~/.computer-use/voice`，并校验后复用；文字任务可以同时进行。如果这时开麦，面板会显示下载进度，完成后再开始收音。也可提前执行 `uv run --no-sync python -m computer_use_agent.voice.model`。
+**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 167 MB 的中文 Zipformer。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#普通话听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
+
+**普通话听写。** 手动开麦后持续收音。Windows 和 macOS 普通模式共用分句、更正和开麦预热逻辑。稳定短语可在说话中或短暂停顿时提前提交，约 1.2 秒停顿后定稿。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前结束本句。关麦后继续识别已录入的尾音。两端实时模式均在检测到人声后流式发送原始语音。Windows 首次在实时模式开麦时单独准备 Silero 人声检测模型。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
@@ -175,7 +177,7 @@ uv run --no-sync jiuwen-cua --dev
 **运行选项**
 
 - 悬浮窗和 `--text` 均可运行脚本、跨应用操作，遵循 Agent 配置和系统权限。仅连接可信的模型服务。需要禁用全局输入时在配置中设置 `allow_global_input: false`。SDK 仍可通过 `app.read(window=ref)` 等方法指定单次操作的窗口。
-- Linux 沿用 SDK 能力。X11 可通过 `xprop` 读取前台窗口，Wayland 仅提供已有的无障碍能力。Windows 语音与 macOS 使用同一条 `jiuwen-cua` 命令，开麦后在本机听写或发送原始语音。
+- Linux 沿用 SDK 能力。X11 可通过 `xprop` 读取前台窗口，Wayland 仅提供已有的无障碍能力。Windows 语音与 macOS 使用同一条 `openjiuwen-cua` 命令，开麦后在本机听写或发送原始语音。
 - 两个入口都可通过 `--config` 指定 `.yaml`、`.yml` 或 `.json` 文件。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
 - 单模型旧配置继续支持 `API_KEY` 等环境变量和原有的 `realtime.json`，仍可用模型菜单。新增多个模型时，将各自的连接配置放到 `models` 中，普通模型用 `api_key_env` 指定密钥变量名。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 仅用于本机回环服务。
@@ -187,8 +189,8 @@ uv run --no-sync jiuwen-cua --dev
 下面的示例可在 Qwen4、百炼 Qwen Omni 和 OpenAI Realtime 之间切换。百炼使用 `DASHSCOPE_API_KEY`，实时模型还需同一业务空间的 `DASHSCOPE_WORKSPACE_ID`。OpenAI 实时模型使用 `OPENAI_REALTIME_API_KEY`。仅需配置所选模型的凭据。
 
 ```sh
-uv sync --python 3.12 --no-dev --extra agent --extra realtime
-uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
+uv sync --python 3.12 --no-dev --extra live --extra realtime
+uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
 ```
 
 实时悬浮窗固定启用桌面操作与自动跟随。发送任务时尝试采集前台窗口，之后跟随工具实际定位的目标。采集不可用时可使用同一工具回执中已核实的目标窗口截图。全局键鼠遵循宿主授权，界面无开关。统一清单可在顶层设置 `allow_global_input: true` 明确授权，实时模式默认不授权。配置中的 `max_calls` 可限制实时工具调用次数。

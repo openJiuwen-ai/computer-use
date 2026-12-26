@@ -29,7 +29,6 @@ _INFO = plistlib.dumps(
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,
         "NSMicrophoneUsageDescription": "普通模式使用麦克风在本机听写。实时模式录音时将原始语音发送给模型。",
-        "NSSpeechRecognitionUsageDescription": "在本机将普通话语音转成指令，转写过程不会上传音频。",
     }
 )
 
