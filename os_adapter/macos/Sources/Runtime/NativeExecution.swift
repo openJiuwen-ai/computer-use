@@ -11,6 +11,7 @@ import ApplicationServices
     let cancelActive: () -> Void
     let preview = WindowPreviewStream()
     let drags = NativeDragSession()
+    let openPanel = NativeOpenPanel()
     var current: NativeOperation?
     var pointerActivity: AgentPointer.Activity?
     var retained = [String: NativeOperation]()
@@ -99,7 +100,7 @@ import ApplicationServices
             scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
             objects: state.applications, accessibilityActivation: state.accessibilityActivation,
             sharing: state.sharing, contracts: self, drags: drags, recordEffect: state.recordEffect,
-            windowReads: state.applications.chromiumWindowReads)
+            windowReads: state.applications.chromiumWindowReads, openPanel: openPanel)
     }
     var launchAccess: NativeLaunchAccess {
         NativeLaunchAccess(

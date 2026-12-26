@@ -44,6 +44,12 @@ enum NativeCommandResult {
         launch: NativeLaunchAccess
     ) async throws -> NativeCommandResult {
         switch method {
+        case "prepareOpenPanel":
+            return try .fields(control.openPanel.prepare(raw, directory: query.directory))
+        case "observeOpenPanel":
+            return try .fields(control.openPanel.observe(raw))
+        case "cancelOpenPanel":
+            return try await .fields(control.openPanel.cancel(raw, recordEffect: control.recordEffect))
         case "dragState": return try .fields(resource.drags.state(raw))
         case "compactActivityScope":
             let fields = try object(raw, keys: ["activityScope", "coveredBy"])
