@@ -1,0 +1,253 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Exercise Windows local dictation without network, microphones or model downloads."""
+
+import hashlib
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from computer_use_agent.cli import desktop_build
+
+
+def test_windows_voice_uses_the_installed_interpreter(monkeypatch):
+    monkeypatch.setattr(desktop_build, "_prepare", lambda: ("desktop", "electron"))
+    monkeypatch.setattr(sys, "platform", "win32")
+    command = desktop_build.desktop_command()
+    assert command[-2:] == ["--native", sys.executable]
+
+
+def test_voice_dependencies_belong_to_the_windows_panel():
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    for package in ("sherpa-onnx", "sounddevice", "webrtcvad-wheels", "numpy"):
+        assert any(item.startswith(package) and "win32" in item for item in project["optional-dependencies"]["live"])
+        assert not any(item.startswith(package) for item in project["dependencies"])
+
+
+def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatch):
+    from computer_use_agent.cli import voice_model
+
+    src = tmp_path / "本地模型"
+    src.mkdir()
+    monkeypatch.setattr(voice_model, "MODEL_DIR", tmp_path / "cache" / "version")
+    monkeypatch.setattr(voice_model, "HASHES", {"encoder.onnx": hashlib.sha256(b"model").hexdigest()})
+    file = src / "encoder.onnx"
+    file.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="校验"):
+        voice_model.prepare(src)
+    assert not voice_model.MODEL_DIR.exists()
+    file.write_bytes(b"model")
+    target = voice_model.prepare(src) / file.name
+    file.unlink()
+    assert voice_model.prepare(src) == target.parent
+    target.write_bytes(b"bad")
+    file.write_bytes(b"model")
+    voice_model.prepare(src)
+    assert target.read_bytes() == b"model"
+
+
+class Decoder:
+    def __init__(self):
+        self.audio = []
+
+    def feed(self, audio, *, final=False):
+        self.audio.append(audio)
+        return "打开浏览器" if final else "打开"
+
+
+def phrase():
+    from computer_use_agent.cli.windows_voice import Dictation
+
+    events = []
+    decoder = Decoder()
+    return Dictation(decoder, events.append), events, decoder
+
+
+def test_continuous_dictation_retains_onset_and_submits_once_after_pause():
+    voice, events, decoder = phrase()
+    for i in range(10):
+        voice.accept(b"lead", False, i * 0.02)
+    for i in range(10, 20):
+        voice.accept(b"speech", True, i * 0.02)
+    for i in range(20, 70):
+        voice.accept(b"quiet", False, i * 0.02)
+    assert [event["type"] for event in events] == ["activity", "transcript"]
+    assert b"lead" in b"".join(decoder.audio)
+    for i in range(70, 100):
+        voice.accept(b"quiet", False, i * 0.02)
+    voice.finish()
+    assert [event["text"] for event in events if event.get("final")] == ["打开浏览器"]
+    for i in range(100, 110):
+        voice.accept(b"more", True, i * 0.02)
+    voice.finish()
+    assert sum(bool(e.get("final")) for e in events) == 2
+
+
+def test_follow_up_uses_capture_time_even_if_first_text_arrives_late():
+    voice, events, _ = phrase()
+    voice.deadline = 5
+    for i in range(12):
+        voice.accept(b"speech", True, 4.98 + i * 0.02)
+    voice.finish()
+    assert events[-1]["final"] and not any(e["type"] == "expired" for e in events)
+
+
+def test_late_onset_cannot_start_a_task():
+    voice, events, _ = phrase()
+    voice.deadline = 5
+    for i in range(12):
+        voice.accept(b"late", True, 5 + i * 0.02)
+    voice.finish()
+    assert events == [{"type": "expired"}]
+
+
+def test_worker_closes_on_mute_and_drops_old_audio(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    class Microphone:
+        samplerate = 16000
+        channels = 1
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    devices = []
+
+    def open_device(callback):
+        device = Microphone()
+        devices.append(device)
+        return device
+
+    monkeypatch.setattr(voice, "open_microphone", open_device)
+    monkeypatch.setattr(voice, "load_recognizer", object)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio: True)
+    monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
+    events = []
+    worker = voice.Worker(events.append)
+    worker.warm()
+    assert not devices
+    worker.command({"action": "listen", "capture": "one"})
+    worker.step()
+    assert not [e for e in events if e["type"] == "ready"]
+    worker.capture_block("one", b"frame", 1.0)
+    worker.step()
+    assert events[-1] == {"type": "ready", "capture": "one"}
+    worker.command({"action": "mute", "capture": "one"})
+    worker.step()
+    assert devices[0].closed
+    worker.command({"action": "listen", "capture": "two"})
+    worker.step()
+    for i in range(5):
+        worker.capture_block("one", b"speech", 2.0 + i * 0.02)
+        worker.step()
+    assert not [e for e in events if e["type"] == "transcript"]
+    worker.close()
+    assert devices[1].closed
+
+
+def test_mute_during_warmup_never_opens_device(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    worker = voice.Worker(lambda event: None)
+    monkeypatch.setattr(voice, "open_microphone", lambda callback: pytest.fail("opened after cancellation"))
+    worker.command({"action": "listen", "capture": "one"})
+    worker.command({"action": "mute", "capture": "one"})
+    worker.step()
+    worker.step()
+
+
+def test_capture_failure_does_not_leak_details_and_can_retry(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    def denied(callback):
+        raise OSError("private device name")
+
+    monkeypatch.setattr(voice, "open_microphone", denied)
+    monkeypatch.setattr(voice, "load_recognizer", object)
+    events = []
+    worker = voice.Worker(events.append)
+    for capture in ("one", "two"):
+        worker.command({"action": "listen", "capture": capture})
+        worker.step()
+        assert events[-1]["type"] == "failure" and events[-1]["capture"] == capture
+        assert "麦克风" in events[-1]["error"] and "private" not in str(events)
+
+
+def test_unavailable_default_input_reports_windows_permission_guidance(monkeypatch):
+    from types import SimpleNamespace
+
+    from computer_use_agent.cli import windows_voice as voice
+
+    class DeviceError(Exception):
+        pass
+
+    def no_device(kind):
+        raise DeviceError("private device")
+
+    driver = SimpleNamespace(query_devices=no_device, PortAudioError=DeviceError)
+    monkeypatch.setitem(sys.modules, "sounddevice", driver)
+    monkeypatch.setattr(voice, "load_recognizer", object)
+    events = []
+    worker = voice.Worker(events.append)
+    worker.command({"action": "listen", "capture": "test"})
+    worker.step()
+    assert "隐私设置" in events[-1]["error"]
+
+
+def test_speech_activity_and_final_share_a_phrase_id():
+    voice, events, _ = phrase()
+    for i in range(5):
+        voice.accept(b"voice", True, i * 0.02)
+    voice.finish()
+    assert [event.get("phrase") for event in events] == [1, 1, 1]
+
+
+def test_microphone_falls_back_to_device_format_and_keeps_started_handle(monkeypatch):
+    from types import SimpleNamespace
+
+    from computer_use_agent.cli.windows_voice import open_microphone
+
+    class DeviceError(Exception):
+        pass
+
+    class Input:
+        def __init__(self, **options):
+            if options["samplerate"] != 44100 or options["channels"] != 2:
+                raise DeviceError
+            self.blocksize = options["blocksize"]
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+    driver = SimpleNamespace(
+        query_devices=lambda kind: {"max_input_channels": 2, "default_samplerate": 44100},
+        PortAudioError=DeviceError,
+        RawInputStream=Input,
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", driver)
+    device = open_microphone(lambda *args: None)
+    assert device.started and device.blocksize == 882
+
+
+def test_native_callback_failure_closes_device_and_notifies_panel(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    class NativeError(Exception):
+        pass
+
+    events = []
+    worker = voice.Worker(events.append)
+    worker.requested = worker.capture = "one"
+    monkeypatch.setattr(worker, "warm", lambda: None)
+
+    def fail_step():
+        raise NativeError("driver internals")
+
+    monkeypatch.setattr(worker, "step", fail_step)
+    with pytest.raises(NativeError):
+        worker.run()
+    assert events[-1]["type"] == "failure" and events[-1]["capture"] == "one"
+    assert "driver internals" not in str(events) and not worker.capture

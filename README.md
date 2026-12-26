@@ -55,7 +55,7 @@ Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md,
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
 | Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
-| Desktop text input and macOS voice | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
+| Desktop text input and voice on Windows and macOS | **openJiuwen CUA** | [Start the floating panel](#openjiuwen-cua-floating-panel) |
 | Text tasks, streaming audio and images | **Qwen Omni Realtime / OpenAI Realtime** | [Window observation and desktop tools (中文)](docs/realtime.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -135,10 +135,10 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 ### openJiuwen CUA floating panel
 
-macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Voice input is currently available on macOS. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
+macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device Mandarin dictation in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra agent
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
 uv run --no-sync computer-use-agent --init-config
 ```
@@ -158,11 +158,13 @@ The first launch installs locked dependencies and compiles the app under `~/.com
 
 In **调试 → 耗时**, blue bars show model requests and green bars show tool calls. The legend updates each category’s cumulative duration and share of the combined call time as the task runs. Overlapping calls count separately. Click **最长** or a completed step to inspect the round in **轨迹**. Hover or copy to see time ranges and tool call IDs. Standard mode measures between Agent hooks. Realtime mode measures model requests through the full response and desktop dispatch through the local result. The chart starts when host tracing begins. The footer clock starts when the panel starts the task. Gaps are uninstrumented. Unfinished steps are excluded from the longest duration.
 
-Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. macOS offers authorization guidance and a refresh action. Voice input requests Microphone access on first use. Local dictation also requires Speech Recognition. Text input requires neither.
+Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. macOS dictation requires Microphone and Speech Recognition access. On Windows, allow desktop apps to access the microphone. Text input requires neither.
 
 **Switch models** through **更多操作 → 模型** or click the model name in the developer view. The menu displays `label`, falling back to `model`. In the [shared configuration](docs/examples/models.yaml), `default_model` selects the startup entry. The protocol is `chat_completions` or `responses` for standard mode and `realtime` for realtime mode. Use `--model-id voice` to choose a startup model. Switch while idle with the microphone off. Success starts a fresh session and restores the model’s draft. Failure preserves the previous session.
 
-**Voice on macOS.** Click the mic to start continuous listening. Pausing for about 1.2 seconds submits the phrase. Standard mode sends the final on-device Mandarin transcript. Realtime mode streams original audio after local speech detection.
+**Windows setup.** Run `uv run --no-sync jiuwen-cua-voice` once during installation or [import offline](docs/realtime.md#windows-普通话听写) with `uv run --no-sync jiuwen-cua-voice --import-dir D:\zipformer`. Speech recognition runs offline on the CPU and needs no API key. The configured Agent model receives final text and may charge for tasks.
+
+**Dictation.** Click the mic to start continuous listening. Pause for about 1.2 seconds to submit a phrase or press Ctrl+Enter on Windows or ⌘ Enter on macOS. Standard mode sends the final on-device Mandarin transcript. Realtime mode accepts text on Windows and streams original audio after local speech detection on macOS.
 
 - Each complete phrase during execution adds to the current task. Listening continues for five seconds after the answer. A phrase started in that interval can finish. Nearby voices may also become task input. Text tasks leave the microphone off.
 - Muting stops capture while the task continues. In standard mode, 停止任务 stops the task without changing microphone state. The next phrase starts a new task. Esc cancels the task and mutes the microphone. Check the desktop for any actions already dispatched.
@@ -183,7 +185,7 @@ In standard mode, raw audio stays local. Instructions, conversation history and 
 The example lets you switch between Qwen4, Qwen Omni and OpenAI Realtime. Model Studio uses `DASHSCOPE_API_KEY` and also needs `DASHSCOPE_WORKSPACE_ID` for realtime. OpenAI Realtime uses `OPENAI_REALTIME_API_KEY`. Only the selected account needs credentials.
 
 ```sh
-uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv sync --python 3.12 --no-dev --extra live --extra realtime
 uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 

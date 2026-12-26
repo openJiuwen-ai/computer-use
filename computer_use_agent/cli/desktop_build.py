@@ -78,4 +78,6 @@ def desktop_command(*, dev=False, realtime=False):
         command.append("--realtime")
     if sys.platform == "darwin":
         command.extend(["--native", os.fspath(panel_executable().parents[2])])
+    elif sys.platform == "win32":
+        command.extend(["--native", sys.executable])
     return command

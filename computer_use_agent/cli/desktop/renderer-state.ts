@@ -61,10 +61,11 @@ const settings = {
   configError: "",
   notice: "",
 };
-const voiceState = { active: false, speaking: false, recordingFirst: false, transcript: "", remaining: 0 };
+const voiceState = { active: false, preparing: false, speaking: false, recordingFirst: false, transcript: "", remaining: 0 };
 const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "" };
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
+const voiceEnabled = () => bridge.voice && !(bridge.windows && isRealtime());
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
 const modeName = (model: ModelChoice) => (model.mode === "realtime" ? "实时模式" : "普通模式");
 

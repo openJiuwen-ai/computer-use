@@ -81,3 +81,70 @@ export function nativePort(bundle: string, receive: (frame: Frame) => Promise<vo
   }
   return { send, foreground, close };
 }
+
+// Windows uses a private Python process so native inference cannot stall the panel or the Agent.
+export function windowsVoicePort(python: string, receive: (frame: Frame) => Promise<void>) {
+  function start() {
+    const proc = spawn(python, ["-I", "-u", "-X", "utf8", "-m", "computer_use_agent.cli.windows_voice"], {
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const failed = () => {
+      if (child !== proc) return;
+      close();
+      void receive({ type: "unavailable" });
+    };
+    proc.on("error", failed);
+    proc.on("exit", failed);
+    proc.stdin.on("error", failed);
+    const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    lines.on("error", failed);
+    lines.on("line", (line) => {
+      if (child !== proc) return;
+      try {
+        const frame = JSON.parse(line);
+        if (!activeCapture || frame.capture !== activeCapture) return;
+        // PortAudio enumerates devices on initialization. Restart after a disconnect to discover replacements.
+        if (frame.type === "failure") close();
+        if (frame.type === "ready") clearTimeout(timer);
+        void receive(frame).catch(failed);
+      } catch {
+        failed();
+      }
+    });
+    return proc;
+  }
+  let child: ReturnType<typeof start> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let activeCapture: unknown;
+  function close() {
+    clearTimeout(timer);
+    activeCapture = undefined;
+    const proc = child;
+    child = undefined;
+    if (!proc) return;
+    proc.stdin.end();
+    const force = setTimeout(() => proc.kill(), 2500);
+    force.unref();
+    proc.once("exit", () => clearTimeout(force));
+  }
+  function send(frame: Frame) {
+    if (frame.action === "permissions") return;
+    if (frame.action === "unload") return close();
+    if (frame.action === "warm" || frame.action === "listen") child ??= start();
+    if (!child || frame.action === "warm") return;
+    if (frame.action === "listen") {
+      clearTimeout(timer);
+      activeCapture = frame.capture;
+      timer = setTimeout(() => {
+        close();
+        void receive({ type: "failure", capture: frame.capture, error: "听写准备超时，请重新开麦。" });
+      }, 30000);
+    } else if (frame.action === "mute") {
+      clearTimeout(timer);
+      activeCapture = undefined;
+    }
+    child.stdin.write(JSON.stringify(frame) + "\n");
+  }
+  return { send, foreground: async () => ({}), close };
+}

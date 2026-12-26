@@ -21,6 +21,9 @@ export class Bridge {
   private stopping = false;
   private busy = false;
   private capture = "";
+  private preparing = false;
+  private lastPhrase = 0;
+  private currentPhrase = 0;
   private speaking = false;
   private utterance = "";
   private text = "";
@@ -33,6 +36,7 @@ export class Bridge {
     private ports: Ports,
     private dev: boolean,
     realtime = false,
+    private windows = false,
   ) {
     this.realtime = realtime;
   }
@@ -58,7 +62,8 @@ export class Bridge {
   private listen(error?: string) {
     this.ports.view({
       type: "voice",
-      active: !!this.capture,
+      active: !!this.capture && !this.preparing,
+      preparing: this.preparing,
       speaking: this.speaking,
       recordingFirst: this.realtime && this.speaking && !this.utterance,
       text: this.dev ? this.text : undefined,
@@ -94,6 +99,7 @@ export class Bridge {
       }
     }
     this.capture = this.utterance = "";
+    this.preparing = false;
     this.speaking = false;
     this.clearDeadline();
     this.listen(error);
@@ -137,6 +143,12 @@ export class Bridge {
       this.token = "";
       if (this.capture) this.mute();
     } else {
+      if (this.windows && this.speaking) {
+        this.lastPhrase = this.currentPhrase;
+        this.speaking = false;
+        this.text = "";
+        this.listen();
+      }
       this.revision++;
       this.write({ type: "stop" });
     }
@@ -182,6 +194,7 @@ export class Bridge {
         this.stop();
         break;
       case "mic":
+        if (this.windows && this.realtime) return;
         if (this.capture) {
           this.ports.releaseFocus();
           return this.mute();
@@ -189,6 +202,8 @@ export class Bridge {
         if (this.switching) return;
         this.ports.releaseFocus();
         this.capture = randomUUID();
+        this.preparing = this.windows;
+        this.currentPhrase = this.lastPhrase = 0;
         this.listen();
         if (this.busy && this.realtime) this.write({ action: "monitor_on", id: this.token });
         this.ports.native({ action: "listen", realtime: this.realtime, activeTask: this.busy, capture: this.capture });
@@ -202,7 +217,7 @@ export class Bridge {
 
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
-    if (msg.type === "ready") this.ports.native({ action: "permissions" });
+    if (msg.type === "ready" && !this.windows) this.ports.native({ action: "permissions" });
     if (msg.type === "permissions") {
       this.local = { microphone: msg.microphone, speech: msg.speech };
       if (this.grants.type) this.ports.view({ ...this.grants, ...this.local, request: undefined });
@@ -211,7 +226,16 @@ export class Bridge {
     if (msg.type === "unavailable" && this.capture) return this.mute("本机语音组件不可用。");
     if (msg.type === "start" && this.opening) await this.opening;
     if (!this.capture || msg.capture !== this.capture) return;
+    if (this.windows && typeof msg.phrase === "number") {
+      if (msg.phrase <= this.lastPhrase) return;
+      this.currentPhrase = msg.phrase;
+    }
     switch (msg.type) {
+      case "ready":
+        if (!this.preparing) return;
+        this.preparing = false;
+        this.listen();
+        break;
       case "expired":
         if (this.waiting) this.mute();
         break;
@@ -234,6 +258,7 @@ export class Bridge {
         this.speaking = !msg.final;
         this.clearDeadline();
         if (msg.final) {
+          if (typeof msg.phrase === "number") this.lastPhrase = msg.phrase;
           const text = this.text.trim();
           this.text = "";
           if (text && !this.stopping && (this.busy || (this.token && this.linked))) {
@@ -300,7 +325,10 @@ export class Bridge {
         this.revision = 0;
         this.linked = false;
         this.token = "";
-        if (msg.type === "mode") this.realtime = msg.mode === "realtime";
+        if (msg.type === "mode") {
+          this.realtime = msg.mode === "realtime";
+          if (this.windows) this.ports.native({ action: this.realtime ? "unload" : "warm" });
+        }
       }
     }
     if (msg.generation !== this.generation) return;

@@ -137,7 +137,7 @@ function sessionView(task?: PanelTask) {
   );
 }
 function debugView() {
-  const labels = ["轨迹", "事件", bridge.voice ? "音视频" : "画面", "会话", "耗时"];
+  const labels = ["轨迹", "事件", voiceEnabled() ? "音视频" : "画面", "会话", "耗时"];
   const tabs = labels.map((name, j) => button("tab-" + j, name, name, ui.tab === j ? "active" : "")).join("");
   const task = visibleTask();
   let content = "";
@@ -151,7 +151,7 @@ function debugView() {
     case 2:
       content = pair("最近画面", pictureStatus());
       if (task?.reason) content += pair("采集异常", task.reason, "warn");
-      if (bridge.voice) content += pair("音频", audioStatus()) + pair("语音提交", "停顿约 1.2 秒自动发送");
+      if (voiceEnabled()) content += pair("音频", audioStatus()) + pair("语音提交", "停顿约 1.2 秒自动发送");
       break;
     case 3:
       content = sessionView(task);

@@ -110,8 +110,8 @@ function checkPermissions(guide = false) {
 }
 function selectModel(model?: ModelChoice) {
   if (settings.switching) return;
-  if (running() || voiceState.active) {
-    tell(bridge.voice ? "请先结束任务并关麦" : "请先结束任务");
+  if (running() || voiceState.active || voiceState.preparing) {
+    tell(voiceEnabled() ? "请先结束任务并关麦" : "请先结束任务");
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -225,8 +225,9 @@ function acknowledge(message: PanelEvent) {
 }
 let countdown = 0;
 function voiceUpdate(event: PanelEvent) {
-  if (!bridge.voice) return;
+  if (!voiceEnabled()) return;
   voiceState.active = event.active === true;
+  voiceState.preparing = event.preparing === true;
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;

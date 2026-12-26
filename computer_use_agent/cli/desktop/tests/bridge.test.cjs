@@ -3,6 +3,27 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge } = require("../dist/bridge.js");
 
+test("a late Windows device failure cannot close the next capture", async (t) => {
+  const { EventEmitter } = require("node:events");
+  const { PassThrough } = require("node:stream");
+  const proc = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), kill() {},
+  });
+  t.mock.method(require("node:child_process"), "spawn", () => proc);
+  const { windowsVoicePort } = require("../dist/native.js");
+  const events = [];
+  const port = windowsVoicePort("python", async (frame) => events.push(frame));
+  port.send({ action: "listen", capture: "old" });
+  port.send({ action: "mute", capture: "old" });
+  port.send({ action: "listen", capture: "new" });
+  for (const frame of [{ type: "failure", capture: "old" }, { type: "ready", capture: "new" }]) {
+    proc.stdout.write(JSON.stringify(frame) + "\n");
+  }
+  port.close();
+  proc.emit("exit");
+  assert.deepEqual(events, [{ type: "ready", capture: "new" }]);
+});
+
 function setup(realtime = false, foreground = async () => ({})) {
   const host = [],
     view = [],
@@ -24,6 +45,52 @@ function setup(realtime = false, foreground = async () => ({})) {
   const audio = (type, fields) => bridge.native({ type, capture, ...fields });
   return { bridge, host, view, native, cmd, audio };
 }
+test("Windows waits for actual capture and ignores cancelled, duplicate and realtime speech", async () => {
+  const host = [], view = [], native = [];
+  const ports = {
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  };
+  const bridge = new Bridge(ports, false, false, true);
+  bridge.command({ action: "mic" });
+  const capture = native.at(-1).capture;
+  assert.equal(view.at(-1).preparing, true);
+  assert.equal(view.at(-1).active, false);
+  await bridge.native({ type: "ready", capture });
+  assert.equal(view.at(-1).active, true);
+  const final = { type: "transcript", capture, phrase: 1, text: "打开", final: true };
+  await bridge.native(final);
+  await bridge.native(final);
+  assert.deepEqual(host.map(m => m.text), ["打开"]);
+  bridge.host({ type: "status", id: "1", busy: false });
+  assert.equal(native.at(-1).action, "deadline");
+  await bridge.native({ ...final, phrase: 2, text: "改成明天" });
+  assert.equal(host.at(-1).type, "speech");
+  assert.equal(host.at(-1).id, "1");
+  bridge.command({ action: "interrupt" });
+  await bridge.native({ ...final, phrase: 3 });
+  assert.deepEqual(host.map(m => m.type), ["text", "speech", "stop"]);
+  const count = native.length;
+  new Bridge(ports, false, true, true).command({ action: "mic" });
+  assert.equal(native.length, count);
+});
+
+test("stopping a Windows task drops the unfinished supplement but keeps listening", async () => {
+  const host = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view() {}, native: m => native.push(m), releaseFocus() {},
+  }, true, false, true);
+  bridge.command({ action: "mic" });
+  const capture = native.at(-1).capture;
+  await bridge.native({ type: "ready", capture });
+  await bridge.native({ type: "transcript", capture, phrase: 1, text: "第一句", final: true });
+  await bridge.native({ type: "activity", capture, phrase: 2 });
+  bridge.command({ action: "stop" });
+  await bridge.native({ type: "transcript", capture, phrase: 2, text: "过期的补充", final: true });
+  await bridge.native({ type: "transcript", capture, phrase: 3, text: "新任务", final: true });
+  assert.deepEqual(host.map(m => m.text), ["第一句", undefined, "新任务"]);
+  assert.ok(!native.some(m => m.action === "mute"));
+});
+
 test("ordinary stop followed by a new phrase before acknowledgement starts a fresh task", async () => {
   const { bridge, host, view, cmd, audio } = setup();
   cmd("submit", "first");

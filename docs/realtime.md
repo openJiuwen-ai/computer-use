@@ -82,7 +82,7 @@ uv run --no-sync computer-use-realtime --realtime-config docs/examples/realtime-
 macOS、Windows、Linux 共用 Electron + TypeScript 界面，Python 保留模型连接、凭据和桌面工具。先按[构建指南](build-from-source.md)准备平台依赖，安装 Node.js 22.12+ 和 npm。首次启动按锁文件构建，后续复用 `~/.computer-use/desktop/` 下的缓存。macOS 13+ 还会用 Xcode 命令行工具构建签名的原生组件。
 
 ```sh
-uv sync --python 3.12 --no-dev --extra realtime --extra agent
+uv sync --python 3.12 --no-dev --extra realtime --extra live
 uv run --no-sync computer-use-build
 uv run --no-sync jiuwen-cua --realtime
 ```
@@ -98,6 +98,17 @@ uv run --no-sync jiuwen-cua --realtime
 - 模型菜单优先显示配置的 `label`，缺省时显示 `model`。空闲且关麦后可切换，失败时保留原会话，成功后恢复该模型的草稿并开启新会话。也可选择「新会话」或按 ⌘N / Ctrl+N。双击标题收起或展开，关闭窗口会请求停止任务。
 - 在「本机权限」查看实际驱动状态并重新检查。macOS 可打开授权引导。Windows 与 Linux 提供文字输入，Linux 沿用 SDK 的 X11 与 Wayland 能力，X11 可选装 `xprop` 辅助前台定位。Wayland 仅使用已有的无障碍能力。
 - 实时悬浮窗固定启用桌面操作和自动跟随。发送任务时先尝试采集前台窗口，随后跟随工具明确定位的目标。窗口范围只限制画面采样，工具仍可操作其他应用。全局键鼠由宿主控制，界面没有授权开关。统一配置需在顶层用 `allow_global_input: true` 显式授权实时全局输入。从实时入口切回普通模式时使用内置 MCP 并禁用全局输入。仅需观察时可用下文的单次命令。
+
+### Windows 普通话听写
+
+Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onnx 和流式 Zipformer 在本机 CPU 上听写。实时模式使用文字输入。安装 `live` 依赖后，选择一种方式准备约 167 MB 的中文模型。
+
+- 在线安装时运行 `uv run --no-sync jiuwen-cua-voice`。
+- 离线安装时将[指定版本的模型](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/tree/a65c41b60ff6b0a4da38b0e64eabf038861c2318)中的 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 放入同一目录，运行 `uv run --no-sync jiuwen-cua-voice --import-dir D:\zipformer`。
+
+安装器校验 SHA-256 并将文件放在 `~/.computer-use/voice/`。面板首次构建需要准备 npm 依赖和 Electron，随后可运行 `uv run --no-sync python tests/manual/live/windows_dictation.py` 离线体验开发窗口。预览仅回显文字。使用 `jiuwen-cua --dev` 执行任务时，普通 Agent 会将听写终稿发给配置的模型，可能产生费用。音频只在本机内存中处理，识别本身免密钥。
+
+在 Windows 麦克风隐私设置中允许桌面应用访问，选择默认输入设备。点麦克风，等到显示「本机听写」再说话。开发版显示临时文字，停顿约 1.2 秒自动提交，也可按 Ctrl+Enter 提前发送。每句最长约 60 秒。执行中可补充，任务结束后 5 秒内开口可继续追问。停止任务保留麦克风，Esc 停止任务并关麦。附近人声也可能触发任务。若设备断开，选好默认麦克风后重新开麦。
 
 ### macOS 语音
 

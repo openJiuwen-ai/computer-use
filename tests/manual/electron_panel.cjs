@@ -48,7 +48,8 @@ app.on("browser-window-created", (_, win) => {
       assert.equal(win.getTitle(), "openJiuwen CUA");
       assert.equal(await run('document.querySelector(".head .title").firstChild.textContent'), "openJiuwen CUA");
       if (process.platform === "darwin") assert(!report.focus);
-      assert.equal(await run('!!document.querySelector("[data-act=mic]")'), process.platform === "darwin");
+      const voice = process.platform === "darwin" || process.platform === "win32";
+      assert.equal(await run('!!document.querySelector("[data-act=mic]")'), voice);
       if (process.platform === "darwin") {
         // Use the same simulated permission state for snapshots regardless of the test machine's grants.
         await run('receive({...settings.permissions, request: "", microphone: true, speech: true})');
@@ -67,7 +68,7 @@ app.on("browser-window-created", (_, win) => {
       await checkFrame(true);
       await run('act("fold")');
       await wait(180);
-      if (!dev && process.platform === "darwin") {
+      if (!dev && voice) {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
         const initial = await micBounds();

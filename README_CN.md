@@ -55,7 +55,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| 三端文字输入，macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
+| 三端文字输入，Windows 和 macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -135,10 +135,10 @@ with Computer() as computer:
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，语音输入目前仅在 macOS 提供。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
+macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持本机普通话听写。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh
-uv sync --python 3.12 --no-dev --extra agent
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
 uv run --no-sync computer-use-agent --init-config
 ```
@@ -158,11 +158,13 @@ uv run --no-sync jiuwen-cua --dev
 
 在开发版打开「调试 → 耗时」，蓝条表示模型请求，绿条表示工具调用。图例实时显示两类调用各自的累计耗时及其占两类调用总耗时的比例，重叠区间分别计入。点击「最长」或已完成的步骤可跳转到「轨迹」查看该轮详情，悬停或复制可查看起止时间和调用 ID。普通模式按 Agent 的调用前后回调计时，实时模式记录模型请求到完整回复、桌面工具派发到本地返回的区间。横轴从后端开始记录算起，底部总耗时从面板启动任务算起。空白表示没有对应计时，缺少结束记录的步骤不参与最长耗时比较。
 
-从「更多操作」查看「本机权限」，开发版也可点权限状态。按驱动实际返回值显示。macOS 可打开授权引导并重新检查。首次开麦才请求麦克风权限，本机听写还需语音识别权限。文字输入无需语音授权。
+从「更多操作」查看「本机权限」，开发版也可点权限状态。macOS 可打开授权引导并重新检查，听写需要麦克风和语音识别权限。Windows 请允许桌面应用访问麦克风。文字输入无需语音授权。
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**macOS 语音。** 手动开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。
+**Windows 安装听写模型。** 安装时运行一次 `uv run --no-sync jiuwen-cua-voice`，或用 `uv run --no-sync jiuwen-cua-voice --import-dir D:\zipformer` [离线导入模型](docs/realtime.md#windows-普通话听写)。识别在本机 CPU 上运行，免密钥。普通 Agent 会将终稿交给配置的任务模型，可能产生费用。
+
+**普通话听写。** 手动开麦后持续收音，停顿约 1.2 秒自动提交。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前提交。普通模式只发送听写终稿。实时模式下 Windows 使用文字输入，macOS 在检测到人声后流式发送原始语音。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
@@ -183,7 +185,7 @@ uv run --no-sync jiuwen-cua --dev
 下面的示例可在 Qwen4、百炼 Qwen Omni 和 OpenAI Realtime 之间切换。百炼使用 `DASHSCOPE_API_KEY`，实时模型还需同一业务空间的 `DASHSCOPE_WORKSPACE_ID`。OpenAI 实时模型使用 `OPENAI_REALTIME_API_KEY`。仅需配置所选模型的凭据。
 
 ```sh
-uv sync --python 3.12 --no-dev --extra agent --extra realtime
+uv sync --python 3.12 --no-dev --extra live --extra realtime
 uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 

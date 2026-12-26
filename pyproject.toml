@@ -23,7 +23,13 @@ browser = ["playwright>=1.60,<2"]
 cdp = ["websockets>=15,<17"]
 mcp = ["mcp>=1.30,<2"]
 realtime = ["websockets>=15,<17", "python-socks[asyncio]>=2.8,<3", "pyyaml>=6.0,<7"]
-live = ["openjiuwen-computeruse[agent]"]
+live = [
+    "openjiuwen-computeruse[agent]",
+    "sherpa-onnx==2.0.4; sys_platform == 'win32' and python_version < '3.14'",
+    "numpy>=1.26,<3; sys_platform == 'win32' and python_version < '3.14'",
+    "sounddevice>=0.5.2,<0.6; sys_platform == 'win32' and python_version < '3.14'",
+    "webrtcvad-wheels>=2.0.14,<3; sys_platform == 'win32' and python_version < '3.14'",
+]
 agent = [
     "anyio>=4.5",
     "mcp>=1.30,<2",
@@ -61,6 +67,7 @@ dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group =
 [project.scripts]
 computer-use-realtime = "computer_use_agent.cli.realtime:cli"
 jiuwen-cua = "computer_use_agent.cli.live:main"
+jiuwen-cua-voice = "computer_use_agent.cli.voice_model:main"
 computer-use-mcp = "computer_use_mcp.server:cli"
 computer-use-isolated = "computer_use_mcp.isolated:cli"
 computer-use-build = "computer_use_native_tools.native:build_cli"

@@ -12,7 +12,7 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, timingShares, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, developerStrip, timingShares, permissionItems, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -84,6 +84,19 @@ test("missing boundaries never become completed durations", () => {
   assert.doesNotMatch(debugView(), /最长|进行中/);
   task.receive({ type: "resumed" });
   assert.doesNotMatch(debugView(), /进行中/);
+});
+
+test("Windows offers local dictation only in ordinary mode without macOS permissions", () => {
+  const ui = panel(false, true, true);
+  ui.configure({ mode: "normal" });
+  assert.match(ui.inputControls(), /开启本机听写/);
+  assert.doesNotMatch(JSON.stringify(ui.permissionItems()), /语音识别/);
+  ui.voiceState.preparing = true;
+  assert.match(ui.inputControls(), /取消准备/);
+  ui.voiceState.preparing = false;
+  ui.configure({ mode: "realtime" });
+  assert.doesNotMatch(ui.inputControls(), /data-act="mic"/);
+  assert.doesNotMatch(ui.inputHint(), /麦克风/);
 });
 
 test("close follows other controls only on Windows in both views", () => {
