@@ -24,8 +24,7 @@ export class Bridge {
   private busy = false;
   private capture = "";
   private preparing = false;
-  private lastPhrase = 0;
-  private currentPhrase = 0;
+  private downloading = false;
   private speaking = false;
   private utterance = "";
   private text = "";
@@ -108,12 +107,19 @@ export class Bridge {
     this.text = "";
   }
 
+  private cancelPreparation() {
+    // No audio is ready yet. Cancel only this opening and let older captures finish.
+    const recording = this.recordings.get(this.capture);
+    this.ports.native({ action: "mute", capture: this.capture });
+    if (recording) void this.dictationEvent(recording, { type: "drained" });
+  }
+
   private mute(error?: string) {
-    if (!this.realtime && !this.windows) this.cancelLocal();
+    if (!this.realtime) this.cancelLocal();
     this.linked = false;
-    if (this.capture && (this.realtime || this.windows)) {
+    if (this.capture && this.realtime) {
       this.ports.native({ action: "mute", capture: this.capture });
-      if (this.realtime && this.busy) {
+      if (this.busy) {
         if (this.speaking && !this.utterance) {
           this.pending++;
           this.write({ action: "cancel", id: this.token });
@@ -173,12 +179,6 @@ export class Bridge {
       this.token = "";
       if (this.capture) this.mute();
     } else {
-      if (this.windows && this.speaking) {
-        this.lastPhrase = this.currentPhrase;
-        this.speaking = false;
-        this.text = "";
-        this.listen();
-      }
       this.cancelLocal(true);
       this.revision++;
       this.write({ type: "stop" });
@@ -232,18 +232,18 @@ export class Bridge {
         if (this.windows && this.realtime) return;
         if (this.capture) {
           this.ports.releaseFocus();
-          if (this.realtime || this.windows) return this.mute();
+          if (this.realtime) return this.mute();
+          if (this.preparing) return this.cancelPreparation();
           this.ports.native({ action: "drain", capture: this.capture });
           this.capture = this.text = "";
           this.preparing = this.speaking = this.waiting = false;
           return this.listen();
         }
-        if (this.switching) return;
+        if (this.switching || this.downloading) return;
         this.ports.releaseFocus();
         this.capture = randomUUID();
         this.preparing = this.windows;
-        this.currentPhrase = this.lastPhrase = 0;
-        if (!this.realtime && !this.windows) {
+        if (!this.realtime) {
           this.write({ type: "mic_open", capture: this.capture });
           const recording = new LocalCapture(this.capture, this.dev);
           if (this.recordings.size || (this.busy && this.linked && !this.stopping)) {
@@ -340,13 +340,26 @@ export class Bridge {
 
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
+    if (msg.type === "voice_model") {
+      if (!this.realtime) {
+        this.downloading = msg.downloading === true;
+        // A long download must not leave a pending request that opens the mic much later.
+        if (this.downloading && this.capture && this.preparing) this.cancelPreparation();
+        this.ports.view(msg);
+      }
+      return;
+    }
+    if (msg.type === "unavailable" && this.downloading) {
+      this.downloading = false;
+      this.ports.view({ type: "voice_model", downloading: false, error: "听写模型准备中断，请重新开麦。" });
+    }
     if (msg.type === "ready" && !this.windows) this.ports.native({ action: "permissions" });
     if (msg.type === "permissions") {
       this.local = { microphone: msg.microphone };
       if (this.grants.type) this.ports.view({ ...this.grants, ...this.local, request: undefined });
       return;
     }
-    if (!this.realtime && !this.windows) {
+    if (!this.realtime) {
       if (msg.type === "unavailable") {
         for (const recording of this.recordings.values()) {
           await this.dictationEvent(recording, { type: "failure", error: "本机语音组件不可用。" });
@@ -359,52 +372,12 @@ export class Bridge {
     if (msg.type === "unavailable" && this.capture) return this.mute("本机语音组件不可用。");
     if (msg.type === "start" && this.opening) await this.opening;
     if (!this.capture || msg.capture !== this.capture) return;
-    if (this.windows && typeof msg.phrase === "number") {
-      if (msg.phrase <= this.lastPhrase) return;
-      this.currentPhrase = msg.phrase;
-    }
     switch (msg.type) {
-      case "ready":
-        if (!this.preparing) return;
-        this.preparing = false;
-        this.listen();
-        break;
       case "expired":
         if (this.waiting) this.mute();
         break;
       case "failure":
         this.mute(String(msg.error));
-        break;
-      case "activity":
-        this.speaking = true;
-        this.clearDeadline();
-        this.listen();
-        break;
-      case "skipped":
-        this.speaking = false;
-        this.text = "";
-        this.listen(String(msg.error));
-        if (!this.busy && this.linked) this.mute(String(msg.error));
-        break;
-      case "transcript":
-        this.text = String(msg.text || "");
-        this.speaking = !msg.final;
-        this.clearDeadline();
-        if (msg.final) {
-          if (typeof msg.phrase === "number") this.lastPhrase = msg.phrase;
-          const text = this.text.trim();
-          this.text = "";
-          if (text && !this.stopping && (this.busy || (this.token && this.linked))) {
-            this.busy = true;
-            this.ports.view({ type: "resumed", id: this.token });
-            this.write({
-              type: "speech", id: this.token, text, utterance: randomUUID(),
-              capture: this.capture, event: "final", seq: 1, version: 1,
-            });
-          } else if (text) await this.begin(text, true);
-          else if (!this.busy && this.linked) this.mute();
-        }
-        this.listen();
         break;
       case "start":
         this.speaking = true;
@@ -463,6 +436,10 @@ export class Bridge {
         this.token = "";
         if (msg.type === "mode") {
           this.realtime = msg.mode === "realtime";
+          if (this.realtime) {
+            this.downloading = false;
+            this.ports.view({ type: "voice_model", downloading: false });
+          }
           this.ports.native({ action: this.realtime ? "unload" : "warm" });
         }
       }

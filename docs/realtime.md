@@ -7,8 +7,8 @@ openJiuwen CUA 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共�
 默认读取 `config.yaml`，没有该文件时沿用 `config.json`。可选择 [YAML 示例](examples/models.yaml) 或 [JSON 示例](examples/models.json)。可直接用 `--config` 指向示例文件，或把其中的模型清单写入自己的配置。已有桌面权限、MCP 和路由设置放在顶层。
 
 ```sh
-uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
-uv run --no-sync jiuwen-cua --config docs/examples/models.yaml --model-id voice
+uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
+uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml --model-id voice
 uv run --no-sync computer-use-agent --config docs/examples/models.yaml --model-id work
 uv run --no-sync computer-use-realtime --config docs/examples/models.yaml --model-id voice --task "你好"
 ```
@@ -45,7 +45,7 @@ uv run --no-sync computer-use-realtime --config docs/examples/models.yaml --mode
 
 ```sh
 uv sync --python 3.12 --extra agent --extra realtime
-uv run --no-sync jiuwen-cua --config docs/examples/realtime-incremental.yaml
+uv run --no-sync openjiuwen-cua --config docs/examples/realtime-incremental.yaml
 uv run --no-sync computer-use-realtime --provider dashscope --audio task.wav --mode observe --metrics
 ```
 
@@ -71,7 +71,7 @@ Qwen 适配器按阶段更新可见工具，并在收到响应后独立核对。
 原来的普通单模型 `config.json` 没有 `protocol` 时仍按普通模式加载，保留环境变量覆盖和模型菜单切换。原来的 `realtime.json` 继续识别 `provider`、`model` 和 `region`，默认使用百炼 Qwen Omni。无需重写旧文件。
 
 ```sh
-uv run --no-sync jiuwen-cua --realtime --realtime-config docs/examples/realtime-openai.json
+uv run --no-sync openjiuwen-cua --realtime --realtime-config docs/examples/realtime-openai.json
 uv run --no-sync computer-use-realtime --realtime-config docs/examples/realtime-dashscope.json --task "你好"
 ```
 
@@ -84,10 +84,10 @@ macOS、Windows、Linux 共用 Electron + TypeScript 界面，Python 保留模�
 ```sh
 uv sync --python 3.12 --no-dev --extra realtime --extra live
 uv run --no-sync computer-use-build
-uv run --no-sync jiuwen-cua --realtime
+uv run --no-sync openjiuwen-cua --realtime
 ```
 
-| 正式版 · `jiuwen-cua` | 开发版 · `jiuwen-cua --dev` |
+| 正式版 · `openjiuwen-cua` | 开发版 · `openjiuwen-cua --dev` |
 | --- | --- |
 | ![正式版输入框和麦克风](assets/jiuwen-cua-release.png) | ![开发版模型、权限和调试入口](assets/jiuwen-cua-dev.png) |
 
@@ -96,23 +96,23 @@ uv run --no-sync jiuwen-cua --realtime
 - 默认正式版。添加 `--dev` 打开开发版。省略 `--realtime` 使用配置中的默认模型。可组合 `--config`、`--model-id`。单次普通文字任务仍用 `--text`。
 - 正式版执行时保留输入框，发送按钮变为停止按钮。执行中可编辑下一条草稿，回车不会打断当前任务。正式版要求模型只调用工具并返回任务状态，只有需要补充信息时才展示追问。受阻或结果未核实时会显示状态。听写文本、语音上传过程、窗口来源和调试信息保持隐藏。开发版「调试」提供轨迹、事件、音视频、会话和耗时五个页签。点击耗时瀑布图中已完成的步骤可查看对应轮次的轨迹。轨迹只展示实际收到的公开输出、调用参数和对应回执，省略二进制附件，不为显示另行请求模型。轨迹可能含敏感信息，复制前请检查。
 - 模型菜单优先显示配置的 `label`，缺省时显示 `model`。空闲且关麦后可切换，失败时保留原会话，成功后恢复该模型的草稿并开启新会话。也可选择「新会话」或按 ⌘N / Ctrl+N。双击标题收起或展开，关闭窗口会请求停止任务。
-- 在「本机权限」查看实际驱动状态并重新检查。macOS 可打开授权引导。Windows 与 Linux 提供文字输入，Linux 沿用 SDK 的 X11 与 Wayland 能力，X11 可选装 `xprop` 辅助前台定位。Wayland 仅使用已有的无障碍能力。
+- 在「本机权限」查看实际驱动状态并重新检查。macOS 可打开授权引导。Windows 普通模式支持本机听写，Linux 提供文字输入并沿用 SDK 的 X11 与 Wayland 能力，X11 可选装 `xprop` 辅助前台定位。Wayland 仅使用已有的无障碍能力。
 - 实时悬浮窗固定启用桌面操作和自动跟随。发送任务时先尝试采集前台窗口，随后跟随工具明确定位的目标。窗口范围只限制画面采样，工具仍可操作其他应用。全局键鼠由宿主控制，界面没有授权开关。统一配置需在顶层用 `allow_global_input: true` 显式授权实时全局输入。从实时入口切回普通模式时使用内置 MCP 并禁用全局输入。仅需观察时可用下文的单次命令。
 
 ### 普通话听写模型
 
-macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onnx 和流式 Zipformer 在本机 CPU 上听写。安装 `live` 依赖后，选择一种方式准备约 167 MB 的中文模型。
+macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onnx 和流式 Zipformer 在本机 CPU 上听写。安装 `live` 依赖后，两端共用约 167 MB 的中文模型。
 
-- 在线安装时运行 `uv run --no-sync jiuwen-cua-voice`。
-- 离线安装时将[指定版本的模型](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/tree/a65c41b60ff6b0a4da38b0e64eabf038861c2318)中的 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 放入同一目录，运行 `uv run --no-sync jiuwen-cua-voice --import-dir /path/to/zipformer`，用实际目录替换示例路径。
+- 首次启动普通模式时，面板在后台从 Hugging Face 下载模型。下载期间仍可输入文字。下载失败后可重新开麦重试，或离线导入。仅启动实时模式不会下载模型。
+- 离线安装时将[指定版本的模型](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/tree/a65c41b60ff6b0a4da38b0e64eabf038861c2318)中的 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 放入同一目录，运行 `uv run --no-sync openjiuwen-cua --import-voice /path/to/zipformer`，用实际目录替换示例路径。
 
-安装器校验 SHA-256 并将文件放在 `~/.computer-use/voice/`。面板运行时只读本地文件，缺少模型时可继续使用文字输入。
+两种方式都按固定版本校验 SHA-256，将文件保存在 `~/.computer-use/voice/`。后续启动复用校验通过的文件，只补齐缺失或损坏的文件。
 
 ### Windows 普通话听写
 
-实时模式使用文字输入。面板首次构建需要准备 npm 依赖和 Electron，随后可运行 `uv run --no-sync python tests/manual/live/windows_dictation.py` 离线体验开发窗口。预览仅回显文字。使用 `jiuwen-cua --dev` 执行任务时，普通 Agent 会将听写终稿发给配置的模型，可能产生费用。音频只在本机内存中处理，识别本身免密钥。
+实时模式使用文字输入。面板首次构建需要准备 npm 依赖和 Electron，随后可运行 `uv run --no-sync python tests/manual/live/windows_dictation.py` 离线体验开发窗口。预览仅回显文字。普通模式使用 sounddevice 录音、WebRTC VAD 检测人声。识别在本机完成，音频只在内存中处理。
 
-在 Windows 麦克风隐私设置中允许桌面应用访问，选择默认输入设备。点麦克风，等到显示「本机听写」再说话。开发版显示临时文字，停顿约 1.2 秒自动提交，也可按 Ctrl+Enter 提前发送。每句最长约 60 秒。执行中可补充，任务结束后 5 秒内开口可继续追问。停止任务保留麦克风，Esc 停止任务并关麦。附近人声也可能触发任务。若设备断开，选好默认麦克风后重新开麦。
+在 Windows 麦克风隐私设置中允许桌面应用访问，选择默认输入设备。点麦克风，等到显示「本机听写」再说话。开发版显示临时文字，停顿约 1.2 秒定稿，也可按 Ctrl+Enter 提前结束本句。每句最长约 60 秒。执行中可补充，任务结束后 5 秒内开口可继续追问。停止任务保留麦克风，Esc 停止任务并关麦。附近人声也可能触发任务。若设备断开，选好默认麦克风后重新开麦。
 
 #### 用 WAV 验证 Windows 面板
 
@@ -132,19 +132,22 @@ uv run --no-sync python tests/manual/live/windows_replay.py --release example.wa
 | 普通 | 本机听写的分句、更正和终稿，原始音频留在本机 | 同一句采用最新版本，保留其他语句和操作回执 |
 | 实时 | 检测到人声后流式发送原始音频 | 沿用当前连接及任务上下文，语音和画面可能计费 |
 
-**普通模式边听边做。** Zipformer 的中间稿通常没有标点。本机比较连续两次解码结果，在稳定的动作短语后寻找“然后”“帮我”“搜索”等下一步提示。例如先收到“用浏览器”，随后收到“用浏览器帮我去查资料”，就可以先提交“用浏览器”。小数、网址和引号内的正文尽量保持完整。提前提交可能增加模型调用次数。
+### 普通模式分句、更正和开麦预热（Windows 和 macOS）
+
+Windows 和 macOS 保留各自的录音方式，共用分句和任务处理逻辑。普通 Agent 接收已提交的分句、更正和终稿，原始音频留在本机。Zipformer 的中间稿通常没有标点。本机比较连续两次解码结果，在稳定的动作短语后寻找“然后”“帮我”“搜索”等下一步提示。例如先收到“用浏览器”，随后收到“用浏览器帮我去查资料”，就可以先提交“用浏览器”。小数、网址和引号内的正文尽量保持完整。提前提交可能增加模型调用次数。
 
 - 识别出明确的动作和对象时，停顿约 200 毫秒就可以提交。其他较完整的短语等待约 400 毫秒。动作短语连续两次完全一致时，也可不等停顿提前提交。短停顿不会结束听写，也不计作新一轮识别。停顿约 1.2 秒或手动结束本句后获取终稿。
 - 开发版「调试 → 事件」展示中间稿、音频停顿、提交原因、版本和终稿。可在「耗时」中对照模型和工具调用，语音标记为相对时刻，负值表示首次任务提交之前。听写按面板收到事件的时间标记，模型和工具耗时使用后端时钟，跨进程对照存在传输误差。语音标记不计入耗时占比。首次提交前在每轮收音中最多缓存 128 条标记，每个任务在内存中保留最近 256 条。复制调试内容时请注意听写隐私。
-
 - 已提交的文字发生改写时，暂停该任务尚未派发的工具调用。更正的分句连续两次一致就更新，后半句可以继续增长。恢复原文就解除暂停。终稿直接生效，同文终稿只唤醒还在等定稿的模型。
 - 模型按实际效果判断可逆性。明确且可逆的步骤可先做，发送、发布等难以撤回的操作应等终稿。只有能确认由自己完成、可以撤回且不影响用户后续编辑的操作，才自动修正。已派发的脚本可能继续执行，客户端无法逐行拦截。
-- 关麦立即停止收音，已录入的尾音继续识别。结束本句后约 4 秒仍无终稿时保留已有进度，必要时追问。重新开麦会立即收音并按顺序识别。最多保留 8 轮，每轮最多暂存 300 个音频块或断句标记，超出时提示。
+- 关麦立即停止收音，已录入的尾音继续识别。结束本句后约 4 秒仍无终稿时保留已有进度，必要时追问。重新开麦会立即收音并按顺序识别。macOS 最多保留 8 轮，每轮最多暂存 300 个音频块或断句标记，超出时提示。
 - 上一句还没处理完时重新开麦，先暂停后续派发。新麦克风就绪后约 300 毫秒内没有检测到人声就恢复。检测到人声则等新分句或终稿，合并指令后再决策。人声本身不会取消任务。
 
 普通模式使用北京百炼的 `qwen4-35b-a3b` Chat Completions 时，空闲开麦会异步预热固定桌面提示词和工具定义。即使开麦后没有说话，这次请求也可能计费。预热不带语音、会话历史或截图，不执行工具。首句提交时若预热还在进行，就等到完成或失败，最晚等到开麦后 2 秒。等待期间的更正合并进首次请求。后续句子不再等待，业务推理与工具执行仍各自串行。命中或创建缓存后 5 分钟内复用，失败时按原流程继续。开发版耗时图单列预热和正式请求的缓存用量，未收到用量时不推定命中。
 
-实时首句 12 秒未检测到人声会关麦，不上传缓存。每句最长约 60 秒。已经开麦时，任务完成后继续听 5 秒，截止前开口的语句可以说完。关麦结束收音，已提交的任务继续处理，仍在录制的实时首句会取消。普通模式停止任务后保留麦克风状态，下一句作为新任务。Esc 请求停止任务并关麦。已派发的动作可能生效，请核对结果。
+### 结束收音与停止任务
+
+macOS 实时首句 12 秒未检测到人声会关麦，不上传缓存。每句最长约 60 秒。已经开麦时，任务完成后继续听 5 秒，截止前开口的语句可以说完。关麦结束收音，已提交的任务继续处理，仍在录制的实时首句会取消。普通模式停止任务后保留麦克风状态，下一句作为新任务。Esc 请求停止任务并关麦。已派发的动作可能生效，请核对结果。
 
 **旁人的说话也可能成为任务输入。** 客户端不判断说话者身份或语义，不会把语音单独发给分类模型。说“停止”也作为普通补充交给任务模型，不能代替 Esc。处理敏感操作时建议关麦并使用文字。
 

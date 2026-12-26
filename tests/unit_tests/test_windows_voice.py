@@ -9,6 +9,8 @@ import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -116,7 +118,8 @@ def test_continuous_dictation_retains_onset_and_submits_once_after_pause():
         voice.accept(b"speech", True, i * 0.02)
     for i in range(20, 70):
         voice.accept(b"quiet", False, i * 0.02)
-    assert [event["type"] for event in events] == ["activity", "transcript"]
+    assert [event["type"] for event in events] == ["activity", "transcript", "transcript", "pause", "pause"]
+    assert not any(event.get("final") for event in events)
     assert b"lead" in b"".join(decoder.audio)
     for i in range(70, 100):
         voice.accept(b"quiet", False, i * 0.02)
@@ -220,8 +223,6 @@ def test_capture_failure_does_not_leak_details_and_can_retry(monkeypatch):
 
 
 def test_unavailable_default_input_reports_windows_permission_guidance(monkeypatch):
-    from types import SimpleNamespace
-
     from computer_use_agent.cli import windows_voice as voice
 
     class DeviceError(Exception):
@@ -245,12 +246,10 @@ def test_speech_activity_and_final_share_a_phrase_id():
     for i in range(5):
         voice.accept(b"voice", True, i * 0.02)
     voice.finish()
-    assert [event.get("phrase") for event in events] == [1, 1, 1]
+    assert [event["utterance"] for event in events] == ["1"] * 4
 
 
 def test_microphone_falls_back_to_device_format_and_keeps_started_handle(monkeypatch):
-    from types import SimpleNamespace
-
     from computer_use_agent.cli.windows_voice import open_microphone
 
     class DeviceError(Exception):
@@ -295,3 +294,45 @@ def test_native_callback_failure_closes_device_and_notifies_panel(monkeypatch):
         worker.run()
     assert events[-1]["type"] == "failure" and events[-1]["capture"] == "one"
     assert "driver internals" not in str(events) and not worker.capture
+
+
+def test_short_pauses_and_equal_decoder_steps_are_visible_before_final():
+    voice, events, _ = phrase()
+    for i in range(26):
+        voice.accept(b"audio", i < 5 or i == 25, i * 0.02)
+    assert [event["quietMs"] for event in events if event["type"] == "pause"] == [200, 400, 0]
+    assert len([event for event in events if event.get("text") == "打开"]) >= 2
+    assert all(not event.get("final") and event["utterance"] == "1" for event in events)
+
+
+def test_worker_drains_queued_audio_before_reopen(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    devices = []
+
+    def open_mock(callback):
+        device = SimpleNamespace(channels=1, samplerate=16000, close=Mock())
+        devices.append(device)
+        return device
+
+    monkeypatch.setattr(voice, "load_recognizer", object)
+    monkeypatch.setattr(voice, "open_microphone", open_mock)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda data: True)
+    monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
+    events = []
+    worker = voice.Worker(events.append)
+    worker.command({"action": "listen", "capture": "a"})
+    worker.step()
+    for i in range(4):
+        worker.capture_block("a", b"voice", i * 0.02)
+    worker.command({"action": "drain", "capture": "a"})
+    worker.command({"action": "listen", "capture": "b"})
+    worker.capture_block("a", b"late", 0.1)
+    worker.capture_block("b", b"new", 0.2)
+    for _ in range(8):
+        worker.step()
+    assert [(e["type"], e["capture"]) for e in events[-3:]] == [("transcript", "a"), ("drained", "a"), ("ready", "b")]
+    assert events[-3]["final"] and events[-3]["text"] == "打开浏览器"
+    devices[0].close.assert_called_once()
+    assert worker.capture == "b"
+    worker.close()

@@ -258,6 +258,10 @@ function receive(message: PanelEvent) {
   switch (message.type) {
     case "fold":
       return act("fold");
+    case "voice_model":
+      voiceState.downloading = message.downloading === true;
+      if (message.error) settings.notice = asText(message.error);
+      break;
     case "voice":
       voiceUpdate(message);
       break;

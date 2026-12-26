@@ -95,7 +95,7 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
       void receive({ type: "unavailable" });
     };
     proc.on("error", failed);
-    proc.on("exit", failed);
+    proc.on("close", failed);
     proc.stdin.on("error", failed);
     const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
     lines.on("error", failed);
@@ -103,10 +103,20 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
       if (child !== proc) return;
       try {
         const frame = JSON.parse(line);
-        if (!activeCapture || frame.capture !== activeCapture) return;
-        // PortAudio enumerates devices on initialization. Restart after a disconnect to discover replacements.
-        if (frame.type === "failure") close();
-        if (frame.type === "ready") clearTimeout(timer);
+        if (frame.type === "voice_model") {
+          void receive(frame).catch(failed);
+          return;
+        }
+        const capture = frame.capture;
+        if (!captures.has(capture)) return;
+        if (frame.type === "failure" || frame.type === "drained") {
+          forget(capture);
+          // Re-enumerate devices after a disconnect, without closing a newer recording.
+          if (frame.type === "failure" && !captures.size) close();
+        } else if (frame.type === "ready" && !draining.has(capture)) {
+          clearTimeout(captures.get(capture));
+          captures.set(capture, undefined);
+        }
         void receive(frame).catch(failed);
       } catch {
         failed();
@@ -115,11 +125,16 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
     return proc;
   }
   let child: ReturnType<typeof start> | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let activeCapture: unknown;
+  // Each old capture can still deliver a final while a new mic is opening.
+  const captures = new Map<unknown, NodeJS.Timeout | undefined>();
+  const draining = new Set<unknown>();
+  function forget(capture: unknown) {
+    clearTimeout(captures.get(capture));
+    captures.delete(capture);
+    draining.delete(capture);
+  }
   function close() {
-    clearTimeout(timer);
-    activeCapture = undefined;
+    for (const capture of captures.keys()) forget(capture);
     const proc = child;
     child = undefined;
     if (!proc) return;
@@ -133,17 +148,20 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
     if (frame.action === "unload") return close();
     if (frame.action === "warm" || frame.action === "listen") child ??= start();
     if (!child || frame.action === "warm") return;
-    if (frame.action === "listen") {
-      clearTimeout(timer);
-      activeCapture = frame.capture;
-      timer = setTimeout(() => {
-        close();
-        void receive({ type: "failure", capture: frame.capture, error: "听写准备超时，请重新开麦。" });
-      }, 30000);
-    } else if (frame.action === "mute") {
-      clearTimeout(timer);
-      activeCapture = undefined;
-    }
+    const capture = frame.capture;
+    if (frame.action === "listen" || frame.action === "drain") {
+      const drain = frame.action === "drain";
+      if (drain) draining.add(capture);
+      clearTimeout(captures.get(capture));
+      const timer = setTimeout(() => {
+        forget(capture);
+        if (!captures.size) close();
+        else child?.stdin.write(JSON.stringify({ action: "mute", capture }) + "\n");
+        const error = drain ? "未收到最终转写，请核对已执行的操作。" : "听写准备超时，请重新开麦。";
+        void receive({ type: "failure", capture, error });
+      }, drain ? 4000 : 30000);
+      captures.set(capture, timer);
+    } else if (frame.action === "mute") forget(capture);
     child.stdin.write(JSON.stringify(frame) + "\n");
   }
   return { send, foreground: async () => ({}), close };

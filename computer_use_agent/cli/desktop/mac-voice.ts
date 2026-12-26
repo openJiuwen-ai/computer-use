@@ -44,6 +44,7 @@ export function macVoicePort(
       unload();
       if (opening) void receive({ type: "failure", capture: opening.capture, error });
       if (running) native.send({ action: "decoded", error });
+      if (!running && !opening) void receive({ type: "voice_model", downloading: false, error });
     }
     const failed = () => fail("本机听写中断，请检查 live 依赖并重新开麦。");
     timer = setTimeout(() => fail("本机听写准备超时，请重新开麦。"), 30000);
@@ -56,6 +57,13 @@ export function macVoicePort(
       if (worker !== child) return;
       try {
         const frame = JSON.parse(line);
+        if (frame.type === "voice_model") {
+          // Download can outlast normal local initialization. The installer bounds network reads.
+          clearTimeout(timer);
+          if (!frame.downloading) timer = setTimeout(failed, 30000);
+          void receive(frame).catch(failed);
+          return;
+        }
         if (frame.error) return fail(frame.error);
         if (frame.ready) {
           clearTimeout(timer);

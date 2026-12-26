@@ -1,12 +1,34 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Offline streaming Mandarin decoder shared by the macOS and Windows panels."""
 
-from .voice_model import installed_model
+import json
+import sys
+from http.client import HTTPException
+
+from .voice_model import prepare
+
+MODEL_ERROR = "中文模型准备失败，请检查网络或用 openjiuwen-cua --import-voice 目录 离线导入。"
+
+
+def send_event(event):
+    """Write a single frame on the worker's private control pipe."""
+    output = sys.stdout
+    output.write(json.dumps(event, ensure_ascii=False) + "\n")
+    output.flush()
 
 
 def load_recognizer():
-    model = installed_model()
     import sherpa_onnx
+
+    def downloading(name):
+        send_event({"type": "voice_model", "downloading": True, "file": name})
+
+    try:
+        model = prepare(on_download=downloading)
+    except (OSError, ValueError, EOFError, HTTPException) as error:
+        send_event({"type": "voice_model", "downloading": False, "error": MODEL_ERROR})
+        raise ValueError(MODEL_ERROR) from error
+    send_event({"type": "voice_model", "downloading": False})
 
     return sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=str(model / "tokens.txt"),

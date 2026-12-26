@@ -74,6 +74,7 @@ const heading = withClose(
 function micButton() {
   if (!voiceEnabled()) return "";
   if (voiceState.preparing) return button("mic", spinner, "正在准备本机听写，点击取消准备", dev ? "mic" : "round");
+  if (voiceState.downloading) return button("mic", spinner, "正在下载中文听写模型", dev ? "mic" : "round", true);
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
   if (on && !dev) {
@@ -117,6 +118,7 @@ function inputControls() {
   return micButton() + (running() ? stopButton() : submitButton());
 }
 function inputHint() {
+  if (voiceState.downloading) return "正在下载听写模型，可输入文字…";
   if (voiceState.preparing) return "正在准备本机听写…";
   if (dev && running()) return "输入下一条任务…";
   if (dev && visibleTask()) return "继续提问…";
@@ -186,10 +188,11 @@ function issueView() {
   return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${error ? icon("dismiss", "close", "收起提示") : showMissing ? button("perms", "查看权限" + symbolPath("right", 13), "查看权限") : ""}</div>`;
 }
 function audioStatus() {
+  if (voiceState.downloading) return "下载听写模型中";
   if (voiceState.preparing) return "正在准备听写";
   if (!voiceState.active) return "麦克风已关";
   if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
-  if (!isRealtime()) return bridge.windows ? "本机听写" : "本机听写 · Zipformer";
+  if (!isRealtime()) return "本机听写 · Zipformer";
   return voiceState.speaking ? "原声上传中" : "本机检测中";
 }
 function pictureStatus() {
@@ -316,7 +319,7 @@ function popup() {
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       if (voiceEnabled()) {
         body += note(
-          (isRealtime() || bridge.windows
+          (isRealtime()
             ? "停顿约 1.2 秒自动发送。"
             : "听写出现标点、稳定短语或短暂停顿时可提前提交，停顿约 1.2 秒定稿。") +
             "任务进行中可继续补充，结束后再听 5 秒。",

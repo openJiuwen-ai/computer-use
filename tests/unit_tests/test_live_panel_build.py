@@ -132,7 +132,8 @@ def test_platform_and_missing_sources_fail_before_compiling(mac, monkeypatch):
 def test_panel_entry_and_sources_are_in_packaging_metadata():
     root = Path(__file__).resolve().parents[2]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["scripts"]["jiuwen-cua"] == "computer_use_agent.cli.live:main"
+    assert not {"jiuwen-cua", "jiuwen-cua-voice"}.intersection(project["project"]["scripts"])
+    assert project["project"]["scripts"]["openjiuwen-cua"] == "computer_use_agent.cli.live:main"
     assert project["project"]["scripts"]["computer-use-realtime"] == "computer_use_agent.cli.realtime:cli"
     entries = project["tool"]["setuptools"]["package-data"]["computer_use_agent.cli"]
     assert {"config.example.yaml", "panel/*.swift", "panel/JiuwenCUA.png"}.issubset(entries)

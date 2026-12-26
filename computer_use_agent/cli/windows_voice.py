@@ -9,7 +9,7 @@ from importlib import import_module
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
-from .zipformer import Decoder, load_recognizer
+from .zipformer import MODEL_ERROR, Decoder, load_recognizer, send_event
 
 FRAME_MS = 20
 FOLLOW_UP = 5
@@ -31,6 +31,7 @@ class Dictation:
         self.frames = 0
         self.quiet = 0
         self.text = ""
+        self.repeated = False
         self.onset = None
         self.voiced = 0
 
@@ -54,18 +55,23 @@ class Dictation:
                 return
             self.deadline = None
             self.phrase += 1
-            self.emit({"type": "activity", "phrase": self.phrase})
+            self.emit({"type": "activity", "utterance": str(self.phrase)})
             audio = b"".join(self.recent)
             self.recent.clear()
         self.frames += 1
-        self.quiet = 0 if speech else self.quiet + 1
+        previous = self.quiet
+        self.quiet = 0 if speech else previous + 1
+        if self.quiet * FRAME_MS in (200, 400) or (previous * FRAME_MS >= 200 and speech):
+            self.emit({"type": "pause", "utterance": str(self.phrase), "quietMs": self.quiet * FRAME_MS})
         if self.quiet >= QUIET_FRAMES or self.frames >= MAX_FRAMES:
             self.finish(audio)
             return
         text = self.decoder.feed(audio)
-        if text and text != self.text:
+        # A second real decode with the same text confirms a stable clause or rewrite.
+        if text and (text != self.text or not self.repeated):
+            self.repeated = text == self.text
             self.text = text
-            self.emit({"type": "transcript", "phrase": self.phrase, "text": text, "final": False})
+            self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": False})
 
     def finish(self, audio: bytes = b""):
         if not self.frames:
@@ -74,10 +80,11 @@ class Dictation:
         self.frames = self.quiet = self.voiced = 0
         self.onset = None
         self.text = ""
+        self.repeated = False
         if text:
-            self.emit({"type": "transcript", "phrase": self.phrase, "text": text, "final": True})
+            self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": True})
         else:
-            self.emit({"type": "skipped", "phrase": self.phrase, "error": "没有听清，请再说一次。"})
+            self.emit({"type": "skipped", "utterance": str(self.phrase), "error": "没有听清，请再说一次。"})
 
 
 def detector(rate):
@@ -139,6 +146,7 @@ class Worker:
         self.send = send
         self.queue = Queue(maxsize=100)
         self.requested = self.capture = ""
+        self.draining = set()
         self.stream = self.recognizer = self.voice = None
         self.detect = None
         self.stopped = Event()
@@ -153,11 +161,11 @@ class Worker:
             except (ImportError, OSError):
                 return _COMPONENT_ERROR
             except (ValueError, RuntimeError):
-                return "请运行 jiuwen-cua-voice 准备或修复中文模型。"
+                return MODEL_ERROR
         return None
 
     def emit(self, event):
-        if self.capture and self.requested == self.capture:
+        if self.capture and (self.requested == self.capture or self.capture in self.draining):
             self.send({**event, "capture": self.capture})
 
     def command(self, msg):
@@ -166,8 +174,13 @@ class Worker:
             return
         if action == "listen" and not msg.get("realtime"):
             self.requested = capture
-        elif action == "mute" and capture == self.requested:
+        elif action == "drain" and capture == self.requested:
+            self.draining.add(capture)
             self.requested = ""
+        elif action == "mute":
+            self.draining.discard(capture)
+            if capture == self.requested:
+                self.requested = ""
         self.queue.put((capture, time.monotonic(), msg))
 
     def capture_block(self, capture, audio, at):
@@ -205,8 +218,21 @@ class Worker:
         else:
             self.close()
 
+    def drain(self, capture):
+        # PCM queued before the command belongs to this utterance. Close its device
+        # before flushing the decoder, even when another listen is already queued.
+        if capture == self.capture and self.voice:
+            stream, self.stream = self.stream, None
+            stream.close()
+            self.voice.finish()
+            self.close()
+        if capture in self.draining:
+            self.draining.discard(capture)
+            self.send({"type": "drained", "capture": capture})
+
     def fail(self, message):
         self.emit({"type": "failure", "error": message})
+        self.draining.discard(self.capture)
         self.close()
 
     def close(self):
@@ -224,13 +250,17 @@ class Worker:
             if self.stream is not None and time.monotonic() - self.last_input > 2:
                 self.fail("麦克风已断开，请检查设备后重新开麦。")
             return
-        if capture != self.requested:
+        if capture != self.requested and capture not in self.draining:
             if self.capture == capture:
                 self.close()
             return
         try:
             if isinstance(msg, dict) and msg["action"] == "listen":
-                self.listen(capture)
+                if capture == self.requested:
+                    self.listen(capture)
+                return
+            if isinstance(msg, dict) and msg["action"] == "drain":
+                self.drain(capture)
                 return
             if capture != self.capture or self.voice is None:
                 return
@@ -274,11 +304,7 @@ class Worker:
 
 
 def main():
-    def send(event):
-        sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-
-    worker = Worker(send)
+    worker = Worker(send_event)
 
     def commands():
         try:
@@ -296,7 +322,7 @@ def main():
         for line in sys.stdin:
             msg = json.loads(line)
             if msg.get("action") == "listen":
-                send({"type": "failure", "capture": msg["capture"], "error": _COMPONENT_ERROR})
+                send_event({"type": "failure", "capture": msg["capture"], "error": _COMPONENT_ERROR})
                 return
         return
     Thread(target=commands, daemon=True).start()

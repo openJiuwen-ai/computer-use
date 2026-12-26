@@ -13,25 +13,17 @@ class DictationPreview(Session):
     """Use the ordinary submission and follow-up path, displaying the accepted phrases locally."""
 
     def __init__(self, send):
-        self.phrases = []
         super().__init__(None, self.publish_status, report=send)
         self.send = send
 
     def publish_status(self, text, busy):
         self.send({"type": "status", "id": str(self.revision), "busy": busy, "text": text})
 
-    def submit(self, text):
-        self.phrases = [text] if text else []
-        super().submit(text)
-
-    async def receive(self, event):
-        previous = len(self._updates)
-        await super().receive(event)
-        self.phrases.extend(self._updates[previous:])
-
     async def run(self, text, revision):
         await asyncio.sleep(0)
-        return "本机听写预览 · 仅显示文字\n" + "\n".join(self.phrases)
+        words = [self.inputs.typed] if self.inputs.typed else []
+        words.extend(p.text for p in self.inputs.phrases.values() if not p.failed)
+        return "本机听写预览 · 仅显示文字\n" + "\n".join(words)
 
 
 @asynccontextmanager

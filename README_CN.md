@@ -148,11 +148,11 @@ uv run --no-sync computer-use-agent --init-config
 如果已有 `config.json`，初始化命令会保留它。两个文件同时存在时优先读取 `config.yaml`，仅当 YAML 文件不存在时才读取 JSON。
 
 ```zsh
-uv run --no-sync jiuwen-cua
-uv run --no-sync jiuwen-cua --dev
+uv run --no-sync openjiuwen-cua
+uv run --no-sync openjiuwen-cua --dev
 ```
 
-上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，只显示必要的追问和任务状态，隐藏听写文字、窗口来源和上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `jiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
+上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，只显示必要的追问和任务状态，隐藏听写文字、窗口来源和上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `openjiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
 
 首次打开时按锁文件下载依赖并编译，后续复用 `~/.computer-use/desktop/` 下的版本缓存。Electron 下载受限时可先设置环境变量 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。macOS 另行构建并签名本机语音和前台窗口组件。两版共用白色半透明背景。macOS 使用毛玻璃，Windows 和 Linux 提高背景不透明度。减少透明度或高对比度模式下使用实色。
 
@@ -162,9 +162,9 @@ uv run --no-sync jiuwen-cua --dev
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**macOS 和 Windows 安装听写模型。** 运行一次 `uv run --no-sync jiuwen-cua-voice` 下载约 167 MB 的中文 Zipformer，也可以[从本地目录导入](docs/realtime.md#普通话听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
+**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 167 MB 的中文 Zipformer。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#普通话听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
 
-**普通话听写。** 手动开麦后持续收音，停顿约 1.2 秒自动提交。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前提交。普通模式下，Windows 只提交终稿，macOS 可根据稳定短语和短暂停顿提前提交。关麦后 macOS 会继续处理已录入的尾音。实时模式下 Windows 使用文字输入，macOS 在检测到人声后流式发送原始语音。
+**普通话听写。** 手动开麦后持续收音。Windows 和 macOS 普通模式共用分句、更正和开麦预热逻辑。稳定短语可在说话中或短暂停顿时提前提交，约 1.2 秒停顿后定稿。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前结束本句。关麦后继续识别已录入的尾音。实时模式下 Windows 使用文字输入，macOS 在检测到人声后流式发送原始语音。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
@@ -186,7 +186,7 @@ uv run --no-sync jiuwen-cua --dev
 
 ```sh
 uv sync --python 3.12 --no-dev --extra live --extra realtime
-uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
+uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
 ```
 
 实时悬浮窗固定启用桌面操作与自动跟随。发送任务时尝试采集前台窗口，之后跟随工具实际定位的目标。采集不可用时可使用同一工具回执中已核实的目标窗口截图。全局键鼠遵循宿主授权，界面无开关。统一清单可在顶层设置 `allow_global_input: true` 明确授权，实时模式默认不授权。配置中的 `max_calls` 可限制实时工具调用次数。

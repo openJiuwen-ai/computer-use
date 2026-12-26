@@ -55,8 +55,8 @@ test("Mac warmup never opens a cancelled mic and only local PCM reaches Zipforme
 test("Mac missing model, crash and retry leave the native helper usable", (t) => {
   const { port, children, native, bridge } = setup(t);
   port.send({ action: "listen", capture: "a" });
-  children[0].emitFrame({ error: "请运行 jiuwen-cua-voice" });
-  assert.deepEqual(bridge.at(-1), { type: "failure", capture: "a", error: "请运行 jiuwen-cua-voice" });
+  children[0].emitFrame({ error: "请运行 openjiuwen-cua --import-voice DIR" });
+  assert.deepEqual(bridge.at(-1), { type: "failure", capture: "a", error: "请运行 openjiuwen-cua --import-voice DIR" });
   assert.equal(native.length, 0);
   port.send({ action: "listen", capture: "b" });
   children[1].emitFrame({ ready: true });

@@ -192,7 +192,7 @@ function debugView() {
       if (voiceEnabled())
         content +=
           pair("音频", audioStatus()) +
-          pair("语音提交", isRealtime() || bridge.windows ? "停顿约 1.2 秒自动发送" : "标点、稳定短语或短暂停顿提前提交，约 1.2 秒定稿");
+          pair("语音提交", isRealtime() ? "停顿约 1.2 秒自动发送" : "标点、稳定短语或短暂停顿提前提交，约 1.2 秒定稿");
       break;
     case 3:
       content = sessionView(task);

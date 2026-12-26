@@ -34,8 +34,9 @@ class FileInput:
         start = time.monotonic()
         offset = 0
         while not self.stopped.is_set():
-            data = self.pcm[offset : offset + size].ljust(size, b"\0")
-            offset += size
+            end = offset + size
+            data = self.pcm[offset:end].ljust(size, b"\0")
+            offset = end
             if self.stopped.wait(max(0.0, start + 0.02 - time.monotonic())):
                 break
             timing = SimpleNamespace(currentTime=time.monotonic(), inputBufferAdcTime=start)
@@ -85,8 +86,12 @@ def replay(path, expected, *, dev):
     assert result["speaking"] and result["closed"] and result["partial"] == dev, result
     assert 4.5 <= result["followUpSeconds"] <= 6.5, result
     messages = [call.args[1] for call in commands.await_args_list]
-    assert [msg["type"] for msg in messages] == ["text"] + ["speech"] * (len(expected) - 1), messages
-    assert [msg["text"] for msg in messages] == expected, messages
+    assert messages[0]["type"] == "mic_open", messages
+    spoken = [msg for msg in messages if msg["type"] == "speech"]
+    assert spoken[0]["start"] and sum(bool(msg.get("start")) for msg in spoken) == 1
+    finals = [msg for msg in spoken if msg["event"] == "final"]
+    assert [msg["text"] for msg in finals] == expected, messages
+    assert len({msg["utterance"] for msg in finals}) == len(expected)
     if dev:
         assert result["reply"].splitlines()[1:] == expected, result
     else:

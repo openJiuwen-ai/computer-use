@@ -66,8 +66,7 @@ dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group =
 
 [project.scripts]
 computer-use-realtime = "computer_use_agent.cli.realtime:cli"
-jiuwen-cua = "computer_use_agent.cli.live:main"
-jiuwen-cua-voice = "computer_use_agent.cli.voice_model:main"
+openjiuwen-cua = "computer_use_agent.cli.live:main"
 computer-use-mcp = "computer_use_mcp.server:cli"
 computer-use-isolated = "computer_use_mcp.isolated:cli"
 computer-use-build = "computer_use_native_tools.native:build_cli"

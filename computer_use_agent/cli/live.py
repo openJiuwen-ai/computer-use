@@ -557,7 +557,18 @@ def main(argv=None):
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
+    parser.add_argument("--import-voice", type=Path, metavar="DIR", help="从本机目录校验并导入中文听写模型后退出")
     args = parser.parse_args(argv)
+    if args.import_voice is not None:
+        from .voice_model import prepare
+
+        try:
+            path = prepare(args.import_voice)
+        except (OSError, ValueError) as exc:
+            report(f"中文模型导入失败：{exc}", stream=sys.stderr)
+            return 1
+        report(f"中文听写模型已就绪：{path}")
+        return 0
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
@@ -580,7 +591,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        report("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra agent。", stream=sys.stderr)
+        report("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra live。", stream=sys.stderr)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
         report(error, stream=sys.stderr)
