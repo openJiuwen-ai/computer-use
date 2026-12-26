@@ -230,6 +230,28 @@ def _prepare_failed(task: asyncio.Task | None) -> bool:
     return task.exception() is not None
 
 
+def preload_native_speech() -> None:
+    """Import Windows speech extensions before the stdin reader starts.
+
+    A blocking read on the helper stdin pipe deadlocks the first load of these
+    extension modules. The panel keeps that pipe open for the life of the helper.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        import sherpa_onnx  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        import sounddevice  # noqa: F401
+    except ImportError:
+        pass
+
+
 def emit_frame(frame: dict) -> None:
     """Write one helper frame. The panel reads stdout as JSON lines."""
     handler = next((item for item in _LOG.handlers if isinstance(item, logging.StreamHandler)), None)
@@ -244,6 +266,7 @@ def emit_frame(frame: dict) -> None:
 
 
 async def _serve() -> None:
+    preload_native_speech()
     voice = PanelVoice(emit_frame)
     voice.start_prepare()
     while True:
