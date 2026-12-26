@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 from computer_use_agent.cli import desktop_build
@@ -162,6 +164,42 @@ def test_stopping_the_mic_does_not_report_capture_failure():
         assert all(frame["type"] != "failure" for frame in sent)
 
     asyncio.run(scenario())
+
+
+def test_panel_voice_helper_becomes_ready_while_stdin_stays_open():
+    if sys.platform != "win32":
+        return
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "computer_use_agent.voice.native"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+    )
+    lines = []
+
+    def reader():
+        for raw in proc.stdout:
+            lines.append(raw.decode("utf-8", "replace"))
+
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        proc.stdin.write(
+            json.dumps({"action": "listen", "capture": "live", "realtime": False, "activeTask": False}).encode()
+            + b"\n"
+        )
+        proc.stdin.flush()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if any('"type": "ready"' in line or '"type":"ready"' in line for line in lines):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert any('"type": "ready"' in line or '"type":"ready"' in line for line in lines), "".join(lines)
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def test_voice_helper_frame_is_one_json_line(capsys):
