@@ -881,11 +881,8 @@ enum NativePointerDeliveryPolicy {
         var positionedImage = WindowCapture.PositionedImage()
         func post(_ event: CGEvent, point planned: CGPoint) {
             let point = positionedElementPoint ?? positionedImage.point(planned)
-            AgentPointer.current?.move(
-                to: point, window: hostEventWindow,
-                pulse: request.kind == .click
-                    && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type), count: request.count,
-                dragging: request.kind == .drag ? (event.type == .leftMouseDown || event.type == .leftMouseDragged) : nil)
+            NativePointerActivity.current?.posted(
+                event.type, at: point, window: hostEventWindow, kind: request.kind, count: request.count)
             BackgroundEvents.post(event, window: eventWindow, point: point,
                                   presenterPID: hostEventWindow.pid, presenterWindow: hostEventWindow.id,
                                   sourceTime: bufferedSecondPress?.sourceTime(for: event))
@@ -1339,6 +1336,7 @@ enum NativePointerDeliveryPolicy {
     let items: [Item]
     private let source: CGEventSource
     private let settleUnpaired: Bool
+    private let quickGlobalClick: Bool
     private let isClick: Bool
     private let singleLeft: Bool
     private let trackingWindow: CGWindowID?
@@ -1356,7 +1354,9 @@ enum NativePointerDeliveryPolicy {
             try await NativeDirectedInputDelay.wait($0)
         }
     ) async {
-        await NativeDirectedInputDelay.settleDelivery(prompt: requested && directedInput, waitPrecisely: waitPrecisely)
+        await NativeDirectedInputDelay.settleDelivery(
+            prompt: quickGlobalClick || (requested && directedInput), minimumMs: quickGlobalClick ? 5 : 30,
+            waitPrecisely: waitPrecisely)
     }
 
     struct DragImages: Equatable {
@@ -1470,6 +1470,8 @@ enum NativePointerDeliveryPolicy {
         settleUnpaired = request.kind == .scroll
         isClick = request.kind == .click
         singleLeft = isClick && request.button == "left" && request.count == 1
+        quickGlobalClick = request.screen && singleLeft && NativeInputAuthorization.globalInputRequested
+            && NativeInputActivity.stage == .input
         trackingWindow = request.screen ? nil : windowID
         preparesWindowTracking = windowID != nil && (request.kind == .scroll || request.kind == .drag)
         usesBoundTracking = request.bindsDragToWindow(hasCapture: capturedDrag)
@@ -1506,18 +1508,21 @@ enum NativePointerDeliveryPolicy {
         }
         switch request.kind {
         case .click:
+            // HID tracks the real pointer. Keep two distinct tracking moves, a hold and
+            // paired release. Directed, multi-click and focus-preparation timing is separate.
+            let quick = quickGlobalClick
             if request.screen {
                 // The first HID move can queue an AppKit tracking area's
                 // enter. Send one more move at that same point after the
                 // queued enter has had time to run, before any button down.
-                result.append(.init(event: try mouse(.mouseMoved, at: from), release: nil, point: from, delayMs: 15))
+                result.append(.init(event: try mouse(.mouseMoved, at: from), release: nil, point: from, delayMs: quick ? 2 : 15))
             }
             for count in 1...request.count {
                 result.append(
                     .init(
                         event: try mouse(down, at: from, count: count), release: try mouse(up, at: from, count: count),
-                        point: from, delayMs: count == 1 ? 15 : 0))
-                result.append(.init(event: nil, release: nil, point: from, delayMs: 25))
+                        point: from, delayMs: quick ? 1 : (count == 1 ? 15 : 0)))
+                result.append(.init(event: nil, release: nil, point: from, delayMs: quick ? 3 : 25))
             }
         case .scroll:
             let event = try Self.wheelEvent(
@@ -1710,7 +1715,7 @@ enum NativePointerDeliveryPolicy {
                     let track = held && usesBoundTracking && trackingWindow != nil && item.event?.type == .leftMouseDragged
                     let press = positioned && !held && item.release != nil
                     let release = held && item.event == nil
-                    if customSleep == nil, track || preciseClick && (press || release) {
+                    if customSleep == nil, quickGlobalClick || track || preciseClick && (press || release) {
                         try await waitPrecisely(item.delayMs)
                     } else { try await sleep(.milliseconds(item.delayMs)) }
                 }

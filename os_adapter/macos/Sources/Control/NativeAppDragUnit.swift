@@ -253,6 +253,7 @@ import ApplicationServices
             }
             let postRelease = try BackgroundEvents.dragReleasePoster(window: eventWindow)
             var currentEventWindow = eventWindow
+            let activity = NativePointerActivity.current
             let validate: @MainActor () throws -> Void = {
                 currentEventWindow = try validateReceiver(eventWindow, hostProcess: hostProcess, receiverProcess: receiverProcess)
             }
@@ -302,9 +303,7 @@ import ApplicationServices
                     try dispatch()
                     fileDrag?.willPress()
                 }, post: { event in
-                    AgentPointer.current?.move(
-                        to: event.location, window: press.previewWindow(at: currentEventWindow),
-                        dragging: NativeAppDragEvents.buttonDown(for: event.type))
+                    activity?.heldWindow = .init(press.previewWindow(at: currentEventWindow))
                     if event.type == .leftMouseUp {
                         // Cleanup has its own process/window check and no dependency
                         // on a capture or on the ended public operation.
@@ -315,9 +314,6 @@ import ApplicationServices
                         if event.type == .leftMouseDown { continuing = true }
                     }
                 }, postRelease: { event in _ = postRelease(event, {}) },
-                onEnded: { [pointer = AgentPointer.current] point in
-                    pointer?.move(to: point, window: press.previewWindow(at: currentEventWindow), dragging: false)
-                },
                 onPosted: receipt.recordAccepted, scope: scope, validateOwner: validate,
                 makeEvent: { type, point, source in
                     try NativeAppDragEvents.event(type, at: point, source: source, window: eventWindow.id)

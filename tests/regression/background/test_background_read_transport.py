@@ -108,6 +108,34 @@ def test_window_visibility_begin_result_reaches_read_lease(requested, prepared):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("feedback", [True, False])
+def test_only_automatic_foreground_feedback_can_limit_unfocused_outlines(native_read, feedback):
+    async def run():
+        connection = ReplyConnection({"result": _observation()})
+        connection._hello["capabilities"] += ("nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile")
+        if feedback:
+            connection._hello["capabilities"] += ("nativeViewportFeedbackV1",)
+        port = ConnectionPort(connection, HostPolicy())
+        port._operations["operation"] = (connection.session_identity, None)
+        target = Binding("session", None, None, "surface", node="root")
+
+        async def sample():
+            await port.nodes(
+                "operation", target, ["AXRole"], 1, 0, 30000, scope_kind="window", focused_element=True,
+                action_detail="none", visible_only=True,
+            )
+
+        with write_result_observation():
+            await sample()
+        await sample()
+        related, caller = (message["params"]["query"] for message in connection.sent)
+        assert caller["visibleOnly"] is True
+        assert "viewportFeedback" not in caller
+        assert related == {**caller, **({"viewportFeedback": True} if feedback else {})}
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("supports_preservation", [False, True])
 def test_related_read_preserves_refresh_without_changing_focus_facts(native_read, supports_preservation):
     async def run():

@@ -18,13 +18,21 @@ import AppKit
             .map { URL(fileURLWithPath: $0) }
     }
 
-    private var running: [NSRunningApplication] {
-        instances.retire { $0.isTerminated || NativeProcessIdentity.isGone($0.processIdentifier) }
-        let live = Set(NSWorkspace.shared.runningApplications).union(confirmedLaunches.keys).filter {
-            !$0.isTerminated && $0.processIdentifier > 0 && !NativeProcessIdentity.isGone($0.processIdentifier)
-                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+    private func running(at path: URL? = nil) -> [NSRunningApplication] {
+        let exact = path?.standardizedFileURL.resolvingSymlinksInPath().path
+        let live = Set(NSWorkspace.shared.runningApplications).union(confirmedLaunches.keys).filter { app in
+            // Exact lookups need every process at this installation, but no
+            // metadata or lifetime checks on unrelated applications.
+            if let exact, bundleURL(for: app)?.standardizedFileURL.resolvingSymlinksInPath().path != exact {
+                return false
+            }
+            return !app.isTerminated && app.processIdentifier > 0 && !NativeProcessIdentity.isGone(app.processIdentifier)
+                && app.processIdentifier != ProcessInfo.processInfo.processIdentifier && !NativeDesktopDecoration.isRenderer(app)
         }
-        confirmedLaunches = confirmedLaunches.filter { live.contains($0.key) }
+        if exact == nil {
+            instances.retire { $0.isTerminated || NativeProcessIdentity.isGone($0.processIdentifier) }
+            confirmedLaunches = confirmedLaunches.filter { live.contains($0.key) }
+        }
         return Array(live)
     }
 
@@ -47,24 +55,26 @@ import AppKit
     }
 
     func runningInstances(of installation: NativeInstallation) -> [NSRunningApplication] {
-        running.filter { bundleURL(for: $0)?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path }
+        running(at: installation.url)
     }
 
     func selector(for app: NSRunningApplication) -> String? {
-        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier) else {
+        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier),
+              !NativeDesktopDecoration.isRenderer(app) else {
             return nil
         }
         return instances.id(for: app)
     }
 
     func nativeApplications(
-        path: URL? = nil, windowSummary: Bool = false, runningHint: String? = nil, continuing: () -> Bool
+        path: URL? = nil, windowSummary: Bool = false, runningHint: String? = nil,
+        runningOnly: Bool = false, continuing: () -> Bool
     ) -> [[String: Any]] {
-        let runningApps = running
+        let runningApps = running(at: path)
         var summaries: [NSRunningApplication: [NativeWindows.Window]]?
         if windowSummary, let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                                 kCGNullWindowID) as? [[String: Any]] {
-            let windows = NativeWindows.catalogue(raw.filter { !AgentPointer.isDecoration($0) })
+            let windows = NativeWindows.catalogue(raw.filter { !NativeDesktopDecoration.isDecoration($0) })
             summaries = Dictionary(grouping: windows, by: \.application)
         }
         var byID = [String: [String: Any]]()
@@ -79,10 +89,24 @@ import AppKit
                 id: id, url: bundleURL(for: app), identifier: app.bundleIdentifier, name: app.localizedName,
                 regularUI: app.activationPolicy == .regular)
         }
-        return ApplicationCatalog.list(
-            roots: applicationRoots, running: active, path: path, runningHint: runningHint, continuing: continuing
-        ).map { entry in
+        let entries = ApplicationCatalog.list(
+            roots: runningOnly ? [] : applicationRoots, running: active, path: path, runningHint: runningHint,
+            continuing: continuing
+        )
+        // An unbundled driver can report English bundle names on a localized
+        // desktop. Resolve just the requested alias, never extend the catalogue
+        // with unobserved installations returned by the index.
+        var localized = Set<String>()
+        if let hint = runningHint, path == nil, !runningOnly,
+            !entries.contains(where: { $0.id == hint || $0.identifier == hint }), continuing() {
+            localized = SpotlightIndex.applicationPaths(named: hint)
+        }
+        return entries.map { entry in
             var row = entry.nativeJSON
+            if let hint = runningHint, let path = entry.path, localized.contains(path),
+                entry.displayName != hint, !entry.aliases.contains(hint) {
+                row["aliases"] = entry.aliases + [hint]
+            }
             row["windowSummary"] = byID[entry.id]
             return row
         }
@@ -122,7 +146,7 @@ import AppKit
             return url
         }
         var candidates = Set<URL>()
-        for app in NSWorkspace.shared.runningApplications where matches(app, selector) {
+        for app in NSWorkspace.shared.runningApplications where !NativeDesktopDecoration.isRenderer(app) && matches(app, selector) {
             if let url = bundleURL(for: app) { candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath()) }
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: selector) {
@@ -181,7 +205,7 @@ import AppKit
             try BackgroundTarget(instance).validate()
             return .running(instance)
         }
-        let active = running
+        let active = running()
         if let existing = try choose(active.filter { matches($0, selector) }, selector: selector) {
             return .running(existing)
         }
@@ -195,13 +219,17 @@ import AppKit
         return .installed(url)
     }
 
+    // Spend the original 4.9 s polling allowance more finely while a newly
+    // opened app is registering. Slow and windowless processes keep the tail.
+    private static let earlyLaunchPolls = [5, 10, 15, 15, 15, 15, 25, 40, 60]
+
     /// Give a newly registered process time to publish its UI for the enclosing
     /// read. A launch receipt only confirms the original process; a windowless
     /// app need not post NSApplicationDidFinishLaunching to earn that receipt.
     static func waitForLaunchObservation(
         _ target: BackgroundTarget, presentationReady: () -> Bool, installationReady: () throws -> Bool = { true },
         applicationForPID: (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
-        attempts: Int = 50, pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(100)) }
+        attempts: Int = 57, pause: (() async throws -> Void)? = nil
     ) async throws {
         for attempt in 0..<attempts {
             try RequestDiagnostics.checkCancellation()
@@ -214,7 +242,13 @@ import AppKit
                                       code: .observationIncomplete)
                 }
             }
-            if attempt + 1 < attempts { try await pause() }
+            if attempt + 1 < attempts {
+                if let pause { try await pause() }
+                else {
+                    let delay = attempt < earlyLaunchPolls.count ? earlyLaunchPolls[attempt] : 100
+                    try await Task.sleep(for: .milliseconds(delay))
+                }
+            }
         }
         throw DriverError(
             "the launched application instance has not registered; no UI input sent", code: .executionFailed,

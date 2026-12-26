@@ -70,15 +70,11 @@ import CoreGraphics
                 takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
                 check: check, onDispatch: dispatched,
                 post: { event in
-                    AgentPointer.current?.move(to: event.location, window: nil, dragging: event.type != .leftMouseUp)
                     let effect = NativeInputActivity.begin(
                         device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                     event.post(tap: .cghidEventTap)
                     effect?.returned()
                 }, postRelease: { event in event.post(tap: .cghidEventTap) },
-                onEnded: { [pointer = AgentPointer.current] point in
-                    pointer?.move(to: point, window: nil, dragging: false)
-                },
                 onPosted: posted, resolvePress: window.map { target in { try target.exposedPoint() } })
         case .dragMove:
             try await drags.move(
@@ -117,7 +113,9 @@ import CoreGraphics
             }
             let sequence = try pointerEvents(request, from: from)
             try await deliverPointer(sequence, receipt: receipt, check: check, onDispatch: dispatched,
-                                     beforeUnheldEvent: { exposed = try window?.exposedPoint() }) { event, planned in
+                                     beforeUnheldEvent: {
+                                         exposed = try request.kind == .click ? window?.clickPoint() : window?.exposedPoint()
+                                     }) { event, planned in
                 let point = request.kind == .drag ? planned : (exposed ?? planned)
                 postPointer(event, at: point, request: request)
             }
@@ -194,11 +192,8 @@ import CoreGraphics
     }
 
     private static func postPointer(_ event: CGEvent, at point: CGPoint, request: NativePointerIntent) {
-        AgentPointer.current?.move(
-            to: point, window: nil,
-            pulse: request.kind == .click
-                && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
-            count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
+        NativePointerActivity.current?.posted(
+            event.type, at: point, window: nil, kind: request.kind, count: request.count)
         event.location = point
         let effect = NativeInputActivity.begin(
             device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)

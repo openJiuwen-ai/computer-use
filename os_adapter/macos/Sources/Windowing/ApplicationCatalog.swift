@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import Foundation
+import os
 
 /// Reads bundle metadata only. No launch, accessibility inspection, or persistent cache.
 enum ApplicationCatalog {
@@ -64,7 +65,7 @@ enum ApplicationCatalog {
         }
     }
 
-    private struct Candidate {
+    private struct Candidate: Sendable {
         let url: URL
         let identifier: String?
         let name: String
@@ -101,7 +102,7 @@ enum ApplicationCatalog {
     /// Finder-hidden application entry points (including symlinks) remain
     /// launchable. Skip private dot paths and hidden non-application containers,
     /// rather than FileManager's blanket skipsHiddenFiles filter.
-    static func installedURLs(roots: [URL], continuing: () -> Bool = { true }) -> [URL] {
+    private static func bundlePaths(roots: [URL], continuing: () -> Bool) -> [URL] {
         var result = Set<URL>()
         for root in roots {
             guard continuing() else { break }
@@ -113,30 +114,73 @@ enum ApplicationCatalog {
             else { continue }
             for case let url as URL in iterator {
                 guard continuing() else { break }
+                let dot = url.lastPathComponent.hasPrefix(".")
+                if !dot && url.pathExtension.lowercased() == "app" {
+                    result.insert(url.standardizedFileURL)
+                    continue
+                }
                 let attributes = try? url.resourceValues(forKeys: [
                     .isHiddenKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey
                 ])
-                if url.lastPathComponent.hasPrefix(".") {
-                    if attributes?.isDirectory == true, attributes?.isSymbolicLink != true,
-                        attributes?.isPackage != true
-                    {
-                        iterator.skipDescendants()
-                    }
-                    continue
-                }
-                if url.pathExtension.lowercased() == "app" {
-                    let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-                    if canonical.pathExtension.lowercased() == "app", Bundle(url: canonical)?.executableURL != nil {
-                        result.insert(url.standardizedFileURL)
-                    }
-                } else if attributes?.isHidden == true, attributes?.isDirectory == true,
+                if dot || attributes?.isHidden == true, attributes?.isDirectory == true,
                     attributes?.isSymbolicLink != true, attributes?.isPackage != true
                 {
                     iterator.skipDescendants()
                 }
             }
         }
-        return result.sorted { $0.path < $1.path }
+        return Array(result)
+    }
+
+    private static func installedBundle(_ url: URL) -> (URL, Bundle)? {
+        // Foundation can keep resolving a cached Bundle for a dangling .app
+        // symlink after its target was removed. Check the live directory.
+        let target = url.resolvingSymlinksInPath()
+        var directory: ObjCBool = false
+        guard target.pathExtension.lowercased() == "app",
+            FileManager.default.fileExists(atPath: target.path, isDirectory: &directory), directory.boolValue,
+            let bundle = Bundle(url: target), bundle.executableURL != nil else { return nil }
+        return (target, bundle)
+    }
+
+    static func installedURLs(roots: [URL], continuing: () -> Bool = { true }) -> [URL] {
+        bundlePaths(roots: roots, continuing: continuing)
+            .filter { installedBundle($0) != nil }.sorted { $0.path < $1.path }
+    }
+
+    private static func nonempty(_ values: String?...) -> String? {
+        values.compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func candidate(_ url: URL) -> Candidate? {
+        guard let (canonical, bundle) = installedBundle(url) else { return nil }
+        let name = nonempty(
+            bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+            bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+            canonical.deletingPathExtension().lastPathComponent)!
+        return Candidate(url: canonical, identifier: nonempty(bundle.bundleIdentifier), name: name,
+                         regularUI: declaredRegularUI(bundle))
+    }
+
+    // Bound work between budget checks. Only independent file metadata is
+    // read by workers. Running instances and launch tickets stay on the owner.
+    private static func installations(_ urls: [URL], continuing: () -> Bool) -> [String: Candidate] {
+        let result = OSAllocatedUnfairLock(initialState: [String: Candidate]())
+        for start in stride(from: 0, to: urls.count, by: 64) {
+            guard continuing() else { break }
+            let end = min(start + 64, urls.count)
+            let width = min(6, end - start)
+            DispatchQueue.concurrentPerform(iterations: width) { index in
+                var found = [Candidate]()
+                for offset in stride(from: start + index, to: end, by: width) {
+                    if let app = candidate(urls[offset]) { found.append(app) }
+                }
+                result.withLock { [found] items in
+                    for app in found { items[app.url.path] = app }
+                }
+            }
+        }
+        return result.withLock { $0 }
     }
 
     static func list(
@@ -159,35 +203,20 @@ enum ApplicationCatalog {
             guard let exact else { return true }
             return app.url?.standardizedFileURL.resolvingSymlinksInPath().path == exact.path
         } : candidatesByID
-        var candidates = [String: Candidate]()
-        func nonempty(_ values: String?...) -> String? {
-            values.compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        }
-        func add(_ url: URL) {
-            let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-            guard canonical.pathExtension.lowercased() == "app" else { return }
-            let bundle = Bundle(url: canonical)
-            guard bundle?.executableURL != nil, candidates[canonical.path] == nil else { return }
-            let identifier = nonempty(bundle?.bundleIdentifier)
-            let name = nonempty(
-                bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
-                bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String,
-                canonical.deletingPathExtension().lastPathComponent)!
-            candidates[canonical.path] = Candidate(
-                url: canonical, identifier: identifier, name: name, regularUI: declaredRegularUI(bundle))
-        }
         // Explicit paths may lie outside the standard enumeration roots.
+        let candidates: [String: Candidate]
         if candidatesByID.isEmpty {
-            for url in exact.map({ [$0] }) ?? installedURLs(roots: roots, continuing: continuing) {
-                guard continuing() else { break }
-                add(url)
-            }
+            let urls = exact.map { [$0] } ?? bundlePaths(roots: roots, continuing: continuing)
+            candidates = installations(urls, continuing: continuing)
+        } else {
+            candidates = [:]
         }
         // Deduplicate observations of one native lifetime, not installations.
         // NSWorkspace supplies application instances, not arbitrary helper PIDs.
         var activeByID = [String: Running]()
         for app in running { if activeByID[app.id] == nil { activeByID[app.id] = app } }
-        let activePaths = Set(running.compactMap { $0.url?.standardizedFileURL.resolvingSymlinksInPath().path })
+        let paths = activeByID.compactMapValues { $0.url?.standardizedFileURL.resolvingSymlinksInPath().path }
+        let activePaths = Set(paths.values)
         // An instance can have a bundle identifier without a public bundle URL.
         // Its identifier must not double as an exclusive installation selector.
         let activeIdentifiers = Set(running.compactMap(\.identifier))
@@ -215,7 +244,7 @@ enum ApplicationCatalog {
             return (
                 entry: Entry(
                     id: app.id, displayName: name, isRunning: true,
-                    path: app.url?.standardizedFileURL.resolvingSymlinksInPath().path, identifier: app.identifier),
+                    path: paths[app.id], identifier: app.identifier),
                 regularUI: app.regularUI == true
             )
         }

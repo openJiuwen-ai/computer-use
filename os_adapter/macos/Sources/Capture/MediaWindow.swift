@@ -39,6 +39,7 @@ enum MediaWindowMapping {
     let windowLayer: Int
     let catalogue: String
     let native: SCWindow?
+    private(set) var liveInterval: CaptureInterval?
 
     init(_ window: SCWindow, catalogue: String) {
         self.catalogue = catalogue
@@ -63,6 +64,31 @@ enum MediaWindowMapping {
         title = fields["title"] as? String
     }
 
+    /// An already owned stream fixes the physical window. Re-sample its
+    /// geometry instead of re-enumerating every shareable application.
+    static func current(
+        _ id: CGWindowID, owner: pid_t, lookup: (CGWindowID) -> [String: Any]? = { WindowServerInfo.window($0) }
+    ) -> MediaWindow? {
+        guard let info = lookup(id),
+            (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == owner,
+            (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
+            let bounds = info[kCGWindowBounds as String] as? [String: Any],
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+            let layer = info[kCGWindowLayer as String] as? Int
+        else { return nil }
+        return MediaWindow(id: id, frame: frame, title: info[kCGWindowName as String] as? String, layer: layer)
+    }
+
+    private init(id: CGWindowID, frame: CGRect, title: String?, layer: Int) {
+        windowID = id
+        self.frame = frame
+        self.title = title
+        windowLayer = layer
+        isOnScreen = true
+        catalogue = ""
+        native = nil
+    }
+
     var fields: [String: Any] {
         var value: [String: Any] = [
             "id": windowID, "layer": windowLayer, "onScreen": isOnScreen, "x": frame.origin.x, "y": frame.origin.y,
@@ -79,14 +105,21 @@ enum MediaWindowMapping {
         }
     }
 
-    static func windows(of app: NSRunningApplication) async throws -> [MediaWindow] {
+    static func windows(of app: NSRunningApplication, streaming id: CGWindowID? = nil) async throws -> [MediaWindow] {
         guard CaptureServiceChannel.shared.hasWindowService() else {
             return try await localWindows(pid: app.processIdentifier).map { MediaWindow($0, catalogue: "") }
         }
-        let result = try await CaptureServiceChannel.shared.call("window.catalogue", ["pid": app.processIdentifier])
+        var params: [String: Any] = ["pid": app.processIdentifier]
+        params["streaming"] = id
+        let interval = CaptureInterval()
+        let result = try await CaptureServiceChannel.shared.call("window.catalogue", params)
         guard let key = result["catalogue"] as? String, let rows = result["windows"] as? [[String: Any]] else {
             throw DriverError("invalid media window catalogue")
         }
-        return try rows.map { try MediaWindow(fields: $0, catalogue: key) }
+        return try rows.map {
+            var window = try MediaWindow(fields: $0, catalogue: key)
+            if window.windowID == id, result["streaming"] as? Bool == true { window.liveInterval = interval }
+            return window
+        }
     }
 }

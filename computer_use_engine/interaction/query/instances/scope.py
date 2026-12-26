@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.global_input import foreground_enabled
 from computer_use.interaction.query.instances.membership import ancestor, interaction_contains, retained_window_node
-from computer_use.interaction.read.model import WindowSelectionRequired
+from computer_use.interaction.read.model import PreparedWindow, WindowSelectionRequired
 from computer_use.interaction.records import instance_state
 from computer_use.native.contracts import Binding, Knowledge
 from computer_use.native.lifecycle import NativeClaimDeadline
@@ -432,7 +433,13 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
         if not application["isRunning"]:
             if not allow_startup:
                 raise local_failure("The selected application is not running.", "input_unavailable")
-            return await observe_application(controller, ui, selector, view, source_applications=applications)
+            foreground = (
+                lookup_installed and foreground_enabled(controller) and controller.transport.platform == "macos"
+                and "nativeForegroundTreeV1" in controller.transport.capabilities
+            )
+            return await observe_application(
+                controller, ui, selector, view, source_applications=applications, foreground=foreground,
+            )
         state.running = RunningApplication(application["id"], application["displayName"], applications["session"])
         directory = await refresh(controller, ui, accessibility=view != "image")
     # pylint: disable-next=protected-access
@@ -442,7 +449,9 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
     return directory, None
 
 
-async def observe_application(controller, ui, selector, view, *, source_applications=None, allow_launch=True):
+async def observe_application(
+    controller, ui, selector, view, *, source_applications=None, allow_launch=True, foreground=False,
+):
     """Collect and adopt the current application scope, retaining any startup receipt."""
     state = controller.state(ui)
 
@@ -466,11 +475,15 @@ async def observe_application(controller, ui, selector, view, *, source_applicat
             )
             observed_directory, observed_selection, observed = prepared.directory, prepared.selection, prepared.launch
         else:
+            # Startup can identify a window before the enclosing foreground read
+            # raises it. Keep the launch receipt and collect its contents once.
             observed = await controller.reader.read(
                 selector, view=view, overview=False, on_scope=remember, source_applications=source_applications,
-                allow_launch=allow_launch,
+                allow_launch=allow_launch, **({"foreground_launch": True} if foreground else {}),
             )
             observed_directory, observed_selection = observed.directory, observed.selection
+            if isinstance(observed, PreparedWindow):
+                observed = observed.launch
     except WindowSelectionRequired as choices:
         state.running = RunningApplication(choices.application, choices.display_name, choices.directory["session"])
         adopt(controller, ui, choices.directory)

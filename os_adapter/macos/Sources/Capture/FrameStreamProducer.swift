@@ -299,7 +299,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return mach / denominator * UInt64(units.numer) + mach % denominator * UInt64(units.numer) / denominator
     }
 
-    private static func wallNanoseconds(_ ns: UInt64) -> Int64 {
+    static func wallNanoseconds(_ ns: UInt64) -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1_000_000_000) - Int64(nanoseconds(mach_absolute_time())) + Int64(ns)
     }
 

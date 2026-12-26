@@ -49,6 +49,7 @@ struct CapturedImage: Sendable {
     }
     let id = UUID().uuidString
     let png: String
+    let windowFrame: String?
     let width: Int
     let height: Int
     let startedAt: Double
@@ -58,9 +59,10 @@ struct CapturedImage: Sendable {
 
     init(
         png: String, width: Int, height: Int, interval: CaptureInterval, windowState: WindowState? = nil,
-        pixelSource: PixelSource? = nil
+        pixelSource: PixelSource? = nil, windowFrame: String? = nil
     ) {
         self.png = png
+        self.windowFrame = windowFrame
         self.width = width
         self.height = height
         startedAt = interval.startedAt
@@ -89,8 +91,10 @@ struct CapturedImage: Sendable {
     func protocolValue(kind: Kind, scope: String, includePixelSource: Bool = false) -> [String: Any] {
         var result: [String: Any] = [
             "id": id, "kind": kind.rawValue, "scope": scope, "startedAt": startedAt, "completedAt": completedAt,
-            "width": width, "height": height, "png": png
+            "width": width, "height": height
         ]
+        if let windowFrame { result["windowFrame"] = windowFrame }
+        else { result["png"] = png }
         if kind == .window, let windowState { result["windowState"] = windowState.protocolValue }
         if includePixelSource, kind == .window, let pixelSource { result["pixelSource"] = pixelSource }
         return result

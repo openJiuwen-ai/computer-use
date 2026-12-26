@@ -114,6 +114,7 @@ def discover_packages():
 
 DIRECTORIES = (
     "os_adapter/macos/Sources",
+    "os_adapter/macos/Resources/agent-pointer",
     "os_adapter/linux/src",
     "os_adapter/windows/Sources",
     "os_adapter/windows/Build",
@@ -127,7 +128,9 @@ FILES = (
     "os_adapter/linux/requirements.lock",
 )
 
-RESOURCE_SUFFIXES = {".swift", ".m", ".h", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
+RESOURCE_SUFFIXES = {
+    ".swift", ".m", ".h", ".cs", ".py", ".svg", ".png", ".json", ".md", ".html", ".css", ".js", ".mjs",
+}
 
 
 def native_platform():

@@ -65,11 +65,40 @@ extension SCStream: WindowSharingStream {}
         var stopping = false
         var drainAttempt: DrainSource?
         var picker: PickerStream?
+        var live: WindowStreamFrames?
+        var liveSize: CGSize?
     }
     private var windows: [CGWindowID: Entry] = [:]
+    let transfer = WindowFrameTransfer()
     private let starts = ScreenCaptureReply.Starts()
     var windowCleanupConfirmed: Bool { starts.isEmpty && windows.isEmpty }
     private var pendingMediaClaims = [String: CaptureClaim]()
+    // Target a ~44 ms interval between samples. Running the desktop-independent
+    // stream at display refresh rate made WindowServer queries contend with
+    // the AX walk on full-size windows. Explicit watch streams set their own rate.
+    private static let liveFPS: Int32 = 23
+    // AX can publish a response before the window compositor. Keep a
+    // post-input floor for each live stream, on the same clock as SCStream.
+    private static let repaintTicks = CMClockConvertHostTimeToSystemUnits(CMTime(value: 2, timescale: 60))
+    private var awaitingRepaint = Set<CGWindowID>()
+    private var repaint: UInt64 = 0
+
+    func inputMayChangeWindows(_ ids: Set<CGWindowID>, at time: UInt64 = mach_absolute_time()) {
+        awaitingRepaint = ids
+        repaint = time + Self.repaintTicks
+    }
+
+    func repaintThreshold(_ id: CGWindowID) -> UInt64? {
+        awaitingRepaint.contains(id) ? repaint : nil
+    }
+
+    func didValidateFrame(_ id: CGWindowID) { awaitingRepaint.remove(id) }
+
+    func hasLiveStream(_ id: CGWindowID) -> Bool {
+        guard let entry = windows[id] else { return false }
+        return entry.started && entry.live != nil
+    }
+
     var startedWindowIDs: Set<CGWindowID> {
         if CaptureServiceChannel.isAvailable { return CaptureServiceChannel.shared.startedWindowIDs }
         if CaptureServiceChannel.framesAvailable {
@@ -115,12 +144,12 @@ extension SCStream: WindowSharingStream {}
         return NativeProcessIdentity.read(pid)
     }
 
-    private static func pickerConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
+    private static func windowConfiguration(width: Int, height: Int, fps: Int32 = 12) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
         config.queueDepth = 3
         config.showsCursor = false
         config.scalesToFit = true
@@ -147,7 +176,7 @@ extension SCStream: WindowSharingStream {}
         let frames = WindowStreamFrames(reportStop: { [weak self] stream, error in
             self?.stream(stream, didStopWithError: error)
         })
-        let stream = SCStream(filter: grant.filter, configuration: Self.pickerConfiguration(width: width, height: height),
+        let stream = SCStream(filter: grant.filter, configuration: Self.windowConfiguration(width: width, height: height),
                               delegate: frames)
         let selected = PickerStream(grant: grant, stream: stream, frames: frames, width: width, height: height)
         do {
@@ -230,7 +259,7 @@ extension SCStream: WindowSharingStream {}
                     selected.frames.configurationWillChange(at: requestedAt)
                 }, update: {
                     try await selected.stream.updateConfiguration(
-                        Self.pickerConfiguration(width: mapping.width, height: mapping.height))
+                        Self.windowConfiguration(width: mapping.width, height: mapping.height))
                 }, validate: check)
         }
         try check()
@@ -398,6 +427,83 @@ extension SCStream: WindowSharingStream {}
             throw WindowCapturePending(description: detail)
         }
         throw DriverError(detail, code: .observationIncomplete)
+    }
+
+    /// The same sharing claim owns both the system indicator and the exact
+    /// full-size output. Never select a window by an app name or title here.
+    func windowPixels(
+        _ mapping: WindowGeometry.WindowMapping, source: SCWindow?, after requestedAt: UInt64
+    ) async throws -> WindowPixels {
+        let id = mapping.id
+        let size = CGSize(width: mapping.width, height: mapping.height)
+        func check() throws {
+            try checkAvailable()
+            try RequestDiagnostics.checkCancellation()
+            guard !pickerOnly, MediaWindow.current(id, owner: mapping.pid)?.frame == mapping.frame else {
+                throw WindowCapturePending(description: "window stream owner or geometry changed")
+            }
+        }
+        try check()
+        guard let owner = NSRunningApplication(processIdentifier: mapping.pid), !owner.isTerminated else {
+            throw ObservationChanged("window stream owner exited")
+        }
+        func exactWindow() async throws -> SCWindow {
+            if let source { return source }
+            let candidates = try await MediaWindow.localWindows(pid: mapping.pid)
+            guard let window = candidates.first(where: { $0.windowID == id && $0.frame == mapping.frame }) else {
+                throw WindowCapturePending(description: "window stream source is no longer available")
+            }
+            try check()
+            return window
+        }
+        // Prefer the existing exact-window watch when a client already owns it.
+        if let live = try await FrameStreamPool.pixels(mapping, after: requestedAt),
+           (try? WindowCapture.requireVisiblePixels(live.image)) != nil {
+            try check()
+            return live
+        }
+        let frames: WindowStreamFrames
+        let warm = windows[id]?.live != nil && windows[id]?.liveSize == size
+        if warm, let previous = windows[id]?.live, try reuseStartedStream(in: id, owner: owner) {
+            frames = previous
+        } else {
+            let window = try await exactWindow()
+            if let previous = windows[id] {
+                guard previous.picker == nil, previous.captures == nil, previous.started else {
+                    return try await WindowCapture.readPixels(window, mapping: mapping, sharing: self)
+                }
+                try await retire(id, entry: previous)
+            }
+            try check()
+            frames = WindowStreamFrames(reportStop: { [weak self] stream, error in
+                self?.stream(stream, didStopWithError: error)
+            })
+            let config = Self.windowConfiguration(width: mapping.width, height: mapping.height, fps: Self.liveFPS)
+            let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window),
+                                  configuration: config, delegate: frames)
+            try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: queue)
+            try await start(stream, in: id, owner: owner)
+            windows[id]?.live = frames
+            windows[id]?.liveSize = size
+        }
+        do {
+            let image = try await frames.windowPixels(
+                after: requestedAt, mapping: mapping,
+                check: {
+                    try self.checkAvailable()
+                    try self.validateCaptureStream(for: id)
+                }, waitLimit: warm ? .milliseconds(55) : .milliseconds(180), poll: .milliseconds(1))
+            try check()
+            diagnose(["kind": "fast_window_frame", "window": id, "warm": warm, "stream": true])
+            return image
+        } catch is WindowCapturePending {
+            // A missing/ambiguous stream frame does not take away one-shot capture.
+            try check()
+            try frames.checkTerminal()
+            try validateCaptureStream(for: id)
+            diagnose(["kind": "fast_window_frame", "window": id, "warm": warm, "stream": false])
+            return try await WindowCapture.readPixels(exactWindow(), mapping: mapping, sharing: self)
+        }
     }
 
     func include(_ window: SCWindow) async throws {
@@ -623,10 +729,12 @@ extension SCStream: WindowSharingStream {}
     }
 
     private func removeWindow(_ id: CGWindowID) {
+        windows[id]?.live?.stop()
         if windows.removeValue(forKey: id)?.started == true { onWindowStream?(id, false) }
     }
 
     func stop() async {
+        transfer.close()
         for claim in pendingMediaClaims.values { claim.expiry?.cancel() }
         pendingMediaClaims.removeAll()
         await drain(from: .host)

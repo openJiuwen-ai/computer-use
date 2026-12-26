@@ -71,7 +71,7 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
 
     monkeypatch.setattr(native.sys, "platform", "win32")
     monkeypatch.setenv("WINDIR", str(windir))
-    monkeypatch.setattr(pointer, "generate_pointer_assets", lambda *, root: None)
+    monkeypatch.setattr(pointer, "generate_pointer_assets", lambda *, root, target: None)
     monkeypatch.setattr(native, "report", lambda _: None)
     output = backend / ".build/computer-use-driver.exe"
     response_files = []
@@ -101,7 +101,8 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
                 f"/out:{output}",
             ]
             assert f"/reference:{output.with_name('Interop.NativeUIA.dll')}" in flags
-            assert flags[-len(sources) :] == list(map(str, sorted(sources)))
+            start = -len(sources)
+            assert flags[start:] == list(map(str, sorted(sources)))
             assert command_length(command, flags) > CREATE_PROCESS_LIMIT
             if compiler_fails:
                 raise RuntimeError("csc.exe failed")

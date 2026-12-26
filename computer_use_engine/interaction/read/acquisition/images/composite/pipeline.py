@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import math
 import weakref
 from dataclasses import asdict, replace
@@ -22,7 +21,7 @@ from computer_use.interaction.read.presentation.headers import ImageHeader, imag
 from computer_use.interaction.records import window_anchor
 from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.capture_options import remember_visual_overflow
-from computer_use.session.images import register_image_delivery
+from computer_use.session.images import image_digest, register_image_delivery
 from computer_use.session.interface_images import (
     ImagePiece,
     InterfaceImage,
@@ -416,7 +415,6 @@ class InterfaceImagePipeline:
             retained_ref: Fixed native capture authority independent of current directory membership.
         """
         adapters = self.controller.adapters
-        canvas.digest = hashlib.sha256(canvas.png).digest()
         # pylint: disable-next=protected-access
         state = ui._instance
         # UIHandle keeps the fixed observation scope separate from App state.
@@ -425,6 +423,7 @@ class InterfaceImagePipeline:
         previous = (
             self.controller.interfaces.windows.delivered_image(state, ui) if fixed_window else state.delivered_image
         )
+        canvas.digest = image_digest(canvas.png, previous=previous.png if previous is not None else None)
         # Delivery views inherit acquisition order even when they display
         # independent window pixels rather than a shared composite.
         if canvas.generation == 0:
@@ -479,7 +478,7 @@ class InterfaceImagePipeline:
                 or state is None
                 or image.expired
                 or native.transport.session != session
-                or hashlib.sha256(image.png).digest() != image.digest
+                or image_digest(image.png) != image.digest
             )
 
         def coordinate_windows() -> tuple[int, ...]:

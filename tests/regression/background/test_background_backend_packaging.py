@@ -27,8 +27,11 @@ def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(
     package = tmp_path / "os_adapter/macos/Package.swift"
     package.parent.mkdir(parents=True)
     package.touch()
+    glyph = package.parent / "Resources/agent-pointer/glyphs/text.png"
+    glyph.parent.mkdir(parents=True)
+    glyph.write_bytes(b"pointer glyph")
     (tmp_path / "pyproject.toml").touch()
-    binary = package.parent / ".build/arm64-apple-macosx/debug/computer-use-driver"
+    binary = package.parent / ".build/arm64-apple-macosx/release/computer-use-driver"
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"native driver")
     binary.chmod(0o755)
@@ -39,16 +42,17 @@ def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(
         return str(binary.parent) if capture else None
 
     monkeypatch.setattr(native, "run", run)
-    monkeypatch.setattr("computer_use_native_tools.pointer.generate_pointer_assets", lambda *, root: None)
+    monkeypatch.setattr("computer_use_native_tools.pointer.generate_pointer_assets", lambda *, root, target: None)
     monkeypatch.setattr(native, "_bundle_macos_driver", lambda *_: pytest.fail("Parent mode must use the Swift executable"))
 
     output = native.build_native(tmp_path)
     assert output == tmp_path / MAC_PARENT_DRIVER
+    assert (output.parent / "agent-pointer/glyphs/text.png").read_bytes() == glyph.read_bytes()
     assert output.read_bytes() == binary.read_bytes() and os.access(output, os.X_OK)
     assert paths.native_driver(root=tmp_path) == {"command": str(output), "args": []}
     assert commands == [
-        ("swift", ["build", "-c", "debug"], package.parent),
-        ("swift", ["build", "-c", "debug", "--show-bin-path"], package.parent),
+        ("swift", ["build", "-c", "release"], package.parent),
+        ("swift", ["build", "-c", "release", "--show-bin-path"], package.parent),
     ]
 
     monkeypatch.delenv("COMPUTER_USE_MACOS_DRIVER")

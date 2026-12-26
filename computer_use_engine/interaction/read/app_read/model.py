@@ -27,6 +27,7 @@ PURE, QUERY, RESOURCE = {Effect.PURE}, {Effect.QUERY}, {Effect.RESOURCE}
 
 class ReadComponentKind(Enum):
     WINDOW = "window"
+    PREPARED_WINDOW = "prepared_window"
     MENU = "menu"
     IMAGE_UNAVAILABLE = "image_unavailable"
 
@@ -53,6 +54,7 @@ class ReadRequest:
         source_directory: Fresh directory resolved by the enclosing interface read;
             acquisition still rechecks scope after collection.
         scope_managed: The enclosing interface owns member collection and final presentation.
+        foreground_launch: Request activation on startup and let the enclosing read prepare the selected window.
         include_menus: Whether this acquisition includes the optional application-menu summary.
         source_applications: Catalogue that selected the installation before the startup branch.
     """
@@ -75,6 +77,7 @@ class ReadRequest:
     source_applications: DirectoryFacts | None = None
     feedback_window: Binding | None = None
     feedback_child: Binding | None = None
+    foreground_launch: bool = False
 
     @property
     def directory_profile(self) -> SurfaceReadProfile:

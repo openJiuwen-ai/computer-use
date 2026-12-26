@@ -13,6 +13,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.frames.ring import FrameRing, FrameValidity, new_ring_name
 from computer_use.frames.stream import FrameStream
+from computer_use.frames.window import frame_owner, use_window_frames
 from computer_use.protocol.primitives import is_exact_type
 from computer_use.session.operations import current_operation_budget
 
@@ -40,11 +41,13 @@ def frame_controller(controller, request=None):
     from computer_use.interaction.agent.requests import ObserveUI
 
     scoped = request if isinstance(request, ObserveUI) and request.window is not None else None
+    owner = frame_owner.set(controller)
     token = _capture.set((controller, scoped))
     try:
         yield
     finally:
         _capture.reset(token)
+        frame_owner.reset(owner)
 
 
 def _requested_window(controller, scoped, target):
@@ -73,6 +76,12 @@ def _valid_region(region):
     if width < 1 or height < 1:
         return False
     return width <= 32768 and height <= 32768
+
+
+def _needs_frame_negotiation(transport):
+    # A completed hello may legitimately advertise no streaming features.
+    # An optional preview must not reopen that connection to ask again.
+    return not transport.capabilities and getattr(transport, "session", None) is None
 
 
 @dataclass
@@ -313,7 +322,7 @@ async def watch(
             raise local_failure("region must be (x, y, width, height) in pixels")
         kind = "region"
     transport = controller.transport
-    if not transport.capabilities:
+    if _needs_frame_negotiation(transport):
         await transport.connect()
     shared = _V2 in transport.capabilities
     if not shared and "nativeFrameStreamV1" not in transport.capabilities:
@@ -554,11 +563,16 @@ async def _ensure_spec(controller, spec, *, application=None):
         # still collect fresh pixels through capture; starting a second producer
         # here would switch streams for every panel and displace explicit watch().
         transport = controller.transport
-        if not transport.capabilities:
+        if _needs_frame_negotiation(transport):
             await transport.connect()
-        if _V2 in transport.capabilities or getattr(transport, "platform", None) == "macos":
-            # V2 counts reads at the pixel boundary. The legacy macOS driver
-            # can only guess a target by title, so keep its exact still path.
+        if _V2 in transport.capabilities:
+            return
+        if spec["kind"] in ("window", "app") and use_window_frames(controller):
+            # Foreground exact-window capture owns this stream.
+            return
+        if (getattr(transport, "platform", None) == "macos"
+                and "nativeWindowFrameV1" not in transport.capabilities):
+            # A legacy macOS driver can only guess by title.
             return
         preview = getattr(transport, "preview_targets", None)
         if (preview is not None and getattr(preview, "active", True)

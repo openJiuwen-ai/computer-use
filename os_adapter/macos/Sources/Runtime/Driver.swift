@@ -18,8 +18,8 @@ import CoreGraphics
     private let state: NativeDesktopState
     private var closePickerSetup: (@MainActor () async -> Void)?
 
-    init(pickerOnly: Bool = false) {
-        state = NativeDesktopState(sharing: WindowSharing(pickerOnly: pickerOnly))
+    init(pickerOnly: Bool = false, pointer: NativePointerActivity = NativePointerActivity()) {
+        state = NativeDesktopState(sharing: WindowSharing(pickerOnly: pickerOnly), pointer: pointer)
     }
 
     func preparePickerCapture(_ setup: PickerCaptureStartup) {
@@ -70,12 +70,13 @@ import CoreGraphics
         try FileHandle.standardOutput.write(contentsOf: data)
     }
 
-    private func reply(_ id: Int64, _ payload: [String: Any], remember: Bool = false) {
+    private func reply(_ id: Int64, _ payload: [String: Any], remember: Bool = false, observation: Bool = false) {
         do {
             let value = payload.merging(["version": wireVersion, "session": session, "id": id]) { _, envelope in envelope }
             var data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
             data.append(10)
             try send(id, data, remember: remember)
+            if observation { state.pointer.published(data) }
         } catch { shutdown(code: 1) }
     }
 
@@ -87,9 +88,10 @@ import CoreGraphics
             }
             if let line {
                 try send(id, line, remember: true)
+                state.pointer.published(line)
             } else {
                 NativeMetrics.measureDiagnostic(.observationFallbackReply) {
-                    reply(id, ["result": observation.record()], remember: true)
+                    reply(id, ["result": observation.record()], remember: true, observation: true)
                 }
             }
         } catch { shutdown(code: 1) }
@@ -172,14 +174,16 @@ import CoreGraphics
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
-                                "nativeWindowCaptureCatalogueV1",
+                                "nativeWindowCaptureCatalogueV1", "nativeRunningApplicationsV1",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText", "nativeVisualTextConfidence", "nativePixelSourceV1",
                                 "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
-                                "nativeForegroundInputV1", "nativeObservationPreparation",
+                                "nativeForegroundInputV1", "nativeForegroundTreeV1", "nativeViewportFeedbackV1",
+                                "nativeObservationPreparation", "nativeViewportLookupV1",
+                                "nativeForegroundLaunchV1", "nativeSpotlightLaunchV1",
                                 "nativeHeldDragStateV1",
                                 "nativeAppHeldDragV1", "nativeAppInput:drag_begin", "nativeAppInput:drag_move", "nativeAppInput:drag_end",
                                 "nativeWindowReadVisibility", "nativeElementReadVisibility",
@@ -203,7 +207,7 @@ import CoreGraphics
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
                             ] + NativeGlobalInputKind.capabilities
-                                + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
+                                + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1", "nativeWindowFrameV1"])
                         ]
                     ])
                 return

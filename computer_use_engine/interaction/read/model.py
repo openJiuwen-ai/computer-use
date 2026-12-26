@@ -31,6 +31,15 @@ PURE = {Effect.PURE}
 
 
 @dataclass(frozen=True)
+class PreparedWindow:
+    """Identity and startup evidence retained until the caller prepares this window."""
+
+    directory: DirectoryFacts
+    selection: WorkingWindow
+    launch: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
 class AppObservation:
     """Collected window, menu, and image evidence for one working application instance.
 

@@ -3,9 +3,10 @@
 """Frame displayed screenshots with absolute pixel rulers below and to the right."""
 
 from contextlib import closing
-from functools import cache
+from functools import cache, lru_cache
 from io import BytesIO
 
+from computer_use.protocol.png import rgba_png
 from PIL import Image, ImageDraw, ImageFont
 
 MARGINS = (64, 38)
@@ -69,6 +70,14 @@ def frame_screenshot(
     return frame
 
 
+@lru_cache(maxsize=2)
+def _empty_frame(size, margins):
+    # Cache only the drawing. Never retain a window's pixels or paste onto
+    # the shared image. An opaque paste replaces even fully transparent RGB.
+    with Image.new("RGBA", size) as blank:
+        return frame_screenshot(blank, margins)
+
+
 def render_screenshot(png, coordinates):
     """Render the source using the same content size and margins that map its points."""
     if coordinates.source_size == coordinates.delivered_size and coordinates.margins == (0, 0):
@@ -78,6 +87,12 @@ def render_screenshot(png, coordinates):
     if image.size != coordinates.content_size:
         image = image.resize(coordinates.content_size, Image.Resampling.LANCZOS)
         image.info.clear()
+    if getattr(png, "_window_frame", False) and max(coordinates.delivered_size) <= 4096:
+        if coordinates.margins != (0, 0):
+            frame = _empty_frame(image.size, coordinates.margins).copy()
+            frame.paste(image, (0, 0))
+            image = frame
+        return bytes(rgba_png(*image.size, image.tobytes()))
     if coordinates.margins != (0, 0):
         image = frame_screenshot(image, coordinates.margins)
     buffer = BytesIO()

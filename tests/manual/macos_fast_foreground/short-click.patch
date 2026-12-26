@@ -1,0 +1,23 @@
+--- a/Sources/Control/NativePointerUnit.swift
++++ b/Sources/Control/NativePointerUnit.swift
+@@ -1507,9 +1507,10 @@
+         switch request.kind {
+         case .click:
++            let probe = request.screen && singleLeft && NativeInputAuthorization.globalInputRequested
+             if request.screen {
+                 // The first HID move can queue an AppKit tracking area's
+                 // enter. Send one more move at that same point after the
+                 // queued enter has had time to run, before any button down.
+-                result.append(.init(event: try mouse(.mouseMoved, at: from), release: nil, point: from, delayMs: 15))
++                result.append(.init(event: try mouse(.mouseMoved, at: from), release: nil, point: from, delayMs: probe ? 4 : 15))
+             }
+             for count in 1...request.count {
+@@ -1517,6 +1518,6 @@
+                     .init(
+                         event: try mouse(down, at: from, count: count), release: try mouse(up, at: from, count: count),
+-                        point: from, delayMs: count == 1 ? 15 : 0))
+-                result.append(.init(event: nil, release: nil, point: from, delayMs: 25))
++                        point: from, delayMs: probe ? 4 : (count == 1 ? 15 : 0)))
++                result.append(.init(event: nil, release: nil, point: from, delayMs: probe ? 8 : 25))
+             }
+         case .scroll:

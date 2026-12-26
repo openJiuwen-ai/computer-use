@@ -1,25 +1,30 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import Darwin
 import Foundation
 
 /// A captured installation identity. An observed bundle selector is not a
 /// persistent capability to launch whatever later occupies the same path.
 struct NativeInstallation: Hashable {
     struct FileIdentity: Hashable {
-        let device: UInt64
-        let inode: UInt64
-        let modified: Date
-        let size: UInt64
+        let device: dev_t
+        let inode: ino_t
+        let seconds: time_t
+        let nanoseconds: Int
+        let size: off_t
 
         init(_ url: URL) throws {
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard let device = attrs[.systemNumber] as? NSNumber, let inode = attrs[.systemFileNumber] as? NSNumber,
-                let modified = attrs[.modificationDate] as? Date, let size = attrs[.size] as? NSNumber
-            else { throw DriverError("installation identity is unavailable", code: .observationIncomplete) }
-            self.device = device.uint64Value
-            self.inode = inode.uint64Value
-            self.modified = modified
-            self.size = size.uint64Value
+            // Only these stat fields identify a file. Avoid fetching extended
+            // attributes, owner names and permissions for every application.
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+            size = info.st_size
         }
     }
     let url: URL

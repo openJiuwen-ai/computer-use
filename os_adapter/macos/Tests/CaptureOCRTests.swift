@@ -307,6 +307,23 @@ final class CaptureOCRTests: XCTestCase {
         XCTAssertFalse(alive())
     }
 
+    func testExactWindowFrameIsOptionalAndCannotRedirectARead() throws {
+        var fields: [String: Any] = [
+            "operation": "read",
+            "target": [
+                "session": "s", "instance": "app", "rootWindow": "root", "surface": "window",
+                "node": NSNull(), "capture": NSNull()
+            ] as [String: Any],
+            "kind": "window", "maxDimension": 2048, "windowFrame": "cua0123456789abcdef"
+        ]
+        XCTAssertNoThrow(try NativeCaptureRequest(fields))
+        fields["visualText"] = true
+        XCTAssertThrowsError(try NativeCaptureRequest(fields))
+        fields["visualText"] = false
+        fields["windowFrame"] = "/foreign"
+        XCTAssertThrowsError(try NativeCaptureRequest(fields))
+    }
+
     func testLegacyAndNegotiatedCaptureRequestFields() throws {
         var fields: [String: Any] = [
             "operation": "read",

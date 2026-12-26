@@ -124,6 +124,10 @@ with Computer(input_mode="foreground") as computer:
 
 - MCP 服务和 DeepAgent 命令行使用 `--input-mode foreground`。DeepAgent 配置文件可设置 `"input_mode": "foreground"`。自定义 MCP 进程时，将参数传给该服务。
 - `app.read()` 在采集界面树或截图前激活应用并置前已选窗口。有多个窗口且没有当前窗口时，按目录顺序用首个普通顶层窗口激活应用。用 `app.read(window=ref)` 选择特定窗口。可通过返回值的 `preparation` 查看置前结果。列举应用、列举窗口和读取整个桌面不会切换应用。
+- macOS 的 `list_apps()` 保留已安装应用和运行实例。`computer.app(entry.id)` 绑定应用，首次 `app.read()` 按需启动。已运行的实例直接读取，`app.reopen()` 保留后台重开语义。见[目录与启动实测](../tests/manual/macos_fast_foreground/APPLICATION_RESULTS.md)。
+- macOS 前台模式允许全局输入时，启动新应用优先使用聚焦搜索。SDK 按下 `⌘Space`，等搜索框获得焦点，输入本地化应用名，核对选中的应用后按回车。未启用该快捷键、应用未被索引或无法确认结果时，回车前可改用原生路径启动。发出回车后只核对原安装位置的进程和窗口，不重复启动。详见[聚焦启动测试](../tests/manual/macos_fast_foreground/SPOTLIGHT_RESULTS.md)。
+- macOS 的前台窗口树优先读取当前视口，保留文字、状态、几何和元素引用，省略动作枚举。`full=True` 返回本次视口的完整结果，`full=False` 可返回变化。超长正文按 `element.read_text()` 返回的 `next` 游标续读。单元素详情和显式分页仍使用常规采集。窗口、菜单和提供方差异见[真实应用测试](../tests/manual/macos_fast_foreground/SDK_RESULTS.md)。
+- `element.click()` 默认包含操作后的自动观察。已有下一次显式读取的循环可用 `element.click(observe=False)` 分开计时。成功派发仅表明事件已经发出，业务效果需通过回读或接收方回执核对。
 - 输入时按需重新置前原窗口，按当前位置解析元素和截图点。点击、滚动和拖动会移动系统指针，按键送到当前准备好的接收者。操作完成后不主动归还焦点或移回鼠标。
 - `replace=True` 使用全选后输入，空字符串会清空内容。Windows 前台粘贴与 `computer.paste()` 一样会把文本留在系统剪贴板。聚焦、打开菜单和指定的原生动作在目标置前后执行。
 - `allow_global_input=False` 仍会禁止前台输入。驱动不支持或目标无法置前时，操作返回错误。发生部分派发时，先检查目标状态再决定是否继续。

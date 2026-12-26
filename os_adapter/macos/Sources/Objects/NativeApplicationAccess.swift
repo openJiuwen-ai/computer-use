@@ -101,12 +101,21 @@ import ApplicationServices
         advertisedFields: [String] = [], followRelations: [String] = [], textContent: Bool = false,
         actionDetail: NativeActionDetail = .full, focusedElement: Bool = false, fullWindowRead: Bool = false,
         preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil,
-        observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
+        observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:],
+        viewport: NativeInspectQuery.Viewport? = nil
     ) async throws -> NativeCollectedObservation {
         var prepared: NativeFactCollector.ReadStart?
         if fullWindowRead, childrenPage == nil, relationPage == nil {
             prepared = try await facts.startWindowRead(
                 ref, updates: chromiumWindowReads, preserveRefresh: preserveWindowReadRefresh)
+        }
+        if let viewport, let prepared, prepared.target.role == kAXWindowRole {
+            let visible = try VisibleWindow.collect(until: prepared.budget.collectionDeadline) {
+                try facts.visibleWindow(
+                    ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, prepared: prepared,
+                    observedInputWindows: observedInputWindows, viewport: viewport)
+            }
+            if let visible { return visible }
         }
         let collection = try facts.collect(
             ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: childrenPage,

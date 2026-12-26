@@ -12,7 +12,7 @@ from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.protocol.png import png_size
 from computer_use.session.image_coordinates import ImageCoordinates
-from computer_use.session.images import is_coordinate_screenshot, screenshot_presentation
+from computer_use.session.images import is_coordinate_screenshot, render_capture, screenshot_presentation
 from computer_use.session.observation import (
     LazyObservation,
     bind_observation_presentation,
@@ -20,7 +20,7 @@ from computer_use.session.observation import (
     observation_screenshot,
 )
 from computer_use.visual.render import render_marks
-from computer_use.visual.rulers import MARGINS, render_screenshot
+from computer_use.visual.rulers import MARGINS
 from PIL import Image
 
 
@@ -98,7 +98,7 @@ def screenshot_coordinates(png, *, budget=None):
 def prepare_pixels(png, *, budget=None):
     """Fit content once, then draw rulers in the final pixel space of known screenshots."""
     coordinates = screenshot_coordinates(png, budget=budget)
-    return render_screenshot(png, coordinates), coordinates
+    return render_capture(png, coordinates), coordinates
 
 
 def present_sdk_screenshot(state):
