@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -15,6 +16,22 @@ from unittest.mock import Mock
 import pytest
 
 from computer_use_agent.cli import desktop_build
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "gbk"])
+def test_voice_events_survive_windows_pipe_encoding(monkeypatch, encoding):
+    from computer_use_agent.cli import zipformer
+
+    pipe = io.BytesIO()
+    output = io.TextIOWrapper(pipe, encoding=encoding, newline="\r\n")
+    monkeypatch.setattr(zipformer, "sys", SimpleNamespace(stdout=output))
+    events = [
+        {"type": "transcript", "text": "打开飞书日历", "final": True},
+        {"type": "failure", "error": "未听清，请重试。"},
+    ]
+    for event in events:
+        zipformer.send_event(event)
+    assert [json.loads(line) for line in pipe.getvalue().decode("utf-8").splitlines()] == events
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows stdin and native module initialization")

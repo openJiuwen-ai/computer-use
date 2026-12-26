@@ -13,7 +13,8 @@ MODEL_ERROR = "中文模型准备失败，请检查网络或用 openjiuwen-cua -
 def send_event(event):
     """Write a single frame on the worker's private control pipe."""
     output = sys.stdout
-    output.write(json.dumps(event, ensure_ascii=False) + "\n")
+    # ASCII JSON also survives legacy Windows pipe encodings when the worker runs without -X utf8.
+    output.write(json.dumps(event) + "\n")
     output.flush()
 
 
