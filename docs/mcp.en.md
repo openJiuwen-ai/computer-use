@@ -100,6 +100,16 @@ execution session.
 Add `--no-allow-global-input` to the connector's `args` to restrict global input. The target computer
 still requires system permissions.
 
+A delivered image is at most 2048 pixels on its longest edge and 1536×1536 pixels in total, and at most 1 MiB after
+Base64 encoding. A frame over the byte limit is re-rendered from the source at a lower resolution and its coordinates
+are converted to the delivered size; an error is reported only when even the smallest rendering exceeds the limit.
+If the model gateway rejects large request bodies, set `COMPUTER_USE_IMAGE_MAX_BYTES` on the MCP server (the maximum
+number of Base64 bytes for one image; it must be a positive integer, and an empty or invalid value keeps the default).
+The Agent CLI in this repository passes that variable to the MCP server together with the other `COMPUTER_USE_*`
+variables, and it can also be set in `mcp.env` of the Agent configuration. The limit applies to each image separately:
+the whole output of one call (text and images) stays within the MCP output budget (8 MiB, 128 content blocks, 256 KiB
+of text), and an image is delivered at the smaller of the per-image limit and the remaining budget of the call.
+
 ## 4. Interface reference
 
 SDK reads print their results and return the original Python values synchronously. In Python scripts and MCP,

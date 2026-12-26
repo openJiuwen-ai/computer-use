@@ -5,6 +5,7 @@
 
 import base64
 import hashlib
+import os
 from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
@@ -17,7 +18,12 @@ from computer_use.session.images import presented_capture
 
 from .output import OutputBuffer
 
-__all__ = ["ImageDelivery", "prepare_image", "project_document"]
+__all__ = ["ImageDelivery", "image_byte_limit", "prepare_image", "project_document"]
+
+# Base64 bytes one delivered image may occupy. Ordinary interface screenshots stay
+# well below it; noisy or photographic frames are reduced to fit.
+DEFAULT_IMAGE_BYTE_LIMIT = 1024 * 1024
+IMAGE_BYTE_LIMIT_ENV = "COMPUTER_USE_IMAGE_MAX_BYTES"
 
 
 @dataclass(frozen=True)
@@ -93,13 +99,34 @@ def fit_image(delivery, available, *, source_intact=True):
                 if not source_intact:
                     coordinates = delivery.coordinates.followed_by(coordinates)
                 return replace(delivery, png=encoded, coordinates=coordinates)
-    raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this image could not fit.")
+    raise RuntimeError(f"Output limit reached ({available} Base64 bytes for one image); this image could not fit.")
+
+
+def image_byte_limit():
+    """Return the Base64 bytes one image may occupy, as configured by the host.
+
+    An empty, malformed or non-positive entry keeps the shipped default, so a bad
+    entry never removes the cap. Hosts whose model gateway rejects large request
+    bodies lower this to their gateway's request limit.
+    """
+    try:
+        value = int(os.environ.get(IMAGE_BYTE_LIMIT_ENV, ""))
+    except ValueError:
+        return DEFAULT_IMAGE_BYTE_LIMIT
+    return value if value > 0 else DEFAULT_IMAGE_BYTE_LIMIT
 
 
 def prepare_image(
     png: bytes | bytearray | memoryview, *, max_dimension: int = 2048, max_pixels: int = 1536 * 1536
 ) -> ImageDelivery:
-    """Fit the actual PNG and its Base64 transport before publishing any image geometry."""
+    """Fit the actual PNG and its Base64 transport before publishing any image geometry.
+
+    The size limits decide the rendered pixels; the byte limits then bound the
+    encoded result. One image may occupy at most ``image_byte_limit()`` Base64
+    bytes, and never more than the room the output buffer leaves for it, so the
+    smaller of the two applies here. The remaining budget of the current call is
+    applied again when the image is delivered.
+    """
     # Budget limits accept ordinary integers, as in the SDK coordinate contract.
     # pylint: disable-next=unidiomatic-typecheck
     if any(type(limit) is not int or limit <= 0 for limit in (max_dimension, max_pixels)):
@@ -108,4 +135,4 @@ def prepare_image(
     decode_png(base64.b64encode(png).decode("ascii"))
     encoded, coordinates = prepare_pixels(png, budget=(max_dimension, max_pixels))
     wire_limit = OutputBuffer.BYTE_LIMIT - 2 * OutputBuffer.TEXT_LIMIT
-    return fit_image(ImageDelivery(png, encoded, coordinates), wire_limit)
+    return fit_image(ImageDelivery(png, encoded, coordinates), min(wire_limit, image_byte_limit()))
