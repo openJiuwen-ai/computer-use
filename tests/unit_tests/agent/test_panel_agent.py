@@ -92,7 +92,7 @@ def test_interruption_waits_for_cleanup_and_suppresses_late_output():
                 closed.set()
 
         updates = []
-        panel = live.Session(SimpleNamespace(stream=stream), lambda text, busy: updates.append((text, busy)))
+        panel = live.Session(SimpleNamespace(stream=stream), lambda text, busy, step=False: updates.append((text, busy)))
         panel.submit("旧")
         await started.wait()
         panel.submit("中间")
@@ -103,6 +103,36 @@ def test_interruption_waits_for_cleanup_and_suppresses_late_output():
         assert log == ["旧", "清理", "新"]
         assert ("完成", False) in updates
         assert all("过期" not in text for text, _ in updates)
+
+    asyncio.run(run())
+
+
+def test_panel_marks_the_current_step_apart_from_streamed_text():
+    async def run():
+        updates = []
+        started = asyncio.Event()
+
+        async def stream(_request):
+            started.set()
+            yield SimpleNamespace(type="llm_output", payload={"content": "正在保存文件"})
+            await asyncio.Future()
+
+        panel = live.Session(
+            SimpleNamespace(stream=stream),
+            lambda text, busy, step=False: updates.append((text, busy, step)),
+        )
+        panel.submit("保存")
+        await started.wait()
+        async with asyncio.timeout(2):
+            while ("正在保存文件", True, False) not in updates:
+                await asyncio.sleep(0)
+        panel.event("tool_call", {"arguments": {"title": "查看当前桌面应用"}})
+        panel.event("tool_result", {"result": {}})
+        await panel.close()
+        assert ("正在处理…", True, True) in updates
+        assert ("正在保存文件", True, False) in updates
+        assert ("查看当前桌面应用", True, True) in updates
+        assert ("正在核对操作结果…", True, True) in updates
 
     asyncio.run(run())
 

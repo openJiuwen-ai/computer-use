@@ -3,9 +3,14 @@
 
 import asyncio
 import base64
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from computer_use_agent.cli import desktop_build
+from computer_use_agent.voice import native
 from computer_use_agent.voice.native import PanelVoice, usable
 
 
@@ -116,3 +121,41 @@ def test_realtime_panel_voice_sends_audio_only_after_speech_starts():
     asyncio.run(voice._events([("start", b""), ("audio", pcm), ("end", pcm)]))
     assert [frame["type"] for frame in sent] == ["start", "pcm", "finish"]
     assert base64.b64decode(sent[1]["pcm"]) == pcm
+
+
+def test_voice_helper_main_switches_stdio_to_utf8(monkeypatch):
+    seen = []
+    monkeypatch.setattr(native, "use_utf8_stdio", lambda: seen.append("utf8"))
+    monkeypatch.setattr(native.asyncio, "run", lambda coro: coro.close())
+    native.main()
+    assert seen == ["utf8"]
+
+
+def test_panel_voice_helper_writes_utf8_chinese_under_the_windows_panel_environment():
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA")
+        if key in os.environ
+    }
+    script = (
+        "import json, sys\n"
+        "from computer_use_agent.voice.native import use_utf8_stdio\n"
+        "use_utf8_stdio()\n"
+        "sys.stdout.write(json.dumps({'text': '新建一个文件夹'}, ensure_ascii=False) + '\\n')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        env=env,
+        timeout=20,
+    )
+    assert "新建一个文件夹".encode() in result.stdout
+    assert json.loads(result.stdout.decode("utf-8"))["text"] == "新建一个文件夹"
+
+
+def test_windows_voice_port_starts_the_helper_with_utf8():
+    source = Path(__file__).resolve().parents[3] / "computer_use_agent" / "cli" / "desktop" / "native.ts"
+    text = source.read_text(encoding="utf-8")
+    assert 'PYTHONUTF8: "1"' in text
+    assert 'PYTHONIOENCODING: "utf-8"' in text

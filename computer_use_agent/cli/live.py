@@ -150,8 +150,10 @@ async def _ordinary(settings, send, *, dev=False):
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
 
-        def publish(text, busy):
+        def publish(text, busy, step=False):
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
+            if step:
+                event["step"] = True
             if not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)

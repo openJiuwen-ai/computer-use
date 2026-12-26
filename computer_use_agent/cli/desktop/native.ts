@@ -87,6 +87,7 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
   const child = spawn(python, ["-m", "computer_use_agent.voice.native"], {
     stdio: ["pipe", "pipe", "ignore"],
     windowsHide: true,
+    env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
   });
   let closed = false;
   const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });

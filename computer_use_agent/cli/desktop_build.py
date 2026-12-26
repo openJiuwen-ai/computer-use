@@ -2,6 +2,7 @@
 """Prepare a versioned Electron application outside read-only Python installations."""
 
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -26,6 +27,35 @@ def _application(root):
         return None
     binary = module / "dist" / path.read_text(encoding="utf-8").strip()
     return binary if binary.is_file() else None
+
+
+def _electron_version(module):
+    package = module / "package.json"
+    if not package.is_file():
+        return None
+    try:
+        return json.loads(package.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        return None
+
+
+def _reuse_electron(stage, cache):
+    """Keep a previously installed Electron runtime when only the panel sources changed."""
+    target = stage / "node_modules" / "electron"
+    version = _electron_version(target)
+    if not version or ((target / "path.txt").is_file() and (target / "dist").is_dir()):
+        return
+    for previous in cache.iterdir():
+        source = previous / "node_modules" / "electron"
+        if previous == stage or not previous.is_dir() or _application(previous) is None:
+            continue
+        if _electron_version(source) != version:
+            continue
+        if not (source / "dist").is_dir() or not (source / "path.txt").is_file():
+            continue
+        shutil.copytree(source / "dist", target / "dist", dirs_exist_ok=True)
+        shutil.copy2(source / "path.txt", target / "path.txt")
+        return
 
 
 def _prepare():
@@ -56,6 +86,8 @@ def _prepare():
             [node, "node_modules/typescript/bin/tsc"],
         ):
             try:
+                if cmd[1:] == ["node_modules/electron/install.js"]:
+                    _reuse_electron(stage, cache)
                 subprocess.run(cmd, cwd=stage, capture_output=True, check=True, timeout=300)
             except (OSError, subprocess.SubprocessError) as error:
                 raise DesktopBuildError("悬浮窗构建失败，请检查 Node.js、npm 和 Electron 下载源。") from error

@@ -62,7 +62,7 @@ export class Bridge {
       active: !!this.capture,
       speaking: this.speaking,
       recordingFirst: this.realtime && this.speaking && !this.utterance,
-      text: this.dev ? this.text : undefined,
+      text: this.text,
       preparing: this.preparing,
       error,
       remaining: this.waiting ? 5 : undefined,
@@ -118,7 +118,7 @@ export class Bridge {
     this.ports.releaseFocus();
     const id = (this.token = this.realtime ? randomUUID() : String(++this.revision));
     const kind = voice ? "voice" : "text";
-    this.ports.view({ type: "started", id, kind, text: !voice || this.dev ? text : undefined });
+    this.ports.view({ type: "started", id, kind, text });
     if (!this.realtime) {
       this.write({ type: "text", text });
       return;
@@ -250,7 +250,7 @@ export class Bridge {
           this.text = "";
           if (text && !this.stopping && (this.busy || (this.token && this.linked))) {
             this.busy = true;
-            this.ports.view({ type: "resumed", id: this.token });
+            this.ports.view({ type: "resumed", id: this.token, text });
             this.write({ type: "speech", id: this.token, text, utterance: randomUUID() });
           } else if (text) await this.begin(text, true);
           else if (!this.busy && this.linked) this.mute();

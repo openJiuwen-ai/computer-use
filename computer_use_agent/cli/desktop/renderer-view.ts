@@ -76,7 +76,12 @@ function micButton() {
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
   if (on && !dev && !voiceState.preparing) {
-    return button("mic", bars(), offLabel, voiceState.speaking ? "round listening speaking" : "round listening");
+    return button(
+      "mic",
+      symbolPath("mic", 16) + bars(),
+      offLabel,
+      voiceState.speaking ? "round listening speaking" : "round listening",
+    );
   }
   const style = dev ? (on ? "mic live" : "mic") : running() || editor.value.trim() ? "round mute" : "round";
   const label = on ? offLabel : isRealtime() ? "开启麦克风" : "开启本机听写";
@@ -91,9 +96,9 @@ function micButton() {
 }
 function stopButton() {
   const title = !bridge.voice ? "停止任务" : isRealtime() ? "停止任务并关麦" : "停止任务并保持麦克风状态";
-  return dev
-    ? button("stop", symbolPath("stop", 13) + "停止", title, "stop")
-    : button("stop", symbolPath("stop", 18), title, "round stop");
+  if (dev) return button("stop", symbolPath("stop", 13) + "停止", title, "stop");
+  if (ui.folded) return button("stop", symbolPath("stop", 18), title, "round stop");
+  return button("stop", symbolPath("stop", 14) + "停止", title, "round stop labeled");
 }
 function submitButton(phrase = false) {
   const disabled = !phrase && (deferText() || !editor.value.trim() || !!settings.switching || !settings.configured);
@@ -120,7 +125,10 @@ function inputHint() {
   if (dev && visibleTask()) return "继续提问…";
   if (ui.folded || !bridge.voice) return "输入任务…";
   if (voiceState.preparing) return voiceState.preparing;
-  if (dev && voiceState.active) return isRealtime() ? "请说话…" : "请说普通话…";
+  if (voiceState.active) {
+    if (voiceState.speaking) return isRealtime() ? "正在发送语音…" : "正在听写…";
+    return isRealtime() ? "正在听，请说话…" : "正在听，请说普通话…";
+  }
   return dev ? "输入任务，或点麦克风说话…" : "输入任务，或点麦克风…";
 }
 
@@ -244,7 +252,12 @@ function developerStrip() {
 }
 function releaseTask() {
   const task = visibleTask();
-  if (task?.running) return "";
+  const spoken = voiceState.transcript ? `<div class="transcript">${escapeText(voiceState.transcript)}</div>` : "";
+  if (task?.running) {
+    if (ui.folded) return "";
+    const step = task.progress || task.phase;
+    return `<div class="task">${spoken}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
+  }
   const { missing, label } = permissionSummary();
   if (ui.folded && (task || missing.length)) {
     const brief = missing.length ? label : task?.phase;
@@ -253,9 +266,9 @@ function releaseTask() {
       (voiceState.active ? micButton() : "")
     );
   }
-  return task?.warning
-    ? `<div class="issue">${symbolPath("alert", 15)}<span>${task.phase}</span>${gap}${icon("clear", "close", "收起提示")}</div>`
-    : "";
+  if (task?.warning)
+    return `<div class="issue">${symbolPath("alert", 15)}<span>${task.phase}</span>${gap}${icon("clear", "close", "收起提示")}</div>`;
+  return spoken;
 }
 
 function popup() {

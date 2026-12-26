@@ -15,7 +15,7 @@ app.commandLine.appendSwitch("disable-background-networking");
 app.dock?.hide();
 
 function launch() {
-  const width = dev ? 424 : 300;
+  const width = dev ? 424 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
   // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.

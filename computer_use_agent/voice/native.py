@@ -19,6 +19,14 @@ _FOLLOW_UP = 5.0
 _PCM_CHUNK = 40000
 
 
+def use_utf8_stdio() -> None:
+    """Electron reads the helper pipe as UTF-8. A Windows panel starts without a console code page."""
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
+
+
 def usable(text: str) -> bool:
     return any(char.isalnum() for char in text)
 
@@ -267,6 +275,7 @@ async def _serve() -> None:
 
 
 def main() -> None:
+    use_utf8_stdio()
     asyncio.run(_serve())
 
 
