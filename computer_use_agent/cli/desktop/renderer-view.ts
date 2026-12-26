@@ -74,7 +74,7 @@ const heading = withClose(
 function micButton() {
   if (!voiceEnabled()) return "";
   if (voiceState.preparing) return button("mic", spinner, "正在准备本机语音，点击取消准备", dev ? "mic" : "round");
-  if (voiceState.downloading) return button("mic", spinner, "正在下载中文听写模型", dev ? "mic" : "round", true);
+  if (voiceState.downloading) return button("mic", spinner, "正在下载 SenseVoice Small 听写模型", dev ? "mic" : "round", true);
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
   if (on && !dev && !voiceState.preparing) {
@@ -123,16 +123,17 @@ function inputControls() {
   return micButton() + (running() ? stopButton() : submitButton());
 }
 function inputHint() {
+  if (!dev) return running() || voiceState.active || voiceState.preparing || voiceState.downloading ? "" : "输入任务…";
   if (voiceState.downloading) return "正在下载听写模型，可输入文字…";
   if (voiceState.preparing) return voiceState.preparationText || "正在准备本机语音…";
-  if (dev && running()) return "输入下一条任务…";
-  if (dev && visibleTask()) return "继续提问…";
+  if (running()) return "输入下一条任务…";
+  if (visibleTask()) return "继续提问…";
   if (ui.folded || !bridge.voice) return "输入任务…";
   if (voiceState.active) {
     if (voiceState.speaking) return isRealtime() ? "正在发送语音…" : "正在听写…";
     return isRealtime() ? "正在听，请说话…" : "正在听，请说普通话…";
   }
-  return dev ? "输入任务，或点麦克风说话…" : "输入任务，或点麦克风…";
+  return "输入任务，或点麦克风说话…";
 }
 
 function permissionItems(): [string, string][] {
@@ -191,19 +192,20 @@ function issueView() {
   if (voiceState.preparing && voiceState.preparationText) {
     return `<div class="issue">${symbolPath("mic", 15)}<span>${escapeText(voiceState.preparationText)}</span></div>`;
   }
-  const { missing, label } = permissionSummary();
   const error = settings.notice || settings.configError;
-  const showMissing = !dev && missing.some((name) => name !== "麦克风");
-  if (!error && !showMissing && !settings.switching) return "";
-  const text = error || (settings.switching ? "正在开启会话…" : label + "权限");
-  return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${error ? icon("dismiss", "close", "收起提示") : showMissing ? button("perms", "查看权限" + symbolPath("right", 13), "查看权限") : ""}</div>`;
+  const task = dev ? undefined : visibleTask();
+  const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
+  const text = error || (settings.switching ? "正在开启会话…" : warning);
+  if (!text) return "";
+  const action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
+  return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${action ? icon(action, "close", "收起提示") : ""}</div>`;
 }
 function audioStatus() {
   if (voiceState.downloading) return "下载听写模型中";
   if (voiceState.preparing) return voiceState.preparationText || "正在准备语音";
   if (!voiceState.active) return "麦克风已关";
   if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
-  if (!isRealtime()) return "本机听写 · Zipformer";
+  if (!isRealtime()) return "本机听写 · SenseVoice Small";
   return voiceState.speaking ? "原声上传中" : "本机检测中";
 }
 function pictureStatus() {
@@ -255,30 +257,25 @@ function developerStrip() {
 }
 function releaseTask() {
   const task = visibleTask();
-  const spoken = voiceState.transcript ? `<div class="transcript">${escapeText(voiceState.transcript)}</div>` : "";
-  if (task?.running) {
-    if (ui.folded) return "";
-    const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
-    const heard = spoken && task.question !== voiceState.transcript ? spoken : "";
-    const step = task.progress || task.phase;
-    return `<div class="task">${said}${heard}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
-  }
-  const { missing, label } = permissionSummary();
-  if (ui.folded && (task || missing.length)) {
-    const brief = missing.length ? label : task?.phase;
+  if (task?.outcome !== "needs_input") return "";
+  if (ui.folded) {
     return (
-      button("fold", symbolPath("alert", 16) + `<span class="ellipsis">${brief}</span>`, "展开查看", "miniExpand") +
+      button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看追问", "miniExpand") +
       (voiceState.active ? micButton() : "")
     );
   }
-  return task?.warning
-    ? `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div>`
-    : spoken;
+  return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
+}
+
+function sessionRestriction() {
+  const mic = voiceState.active || voiceState.preparing;
+  if (running()) return mic ? "请先停止并关麦" : "请先结束任务";
+  return mic ? "请先关麦" : "";
 }
 
 function popup() {
-  const item = (action: string, key: SymbolName, title: string, hint = "") =>
-    button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title);
+  const item = (action: string, key: SymbolName, title: string, hint = "", disabled = false) =>
+    button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title, "", disabled);
   const option = (action: string, label: string, hint = "", selected = false) =>
     button(
       action,
@@ -291,12 +288,14 @@ function popup() {
   const mod = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+";
   switch (ui.menu) {
     case "commands": {
+      const restriction = dev ? "" : sessionRestriction();
       const extra = dev
         ? ""
         : item("model", "model", "模型", modelName(settings.current)) +
           item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "");
       return `<div class="pop commands" role="group" aria-label="更多操作">
-        ${item("new", "new", "新会话", mod + "N")}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
+        ${dev ? "" : issueView()}
+        ${item("new", "new", "新会话", restriction || mod + "N", !!restriction)}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
         ${extra}${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
     }
     case "model":
@@ -304,13 +303,7 @@ function popup() {
       body = settings.models
         .map((m, j) => option("model-" + j, modelName(m), modeName(m), settings.current.id === m.id))
         .join("");
-      body += note(
-        running() || voiceState.active || voiceState.preparing
-          ? voiceEnabled()
-            ? "请先结束任务并关麦，再切换模型。"
-            : "请先结束任务，再切换模型。"
-          : "切换后开启新会话，保留各模型的草稿。",
-      );
+      body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     case "perms":
       title = "本机权限";
@@ -339,15 +332,16 @@ function popup() {
         body += note(
           (isRealtime()
             ? "停顿约 1.2 秒自动发送。"
-            : "听写出现标点、稳定短语或短暂停顿时可提前提交，停顿约 1.2 秒定稿。") +
+            : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
             "任务进行中可继续补充，结束后再听 5 秒。",
         );
         body += note(
           isRealtime()
             ? "检测到人声后上传原始语音。附近的人声也可能被发送。"
-            : "普通话在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
+            : "普通话和中英混说在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
         );
-        if (bridge.windows) body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
+        if (!isRealtime() || bridge.windows)
+          body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
       }
       body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务" + (voiceEnabled() ? "并关麦。" : "。"));
       break;

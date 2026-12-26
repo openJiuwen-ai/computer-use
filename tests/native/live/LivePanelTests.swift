@@ -10,7 +10,7 @@ import Foundation
     var finishes = 0
     var cancelled = false
     init(_ report: @escaping (DictationEvent) -> Void) { self.report = report }
-    func append(_ data: Data) throws { chunks.append(data.first!) }
+    func append(_ data: Data, pause: Bool) throws { chunks.append(data.first!) }
     func finish() { finishes += 1 }
     func cancel() { cancelled = true }
 }
@@ -124,15 +124,16 @@ import Foundation
         precondition(last.cancelled && finals == ["打开日历", "改用日程"])
 
         var frames = [[String: Any]]()
-        let decoder = Zipformer { frames.append($0) }
+        let decoder = DictationDecoder { frames.append($0) }
         let old = decoder.open { _ in fatalError("Stale decoder result") }
-        try old.append(Data([1, 2]))
+        try old.append(Data([1, 2]), pause: false)
         old.cancel()
         var words = [String]()
         let new = decoder.open { if case .transcript(let text, _) = $0 { words.append(text) } }
-        try new.append(Data([3, 4]))
+        try new.append(Data([3, 4]), pause: true)
         new.finish()
         precondition(frames.count == 4 && frames[1]["cancel"] as? Bool == true)
+        precondition(frames[2]["pause"] as? Bool == true)
         precondition(frames[2]["pcm"] as? String == Data([3, 4]).base64EncodedString())
         precondition(frames[3]["final"] as? Bool == true)
         for i in [0, 2, 3, 3] {

@@ -26,7 +26,7 @@ function setup(t) {
   return { port, children, native, bridge, emit };
 }
 
-test("Mac warmup never opens a cancelled mic and only local PCM reaches Zipformer", async (t) => {
+test("Mac warmup never opens a cancelled mic and only local PCM reaches SenseVoice Small", async (t) => {
   const { port, children, native, bridge, emit } = setup(t);
   port.send({ action: "warm" });
   port.send({ action: "listen", capture: "cancel" });

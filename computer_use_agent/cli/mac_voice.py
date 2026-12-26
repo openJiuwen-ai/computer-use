@@ -5,7 +5,7 @@ import base64
 import json
 import sys
 
-from .zipformer import MODEL_ERROR, Decoder, load_recognizer, send_event
+from .dictation import MODEL_ERROR, Decoder, load_recognizer, send_event
 
 
 def recognize(messages, decoder):
@@ -25,9 +25,8 @@ def recognize(messages, decoder):
                 decoder.reset()
             phrase = key
         audio = base64.b64decode(message.get("pcm", ""), validate=True)
-        text = decoder.feed(audio, final=final)
-        # Equal hypotheses from distinct decoder steps confirm stable clauses and rewrites.
-        if final or text:
+        text = decoder.feed(audio, final=final, pause=message.get("pause", False))
+        if text is not None:
             yield {"phrase": key, "text": text, "final": final}
         if final:
             phrase = None

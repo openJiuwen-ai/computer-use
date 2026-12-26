@@ -568,18 +568,18 @@ def main(argv=None):
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
-    parser.add_argument("--import-voice", type=Path, metavar="DIR", help="从本机目录校验并导入中文听写模型后退出")
+    parser.add_argument("--import-voice", type=Path, metavar="DIR", help="校验并导入 SenseVoice Small 听写模型后退出")
     parser.add_argument("--voice", action="store_true", help="用控制台进入语音模式，不打开悬浮窗")
     args = parser.parse_args(argv)
     if args.import_voice is not None:
-        from .voice_model import prepare
+        from computer_use_agent.voice.model import import_sensevoice
 
         try:
-            path = prepare(args.import_voice)
+            path = import_sensevoice(args.import_voice)
         except (OSError, ValueError) as exc:
-            report(f"中文模型导入失败：{exc}", stream=sys.stderr)
+            report(f"听写模型导入失败：{exc}", stream=sys.stderr)
             return 1
-        report(f"中文听写模型已就绪：{path}")
+        report(f"SenseVoice Small 听写模型已就绪：{path}")
         return 0
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")

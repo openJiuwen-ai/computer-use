@@ -75,13 +75,13 @@ import Foundation
 }
 
 @MainActor protocol SpeechPhrase {
-    func append(_ data: Data) throws
+    func append(_ data: Data, pause: Bool) throws
     func finish()
     func cancel()
 }
 
 /// Only the head of the dictation queue has an active stream in the local decoder.
-@MainActor final class Zipformer {
+@MainActor final class DictationDecoder {
     private weak var active: Phrase?
     private let send: ([String: Any]) -> Void
 
@@ -110,8 +110,8 @@ import Foundation
             self.report = report
         }
 
-        func append(_ data: Data) {
-            send(["type": "decode", "phrase": id, "pcm": data.base64EncodedString()])
+        func append(_ data: Data, pause: Bool) {
+            send(["type": "decode", "phrase": id, "pcm": data.base64EncodedString(), "pause": pause])
         }
 
         func finish() { send(["type": "decode", "phrase": id, "final": true]) }
@@ -185,7 +185,7 @@ struct SpeechPause {
     }
 }
 
-/// Keep short leading audio, and queue the next words while Zipformer finalizes the previous phrase.
+/// Keep short leading audio, and queue the next words while DictationDecoder finalizes the previous phrase.
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
@@ -284,17 +284,20 @@ struct SpeechPause {
             fail("单句已达到一分钟上限，请核对转写后再发送。")
             return
         }
-        do { try phrase?.append(data) } catch {
+        let quiet = pause.quiet
+        let shortPause = pause.heardSpeech && !shouldFinish && [3200, 6400].contains {
+            previousQuiet < $0 && quiet >= $0
+        }
+        do { try phrase?.append(data, pause: shortPause) } catch {
             fail("无法处理麦克风音频。")
             return
         }
         // Use the same 16 kHz PCM clock as endpointing. A short pause is only
         // a hint for the current transcript, never a request to end audio.
         if pause.heardSpeech {
-            let quiet = pause.quiet
             if previousQuiet >= 3200 && quiet == 0 {
                 report(.pause(0))
-            } else if [3200, 6400, SpeechPause.pauseSamples].contains(where: { previousQuiet < $0 && quiet >= $0 }) {
+            } else if shortPause || shouldFinish {
                 report(.pause(quiet / 16))
             }
         }

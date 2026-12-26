@@ -50,7 +50,7 @@ These extras connect to a separately installed browser. The SDK does not redistr
 | Software | License | Provenance |
 |---|---|---|
 | sherpa-onnx and sherpa-onnx-core | Apache-2.0 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) |
-| Streaming Zipformer Mandarin int8 (separate download) | Apache-2.0 | [Model card](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30) |
+| SenseVoiceSmall INT8 (separate download) | [FunASR Model License v1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) | [FunAudioLLM / SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall), [sherpa-onnx conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) |
 | NumPy | BSD-3-Clause | [NumPy](https://github.com/numpy/numpy) |
 | sounddevice (Windows) | MIT | [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) |
 | webrtcvad-wheels (Windows) | MIT, WebRTC BSD | [py-webrtcvad-wheels](https://github.com/daanzu/py-webrtcvad-wheels) |

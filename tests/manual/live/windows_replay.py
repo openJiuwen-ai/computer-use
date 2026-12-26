@@ -85,7 +85,7 @@ def replay(path, expected, *, dev):
             asyncio.run(asyncio.wait_for(main(dev=dev), duration + 50))
         result = json.loads(report_path.read_text(encoding="utf-8"))
     assert not result.get("error"), result
-    assert result["speaking"] and result["closed"] and result["partial"], result
+    assert result["speaking"] and result["closed"], result
     assert 4.5 <= result["followUpSeconds"] <= 6.5, result
     messages = [call.args[1] for call in commands.await_args_list]
     assert messages[0]["type"] == "mic_open", messages
@@ -95,9 +95,10 @@ def replay(path, expected, *, dev):
     assert [msg["text"] for msg in finals] == expected, messages
     assert len({msg["utterance"] for msg in finals}) == len(expected)
     if dev:
+        assert result["partial"], result
         assert result["reply"].splitlines()[1:] == expected, result
     else:
-        assert not result["exposed"], result
+        assert not result["partial"] and not result["exposed"], result
     report(f"已验证 {len(expected)} 句，界面显示、逐句提交和自动关麦均通过。")
 
 
@@ -109,7 +110,7 @@ if __name__ == "__main__":
         windows_voice.main()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--release", action="store_true", help="验证正式版显示听写且隐藏回复正文")
+        parser.add_argument("--release", action="store_true", help="验证正式版保留手打草稿，隐藏听写和回复正文")
         parser.add_argument("wav", type=Path)
         parser.add_argument("expected", nargs="+", help="按顺序提供每句预期文字，各句间停顿 2 至 4 秒")
         args = parser.parse_args()

@@ -139,7 +139,7 @@ macOS 上的霜青纸飞机光标会显示点击、拖动和滚动反馈。执�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持本机普通话听写。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
+macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持在本机听写普通话和中英混说。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra live
@@ -156,7 +156,7 @@ uv run --no-sync openjiuwen-cua
 uv run --no-sync openjiuwen-cua --dev
 ```
 
-上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，显示听写文字、当前任务和步骤。除必要追问外，隐藏回复正文、窗口来源和上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `openjiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
+上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送。开麦或执行时隐藏输入提示，不回显已提交的指令、听写文字和执行步骤。只有必要的追问会显示在输入框下方。异常和权限信息可在「更多操作」中查看。`--dev` 打开开发版，可查看听写文字，展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `openjiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
 
 首次打开时按锁文件下载依赖并编译，后续复用 `~/.computer-use/desktop/` 下的版本缓存。Electron 下载受限时可先设置环境变量 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。macOS 另行构建并签名本机语音和前台窗口组件。macOS 和 Linux 使用白色半透明背景，macOS 使用毛玻璃。Windows 正式版使用深色胶囊条，便于看清麦克风、听写状态和停止按钮。减少透明度或高对比度模式下使用实色。
 
@@ -166,11 +166,11 @@ uv run --no-sync openjiuwen-cua --dev
 
 **切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 167 MB 的中文 Zipformer。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#普通话听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
+**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 240 MB 的 SenseVoice Small，支持普通话和中英混说。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#本机听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
 
-**普通话听写。** 手动开麦后持续收音。Windows 和 macOS 普通模式共用分句、更正和开麦预热逻辑。稳定短语可在说话中或短暂停顿时提前提交，约 1.2 秒停顿后定稿。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前结束本句。关麦后继续识别已录入的尾音。两端实时模式均在检测到人声后流式发送原始语音。Windows 首次在实时模式开麦时单独准备 Silero 人声检测模型。
+**本机听写。** 手动开麦后持续收音。Windows 和 macOS 普通模式共用分句、更正和开麦预热逻辑。连续两次识别一致的分句可在说话中或短暂停顿时提前提交，约 1.2 秒停顿后定稿。Windows 按 Ctrl+Enter、macOS 按 ⌘ Enter 可提前结束本句。关麦后继续识别已录入的尾音。两端实时模式均在检测到人声后流式发送原始语音。Windows 首次在实时模式开麦时单独准备 Silero 人声检测模型。
 
-- 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
+- 任务执行中说出的完整语句会追加到当前任务。任务结束后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
 - 实时模式首句还在录制时关麦会取消该句。开发版可在任务结束后复制回复或清除显示。
 

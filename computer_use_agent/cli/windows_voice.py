@@ -9,7 +9,7 @@ from importlib import import_module
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
-from .zipformer import MODEL_ERROR, Decoder, load_recognizer, send_event
+from .dictation import MODEL_ERROR, Decoder, load_recognizer, send_event
 
 FRAME_MS = 20
 FOLLOW_UP = 5
@@ -30,8 +30,6 @@ class Dictation:
         self.phrase = 0
         self.frames = 0
         self.quiet = 0
-        self.text = ""
-        self.repeated = False
         self.onset = None
         self.voiced = 0
 
@@ -61,16 +59,14 @@ class Dictation:
         self.frames += 1
         previous = self.quiet
         self.quiet = 0 if speech else previous + 1
-        if self.quiet * FRAME_MS in (200, 400) or (previous * FRAME_MS >= 200 and speech):
+        pause = self.quiet * FRAME_MS in (200, 400)
+        if pause or (previous * FRAME_MS >= 200 and speech):
             self.emit({"type": "pause", "utterance": str(self.phrase), "quietMs": self.quiet * FRAME_MS})
         if self.quiet >= QUIET_FRAMES or self.frames >= MAX_FRAMES:
             self.finish(audio)
             return
-        text = self.decoder.feed(audio)
-        # A second real decode with the same text confirms a stable clause or rewrite.
-        if text and (text != self.text or not self.repeated):
-            self.repeated = text == self.text
-            self.text = text
+        text = self.decoder.feed(audio, pause=pause)
+        if text is not None:
             self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": False})
 
     def finish(self, audio: bytes = b""):
@@ -79,8 +75,6 @@ class Dictation:
         text = self.decoder.feed(audio, final=True)
         self.frames = self.quiet = self.voiced = 0
         self.onset = None
-        self.text = ""
-        self.repeated = False
         if text:
             self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": True})
         else:
@@ -94,7 +88,7 @@ def detector(rate):
     vad = webrtcvad.Vad(2)
     if rate in (8000, 16000, 32000, 48000):
         return lambda audio: vad.is_speech(audio, rate)
-    # Only adapt the detector input. Zipformer resamples the original waveform itself.
+    # Only adapt the detector input. sherpa-onnx receives the original sample rate.
     source = np.arange(round(rate * FRAME_MS / 1000))
     target = np.arange(320) * (rate / 16000)
 
@@ -144,7 +138,8 @@ class Worker:
 
     def __init__(self, send):
         self.send = send
-        self.queue = Queue(maxsize=100)
+        # Allow four seconds of capture while a long phrase is being decoded.
+        self.queue = Queue(maxsize=4000 // FRAME_MS)
         self.requested = self.capture = ""
         self.draining = set()
         self.stream = self.recognizer = self.voice = None
