@@ -317,8 +317,6 @@ async def run(serve, args, settings) -> None:
         try:
             async for chunk in mic:
                 await audio.put(chunk)
-        except asyncio.CancelledError:
-            raise
         except MicrophoneError as error:
             await audio.put(error)
         except Exception:  # noqa: BLE001 - a dead microphone task must not leave listening stuck
