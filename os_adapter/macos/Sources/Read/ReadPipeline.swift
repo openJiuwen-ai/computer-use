@@ -38,14 +38,14 @@ import ApplicationServices
         case .launch: return try .fields(CollectLaunchDeclarationPass.run(request, access: access))
         case .applications(let scope):
             return try .fields(CollectApplicationDirectoryPass.run(request, scope: scope, access: access))
-        case .windowCatalogue(let appName):
+        case .windowCatalogue(let appName, let focusedProcess):
             guard !op.writable, try access.scopes.directoryTarget(request.requested) != nil else {
                 throw DriverError("window catalogue requires a session read scope", code: .invalidRequest)
             }
             try access.sharing.checkAvailable()
             let catalogue = try access.directory.windowCatalogue(appName: appName) {
                 try access.desktop().windowCatalogue(
-                    appName: appName, retainWindow: access.directory.retainDesktopWindow)
+                    appName: appName, focusedProcess: focusedProcess, retainWindow: access.directory.retainDesktopWindow)
             }
             try op.check()
             return .fields(catalogue)

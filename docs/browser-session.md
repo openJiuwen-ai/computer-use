@@ -4,9 +4,23 @@
 
 新增具名图片只读裁图 `inspectImage` 和数量框替换。详见[从委托到驱动的示例](design/browser-unified-execution.md)和[字段说明](design/browser-agent-interface.md)。
 
+## 谁选择浏览器
+
+产品开发者可以在创建任务时决定工具集，用户无需每次手动开关。参考 Agent 默认提供桌面工具，`AgentConfig(browser=True)` 切换为仅提供 `browser_action` 的网页模式。直接使用 Python 会话无需这个开关。
+
+| 入口 | 显式选择本机 Edge 的示例 |
+|---|---|
+| Python | `BrowserSession(backend="cdp", executable="msedge")` |
+| 参考 Agent | `AgentConfig(browser=True, browser_backend="cdp", browser_executable="msedge")` |
+| MCP 服务 | `python -m computer_use_mcp --browser --browser-backend cdp --browser-executable msedge` |
+
+两种网页后端共用程序查找逻辑。省略程序时沿用 Chrome、Chromium 优先的顺序，找不到才查找 Edge。传 `msedge` 时查找 macOS、Windows 的常用安装目录和 PATH 中的稳定版。也可传可执行文件路径。显式指定的程序缺失会报错，不自动换浏览器。
+
+这些例子使用独立实例，不带入日常登录态。要继续已登录页面，受信宿主需取得用户许可，并在创建直连 CDP 的 `BrowserSession` 或嵌入式 `BrowserWorker` 时传入 `endpoint`、`target_id`、`expected_document` 和 `expected_origin`。参考 Agent 的配置和普通 MCP 命令行没有这组授权参数，模型也不能通过动作指定调试地址。页面更换后重新核验授权，结束时只断开连接。
+
 ## 在当前源码上运行
 
-使用 Python 3.11 以上环境、已安装的 Google Chrome。原生窗口输入另需本版原生驱动。按[源码构建说明](build-from-source.md)准备本机环境。源码安装时加上可选依赖，例如 `python -m pip install -e ".[browser,mcp]"`。参考 Agent 再加 `agent`。桌面操作无需安装 Playwright。直连 Chrome 选择 `python -m pip install -e ".[cdp,mcp]"`，无需安装 Playwright 和 Agent 框架。结构化和网页内像素路径都不会拉起原生驱动。
+使用 Python 3.11 以上环境，安装 Chrome、Chromium 或 Microsoft Edge。原生窗口输入另需本版原生驱动。按[源码构建说明](build-from-source.md)准备本机环境。源码安装时加上可选依赖，例如 `python -m pip install -e ".[browser,mcp]"`。参考 Agent 再加 `agent`。桌面操作无需安装 Playwright。直连 Chrome 选择 `python -m pip install -e ".[cdp,mcp]"`，无需安装 Playwright 和 Agent 框架。结构化和网页内像素路径都不会拉起原生驱动。
 
 ```python
 from computer_use.browser import BrowserSession
@@ -19,9 +33,9 @@ with BrowserSession(headless=True, backend="cdp") as session:
         # A successful tree has text and documentId in tree["value"].
 ```
 
-- 默认有窗，首次动作启动临时独立 Chrome。退出上下文释放本实例的进程和临时目录。指定 `headless=True` 或 `native=False` 禁用原生输入。
+- 默认有窗，首次动作启动使用临时数据目录的独立浏览器。退出上下文释放本实例的进程和临时目录。指定 `headless=True` 或 `native=False` 禁用原生输入。
 - 受信宿主也可指定本机的 `endpoint` 与明确的 `target_id`。使用前由宿主核验实例、授权及资料目录归属，只借用该任务独占的浏览器上下文。关闭 SDK 会话只断开连接。禁止把端点或凭据交给模型。连接丢失不会按网址重建原页。
-- 一个会话一次处理一个动作。传入 `timeout_ms` 作为动作总上限和 `cancel=threading.Event()` 作为宿主取消通道。宿主限制任务总预算，向每步传入两者中更短的时间。SDK 默认动作上限 15 秒。有模型识图的场景需按实际延迟配置。
+- 一个会话一次处理一个动作。传入 `timeout_ms` 作为动作总上限和 `cancel=threading.Event()` 作为宿主取消通道。宿主限制任务总预算，向每步传入两者中更短的时间。SDK 默认动作上限 15 秒。首次冷启动时，宿主可给首个动作预留更长时间。SDK 等待调试端口最多 60 秒，原动作提前超时或取消时立即停止等待。
 - MCP 使用 `python -m computer_use_mcp --browser --browser-timeout-ms 120000`，无需桌面时可加 `--browser-headless`。仅注册 `browser_action`，动作对象直接作为参数，图像为单独 PNG 内容块。参考客户端可用 `AgentConfig(browser=True, browser_timeout_ms=120000)`。方式在创建会话时固定。不要在动作间重新启动 MCP 进程。
 
 ## 三种执行方式
@@ -86,7 +100,7 @@ with BrowserSession(headless=True, backend="cdp") as session:
 
 ## 边界和复验
 
-本版依赖 Mac 驱动的 nativeFocusedProcessCatalogue 与原窗口定向输入。由 CDP 核验标签、文档、布局与焦点，驱动按进程与实际焦点窗口过滤。使用 SDK 的窗口坐标映射，叠加视口局部图像比对，原生发送前再核对标签。当前只支持可验证的常规 Chrome 内容区布局。侧栏、非标准缩放、弹层和页面动画可能触发拒绝。不同进程间仍有检查与派发时差。多实例锁、用户授权、持久账本与业务防重需要宿主配合。模型输入的页面正文、URL 和图片可能包含敏感信息，只连接允许观察的环境。
+本版依赖 Mac 驱动的 nativeFocusedProcessCatalogue 与原窗口定向输入。由 CDP 核验标签、文档、布局与焦点，驱动按进程与实际焦点窗口过滤。使用 SDK 的窗口坐标映射，叠加视口局部图像比对，原生发送前再核对标签。Mac 窗口匹配要求浏览器进程与前台窗口一致，支持查找 Google Chrome 和 Microsoft Edge。原生输入仅在可核验的常规内容区布局上启用，Edge 的原生面板仍待实机验收。侧栏、非标准缩放、弹层和页面动画可能触发拒绝。不同进程间仍有检查与派发时差。多实例锁、用户授权、持久账本与业务防重需要宿主配合。模型输入的页面正文、URL 和图片可能包含敏感信息，只连接允许观察的环境。
 
 在空闲、解锁的 Mac 桌面运行以下脚本，各选新的空输出目录。保持 Chrome 为前台。页面不提交订单。颜色识别由测试程序完成，只代表机制验证。
 

@@ -170,3 +170,21 @@ Chrome 维护网页语义并向操作系统的辅助功能接口公开信息，�
 同址错页、遮挡、失效引用和禁用必须拒绝。模拟保存后丢回执时只保存一次。检查包含负例，没有测量速度优势。初版两组都栽在滚动后的坐标上，修正为使用视口坐标校验命中并派发后通过。
 
 先打通只读和引用校验。再按会话开关放开普通控件输入，测试中对同一份可重置页面分别运行两个后端，实际业务每个动作只选一个。下一轮需覆盖跨域帧、开放 Shadow DOM、缩放、富文本、组合输入、取消时竞争和掉线后的不确定结果。验证条件相同后再比冷启动、资源占用、P95、误拒和误点。目前没有性能或全量替换依据。
+
+<a id="browser-support"></a>
+
+## 7. 能启动哪些浏览器，能否接着用户的页面做？
+
+**打开浏览器、沿用登录态、保留原标签是三个不同的承诺。** 例如，独立窗口要重新登录。在用户的浏览器里新开同站标签可能已有登录态，但先前表单里的草稿仍在原标签。下表按产品公开说明区分入口，前文的旧版本实测范围不变。
+
+| 产品或项目 | 独立实例或支持的浏览器 | 接入已有环境 |
+|---|---|---|
+| [Codex 桌面端的内置浏览器](https://developers.openai.com/codex/app/browser/) | 使用独立浏览器资料 | [桌面扩展](https://learn.chatgpt.com/docs/chrome-extension)可操作 Chrome、Edge、Brave、Opera、Vivaldi 的已有标签 |
+| [Claude Code 浏览器集成](https://code.claude.com/docs/en/chrome) | 列出 Chrome、Edge 等 Chromium 浏览器 | 通过扩展使用用户的浏览器。[Claude in Chrome 帮助](https://support.claude.com/en/articles/12012173-get-started-with-claude-in-chrome)仍限定 Chrome，不能把不同入口的支持范围混用 |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp#configuration) | 可选 Chrome、Edge、Firefox、WebKit | 扩展连接现有实例限 Chrome 和 Edge，也可传 CDP 地址 |
+| [Browser Use](https://docs.browser-use.com/open-source/all-parameters) | 自动查找 Chrome、Chromium 或 Edge | 可指定 CDP 端点。使用资料副本不保证保留原文档 |
+| [OpenClaw](https://docs.openclaw.ai/tools/browser) | 单独管理 Chrome、Brave、Edge 或 Chromium 的资料目录 | 另设用户浏览器接入方式 |
+| [agent-browser](https://agent-browser.dev/engines/chrome) | 以 Chrome / Chromium 为主，另有 [Firefox 的 WebDriver BiDi 实现](https://agent-browser.dev/engines/firefox) | 可通过 [CDP](https://agent-browser.dev/cdp-mode) 连接已运行实例 |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp#requirements) | 明确支持 Chrome 和 Chrome for Testing | 提供[已有浏览器连接选项](https://developer.chrome.com/docs/devtools/agents/get-started/configuration/)，其他 Chromium 浏览器兼容性不作保证 |
+
+**SDK 的选择。** [Edge 调试协议与 CDP 对齐](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/)，两种网页后端可复用同一套标签、文档和控件逻辑。宿主负责选择浏览器、获得用户许可，再把已授权标签交给 SDK。浏览器程序路径只决定启动哪个产品，不授予已有窗口的权限。[企业策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/RemoteDebuggingAllowed)可能限制调试。能读写网页也不自动保证原生窗口可接管，仍须逐平台验证。

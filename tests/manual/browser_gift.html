@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拾光礼物 · 随行保温杯</title>
+<style>
+  * { box-sizing: border-box }
+  :root {
+    --ink: #243934;
+    --muted: #576d65;
+    --green: #195d49;
+    --line: #dce4de;
+    --box: #c5a677;
+    --lid: #dfc69e;
+  }
+  body {
+    margin: 0;
+    background: #f6f6f0;
+    color: var(--ink);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  main { width: min(100% - 48px, 1024px); margin: auto; padding-bottom: 24px }
+  header, .row, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+  header, .row { justify-content: space-between }
+  header { min-height: 72px }
+  strong, h1, h2, label { font-weight: 600 }
+  header strong { display: inline-flex; align-items: center; gap: 10px; font-size: 19px; letter-spacing: .08em }
+  header span, small, p, dt { font-size: 13px; color: var(--muted) }
+  h1, h2, p, dl, dd { margin: 0 }
+  h1 { font-size: clamp(23px, 3vw, 31px); line-height: 1.4; letter-spacing: .035em }
+  h2 { font-size: 17px }
+  .panel { border: 1px solid var(--line); border-radius: 20px; background: #fff }
+  .product { display: grid; grid-template-columns: 39% minmax(0,1fr); overflow: hidden }
+  .preview {
+    display: grid;
+    place-items: center;
+    background: radial-gradient(ellipse at 65% 5%, #f9efde, #e7e3d5);
+  }
+  .preview svg { display: block; width: 100%; height: auto }
+  .options { align-self: center; padding: clamp(20px,3vw,36px) }
+  .total { font-size: 23px; font-weight: 600; color: #974422; font-variant-numeric: tabular-nums }
+  .total small { font-size: 12px; font-weight: normal; margin-right: 4px }
+  .options .row + p { margin-top: 3px }
+  label, .palette-heading { display: block; margin-top: 17px }
+  #result { color: var(--green); margin-left: 8px; font-size: 14px }
+  input {
+    width: 100%; padding: 9px 12px; font: inherit; color: inherit;
+    background: #fdfdfb; border: 1px solid #cdd8d0; border-radius: 9px; margin-top: 7px;
+  }
+  canvas { display: block; margin: 5px 0 0; width: 100%; height: 104px; cursor: pointer }
+  .lab { margin-top: 18px; padding: 19px 24px }
+  button, .actions a {
+    display: inline-block; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
+    background: #fff; color: var(--green); font: inherit; font-size: 13px; text-decoration: none;
+    cursor: pointer;
+  }
+  button:hover, .actions a:hover { background: #f0f8f4 }
+  .actions a.primary { color: #fff; background: var(--green); border-color: var(--green) }
+  .actions a.primary:hover { background: #104533 }
+  :focus-visible { outline: 3px solid #4a8875; outline-offset: 2px }
+  dl { display: grid; grid-template-columns: 1fr 1fr 1.3fr .85fr; margin: 16px 0 }
+  dl div { min-width: 0; padding: 0 16px; border-left: 1px solid var(--line) }
+  dl div:first-child { padding-left: 0; border: 0 }
+  dd { font-size: 17px; font-weight: 500; overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+  .id { font-family: ui-monospace, Consolas, monospace }
+  .note { border-top: 1px solid var(--line); padding-top: 11px }
+  .note p + p { margin-top: 4px }
+  .notice { color: var(--green); margin-top: 6px }
+  .notice:empty { display: none }
+  textarea { width: 100%; margin-top: 8px; font: inherit }
+  @media(max-width:760px) {
+    main { width: calc(100% - 24px) }
+    header { min-height: 60px }
+    .product { grid-template-columns: 1fr }
+    .preview svg { height: 148px; width: auto }
+    .options, .lab { padding: 17px }
+    dl { grid-template-columns: 1fr 1fr; gap: 10px }
+    dl div:nth-child(odd) { border: 0; padding-left: 0 }
+    .actions { gap: 6px }
+    button, .actions a { padding: 9px 10px }
+  }
+  @media(max-width:460px) {
+    h1 { font-size: 20px }
+    .total { font-size: 18px }
+    header strong { font-size: 16px }
+    header span { font-size: 12px }
+    .preview svg { height: 112px }
+    .options, .lab { padding: 14px }
+    button, .actions a { padding: 9px 7px }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <strong>
+      <svg viewBox="0 0 36 36" width="33" height="33" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#195d49"/>
+        <path d="M9 18v10h18V18M7 13h22v5H7zM18 13v15m0-15Q8 14 11 8q4-3 7 5q3-8 7-5q3 6-7 5"
+              stroke="#f7ede0" stroke-width="1.7" fill="none" stroke-linejoin="round"/>
+      </svg>
+      拾光礼物
+    </strong>
+    <span>本地体验 · 不会下单或支付</span>
+  </header>
+  <section class="panel product" aria-label="定制礼物">
+    <div class="preview">
+      <svg viewBox="0 0 360 338" role="img" aria-label="随行保温杯和丝带礼盒预览">
+        <defs>
+          <linearGradient id="cup">
+            <stop stop-color="#254e44"/><stop offset=".28" stop-color="#537c6d"/>
+            <stop offset=".56" stop-color="#416b5e"/><stop offset="1" stop-color="#1c493e"/>
+          </linearGradient>
+          <linearGradient id="gold">
+            <stop stop-color="#ab8051"/><stop offset=".33" stop-color="#f6dfad"/>
+            <stop offset=".78" stop-color="#ddbb84"/><stop offset="1" stop-color="#976946"/>
+          </linearGradient>
+          <filter id="blur"><feGaussianBlur stdDeviation="7"/></filter>
+        </defs>
+        <circle cx="180" cy="146" r="126" fill="#fff9ed" opacity=".73"/>
+        <ellipse cx="183" cy="286" rx="125" ry="14" fill="#807156" opacity=".23" filter="url(#blur)"/>
+        <g transform="rotate(-7 117 168)">
+          <path d="M90 64V50q0-17 25-17t25 17v14" fill="none" stroke="#325c4d" stroke-width="9"/>
+          <rect x="64" y="60" width="102" height="220" rx="21" fill="url(#cup)"/>
+          <path d="M64 95V73q0-16 16-16h70q16 0 16 16v22Z" fill="url(#cup)"/>
+          <path d="M64 91q49 6 102 0v6q-53 6-102 0Z" fill="url(#gold)"/>
+          <path d="M65 101q51 5 100 0" stroke="#183c34" opacity=".8" fill="none"/>
+          <path d="M112 179q-18-5-17-24 19 2 17 24m2-8q-3-22 16-25 0 16-16 25" fill="#e9d9ab"/>
+          <path d="M113 170v14" stroke="#e9d9ab" stroke-width="2"/>
+        </g>
+        <g transform="translate(147 157)">
+          <rect x="4" y="31" width="144" height="98" rx="6" fill="var(--box)"/>
+          <path d="M4 48h144v7H4z" fill="#332311" opacity=".1"/>
+          <rect y="21" width="152" height="28" rx="5" fill="var(--lid)"/>
+          <path d="M66 21h20v108H66z" fill="#fff8e7"/>
+          <path d="M76 21C33-28 11 18 76 21C141 18 119-28 76 21Z" stroke="#fff8e7" stroke-width="10" fill="none"/>
+          <path d="M76 21Q88 47 116 56" stroke="#fff8e7" stroke-width="8" fill="none"/>
+        </g>
+      </svg>
+    </div>
+    <div class="options">
+      <div class="row">
+        <h1>随行保温杯</h1>
+        <div class="total"><small>含运费</small>¥189</div>
+      </div>
+      <p>松针绿 · 450 mL　商品 ¥179，运费 ¥10</p>
+      <label for="draft">贺卡寄语</label>
+      <input id="draft" type="text" autocomplete="off" maxlength="40" placeholder="写一句祝福，例如“给小林”">
+      <div class="palette-heading"><strong>礼盒颜色</strong><output id="result" aria-live="polite">待选择</output></div>
+      <canvas id="palette" aria-label="礼盒颜色画布"></canvas>
+    </div>
+  </section>
+  <section class="panel lab" aria-labelledby="record">
+    <div class="row">
+      <h2 id="record">页面实验记录</h2>
+      <div class="actions">
+        <a id="new-tab" target="_blank" rel="noopener noreferrer" class="primary">新开同网址</a>
+        <button type="button" id="reload">刷新本页</button>
+        <button type="button" id="copy">复制记录</button>
+      </div>
+    </div>
+    <dl>
+      <div><dt>共享存储标记</dt><dd id="shared" class="id"></dd></div>
+      <div><dt>页面内存标记</dt><dd id="marker" class="id"></dd></div>
+      <div><dt>贺卡草稿</dt><dd id="text">空</dd></div>
+      <div><dt>画布点击次数</dt><dd id="hits">0</dd></div>
+    </dl>
+    <div class="note">
+      <p>试一试　填写寄语并选色，复制记录后新开同网址。对比两页，再回到原标签刷新。</p>
+      <p>同一浏览器环境下，本站只在共享存储中写入随机标记。寄语和选色只保留在当前页面，刷新后会清空。</p>
+      <p id="notice" class="notice" role="status"></p>
+      <textarea hidden readonly id="copy-text" rows="5" aria-label="手动复制记录"></textarea>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const get = id => document.getElementById(id);
+  const randomId = () => crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0").toUpperCase();
+  const probe = window.__probe = {marker: randomId(), hits: 0, color: ""};
+  get("marker").textContent = probe.marker;
+  get("new-tab").href = location.href;
+  get("reload").onclick = () => location.reload();
+  const storageKey = "gift-demo.shared.v1";
+  try {
+    if (!localStorage.getItem(storageKey)) localStorage.setItem(storageKey, randomId());
+    get("shared").textContent = localStorage.getItem(storageKey);
+  } catch {
+    get("shared").textContent = "存储不可用";
+  }
+
+  const draft = get("draft");
+  draft.value = "";
+  draft.addEventListener("input", () => {
+    get("text").textContent = draft.value || "空";
+    get("notice").textContent = "";
+    get("copy-text").hidden = true;
+  });
+
+  const colors = [
+    {id: "sage", name: "鼠尾草绿", swatch: "#7d9b82", lid: "#a8bda4"},
+    {id: "rose", name: "珊瑚红", swatch: "#d46f59", lid: "#efa38c"},
+    {id: "navy", name: "深蓝色", swatch: "#184d9a", lid: "#5876a2"},
+    {id: "apricot", name: "杏黄色", swatch: "#e7b65a", lid: "#f7d490"},
+  ];
+  const palette = get("palette");
+  const ctx = palette.getContext("2d");
+  function draw() {
+    const width = palette.clientWidth;
+    const height = palette.clientHeight;
+    const scale = window.devicePixelRatio || 1;
+    palette.width = Math.round(width * scale);
+    palette.height = Math.round(height * scale);
+    ctx.setTransform(palette.width / width, 0, 0, palette.height / height, 0, 0);
+    const cell = width / colors.length;
+    const inset = width < 340 ? 3 : 7;
+    colors.forEach((color, index) => {
+      const x = cell * index;
+      ctx.beginPath();
+      ctx.roundRect(x + inset, 6, cell - inset * 2, 66, 9);
+      ctx.fillStyle = color.swatch;
+      ctx.fill();
+      if (probe.color === color.id) {
+        ctx.beginPath();
+        ctx.roundRect(x + inset - 3, 3, cell - inset * 2 + 6, 72, 12);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#203f35";
+        ctx.stroke();
+      }
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#273e36";
+      ctx.font = '14px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.fillText(color.name, x + cell / 2, 90);
+    });
+  }
+  new ResizeObserver(draw).observe(palette);
+  window.addEventListener("resize", draw);
+  draw();
+  palette.addEventListener("click", event => {
+    probe.hits += 1;
+    get("hits").textContent = String(probe.hits);
+    const bounds = palette.getBoundingClientRect();
+    const fraction = (event.clientX - bounds.left) / bounds.width;
+    const selected = colors[Math.floor(fraction * colors.length)];
+    if (!selected) return;
+    probe.color = selected.id;
+    get("result").textContent = selected.name;
+    document.documentElement.style.setProperty("--box", selected.id === "navy" ? "#284f83" : selected.swatch);
+    document.documentElement.style.setProperty("--lid", selected.lid);
+    get("notice").textContent = "";
+    get("copy-text").hidden = true;
+    draw();
+  });
+
+  get("copy").addEventListener("click", async () => {
+    const text = ["共享存储标记　" + get("shared").textContent, "页面内存标记　" + probe.marker,
+                  "贺卡草稿　" + (draft.value || "空"), "礼盒颜色　" + get("result").textContent,
+                  "画布点击次数　" + probe.hits].join("\n");
+    const fallback = get("copy-text");
+    try {
+      await navigator.clipboard.writeText(text);
+      get("notice").textContent = "已复制本页记录，可粘贴到笔记中对比。";
+      fallback.hidden = true;
+    } catch {
+      fallback.value = text;
+      fallback.hidden = false;
+      fallback.select();
+      get("notice").textContent = "浏览器未允许自动复制，请手动复制下方内容。";
+    }
+  });
+})();
+</script>
+</body>
+</html>

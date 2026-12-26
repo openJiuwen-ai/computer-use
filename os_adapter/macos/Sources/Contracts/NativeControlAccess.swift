@@ -18,6 +18,7 @@ import ApplicationServices
     var windowReads: NativeChromiumWindowRead? = nil
     var observeField: NativeAppObserver.ObserveField?
     var waitAfterLatestChange: (@MainActor (NSRunningApplication, NativeAppObserver.Stamp, Int) async -> [String])?
+    var openPanel = NativeOpenPanel()
 
     func settlePendingWebPress(
         _ target: [String: Any], action: String, check: @MainActor () throws -> Void
