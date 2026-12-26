@@ -67,6 +67,8 @@ def now():
 
 class Journal:
     def __init__(self, directory=None, *, allow_global_input=True):
+        # The session journal keeps step code and typed text in plain text, so a host may opt out of it.
+        disabled = directory is None and os.environ.get("COMPUTER_USE_LOG_DISABLED") == "1"
         directory = Path(
             directory
             if directory is not None
@@ -75,6 +77,9 @@ class Journal:
         self.path = directory / (now().replace(":", "-").replace(".", "-") + "-" + str(uuid.uuid4()) + ".jsonl")
         self._error = None
         self._pending, self._pending_bytes, self._scheduled = [], 0, None
+        if disabled:
+            self._error = "disabled by COMPUTER_USE_LOG_DISABLED"
+            return
         try:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
