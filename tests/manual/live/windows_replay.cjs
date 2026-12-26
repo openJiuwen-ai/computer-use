@@ -16,17 +16,20 @@ app.on("browser-window-created", (_, win) => {
     const run = (code) => win.webContents.executeJavaScript(code);
     try {
       while (!(await run("settings.configured"))) await new Promise((resolve) => setTimeout(resolve, 50));
+      const draft = await run('dev ? "" : "保留手打草稿"');
+      if (draft) await run(`editor.value = ${JSON.stringify(draft)}; editor.dispatchEvent(new Event("input"))`);
       await run('document.querySelector("[data-act=mic]").click()');
       let followUpStart;
       for (;;) {
         const state = await run(`({
           ...voiceState, notice: settings.notice, draft: editor.value,
           partial: !!document.querySelector(".transcript")?.innerText,
+          question: document.querySelector(".question")?.innerText,
           reply: document.querySelector(".reply")?.innerText
         })`);
         report.partial ||= state.partial;
         report.speaking ||= state.speaking;
-        report.exposed ||= !!(state.draft || state.reply);
+        report.exposed ||= !!(state.draft !== draft || state.transcript || state.question || state.reply);
         if (!state.preparing && !state.active) {
           report.closed = true;
           report.reply = state.reply;

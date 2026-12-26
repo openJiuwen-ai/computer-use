@@ -982,11 +982,6 @@ textarea::placeholder {
   font-size: 13px;
   font-weight: 520;
 }
-.release .transcript {
-  padding: 2px 8px 6px;
-  max-height: 40px;
-  font-size: 13px;
-}
 .release .pop {
   top: 36px;
 }
@@ -1120,7 +1115,7 @@ textarea,
 textarea {
   user-select: text;
 }
-/* Windows command bar follows a dark capsule: readable mic, caption and labeled stop. */
+/* Windows command bar uses a dark capsule with a visible mic and labeled stop. */
 .windows .release.panel,
 .windows .release .pop,
 .windows .toast {

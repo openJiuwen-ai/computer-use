@@ -156,7 +156,10 @@ export class Bridge {
     const id = (this.token = this.realtime ? randomUUID() : String(++this.revision));
     this.taskStart = performance.now();
     const kind = voice ? "voice" : "text";
-    this.ports.view({ type: "started", id, kind, text, capture: speech?.capture, utterance: speech?.utterance });
+    this.ports.view({
+      type: "started", id, kind, text: voice && !this.dev ? undefined : text,
+      capture: speech?.capture, utterance: speech?.utterance,
+    });
     if (!this.realtime) {
       if (speech) {
         const guards = [...this.recordings.values()].filter((r) => r.guarded).map((r) => r.id);
@@ -314,7 +317,7 @@ export class Bridge {
       if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
         this.busy = this.linked = true;
         const { text, capture, utterance } = frame;
-        this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
+        this.ports.view({ type: "resumed", id: this.token, text: this.dev ? text : undefined, capture, utterance });
         this.write({ ...frame, id: this.token });
       } else if (frame?.text) await this.begin(String(frame.text), true, frame);
     }
@@ -332,7 +335,7 @@ export class Bridge {
       if (!this.busy && !this.recordings.size) this.linked = false;
     }
     if (active) {
-      this.text = recording.draft;
+      this.text = this.dev ? recording.draft : "";
       this.speaking = recording.speaking;
       this.clearDeadline();
     }

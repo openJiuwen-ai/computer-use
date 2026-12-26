@@ -185,7 +185,7 @@ class PanelTask {
     readonly id: string,
     message: PanelEvent,
   ) {
-    if (message.kind === "voice" || message.kind === "text" || dev) this.addInstruction(message);
+    if (dev || message.kind === "text") this.addInstruction(message);
     if (dev) this.source = asText(message.frontApp);
     this.record(message);
   }
@@ -320,7 +320,7 @@ class PanelTask {
       this.dismissed = false;
       this.outcome = this.reply = "";
       // Busy status is the current step. The host speech receipt is not the spoken supplement.
-      if (type === "resumed") this.addInstruction(message);
+      if (dev && type === "resumed") this.addInstruction(message);
     }
     this.record(message);
     if (type === "trace") {

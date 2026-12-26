@@ -247,10 +247,11 @@ function voiceUpdate(event: PanelEvent) {
       render();
     }, 1000);
   }
-  // Keep dictation out of the editor draft. The caption and task line show what was heard.
-  const text = asText(event.text);
-  voiceState.transcript = voiceState.active ? text : "";
-  if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
+  if (dev) {
+    const text = asText(event.text);
+    voiceState.transcript = voiceState.active ? text : "";
+    if (!voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
+  }
   settings.notice = asText(event.error);
 }
 function receive(message: PanelEvent) {

@@ -180,7 +180,8 @@ test("ordinary stop followed by a new phrase before acknowledgement starts a fre
   assert.equal(host.at(-1).type, "speech");
   assert.equal(host.at(-1).start, true);
   assert.equal(view.filter((m) => m.type === "started").at(-1).id, "3");
-  assert.equal(view.filter((m) => m.type === "started").at(-1).text, "next");
+  assert.equal(host.at(-1).text, "next");
+  assert.equal(view.filter((m) => m.type === "started").at(-1).text, undefined);
 });
 test("ordinary speech accepted across task completion is still stoppable", async () => {
   const { bridge, host, cmd, audio } = setup();
@@ -251,12 +252,13 @@ test("an unavailable voice helper turns the microphone off", async () => {
   assert.equal(view.at(-1).error, "本机语音组件不可用。");
 });
 
-test("ordinary dictation text is visible on the release panel", async () => {
-  const { audio, view } = setup();
+test("release shows microphone activity while dictation goes to the agent", async () => {
+  const { audio, view, host } = setup();
   await audio("activity");
   assert.equal(view.at(-1).speaking, true);
   await audio("transcript", { text: "新建一个文件夹", final: true });
-  assert.equal(view.find((m) => m.type === "started").text, "新建一个文件夹");
+  assert.equal(view.find((m) => m.type === "started").text, undefined);
+  assert.equal(host.at(-1).text, "新建一个文件夹");
   assert.equal(view.at(-1).type, "voice");
   assert.equal(view.at(-1).active, true);
 });
@@ -308,7 +310,8 @@ test("ordinary punctuation updates one cumulative utterance while listening", as
     [1, 2, 3],
   );
   const captions = view.filter(m => m.type === "started" || m.type === "resumed");
-  assert.deepEqual(captions.map(m => m.text), host.map(m => m.text));
+  assert.equal(captions.length, host.length);
+  assert.ok(captions.every(m => m.text === undefined));
   assert.ok(captions.every(m => m.utterance === host[0].utterance));
 });
 
@@ -529,9 +532,10 @@ test("developer receives pre-submit drafts, pauses, decision and final on one cl
     const traces = view.filter((m) => m.type === "dictation");
     if (!dev) {
       assert.equal(traces.length, 0);
-      assert.ok(view.some(m => m.type === "voice" && m.text === "打开日历"));
+      assert.ok(view.every(m => m.type !== "voice" || !m.text));
       continue;
     }
+    assert.ok(view.some(m => m.type === "voice" && m.text === "打开日历"));
     assert.ok(traces.every((m) => m.id === "1"));
     const points = traces.flatMap((m) => m.points);
     assert.deepEqual(
@@ -681,4 +685,34 @@ test("Windows switches workers and preserves realtime frame order during foregro
   for (const worker of workers) assert.deepEqual(worker.args.slice(0, 5), ["-I", "-u", "-X", "utf8", "-m"]);
   port.close();
   for (const worker of workers) worker.emit("exit");
+});
+
+test("both release panels deliver dictation to the agent without forwarding captions to the window", async () => {
+  for (const windows of [false, true]) {
+    for (const dev of [false, true]) {
+      const host = [], view = [], native = [];
+      const bridge = new Bridge({
+        host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+      }, dev, false, windows);
+      bridge.command({ action: "mic" });
+      const capture = native.at(-1).capture;
+      await bridge.native({ type: "ready", capture });
+      const hear = (text, final = false) =>
+        bridge.native({ type: "transcript", capture, utterance: "u", text, final });
+      await hear("私有草稿");
+      await hear("打开日记。");
+      await hear("打开日记。");
+      await hear("打开日历。");
+      await hear("打开日历。");
+      await hear("打开日历，查看明天。", true);
+      const spoken = host.filter(m => m.type === "speech");
+      assert.deepEqual(spoken.map(m => m.event), ["update", "hold", "update", "final"]);
+      assert.equal(spoken.at(-1).text, "打开日历，查看明天。");
+      assert.ok(view.some(m => m.type === "voice" && m.speaking));
+      assert.ok(view.some(m => m.type === "started" && m.kind === "voice"));
+      for (const words of ["私有草稿", "打开日记", "打开日历", "查看明天"]) {
+        assert.equal(JSON.stringify(view).includes(words), dev, words);
+      }
+    }
+  }
 });
