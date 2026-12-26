@@ -2,7 +2,9 @@
 """Use the real ordinary Harness with a local streaming endpoint."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,6 +15,26 @@ from computer_use_agent.connection import turn_updates
 
 from .conftest import answer, tool_call
 from .test_voice_versions import host, speech
+
+
+def test_missing_fixed_prompt_skips_only_warmup(monkeypatch):
+    model = SimpleNamespace(stream=Mock())
+    monkeypatch.setattr(live, "build", lambda *a, **k: (model, AgentConfig()))
+
+    @asynccontextmanager
+    async def create(*args, **kwargs):
+        yield SimpleNamespace(toolkit=SimpleNamespace(on_event=None))
+
+    monkeypatch.setattr("computer_use_agent.create_agent", create)
+
+    async def run():
+        settings = {"model": "qwen4-35b-a3b", "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1"}
+        async with live._ordinary(settings, Mock()) as panel:
+            await live._normal_command(panel, {"type": "mic_open", "capture": "a"})
+            assert panel.warmup is None
+            model.stream.assert_not_called()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("dev", [False, True])

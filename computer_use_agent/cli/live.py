@@ -202,8 +202,9 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         if command_only and callable(getattr(model, "stream", None)):
             from .voice_cache import Warmup, supported
 
-            if supported(settings) and not config.browser:
-                session.warmup = Warmup(model, agent.toolkit, trace, prompt=agent.desktop_prompt)
+            prompt = getattr(agent, "desktop_prompt", None)
+            if prompt and supported(settings) and not config.browser:
+                session.warmup = Warmup(model, agent.toolkit, trace, prompt=prompt)
         session.model_name = settings.get("model")
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
@@ -594,7 +595,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except ModuleNotFoundError:
-        report("请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra live。", stream=sys.stderr)
+        extra = "agent" if args.text is not None else "live"
+        report(f"请使用 Python 3.11～3.13，在源码目录运行 uv sync --extra {extra}。", stream=sys.stderr)
         return 1
     except Exception:  # noqa: BLE001 - never expose provider credentials through a CLI error
         report(error, stream=sys.stderr)

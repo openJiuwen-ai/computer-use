@@ -13,6 +13,8 @@ from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from computer_use_native_tools.console import report
+
 
 class FileInput:
     """Stand in for PortAudio only. Keep sending silence so follow-up expiry can be observed."""
@@ -66,7 +68,7 @@ def replay(path, expected, *, dev):
             exe,
             str(script.with_suffix(".cjs")),
             root,
-            str(report),
+            str(report_path),
             sys.executable,
             str(script),
             str(path),
@@ -75,13 +77,13 @@ def replay(path, expected, *, dev):
         ]
 
     with TemporaryDirectory() as folder:
-        report = Path(folder) / "result.json"
+        report_path = Path(folder) / "result.json"
         with (
             patch.object(live, "desktop_command", window),
             patch.object(live, "_normal_command", wraps=live._normal_command) as commands,
         ):
             asyncio.run(asyncio.wait_for(main(dev=dev), duration + 50))
-        result = json.loads(report.read_text(encoding="utf-8"))
+        result = json.loads(report_path.read_text(encoding="utf-8"))
     assert not result.get("error"), result
     assert result["speaking"] and result["closed"] and result["partial"] == dev, result
     assert 4.5 <= result["followUpSeconds"] <= 6.5, result
@@ -96,7 +98,7 @@ def replay(path, expected, *, dev):
         assert result["reply"].splitlines()[1:] == expected, result
     else:
         assert not result["exposed"], result
-    sys.stdout.write(f"已验证 {len(expected)} 句，界面显示、逐句提交和自动关麦均通过。\n")
+    report(f"已验证 {len(expected)} 句，界面显示、逐句提交和自动关麦均通过。")
 
 
 if __name__ == "__main__":
