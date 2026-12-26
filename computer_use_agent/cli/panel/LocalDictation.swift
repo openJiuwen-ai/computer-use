@@ -1,70 +1,76 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import AVFoundation
-import Speech
+import Foundation
 
-/// A microphone session spans many short-lived, strictly on-device recognition tasks.
+/// The hardware belongs to the current capture. Only the head of the queue can open a recognition task.
 @MainActor final class LocalDictation {
-    typealias Authorization = @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void
     private let microphone: PanelMicrophone
-    private let requestAccess: (@escaping Authorization) -> Void
-    private var session: UUID?
-    private var stream: DictationStream?
+    private let open: DictationStream.Open
+    private var queue = [(key: String, stream: DictationStream)]()
+    private var current: DictationStream?
 
-    init(
-        microphone: PanelMicrophone,
-        requestAccess: @escaping (@escaping Authorization) -> Void = { SFSpeechRecognizer.requestAuthorization($0) }
-    ) {
+    init(microphone: PanelMicrophone, open: @escaping DictationStream.Open) {
         self.microphone = microphone
-        self.requestAccess = requestAccess
+        self.open = open
     }
 
-    func begin(_ report: @escaping (DictationEvent) -> Void) {
-        let id = UUID()
-        session = id
-        requestAccess { [weak self] status in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.session == id else { return }
-                guard status == .authorized else {
-                    report(.failure("请在系统设置的“隐私与安全性”中允许语音识别，或改用文字输入。"))
-                    return
-                }
-                self.openMicrophone(report)
-            }
-        }
-    }
-
-    private func openMicrophone(_ report: @escaping (DictationEvent) -> Void) {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")), recognizer.isAvailable,
-            recognizer.supportsOnDeviceRecognition
-        else {
-            report(.failure("本机普通话识别不可用。可在输入框使用系统听写或键入指令。"))
+    func begin(_ key: String, report: @escaping (DictationEvent) -> Void) {
+        guard queue.count < 8 else {
+            report(.failure("等待转写的录音过多，本次未开麦。请稍后再试。"))
             return
         }
-        let stream = DictationStream(report: report) { callback in
-            guard recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { return nil }
-            return OnDevicePhrase(recognizer, callback)
-        }
-        self.stream = stream
+        let stream = DictationStream(blocked: !queue.isEmpty, report: { [weak self] event in
+            guard let self else { return }
+            report(event)
+            switch event {
+            case .failure, .drained: self.cancel(key)
+            default: break
+            }
+        }, open: open)
+        queue.append((key, stream))
+        current = stream
         microphone.start(
             onChunk: { [weak self, weak stream] data, level in
                 stream?.append(data, level: level, capturedAt: self?.microphone.capturedAt)
-            }, onError: { report(.failure($0)) }, onReady: { [weak stream] in stream?.ready() })
+            }, onError: { [weak stream] in stream?.fail($0) }, onReady: { [weak stream] in stream?.ready() })
     }
 
-    func flushAvailable() { microphone.flushAvailable() }
+    func failAll(_ message: String) {
+        // Fail the waiting captures first so none can be activated on a broken decoder.
+        for entry in queue.reversed() { entry.stream.fail(message) }
+    }
 
     func finish() {
-        // Include already captured tail audio when the user presses Send mid-chunk.
         microphone.flushAvailable()
-        stream?.finish()
+        current?.finish()
     }
 
-    func cancel() {
-        session = nil
-        stream?.cancel()
-        stream = nil
+    func drain() {
+        guard let stream = current else { return }
+        // stop delivers the converter's final samples synchronously, including a partial tap.
+        current = nil
         microphone.stop()
+        stream.drain()
+    }
+
+    func cancel(_ key: String) {
+        guard let index = queue.firstIndex(where: { $0.key == key }) else { return }
+        let stream = queue.remove(at: index).stream
+        stream.cancel()
+        if current === stream {
+            current = nil
+            microphone.stop()
+        }
+        if index == 0 { queue.first?.stream.activate() }
+    }
+
+    func cancelAll() {
+        for entry in queue { entry.stream.cancel() }
+        queue.removeAll()
+        if current != nil {
+            current = nil
+            microphone.stop()
+        }
     }
 }
 
@@ -74,37 +80,43 @@ import Speech
     func cancel()
 }
 
-@MainActor private final class OnDevicePhrase: SpeechPhrase {
-    private let request = SFSpeechAudioBufferRecognitionRequest()
-    private let task: SFSpeechRecognitionTask
+/// Only the head of the dictation queue has an active stream in the local decoder.
+@MainActor final class Zipformer {
+    private weak var active: Phrase?
+    private let send: ([String: Any]) -> Void
 
-    init(_ recognizer: SFSpeechRecognizer, _ report: @escaping (DictationEvent) -> Void) {
-        request.requiresOnDeviceRecognition = true
-        request.shouldReportPartialResults = true
-        task = recognizer.recognitionTask(with: request) { result, error in
-            DispatchQueue.main.async {
-                if let result, error == nil {
-                    report(.transcript(result.bestTranscription.formattedString, final: result.isFinal))
-                } else {
-                    report(.failure("本机识别未完成。请核对输入框中的文字或使用系统听写。"))
-                }
-            }
+    init(send: @escaping ([String: Any]) -> Void) { self.send = send }
+
+    func open(_ report: @escaping (DictationEvent) -> Void) -> SpeechPhrase {
+        let phrase = Phrase(send: send, report: report)
+        active = phrase
+        return phrase
+    }
+
+    func receive(_ frame: [String: Any]) {
+        guard let phrase = active, frame["phrase"] as? String == phrase.id,
+              let text = frame["text"] as? String, let final = frame["final"] as? Bool else { return }
+        if final { active = nil }
+        phrase.report(.transcript(text, final: final))
+    }
+
+    @MainActor private final class Phrase: SpeechPhrase {
+        let id = UUID().uuidString
+        let report: (DictationEvent) -> Void
+        let send: ([String: Any]) -> Void
+
+        init(send: @escaping ([String: Any]) -> Void, report: @escaping (DictationEvent) -> Void) {
+            self.send = send
+            self.report = report
         }
-    }
 
-    func append(_ data: Data) throws {
-        let frames = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
-        guard let format = MicrophonePCM.format,
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-            let samples = buffer.int16ChannelData?[0]
-        else { throw MicrophonePCM.Failure.conversion }
-        buffer.frameLength = frames
-        data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: data.count))
-        request.append(buffer)
-    }
+        func append(_ data: Data) {
+            send(["type": "decode", "phrase": id, "pcm": data.base64EncodedString()])
+        }
 
-    func finish() { request.endAudio() }
-    func cancel() { task.cancel() }
+        func finish() { send(["type": "decode", "phrase": id, "final": true]) }
+        func cancel() { send(["type": "decode", "phrase": id, "cancel": true]) }
+    }
 }
 
 /// Use the PCM clock, independent of window reads and UI animation.
@@ -173,7 +185,7 @@ struct SpeechPause {
     }
 }
 
-/// Keep short leading audio, and queue the next words while Apple finalizes the previous phrase.
+/// Keep short leading audio, and queue the next words while Zipformer finalizes the previous phrase.
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
@@ -182,19 +194,33 @@ struct SpeechPause {
     private var phrase: SpeechPhrase?
     private var phraseID: UUID?
     private var pause = SpeechPause()
-    private var pending = [(Data, Float, TimeInterval?)]()
-    private var recognized = ""
+    private enum Input {
+        case audio(Data, Float)
+        case boundary
+    }
+    private var pending = [Input]()
+    private var leadIn = [(Data, Float)]()
+    private var blocked: Bool
+    private var activity = SpeechPause()
     private var finishing = false
+    private var draining = false
     private var closed = false
+    private var waitingSamples = 0
 
-    init(report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
+    init(blocked: Bool = false, report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
+        self.blocked = blocked
         self.report = report
         self.open = open
     }
 
     func ready() {
-        guard !closed else { return }
+        guard !closed, !draining else { return }
         report(.ready)
+    }
+
+    func activate() {
+        blocked = false
+        replay()
     }
 
     private func startPhrase() {
@@ -215,27 +241,41 @@ struct SpeechPause {
     }
 
     func append(_ data: Data, level: Float, capturedAt: TimeInterval? = nil) {
-        guard !closed else { return }
-        if finishing {
-            // 100 ms chunks, bounded by the same four seconds as the final-result timeout.
-            pending.append((data, level, capturedAt))
-            if pending.count >= 40 { skip("未收到最终转写，本句未发送。") }
-            return
-        }
-        let audible = level >= pause.threshold
-        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
-        if phrase == nil && recognized.isEmpty {
-            report(.activity(capturedAt, audible: audible, confirmed: pause.heardSpeech))
+        guard !closed, !draining else { return }
+        // A reopened mic must report speech on its own clock even when recognition is queued.
+        // Never replay activity notifications from stored PCM.
+        if !activity.heardSpeech {
+            let audible = level >= activity.threshold
+            _ = activity.accept(samples: data.count / 2, rms: level)
+            report(.activity(capturedAt, audible: audible, confirmed: activity.heardSpeech))
             guard !closed else { return }
         }
-        if phrase == nil && !recognized.isEmpty {
-            // Apple may finalize a fragment before the user's pause. Keep the same
-            // voice turn until the PCM clock confirms a boundary.
-            if audible { startPhrase() }
-        } else if phrase == nil {
-            // Don't run a recognizer in silence. Replay the lead-in once speech is confirmed.
-            pending.append((data, level, capturedAt))
-            if pending.count > 5 { pending.removeFirst() }
+        if blocked || finishing {
+            enqueue(.audio(data, level))
+            if finishing && !closed {
+                waitingSamples += data.count / 2
+                if waitingSamples >= 4 * 16000 { skip("未收到最终转写，本句未发送。") }
+            }
+            return
+        }
+        process(data, level: level)
+    }
+
+    private func enqueue(_ input: Input) {
+        // At 100 ms/chunk this bounds each waiting capture to 30 s (under 1 MiB of PCM).
+        guard pending.count < 300 else {
+            fail("录音积压过多，已停止本次收音。未完成的部分请重新说一次。")
+            return
+        }
+        pending.append(input)
+    }
+
+    private func process(_ data: Data, level: Float) {
+        let previousQuiet = pause.quiet
+        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
+        if phrase == nil {
+            leadIn.append((data, level))
+            if leadIn.count > 5 { leadIn.removeFirst() }
             guard pause.heardSpeech else { return }
             startBufferedPhrase()
             return
@@ -248,21 +288,50 @@ struct SpeechPause {
             fail("无法处理麦克风音频。")
             return
         }
-        if shouldFinish { finish() }
+        // Use the same 16 kHz PCM clock as endpointing. A short pause is only
+        // a hint for the current transcript, never a request to end audio.
+        if pause.heardSpeech {
+            let quiet = pause.quiet
+            if previousQuiet >= 3200 && quiet == 0 {
+                report(.pause(0))
+            } else if [3200, 6400, SpeechPause.pauseSamples].contains(where: { previousQuiet < $0 && quiet >= $0 }) {
+                report(.pause(quiet / 16))
+            }
+        }
+        if shouldFinish { finishPhrase() }
     }
 
     func finish() {
-        guard !closed, !finishing else { return }
-        if phrase == nil && pending.contains(where: { $0.1 >= pause.threshold }) {
+        guard !closed, !draining else { return }
+        if blocked || finishing {
+            if case .audio = pending.last { enqueue(.boundary) }
+            return
+        }
+        finishPhrase()
+    }
+
+    func drain() {
+        guard !closed, !draining else { return }
+        draining = true
+        replay()
+    }
+
+    private var hasAudio: Bool {
+        phrase != nil || leadIn.contains { $0.1 >= pause.threshold }
+    }
+
+    private func finishPhrase() {
+        if phrase == nil && hasAudio {
             startBufferedPhrase()
             guard !closed, !finishing else { return }
         }
         guard let phrase, let id = phraseID else {
-            pending.removeAll()
-            complete(.transcript(recognized, final: true))
+            leadIn.removeAll()
+            complete(.transcript("", final: true))
             return
         }
         finishing = true
+        waitingSamples = 0
         report(.finishing)
         phrase.finish()
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -273,16 +342,14 @@ struct SpeechPause {
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, final: true) where !finishing && !text.isEmpty:
-            phraseID = nil
-            phrase = nil
-            recognized += text
-            report(.transcript(recognized, final: false))
         case .transcript(let text, final: true):
-            complete(.transcript(text.isEmpty ? "" : recognized + text, final: true))
+            if text.isEmpty { complete(.skipped("没有听清，请再说一次。")) }
+            else { complete(.transcript(text, final: true)) }
         case .transcript(let text, final: false):
+            let previousQuiet = pause.quiet
             pause.notePartial(text)
-            report(.transcript(recognized + text, final: false))
+            if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0)) }
+            report(.transcript(text, final: false))
         case .failure(let message): skip(message)
         default: report(event)
         }
@@ -291,32 +358,49 @@ struct SpeechPause {
     private func skip(_ message: String) {
         phraseID = nil
         phrase?.cancel()
-        complete(.skipped("本句识别未完成，已跳过。请再说一次。"))
+        complete(.skipped(message))
     }
 
     private func complete(_ event: DictationEvent) {
         phraseID = nil
         phrase = nil
-        recognized = ""
         finishing = false
         pause.reset()
+        activity = pause
         report(event)
         replay()
     }
 
     private func startBufferedPhrase() {
+        let buffered = leadIn
+        leadIn.removeAll()
         pause.reset()
         startPhrase()
-        replay()
+        for (data, level) in buffered where !closed { process(data, level: level) }
     }
+
+    private var replaying = false
 
     private func replay() {
-        let buffered = pending
-        pending.removeAll()
-        for (data, level, time) in buffered { append(data, level: level, capturedAt: time) }
+        guard !blocked, !closed, !replaying else { return }
+        replaying = true
+        defer { replaying = false }
+        while !finishing && !closed && !pending.isEmpty {
+            switch pending.removeFirst() {
+            case .audio(let data, let level): process(data, level: level)
+            case .boundary: if hasAudio { finishPhrase() }
+            }
+        }
+        guard draining, !finishing, !closed else { return }
+        if hasAudio { finishPhrase() }
+        if !finishing && !closed {
+            closed = true
+            report(.drained)
+        }
     }
 
-    private func fail(_ message: String) {
+    func fail(_ message: String) {
+        guard !closed else { return }
         cancel()
         report(.failure(message))
     }
@@ -326,6 +410,7 @@ struct SpeechPause {
         phraseID = nil
         phrase?.cancel()
         phrase = nil
+        leadIn.removeAll()
         pending.removeAll()
     }
 }

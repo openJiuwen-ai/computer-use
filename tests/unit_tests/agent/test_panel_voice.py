@@ -13,7 +13,18 @@ def answer(text):
 
 
 async def say(panel, text, key="u"):
-    await panel.receive({"type": "speech", "text": text, "utterance": key, "id": str(panel.revision)})
+    await panel.receive(
+        {
+            "type": "speech",
+            "text": text,
+            "utterance": key,
+            "id": str(panel.revision),
+            "capture": "a",
+            "seq": 1,
+            "version": 1,
+            "event": "final",
+        }
+    )
 
 
 async def until(condition):

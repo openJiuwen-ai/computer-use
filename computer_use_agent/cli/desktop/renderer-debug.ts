@@ -34,12 +34,18 @@ function roundView(task?: PanelTask) {
   }
   return `${nav}<div class="originals">${body || note("暂无输出")}</div>`;
 }
+function relativeTime(seconds: number) {
+  if (Math.abs(seconds) < 1) return Math.round(seconds * 1000) + "ms";
+  return seconds.toFixed(2) + "s";
+}
 function eventView(task?: PanelTask) {
   if (!task) return note("暂无任务事件");
-  const rows = task.events.map(
-    (event) => `<div class="log muted"><span class="mono">${event.at.toFixed(2)}s</span>
+  const rows = [...task.events, ...task.speech]
+    .sort((a, b) => a.at - b.at)
+    .map(
+      (event) => `<div class="log muted"><span class="mono">${relativeTime(event.at)}</span>
     <span class="point"></span><code>${escapeText(event.name)}</code><span class="last">${escapeText(event.detail)}</span></div>`,
-  );
+    );
   return `<div class="timeline">${rows.join("")}</div>`;
 }
 function stepLabel(call?: ToolCall) {
@@ -85,8 +91,22 @@ function timingDetails(step: Timing) {
   const title = `第 ${step.round} 轮 · ${label}${detail} · ${bounds.join(" – ")} · ${value}`;
   return { label, elapsed, value, title };
 }
+function speechTitle(point: PanelEventRow) {
+  return [point.at.toFixed(3) + "s", point.name, point.detail].filter(Boolean).join(" · ");
+}
+
+function timingText(task?: PanelTask) {
+  if (!task) return "";
+  const rows = task.timings.map((step) => ({ at: step.start, text: timingDetails(step).title }));
+  for (const point of task.speech) rows.push({ at: point.at * 1000, text: speechTitle(point) });
+  return rows
+    .sort((a, b) => a.at - b.at)
+    .map((row) => row.text)
+    .join("\n");
+}
+
 function timingView(task?: PanelTask) {
-  if (!task?.timings.length) return note("暂无模型或工具计时记录");
+  if (!task || (!task.timings.length && !task.speech.length)) return note("暂无模型或工具计时记录");
   const steps = task.timings;
   let longest: Timing | undefined;
   let longestMs = -1;
@@ -98,6 +118,8 @@ function timingView(task?: PanelTask) {
       longest = step;
     }
   }
+  const origin = Math.min(0, ...task.speech.map((point) => point.at * 1000));
+  axis = Math.max(axis, ...task.speech.map((point) => point.at * 1000));
   const shares = timingShares(steps, axis);
   axis = Math.max(1, axis);
   const summary = longest
@@ -109,19 +131,35 @@ function timingView(task?: PanelTask) {
         "slowest",
       )
     : "";
-  const rows = steps.map((step) => {
+  const box = `${origin} 0 ${axis - origin} 10`;
+  const rows = steps.map((step, index) => {
     const { label, elapsed, value, title } = timingDetails(step);
-    const bar = `<svg aria-hidden="true" viewBox="0 0 ${axis} 10" preserveAspectRatio="none">
+    const bar = `<svg aria-hidden="true" data-step="${index}" viewBox="${box}" preserveAspectRatio="none">
       <rect x="${step.start}" y="1" width="${elapsed ?? 0}" height="8" vector-effect="non-scaling-stroke"/></svg>`;
     const body = `<span class="mono muted">${step.round}</span><span class="ellipsis">${escapeText(label)}</span>
       ${bar}<span class="mono">${escapeText(value)}</span>`;
     const style = `timingRow${step.call ? " tool" : ""}${step === longest ? " hot" : ""}`;
-    if (!step.call && elapsed === undefined) return `<div class="${style}" title="${escapeText(title)}">${body}</div>`;
-    return button("round-" + step.round, body, title + " · 查看轨迹", style);
+    const html =
+      !step.call && elapsed === undefined
+        ? `<div class="${style}" title="${escapeText(title)}">${body}</div>`
+        : button("round-" + step.round, body, title + " · 查看轨迹", style);
+    return { at: step.start, html };
   });
+  for (const point of task.speech) {
+    const at = point.at * 1000;
+    const label = [point.name, point.detail].filter(Boolean).join(" · ");
+    const html = `<div class="timingRow speechPoint" title="${escapeText(speechTitle(point))}">
+      <span>语</span><span class="ellipsis">${escapeText(label)}</span>
+      <svg aria-hidden="true" viewBox="${box}" preserveAspectRatio="none">
+        <line x1="${at}" x2="${at}" y1="0" y2="10" stroke="currentColor" stroke-width="3" vector-effect="non-scaling-stroke"/>
+      </svg><span class="mono">${relativeTime(point.at)}</span></div>`;
+    rows.push({ at, html });
+  }
+  rows.sort((a, b) => a.at - b.at);
+  const start = origin < 0 ? relativeTime(origin / 1000) : "0s";
   return `${summary}<div class="timingRow scale"><span>轮</span><span>步骤</span>
-    <span class="mono" title="从后端开始记录到最近一次计时">0s<span data-axis="${axis}">${durationLabel(axis)}</span></span><span>耗时</span></div>
-    <div class="timings">${rows.join("")}</div>
+    <span class="mono" title="任务提交前的听写为负值，语音标记显示相对时刻">${start}<span data-origin="${origin}" data-axis="${axis}">${durationLabel(axis)}</span></span><span>${task.speech.length ? "耗时/时刻" : "耗时"}</span></div>
+    <div class="timings">${rows.map((row) => row.html).join("")}</div>
     <div class="timingLegend" title="按模型和工具的累计调用耗时计算，重叠时分别计入，空档不计">
       <span>模型 <b data-model-share>${shares.model}</b> · <b data-model-time>${escapeText(shares.modelTime)}</b></span>
       <span>工具 <b data-tool-share>${shares.tool}</b> · <b data-tool-time>${escapeText(shares.toolTime)}</b></span>
@@ -151,7 +189,10 @@ function debugView() {
     case 2:
       content = pair("最近画面", pictureStatus());
       if (task?.reason) content += pair("采集异常", task.reason, "warn");
-      if (voiceEnabled()) content += pair("音频", audioStatus()) + pair("语音提交", "停顿约 1.2 秒自动发送");
+      if (voiceEnabled())
+        content +=
+          pair("音频", audioStatus()) +
+          pair("语音提交", isRealtime() || bridge.windows ? "停顿约 1.2 秒自动发送" : "标点、稳定短语或短暂停顿提前提交，约 1.2 秒定稿");
       break;
     case 3:
       content = sessionView(task);

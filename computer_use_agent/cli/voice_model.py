@@ -62,7 +62,7 @@ def prepare(source: Path | None = None) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="为 Windows 悬浮窗准备离线中文听写模型。")
+    parser = argparse.ArgumentParser(description="为 macOS 和 Windows 悬浮窗准备离线中文听写模型。")
     parser.add_argument("--import-dir", type=Path, help=f"离线导入 {MODEL} 解压后的目录")
     args = parser.parse_args()
     try:

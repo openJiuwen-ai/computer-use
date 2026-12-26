@@ -45,15 +45,21 @@ function tick() {
   const steps = activeTask.timings;
   if (axis && activeTask.running && steps.some((step) => step.end === undefined && !step.interrupted)) {
     // Only extrapolate open bars. Completed spans and their offsets use the host clock exclusively.
-    const ms = Number(axis.dataset.axis) + (performance.now() - activeTask.lastTimingAt);
+    const origin = Number(axis.dataset.origin);
+    const ms = Math.max(
+      Number(axis.dataset.axis),
+      activeTask.lastTimingMs + performance.now() - activeTask.lastTimingAt,
+    );
     axis.textContent = durationLabel(ms);
     const shares = timingShares(steps, ms);
     rootPanel.querySelector("[data-model-share]")!.textContent = shares.model;
     rootPanel.querySelector("[data-tool-share]")!.textContent = shares.tool;
     rootPanel.querySelector("[data-model-time]")!.textContent = shares.modelTime;
     rootPanel.querySelector("[data-tool-time]")!.textContent = shares.toolTime;
-    rootPanel.querySelectorAll(".timings svg").forEach((bar, i) => {
-      bar.setAttribute("viewBox", `0 0 ${ms} 10`);
+    rootPanel.querySelectorAll(".timings svg").forEach((bar) => {
+      bar.setAttribute("viewBox", `${origin} 0 ${ms - origin} 10`);
+      if (!bar.hasAttribute("data-step")) return;
+      const i = Number(bar.getAttribute("data-step"));
       if (steps[i].end === undefined && !steps[i].interrupted) {
         bar.firstElementChild!.setAttribute("width", String(ms - steps[i].start));
       }
@@ -163,7 +169,7 @@ function act(action: string) {
       break;
     case "copyLog":
       if (ui.tab === 0) copyText(roundText(visibleTask()?.selected));
-      else if (ui.tab === 4) copyText(visibleTask()?.timings.map((step) => timingDetails(step).title).join("\n") || "");
+      else if (ui.tab === 4) copyText(timingText(visibleTask()));
       else copyText(element("details").innerText);
       break;
     case "dismiss":

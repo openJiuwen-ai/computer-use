@@ -45,15 +45,15 @@ These extras connect to a separately installed browser. The SDK does not redistr
 | python-socks (realtime SOCKS proxy support) | Apache-2.0 | PyPI package `python-socks` (`https://github.com/romis2012/python-socks`) |
 | anyio | MIT | PyPI package `anyio` (`https://github.com/agronholm/anyio`) |
 
-### Optional Windows panel dictation
+### Optional macOS and Windows panel dictation
 
 | Software | License | Provenance |
 |---|---|---|
 | sherpa-onnx and sherpa-onnx-core | Apache-2.0 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) |
 | Streaming Zipformer Mandarin int8 (separate download) | Apache-2.0 | [Model card](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30) |
 | NumPy | BSD-3-Clause | [NumPy](https://github.com/numpy/numpy) |
-| sounddevice | MIT | [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) |
-| webrtcvad-wheels | MIT, WebRTC BSD | [py-webrtcvad-wheels](https://github.com/daanzu/py-webrtcvad-wheels) |
+| sounddevice (Windows) | MIT | [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) |
+| webrtcvad-wheels (Windows) | MIT, WebRTC BSD | [py-webrtcvad-wheels](https://github.com/daanzu/py-webrtcvad-wheels) |
 
 ### Rust accessibility read engine
 

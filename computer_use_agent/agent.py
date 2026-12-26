@@ -38,6 +38,7 @@ class ComputerUseAgent(DeepAgent):
         realtime: Session | None = None,
         provider_managed_history: bool = False,
         include_desktop_tools: bool = True,
+        output_instructions: str = "",
         on_event=None,
         tool_adapter=None,
         stderr=None,
@@ -82,6 +83,8 @@ class ComputerUseAgent(DeepAgent):
         if tool_adapter is not None:
             desktop_tools = [tool_adapter(tool) for tool in desktop_tools]
         desktop_prompt = self.toolkit.system_prompt if include_desktop_tools else "Use only the authorized host tools."
+        if output_instructions:
+            desktop_prompt += "\n" + output_instructions
         options = {
             "card": card,
             "tools": [*desktop_tools, *(kwargs.pop("tools", None) or [])],

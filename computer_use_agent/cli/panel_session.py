@@ -5,6 +5,8 @@ import asyncio
 from contextlib import aclosing
 from uuid import uuid4
 
+from .panel_input import SpeechInput
+
 _RECOVERY = {
     "stale_view": "原目标已失效，正在核对窗口和控件。",
     "desktop_point": "缺少有效的桌面截图，本次定位未生效。请核对目标窗口。",
@@ -18,11 +20,13 @@ _UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
 class Session:
     """Keep one conversation and at most one running tool producer across updates."""
 
-    def __init__(self, agent, publish, *, report=None, trace=None):
+    def __init__(self, agent, publish, *, report=None, trace=None, stream_text=True):
         self.agent = agent
+        self.warmup = None
         self.publish = publish
         self.report = report
         self.trace = trace
+        self.stream_text = stream_text
         self.conversation = uuid4().hex
         self.worker = self.current = self.pending = None
         self.signal = asyncio.Event()
@@ -30,49 +34,70 @@ class Session:
         self.unconfirmed = False
         self.revision = 0
         self.recovery = None
-        self._updates = []
-        self._seen = set()
-        self._goal = self._answer = ""
+        self.inputs = SpeechInput()
+        self._answer = None
 
     @property
     def busy(self):
-        return bool(self.current or self.pending or self._updates)
+        # A final and the next microphone guard can arrive in one read, before
+        # the worker gets to resume WAIT or publish the pending outcome.
+        return bool(
+            self.current or self.pending or self._answer is not None or self.inputs.changed or self.inputs.unfinished
+        )
 
     async def receive(self, event):
-        # Closing the microphone stops capture only. Final phrases already accepted still belong to this task.
-        if self.closed or event.get("type") != "speech":
+        if self.closed:
             return
-        key, text = event.get("utterance"), event.get("text")
-        if event.get("id") != str(self.revision):
+        if event.get("start") is True:
+            if event.get("id") != str(self.revision + 1) or event.get("event") not in ("update", "final"):
+                return
+            inputs = SpeechInput()
+            if not inputs.receive(event):
+                return
+            guards = event.get("guards", [])
+            if not isinstance(guards, list) or not all(isinstance(k, str) and k for k in guards):
+                return
+            for capture in guards:
+                inputs.gate(capture, True)
+            self.submit("", inputs=inputs)
             return
-        if not isinstance(key, str) or not key or key in self._seen:
+        if event.get("id") != str(self.revision) or not self.revision:
             return
-        self._seen.add(key)
-        accepted = bool(self._goal and isinstance(text, str) and text.strip())
+        if event.get("type") == "speech_gate":
+            capture = event.get("capture")
+            if self.busy and isinstance(capture, str) and capture:
+                self.inputs.gate(capture, event.get("waiting") is True)
+                self._start_worker()
+            return
+        if event.get("type") != "speech":
+            return
+        accepted = self.inputs.receive(event)
+        if accepted is None:
+            return
         if accepted:
-            self._updates.append(text.strip())
             self._start_worker()
         if self.report:
             self.report(
                 {
                     "type": "speech",
                     "id": str(self.revision),
-                    "utterance": key,
+                    "utterance": event.get("utterance"),
                     "accepted": accepted,
                     "text": "已收到补充，正在继续处理。" if accepted else "未收到完整指令，本句未追加。",
                 }
             )
 
-    def submit(self, text):
+    def submit(self, text, *, inputs=None):
         if self.closed:
             return
+        if text is None and self.warmup:
+            self.warmup.stop()
         if self.trace:
             self.trace.reset()
         self.revision += 1
-        self._goal = text or ""
-        self._answer = ""
-        self._updates = []
-        self._seen.clear()
+        self._answer = None
+        self.inputs.release()
+        self.inputs = inputs or SpeechInput(text or "")
         self.pending = self.revision, text
         if self.current and not self.current.done() and not self.current.cancelling():
             self.signal.set()
@@ -87,17 +112,28 @@ class Session:
         if self.pending:
             revision, text = self.pending
             self.pending = None
-            return revision, text
-        # The previous response was already final when the extra input arrived.
-        extra = "\n".join(self._updates)
-        self._updates.clear()
-        return self.revision, (
-            f"用户补充：{extra}\n原任务：{self._goal}\n上次答复（仅供核对）：{self._answer}\n"
-            "先核对原任务结果，结合已有操作继续处理。不要重复已生效的操作。"
-        )
+            return revision, self.inputs.take() or text
+        text = self.inputs.take()
+        if self.stream_text and self._answer and self._answer != "WAIT":
+            text += f"\n上次结果（仅供核对）：{self._answer}"
+        return self.revision, text
 
     async def _consume(self):
-        while (self.pending or self._updates) and not self.closed:
+        while not self.closed and not self.inputs.held:
+            resume = self.inputs.confirmed and self._answer == "WAIT"
+            if not (self.pending or self.inputs.changed or resume):
+                if self._answer is not None and not self.inputs.unfinished:
+                    result, self._answer = self._answer, None
+                    if result == "WAIT":
+                        result = "ASK 请补充下一步需要执行的操作。"
+                    self.publish(result, False)
+                return
+            if self.pending and self.inputs.phrases and self.warmup:
+                # Keep collecting corrections before consuming the first snapshot.
+                pending = self.pending
+                await self.warmup.wait_first()
+                if self.closed or self.inputs.held or self.pending is not pending:
+                    continue
             revision, text = self._next()
             self.unconfirmed = False
             result = _STOPPED
@@ -116,15 +152,13 @@ class Session:
                 finally:
                     self.current = None
             if revision == self.revision and not self.closed:
-                self._answer = result
-                if not self._updates:
-                    self.publish(result, False)
+                self._answer = result.strip()
 
     async def run(self, text, revision=None):
         from computer_use_agent.connection import interruption, turn_updates
 
         token = interruption.set(self.signal)
-        updates = turn_updates.set(self._updates)
+        updates = turn_updates.set(self.inputs)
         try:
             return await self._stream(text, revision)
         finally:
@@ -149,10 +183,11 @@ class Session:
                     continue
                 if chunk.type == "llm_output":
                     fragments.append(content)
-                    self.publish("".join(fragments), True)
+                    if self.stream_text:
+                        self.publish("".join(fragments), True)
                 elif chunk.type == "answer":
                     answer = content
-        result = answer or "".join(fragments)
+        result = answer or ("".join(fragments) if self.stream_text else "")
         current_result = result and revision == self.revision
         if self.trace and current_result and self.trace.round == start_round:
             self.trace.response(start_round + 1, result, ())
@@ -178,10 +213,12 @@ class Session:
 
     async def close(self):
         self.closed = True
-        self._updates.clear()
+        self.inputs.release()
         self.pending = None
         if self.current and not self.current.done() and not self.current.cancelling():
             self.signal.set()
             self.current.cancel()
+        if self.warmup:
+            await self.warmup.close()
         if self.worker:
             await self.worker

@@ -19,7 +19,10 @@ import Foundation
     var fail: ((String) -> Void)?
     var capturedAt: TimeInterval?
     var tail: Data?
+    var stopError: String?
     var starts = 0
+    var deferredReady: (() -> Void)?
+    var deferReady = false
 
     func start(
         onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void
@@ -28,19 +31,23 @@ import Foundation
         starts += 1
         chunk = onChunk
         fail = onError
-        onReady()
+        if deferReady { deferredReady = onReady } else { onReady() }
     }
 
     func flushAvailable() {
         if let data = tail {
             tail = nil
-            chunk?(data, 0)
+            chunk?(data, data.first == 0 ? 0 : 0.1)
         }
     }
 
     func stop() {
         flushAvailable()
         chunk = nil
+        if let message = stopError {
+            stopError = nil
+            fail?(message)
+        }
     }
 
     func feed(_ value: UInt8, count: Int = 1) {
@@ -48,8 +55,48 @@ import Foundation
     }
 }
 
+@MainActor private final class TestPhrase: SpeechPhrase {
+    let report: (DictationEvent) -> Void
+    var pcm = Data()
+    var finishes = 0
+    var cancelled = false
+
+    init(_ report: @escaping (DictationEvent) -> Void) { self.report = report }
+    func append(_ data: Data) throws { pcm.append(data) }
+    func finish() { finishes += 1 }
+    func cancel() { cancelled = true }
+}
+
+@MainActor private final class TestDictation {
+    let mic = TestMicrophone()
+    var phrases = [TestPhrase]()
+    var messages = [[String: Any]]()
+    lazy var local = LocalDictation(microphone: mic) { [unowned self] callback in
+        let phrase = TestPhrase(callback)
+        self.phrases.append(phrase)
+        return phrase
+    }
+    lazy var capture = VoiceCapture(microphone: mic, local: local) { [unowned self] in self.messages.append($0) }
+    func listen(_ key: String) async {
+        capture.start(key, realtime: false)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        precondition(events(key).last == "ready")
+    }
+    func control(_ action: String, _ key: String) { capture.control(action, capture: key) }
+    func events(_ key: String) -> [String] {
+        messages.filter { $0["capture"] as? String == key }.map { $0["type"] as! String }
+    }
+}
+
 @main struct PanelTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
+        checkDecoderFailure()
+        await checkShortPause()
+        await checkDrainAndReopen()
+        await checkScopedCancel()
+        await checkQueuedLimit()
+        await checkLocalDeadline()
+        await checkEarlyDrain()
         checkForegroundIdentity()
         checkDeadline()
         let mic = TestMicrophone()
@@ -80,6 +127,171 @@ import Foundation
         let previous = messages.count
         late?(Data(repeating: 1, count: 3200), 0.1)
         precondition(messages.count == previous && mic.chunk == nil)
+    }
+
+    @MainActor static func checkDecoderFailure() {
+        let mic = TestMicrophone()
+        var frames = [[String: Any]]()
+        let voice = VoiceCapture(microphone: mic) { frames.append($0) }
+        voice.start("a", realtime: false)
+        mic.feed(1, count: 2)
+        voice.control("drain", capture: "a")
+        voice.start("b", realtime: false)
+        mic.feed(2, count: 2)
+        let id = frames.first { $0["type"] as? String == "decode" }!["phrase"]!
+        voice.decoded(["error": "解码器中断"])
+        precondition(mic.chunk == nil)
+        precondition(frames.filter { $0["type"] as? String == "failure" }.count == 2)
+        voice.decoded(["phrase": id, "text": "过期", "final": true])
+        precondition(!frames.contains { $0["type"] as? String == "transcript" })
+        voice.start("c", realtime: false)
+        mic.feed(3, count: 2)
+        precondition(frames.last?["type"] as? String == "decode")
+        voice.stop()
+    }
+
+    @MainActor static func checkShortPause() async {
+        let test = TestDictation()
+        await test.listen("speech")
+        test.mic.feed(1, count: 2)
+        let phrase = test.phrases[0]
+        phrase.report(.transcript("打开日历", final: false))
+        test.mic.feed(0, count: 4)
+        let pauses = test.messages.filter { $0["type"] as? String == "pause" }
+        precondition(pauses.compactMap { $0["quietMs"] as? Int } == [200, 400])
+        precondition(phrase.finishes == 0 && test.phrases.count == 1)
+        test.mic.feed(1, count: 2)
+        test.mic.feed(0, count: 12)
+        precondition(phrase.finishes == 1 && test.phrases.count == 1)
+        precondition(test.messages.compactMap { $0["quietMs"] as? Int } == [200, 400, 0, 200, 400, 1200])
+        phrase.report(.transcript("打开日历查看周末", final: true))
+        precondition(test.messages.last?["final"] as? Bool == true)
+        test.capture.stop()
+    }
+
+    @MainActor static func checkDrainAndReopen() async {
+        let test = TestDictation()
+        await test.listen("a")
+        test.mic.feed(1, count: 2)
+        test.phrases[0].report(.transcript("打开", final: false))
+        test.mic.feed(2, count: 2)
+        test.phrases[0].report(.transcript("打开日", final: false))
+        test.mic.feed(0, count: 12)
+        test.mic.feed(3, count: 2)
+        test.mic.feed(0, count: 12)
+        test.mic.tail = Data(repeating: 4, count: 750)
+        test.control("drain", "a")
+        precondition(test.mic.chunk == nil && test.phrases.count == 1 && test.phrases[0].finishes == 1)
+        await test.listen("b")
+        test.mic.feed(5)
+        precondition(test.events("b") == ["ready"])
+        test.mic.feed(5)
+        precondition(test.events("b") == ["ready", "activity"] && test.phrases.count == 1)
+        test.mic.tail = Data(repeating: 6, count: 300)
+        test.control("finish", "b")
+        precondition(test.mic.chunk != nil)
+        test.mic.feed(7, count: 2)
+        test.control("drain", "b")
+        test.control("drain", "b")
+        test.phrases[0].report(.transcript("打开日历", final: true))
+        precondition(test.phrases[1].finishes == 1 && test.phrases[1].pcm.first == 3)
+        test.phrases[1].report(.transcript("提醒", final: false))
+        test.phrases[1].report(.failure("识别失败"))
+        precondition(test.phrases[2].pcm == Data(repeating: 4, count: 750) && test.phrases[2].finishes == 1)
+        test.phrases[2].report(.transcript("明天", final: true))
+        precondition(test.events("a").suffix(2) == ["transcript", "drained"])
+        precondition(test.phrases[3].pcm == Data(repeating: 5, count: 6400) + Data(repeating: 6, count: 300))
+        precondition(test.phrases[3].finishes == 1)
+        test.phrases[3].report(.transcript("下一次", final: true))
+        precondition(test.phrases[4].pcm == Data(repeating: 7, count: 6400) && test.phrases[4].finishes == 1)
+        test.phrases[4].report(.transcript("最后", final: true))
+        precondition(test.events("b") == ["ready", "activity", "transcript", "transcript", "drained"])
+        let ids = test.messages.filter { $0["type"] as? String != "pause" }.compactMap { $0["utterance"] as? String }
+        precondition(ids.count == 8 && ids[0] == ids[1] && ids[1] == ids[2] && ids[3] == ids[4])
+        precondition(Set(ids).count == 5 && !ids.contains(""))
+        let words = test.messages.compactMap { $0["text"] as? String }
+        precondition(words == ["打开", "打开日", "打开日历", "提醒", "明天", "下一次", "最后"])
+    }
+
+    @MainActor static func checkScopedCancel() async {
+        let test = TestDictation()
+        await test.listen("a")
+        test.mic.feed(1, count: 2)
+        test.control("drain", "a")
+        await test.listen("b")
+        test.mic.feed(2, count: 2)
+        test.control("drain", "b")
+        await test.listen("c")
+        test.mic.feed(3, count: 2)
+        test.control("mute", "b")
+        test.control("mute", "a")
+        test.control("mute", "a")
+        test.control("finish", "a")
+        test.control("drain", "a")
+        precondition(test.phrases.count == 2 && test.phrases[0].cancelled && test.phrases[1].pcm.first == 3)
+        precondition(test.mic.chunk != nil && test.phrases[1].finishes == 0)
+        test.control("mute", "c")
+        precondition(test.phrases[1].cancelled && test.mic.chunk == nil)
+        let count = test.messages.count
+        test.phrases[0].report(.transcript("旧指令", final: true))
+        test.phrases[1].report(.failure("已取消"))
+        precondition(test.messages.count == count)
+    }
+
+    @MainActor static func checkQueuedLimit() async {
+        let test = TestDictation()
+        await test.listen("old")
+        test.mic.feed(1, count: 2)
+        test.control("drain", "old")
+        await test.listen("new")
+        test.mic.feed(2, count: 301)
+        precondition(test.events("new").last == "failure" && test.mic.chunk == nil)
+        precondition(test.phrases.count == 1 && !test.phrases[0].cancelled)
+        test.phrases[0].report(.transcript("仍然生效", final: true))
+        precondition(test.events("old").last == "drained")
+    }
+
+    @MainActor static func checkLocalDeadline() async {
+        let test = TestDictation()
+        var clock: TimeInterval = 10
+        test.capture.now = { clock }
+        await test.listen("first")
+        test.control("deadline", "old")
+        clock = 16
+        test.capture.checkDeadline()
+        precondition(test.events("first") == ["ready"])
+        test.control("deadline", "first")
+        test.control("resume", "old")
+        clock = 22
+        test.capture.checkDeadline()
+        precondition(test.events("first").last == "expired")
+        test.control("mute", "first")
+        await test.listen("second")
+        test.control("deadline", "second")
+        test.mic.capturedAt = 26.95
+        test.mic.feed(1)
+        clock = 27.05
+        test.capture.checkDeadline()
+        test.mic.capturedAt = clock
+        test.mic.feed(1)
+        test.capture.checkDeadline()
+        precondition(test.events("second") == ["ready", "activity"])
+        test.capture.stop()
+    }
+
+    @MainActor static func checkEarlyDrain() async {
+        let test = TestDictation()
+        test.mic.deferReady = true
+        test.capture.start("pending", realtime: false)
+        test.control("drain", "pending")
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        test.mic.deferredReady?()
+        precondition(test.mic.starts == 1 && test.mic.chunk == nil && test.events("pending") == ["drained"])
+        test.mic.deferReady = false
+        await test.listen("fault")
+        test.mic.stopError = "无法处理麦克风音频。"
+        test.control("drain", "fault")
+        precondition(test.events("fault") == ["ready", "failure", "drained"])
     }
 
     @MainActor static func checkDeadline() {

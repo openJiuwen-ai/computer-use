@@ -6,7 +6,7 @@ import { createServer, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import type { Frame } from "./bridge";
 
-// macOS Launch Services must attribute Speech and Microphone to the signed helper, not the terminal.
+// macOS Launch Services must attribute Microphone to the signed helper, not the terminal.
 export function nativePort(bundle: string, receive: (frame: Frame) => Promise<void>) {
   const folder = mkdtempSync("/tmp/jiuwen-cua-");
   const address = folder + "/native";

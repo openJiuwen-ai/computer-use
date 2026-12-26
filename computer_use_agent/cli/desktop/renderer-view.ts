@@ -139,7 +139,6 @@ function permissionItems(): [string, string][] {
     ["屏幕录制", "screenCapture"],
     ["键鼠输入", "input"],
     ["麦克风", "microphone"],
-    ["语音识别（本机听写）", "speech"],
   ];
 }
 function permissionSummary() {
@@ -181,7 +180,7 @@ function environment() {
 function issueView() {
   const { missing, label } = permissionSummary();
   const error = settings.notice || settings.configError;
-  const showMissing = !dev && missing.some((name) => !["麦克风", "语音识别"].includes(name));
+  const showMissing = !dev && missing.some((name) => name !== "麦克风");
   if (!error && !showMissing && !settings.switching) return "";
   const text = error || (settings.switching ? "正在开启会话…" : label + "权限");
   return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${error ? icon("dismiss", "close", "收起提示") : showMissing ? button("perms", "查看权限" + symbolPath("right", 13), "查看权限") : ""}</div>`;
@@ -190,7 +189,7 @@ function audioStatus() {
   if (voiceState.preparing) return "正在准备听写";
   if (!voiceState.active) return "麦克风已关";
   if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
-  if (!isRealtime()) return "本机听写";
+  if (!isRealtime()) return bridge.windows ? "本机听写" : "本机听写 · Zipformer";
   return voiceState.speaking ? "原声上传中" : "本机检测中";
 }
 function pictureStatus() {
@@ -252,7 +251,7 @@ function releaseTask() {
     );
   }
   return task?.warning
-    ? `<div class="issue">${symbolPath("alert", 15)}<span>${task.phase}</span>${gap}${icon("clear", "close", "收起提示")}</div>`
+    ? `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div>`
     : "";
 }
 
@@ -316,7 +315,12 @@ function popup() {
       title = voiceEnabled() ? "语音与隐私" : "隐私说明";
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       if (voiceEnabled()) {
-        body += note("开麦后持续听取指令，停顿约 1.2 秒自动发送。任务进行中可继续补充，结束后再听 5 秒。");
+        body += note(
+          (isRealtime() || bridge.windows
+            ? "停顿约 1.2 秒自动发送。"
+            : "听写出现标点、稳定短语或短暂停顿时可提前提交，停顿约 1.2 秒定稿。") +
+            "任务进行中可继续补充，结束后再听 5 秒。",
+        );
         body += note(
           isRealtime()
             ? "检测到人声后上传原始语音。附近的人声也可能被发送。"

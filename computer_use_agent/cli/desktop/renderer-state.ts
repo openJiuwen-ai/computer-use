@@ -111,6 +111,39 @@ const eventNames = new Map(
     text: "回复片段",
   }),
 );
+type PanelEventRow = { at: number; name: string; detail: string };
+
+function speechPoint(point: PanelEvent): PanelEventRow | undefined {
+  const { kind, atMs, quietMs, version } = point;
+  if (typeof atMs !== "number" || !Number.isFinite(atMs)) return;
+  const labels: Record<string, string> = {
+    mic_open: "开麦",
+    warm_start: "预热开始",
+    warm_wait: "首句等待预热",
+    warm_end: "预热结束",
+    warm_skip: "跳过预热",
+    warm_failed: "预热失败",
+    cache_use: "正式请求缓存",
+    activity: "检测到人声",
+    partial: "中间稿",
+    pause: quietMs ? "停顿" : "继续说话",
+    update: "提前提交",
+    final: "终稿",
+    hold: "疑似改写",
+    resume: "恢复原稿",
+    failed: "识别失败",
+  };
+  const name = labels[asText(kind)];
+  if (!name) return;
+  const parts = [
+    asText(point.reason),
+    version ? "v" + version : "",
+    kind === "pause" && quietMs ? quietMs + "ms" : "",
+    asText(point.text),
+  ];
+  return { at: atMs / 1000, name, detail: parts.filter(Boolean).join(" · ") };
+}
+
 const outcomes = new Map(
   Object.entries({
     completed: dev ? "模型核对通过" : "已完成",
@@ -130,7 +163,9 @@ class PanelTask {
   readonly rounds: Round[] = [];
   readonly timings: Timing[] = [];
   lastTimingAt = 0;
-  readonly events: { at: number; name: string; detail: string }[] = [];
+  lastTimingMs = 0;
+  readonly events: PanelEventRow[] = [];
+  readonly speech: PanelEventRow[] = [];
   end?: number;
   dismissed = false;
   reply = "";
@@ -187,6 +222,7 @@ class PanelTask {
     } else if (open && atMs >= open.start) open.end = atMs;
     else return;
     this.lastTimingAt = performance.now();
+    this.lastTimingMs = atMs;
   }
 
   private trace(message: PanelEvent) {
@@ -247,6 +283,23 @@ class PanelTask {
 
   receive(message: PanelEvent) {
     const type = message.type;
+    if (type === "trace" && message.kind === "cache") {
+      if (dev) {
+        const row = speechPoint({ kind: message.point, atMs: message.offsetMs ?? message.atMs, reason: message.reason });
+        if (row) this.speech.push(row);
+      }
+      return;
+    }
+    if (type === "dictation") {
+      if (dev && Array.isArray(message.points)) {
+        for (const point of message.points) {
+          const row = speechPoint(point);
+          if (row) this.speech.push(row);
+        }
+        if (this.speech.length > 256) this.speech.splice(0, this.speech.length - 256);
+      }
+      return;
+    }
     const resumed = type === "resumed" || (type === "speech" && message.accepted === true);
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
       if (!this.running || type === "replanning") {
@@ -291,6 +344,7 @@ class PanelTask {
       this.outcome = type === "cancelled" || type === "error" ? type : asText(message.outcome);
       if (!dev) {
         // Keep this id for late acknowledgements and follow-ups, but return to the compact input on success.
+        this.reply = this.outcome === "needs_input" ? asText(message.text) : "";
         if (!this.warning) this.dismissed = true;
         return;
       }

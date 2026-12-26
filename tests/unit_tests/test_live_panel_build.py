@@ -72,7 +72,7 @@ def test_signed_bundle_is_cached_by_source_and_target(mac, monkeypatch):
     assert plist["LSUIElement"] and "麦克风" in plist["NSMicrophoneUsageDescription"]
     assert "本机" in plist["NSMicrophoneUsageDescription"]
     assert "实时模式" in plist["NSMicrophoneUsageDescription"] and "原始语音" in plist["NSMicrophoneUsageDescription"]
-    assert "本机" in plist["NSSpeechRecognitionUsageDescription"]
+    assert "NSSpeechRecognitionUsageDescription" not in plist
     assert calls[0][:5] == ["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library"]
     assert {Path(str(arg)).name for arg in calls[0] if str(arg).endswith(".swift")} == {"Main.swift", "Mic.swift"}
     assert calls[1][:4] == ["/usr/bin/codesign", "--force", "--sign", "-"]
