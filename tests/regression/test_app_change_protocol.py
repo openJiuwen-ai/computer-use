@@ -525,3 +525,21 @@ def test_event_source_hints_require_live_events_and_advancing_tokens():
             decode_execution_result("inspect", {**payload, "reason": "timeout", "events": []})
     with pytest.raises(ValueError):
         decode_execution_result("inspect", {**windows, "nextToken": "v1"})
+
+
+@pytest.mark.parametrize("scope", ["app", "window"])
+def test_aggregate_source_requires_one_node_across_event_kinds(scope):
+    if scope == "app":
+        payload = {**waited(), "events": ["AXValueChanged", "AXFocusedUIElementChanged"]}
+    else:
+        payload = {
+            "kind": "readChange", "session": "session", "surface": "surface", "after": "v1",
+            "reason": "event", "events": ["property", "focus"], "elapsedMs": 3, "nextToken": "v2",
+        }
+    payload.update(valueSourceNode="field", focusSourceNode="button")
+    assert decode_execution_result("inspect", payload) == payload
+    for node in ("field", "button"):
+        with pytest.raises(ValueError, match="conflicting event sources"):
+            decode_execution_result("inspect", {**payload, "sourceNode": node})
+    payload.update(sourceNode="field", focusSourceNode="field")
+    assert decode_execution_result("inspect", payload) == payload

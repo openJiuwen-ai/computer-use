@@ -5,11 +5,12 @@
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.read.acquisition.change_events import window_events
-from computer_use.interaction.read.acquisition.change_events import window_events
-from computer_use.interaction.read.delivery import repeat
+from computer_use.interaction.read.delivery import repeat, screenshot
 from computer_use.interaction.read.views import freshness, pipeline
 from computer_use.session import events
 from computer_use.session.results import _observation_text
@@ -242,3 +243,45 @@ def test_non_launch_read_keeps_observation_lazy():
     sample = Lazy()
     result = asyncio.run(reader._settle_launched_view(None, None, None, None, source, "tree", None, None, sample))
     assert result is sample
+
+
+def test_summary_page_counts_unicode_characters():
+    summary = freshness.UnchangedObservation("窗口未变化 ✅")
+    page = summary.read_details()
+    assert page.total == len(summary.text)
+    assert page.text == summary.text
+    assert page.next is None
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_internal_read_skips_all_delivery_paths(monkeypatch, hosted):
+    host, present, commit = Mock(), Mock(), Mock()
+    monkeypatch.setattr(events, "_observation_handler", host if hosted else None)
+    monkeypatch.setattr(screenshot, "present_sdk_screenshot", present)
+    state = observation(FIRST)
+    events.register_observation_delivery(state, commit)
+    with events.internal_read():
+        events.observation_completed({"state": state})
+    host.assert_not_called()
+    present.assert_not_called()
+    commit.assert_not_called()
+    events.observation_completed({"state": state})
+    assert host.call_count == int(hosted)
+    assert present.call_count == commit.call_count == int(not hosted)
+
+
+def test_replay_error_reconciles_closed_window(monkeypatch):
+    runtime = controller()
+    runtime.transport.platform = "macos"
+    reader = pipeline.InterfaceReadPipeline(runtime)
+    instance = SimpleNamespace(directory={"session": "S1"})
+    ui = SimpleNamespace(_instance=instance)
+    error = ComputerUseError({"code": "stale_target", "effect": "none", "target": None, "detail": "closed"})
+    source = SimpleNamespace(reconcile_close=AsyncMock())
+    monkeypatch.setattr(events, "_observation_handler", None)
+    monkeypatch.setattr(pipeline, "observation_source", lambda platform: source)
+    monkeypatch.setattr(repeat, "replay", AsyncMock(side_effect=error))
+    with pytest.raises(ComputerUseError) as raised:
+        asyncio.run(reader.run(ui, "tree", False, None))
+    assert raised.value is error
+    source.reconcile_close.assert_awaited_once_with(runtime, None, instance.directory, error)

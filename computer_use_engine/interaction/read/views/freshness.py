@@ -106,7 +106,7 @@ class _TextPage:
 
     @property
     def total(self) -> int:
-        return 1
+        return len(self.text)
 
     @property
     def next(self) -> str | None:

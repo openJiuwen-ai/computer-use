@@ -167,7 +167,9 @@ def sdk_delivers_observation():
 
 
 def observation_completed(observation):
-    if _observation_handler and not _internal_read.get():
+    if _internal_read.get():
+        return
+    if _observation_handler is not None:
         origin = _after_receipt.get()
         if origin is not None:
             receipt, shared = origin

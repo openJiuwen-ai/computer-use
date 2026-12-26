@@ -1033,6 +1033,18 @@ _desktop_capture = obj(
 )
 
 
+def _validate_event_sources(result):
+    """sourceNode identifies a single source shared by the entire event batch.
+
+    Distinct value and focus sources are valid together only without that aggregate hint.
+    """
+    if "sourceNode" not in result:
+        return
+    for key in ("valueSourceNode", "focusSourceNode"):
+        if key in result and result["sourceNode"] != result[key]:
+            raise ValueError("protocol: conflicting event sources")
+
+
 def _decode_window_wait(value):
     result = _read_change.parse(value)
     events = set(result["events"])
@@ -1040,9 +1052,7 @@ def _decode_window_wait(value):
         raise ValueError("protocol: missing value event")
     if "focusSourceNode" in result and "focus" not in events:
         raise ValueError("protocol: missing focus event")
-    for key in ("valueSourceNode", "focusSourceNode"):
-        if key in result and result.get("sourceNode", result[key]) != result[key]:
-            raise ValueError("protocol: conflicting window event sources")
+    _validate_event_sources(result)
     source = result.get("sourceNode") or result.get("valueSourceNode")
     if "nextToken" in result and (not source or result["nextToken"] == result["after"]):
         raise ValueError("protocol: a local observation requires an advancing event token")
@@ -1057,10 +1067,11 @@ def _decode_window_wait(value):
 
 def _decode_app_wait(value):
     result = _wait_app_change.parse(value)
+    _validate_event_sources(result)
     for key, event in (("valueSourceNode", "AXValueChanged"), ("focusSourceNode", "AXFocusedUIElementChanged")):
         if key not in result:
             continue
-        if event not in result["events"] or result.get("sourceNode", result[key]) != result[key]:
+        if event not in result["events"]:
             raise ValueError("protocol: inconsistent application event source")
     if "sourceNode" in result and result["reason"] != "event":
         raise ValueError("protocol: only events can identify a changed node")
