@@ -19,7 +19,7 @@ class Action:
     xy: tuple[int, int] | None = None
     end: tuple[int, int] | None = None
     direction: str = ""
-    pages: float = 1
+    pages: float = 1.0
 
 
 def _numbers(words: list[str]) -> list[int]:

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, call, patch
 from computer_use import ClickOption, Frame
 from PIL import Image
 
-from interface_adapter.realtime_interface import Runtime, parse
+from interface_adapter.realtime_interface import Action, Runtime, parse
 from interface_adapter.realtime_interface.desktop import Screen
 from interface_adapter.realtime_interface.protocol import lines
 
@@ -52,6 +52,9 @@ def connection():
 
 @contextmanager
 def rig(mode="hybrid", **options):
+    def latest(**_options):
+        return pixels(1)
+
     writer, reader, camera = connection(), connection(), connection()
     clients = [writer]
     if mode != "image":
@@ -62,18 +65,24 @@ def rig(mode="hybrid", **options):
     window = SimpleNamespace(app_is_foreground=True, app_id=7)
     reader.list_windows.return_value.windows = (window,)
     reader.app.return_value.read.return_value.text = "Window 1\nTree: full\n0 button Test"
-    camera.watch.return_value.latest.side_effect = lambda timeout: pixels(1)
+    camera.watch.return_value.latest.side_effect = latest
     options.setdefault("interval", 60)
     options.setdefault("action_gap", 0)
     with patch(MODULE + ".desktop.Computer", side_effect=clients) as factory:
         runtime = Runtime(mode, max_side=4, **options)
         yield runtime, writer, reader, camera
-        assert factory.call_args_list == [call(allow_global_input=True, input_mode="foreground")] * len(clients)
+        if factory.call_count != len(clients):
+            raise AssertionError(f"Expected {len(clients)} SDK connections, got {factory.call_count}")
+        factory.assert_has_calls([call(allow_global_input=True, input_mode="foreground")] * len(clients))
         for client in clients:
             client.__exit__.assert_called_once()
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_default_page_count_is_float(self):
+        self.assertIsInstance(Action("scroll", direction="down").pages, float)
+        self.assertEqual(parse("scroll down"), Action("scroll", direction="down"))
+
     def test_text_deltas_and_data(self):
         self.assertEqual(
             list(lines(["ty", 'pe "A\\nB"\r', "\nkey enter\n\nke", "y tab"])), ['type "A\\nB"', "key enter", "key tab"]
@@ -186,6 +195,23 @@ class DesktopTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_sampling_and_action_intervals(self):
+        for value in (0, -1, float("nan"), float("inf")):
+            with self.subTest(interval=value), self.assertRaisesRegex(ValueError, "interval"):
+                Runtime(interval=value)
+        for value in (-1, float("nan"), float("inf")):
+            with self.subTest(action_gap=value), self.assertRaisesRegex(ValueError, "gap"):
+                Runtime(action_gap=value)
+
+    def test_observe_rejects_foreign_frames_and_receipts(self):
+        with rig("ax") as (source, _, _, _), source:
+            frame = source.observe(timeout=2)
+            receipt = source.execute("key a", frame=frame)
+        with rig("ax") as (other, _, _, _), other:
+            for reference in (frame, receipt):
+                with self.assertRaisesRegex(ValueError, "another runtime"):
+                    other.observe(after=reference, timeout=0)
+
     def test_stream_starts_before_next_delta_and_keeps_one_decision_frame(self):
         with rig(action_gap=0.01) as (rt, writer, _, _), rt:
             obs = rt.observe(timeout=2)

@@ -31,6 +31,9 @@ class Receipt:
     action_receipt: object | None = field(default=None, repr=False)
     _owner: object = field(default=None, repr=False)
 
+    def belongs_to(self, owner: object) -> bool:
+        return self._owner is owner
+
     @property
     def ok(self) -> bool:
         """Whether the SDK accepted the operation. Task success needs separate evidence."""
@@ -66,8 +69,10 @@ class Runtime:
     ):
         if mode not in {"ax", "image", "hybrid"}:
             raise ValueError("Expected ax, image or hybrid")
-        if not math.isfinite(interval) or interval <= 0 or not math.isfinite(action_gap) or action_gap < 0:
-            raise ValueError("Expected a positive sample interval and a nonnegative action gap in seconds")
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("Expected a finite positive sample interval in seconds")
+        if not math.isfinite(action_gap) or action_gap < 0:
+            raise ValueError("Expected a finite nonnegative action gap in seconds")
         if not all(isinstance(n, int) and n > 0 for n in (max_side, history, frame_history)):
             raise ValueError("Expected positive image and history limits")
         self._mode, self._max_side = mode, max_side
@@ -77,6 +82,7 @@ class Runtime:
         self._batch = threading.Lock()
         self._input = threading.Lock()
         self._closed = False
+        self._desktop: Desktop | None = None
         self._thread = None
         self._events = deque(maxlen=history)
         self._cursor = 0
@@ -180,7 +186,7 @@ class Runtime:
 
     def observe(self, *, after: Observation | Receipt | None = None, timeout: float | None = None) -> Observation:
         """Return a published sample, waiting for one begun after the specified frame or receipt."""
-        if after is not None and after._owner is not self._owner:
+        if after is not None and not after.belongs_to(self._owner):
             raise ValueError("Observation or receipt belongs to another runtime")
         with self._state:
             self._active()
@@ -227,7 +233,7 @@ class Runtime:
         with self._input:
             with self._state:
                 self._active()
-                if frame._owner is not self._owner:
+                if not frame.belongs_to(self._owner):
                     raise ValueError("Decision frame belongs to another runtime")
                 started = self._record("request", frame.id, request=line).at_ns
             dispatch = None

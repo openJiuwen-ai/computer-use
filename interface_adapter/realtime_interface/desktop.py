@@ -42,6 +42,16 @@ class Observation:
     _app: App | None = field(repr=False)
     _capture: Capture | None = field(repr=False)
 
+    def belongs_to(self, owner: object) -> bool:
+        return self._owner is owner
+
+    def resolve_element(self, ref: int):
+        """Verify membership locally and resolve the original SDK session's numeric binding."""
+        if self._capture is None or self._app is None:
+            raise ValueError("No AX tree in this observation. Supply image pixels")
+        self._capture.read_details(element=ref, length=1)
+        return self._app.element(ref)
+
 
 class Screen:
     """A native latest-frame ring. A confirmation can advance even on an unchanged display."""
@@ -198,13 +208,8 @@ class Desktop:
             return partial(writer.press_key, action.text)
 
         if action.ref is not None:
-            if frame._capture is None:
-                raise ValueError("No AX tree in this observation. Supply image pixels")
-            # Validate membership against the original capture. This is a local SDK lookup.
-            frame._capture.read_details(element=action.ref, length=1)
-            # Numeric app.element references retain their original binding in this SDK.
             writer = self.ax
-            destination = {"target": frame._app.element(action.ref)}
+            destination = {"target": frame.resolve_element(action.ref)}
         else:
             image = frame.image
             if image is None:
