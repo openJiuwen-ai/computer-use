@@ -133,6 +133,10 @@ with Computer() as computer:
 
 </details>
 
+macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动前，将 `COMPUTER_USE_MACOS_PASSIVE_WINDOW` 设为 `进程号:窗口号`（十进制 PID 和 AppKit 的 `windowNumber`）。仅该窗口从桌面截图、窗口目录和遮挡判断中排除。宿主须保证它在执行时不接收键鼠输入，窗口身份变更后重新启动驱动。此设置不改变实际输入的接收者。
+
+macOS 上的霜青纸飞机光标会显示点击、拖动和滚动反馈。执行全局指针操作且标记已绘制时，驱动会尝试临时隐藏系统指针。移动鼠标或触控板即可让系统指针重新出现。停止移动至少一秒后，下一次全局操作才可再次隐藏它。若无法监听移动或系统不支持后台隐藏，系统指针保持可见。设置 `COMPUTER_USE_POINTER=0` 可同时关闭光标反馈和临时隐藏。
+
 ### openJiuwen CUA 悬浮窗
 
 macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，语音输入目前仅在 macOS 提供。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。

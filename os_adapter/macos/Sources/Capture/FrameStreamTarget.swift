@@ -84,7 +84,7 @@ struct FrameStreamTarget {
         if kind == "desktop" || (kind == "region" && identity == nil && selector.isEmpty && title.isEmpty) {
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
             else { throw DriverError("desktop display unavailable", code: .desktopUnavailable) }
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            filter = DesktopCapture.displayFilter(display, in: content, host: NativeDesktopDecoration.hostWindow)
             frame = display.frame
             id = display.displayID
             owner = nil

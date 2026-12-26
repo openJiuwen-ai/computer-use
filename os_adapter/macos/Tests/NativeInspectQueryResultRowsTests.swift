@@ -11,7 +11,7 @@ final class NativeInspectQueryResultRowsTests: XCTestCase {
 
     func testNodeQueriesDecodeWithAndWithoutAResultRowSettlingBudget() throws {
         func budget(in query: [String: Any]) throws -> Int? {
-            guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, let budget, _) = try NativeInspectQuery(query) else {
+            guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, let budget, _, _) = try NativeInspectQuery(query) else {
                 XCTFail("Expected a nodes query")
                 return nil
             }
@@ -24,6 +24,51 @@ final class NativeInspectQueryResultRowsTests: XCTestCase {
             query["settleResultRowsMs"] = expected
             XCTAssertEqual(try budget(in: query), expected)
         }
+    }
+
+    func testVisibleReadRequiresAnExplicitWindowAndNoActionCollection() throws {
+        var query = nodes
+        query["visibleOnly"] = true
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+        query["actionDetail"] = "none"
+        query["focusedElement"] = true
+        guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, _, _, .explicit) = try NativeInspectQuery(query) else {
+            return XCTFail("Expected a visible window")
+        }
+        query["visibleOnly"] = 1
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+        query["visibleOnly"] = true
+        query["focusedElement"] = false
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+    }
+
+    func testNameLookupRequiresAVisibleWindowWithoutFeedbackShortcuts() throws {
+        var query = nodes
+        query["viewportLookup"] = true
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+        query["visibleOnly"] = true
+        query["actionDetail"] = "none"
+        query["focusedElement"] = true
+        XCTAssertNoThrow(try NativeInspectQuery(query))
+        query["viewportFeedback"] = true
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+        query["viewportFeedback"] = false
+        query["viewportLookup"] = 1
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+    }
+
+    func testFeedbackRequestsRequireAVisibleWindow() {
+        var query = nodes
+        query["viewportFeedback"] = true
+        XCTAssertThrowsError(try NativeInspectQuery(query))
+        query["visibleOnly"] = true
+        query["actionDetail"] = "none"
+        query["focusedElement"] = true
+        guard case .nodes(_, _, _, _, _, _, _, _, _, _, _, _, _, _, .feedback) = try? NativeInspectQuery(query) else {
+            return XCTFail("The foreground feedback profile was lost")
+        }
+        query["viewportFeedback"] = 1
+        XCTAssertThrowsError(try NativeInspectQuery(query))
     }
 
     func testOnlyNodeQueriesAcceptABoundedIntegerResultRowSettlingBudget() {

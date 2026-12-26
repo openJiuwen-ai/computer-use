@@ -72,8 +72,13 @@ class Intent:
     # A captured alias denotes this exact provider name, even if a later
     # catalogue reuses the old name as another action's description.
     action_key: str | None = None
+    # Only the enclosing explicit foreground observation can request this
+    # lifecycle preparation. No key, mouse or arbitrary launch parameters.
+    activate_on_launch: bool = False
 
     def __post_init__(self):
+        if self.activate_on_launch is not False and (self.kind != "launch" or self.activate_on_launch is not True):
+            raise ValueError("Activation on launch requires a launch intent")
         if self.kind not in INTENTS:
             raise ValueError(f"Unknown execution intent: {self.kind}")
         global_input = self.global_input

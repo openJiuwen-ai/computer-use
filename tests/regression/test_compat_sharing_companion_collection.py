@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,8 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.reader import NativeReader
+from computer_use.interaction.read.views.collection import CollectionPlan
+from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.source import WindowSource
 from computer_use.interaction.read.views.window_collection import collect_window_batch
 from computer_use.interaction.read.views.window_parts import ViewRequest, WindowPart
@@ -27,6 +30,7 @@ from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.queries import remaining_observation_budget_ms
 from computer_use.native.transport import ConnectionPort
 from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.observed_lookup import scope_key
 from computer_use.session.operations import OperationDeadlineExceeded
 
 pytestmark = pytest.mark.usefixtures("native_read")
@@ -59,12 +63,45 @@ def window(key, *, parent=None):
                 "modal": False, "parent": parent, "parentState": "known" if parent else "none"}
 
 
+@pytest.mark.parametrize("case", ["feedback", "explicit", "ordinary", "new", "image", "background", "other_root"])
+def test_only_automatic_tree_feedback_can_deprioritize_a_previous_indicator(case):
+    from computer_use.interaction.read.views.window_collection import previous_indicators
+
+    parent, child = window("A"), window("C", parent="A")
+    snapshot = sharing_snapshot(ordinary=case == "ordinary")
+    child["node"] = snapshot.roots[0]
+    members = {"A": parent, "C": child}
+    directory = {
+        "platform": "macos", "session": "session", "application": "application",
+        "surfaces": [parent, child], "focusedWindow": "A", "rootDiscoveryComplete": True,
+    }
+    state = SimpleNamespace(directory=directory, lookup_observations={})
+    target = member_target(state, child)
+    state.lookup_observations[scope_key(target)] = SimpleNamespace(facts=snapshot)
+    if case == "other_root":
+        child["node"] = "new-root"
+    known = (parent,) if case == "new" else (parent, child)
+    related = RelatedRead(member_target(state, parent), tuple(map(WindowIdentity.of, known)))
+    view = "both" if case == "image" else "tree"
+    request = ViewRequest(view, True, None, related, None, case == "explicit", False)
+    plan = CollectionPlan("A", view, related, explicit_read=request.explicit_read)
+    with queries.foreground_tree() if case != "background" else nullcontext():
+        plan.previous_indicators = previous_indicators(state, request, directory, members)
+    plan.update(directory, members)
+    assert (WindowIdentity.of(child) in plan.order) == (case != "feedback")
+    assert not plan.capture_status
+    # A later directory can turn a passive sibling into a real result.
+    child["modal"] = True
+    plan.update(directory, members)
+    assert WindowIdentity.of(child) in plan.order
+
+
 def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete=False, no_parent_pixels=False,
              visual_only=False, rootless=False, modal=False, focused=None, explicit_child=False,
              stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
              probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True,
              probe_wait=None, child_pixel_error=None, probe_transition=None, probe_gap=None, wrong_node=False,
-             refresh_error=None, visual_failure=None, child_pixel_budgets=None):
+             refresh_error=None, visual_failure=None, child_pixel_budgets=None, features=()):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
@@ -83,6 +120,7 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     port = SimpleNamespace(connection=SimpleNamespace(session_identity=(1, "session")))
     port.calls = CallLifecycle(port)
     capabilities = ("nativeDirectory", "nativeOptionalObservationBudgetV1") if soft_budget else ("nativeDirectory",)
+    capabilities += features
     if native_requests is not None:
         async def native_request(method, params, options, **_):
             native_requests.append((method, params, options))
@@ -476,3 +514,50 @@ def test_older_driver_receives_no_optional_budget_field_or_short_hard_deadline(m
     assert all("observationBudgetMs" not in params for _, params, _ in requests)
     assert all(options["timeoutMs"] > 1000 for method, _, options in requests if method != "finish")
     assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is None
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_foreground_indicator_carries_the_relations_needed_for_name_lookup(monkeypatch, full):
+    requests = []
+    features = ("nativeFollowRelations", "nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile")
+    with queries.foreground_tree():
+        scenario(monkeypatch, view="both", full=full, native_requests=requests, features=features)
+        assert queries.reading_foreground_tree.get()
+    query, = [params["query"] for method, params, _ in requests if method == "inspect"]
+    # A child sharing control without these relations forces a live search
+    # across the entire parent window even for a name in the delivered tree.
+    assert {"AXVisibleRows", "AXVisibleCells", "AXRows"} <= set(query.get("followRelations", ()))
+    assert "AXIdentifier" in query["fields"]
+    assert not query.get("visibleOnly")
+    assert query.get("actionDetail") != "none"
+
+
+def test_foreground_image_probe_keeps_evidence_to_distinguish_an_indicator_from_a_regular_dialog(monkeypatch):
+    from computer_use.interaction.read.views.capture_companions import SHARING_CONTROL_FIELDS
+    from computer_use.native.queries import foreground_tree
+
+    with foreground_tree():
+        batch, calls, _, child = scenario(monkeypatch, view="image", full=True)
+    assert calls[-1][2]["fields"] == list(SHARING_CONTROL_FIELDS)
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).capture_status
+
+
+@pytest.mark.parametrize("ordinary", [True, False])
+def test_foreground_unconfirmed_probe_can_recover_before_the_app_changes(monkeypatch, ordinary):
+    from computer_use.interaction.read.acquisition.facts import tree_cache
+    from computer_use.interaction.read.acquisition.facts.model import CollectedFacts
+
+    key = tree_cache.CacheKey(
+        "session", "unchanged", 1, "instance:C", "C", "surface:C", sharing_snapshot().roots[0], (), 8, 2, "window", "",
+    )
+    other = key._replace(surface="surface:A")
+    try:
+        for entry in (key, other):
+            tree_cache.store(entry, CollectedFacts(profile="first", reply="capture"))
+        with queries.foreground_tree():
+            _, calls, _, _ = scenario(monkeypatch, view="both", full=True, ordinary=ordinary)
+        assert (tree_cache.lookup(key, "next") is None) == ordinary
+        assert tree_cache.lookup(other, "next") is not None
+        assert any(window == "C" and view != "tree" for window, view, _ in calls) == ordinary
+    finally:
+        tree_cache.clear()

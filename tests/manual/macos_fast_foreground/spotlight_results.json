@@ -1,0 +1,687 @@
+{
+  "driver": "bff8bdf75bbe393dae91b44021e5e61068d4b669ac08f27b9dcc00a1c813eb5a",
+  "base": "729b3099 + local modifications",
+  "platform": "macOS 26.6.1",
+  "unit": "ms",
+  "median_and_nearest_rank_p95": {
+    "n": 21,
+    "p50": 759.4,
+    "p95": 1668.58,
+    "max": 1705.11
+  },
+  "native_execute": {
+    "n": 21,
+    "p50": 400.43,
+    "p95": 587.86,
+    "max": 603.84
+  },
+  "spotlight": 21,
+  "trials": [
+    {
+      "name": "Dictionary",
+      "via": "ref",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 848.4,
+      "spotlight": true,
+      "read": 2053,
+      "launch": true,
+      "execute": [
+        485.29
+      ],
+      "lookup": [
+        6.4
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Clock",
+      "via": "name",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 853.45,
+      "spotlight": true,
+      "read": 1580,
+      "launch": true,
+      "execute": [
+        388.14
+      ],
+      "lookup": [
+        59.1
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Font Book",
+      "via": "path",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 1668.58,
+      "spotlight": true,
+      "read": 8714,
+      "launch": true,
+      "execute": [
+        392.87
+      ],
+      "lookup": [
+        5.51
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/ColorSync Utility",
+      "via": "bid",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 640.66,
+      "spotlight": true,
+      "read": 1979,
+      "launch": true,
+      "execute": [
+        374.31
+      ],
+      "lookup": [
+        54.61
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Grapher",
+      "via": "local",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 539.12,
+      "spotlight": true,
+      "read": 1530,
+      "launch": true,
+      "execute": [
+        400.43
+      ],
+      "lookup": [
+        61.31
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Activity Monitor",
+      "via": "ref",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 705.22,
+      "spotlight": true,
+      "read": 3100,
+      "launch": true,
+      "execute": [
+        587.86
+      ],
+      "lookup": [
+        5.79
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Audio MIDI Setup",
+      "via": "name",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 991.84,
+      "spotlight": true,
+      "read": 3684,
+      "launch": true,
+      "execute": [
+        467.36
+      ],
+      "lookup": [
+        56.58
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Dictionary",
+      "via": "bid",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 705.3,
+      "spotlight": true,
+      "read": 2124,
+      "launch": true,
+      "execute": [
+        313.83
+      ],
+      "lookup": [
+        58.37
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Clock",
+      "via": "local",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 877.42,
+      "spotlight": true,
+      "read": 1631,
+      "launch": true,
+      "execute": [
+        410.84
+      ],
+      "lookup": [
+        58.34
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Font Book",
+      "via": "ref",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 1655.06,
+      "spotlight": true,
+      "read": 8718,
+      "launch": true,
+      "execute": [
+        403.83
+      ],
+      "lookup": [
+        6.41
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/ColorSync Utility",
+      "via": "name",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 642.5,
+      "spotlight": true,
+      "read": 1981,
+      "launch": true,
+      "execute": [
+        373.57
+      ],
+      "lookup": [
+        57.54
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Grapher",
+      "via": "path",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 475.13,
+      "spotlight": true,
+      "read": 1532,
+      "launch": true,
+      "execute": [
+        399.88
+      ],
+      "lookup": [
+        6.07
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Activity Monitor",
+      "via": "bid",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 740.19,
+      "spotlight": true,
+      "read": 3189,
+      "launch": true,
+      "execute": [
+        580.47
+      ],
+      "lookup": [
+        56.41
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Audio MIDI Setup",
+      "via": "local",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 995.37,
+      "spotlight": true,
+      "read": 3780,
+      "launch": true,
+      "execute": [
+        485.81
+      ],
+      "lookup": [
+        59.23
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Dictionary",
+      "via": "name",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 699.4,
+      "spotlight": true,
+      "read": 2183,
+      "launch": true,
+      "execute": [
+        326.93
+      ],
+      "lookup": [
+        58.02
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Clock",
+      "via": "path",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 759.4,
+      "spotlight": true,
+      "read": 1678,
+      "launch": true,
+      "execute": [
+        324.04
+      ],
+      "lookup": [
+        6.38
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Font Book",
+      "via": "bid",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 1705.11,
+      "spotlight": true,
+      "read": 8988,
+      "launch": true,
+      "execute": [
+        401.23
+      ],
+      "lookup": [
+        56.99
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/ColorSync Utility",
+      "via": "local",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 637.69,
+      "spotlight": true,
+      "read": 2022,
+      "launch": true,
+      "execute": [
+        366.79
+      ],
+      "lookup": [
+        60.55
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Grapher",
+      "via": "ref",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 494.43,
+      "spotlight": true,
+      "read": 1570,
+      "launch": true,
+      "execute": [
+        380.48
+      ],
+      "lookup": [
+        5.52
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Activity Monitor",
+      "via": "name",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 768.51,
+      "spotlight": true,
+      "read": 3189,
+      "launch": true,
+      "execute": [
+        603.84
+      ],
+      "lookup": [
+        58.38
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    },
+    {
+      "name": "Utilities/Audio MIDI Setup",
+      "via": "path",
+      "steps": [
+        "request Spotlight with Command-Space",
+        "type the application name into Spotlight"
+      ],
+      "route": [
+        "globalHID"
+      ],
+      "all_released": true,
+      "dispatch": "dispatched",
+      "clipboard": "notUsed",
+      "ms": 948.2,
+      "spotlight": true,
+      "read": 3780,
+      "launch": true,
+      "execute": [
+        480.24
+      ],
+      "lookup": [
+        5.98
+      ],
+      "front": true,
+      "windows": 1,
+      "foreground_window": true,
+      "repeat_without_launch": true,
+      "closed": true
+    }
+  ],
+  "disabled_global_input": {
+    "name": "Dictionary",
+    "via": "ref",
+    "steps": [],
+    "route": [
+      "launch"
+    ],
+    "all_released": true,
+    "dispatch": "dispatched",
+    "clipboard": "notUsed",
+    "ms": 547.95,
+    "spotlight": false,
+    "read": 2029,
+    "launch": true,
+    "execute": [
+      184.97
+    ],
+    "lookup": [
+      5.44
+    ],
+    "front": true,
+    "windows": 1,
+    "foreground_window": true,
+    "repeat_without_launch": true,
+    "closed": true
+  },
+  "default_mode": {
+    "name": "Dictionary",
+    "via": "ref",
+    "steps": [],
+    "route": [
+      "launch"
+    ],
+    "all_released": true,
+    "dispatch": "dispatched",
+    "clipboard": "notUsed",
+    "ms": 570.66,
+    "spotlight": false,
+    "read": 2510,
+    "launch": true,
+    "execute": [
+      164.31
+    ],
+    "lookup": [
+      6.78
+    ],
+    "front": false,
+    "windows": 1,
+    "foreground_window": false,
+    "closed": true
+  },
+  "first_pass": {
+    "driver": "6577c66a765fceb8830cb7eda07cdd4801ad134d3953d362cd4db5d3486b8431",
+    "spotlight": 20,
+    "native_fallback": 1,
+    "correct_window": 21
+  }
+}

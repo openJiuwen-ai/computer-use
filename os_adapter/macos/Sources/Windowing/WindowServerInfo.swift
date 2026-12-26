@@ -62,13 +62,19 @@ enum WindowServerInfo {
 
     static func window(
         _ id: CGWindowID,
+        describe: (CGWindowID) -> [[String: Any]]? = exactDescription,
         query: (CGWindowListOption, CGWindowID) -> [[String: Any]] = {
             CGWindowListCopyWindowInfo($0, $1) as? [[String: Any]] ?? []
         }
     ) -> [String: Any]? {
-        // Preserve a conflicting direct result for the caller to reject. Do
-        // not search by title, geometry or PID for a replacement window.
-        if case .present(let row) = read(id, query: { query($0, $1) }) { return row }
+        // Asking the WindowServer for an ordered list can block for an
+        // entire display tick. An exact ID needs no z-order. A conflicting
+        // owner remains visible to the caller, and a missing record still
+        // gets the direct and complete catalogue fallbacks.
+        if let row = describe(id)?.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }) {
+            return row
+        }
+        if case .present(let row) = read(id, describe: { _ in nil }, query: { query($0, $1) }) { return row }
         return nil
     }
 }

@@ -19,6 +19,7 @@ from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.records import instance_state, window_anchor
+from computer_use.native.queries import reading_foreground_tree
 from computer_use.native.query.directory import select_surface
 from computer_use.native.scopes import FixedWindowInvalidated, window_binding
 from computer_use.protocol.directory import app_change_epoch
@@ -255,6 +256,22 @@ async def reconcile_close(controller, related, directory, error):
     )
 
 
+def _use_foreground_member(plan, directory, item, view):
+    """Only the current native main window can replace a full app-root read."""
+    if not reading_foreground_tree.get() or item["window"] != plan.principal:
+        return False
+    if plan.principal != directory.get("focusedWindow") or item["node"] is None or not item["nativeWindow"]:
+        return False
+    if plan.related is None:
+        if not plan.explicit_read or plan.menu_origin is not None or item["kind"] != "window":
+            return False
+        return not any(member["modal"] is True for member in directory["surfaces"])
+    if plan.explicit_read or view != "tree" or item["modal"] is True:
+        return False
+    original = plan.related.original
+    return plan.principal == original.root_window and directory["session"] == original.session
+
+
 class MacWindowSource(PreparedWindowSource):
     foreground_read_warning = "macOS reads stay in the background. Use app.reopen() if the running app needs a window."
     capture_omitted = staticmethod(capture_omitted)
@@ -277,6 +294,10 @@ class MacWindowSource(PreparedWindowSource):
 
     @staticmethod
     async def selected_member(reader, ui, related, directory, item, permitted):
+        if reading_foreground_tree.get():
+            # The window sample already contains selection. A separate selected-item
+            # probe can replace the entire feedback tree with four elements.
+            return None
         key, identity = item["window"], WindowIdentity.of(item)
         has_initial_selection = related is not None and related.selection_target is not None
         original_selected_member = (
@@ -328,6 +349,10 @@ class MacWindowSource(PreparedWindowSource):
         # A new independent modal can publish its AX root before visual mapping. Read its
         # two components as an exact member first, bypassing the app reader's modal following.
         related = plan.related
+        # Avoid a second walk of the menu bar and windows. A focus change,
+        # modal transition or stale root still needs the app reader.
+        if _use_foreground_member(plan, directory, item, view):
+            return False
         return not (
             related is not None and view == "both" and item["window"] == anchor == plan.principal
             and directory["session"] == related.original.session and item["modal"] is True

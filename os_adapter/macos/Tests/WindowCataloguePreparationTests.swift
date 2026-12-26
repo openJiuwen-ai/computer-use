@@ -6,6 +6,63 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class WindowCataloguePreparationTests: XCTestCase {
+    @MainActor func testFrameBarrierAppliesToLiveWindowsAndRearmsOnNextInput() throws {
+        let sharing = WindowSharing()
+        sharing.inputMayChangeWindows([11, 22], at: 100)
+        let first = try XCTUnwrap(sharing.repaintThreshold(11))
+        XCTAssertGreaterThan(first, 100)
+        XCTAssertNil(sharing.repaintThreshold(33))
+        sharing.didValidateFrame(11)
+        XCTAssertNil(sharing.repaintThreshold(11))
+        XCTAssertEqual(sharing.repaintThreshold(22), first)
+        sharing.inputMayChangeWindows([11], at: 1100)
+        XCTAssertEqual(sharing.repaintThreshold(11), first + 1000)
+        XCTAssertNil(sharing.repaintThreshold(22))
+    }
+
+    @MainActor func testPostInputFramesCanArriveWhileTheTreeIsBeingRead() {
+        typealias Live = CaptureServiceSession.LivePreparation
+        XCTAssertEqual(Live.frameStart(live: 100, pixels: 145, repaint: 130), 130)
+        XCTAssertEqual(Live.frameStart(live: 100, pixels: 112, repaint: 130), 112)
+        XCTAssertEqual(Live.frameStart(live: 100, pixels: 145, repaint: 90), 100)
+        XCTAssertEqual(Live.frameStart(live: 100, pixels: 145, repaint: nil), 100)
+        XCTAssertEqual(Live.frameStart(live: nil, pixels: 145, repaint: 130), 145)
+    }
+
+    @MainActor func testLiveCataloguePreflightCannotApplyToAnotherWindowOrLateFrame() throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let frame = CGRect(x: 10, y: 5, width: 700, height: 400)
+        let prep = CaptureServiceSession.LivePreparation(key: "one", owner: owner, id: 13, frame: frame)
+        func window(_ id: CGWindowID = 13, x: CGFloat = 0) -> WindowGeometry.WindowMapping {
+            .init(id: id, pid: owner.pid, frame: frame.offsetBy(dx: x, dy: 0), title: nil, width: 700, height: 400)
+        }
+        XCTAssertTrue(prep.matches(window(), key: "one", current: owner, now: prep.opened + 0.04))
+        XCTAssertFalse(prep.matches(window(), key: "two", current: owner))
+        XCTAssertFalse(prep.matches(window(), key: "one", current: nil))
+        XCTAssertFalse(prep.matches(window(14), key: "one", current: owner))
+        XCTAssertFalse(prep.matches(window(x: 1), key: "one", current: owner))
+        XCTAssertFalse(prep.matches(window(), key: "one", current: owner, now: prep.opened + 0.105))
+    }
+
+    @MainActor func testLiveFrameUsesCurrentOwnerAndCGFloatBounds() {
+        let frame = CGRect(x: -712, y: 20, width: 686, height: 500)
+        var row: [String: Any] = [
+            kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: 88,
+            kCGWindowBounds as String: frame.dictionaryRepresentation, kCGWindowLayer as String: 0,
+        ]
+        XCTAssertEqual(MediaWindow.current(17, owner: 88) { _ in row }?.frame, frame)
+        XCTAssertNil(MediaWindow.current(17, owner: 80) { _ in row })
+        row[kCGWindowIsOnscreen as String] = false
+        XCTAssertNil(MediaWindow.current(17, owner: 88) { _ in row })
+    }
+
+    @MainActor func testOnlyTheCaptureServicePreflightsDelegatedLivePixels() {
+        XCTAssertFalse(WindowCapture.requiresLocalPreflight(picker: false, live: true, delegated: true))
+        XCTAssertTrue(WindowCapture.requiresLocalPreflight(picker: false, live: true, delegated: false))
+        XCTAssertTrue(WindowCapture.requiresLocalPreflight(picker: false, live: false, delegated: true))
+        XCTAssertFalse(WindowCapture.requiresLocalPreflight(picker: true, live: false, delegated: false))
+    }
+
     func testOnlyFixedImageReadsCanScheduleACatalogue() throws {
         var target: [String: Any] = [
             "session": "session", "instance": "app", "rootWindow": "root", "surface": "document",

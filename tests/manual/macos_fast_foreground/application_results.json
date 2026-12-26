@@ -1,0 +1,389 @@
+{
+  "base": "729b3099 + local modifications",
+  "read_engine": "c0b2b00c6c85b04c37dab8ad8d6c92409ed44c1c4874818b8d2e39ca4e9824a9",
+  "timing": "ms, public synchronous SDK with text rendering where applicable, P95 nearest rank",
+  "new_sessions": {
+    "current": {
+      "samples": 20,
+      "p50": 195.2,
+      "p95": 206.46,
+      "maximum": 209.98
+    },
+    "prior": {
+      "samples": 20,
+      "p50": 263.28,
+      "p95": 273.86,
+      "maximum": 274.52
+    }
+  },
+  "driver": "ca240c5fc11baf317989f20498530f67439f90cf430acc34b62df1c0d8a4634b",
+  "current": {
+    "first_call_ms": 733.61,
+    "total": 361,
+    "running": 139,
+    "list_apps": {
+      "samples": 60,
+      "p50": 59.17,
+      "p95": 64.22,
+      "maximum": 65.75
+    },
+    "desktop_tree": {
+      "samples": 60,
+      "p50": 64.32,
+      "p95": 67.75,
+      "maximum": 72.91
+    },
+    "windows_exact": {
+      "samples": 60,
+      "p50": 3.04,
+      "p95": 6.15,
+      "maximum": 7.43
+    },
+    "windows_alias": {
+      "samples": 60,
+      "p50": 33.38,
+      "p95": 36.8,
+      "maximum": 41.36
+    },
+    "windows_absent": {
+      "samples": 60,
+      "p50": 30.98,
+      "p95": 34.71,
+      "maximum": 35.29
+    },
+    "alias_distinct": true
+  },
+  "prior_driver": "d1fde344845d9dcf30f1d86de9aca6df195059aa1ad5638b4c3f4c39cf73264b",
+  "prior": {
+    "first_call_ms": 272.88,
+    "total": 362,
+    "running": 140,
+    "list_apps": {
+      "samples": 60,
+      "p50": 83.77,
+      "p95": 91.11,
+      "maximum": 94.8
+    },
+    "desktop_tree": {
+      "samples": 60,
+      "p50": 92.97,
+      "p95": 98.11,
+      "maximum": 98.56
+    },
+    "windows_exact": {
+      "samples": 60,
+      "p50": 3.31,
+      "p95": 6.96,
+      "maximum": 10.04
+    },
+    "windows_alias": {
+      "samples": 60,
+      "p50": 92.47,
+      "p95": 98.48,
+      "maximum": 100.11
+    },
+    "windows_absent": {
+      "samples": 60,
+      "p50": 87.28,
+      "p95": 91.92,
+      "maximum": 92.96
+    },
+    "alias_distinct": true
+  },
+  "comparison": {
+    "count": 362,
+    "missing": 0,
+    "extra": 0
+  },
+  "fixture": {
+    "identities": 40,
+    "coverage": {
+      "partial": 80
+    },
+    "start_and_read": {
+      "samples": 40,
+      "p50": 241.33,
+      "p95": 596.11,
+      "maximum": 763.15
+    },
+    "existing_window": {
+      "samples": 40,
+      "p50": 27.32,
+      "p95": 34.63,
+      "maximum": 36.98
+    },
+    "reopen_and_read": {
+      "samples": 40,
+      "p50": 82.63,
+      "p95": 110.17,
+      "maximum": 198.88
+    }
+  },
+  "fixture_repeat": {
+    "identities": 25,
+    "coverage": {
+      "partial": 50
+    },
+    "start_and_read": {
+      "samples": 25,
+      "p50": 249.1,
+      "p95": 599.15,
+      "maximum": 880.81
+    },
+    "existing_window": {
+      "samples": 25,
+      "p50": 28.12,
+      "p95": 35.65,
+      "maximum": 40.42
+    },
+    "reopen_and_read": {
+      "samples": 25,
+      "p50": 83.56,
+      "p95": 91.64,
+      "maximum": 132.3
+    }
+  },
+  "real_applications": {
+    "Dictionary": {
+      "via": "ref",
+      "version": "2.3.0",
+      "open_ms": 537.64,
+      "receipt": true,
+      "activate": true,
+      "dispatch": 1,
+      "native_open_ms": 183.74,
+      "lookup_ms": 6.25,
+      "nonempty": true,
+      "count": 1,
+      "front": true,
+      "live": 1,
+      "matched": 1,
+      "visible_count": 1,
+      "windows_ms": [
+        20,
+        35.08,
+        42.24,
+        67.23
+      ],
+      "reopen_ms": [
+        12,
+        45.05,
+        62.51,
+        62.51
+      ],
+      "duplicate_launch": 0,
+      "closed": true,
+      "retired": true
+    },
+    "Clock": {
+      "via": "name",
+      "version": "1.1",
+      "open_ms": 614.73,
+      "receipt": true,
+      "activate": true,
+      "dispatch": 1,
+      "native_open_ms": 181.38,
+      "lookup_ms": 54.25,
+      "nonempty": true,
+      "count": 1,
+      "front": true,
+      "live": 1,
+      "matched": 1,
+      "visible_count": 1,
+      "windows_ms": [
+        20,
+        35.23,
+        41.91,
+        56.12
+      ],
+      "reopen_ms": [
+        12,
+        49.69,
+        69.99,
+        69.99
+      ],
+      "duplicate_launch": 0,
+      "closed": true,
+      "retired": true
+    },
+    "Font Book": {
+      "via": "path",
+      "version": "11.0",
+      "open_ms": 1470.32,
+      "receipt": true,
+      "activate": true,
+      "dispatch": 1,
+      "native_open_ms": 202.26,
+      "lookup_ms": 5.74,
+      "nonempty": true,
+      "count": 1,
+      "front": true,
+      "live": 1,
+      "matched": 1,
+      "visible_count": 1,
+      "windows_ms": [
+        20,
+        34.58,
+        41.41,
+        58.64
+      ],
+      "reopen_ms": [
+        12,
+        168.76,
+        184.37,
+        184.37
+      ],
+      "duplicate_launch": 0,
+      "closed": true,
+      "retired": true
+    },
+    "Utilities/ColorSync Utility": {
+      "via": "identifier",
+      "version": "12.2.0",
+      "open_ms": 388.5,
+      "receipt": true,
+      "activate": true,
+      "dispatch": 1,
+      "native_open_ms": 142.95,
+      "lookup_ms": 54.47,
+      "nonempty": true,
+      "count": 1,
+      "front": true,
+      "live": 1,
+      "matched": 1,
+      "visible_count": 1,
+      "windows_ms": [
+        20,
+        33.09,
+        38.64,
+        59.46
+      ],
+      "reopen_ms": [
+        12,
+        42.38,
+        58.96,
+        58.96
+      ],
+      "duplicate_launch": 0,
+      "closed": true,
+      "retired": true
+    }
+  },
+  "minimal": {
+    "prior": {
+      "first": 497.17,
+      "total": [
+        12,
+        377.32,
+        497.17
+      ],
+      "operations": {
+        "applications": [
+          12,
+          22.88,
+          25.62
+        ],
+        "execute": [
+          12,
+          183.34,
+          217.39
+        ],
+        "prepareObservation": [
+          12,
+          56.67,
+          80.94
+        ],
+        "nodes": [
+          12,
+          27.51,
+          41.37
+        ],
+        "surfaces": [
+          12,
+          53.72,
+          82.09
+        ]
+      },
+      "counts": {
+        "applications": [
+          1
+        ],
+        "execute": [
+          1
+        ],
+        "prepareObservation": [
+          1
+        ],
+        "nodes": [
+          4
+        ],
+        "surfaces": [
+          4
+        ]
+      }
+    },
+    "current": {
+      "first": 278.17,
+      "total": [
+        12,
+        228.67,
+        278.17
+      ],
+      "operations": {
+        "applications": [
+          12,
+          6.33,
+          6.5
+        ],
+        "execute": [
+          12,
+          144.32,
+          154.46
+        ],
+        "prepareObservation": [
+          12,
+          1.13,
+          1.7
+        ],
+        "nodes": [
+          12,
+          14.56,
+          24.47
+        ],
+        "surfaces": [
+          12,
+          42.75,
+          46.49
+        ]
+      },
+      "counts": {
+        "applications": [
+          1
+        ],
+        "execute": [
+          1
+        ],
+        "prepareObservation": [
+          1
+        ],
+        "nodes": [
+          2
+        ],
+        "surfaces": [
+          2
+        ]
+      }
+    }
+  },
+  "real_windows_and_reopen_ms_fields": [
+    "samples",
+    "p50",
+    "p95",
+    "maximum"
+  ],
+  "minimal_total_and_operations_fields": [
+    "samples",
+    "p50",
+    "p95"
+  ]
+}

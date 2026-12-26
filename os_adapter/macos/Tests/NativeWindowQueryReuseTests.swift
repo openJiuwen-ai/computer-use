@@ -532,6 +532,85 @@ import XCTest
         }
     }
 
+    func testReadAdmissionDoesNotResolveTheSameWindowTwiceWithoutSuspension() throws {
+        let fixture = Catalogue(count: 2)
+        let owner = fixture.owner
+        var checks = 0
+        let state = NativeDesktopState(
+            applications: NativeApplicationAccess(windowQuery: fixture.query()),
+            appSelections: AppSelections(validateOwner: { _ in }))
+        let runtime = NativeExecution(state: state, session: "session", cancelActive: {}, cancelForSharingStop: {})
+        runtime.directory = NativeDirectory(state: state, session: "session", windowServices: .init(
+            owner: { _ in checks += 1 }, role: { _ in kAXWindowRole }))
+        let root = "window"
+        let entry = state.appSelections.get(owner: owner, root: root)
+        runtime.directory.remember(.init(owner: owner, window: root, scope: "surface", parent: nil,
+                element: fixture.document, native: nil, declaredCaptureWindowID: nil))
+        let target = try NativeTarget(["session": "session", "instance": entry.id, "rootWindow": root,
+                                       "surface": "surface", "node": NSNull(), "capture": NSNull()]).wire
+        let begin = try NativeBeginRequest([
+            "mode": "read", "intent": ["kind": "read", "parameters": [String: Any]()], "target": target
+        ])
+        let access = runtime.resourceAccess
+        let retained = try ResolveNativeResourceTargetPass.run(begin, access: access)
+        XCTAssertGreaterThan(checks, 0)
+        let initial = checks
+        _ = try NativeResourceScope.prepareAndCheck(begin, resolved: retained, access: access)
+        XCTAssertEqual(checks, initial)
+        _ = try access.scopes.readScope(target)
+        XCTAssertGreaterThan(checks, initial, "A later observation still checks the live owner")
+    }
+
+    func testForegroundCatalogueReadsFocusOnlyOnceAndRetainsFocusedSheets() throws {
+        let fixture = Catalogue()
+        fixture.focused = fixture.sheet
+        var query = fixture.query()
+        let element = query.element, helper = query.inputWindow
+        var reads = 0, malformed = false
+        query.batch = { node, keys in
+            guard node == fixture.app, keys == [kAXWindowsAttribute, kAXFocusedUIElementAttribute] else {
+                return (.notImplemented, nil)
+            }
+            reads += 1
+            return (.success, malformed ? ["bad", fixture.field] as CFArray : [fixture.documents, fixture.sheet] as CFArray)
+        }
+        query.element = { node, key in
+            if key == kAXFocusedUIElementAttribute { reads += 1 }
+            return element(node, key)
+        }
+        query.inputWindow = { pid, observed, timing, roles in
+            reads += 1
+            return helper(pid, observed, timing, roles)
+        }
+        let access = NativeApplicationAccess(windowQuery: query)
+        let windows = try access.windows(fixture.owner, profile: .foreground)
+        XCTAssertEqual(Set(windows.map(\.element)), [fixture.document, fixture.sheet])
+        XCTAssertEqual(reads, 1)
+        malformed = true
+        reads = 0
+        _ = try access.windows(fixture.owner, profile: .foreground)
+        XCTAssertGreaterThan(reads, 1)
+    }
+
+    func testForegroundCatalogueKeepsSheetsAndLeavesContentForTheWindowRead() throws {
+        let fixture = Catalogue()
+        fixture.attached = true
+        fixture.focused = fixture.document
+        var query = fixture.query()
+        let count = query.relations.count
+        var contentReads = 0
+        query.relations.count = { node, property in
+            if node == fixture.field { contentReads += 1 }
+            return count(node, property)
+        }
+        let access = NativeApplicationAccess(windowQuery: query)
+        let windows = try access.windows(fixture.owner, profile: .foreground)
+        XCTAssertEqual(Set(windows.map(\.element)), [fixture.document, fixture.sheet])
+        XCTAssertEqual(contentReads, 0)
+        _ = try access.windows(fixture.owner)
+        XCTAssertGreaterThan(contentReads, 0)
+    }
+
     func testLiveLeafPacketNeverReusesAbsenceOrHidesANewAttachedSurface() throws {
         final class Owner: NSRunningApplication, @unchecked Sendable {
             override var processIdentifier: pid_t { getpid() }

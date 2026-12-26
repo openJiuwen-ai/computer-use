@@ -12,13 +12,13 @@ import ApplicationServices
     let sharing: WindowSharing
     let desktop: () -> DesktopCapture
     private let directory: NativeDirectory
-    private let pointer: AgentPointer
+    private let pointer: NativePointerActivity
     private let observeReadTracking: (NativeWindows.Window) -> Void
     let captures: NativeCapture
     init(
         session: String, applications: NativeApplicationAccess, appSelections: AppSelections, sharing: WindowSharing,
         desktop: @escaping () -> DesktopCapture, directory: NativeDirectory, captures: NativeCapture,
-        pointer: AgentPointer, observeReadTracking: @escaping @MainActor (NativeWindows.Window) -> Void = { native in
+        pointer: NativePointerActivity, observeReadTracking: @escaping @MainActor (NativeWindows.Window) -> Void = { native in
             NativeWindowTrackingRegion.shared.observeDocument(native.application, window: native.mapping)
         }
     ) {
@@ -93,6 +93,13 @@ import ApplicationServices
     }
 
     private static func elementCenter(_ element: AXUIElement) throws -> CGPoint {
+        var raw: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(
+            element, [kAXPositionAttribute, kAXSizeAttribute] as CFArray, [], &raw) == .success,
+            let values = raw as? [AnyObject], values.count == 2,
+            let frame = AXAccess.rect(position: values[0], dimensions: values[1]), !frame.isEmpty {
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
         var position = CGPoint.zero, size = CGSize.zero
         guard let origin = AXAccess.read(element, kAXPositionAttribute).value,
             let dimensions = AXAccess.read(element, kAXSizeAttribute).value,
@@ -150,7 +157,7 @@ import ApplicationServices
         return try directory.windowScope(
             instance: string(binding["instance"], label: "instance"),
             root: string(binding["rootWindow"], label: "rootWindow"),
-            surface: string(binding["surface"], label: "surface")).surface
+            surface: string(binding["surface"], label: "surface"), preferAX: true).surface
     }
 
     func retainDesktopWindow(_ native: NativeWindows.Window, owner: NSRunningApplication) -> [String: Any] {
@@ -164,15 +171,13 @@ import ApplicationServices
         // A node read can be the first observation of this document. The
         // screenshot path already registers its exact WID when binding pixels.
         if binding["node"] is String { observeReadTracking(native) }
-        pointer.observe(native.mapping)
+        pointer.observe(.init(native.mapping))
     }
 
     func aimPointer(_ binding: [String: Any], intent: NativeIntent, receiver: String?) {
-        guard let ref = binding["node"] as? String ?? receiver else { return }
+        guard let activity = NativePointerActivity.current, let ref = binding["node"] as? String ?? receiver else { return }
         let mapping = (binding["surface"] as? String).flatMap { directory.surface($0)?.native?.mapping }
-        AgentPointer.current?.aim(
-            element: applications.visualElement(ref), window: mapping,
-            pulse: !["key", "scroll", "drag"].contains(intent.kind), count: intent.parameters["count"] as? Int ?? 1)
+        activity.target(ref, window: mapping.map(NativePointerActivity.Window.init))
     }
 
     /// A fully bound root already has its canonical wire identity. Retain its
@@ -1437,7 +1442,7 @@ import ApplicationServices
         }
         let resolved = try directory.windowScope(
             instance: string(value.instance, label: "instance"), root: value.rootWindow,
-            surface: string(value.surface, label: "surface"))
+            surface: string(value.surface, label: "surface"), preferAX: true)
         value.rootWindow = resolved.root
         return value.wire
     }

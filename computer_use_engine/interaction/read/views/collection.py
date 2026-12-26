@@ -96,6 +96,7 @@ class CollectionPlan:
     refreshed_menu_hosts: set[WindowIdentity] = field(default_factory=set)
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
     capture_access_unavailable: bool = False
+    previous_indicators: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict, kw_only=True)
     capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
     deferred_images: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
     early_tree: WindowIdentity | None = None
@@ -132,6 +133,12 @@ class CollectionPlan:
                 key for key in attached
                 if key in newly_seen or permitted[key]["modal"] is True or transient_content(permitted[key])
             ]
+        if self.previous_indicators:
+            def changed_indicator(item):
+                prior = self.previous_indicators.get(WindowIdentity.of(item))
+                return prior != sharing_control_context(item, directory, self.principal)
+
+            attached = [key for key in attached if changed_indicator(permitted[key])]
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]

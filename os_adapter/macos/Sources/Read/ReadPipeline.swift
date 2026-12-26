@@ -72,7 +72,7 @@ import ApplicationServices
         case .nodes(
             let fields, let nodes, let depth, let childrenPage, let relationPage, let advertisedFields,
             let followRelations, let textContent, let actionDetail, let focusedElement, let shareAttributeCatalogues,
-            let preserveWindowReadRefresh, let settleResultRowsMs, let observationBase):
+            let preserveWindowReadRefresh, let settleResultRowsMs, let observationBase, let viewport):
             try ValidateNativeNodeProfilePass.run(
                 access: access, fields: fields, followRelations: followRelations, relationPage: relationPage)
             let resultRows: NativeResultRowSettling?
@@ -102,7 +102,7 @@ import ApplicationServices
                         followRelations: followRelations, textContent: textContent, actionDetail: actionDetail,
                         focusedElement: focusedElement, fullWindowRead: fullWindowRead && !refreshing,
                         preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: refreshing ? nil : resultRows,
-                        observedInputWindows: windows)
+                        observedInputWindows: windows, viewport: op.writable ? nil : viewport)
                 }
                 let first = try await sample(observedInputWindows, refreshing: false)
                 guard fullWindowRead, childrenPage == nil, relationPage == nil, !preserveWindowReadRefresh,

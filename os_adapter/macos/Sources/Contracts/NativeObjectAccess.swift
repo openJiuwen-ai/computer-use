@@ -10,7 +10,8 @@ import ApplicationServices
         childrenPage: NativeInspectQuery.ChildrenPage?, relationPage: NativeInspectQuery.RelationPage?,
         advertisedFields: [String], followRelations: [String], textContent: Bool, actionDetail: NativeActionDetail,
         focusedElement: Bool, fullWindowRead: Bool, preserveWindowReadRefresh: Bool,
-        resultRows: NativeResultRowSettling?, observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness]
+        resultRows: NativeResultRowSettling?, observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness],
+        viewport: NativeInspectQuery.Viewport?
     ) async throws -> NativeCollectedObservation
     func nativeRelation(_ ref: String, session: String, property: String, cursor: String?, limit: Int) throws
         -> NativeCollectedObservation

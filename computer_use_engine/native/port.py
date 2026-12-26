@@ -111,6 +111,8 @@ class NativePort(Protocol):
         text_content: bool | None = None,
         action_detail: str | None = None,
         focused_element: bool | None = None,
+        visible_only: bool = False,
+        viewport_lookup: bool = False,
         strict_window: bool = False,
         settle_result_rows_ms: int | None = None,
     ) -> "NativeReadCapture":

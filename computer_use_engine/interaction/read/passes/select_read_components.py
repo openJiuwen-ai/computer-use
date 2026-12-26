@@ -20,6 +20,8 @@ def execute(value: ApplicationSelection, control: Control) -> ReadComponentKind:
     if value.request.menu_path is not None:
         return ReadComponentKind.MENU
     if value.selection is not None:
+        if value.request.foreground_launch:
+            return ReadComponentKind.PREPARED_WINDOW
         return ReadComponentKind.WINDOW
     return ReadComponentKind.IMAGE_UNAVAILABLE if value.request.view == "image" else ReadComponentKind.MENU
 

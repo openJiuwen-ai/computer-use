@@ -86,7 +86,7 @@ class ObservedLookupScope:
         self.invalidated.clear()
         self.released = True
 
-    async def resolve(self, path, remaining):
+    async def resolve(self, path, remaining, expand=None):
         remaining()
         if self.facts is None:
             raise LookupFactsUnavailable()
@@ -96,7 +96,31 @@ class ObservedLookupScope:
         if key in self.matches:
             self.matches.move_to_end(key)
             return self.matches[key]
-        target = await resolve_captured_target(self.facts, self.target, path, self.capabilities, remaining)
+        try:
+            target = await resolve_captured_target(self.facts, self.target, path, self.capabilities, remaining)
+        except ComputerUseError as error:
+            # A sampled prefix alone never proves uniqueness. Recheck every
+            # visible name in this window and accept only the same numbered
+            # binding. Other scopes, invalidations and live fallback still apply.
+            if expand is None or error.code != "observation_incomplete" or self.facts.backend != "macos":
+                raise
+            if len(path) != 1 or "name" not in path[0] or not self.target.root_window:
+                raise
+            if self.facts.capture.complete_content(self.target.node):
+                raise
+            try:
+                target = await expand(self.target, path, remaining)
+            except ComputerUseError as failure:
+                # A newly missing or duplicated name is a miss for the whole
+                # observation. It must not silently remove this owner from scope.
+                if (
+                    failure.code in ("observation_incomplete", "ambiguous_target", "element_not_found", "stale_target")
+                    and failure.effect == "none" and failure.scope_cleanup != "unknown"
+                ):
+                    raise LookupFactsUnavailable() from None
+                raise
+            if target is None:
+                raise LookupFactsUnavailable() from None
         snapshot = self.snapshots.get(target.node)
         if snapshot is None or snapshot["binding"] != target:
             raise LookupFactsUnavailable()
@@ -281,7 +305,7 @@ def invalidate_lookup_result(controller, instance, owners, path, continuation=No
                 capture.invalidated.clear()
 
 
-async def resolve_observed(controller, instance, owners, path, remaining, continuation=None):
+async def resolve_observed(controller, instance, owners, path, remaining, continuation=None, *, expand=None):
     """Resolve every original scope or fall back as a whole to the live query.
 
     Old ambiguity/incompleteness is not a current failure. Only a fully
@@ -302,10 +326,12 @@ async def resolve_observed(controller, instance, owners, path, remaining, contin
         if source is None or source.target != target:
             return None
         try:
-            snapshot = await source.resolve(path, remaining)
+            snapshot = await source.resolve(path, remaining, expand)
         except LookupFactsUnavailable:
             return None
         except ComputerUseError as error:
+            if error.scope_cleanup == "unknown" or error.effect != "none":
+                raise
             if error.code == "element_not_found":
                 continue
             if error.code in ("observation_incomplete", "ambiguous_target"):

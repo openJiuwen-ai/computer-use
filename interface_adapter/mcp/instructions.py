@@ -141,6 +141,7 @@ class Computer:
     def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
 class Frame:
+    # captured_at is the original sample time. confirmed_at is the latest observation of those pixels.
     @property
     def metadata(self) -> ImageMetadata: ...
     frame_id: str
@@ -379,6 +380,7 @@ class Observation:
     text: str
     screenshot: bytearray | None
     source_screenshot: bytearray | None  # Original for comparison. Pick points on the delivered screenshot.
+    # Read the delivered screenshot's source, timing and coordinate mapping without taking another screenshot.
     @property
     def screenshot_metadata(self) -> ImageMetadata | None: ...
     visual: VisualIndex | None

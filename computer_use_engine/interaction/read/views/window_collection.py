@@ -28,10 +28,12 @@ from computer_use.native.preview import follow_window_preview
 from computer_use.native.queries import (
     OptionalObservationBudgetExceeded,
     optional_observation_budget,
+    reading_foreground_tree,
     remaining_observation_budget_ms,
     write_result_observation,
 )
 from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.observed_lookup import scope_key
 from computer_use.session.operations import OperationDeadlineExceeded
 
 from .capture_companions import (
@@ -40,6 +42,7 @@ from .capture_companions import (
     CapturedSharingControl,
     captured_family_parent,
     optional_classification_exhausted,
+    sharing_control_context,
     unclassified_visual_child,
 )
 from .close_transition import wait_for_close_transition
@@ -147,10 +150,14 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
             if parent is None or item.get("node") is None or item.get("accessibility") is not True:
                 return directory, permitted, None
             remaining_observation_budget_ms()
-            probe = await reader.member(
-                ui, item, "tree", max_nodes=8, max_depth=2,
-                fields=None if request.full else list(SHARING_CONTROL_FIELDS),
-            )
+            # A delivered companion needs name evidence as well as the actions
+            # and absence evidence that distinguish a system indicator.
+            fields = None if request.full else list(SHARING_CONTROL_FIELDS)
+            if reading_foreground_tree.get():
+                fields = list(SHARING_CONTROL_FIELDS)
+                if request.view == "both":
+                    fields.append("AXIdentifier")
+            probe = await reader.member(ui, item, "tree", max_nodes=8, max_depth=2, fields=fields)
     except (ComputerUseError, TimeoutError) as error:
         raise_unrecoverable_observation_error(controller, session, generation, error)
         if isinstance(error, OptionalObservationBudgetExceeded) or (
@@ -167,9 +174,44 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
             plan.fold_capture_status(identity, item, directory)
             return directory, permitted, probe
     same_source = probe.identity == identity and probe.target.session == session and probe.target.node == item["node"]
+    if same_source and reading_foreground_tree.get():
+        # A new sharing window can precede its button without a second AX
+        # notification. Keep the child's pixels now and probe again next read.
+        tree_cache.discard(probe.target.instance, session=session, surface=probe.target.surface)
     if same_source and any(optional_classification_exhausted(gap.code, gap.detail) for gap in probe.gaps):
         return directory, permitted, defer_image(probe)
     return directory, permitted, None
+
+
+def previous_indicators(instance, request, directory, permitted):
+    """Prioritize feedback on the target over a previously delivered sharing button.
+
+    Keep the sibling in the catalogue. No old facts are returned as current,
+    and an explicit read still probes it before omitting any requested pixels.
+    """
+    related = request.related
+    if not reading_foreground_tree.get() or request.explicit_read or request.view != "tree":
+        return {}
+    if related is None or related.menu_origin is not None or directory.get("platform") != "macos":
+        return {}
+    if directory.get("focusedWindow") != related.original.root_window:
+        return {}
+    prior = getattr(instance, "lookup_observations", {})
+    hints = {}
+    for item in permitted.values():
+        if item["kind"] != "dialog" or item["modal"] is not False or item["parentState"] != "known":
+            continue
+        if item["parent"] != related.original.root_window or item["surface"] == related.original.surface:
+            continue
+        if not item.get("node") or item.get("accessibility") is not True:
+            continue
+        identity = WindowIdentity.of(item)
+        observed = prior.get(scope_key(member_target(instance, item)))
+        if identity not in related.known_windows or observed is None or observed.facts is None:
+            continue
+        if observed.facts.capture.sharing_control_signature(item["node"]) is not None:
+            hints[identity] = sharing_control_context(item, directory, related.original.root_window)
+    return hints
 
 
 async def collect_window_batch(reader, ui, request, directory, first, source, *, started):
@@ -187,6 +229,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     plan = CollectionPlan(
         anchor, view, related, strict_window=getattr(ui, "_strict_window", False),
         explicit_window=request.explicit_window, explicit_read=request.explicit_read,
+        previous_indicators=previous_indicators(instance, request, directory, permitted),
     )
     plan.update(directory, permitted)
     principal, principal_error = plan.principal, plan.selection_error

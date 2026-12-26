@@ -1,0 +1,849 @@
+{
+  "base": "729b3099 + local modifications",
+  "driver": "d1fde344845d9dcf30f1d86de9aca6df195059aa1ad5638b4c3f4c39cf73264b",
+  "read_engine": "c0b2b00c6c85b04c37dab8ad8d6c92409ed44c1c4874818b8d2e39ca4e9824a9",
+  "timing": "ms, nearest rank, warm, public SDK including text rendering",
+  "cases": {
+    "Chrome-auto": {
+      "app": "Google Chrome",
+      "mode": "static",
+      "buttons": 24,
+      "observe": true,
+      "complete": true,
+      "render": true,
+      "immediate_matches": 100,
+      "observations": {
+        "available": 100
+      },
+      "first_read_ms": 110.124,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 34.612,
+          "p95": 43.39,
+          "p100": 48.891,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.374,
+          "p95": 0.407,
+          "p100": 0.528,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 79.469,
+          "p95": 93.211,
+          "p100": 95.923,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 79.863,
+          "p95": 93.588,
+          "p100": 96.35,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 79.475,
+          "p95": 93.221,
+          "p100": 95.933,
+          "ge100": 0
+        }
+      }
+    },
+    "Chrome-delta": {
+      "app": "Google Chrome",
+      "mode": "static",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "delta": true,
+      "first_read_ms": 119.038,
+      "n": 40,
+      "ms": {
+        "lookup": {
+          "p50": 0.388,
+          "p95": 0.457,
+          "p100": 0.724,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.795,
+          "p95": 39.25,
+          "p100": 54.412,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 35.223,
+          "p95": 39.626,
+          "p100": 54.869,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.806,
+          "p95": 39.264,
+          "p100": 54.421,
+          "ge100": 0
+        },
+        "read": {
+          "p50": 42.199,
+          "p95": 52.586,
+          "p100": 57.299,
+          "ge100": 0
+        }
+      }
+    },
+    "Chrome-heavy": {
+      "app": "Google Chrome",
+      "mode": "scroll",
+      "buttons": 3000,
+      "observe": true,
+      "complete": true,
+      "render": true,
+      "delta": false,
+      "immediate_matches": 50,
+      "observations": {
+        "available": 50
+      },
+      "first_read_ms": 189.433,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 52.592,
+          "p95": 63.579,
+          "p100": 66.941,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.422,
+          "p95": 0.468,
+          "p100": 0.471,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 97.003,
+          "p95": 104.711,
+          "p100": 114.446,
+          "ge100": 15
+        },
+        "lookup_and_click": {
+          "p50": 97.424,
+          "p95": 105.131,
+          "p100": 114.897,
+          "ge100": 16
+        },
+        "receipt": {
+          "p50": 97.01,
+          "p95": 104.719,
+          "p100": 114.455,
+          "ge100": 15
+        }
+      }
+    },
+    "Chrome-move": {
+      "app": "Google Chrome",
+      "mode": "move",
+      "buttons": 3000,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 188.613,
+      "n": 30,
+      "ms": {
+        "read": {
+          "p50": 58.411,
+          "p95": 68.483,
+          "p100": 73.073,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.451,
+          "p95": 0.477,
+          "p100": 0.608,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.947,
+          "p95": 42.72,
+          "p100": 55.678,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 35.399,
+          "p95": 43.171,
+          "p100": 56.144,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.958,
+          "p95": 42.732,
+          "p100": 55.687,
+          "ge100": 0
+        }
+      }
+    },
+    "Chrome-normal": {
+      "app": "Google Chrome",
+      "mode": "static",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 118.649,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 43.457,
+          "p95": 52.123,
+          "p100": 76.709,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.384,
+          "p95": 0.429,
+          "p100": 0.867,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.666,
+          "p95": 38.797,
+          "p100": 53.343,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 35.054,
+          "p95": 39.177,
+          "p100": 53.8,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.679,
+          "p95": 38.813,
+          "p100": 53.355,
+          "ge100": 0
+        }
+      }
+    },
+    "Chrome-overlay": {
+      "app": "Google Chrome",
+      "mode": "overlay",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 110.065,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 43.61,
+          "p95": 52.149,
+          "p100": 65.864,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.389,
+          "p95": 0.447,
+          "p100": 0.458,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 33.727,
+          "p95": 38.307,
+          "p100": 53.572,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 34.118,
+          "p95": 38.698,
+          "p100": 53.989,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 33.74,
+          "p95": 38.322,
+          "p100": 53.582,
+          "ge100": 0
+        }
+      }
+    },
+    "Chrome-scroll": {
+      "app": "Google Chrome",
+      "mode": "scroll",
+      "buttons": 3000,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 195.107,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 57.187,
+          "p95": 63.763,
+          "p100": 67.46,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.445,
+          "p95": 0.493,
+          "p100": 0.525,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.891,
+          "p95": 41.831,
+          "p100": 55.109,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 35.368,
+          "p95": 42.244,
+          "p100": 55.563,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.901,
+          "p95": 41.841,
+          "p100": 55.119,
+          "ge100": 0
+        }
+      }
+    },
+    "Code": {
+      "app": "Code",
+      "mode": "static",
+      "buttons": null,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 194.064,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 81.111,
+          "p95": 95.767,
+          "p100": 121.514,
+          "ge100": 2
+        }
+      }
+    },
+    "Finder": {
+      "app": "Finder",
+      "mode": "static",
+      "buttons": null,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 306.615,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 79.455,
+          "p95": 87.288,
+          "p100": 95.355,
+          "ge100": 0
+        }
+      }
+    },
+    "Preview": {
+      "app": "Preview",
+      "mode": "static",
+      "buttons": null,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 206.964,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 32.614,
+          "p95": 36.126,
+          "p100": 40.759,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-auto": {
+      "app": "Safari",
+      "mode": "static",
+      "buttons": 24,
+      "observe": true,
+      "complete": true,
+      "render": true,
+      "immediate_matches": 100,
+      "observations": {
+        "available": 100
+      },
+      "first_read_ms": 118.862,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 31.257,
+          "p95": 40.902,
+          "p100": 54.48,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.35,
+          "p95": 0.382,
+          "p100": 0.433,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 76.345,
+          "p95": 89.594,
+          "p100": 99.485,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 76.695,
+          "p95": 89.96,
+          "p100": 99.822,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 76.353,
+          "p95": 89.601,
+          "p100": 99.492,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-delta": {
+      "app": "Safari",
+      "mode": "static",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "delta": true,
+      "first_read_ms": 118.446,
+      "n": 40,
+      "ms": {
+        "lookup": {
+          "p50": 0.376,
+          "p95": 0.427,
+          "p100": 0.452,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.168,
+          "p95": 39.854,
+          "p100": 50.727,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 34.568,
+          "p95": 40.306,
+          "p100": 51.173,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.183,
+          "p95": 39.867,
+          "p100": 50.738,
+          "ge100": 0
+        },
+        "read": {
+          "p50": 42.214,
+          "p95": 49.721,
+          "p100": 55.207,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-heavy": {
+      "app": "Safari",
+      "mode": "scroll",
+      "buttons": 3000,
+      "observe": true,
+      "complete": true,
+      "render": true,
+      "delta": false,
+      "immediate_matches": 50,
+      "observations": {
+        "available": 50
+      },
+      "first_read_ms": 300.718,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 71.152,
+          "p95": 78.063,
+          "p100": 111.673,
+          "ge100": 1
+        },
+        "lookup": {
+          "p50": 0.588,
+          "p95": 0.657,
+          "p100": 0.945,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 255.09,
+          "p95": 266.543,
+          "p100": 279.294,
+          "ge100": 50
+        },
+        "lookup_and_click": {
+          "p50": 255.679,
+          "p95": 266.958,
+          "p100": 279.999,
+          "ge100": 50
+        },
+        "receipt": {
+          "p50": 255.1,
+          "p95": 266.553,
+          "p100": 279.306,
+          "ge100": 50
+        }
+      }
+    },
+    "Safari-move": {
+      "app": "Safari",
+      "mode": "move",
+      "buttons": 3000,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 324.626,
+      "n": 30,
+      "ms": {
+        "read": {
+          "p50": 212.771,
+          "p95": 223.083,
+          "p100": 231.423,
+          "ge100": 29
+        },
+        "lookup": {
+          "p50": 0.567,
+          "p95": 0.637,
+          "p100": 0.648,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 36.02,
+          "p95": 40.971,
+          "p100": 52.86,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 36.556,
+          "p95": 41.521,
+          "p100": 53.478,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 36.031,
+          "p95": 40.983,
+          "p100": 52.872,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-normal": {
+      "app": "Safari",
+      "mode": "static",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 119.092,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 41.038,
+          "p95": 50.817,
+          "p100": 54.308,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.376,
+          "p95": 0.42,
+          "p100": 0.462,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.241,
+          "p95": 38.454,
+          "p100": 50.734,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 34.601,
+          "p95": 38.825,
+          "p100": 51.126,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.254,
+          "p95": 38.466,
+          "p100": 50.743,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-overlay": {
+      "app": "Safari",
+      "mode": "overlay",
+      "buttons": 24,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 136.171,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 42.023,
+          "p95": 49.025,
+          "p100": 51.96,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.385,
+          "p95": 0.432,
+          "p100": 0.433,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.364,
+          "p95": 39.006,
+          "p100": 51.762,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 34.734,
+          "p95": 39.415,
+          "p100": 52.14,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 34.375,
+          "p95": 39.022,
+          "p100": 51.773,
+          "ge100": 0
+        }
+      }
+    },
+    "Safari-scroll": {
+      "app": "Safari",
+      "mode": "scroll",
+      "buttons": 3000,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 325.937,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 215.194,
+          "p95": 225.388,
+          "p100": 228.087,
+          "ge100": 49
+        },
+        "lookup": {
+          "p50": 0.588,
+          "p95": 0.64,
+          "p100": 0.651,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 36.008,
+          "p95": 41.475,
+          "p100": 61.368,
+          "ge100": 0
+        },
+        "lookup_and_click": {
+          "p50": 36.569,
+          "p95": 42.079,
+          "p100": 61.992,
+          "ge100": 0
+        },
+        "receipt": {
+          "p50": 36.018,
+          "p95": 41.486,
+          "p100": 61.379,
+          "ge100": 0
+        }
+      }
+    },
+    "TextEdit": {
+      "app": "TextEdit",
+      "mode": "static",
+      "buttons": null,
+      "observe": false,
+      "complete": true,
+      "render": true,
+      "first_read_ms": 205.469,
+      "n": 100,
+      "ms": {
+        "read": {
+          "p50": 17.596,
+          "p95": 24.751,
+          "p100": 29.147,
+          "ge100": 0
+        }
+      }
+    },
+    "selection": {
+      "complete": true,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 84.394,
+          "p95": 92.433,
+          "p100": 97.195,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 35.629,
+          "p95": 42.399,
+          "p100": 50.598,
+          "ge100": 0
+        },
+        "lookup": {
+          "p50": 0.215,
+          "p95": 0.261,
+          "p100": 0.416,
+          "ge100": 0
+        }
+      }
+    },
+    "textwrite": {
+      "complete": true,
+      "n": 50,
+      "ms": {
+        "read": {
+          "p50": 23.574,
+          "p95": 26.858,
+          "p100": 29.218,
+          "ge100": 0
+        },
+        "click": {
+          "p50": 34.538,
+          "p95": 39.329,
+          "p100": 48.142,
+          "ge100": 0
+        },
+        "key": {
+          "p50": 51.034,
+          "p95": 52.756,
+          "p100": 52.903,
+          "ge100": 0
+        },
+        "write": {
+          "p50": 76.902,
+          "p95": 78.701,
+          "p100": 79.244,
+          "ge100": 0
+        }
+      }
+    }
+  },
+  "native_fixture": {
+    "clicks": {
+      "read": {
+        "n": 100,
+        "p50": 16.417,
+        "p95": 18.433,
+        "max": 19.107,
+        "ge100": 0
+      },
+      "sdk": {
+        "n": 100,
+        "p50": 30.71,
+        "p95": 31.802,
+        "max": 46.222,
+        "ge100": 0
+      },
+      "ack": {
+        "n": 100,
+        "p50": 33.082,
+        "p95": 34.451,
+        "max": 47.217,
+        "ge100": 0
+      },
+      "cycle": {
+        "n": 100,
+        "p50": 49.983,
+        "p95": 51.576,
+        "max": 59.713,
+        "ge100": 0
+      }
+    },
+    "keys": {
+      "read": {
+        "n": 50,
+        "p50": 16.695,
+        "p95": 18.281,
+        "max": 18.761,
+        "ge100": 0
+      },
+      "sdk": {
+        "n": 50,
+        "p50": 49.949,
+        "p95": 51.848,
+        "max": 53.356,
+        "ge100": 0
+      },
+      "ack": {
+        "n": 50,
+        "p50": 50.713,
+        "p95": 52.434,
+        "max": 53.964,
+        "ge100": 0
+      },
+      "cycle": {
+        "n": 50,
+        "p50": 67.064,
+        "p95": 69.7,
+        "max": 71.029,
+        "ge100": 0
+      }
+    }
+  },
+  "text_pages": {
+    "matched": true,
+    "utf16_units": 23773,
+    "n": 6,
+    "ms": {
+      "p50": 0.121,
+      "p95": 11.008,
+      "p100": 11.008,
+      "ge100": 0
+    }
+  },
+  "field_comparison": {
+    "Finder": {
+      "reference": 57,
+      "fast": 56,
+      "missing": 1,
+      "extra": 0,
+      "normalMs": 214.1,
+      "fastMs": 80.9
+    },
+    "TextEdit": {
+      "reference": 6,
+      "fast": 6,
+      "missing": 0,
+      "extra": 0,
+      "normalMs": 29.8,
+      "fastMs": 22.9
+    },
+    "Preview": {
+      "reference": 57,
+      "fast": 57,
+      "missing": 0,
+      "extra": 0,
+      "normalMs": 62.9,
+      "fastMs": 33.5
+    },
+    "Code": {
+      "reference": 158,
+      "fast": 158,
+      "missing": 0,
+      "extra": 0,
+      "normalMs": 315.9,
+      "fastMs": 69.9
+    }
+  }
+}

@@ -1,5 +1,38 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import CoreGraphics
+
+/// An owned drag outlives a write operation. Its initial tracking packet can repeat the down point.
+struct AgentPointerHold {
+    private(set) var owner: UInt64?
+    private var start = CGPoint.zero
+    private var downAt = 0.0
+    private var moved = false
+
+    mutating func begin(_ generation: UInt64, at point: CGPoint, now: Double) {
+        owner = generation
+        start = point
+        downAt = now
+        moved = false
+    }
+
+    mutating func move(_ generation: UInt64, to point: CGPoint) {
+        if owner == generation && point != start { moved = true }
+    }
+
+    mutating func end(_ generation: UInt64) -> Bool {
+        guard owner == generation else { return false }
+        owner = nil
+        return true
+    }
+
+    func state(at now: Double) -> AgentPointerAppearance.State? {
+        guard owner != nil else { return nil }
+        if moved { return .dragging }
+        return now - downAt >= AgentPointerAssets.feedbackHold ? .holding : .pressed
+    }
+}
+
 /// Display time only. No input timing, application state or desktop policy.
 struct AgentPointerVisualState {
     private(set) var active = false
