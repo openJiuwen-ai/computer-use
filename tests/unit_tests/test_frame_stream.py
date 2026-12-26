@@ -1012,6 +1012,8 @@ def test_action_starts_the_window_stream_before_input(monkeypatch):
     )
     request = SimpleNamespace(target=target, snapshot=None)
     try:
+        asyncio.run(ensure_action_frames(controller, SimpleNamespace(target=target, observe=False)))
+        assert calls == []
         asyncio.run(ensure_action_frames(controller, request))
         starts = [params for method, params in calls if method == "frameStream" and params.get("action") == "start"]
         assert len(starts) == 1

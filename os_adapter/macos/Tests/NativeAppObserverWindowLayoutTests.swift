@@ -7,6 +7,37 @@ import XCTest
 
 @MainActor
 final class NativeAppObserverWindowLayoutTests: XCTestCase {
+    func testEventSourceMustBeUniqueSinceWaitToken() async throws {
+        let owner = NSRunningApplication.current
+        let process = NativeProcessIdentity(pid: owner.processIdentifier, parent: 1,
+                                            seconds: 1, microseconds: 0, executable: "/fixture")
+        var services = NativeAppObserver.Services()
+        services.process = { _ in process }
+        services.register = { _, _ in .init(observer: nil, notifications: ["AXValueChanged", "AXFocusedUIElementChanged"], stop: {}) }
+        let observer = NativeAppObserver(services: services, watchTermination: false)
+        defer { observer.stop() }
+        let field = AXUIElementCreateApplication(102)
+        observer.resolveSource = { element, _ in CFEqual(element, field) ? "first" : "second" }
+        let stamp = try XCTUnwrap(observer.status(
+            owner: owner, application: "app", session: "test", expected: process).stamp)
+        observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation, name: "AXValueChanged", element: field)
+        let first = try await observer.wait(owner: owner, application: "app", session: "test",
+                                            after: stamp.token, timeoutMs: 10)
+        XCTAssertEqual(first.sourceNode, "first")
+        observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation, name: "AXValueChanged",
+                             element: AXUIElementCreateApplication(103))
+        let mixed = try await observer.wait(owner: owner, application: "app", session: "test",
+                                            after: stamp.token, timeoutMs: 10)
+        XCTAssertNil(mixed.sourceNode)
+        XCTAssertEqual(mixed.valueSourceNodes, ["first", "second"])
+        observer.recordEvent(pid: process.pid, incarnation: stamp.incarnation,
+                             name: "AXFocusedUIElementChanged", element: field)
+        let next = try await observer.wait(owner: owner, application: "app", session: "test",
+                                           after: XCTUnwrap(first.stamp).token, timeoutMs: 10)
+        XCTAssertEqual(next.focusSourceNode, "first")
+        XCTAssertEqual(next.valueSourceNodes, ["second"])
+    }
+
     func testArmedValueObservationOnlyTracksTheExactPendingField() throws {
         let owner = NSRunningApplication.current
         let process = NativeProcessIdentity(pid: owner.processIdentifier, parent: 1,

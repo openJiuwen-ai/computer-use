@@ -37,7 +37,11 @@ def test_atspi_event_scope_timeout_and_replacement():
     assert events.wait(scope, ctx, lambda: None)["reason"] == "timeout"
     events.record(1, "object:text-changed:insert")
     events.record(1, "object:text-changed:delete")
+    local = events.wait(scope, ctx, lambda: None)
+    assert local["sourceNode"] == "node"
+    assert local["nextToken"] == events.observe("surface")
     reply = events.wait(scope, ctx, lambda: events.record(1, "object:children-changed:add"))
+    assert "sourceNode" not in reply
     assert reply["reason"] == "event"
     assert reply["events"] == ["text", "structure"]
     events.observe("other")

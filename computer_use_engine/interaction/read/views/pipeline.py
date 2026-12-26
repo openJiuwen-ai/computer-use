@@ -15,6 +15,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.global_input import foreground_enabled
 from computer_use.interaction.query.instances.scope import refresh, resolve, sample_directory
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
+from computer_use.interaction.read.acquisition.change_events import remember_application
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
 from computer_use.interaction.read.app_read.startup_tree import (
@@ -29,6 +30,8 @@ from computer_use.native.queries import write_result_observation
 from computer_use.native.query.directory import complete_surface_directory
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.pipeline.core import Control
+from computer_use.session.events import sdk_delivers_observation
+from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget
 
 from .application_view import application_content, read_unselected
@@ -113,7 +116,14 @@ class InterfaceReadPipeline:
         foreground_read = explicit_read and foreground_enabled(controller)
         changes = getattr(related, "changes", None)
         response = getattr(changes, "response", None)
+        allow_replay = sdk_delivers_observation() and not foreground_read and not explicit_window
         try:
+            if allow_replay and not tree_cache.forced_generation():
+                replayed = await delivery_gate.replay(
+                    controller, instance, view, full=full, menu_path=menu_path, related=related,
+                )
+                if replayed is not None:
+                    return replayed
             sampled = None
             if response is not None and response.collecting_early():
                 sampled = await self._early_directory(ui, view, related)
@@ -251,16 +261,32 @@ class InterfaceReadPipeline:
                 observation = await self._settle_launched_view(
                     ui, request, directory, first, source, view, menu_path, presentation_control, observation,
                 )
-                # Decide what the caller's text delivery prints; the observation keeps its identity.
-                return delivery_gate.note(controller, instance, view, observation, full=full)
+                return self._deliver_text(instance, request, observation)
         finally:
             tree_cache.release(release)
+
+    def _deliver_text(self, instance, request, observation):
+        # A launch retry or window transition can replace the initial directory.
+        # Use the generation of the actual publication, including for internal waits.
+        data = observation_data(observation) or {}
+        generation = (data.get("directory") or {}).get("appChange")
+        # The wait cursor tracks acquisition even when no SDK text is delivered.
+        remember_application(generation)
+        # MCP selects, compacts and acknowledges its own text. Rendering the raw
+        # tree here would duplicate that work and advance an unseen baseline.
+        if not sdk_delivers_observation() or request.explicit_window or data.get("partial"):
+            return observation
+        return delivery_gate.note(
+            self.controller, instance, request.view, observation, full=request.full, generation=generation,
+        )
 
     async def _settle_launched_view(
         self, ui, request, directory, first, source, view, menu_path, control, observation,
     ):
         """Re-read a just-launched window while its document text is still a startup placeholder."""
         launch = source.launch_receipt(first)
+        if launch is None:
+            return observation
         text = getattr(observation, "text", "") or ""
         if not launched_view_needs_settle(launch, view, menu_path, text):
             return observation
