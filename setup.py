@@ -83,6 +83,7 @@ PACKAGE_ROOTS = {
     "computer_use_agent": "computer_use_agent",
     "computer_use_browser": "browser_adapter",
     "computer_use_mcp": "interface_adapter/mcp",
+    "computer_use_realtime": "interface_adapter/realtime_interface",
     "computer_use_native_tools": "scripts",
 }
 
