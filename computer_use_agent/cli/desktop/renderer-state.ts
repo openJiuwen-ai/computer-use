@@ -37,6 +37,13 @@ interface Round {
   tokens?: number;
   calls: Map<string, ToolCall>;
 }
+interface Timing {
+  round: number;
+  call?: ToolCall;
+  start: number;
+  end?: number;
+  interrupted?: boolean;
+}
 
 const bridge = window.panel;
 const dev = bridge.dev;
@@ -83,6 +90,8 @@ const eventNames = new Map(
     resumed: "继续任务",
     ready: "连接就绪",
     thinking: "思考中",
+    model_start: "模型请求开始",
+    tool_start: "工具计时开始",
     executing: "工具开始",
     tool_finished: "工具返回",
     checking: "核对中",
@@ -118,6 +127,8 @@ const outcomes = new Map(
 class PanelTask {
   readonly start = performance.now();
   readonly rounds: Round[] = [];
+  readonly timings: Timing[] = [];
+  lastTimingAt = 0;
   readonly events: { at: number; name: string; detail: string }[] = [];
   end?: number;
   dismissed = false;
@@ -163,16 +174,37 @@ class PanelTask {
     return this.rounds.find((round) => round.number === ui.round) ?? this.rounds.at(-1);
   }
 
+  private timing(message: PanelEvent, round: number, call?: ToolCall) {
+    const { atMs, kind } = message;
+    if (typeof atMs !== "number" || !Number.isFinite(atMs) || atMs < 0) return;
+    const open = this.timings.find(
+      (step) => step.round === round && step.call === call && step.end === undefined && !step.interrupted,
+    );
+    if (kind === "model_start" || kind === "tool_start") {
+      if (open) open.interrupted = true;
+      this.timings.push({ round, call, start: atMs });
+    } else if (open && atMs >= open.start) open.end = atMs;
+    else return;
+    this.lastTimingAt = performance.now();
+  }
+
   private trace(message: PanelEvent) {
     const number = message.round;
     if (typeof number !== "number") return;
     let round = this.rounds.find((item) => item.number === number);
+    if (message.kind === "model_start") return this.timing(message, number);
+    if (message.kind === "tool_start") {
+      const call = round?.calls.get(asText(message.callId));
+      if (call) this.timing(message, number, call);
+      return;
+    }
     if (!round) {
       round = { number, at: this.elapsed, output: "", summary: "", calls: new Map() };
       this.rounds.push(round);
     }
     const text = asText(message.text);
     if (message.kind === "output") {
+      this.timing(message, number);
       round.output += text;
       if (typeof message.tokens === "number") round.tokens = message.tokens;
       this.tokens = this.rounds.some((item) => item.tokens === undefined)
@@ -188,6 +220,7 @@ class PanelTask {
         if (call.args === undefined) this.invoked++;
         call.args = text;
       } else {
+        this.timing(message, number, call);
         call.result = text;
         call.state = message.kind === "error" ? "异常" : message.kind === "cancelled" ? "已取消" : "已返回";
       }
@@ -251,6 +284,9 @@ class PanelTask {
       (type === "status" && message.busy === false)
     ) {
       this.end ??= performance.now();
+      for (const step of this.timings) {
+        if (step.end === undefined) step.interrupted = true;
+      }
       this.outcome = type === "cancelled" || type === "error" ? type : asText(message.outcome);
       if (!dev) {
         // Keep this id for late acknowledgements and follow-ups, but return to the compact input on success.

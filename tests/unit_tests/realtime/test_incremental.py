@@ -42,6 +42,7 @@ def test_interleaved_ack_preserves_response(monkeypatch):
 def test_early_action_and_targeted_revision_during_tool(monkeypatch):
     async def run():
         peer, stream, emit, events = stream_fixture(monkeypatch)
+        stream.dev = True
         actions = []
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -77,6 +78,12 @@ def test_early_action_and_targeted_revision_during_tool(monkeypatch):
             release.set()
             await wait_output(peer, "cylinders")
             assert actions == ["launch", "cylinders"]
+            trace = [e for e in events if e["type"] == "trace"]
+            assert [e["callId"] for e in trace if e["kind"] == "tool_start"] == ["launch", "cylinders"]
+            start, end = [e for e in trace if e["callId"] == "launch" and e["kind"] in ("tool_start", "result")]
+            review = next(e for e in trace if e["kind"] == "model_start" and e["round"] == 2)
+            assert start["round"] == end["round"] == 1
+            assert start["atMs"] < review["atMs"] < end["atMs"]
             assert peer.outputs()["launch"]["intent_updates"] == [{"decision": "REVISE", "change": "改成德国"}]
             assert peer.outputs()["origin"]["dispatched"] is False
             while stream.busy:

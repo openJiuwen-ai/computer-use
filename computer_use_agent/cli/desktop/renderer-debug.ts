@@ -42,6 +42,91 @@ function eventView(task?: PanelTask) {
   );
   return `<div class="timeline">${rows.join("")}</div>`;
 }
+function stepLabel(call?: ToolCall) {
+  if (!call) return "模型请求";
+  try {
+    const title = asText(JSON.parse(call.args || "{}")?.title).trim();
+    if (title) return title;
+  } catch {
+    // Raw arguments can be incomplete or non-JSON.
+  }
+  return call.name || "工具调用";
+}
+function durationLabel(ms: number) {
+  if (ms === 0) return "0ms";
+  if (ms < 1) return "<1ms";
+  return ms < 1000 ? Math.round(ms) + "ms" : (ms / 1000).toFixed(2) + "s";
+}
+function timingShares(steps: Timing[], nowMs: number) {
+  let model = 0;
+  let tool = 0;
+  for (const step of steps) {
+    if (step.interrupted) continue;
+    const elapsed = (step.end ?? nowMs) - step.start;
+    if (step.call) tool += elapsed;
+    else model += elapsed;
+  }
+  // Split cumulative call time, including both calls when they overlap.
+  if (!model && !tool) return { model: "—", tool: "—", modelTime: "—", toolTime: "—" };
+  const tenths = Math.round((1000 * model) / (model + tool));
+  return {
+    model: tenths / 10 + "%",
+    tool: (1000 - tenths) / 10 + "%",
+    modelTime: durationLabel(model),
+    toolTime: durationLabel(tool),
+  };
+}
+function timingDetails(step: Timing) {
+  const label = stepLabel(step.call);
+  const elapsed = step.end === undefined ? undefined : step.end - step.start;
+  const value = elapsed === undefined ? (step.interrupted ? "未完成" : "进行中") : durationLabel(elapsed);
+  const bounds = [step.start, step.end].map((ms) => (ms === undefined ? "…" : (ms / 1000).toFixed(3) + "s"));
+  const detail = step.call ? ` · ${step.call.name} #${step.call.id}` : "";
+  const title = `第 ${step.round} 轮 · ${label}${detail} · ${bounds.join(" – ")} · ${value}`;
+  return { label, elapsed, value, title };
+}
+function timingView(task?: PanelTask) {
+  if (!task?.timings.length) return note("暂无模型或工具计时记录");
+  const steps = task.timings;
+  let longest: Timing | undefined;
+  let longestMs = -1;
+  let axis = 0;
+  for (const step of steps) {
+    axis = Math.max(axis, step.end ?? step.start);
+    if (step.end !== undefined && step.end - step.start > longestMs) {
+      longestMs = step.end - step.start;
+      longest = step;
+    }
+  }
+  const shares = timingShares(steps, axis);
+  axis = Math.max(1, axis);
+  const summary = longest
+    ? button(
+        "round-" + longest.round,
+        `<span>最长</span><span class="ellipsis">第 ${longest.round} 轮 · ${escapeText(stepLabel(longest.call))}</span>${gap}
+         <strong class="mono">${escapeText(durationLabel(longestMs))}</strong>${symbolPath("right", 12)}`,
+        `查看第 ${longest.round} 轮轨迹`,
+        "slowest",
+      )
+    : "";
+  const rows = steps.map((step) => {
+    const { label, elapsed, value, title } = timingDetails(step);
+    const bar = `<svg aria-hidden="true" viewBox="0 0 ${axis} 10" preserveAspectRatio="none">
+      <rect x="${step.start}" y="1" width="${elapsed ?? 0}" height="8" vector-effect="non-scaling-stroke"/></svg>`;
+    const body = `<span class="mono muted">${step.round}</span><span class="ellipsis">${escapeText(label)}</span>
+      ${bar}<span class="mono">${escapeText(value)}</span>`;
+    const style = `timingRow${step.call ? " tool" : ""}${step === longest ? " hot" : ""}`;
+    if (!step.call && elapsed === undefined) return `<div class="${style}" title="${escapeText(title)}">${body}</div>`;
+    return button("round-" + step.round, body, title + " · 查看轨迹", style);
+  });
+  return `${summary}<div class="timingRow scale"><span>轮</span><span>步骤</span>
+    <span class="mono" title="从后端开始记录到最近一次计时">0s<span data-axis="${axis}">${durationLabel(axis)}</span></span><span>耗时</span></div>
+    <div class="timings">${rows.join("")}</div>
+    <div class="timingLegend" title="按模型和工具的累计调用耗时计算，重叠时分别计入，空档不计">
+      <span>模型 <b data-model-share>${shares.model}</b> · <b data-model-time>${escapeText(shares.modelTime)}</b></span>
+      <span>工具 <b data-tool-share>${shares.tool}</b> · <b data-tool-time>${escapeText(shares.toolTime)}</b></span>
+    </div>`;
+}
 function sessionView(task?: PanelTask) {
   return (
     pair("模型", settings.current.model || "—", "mono") +
@@ -52,7 +137,7 @@ function sessionView(task?: PanelTask) {
   );
 }
 function debugView() {
-  const labels = ["逐轮原文", "事件", bridge.voice ? "音视频" : "画面", "会话"];
+  const labels = ["轨迹", "事件", bridge.voice ? "音视频" : "画面", "会话", "耗时"];
   const tabs = labels.map((name, j) => button("tab-" + j, name, name, ui.tab === j ? "active" : "")).join("");
   const task = visibleTask();
   let content = "";
@@ -71,10 +156,13 @@ function debugView() {
     case 3:
       content = sessionView(task);
       break;
+    case 4:
+      content = timingView(task);
+      break;
   }
   const metric = (name: string, value: string, unit = "") =>
     `<span>${name} <strong class="mono">${value}</strong> ${unit}</span>`;
-  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? "复制本轮原文" : "复制当前调试信息")}</div>
+  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? "复制本轮轨迹" : "复制当前调试信息")}</div>
     <div id="details">${content}<div class="metrics">${metric("工具", valueOfMetric(task?.count), "次")}${divider}
       ${metric("纠偏", valueOfMetric(task?.corrections), "次")}${divider}${metric("Token", valueOfMetric(task?.tokens))}${divider}
       ${metric("耗时", "<span data-duration>—</span>")}</div></div></aside>`;
