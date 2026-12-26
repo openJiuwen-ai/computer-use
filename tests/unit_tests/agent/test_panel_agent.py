@@ -39,6 +39,27 @@ def test_panel_runs_standard_harness_and_preserves_conversation(model_server, tm
     assert "四十一" in str(server.requests[-1]["messages"])
 
 
+def test_developer_rail_observes_real_calls_without_an_extra_request(model_server, tmp_path):
+    from computer_use_agent.cli.panel_trace import ordinary_trace
+
+    server = model_server([tool_call("print(42)"), answer("四十二")])
+    frames = []
+    trace, rail = ordinary_trace(frames.append)
+
+    async def run():
+        async with create_agent(server.model(), config=AgentConfig(workspace=str(tmp_path)), rails=[rail]) as agent:
+            panel = live.Session(agent, Mock(), trace=trace)
+            panel.submit("计算")
+            await panel.worker
+
+    asyncio.run(run())
+    assert len(server.requests) == 2
+    assert [(f["kind"], f["round"]) for f in frames] == [("output", 1), ("call", 1), ("result", 1), ("output", 2)]
+    assert frames[1]["callId"] == frames[2]["callId"]
+    assert "print(42)" in frames[1]["text"] and "42" in frames[2]["text"]
+    assert frames[-1]["text"] == "四十二"
+
+
 def test_interruption_waits_for_cleanup_and_suppresses_late_output():
     async def run():
         log = []

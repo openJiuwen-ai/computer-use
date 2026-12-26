@@ -55,7 +55,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
 | Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
-| macOS 文字与麦克风输入 | **Jiuwen CUA** | [启动桌面悬浮窗](#jiuwen-cua-悬浮窗macos-13) |
+| 三端文字输入，macOS 语音输入 | **openJiuwen CUA** | [启动桌面悬浮窗](#openjiuwen-cua-悬浮窗) |
 | 文字任务与实时音视频输入 | **Qwen Omni Realtime / OpenAI Realtime** | [观察窗口与调用桌面工具](docs/realtime.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -133,9 +133,9 @@ with Computer() as computer:
 
 </details>
 
-### Jiuwen CUA 悬浮窗（macOS 13+）
+### openJiuwen CUA 悬浮窗
 
-悬浮窗、单条文字任务和 `computer-use-agent` 共用 ComputerUseAgent、openJiuwen Harness、模型配置和 MCP 工具。悬浮窗支持键盘输入与本机普通话听写。使用 Python 3.11～3.13，安装 Xcode 命令行工具后在仓库根目录运行下列命令。已有 Agent 配置时跳过初始化，直接使用原来的配置文件。
+macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，语音输入目前仅在 macOS 提供。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra agent
@@ -149,29 +149,30 @@ uv run --no-sync computer-use-agent --init-config
 
 ```zsh
 uv run --no-sync jiuwen-cua
+uv run --no-sync jiuwen-cua --dev
 ```
 
-也可以双击仓库中的 `Jiuwen CUA Live.command`。悬浮窗打开后会等待你输入或听写指令。用 `jiuwen-cua --text '打开腾讯会议'` 可直接在真实桌面执行一次指令，无需打开悬浮窗。
+上面两条启动命令任选其一。默认正式版执行时保留输入框，发送按钮原位变为停止按钮，下一条草稿在任务结束后可手动发送，不展示回复正文、听写文字、窗口来源或上传详情。`--dev` 打开开发版，可展开「调试」查看每轮已有的公开输出、工具参数与回执、事件和用量。缺失数据留空，不额外调用模型。双击标题可收起。关闭按钮在 Windows 上位于右上角，在 macOS 和 Linux 上位于左上角。关闭窗口会停止当前任务并退出。macOS 也可双击 `openJiuwen CUA Live.command`。单次文字任务可用 `jiuwen-cua --text '打开腾讯会议'`，直接在真实桌面执行。
 
-首次启动会编译并签名悬浮窗。普通模式和实时模式启动时都会自动检查驱动的辅助功能、屏幕录制和键鼠输入权限。若有缺项，点击顶部的「打开授权引导」，按提示授权后悬浮窗会自动复查，也可点击右侧刷新。系统权限与悬浮窗中的操作设置分开管理。
+首次打开时按锁文件下载依赖并编译，后续复用 `~/.computer-use/desktop/` 下的版本缓存。Electron 下载受限时可先设置环境变量 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`。macOS 另行构建并签名本机语音和前台窗口组件。两版共用白色半透明背景。macOS 使用毛玻璃，Windows 和 Linux 提高背景不透明度。减少透明度或高对比度模式下使用实色。
 
-点击「本机权限」可查看麦克风和语音识别状态。首次使用语音才会请求麦克风权限，本机听写还需要语音识别权限。只用文字可跳过语音授权。
+从「更多操作」查看「本机权限」，开发版也可点权限状态。按驱动实际返回值显示。macOS 可打开授权引导并重新检查。首次开麦才请求麦克风权限，本机听写还需语音识别权限。文字输入无需语音授权。
 
-**点顶部模型名即可切换。** 在 [统一配置示例](docs/examples/models.yaml) 中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。启动时可用 `--model-id voice` 临时选择模型。任务空闲且关麦后可直接切换，同一模式也可换模型。切换成功后新建会话，按模型保留草稿，清除窗口选择和全局键鼠授权，按新模型的模式恢复默认操作设置。切换失败会保留原会话。
+**切换模型。** 在「更多操作」中选择「模型」，开发版可直接点击模型名。优先显示配置的 `label`，缺省时显示 `model`。在[统一配置示例](docs/examples/models.yaml)中，`default_model` 指定启动项，`protocol` 决定模式。普通模式使用 `chat_completions` 或 `responses`，实时模式使用 `realtime`。可用 `--model-id voice` 临时选择模型。空闲且关麦后可切换。成功后新建会话并恢复对应草稿，失败保留原会话。
 
-**连续语音默认开启。** 点击麦克风后开始收音。普通模式在本机听写普通话，停顿约 1.2 秒后发送终稿。实时模式在本机检测到人声后，向选中的实时模型发送原始语音。
+**macOS 语音。** 手动开麦后持续收音，停顿约 1.2 秒自动提交。普通模式只发送本机普通话听写终稿，实时模式在检测到人声后流式发送原始语音。
 
 - 任务执行中说出的完整语句会追加到当前任务。结果出现后再听 5 秒，期限内开始的语句可以说完。旁人的声音也可能成为任务输入。纯文字任务不会自动开麦。
 - 关麦会停止收音，当前任务继续。普通模式下可点击“停止任务”并保持麦克风状态，下一句作为新任务。按 Esc 可停止任务并关麦。已派发的操作可能生效，请先核对结果。
-- 普通模式可以关闭“连续语音”使用单次听写。任务结束后，点结果右侧的“更多”可复制回复或清除显示。
+- 实时模式首句还在录制时关麦会取消该句。开发版可在任务结束后复制回复或清除显示。
 
 **运行选项**
 
 - 悬浮窗和 `--text` 均可运行脚本、跨应用操作，遵循 Agent 配置和系统权限。仅连接可信的模型服务。需要禁用全局输入时在配置中设置 `allow_global_input: false`。SDK 仍可通过 `app.read(window=ref)` 等方法指定单次操作的窗口。
-- Windows 和 Linux 用户可使用通用命令行 `computer-use-agent`。
+- Linux 沿用 SDK 能力。X11 可通过 `xprop` 读取前台窗口，Wayland 仅提供已有的无障碍能力。
 - 两个入口都可通过 `--config` 指定 `.yaml`、`.yml` 或 `.json` 文件。百炼 Qwen4 可将 `model` 设为 `qwen4-35b-a3b`，按所在地域填写 OpenAI 兼容的 `api_base`，用环境变量 `API_KEY` 提供密钥。请勿将密钥写入仓库。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 只适用于显式配置的本机回环服务。
 
-- 单模型旧配置继续支持 `API_KEY` 等环境变量和原有的 `realtime.json`，仍可用顶部模式标签。新增多个模型时，将各自的连接配置放到 `models` 中，普通模型用 `api_key_env` 指定密钥变量名。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 仅用于本机回环服务。
+- 单模型旧配置继续支持 `API_KEY` 等环境变量和原有的 `realtime.json`，仍可用模型菜单。新增多个模型时，将各自的连接配置放到 `models` 中，普通模型用 `api_key_env` 指定密钥变量名。原有 `QWEN_BASE_URL` 与 `QWEN_API_KEY` 仅用于本机回环服务。
 
 普通模式的原始音频留在本机。指令、对话历史和任务所需的工具结果（可能包含截图和窗口内容）会发送至模型服务。悬浮窗和单次任务默认启用 `continuous_observation`，也可在 Agent 配置中显式开启或关闭。本机预览仅提供变化提示，不作为点击成功凭据。预览不可用时沿用 SDK 按需读取。模型流用于展示进度，工具仍在完整调用确认后执行。
 
@@ -184,7 +185,7 @@ uv sync --python 3.12 --no-dev --extra agent --extra realtime
 uv run --no-sync jiuwen-cua --config docs/examples/models.yaml
 ```
 
-悬浮窗启动或切换到实时模型时，默认开启「操作桌面」和「自动跟随」，全局键鼠关闭。发送任务时会先上传前台窗口画面，随后跟随桌面工具实际定位的窗口。可在「自动跟随」中固定单个窗口或关闭画面上传。若只需回答问题，请在发送前切换为「只观察」。仅允许观察的启动环境仍受此限制。ComputerUseAgent 和 Harness 调度本地工具，窗口选择仅限制任务期间的画面共享范围。自动跟随中，实时采集不可用时可发送本次工具已核实的目标窗口截图。实时模式默认不限工具调用次数，可在模型配置中设置 `max_calls`。
+实时悬浮窗固定启用桌面操作与自动跟随。发送任务时尝试采集前台窗口，之后跟随工具实际定位的目标。采集不可用时可使用同一工具回执中已核实的目标窗口截图。全局键鼠遵循宿主授权，界面无开关。统一清单可在顶层设置 `allow_global_input: true` 明确授权，实时模式默认不授权。配置中的 `max_calls` 可限制实时工具调用次数。
 
 百炼 Qwen 支持实验性的[增量执行配置](docs/examples/realtime-incremental.yaml)。在操作桌面模式下，用户说完前就能派发明确且已获授权的步骤，包括提交操作。
 
@@ -529,7 +530,7 @@ CUA
 
 ## Benchmark
 
-Jiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
+openJiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
 
 ### OS-Omni v1
 
@@ -542,9 +543,9 @@ OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备�
 | Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
 | DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
 | Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
-| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| **openJiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
-在单独的 macOS 评测中，Jiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
+在单独的 macOS 评测中，openJiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
 
 ### OSWorld v1.0 · OSWorld-Verified
 

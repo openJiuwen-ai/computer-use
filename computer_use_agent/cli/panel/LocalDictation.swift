@@ -4,7 +4,7 @@ import AVFoundation
 import Speech
 
 /// A microphone session spans many short-lived, strictly on-device recognition tasks.
-@MainActor final class LocalDictation: PanelDictation {
+@MainActor final class LocalDictation {
     typealias Authorization = @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void
     private let microphone: PanelMicrophone
     private let requestAccess: (@escaping Authorization) -> Void
@@ -19,7 +19,7 @@ import Speech
         self.requestAccess = requestAccess
     }
 
-    func begin(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) {
+    func begin(_ report: @escaping (DictationEvent) -> Void) {
         let id = UUID()
         session = id
         requestAccess { [weak self] status in
@@ -29,19 +29,19 @@ import Speech
                     report(.failure("请在系统设置的“隐私与安全性”中允许语音识别，或改用文字输入。"))
                     return
                 }
-                self.openMicrophone(continuous: continuous, report)
+                self.openMicrophone(report)
             }
         }
     }
 
-    private func openMicrophone(continuous: Bool, _ report: @escaping (DictationEvent) -> Void) {
+    private func openMicrophone(_ report: @escaping (DictationEvent) -> Void) {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")), recognizer.isAvailable,
             recognizer.supportsOnDeviceRecognition
         else {
             report(.failure("本机普通话识别不可用。可在输入框使用系统听写或键入指令。"))
             return
         }
-        let stream = DictationStream(continuous: continuous, report: report) { callback in
+        let stream = DictationStream(report: report) { callback in
             guard recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { return nil }
             return OnDevicePhrase(recognizer, callback)
         }
@@ -56,7 +56,7 @@ import Speech
 
     func finish() {
         // Include already captured tail audio when the user presses Send mid-chunk.
-        if stream?.continuous == true { microphone.flushAvailable() } else { microphone.stop() }
+        microphone.flushAvailable()
         stream?.finish()
     }
 
@@ -177,7 +177,6 @@ struct SpeechPause {
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
-    let continuous: Bool
     private let report: (DictationEvent) -> Void
     private let open: Open
     private var phrase: SpeechPhrase?
@@ -188,16 +187,14 @@ struct SpeechPause {
     private var finishing = false
     private var closed = false
 
-    init(continuous: Bool, report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
-        self.continuous = continuous
+    init(report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
         self.report = report
         self.open = open
     }
 
     func ready() {
         guard !closed else { return }
-        if !continuous { startPhrase() }
-        if !closed { report(.ready) }
+        report(.ready)
     }
 
     private func startPhrase() {
@@ -226,8 +223,8 @@ struct SpeechPause {
             return
         }
         let audible = level >= pause.threshold
-        let shouldFinish = pause.accept(samples: data.count / 2, rms: level) && continuous
-        if continuous && phrase == nil && recognized.isEmpty {
+        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
+        if phrase == nil && recognized.isEmpty {
             report(.activity(capturedAt, audible: audible, confirmed: pause.heardSpeech))
             guard !closed else { return }
         }
@@ -276,7 +273,7 @@ struct SpeechPause {
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, final: true) where continuous && !finishing && !text.isEmpty:
+        case .transcript(let text, final: true) where !finishing && !text.isEmpty:
             phraseID = nil
             phrase = nil
             recognized += text
@@ -292,7 +289,6 @@ struct SpeechPause {
     }
 
     private func skip(_ message: String) {
-        guard continuous else { return fail(message) }
         phraseID = nil
         phrase?.cancel()
         complete(.skipped("本句识别未完成，已跳过。请再说一次。"))
@@ -305,7 +301,7 @@ struct SpeechPause {
         finishing = false
         pause.reset()
         report(event)
-        if continuous { replay() }
+        replay()
     }
 
     private func startBufferedPhrase() {

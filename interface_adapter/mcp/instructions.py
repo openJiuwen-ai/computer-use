@@ -29,7 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
-from computer_use import ImageSpec, RenderedImage
+from computer_use import ImageMetadata, ImageSpec, RenderedImage
 
 _AppT = TypeVar("_AppT", bound="App")
 
@@ -141,6 +141,8 @@ class Computer:
     def watch(self, *, region: tuple[int, int, int, int] | None = None, fps: int = 60) -> FrameStream: ...
 
 class Frame:
+    @property
+    def metadata(self) -> ImageMetadata: ...
     frame_id: str
     captured_at: float
     confirmed_at: float
@@ -377,6 +379,8 @@ class Observation:
     text: str
     screenshot: bytearray | None
     source_screenshot: bytearray | None  # Original for comparison. Pick points on the delivered screenshot.
+    @property
+    def screenshot_metadata(self) -> ImageMetadata | None: ...
     visual: VisualIndex | None
     # Captured details from this observation, not a new UI read. Omit element for all captured details.
     # Automatically prints up to length characters (1..16384) and the next cursor when present.

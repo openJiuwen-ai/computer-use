@@ -1,0 +1,81 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Prepare a versioned Electron application outside read-only Python installations."""
+
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .panel_build import panel_executable
+
+_SOURCE = Path(__file__).with_name("desktop")
+
+
+class DesktopBuildError(RuntimeError):
+    """Actionable local build failures without dumping environment or npm output."""
+
+
+def _application(root):
+    module = root / "node_modules" / "electron"
+    path = module / "path.txt"
+    if not path.is_file() or not (root / "dist/main.js").is_file():
+        return None
+    binary = module / "dist" / path.read_text(encoding="utf-8").strip()
+    return binary if binary.is_file() else None
+
+
+def _prepare():
+    files = {p.name: p.read_bytes() for p in _SOURCE.iterdir() if p.suffix in {".ts", ".css", ".html", ".json"}}
+    if not {"package-lock.json", "main.ts", "index.html"} <= files.keys():
+        raise DesktopBuildError("缺少 Electron 悬浮窗资源，请重新安装。")
+    digest = hashlib.sha256(f"{sys.platform}-{platform.machine()}".encode())
+    for name, data in sorted(files.items()):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    cache = Path.home() / ".computer-use" / "desktop"
+    root = cache / digest.hexdigest()
+    binary = _application(root)
+    if binary:
+        return root, binary
+    npm = shutil.which("npm")
+    node = shutil.which("node")
+    if not npm or not node:
+        raise DesktopBuildError("首次准备悬浮窗需要 Node.js 22.12+ 和 npm，请安装后重试。")
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=cache) as folder:
+        stage = Path(folder) / "app"
+        stage.mkdir()
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        for cmd in (
+            [npm, "ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
+            [node, "node_modules/electron/install.js"],
+            [node, "node_modules/typescript/bin/tsc"],
+        ):
+            try:
+                subprocess.run(cmd, cwd=stage, capture_output=True, check=True, timeout=300)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise DesktopBuildError("悬浮窗构建失败，请检查 Node.js、npm 和 Electron 下载源。") from error
+        if not _application(stage):
+            raise DesktopBuildError("Electron 悬浮窗构建不完整。")
+        try:
+            stage.rename(root)
+        except OSError:
+            if not _application(root):
+                raise
+    return root, _application(root)
+
+
+def desktop_command(*, dev=False, realtime=False):
+    root, binary = _prepare()
+    command = [os.fspath(binary), os.fspath(root)]
+    if dev:
+        command.append("--dev")
+    if realtime:
+        command.append("--realtime")
+    if sys.platform == "darwin":
+        command.extend(["--native", os.fspath(panel_executable().parents[2])])
+    return command

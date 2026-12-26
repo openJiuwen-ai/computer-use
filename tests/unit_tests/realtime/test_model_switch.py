@@ -44,6 +44,7 @@ def panel(tmp_path, monkeypatch):
     }
     path.write_text(json.dumps(settings), encoding="utf-8")
     events, sessions, requests, starts = [], [], [], []
+    finished = asyncio.Queue()
     connect = AsyncMock()
     monkeypatch.setattr("websockets.asyncio.client.connect", connect)
 
@@ -62,18 +63,29 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "_ordinary", ordinary)
     monkeypatch.setattr(realtime, "run_turn", turn)
 
+    def receive(data):
+        event = json.loads(data)
+        events.append(event)
+        if event.get("type") == "done":
+            finished.put_nowait(event["id"])
+
+    async def wait_done(token):
+        assert await asyncio.wait_for(finished.get(), 2) == token
+
     def run(commands, *options):
         @asynccontextmanager
         async def channel(*, realtime=False):
             starts.append(realtime)
-            yield commands(), lambda data: events.append(json.loads(data))
+            yield commands(), receive
 
         monkeypatch.setattr(live, "_panel_channel", channel)
         assert live.main(["--config", str(path), *options]) == 0
         connect.assert_not_called()
         assert "secret-" not in str(events)
 
-    return SimpleNamespace(run=run, events=events, sessions=sessions, requests=requests, starts=starts)
+    return SimpleNamespace(
+        run=run, events=events, sessions=sessions, requests=requests, starts=starts, wait_done=wait_done
+    )
 
 
 def test_panel_switches_models_within_and_across_protocols(panel):
@@ -86,18 +98,24 @@ def test_panel_switches_models_within_and_across_protocols(panel):
         yield switch("voice", review)
         voice = panel.events[-1]["generation"]
         yield frame(action="start", id="a", kind="text", text="third", generation=voice)
-        await asyncio.sleep(0)
+        await panel.wait_done("a")
         yield switch("other", voice)
         other = panel.events[-1]["generation"]
         for generation in (voice, other):
             yield frame(action="start", id="b", kind="text", text="last", generation=generation)
-        await asyncio.sleep(0)
+        await panel.wait_done("b")
 
     panel.run(commands)
     first = panel.events[0]
     assert first["type"] == "status" and first["modelId"] == "work"
     catalog = {entry["id"]: entry for entry in first["models"]}
-    assert catalog["work"] == {"id": "work", "label": "Work", "mode": "normal"}
+    assert catalog["work"] == {
+        "id": "work",
+        "label": "Work",
+        "mode": "normal",
+        "model": "ordinary",
+        "protocol": "chat_completions",
+    }
     assert {name: item["mode"] for name, item in catalog.items()} == {
         "work": "normal",
         "review": "normal",
@@ -145,7 +163,7 @@ def test_model_id_opens_the_selected_realtime_model_directly(panel, monkeypatch)
 
     async def commands():
         yield frame(action="start", id="a", kind="text", text="hello")
-        await asyncio.sleep(0)
+        await panel.wait_done("a")
 
     panel.run(commands, "--model-id", "voice")
     first = panel.events[0]

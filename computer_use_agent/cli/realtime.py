@@ -296,7 +296,9 @@ async def run_turn(
         )
         try:
             status("ready")
-            runtime = RealtimeRuntime(session, metrics, vision, speech, status, text, execute=bool(turn))
+            runtime = RealtimeRuntime(
+                session, metrics, vision, speech, status, text, execute=bool(turn), trace=getattr(args, "trace", None)
+            )
             async with runtime.running(audio_chunks, image):
                 if turn:
                     await turn.run(runtime, args.task)

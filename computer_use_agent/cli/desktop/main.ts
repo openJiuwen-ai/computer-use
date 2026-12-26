@@ -1,0 +1,141 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
+import { Socket } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Bridge, Frame } from "./bridge";
+import { nativePort } from "./native";
+
+const dev = process.argv.includes("--dev");
+const mac = process.platform === "darwin";
+const windows = process.platform === "win32";
+const wayland = process.platform === "linux" && !!process.env.WAYLAND_DISPLAY;
+app.setName("openJiuwen CUA");
+app.commandLine.appendSwitch("disable-background-networking");
+app.dock?.hide();
+
+function launch() {
+  const width = dev ? 424 : 300;
+  const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
+  // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
+  const material = opaque ? "solid" : mac ? "glass" : "translucent";
+  const transparent = windows || !opaque;
+  const win = new BrowserWindow({
+    title: "openJiuwen CUA",
+    width,
+    height: dev ? 161 : 91,
+    x: work.x + work.width - width - 26,
+    y: work.y + 42,
+    frame: false,
+    show: false,
+    transparent,
+    hasShadow: !windows,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    fullscreenable: false,
+    backgroundColor: transparent ? "#00000000" : "#fafcff",
+    ...(mac
+      ? { type: "panel", vibrancy: opaque ? undefined : ("popover" as const), visualEffectState: "active" as const }
+      : {}),
+    webPreferences: {
+      preload: join(__dirname, "preload.js"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+      devTools: false,
+      additionalArguments: ["--material=" + material, ...(dev ? ["--cua-dev"] : [])],
+    },
+  });
+  if (!mac) win.removeMenu();
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event) => event.preventDefault());
+  win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  const queued: Frame[] = [];
+  let listening = false;
+  function view(frame: Frame) {
+    if (!listening) queued.push(frame);
+    else if (!win.isDestroyed()) win.webContents.send("event", frame);
+  }
+  const nativeIndex = process.argv.indexOf("--native");
+  const native =
+    mac && nativeIndex > 0 ? nativePort(process.argv[nativeIndex + 1], (frame) => bridge.native(frame)) : undefined;
+  const bridge: Bridge = new Bridge(
+    {
+      view,
+      host: (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
+      native: (frame) => native?.send(frame),
+      releaseFocus() {
+        if (win.isFocused()) {
+          if (wayland) win.blur();
+          else {
+            win.hide();
+            win.showInactive();
+          }
+        }
+      },
+      foreground: async () => (native ? native.foreground() : {}),
+    },
+    dev,
+    process.argv.includes("--realtime"),
+  );
+  // On Windows Electron can expose an already-ended process.stdin even while the inherited pipe is live.
+  const hostInput = windows ? new Socket({ fd: 0, readable: true, writable: false }) : process.stdin;
+  const input = createInterface({ input: hostInput, crlfDelay: Infinity });
+  input.on("error", () => app.quit());
+  input.on("line", (line) => {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message && typeof message.type === "string") bridge.host(message);
+  });
+  input.on("close", () => app.quit());
+  process.stdout.on("error", () => app.quit());
+
+  ipcMain.once("listening", () => {
+    listening = true;
+    for (const frame of queued.splice(0)) view(frame);
+  });
+  ipcMain.on("command", (_event, msg: Frame) => {
+    if (msg.action === "mic" && !native) return;
+    bridge.command(msg);
+  });
+  ipcMain.on("close-panel", () => win.close());
+  ipcMain.on("copy-text", (_event, text) => {
+    if (typeof text === "string") clipboard.writeText(text);
+  });
+  ipcMain.on("resize-panel", (_event, w, h) => {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return;
+    const previous = win.getBounds();
+    const area = screen.getDisplayMatching(previous).workArea;
+    const width = Math.min(w, area.width),
+      height = Math.min(h, area.height);
+    const x = Math.max(area.x, Math.min(previous.x + previous.width - width, area.x + area.width - width));
+    const y = Math.max(area.y, Math.min(previous.y, area.y + area.height - height));
+    win.setBounds({ x, y, width, height });
+  });
+  win.once("ready-to-show", () => (wayland ? win.show() : win.showInactive()));
+  let closing = false;
+  win.once("close", () => {
+    closing = true;
+  });
+  win.on("closed", () => {
+    native?.close();
+    input.close();
+    app.quit();
+  });
+  win.webContents.on("render-process-gone", () => app.exit(1));
+  void win.loadFile(join(__dirname, "../index.html")).catch(() => {
+    // Host disconnect can cancel navigation after the renderer has sent its first request.
+    if (!closing) app.exit(1);
+  });
+}
+app
+  .whenReady()
+  .then(launch)
+  .catch(() => app.exit(1));

@@ -152,10 +152,9 @@ typealias VoiceDetectorFactory = @MainActor (@escaping @MainActor (VoiceEvent) -
         return silence.upperBound - max(lastVoice, silence.lowerBound) >= SpeechPause.pauseSamples
     }
 
-    func shouldSubmit(automatic: Bool) -> Bool {
+    func shouldSubmit() -> Bool {
         guard active, uploadedSamples > 0 else { return false }
         if uploadedSamples >= 60 * 16000 { return true }
-        guard automatic else { return false }
         let quiet = min(pause.quiet, samples - lastVoice)
         return quiet >= SpeechPause.pauseSamples
     }

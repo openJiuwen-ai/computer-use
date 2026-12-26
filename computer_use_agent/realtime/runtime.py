@@ -82,9 +82,10 @@ class Decision:
 class RealtimeRuntime:
     """One media producer per source, one sender, one outstanding decision, one Harness consumer."""
 
-    def __init__(self, session: RealtimeSession, metrics, vision, speech, status, text, *, execute):
+    def __init__(self, session: RealtimeSession, metrics, vision, speech, status, text, *, execute, trace=None):
         self.session = session
         self.metrics, self.vision, self.speech = metrics, vision, speech
+        self.trace = trace
         self.status, self.text, self.execute = status, text, execute
         self.commands = asyncio.Queue(maxsize=64)
         self.decisions = asyncio.Queue(maxsize=1)
@@ -213,7 +214,18 @@ class RealtimeRuntime:
         return cut.partial and self.speech is not None and cut.starts in self.speech.withdrawn
 
     async def _receive(self, decision):
-        reply = await read_response(self.session, self.text, self.metrics.record, self.seen)
+        fragments = []
+
+        def output(delta):
+            fragments.append(delta)
+            self.text(delta)
+
+        reply = await read_response(self.session, output if self.trace else self.text, self.metrics.record, self.seen)
+        if self.trace:
+            usage = {}
+            if reply.input_tokens is not None and reply.output_tokens is not None:
+                usage["tokens"] = reply.input_tokens + reply.output_tokens
+            self.trace.response(decision.index, "".join(fragments), reply.calls, **usage)
         self.metrics.mark("response_done", decision=decision.index, input_tokens=reply.input_tokens)
         # Invalidate before yielding to a slow sender. The same event loop owns
         # this set and the final synchronous check under the MCP connection lock.
@@ -254,6 +266,8 @@ class RealtimeRuntime:
         return decision, keys
 
     async def _deliver(self, key, output, *, desktop=False):
+        if self.trace:
+            self.trace.receipt(key, output)
         if not self.session.supports_incremental:
             # This adapter orders images after the results and commits speech at sentence end.
             await self.session.send_tool_result(key, output)
