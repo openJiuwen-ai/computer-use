@@ -1,0 +1,26 @@
+# [Windows] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 关联
+
+[打开原件](I_20261017_cua-0009.md)
+
+- [后续记录 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 定位](I_20261017_cua-0009-diagnosis.md)
+- [后续记录 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 调查与处置补记](I_20261018_cua-0009-followup-stages.md)
+- [后续记录 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 对照](I_20261019_cua-0009-comparison.md)
+- [后续记录 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 调查与处置补记](I_20261019_cua-0009-followup-stages-03b4fbfeb.md)
+- [后续记录 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 后续记录](I_20261019_cua-0009-optimizer-diagnostics.md)
+- [后续验证 · \[Windows\] 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果 · 复验](I_20261019_cua-0009-verification-4d30dfe6e.md)
+- [对应修复 · \[Windows\] 修复 · 系统前台停在不可见 GameInputServiceWindow，激活被拒且桌面点击未产生可确认效果](../../../bugfix/2026/10/B_20261019_cua-0009-repair-98c3316db.md)
+- [相关记录 · findings](../../../changes/2026/10/C_20261017_doc-findings-9adb93574.md)
+- [相关记录 · findings](../../../changes/2026/10/C_20261017_doc-findings-f7dccc0a9.md)
+- [相关记录 · 只读权限与桌面事实](../../../changes/2026/10/C_20261017_doc-readme-cd4bc1e1f.md)
+- [相关记录 · 真实应用后续状态](../../../changes/2026/10/C_20261017_doc-readme-ef5923b48.md)
+- [相关记录 · 对象身份排查](../../../changes/2026/10/C_20261018_doc-harness-notes-6b5ff5c10.md)
+- [相关记录 · 本轮工具与验证器错误](../../../changes/2026/10/C_20261018_doc-harness-notes-9a89510da.md)
+- [相关记录 · READONLY-ADMIN-DIAGNOSTIC](../../../changes/2026/10/C_20261018_doc-readonly-admin-diagnostic.md)
+- [相关记录 · 只读进程权限诊断 V2](../../../changes/2026/10/C_20261018_doc-readonly-admin-diagnostic-v2.md)
+- [相关记录 · scope](../../../changes/2026/10/C_20261018_doc-scope.md)
+- [相关记录 · C15 前台边界诊断](../../../changes/2026/10/C_20261019_doc-readme.md)
+- [相关记录 · scope](../../../changes/2026/10/C_20261019_doc-scope.md)
+- [相关记录 · \[Windows\] C16 Windows 前台恢复验收](../../../changes/2026/10/C_20261019_doc-verification-872dd9898.md)
+- [相关记录 · C16 前台恢复实现边界（待实施）](../../../designs/2026/10/D-20261019-doc-foreground-recovery-design.md)
+
+[上一级索引](INDEX.md)

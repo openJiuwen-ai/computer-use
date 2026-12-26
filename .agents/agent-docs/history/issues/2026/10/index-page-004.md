@@ -1,0 +1,56 @@
+# 问题 · 2026-10 · 第 4 页 · 2026-10-29
+
+| 日期 | 类型 | 档案 | 关联 |
+| --- | --- | --- | --- |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FULLREVIEW-DATASET-03：精确合同与能力核对](I_20261029_dataset-round-fullreview-dataset-03.md) | [参照 · FULLREVIEW-DATASET-03：精确合同与能力核对](../11/I_20261104_src-fullreview-dataset-03-pending-contract-review.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FULLREVIEW-DATASET-02：待确认的任务准备与验收合同](I_20261029_dataset-round-fullreview-dataset-02.md) | [参照 · FULLREVIEW-DATASET-02：待确认的任务准备与验收合](../11/I_20261104_src-fullreview-dataset-02-review-questions.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FULLREVIEW-DATASET-01：浏览器任务范围与当前操作不一致](I_20261029_dataset-round-fullreview-dataset-01.md) | [参照 · FULLREVIEW-DATASET-01：浏览器任务范围与当前操作](../12/I_20261209_src-fullreview-dataset-01-browser-scope-drift.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · formal_round_fixes-10](I_20261029_dataset-round-formal-round-fixes-10.md) | — |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-WRITE-03：新标签空地址栏输入准备失败](I_20261029_dataset-round-first10-write-03.md) | [参照 · FIRST10-WRITE-03：新标签空地址栏输入准备失败](../12/I_20261209_src-first10-write-03-firefox-address-input.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-WRITE-02：文件选择器窗口快捷键未生效](I_20261029_dataset-round-first10-write-02.md) | [参照 · FIRST10-WRITE-02：文件选择器窗口快捷键未生效](../12/I_20261209_src-first10-write-02-open-panel-shortcut.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-WRITE-01：后台 Firefox AXPress 未打开目录选择器](I_20261029_dataset-round-first10-write-01.md) | [参照 · \[macOS\] FIRST10-WRITE-01：后台 Firefo](../12/I_20261209_src-first10-write-01-background-web-axpress.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-STATE-02：Firefox 设置文档替换后旧引用被拒绝](I_20261029_dataset-round-first10-state-02.md) | [参照 · FIRST10-STATE-02：Firefox 设置文档替换后旧引](../11/I_20261104_src-first10-state-02-replaced-preferences-reference.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-STATE-01：动态过滤后旧行引用被拒绝](I_20261029_dataset-round-first10-state-01.md) | [参照 · FIRST10-STATE-01：动态过滤后旧行引用被拒绝](../11/I_20261104_src-first10-state-01-filtered-list-reference.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-READ-01：唯一工作窗口要求重复选择](I_20261029_dataset-round-first10-read-01.md) | [参照 · FIRST10-READ-01：唯一工作窗口要求重复选择](../12/I_20261209_src-first10-read-01-unique-root-selection.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-GLOBAL-01：菜单栏输入源点击未确认生效](I_20261029_dataset-round-first10-global-01.md) | [参照 · FIRST10-GLOBAL-01：菜单栏输入源点击未确认生效](../11/I_20261104_src-first10-global-01-input-source-menu.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-ENV-01：外部系统授权窗口的阻挡提示](I_20261029_dataset-round-first10-env-01.md) | [参照 · FIRST10-ENV-01：外部系统授权窗口的阻挡提示](../11/I_20261104_src-first10-env-01-external-permission-dialog.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-DATASET-01：对比度任务与系统设置联动冲突](I_20261029_dataset-round-first10-dataset-01.md) | [参照 · FIRST10-DATASET-01：对比度任务与系统设置联动冲突](I_20261028_src-first10-dataset-01-linked-display-settings.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · FIRST10-COMPARE-01：Codex 未绑定到隔离 Firefox 实例](I_20261029_dataset-round-first10-compare-01.md) | [参照 · FIRST10-COMPARE-01：Codex 未绑定到隔离 Fi](I_20261029_src-first10-compare-01-isolated-firefox-binding.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-06：Inkscape Save a Copy 输入接收者与窗口准备未完成](I_20261029_dataset-round-diverse04-write-06.md) | [参照 · DIVERSE04-WRITE-06：Inkscape Save a](../11/I_20261104_src-diverse04-write-06-inkscape-save-copy-receiver-preparation.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-05: modifier transitions encoded as ordinary key events](I_20261029_dataset-round-diverse04-write-05.md) | [参照 · DIVERSE04-WRITE-05: modifier trans](../12/I_20261209_src-diverse04-write-05-modifier-event-shape.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-04: numeric toolbar input does not change width](I_20261029_dataset-round-diverse04-write-04.md) | [参照 · DIVERSE04-WRITE-04: numeric toolba](../11/I_20261104_src-diverse04-write-04-inkscape-width-widget-input.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-03：前台不可确证时的椭圆绘制拖动未成功](I_20261029_dataset-round-diverse04-write-03.md) | [参照 · DIVERSE04-WRITE-03：前台不可确证时的椭圆绘制拖动未](../12/I_20261209_src-diverse04-write-03-ellipse-drag-frontmost.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-02: second-window sidebar click dispatched but did not close](I_20261029_dataset-round-diverse04-write-02.md) | [参照 · DIVERSE04-WRITE-02: second-window ](../11/I_20261104_src-diverse04-write-02-second-window-close-click.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-WRITE-01: ordinary window click stops at unconfirmed HID activation](I_20261029_dataset-round-diverse04-write-01.md) | [参照 · DIVERSE04-WRITE-01: ordinary windo](../12/I_20261209_src-diverse04-write-01-ordinary-window-click-activation.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-TOOL-01：Codex Inkscape 多窗口准备误投](I_20261029_dataset-round-diverse04-tool-01.md) | [参照 · DIVERSE04-TOOL-01：Codex Inkscape 多](../12/I_20261209_src-diverse04-tool-01-codex-inkscape-window-routing.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-STATE-01：partial-card 矩形缺失 height，几何复验场景无效](I_20261029_dataset-round-diverse04-state-01.md) | [参照 · DIVERSE04-STATE-01：partial-card 矩形](../11/I_20261104_src-diverse04-state-01-inkscape-zero-height-partial-scene.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-MODEL-02 诊断执行者误用 API 名称](I_20261029_dataset-round-diverse04-model-02.md) | [参照 · DIVERSE04-MODEL-02 诊断执行者误用 API 名称](I_20261029_src-diverse04-model-02-unknown-api-name.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-MODEL-01: Inkscape comparison coordinate error](I_20261029_dataset-round-diverse04-model-01.md) | [参照 · DIVERSE04-MODEL-01: Inkscape compa](../12/I_20261209_src-diverse04-model-01-inkscape-coordinate-scale.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE04-ENV-01: KeePassXC setup window unavailable](I_20261029_dataset-round-diverse04-env-01.md) | [参照 · DIVERSE04-ENV-01: KeePassXC setup ](../11/I_20261104_src-diverse04-env-01-keepassxc-setup-window.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE-WRITE-07](I_20261029_dataset-round-diverse-write-07.md) | [参照 · DIVERSE-WRITE-07](I_20261028_src-diverse-write-07.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE-WRITE-06](I_20261029_dataset-round-diverse-write-06.md) | [参照 · DIVERSE-WRITE-06](../11/I_20261103_src-diverse-write-06.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE-WRITE-05](I_20261029_dataset-round-diverse-write-05.md) | [参照 · DIVERSE-WRITE-05](../11/I_20261104_src-diverse-write-05.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE-WRITE-04：图表标题正确坐标双击后未立即进入编辑](I_20261029_dataset-round-diverse-write-04.md) | [参照 · DIVERSE-WRITE-04：图表标题正确坐标双击后未立即进入编](../11/I_20261104_src-diverse-write-04-chart-title-doubleclick.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · DIVERSE-WRITE-03：前台原根菜单命令被文档准备拒绝](I_20261029_dataset-round-diverse-write-03.md) | [参照 · DIVERSE-WRITE-03：前台原根菜单命令被文档准备拒绝](../12/I_20261209_src-diverse-write-03-menu-document-preparation.md) · [参照 · DIVERSE-WRITE-03：Numbers 表头菜单项无法准备](../12/I_20261209_src-diverse-write-03-numbers-header-menu.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Numbers 跨表元素点击未改变选择](I_20261029_dataset-round-diverse-write-02.md) | [参照 · DIVERSE-WRITE-02：Numbers 跨表元素点击未改变](../11/I_20261104_src-diverse-write-02.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Numbers 单次元素点击空单元格进入编辑](I_20261029_dataset-round-diverse-write-01.md) | [参照 · DIVERSE-WRITE-01：Numbers 单次元素点击空单元](I_20261028_src-diverse-write-01.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Keynote保存流程留下云目录测试原稿](I_20261029_dataset-round-diverse-scope-01.md) | [参照 · DIVERSE-SCOPE-01：Keynote保存流程留下云目录测](../12/I_20261209_src-diverse-scope-01-keynote-cloud-original.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 发现流程在已知进程失效后仍发布旧运行实例](I_20261029_dataset-round-diverse-read-01.md) | [参照 · DIVERSE-READ-01：发现流程在已知进程失效后仍发布旧运行](I_20261028_src-diverse-read-01-windowless-selector-expired.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 已知仅供观察的桌面截图仍提示使用其坐标](I_20261029_dataset-round-diverse-obs-02.md) | [参照 · DIVERSE-OBS-02：已知仅供观察的桌面截图仍提示使用其坐标](../12/I_20261209_src-diverse-obs-02-desktop-caption-conflict.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 网格操作中误切换工具条可见性](I_20261029_dataset-round-diverse-model-05.md) | [参照 · DIVERSE-MODEL-05：网格操作中误切换工具条可见性](../12/I_20261209_src-diverse-model-05-grid-control-toggle.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 文字路径探索及数值选择偏差](I_20261029_dataset-round-diverse-model-04.md) | [参照 · DIVERSE-MODEL-04](../11/I_20261104_src-diverse-model-04.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 描摹闭合及旧布局坐标操作偏差](I_20261029_dataset-round-diverse-model-03.md) | [参照 · DIVERSE-MODEL-03](../12/I_20261209_src-diverse-model-03.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 图表创建前未设表头](I_20261029_dataset-round-diverse-model-02.md) | [参照 · DIVERSE-MODEL-02：图表创建前未设表头](../12/I_20261209_src-diverse-model-02-chart-header-order.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 首次打开确认导致App绑定超时](I_20261029_dataset-round-diverse-env-04.md) | [参照 · DIVERSE-ENV-04：首次打开确认导致App绑定超时](../12/I_20261209_src-diverse-env-04-inkscape-first-open.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 本机日历未确认本地创建入口](I_20261029_dataset-round-diverse-env-03.md) | [参照 · DIVERSE-ENV-03：本机日历未确认本地创建入口](../11/I_20261104_src-diverse-env-03-calendar-local-entry.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 起点偏移的UI入口表述](I_20261029_dataset-round-diverse-dataset-03.md) | [参照 · DIVERSE-DATASET-03：起点偏移的UI入口表述](I_20261028_src-diverse-dataset-03-inkscape-startoffset-ui.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Inkscape Replace Font 忽略 presentation 字体属性](I_20261029_dataset-round-diverse-dataset-02.md) | [参照 · DIVERSE-DATASET-02](I_20261028_src-diverse-dataset-02.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Numbers 转置粘贴菜单未发现](I_20261029_dataset-round-diverse-dataset-01.md) | [参照 · DIVERSE-DATASET-01：Numbers 转置粘贴菜单未](I_20261028_src-diverse-dataset-01.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Preview setup 路径重复映射](I_20261029_dataset-round-dataset-path-01.md) | [参照 · DATASET-PATH-01 Preview setup 路径重复](I_20261029_src-dataset-path-01-preview-setup-map.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Immediate post-search response5 combines old/new title snapshots; executor made fresh read and stable responses6–10 proved searchresults/navigation.](I_20261029_dataset-round-d03-057.md) | — |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · CONTROL-INPUT-01：macOS 人工操作与 Agent 输入干扰的事件归因](I_20261029_dataset-round-control-input-01.md) | [参照 · \[macOS\] CONTROL-INPUT-01：macOS 人工操](../11/I_20261104_src-control-input-01-desktop-interference-evidence.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 协调者离线素材/检查工具调用错误](I_20261029_dataset-round-campaign-model-01.md) | [参照 · CAMPAIGN-MODEL-01 协调者离线素材/检查工具调用错误](I_20261030_src-campaign-model-01-coordinator-offline-tooling.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · 组末观察被当作每次按键均已确认](I_20261029_dataset-round-campaign-evidence-01.md) | [参照 · CAMPAIGN-EVIDENCE-01：组末观察被当作每次按键均已](I_20261028_src-campaign-evidence-01-operation-effect-granularity.md) |
+| 2026-10-29 | 问题 | [\[macOS\] 批次复盘 · Numbers指定Cell输入前无法确认内部编辑器](I_20261029_dataset-round-calib-write-06.md) | [参照 · CALIB-WRITE-06：Numbers指定Cell输入前无法确](I_20261030_src-calib-write-06-numbers-cell-input-editor.md) |
+
+[上一级索引](INDEX.md)
