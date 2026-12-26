@@ -5,8 +5,10 @@
 from importlib.util import find_spec
 
 import pytest
-
 from computer_use.interaction.read.accessibility._native import require_read_engine
+from decisions_http_fixture import decision_server
+
+__all__ = ["decision_server", "native_read"]
 
 
 @pytest.fixture
