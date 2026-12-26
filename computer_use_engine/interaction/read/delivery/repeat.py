@@ -87,6 +87,18 @@ def unchanged_summary(text: str) -> str:
     )
 
 
+def from_baseline(previous: str, text: str, *, age: float) -> tuple[str, str]:
+    """Select delivery for an explicitly acknowledged tree without publishing a read."""
+    if not text.strip():
+        return "full", text
+    if enabled() and age < _TTL_S and digest(previous) == digest(text):
+        return "unchanged", unchanged_summary(text)
+    rendered = patch.from_baseline(previous, text, age=age)
+    if rendered and len(rendered) < len(text):
+        return "patch", rendered
+    return "full", text
+
+
 def note(controller, instance, view: str, observation, *, full: bool = False, generation: dict | None = None):
     """Decide what the delivery layer prints for this observation, leaving the object untouched."""
     global _collapsed

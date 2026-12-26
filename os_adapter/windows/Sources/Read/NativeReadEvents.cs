@@ -47,22 +47,49 @@ namespace ComputerUse.Windows
                 }
             }
 
-            void Changed(string kind)
+            readonly NativeEventSource source = new NativeEventSource();
+
+            readonly NativeEventSource values = new NativeEventSource();
+            readonly NativeEventSource focus = new NativeEventSource();
+
+            static string CachedRuntime(UIA.IUIAutomationElement sender)
+            {
+                if (sender == null) return null;
+                try
+                {
+                    var ids = sender.GetCachedPropertyValueEx(AutomationElement.RuntimeIdProperty.Id, 1) as int[];
+                    return ids == null || ids.Length == 0 || ids.Length > 128 ? null : String.Join(".", ids);
+                }
+                catch (COMException) { return null; }
+                catch (InvalidComObjectException) { return null; }
+            }
+
+            void Changed(string kind, string runtime = null, bool isValue = false, bool losingFocus = false)
             {
                 lock (gate)
                 {
                     if (!active)
                         return;
+                    source.Record(sequence, runtime);
+                    if (kind == "focus" && !losingFocus)
+                        focus.Record(sequence, runtime);
+                    if (kind == "property" || kind == "text")
+                        values.Record(sequence, isValue || kind == "text" ? runtime : null);
                     changes[kind] = ++sequence;
                     Monitor.PulseAll(gate);
                 }
             }
 
-            internal string[] KindsSince(string token)
+            internal string[] KindsSince(string token, out string runtime, out string next,
+                                         out string valueRuntime, out string focusRuntime)
             {
                 lock (gate)
                 {
                     long version = Int64.Parse(token.Substring(epoch.Length + 1));
+                    runtime = active ? source.Since(version, sequence) : null;
+                    valueRuntime = active ? values.Since(version, sequence) : null;
+                    focusRuntime = active ? focus.Since(version, sequence) : null;
+                    next = epoch + ":" + sequence;
                     return changes.Where(p => p.Value > version).Select(p => p.Key).ToArray();
                 }
             }
@@ -84,12 +111,14 @@ namespace ComputerUse.Windows
 
             public void HandleAutomationEvent(UIA.IUIAutomationElement sender, int eventId)
             {
-                Changed(eventId == 20014 ? "selection" : "text");
+                Changed(eventId == 20014 ? "selection" : "text", CachedRuntime(sender));
             }
 
             public void HandlePropertyChangedEvent(UIA.IUIAutomationElement sender, int propertyId, object value)
             {
-                Changed(propertyId == 30008 ? "focus" : "property");
+                bool focused = propertyId == AutomationElement.HasKeyboardFocusProperty.Id;
+                Changed(focused ? "focus" : "property", CachedRuntime(sender),
+                        propertyId == ValuePattern.ValueProperty.Id, focused && value is bool && !(bool)value);
             }
 
             public void HandleStructureChangedEvent(UIA.IUIAutomationElement sender, UIA.StructureChangeType kind, Array runtimeId)
@@ -130,15 +159,23 @@ namespace ComputerUse.Windows
                 using (UiaClient.TransactionBudget(300))
                 {
                     root = UiaElement.FromHandle(selected.Native.Handle).Native;
+                    UIA.IUIAutomationCacheRequest cache;
+                    try { cache = UiaClient.Cache(new int[] { AutomationElement.RuntimeIdProperty.Id }); }
+                    catch (COMException) { cache = null; }
                     client.AddStructureChangedEventHandler(root, (UIA.TreeScope)5, null, listener);
                     structure = true;
                     // HasKeyboardFocus changes are scoped. Global focus
                     // callbacks cannot be restricted to the selected window.
-                    client.AddPropertyChangedEventHandler(root, (UIA.TreeScope)5, null, listener, new int[] { AutomationElement.HasKeyboardFocusProperty.Id, AutomationElement.NameProperty.Id, AutomationElement.IsEnabledProperty.Id, AutomationElement.IsOffscreenProperty.Id, ValuePattern.ValueProperty.Id, TogglePattern.ToggleStateProperty.Id, ExpandCollapsePattern.ExpandCollapseStateProperty.Id, SelectionItemPattern.IsSelectedProperty.Id });
+                    client.AddPropertyChangedEventHandler(root, (UIA.TreeScope)5, cache, listener, new int[] {
+                        AutomationElement.HasKeyboardFocusProperty.Id, AutomationElement.NameProperty.Id,
+                        AutomationElement.IsEnabledProperty.Id, AutomationElement.IsOffscreenProperty.Id,
+                        ValuePattern.ValueProperty.Id, TogglePattern.ToggleStateProperty.Id,
+                        ExpandCollapsePattern.ExpandCollapseStateProperty.Id, SelectionItemPattern.IsSelectedProperty.Id
+                    });
                     properties = true;
-                    client.AddAutomationEventHandler(20015, root, (UIA.TreeScope)5, null, listener);
+                    client.AddAutomationEventHandler(20015, root, (UIA.TreeScope)5, cache, listener);
                     text = true;
-                    client.AddAutomationEventHandler(20014, root, (UIA.TreeScope)5, null, listener);
+                    client.AddAutomationEventHandler(20014, root, (UIA.TreeScope)5, cache, listener);
                     selection = true;
                 }
 
@@ -152,7 +189,8 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal object Wait(string session, NativeWindowRecord selected, string after, int milliseconds, Request request)
+        internal object Wait(string session, NativeWindowRecord selected, string after, int milliseconds,
+                             Request request, NativeReadStore store)
         {
             double start = Wire.Now, end = Math.Min(request.Deadline, start + milliseconds);
             string reason = "unavailable";
@@ -179,10 +217,22 @@ namespace ComputerUse.Windows
 
             request.Check();
             selected.Native.Validate();
-            var kinds = reason == "unavailable" ? new string[0] : active.KindsSince(after);
+            string runtime = null, next = null, valueRuntime = null, focusRuntime = null;
+            var kinds = reason == "unavailable" ? new string[0] : active.KindsSince(
+                after, out runtime, out next, out valueRuntime, out focusRuntime);
             if (reason != "unavailable")
                 reason = kinds.Length == 0 ? "timeout" : "event";
-            return Wire.Obj("kind", "readChange", "session", session, "surface", selected.Native.Scope, "after", after, "reason", reason, "events", kinds, "elapsedMs", Math.Max(0, (int)(Wire.Now - start)));
+            var result = Wire.Obj("kind", "readChange", "session", session, "surface", selected.Native.Scope,
+                                  "after", after, "reason", reason, "events", kinds,
+                                  "elapsedMs", Math.Max(0, (int)(Wire.Now - start)));
+            string node = store.EventNode(selected.Native.Scope, runtime);
+            string valueNode = store.EventNode(selected.Native.Scope, valueRuntime);
+            string focusNode = store.EventNode(selected.Native.Scope, focusRuntime);
+            if (node != null) result["sourceNode"] = node;
+            if (valueNode != null) result["valueSourceNode"] = valueNode;
+            if (focusNode != null) result["focusSourceNode"] = focusNode;
+            if (node != null || valueNode != null) result["nextToken"] = next;
+            return result;
         }
 
         public void Dispose() { subscriptions.Dispose(); }

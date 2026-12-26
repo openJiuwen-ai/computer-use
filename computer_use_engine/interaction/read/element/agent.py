@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Explicit v6 subtree reads, with fixed targets and opaque relation cursors."""
@@ -10,10 +9,13 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline, SnapshotRenderRequest
+from computer_use.interaction.read.acquisition.change_events import element_baseline
 from computer_use.interaction.read.acquisition.components.support import require_observation_session
 from computer_use.interaction.read.presentation.content import template, tree_heading
 from computer_use.interaction.read.presentation.document import DisplayDocument
+from computer_use.interaction.read.views import freshness
 from computer_use.interaction.read.views.publication import publish, tree_document
 from computer_use.session.events import explicit_observation_completed
 from computer_use.session.interfaces import LookupContext, SurfaceOwner
@@ -87,17 +89,17 @@ class AgentElementReadPipeline:
                 raise local_failure("this cursor is not a tree continuation")
             page = controller.pages.resolve(cursor, target)
             if "nativeRelationPages" in controller.transport.capabilities:
-                options: Record = dict(relation_page=page)
+                options: Record = {"relation_page": page}
             else:
                 if page["property"] not in ("AXChildren", "Children", "children"):
                     raise local_failure(
                         "this provider cannot page that native relation",
                         "unsupported_operation",
                     )
-                options: Record = dict(children_page={key: page[key] for key in ("cursor", "limit")})
+                options: Record = {"children_page": {key: page[key] for key in ("cursor", "limit")}}
         else:
             options: Record = (
-                dict(children_page=dict(cursor=None, limit=min(128, max_nodes - 1)))
+                {"children_page": {"cursor": None, "limit": min(128, max_nodes - 1)}}
                 if max_nodes > 1 and "nativeNodePages" in controller.transport.capabilities
                 else {}
             )
@@ -157,6 +159,35 @@ class AgentElementReadPipeline:
                     state.refs[ref][field] = snapshot[field]
         return state.refs[selected]
 
+    def _share_edit(self, ui, binding, tree, stamp, until_text):
+        if until_text is None:
+            return
+        queue = current_observations(self.controller)
+        pending = queue.pending if queue is not None else None
+        if pending is None or pending.app is not ui or pending.edit is None:
+            return
+        if binding == pending.edit.target and pending.session == self.controller.transport.session_identity:
+            if tree.change_token and not stamp:
+                stamp = {"target": binding, "token": tree.change_token}
+            pending.edit.sample = (tree, stamp)
+
+    async def _subscribe(self, ui, binding, available, generation, budget):
+        stamp = await element_baseline(self.controller, ui, binding, budget)
+        if stamp:
+            require_observation_session(self.controller.port, binding.session, generation)
+            budget = available()
+            if not budget:
+                raise local_failure("element event subscription expired", "deadline_exceeded")
+        return stamp, budget
+
+    async def _wait_for_sample(self, binding, tree, stamp, budget, reserve):
+        delay = min(100, budget - reserve)
+        if freshness.valid_baseline(stamp):
+            await freshness.await_changes(self.controller, stamp, delay_ms=delay)
+            return
+        with self.controller.port.calls.claim(budget) as remaining:
+            await self.controller.reader.reader.wait_for_change(binding, tree, remaining, delay_ms=delay)
+
     async def run(
         self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None, *,
         until_text: str | None = None, available: Callable[[], int] | None = None,
@@ -169,26 +200,22 @@ class AgentElementReadPipeline:
         while True:
             self.controller.interfaces.validate_snapshot(ui, snapshot)
             started = monotonic()
+            stamp, budget = await self._subscribe(ui, snapshot["binding"], available, generation, budget)
             tree, selected = await self._sample(ui, snapshot, cursor, timeout_ms=budget)
             prepared = self.preparation.run(
                 SnapshotRenderRequest(
                     tree, compact=True, public_api=True, share_descriptions=False, until_text=until_text
                 )
             )
-            if prepared.matches_until_text():
+            if prepared.matches_until_text() or available is None:
                 break
             # Do not trade a usable last sample for an already overdue query.
             # Native notifications wake the next check, they do not prove a match.
-            if available is None:
-                break
             reserve = max(25, int((monotonic() - started) * 1500))
             budget = available()
             if budget <= reserve:
                 break
-            with self.controller.port.calls.claim(budget) as remaining:
-                await self.controller.reader.reader.wait_for_change(
-                    snapshot["binding"], tree, remaining, delay_ms=min(100, budget - reserve)
-                )
+            await self._wait_for_sample(snapshot["binding"], tree, stamp, budget, reserve)
             require_observation_session(self.controller.port, snapshot["binding"].session, generation)
             budget = available()
             if budget <= reserve:
@@ -196,6 +223,7 @@ class AgentElementReadPipeline:
         # Even the final poll may have uncovered retirement of this object.
         self.controller.interfaces.validate_snapshot(ui, snapshot, allow_unknown=True)
         fresh = self._retain(ui, snapshot, tree, selected)
+        self._share_edit(ui, snapshot["binding"], tree, stamp, until_text)
         document = DisplayDocument.join(
             (
                 template("Element {0}:", fresh["source"]["ref"]),

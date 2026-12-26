@@ -136,3 +136,9 @@ def test_patch_is_switched_on_by_default(monkeypatch):
     assert patch.enabled() is True
     monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "0")
     assert patch.enabled() is False
+
+
+def test_patch_accepts_exactly_forty_percent_but_not_more():
+    changed = BASE.replace("Downloads", "Music").replace("Documents", "Files")
+    assert patch.from_baseline(BASE, changed, age=0) is not None
+    assert patch.from_baseline(BASE, changed.replace("Open", "Close"), age=0) is None

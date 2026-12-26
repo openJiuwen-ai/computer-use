@@ -30,6 +30,15 @@ internal static class WindowsSearchForm
         var timer = new Timer { Interval = 25 };
         var serializer = new JavaScriptSerializer();
         timer.Tick += (s, e) => {
+            if (args.Length == 3 && args[2] == "event-probe")
+            {
+                string next = Path.Combine(args[0], "next.txt");
+                if (File.Exists(next))
+                {
+                    search.Text = File.ReadAllText(next);
+                    File.Delete(next);
+                }
+            }
             var state = serializer.Serialize(new {
                 hwnd = host.Handle.ToInt64(), text = search.Text, neighbor = neighbor.Text,
                 submitted, changes, lastText = last, selected = host.ActiveControl == search ? "search" : "other"

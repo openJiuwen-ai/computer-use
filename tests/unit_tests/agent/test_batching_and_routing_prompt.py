@@ -20,6 +20,8 @@ def test_default_toolkit_enables_multi_step_script_batching_guidance():
         assert "visual='auto'" in prompt
         assert "After that tree has named the controls" in prompt
         assert "Read the full window tree again after navigation." in prompt
+        assert "with app.observe() as updates:" in prompt
+        assert "updates.wait_until(" in prompt
     finally:
         asyncio.run(toolkit.close())
 

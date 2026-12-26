@@ -14,6 +14,7 @@ from computer_use.diagnostics import diagnostic, local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.pipeline import SessionPipeline
+from computer_use.interaction.read.acquisition.change_events import index_source
 from computer_use.interaction.read.acquisition.images.desktop.service import NativeDesktopReader
 from computer_use.interaction.read.acquisition.reader import (
     CapturedField,
@@ -300,6 +301,8 @@ class SessionController:
                 **({"action_aliases": row["action_aliases"]} if row.get("action_aliases") else {}),
                 **({"native_window_outside": True} if row.get("native_window_outside") else {}),
             )
+            if target.capture is None and not row.get("native_window_outside"):
+                index_source(row["reference"], snapshots[row["reference"]]["binding"])
         return snapshots
 
     async def act(self, method: str, params: Record, owner: object | None = None) -> ActionResult:
