@@ -13,13 +13,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 from computer_use import ClickOption, Frame
+from computer_use.realtime_interface import Action, Runtime, parse
+from computer_use.realtime_interface.desktop import Screen
+from computer_use.realtime_interface.protocol import lines
 from PIL import Image
 
-from interface_adapter.realtime_interface import Action, Runtime, parse
-from interface_adapter.realtime_interface.desktop import Screen
-from interface_adapter.realtime_interface.protocol import lines
-
-MODULE = "interface_adapter.realtime_interface"
+MODULE = "computer_use.realtime_interface"
 SENT = SimpleNamespace(status="dispatched", detail="input accepted", impact="native progress")
 
 

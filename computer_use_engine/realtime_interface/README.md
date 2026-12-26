@@ -2,12 +2,12 @@
 
 提供一个由多个调用方共享的电脑操作运行时。当前面向 macOS 全局前台模式，使用本仓的 `computer_use` SDK。只依赖基础 SDK 和随包安装的 Pillow。上层决定模型、提示词、历史、何时思考、何时调用和何时结束。
 
-在仓库根目录按 [SDK 说明](../../README_CN.md) 安装当前工作树，准备驱动并授权辅助功能、屏幕录制。已有旧版可编辑安装的环境需要重新安装，以注册新增包 `computer_use_realtime`。
+在仓库根目录按 [SDK 说明](../../README_CN.md) 安装当前工作树，准备驱动并授权辅助功能、屏幕录制。实时接口随 SDK 一同安装，使用子模块 `computer_use.realtime_interface`。
 
 ## 读取与执行
 
 ```python
-from computer_use_realtime import Runtime
+from computer_use.realtime_interface import Runtime
 
 with Runtime("hybrid") as desktop:
     current = desktop.observe(timeout=10)
@@ -70,5 +70,5 @@ def step(desktop, generate_commands):
 从仓库根目录在已安装 SDK 的环境执行。测试以模拟连接代替真实桌面输入。
 
 ```sh
-python -m unittest discover -s interface_adapter/realtime_interface/tests
+python -m unittest discover -s computer_use_engine/realtime_interface/tests
 ```
