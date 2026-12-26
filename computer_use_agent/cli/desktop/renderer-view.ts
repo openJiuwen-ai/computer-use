@@ -255,8 +255,10 @@ function releaseTask() {
   const spoken = voiceState.transcript ? `<div class="transcript">${escapeText(voiceState.transcript)}</div>` : "";
   if (task?.running) {
     if (ui.folded) return "";
+    const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
+    const heard = spoken && task.question !== voiceState.transcript ? spoken : "";
     const step = task.progress || task.phase;
-    return `<div class="task">${spoken}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
+    return `<div class="task">${said}${heard}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
   }
   const { missing, label } = permissionSummary();
   if (ui.folded && (task || missing.length)) {

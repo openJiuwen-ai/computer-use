@@ -255,8 +255,8 @@ test("release keeps the input and replaces only send with stop during execution"
       ui.folded = folded;
       if (folded) assert.equal(releaseTask(), "");
       else {
+        assert.match(releaseTask(), /你好/);
         assert.match(releaseTask(), /操作中/);
-        assert.doesNotMatch(releaseTask(), /你好/);
       }
       assert.match(inputControls(), /data-act="stop"/);
       if (!folded) assert.match(inputControls(), /停止/);
@@ -298,6 +298,7 @@ test("release changes the mic in place while listening, speaking, running and aw
     assert.match(releaseTask(), /新建一个文件夹/);
     const task = new PanelTask("voice", { kind: "voice", text: "新建一个文件夹" });
     setTask(task);
+    voiceState.transcript = "";
     for (const folded of [false, true]) {
       ui.folded = folded;
       if (folded) assert.equal(releaseTask(), "");
@@ -323,23 +324,25 @@ test("release changes the mic in place while listening, speaking, running and aw
   }
 });
 
-test("release shows only the current step while a task is running", () => {
+test("release shows the task and only the current step while a task is running", () => {
   const { PanelTask, releaseTask, setTask } = panel(false);
   const task = new PanelTask("1", { kind: "voice", text: "在 VS Code 里新建文件" });
   setTask(task);
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
   assert.match(releaseTask(), /操作中/);
-  assert.doesNotMatch(releaseTask(), /在 VS Code 里新建文件/);
   task.receive({ type: "status", busy: true, step: true, text: "查看当前桌面应用" });
   task.receive({ type: "status", busy: true, step: true, text: "正在核对操作结果…" });
   task.receive({ type: "status", busy: true, text: "文件已经保存到桌面，接下来核对窗口标题" });
   assert.equal(task.question, "在 VS Code 里新建文件");
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
   assert.match(releaseTask(), /正在核对操作结果/);
-  assert.doesNotMatch(releaseTask(), /查看当前桌面应用|文件已经保存到桌面|在 VS Code 里新建文件|操作中/);
+  assert.doesNotMatch(releaseTask(), /查看当前桌面应用|文件已经保存到桌面|操作中/);
   task.receive({ type: "resumed", text: "保存到桌面" });
   assert.equal(task.question, "在 VS Code 里新建文件\n保存到桌面");
+  assert.match(releaseTask(), /保存到桌面/);
   assert.match(releaseTask(), /正在核对操作结果/);
-  assert.doesNotMatch(releaseTask(), /保存到桌面/);
   task.receive({ type: "status", busy: true, step: true, text: "打开 Visual Studio Code" });
+  assert.match(releaseTask(), /在 VS Code 里新建文件/);
   assert.match(releaseTask(), /打开 Visual Studio Code/);
   assert.doesNotMatch(releaseTask(), /正在核对操作结果|查看当前桌面应用/);
 });
