@@ -3,7 +3,7 @@
 """Keep useful desktop observations in the model's tool history."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import pairwise
 
@@ -43,6 +43,37 @@ def _digest(text):
     return sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_TREE_LABELS = {
+    "text field (text-input)": "@field",
+    'text field: Selected text: ""': "@emptySel",
+    "button (collapsed)": "@btn",
+    "text (collapsed)": "@text",
+    "cell (focusable)": "@cell",
+    "text (clickable)": "@clickText",
+}
+_NODE_LABEL = re.compile(
+    r"((?:^[+~ -]?\t*| \| )[0-9]+ )(" + "|".join(map(re.escape, _TREE_LABELS)) + r")(?= |$)",
+    re.MULTILINE,
+)
+
+
+def _short_tree(body):
+    """Factor repeated node labels before generic context offloading."""
+    if len(body) < 1024 or any(alias in body for alias in _TREE_LABELS.values()):
+        return body
+    header, separator, rest = body.partition("\n")
+    counts = Counter(match[2] for match in _NODE_LABEL.finditer(rest))
+    labels = {key: alias for key, alias in _TREE_LABELS.items() if counts[key] >= 12}
+    if not labels:
+        return body
+
+    def shorten(match):
+        return match[1] + labels.get(match[2], match[2])
+
+    legend = "Tree labels: " + " | ".join(f"{alias} = {key}" for key, alias in labels.items())
+    return header + separator + legend + "\n" + _NODE_LABEL.sub(shorten, rest)
+
+
 def remember_observations(message, result):
     # A later operation can fail after a complete observation was delivered.
     # Register its separate tree blocks without discarding errors or receipts.
@@ -57,7 +88,8 @@ def remember_observations(message, result):
         content = strip_annotation(content)
     if not text or (content != text and not content.startswith(text + "\n\n")):
         return
-    observations, offset = [], len(message.content) - len(content)
+    prefix = message.content[: len(message.content) - len(content)]
+    observations, rendered, offset = [], [], len(prefix)
     for block in blocks:
         if block["type"] == "text":
             body = block["text"]
@@ -71,8 +103,13 @@ def remember_observations(message, result):
                 # Element headers lack window/session identity. Like diffs,
                 # they can be trimmed but never deduplicated across replies.
                 full = scoped_tree and tree == body and _FULL_TREE.search(tree)
-                observations.append((offset, offset + len(tree), _digest(tree) if full else None))
+                # Presentation can change, but identity belongs to the original full tree.
+                short = _short_tree(tree)
+                observations.append((offset, offset + len(short), _digest(tree) if full else None))
+                body = short + body.removeprefix(tree)
+            rendered.append(body)
             offset += len(body) + 2
+    message.content = prefix + "\n\n".join(rendered) + content.removeprefix(text)
     # A matched MCP reply with no trees still has known evidence boundaries.
     # Its receipts/errors must not fall back to whole-message truncation.
     message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
