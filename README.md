@@ -160,6 +160,8 @@ Choose one launch command. The default compact view keeps the input visible and 
 
 The first launch installs locked dependencies and compiles the app under `~/.computer-use/desktop/`. Later launches reuse the cached build. Set `ELECTRON_MIRROR` if your network needs a mirror. macOS also builds and signs a local speech and foreground-window helper. Both views use a translucent white background with blur on macOS and higher opacity on Windows and Linux. Reduced transparency and high contrast use a solid surface.
 
+In the developer panel, ordinary local desktop sessions save [command traces](docs/short-commands.md#开发版的本机轨迹) on this machine. View or copy the file path in **调试 → 会话**. Check task and interface text before sharing. Only the fingerprint and byte count are recorded for screenshots.
+
 In **调试 → 耗时**, blue bars show model requests and green bars show tool calls. The legend updates each category’s cumulative duration and share of the combined call time as the task runs. Overlapping calls count separately. Click **最长** or a completed step to inspect the round in **轨迹**. Hover or copy to see time ranges and tool call IDs. Standard mode measures between Agent hooks. Realtime mode measures model requests through the full response and desktop dispatch through the local result. The chart starts when host tracing begins. The footer clock starts when the panel starts the task. Gaps are uninstrumented. Unfinished steps are excluded from the longest duration.
 
 Check driver status in **更多操作 → 本机权限** or click the permission indicator in the developer view. Standard dictation on macOS only needs Microphone access. On Windows, allow desktop apps to access the microphone. Text input requires neither.
@@ -176,13 +178,13 @@ Check driver status in **更多操作 → 本机权限** or click the permission
 
 **Launch options**
 
-- Both the panel and `--text` can run scripts and work across applications within your Agent configuration and system permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input. SDK calls such as `app.read(window=ref)` can still target a specific window.
+- The local desktop panel, `--text` and `computer-use-agent` use [streaming SDK commands](docs/short-commands.md) within your Agent configuration and system permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input. SDK calls such as `app.read(window=ref)` can still target a specific window.
 - Linux follows the existing SDK capabilities. X11 can use `xprop` to identify the active window. Wayland support is limited to accessibility.
 - Use `--config` with either entry point to select a `.yaml`, `.yml`, or `.json` file. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
 - Legacy flat configurations still support `API_KEY`, a separate `realtime.json` and the model menu. For multiple models, put each connection under `models` and use `api_key_env` to name the standard model’s credential variable. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
 
-In standard mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
+In standard mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Local desktop actions can start as soon as their delimiter arrives while the model generates the following actions.
 
 #### Optional realtime audio and video
 
@@ -195,7 +197,7 @@ uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
 
 Realtime panel tasks enable desktop actions and follow the initial foreground window, then the window identified by tool observations. A verified target screenshot from the tool receipt can supply a missing frame. The host controls global input. Realtime tasks require explicit authorization through top-level `allow_global_input: true` in the shared configuration. Set `max_calls` to limit realtime tool calls.
 
-Follow-up audio uses the same realtime connection and may incur charges. Switching from a realtime launch to standard mode uses built-in MCP with global input disabled. [Setup and tests (中文)](docs/realtime.md)
+Follow-up audio uses the same realtime connection and may incur charges. Switching from a realtime launch to standard mode uses the local SDK with global input disabled. [Setup and tests (中文)](docs/realtime.md)
 
 ## Interactive examples
 

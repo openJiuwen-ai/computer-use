@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. Run directly with the CLI
 
-The same agent can also run from the CLI. First run `uv run --python 3.12 --no-sync computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.yaml`. Existing `config.json` files remain supported when `config.yaml` is absent. Start a conversation or pass a task to execute once:
+The local CLI uses [streaming SDK commands](short-commands.md). Custom MCP and browser sessions continue to use the agent above. First run `uv run --python 3.12 --no-sync computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.yaml`. Existing `config.json` files remain supported when `config.yaml` is absent. Start a conversation or pass a task to execute once:
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent
@@ -115,6 +115,8 @@ uv run --python 3.12 --no-sync computer-use-agent "Open the meeting scheduling f
 To switch between models, use a [model list](examples/models.yaml) in that same file. `computer-use-agent --model-id work` selects a standard model. The floating panel supports every configured protocol.
 
 Run `uv run --python 3.12 --no-sync computer-use-agent --help` for CLI options.
+
+The following history management applies to the DeepAgent returned by `create_agent`. The local command stream keeps receipts and observations within a task and retains the dialogue across tasks.
 
 The model's history retains screenshots by observation scope. An identical screenshot reuses the existing image for
 that scope, preserving its pixels and coordinates. The latest batch of screenshots stays whole. Older tooltip,
