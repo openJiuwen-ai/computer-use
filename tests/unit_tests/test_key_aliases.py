@@ -49,6 +49,16 @@ def test_macos_delete_keys_preserve_command_and_direction():
     assert normalize_key("cmd+ForwardDelete", macos=True) == "super+ForwardDelete"
 
 
+def test_macos_named_modifiers_use_canonical_names_before_duplicate_checks():
+    assert normalize_key("Cmd+w", macos=True) == "super+w"
+    assert normalize_key("Command+Shift+Left", macos=True) == "super+shift+Left"
+    assert normalize_key("Option+Control+Tab", macos=True) == "alt+ctrl+Tab"
+    assert normalize_key("CMD++", macos=True) == "super+literal-plus"
+    for chord in ("Cmd+super+w", "Alt+option+Tab", "Unknown+w", "Command+"):
+        with pytest.raises(ValueError, match="unsupported key or modifiers"):
+            normalize_key(chord, macos=True)
+
+
 @pytest.mark.parametrize("windows", [False, True])
 def test_forward_delete_name_is_macos_only(windows):
     assert normalize_key("ctrl+delete", windows=windows) == "ctrl+Delete"

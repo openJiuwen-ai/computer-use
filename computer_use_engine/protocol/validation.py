@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 from __future__ import annotations
@@ -85,6 +84,7 @@ _PUNCTUATION = "-=[]\\;',./`"
 
 
 _MACOS_KEYS = (*_NAMED_KEYS, "ForwardDelete")
+_MACOS_MODIFIERS = {"cmd": "super", "command": "super", "control": "ctrl", "option": "alt"}
 _MACOS_ALIASES = {**_CANONICAL_KEY_NAMES, "forwarddelete": "ForwardDelete", "空格": "space"}
 
 _WINDOWS_KEYS = (*_NAMED_KEYS, "Insert", "Apps", *[f"F{i}" for i in range(13, 25)])
@@ -131,7 +131,7 @@ def normalize_key(value, *, macos=False, windows=False):
     else:
         *parts, name = value.split("+")
     if macos:
-        parts = ["super" if modifier == "cmd" else modifier for modifier in parts]
+        parts = [_MACOS_MODIFIERS.get(modifier, modifier) for modifier in map(str.lower, parts)]
         names, aliases = _MACOS_KEYS, _MACOS_ALIASES
     else:
         names = _WINDOWS_KEYS if windows else _NAMED_KEYS
