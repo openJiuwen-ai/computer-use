@@ -186,7 +186,11 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
                 send(dict(event, id=str(session.revision)))
 
         trace, rail = ordinary_trace(forward)
-        extra.update(rails=[rail], trace=trace)
+        # Local short commands trace actual model deltas and individual SDK calls.
+        # Only the MCP path needs the framework rail to reconstruct those events.
+        extra["trace"] = trace
+        if config.mcp is not None:
+            extra["rails"] = [rail]
     async with create_cli_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
@@ -218,6 +222,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             trace.record(
                 "session",
                 conversation=session.conversation,
+                agent=type(agent).__name__,
                 model=session.model_name,
                 protocol=settings.get("protocol", "chat_completions"),
                 allow_global_input=config.allow_global_input,

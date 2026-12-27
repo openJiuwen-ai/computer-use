@@ -80,8 +80,9 @@ class Workspace:
         pass
 
     def _visible_times(self):
-        stop = self.offset + 10
-        return OPTIONS[15][self.offset:stop]
+        start = self.offset
+        stop = start + 10
+        return OPTIONS[15][start:stop]
 
     def controls(self):
         if self.window == 7:
@@ -270,8 +271,9 @@ class Workspace:
         }
 
 
-async def trial(model, case, *, timeout=90, progress=False):
-    state = Workspace(case)
+async def trial(model, case, *, timeout=90, progress=False, state=None, agent_type=OrdinaryAgent, on_event=None):
+    if state is None:
+        state = Workspace(case)
     events = []
     output = logging.getLogger(f"{__name__}.progress")
     output.setLevel(logging.INFO)
@@ -295,8 +297,8 @@ async def trial(model, case, *, timeout=90, progress=False):
         "computer_use_agent.ordinary._clock_hint",
         return_value="任务开始时本机时间为 2026-12-27 13:35 星期日 UTC+08:00。相对日期和时间默认以此为基准。\n",
     ):
-        async with OrdinaryAgent(
-            model, config=config, executor=state, trace=trace, output_instructions=_SPEECH
+        async with agent_type(
+            model, config=config, executor=state, trace=trace, output_instructions=_SPEECH, on_event=on_event
         ) as agent:
             timed_out = False
             try:

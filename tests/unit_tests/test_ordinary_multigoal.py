@@ -60,3 +60,27 @@ def test_unknown_result_is_not_confirmed_and_locked_toggle_does_not_move(probe):
     assert unknown["writes"] == 1 and not unknown["record_seen"] and unknown["off_seen"]
     locked = _trial(probe, "blocked", commands)
     assert locked["record_seen"] and not locked["setting_off"] and locked["errors"] == 1
+
+
+def test_deep_comparison_replays_identical_messages_without_network(probe):
+    import short_deep_ab as experiment
+
+    from computer_use_agent.short_deep import DeepCommandAgent
+
+    responses = iter(["read", "windows", "read@w3", "done", "done"] * 2)
+
+    async def stream(**kwargs):
+        yield SimpleNamespace(content=next(responses))
+
+    async def run():
+        agents = {"A": probe.OrdinaryAgent, "B": DeepCommandAgent}
+        return [row async for row in experiment.compare(SimpleNamespace(stream=stream), agents, ["existing"], 5)]
+
+    rows = asyncio.run(run())
+    assert [r["arm"] for r in rows] == ["A", "B", "B", "A"]
+    assert all(r["ok"] for r in rows)
+    assert rows[1]["same_first_input"]
+    for replay in rows[2:]:
+        assert replay["mode"] == "replay" and replay["model_calls"] == replay["http_posts"] == 0
+        assert replay["same_inputs"] and replay["same_actions"] and replay["same_streams"]
+        assert replay["same_effects"] and replay["same_reply"]

@@ -5,6 +5,7 @@
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -175,7 +176,7 @@ def _task_text(task, updates):
     return task
 
 
-class OrdinaryAgent:
+class CommandHost:
     """One ordinary host conversation, with a separate lifetime for each task's bindings."""
 
     tools = ()
@@ -210,7 +211,7 @@ class OrdinaryAgent:
             self.desktop_prompt += f"当前已限定在 {app} 窗口。直接用 read 查看当前界面，不必重新打开应用。\n"
         self.history = []
         self.conversation = self.pending = None
-        self._task_clock = ""
+        self.task_clock = ""
         self.progress = []
         self.interrupted = []
         self.view = ()
@@ -279,7 +280,7 @@ class OrdinaryAgent:
         ]
         return {"result": "compressed"}
 
-    def _outcome(self, decision):
+    def outcome(self, decision):
         if decision.control is not None and not decision.error:
             return decision.control
         last_error = self.progress[-1].get("error") if self.progress else None
@@ -299,172 +300,6 @@ class OrdinaryAgent:
             return "DONE" if effects and all(r.get("status") == "verified" for r in effects) else "UNVERIFIED"
         return _step_result(self.progress) or "已结束。"
 
-    async def _decide(self, query, updates):
-        # Keep compact text turns. Only the latest observation owns live bindings.
-        turns = [UserMessage(content=query)]
-        progress = ActionProgress(query)
-        latest = None
-        warning = None
-        view_index = None
-        earlier_reads = ()
-        reminder = query
-        if self.progress:
-            # Only interrupted batches need progress receipts after a speech revision.
-            interrupted = _brief(self.interrupted)
-            previous = {"receipts": interrupted} if interrupted else {}
-            turns.append(_feedback_message(previous))
-            latest = _feedback_message(previous, reminder)
-            if self.view:
-                view_index = len(turns) - 1
-        literal = None
-        if not self.progress and not getattr(updates, "phrases", None) and (text := quoted_input(query)):
-            self.worker.cancel = ExecutionCancellation()
-            literal = await self.worker.call(lambda session: session.executor.bind_text(text))
-            if query.count(text) == 1:
-                reminder = query.replace(text, f"${literal.index}", 1)
-        history = list(self.history)
-        after_dispatch = False
-        syntax_errors = 0
-        transient = False
-        review_at = None
-        scroll_cycle = False
-        skipped = False
-        choosing_window = False
-        repeat = None
-        task_text = _task_text(reminder, updates)
-        multi_goal = multiple_clauses(task_text)
-        for iteration in range(self.config.max_iterations):
-            image = any(block.get("type") == "image_url" for block in self.view)
-            view_text = self.view[0]["text"] if self.view else ""
-            hints = command_hints(
-                query, self.progress, image=image, literal=literal, view_text=view_text, multi_goal=multi_goal
-            )
-            if warning:
-                hints += PROGRESS_HINT
-            messages = [SystemMessage(content=self.desktop_prompt + self._task_clock + hints), *history, *turns]
-            if transient:
-                messages.append(latest)
-            elif latest is not None:
-                messages[-1] = latest
-            if view_index is not None:
-                index = 1 + len(history) + view_index
-                text = messages[index].content
-                messages[index] = UserMessage(content=[{"type": "text", "text": text}, *earlier_reads, *self.view])
-            stalled = (
-                multi_goal and progress.revisits >= 3 and not progress.scroll.explicit and not long_dropdown(view_text)
-            )
-            reviewing = iteration == review_at or repeat
-            needs_guidance = choosing_window or stalled or (progress.scroll.period and not progress.scroll.explicit)
-            if reviewing or needs_guidance:
-                # Reuse the actual last view and evidence. The tentative finish and
-                # the review request both stay out of the next action's history.
-                content = messages[-1].content
-                blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
-                if repeat:
-                    blocks = [
-                        *blocks,
-                        {"type": "text", "text": json.dumps({"prior_input": repeat}, ensure_ascii=False)},
-                    ]
-                    instruction = repeat_check(self.panel)
-                elif iteration == review_at:
-                    instruction = completion_check(self.panel)
-                elif choosing_window:
-                    instruction = (
-                        "按当前列表选与未完成项最相关的窗口，直接用 open@w编号 切换，或用 read@w编号 查看。"
-                        "裸 read 会替换当前编号表。不要重复提交。"
-                    )
-                elif progress.scroll.period:
-                    instruction = scroll_guidance(skipped, self.panel, dropdown=progress.scroll.dropdown)
-                else:
-                    instruction = navigation_hint(self.panel)
-                messages[-1] = UserMessage(content=[*blocks, {"type": "text", "text": instruction}])
-            size = _fit_history(messages, len(history), self.config.context_window)
-            history_end = 1 + size
-            history = messages[1:history_end]
-            decision = Decision(self, after_dispatch=after_dispatch, progress=progress, reviewed=repeat)
-            try:
-                async with asyncio.timeout(self.timeout):
-                    await decision.run(messages)
-            finally:
-                self.progress.extend(decision.receipts)
-            # Only the immediately preceding decision can request another view on a syntax error.
-            after_dispatch = decision.observed_dispatch()
-            # A failed refresh must not turn a pre-input read into evidence of the input's effect.
-            last = decision.receipts[-1] if decision.receipts else None
-            refresh_failed = last and last["op"] == "observe" and not last["ok"]
-            view = () if refresh_failed else latest_view(decision.blocks)
-            evidence = observed_evidence(decision, self.view, view, task_text if multi_goal else "")
-            earlier_reads, notices, unseen = batch_extras(decision, view)
-            if notices:
-                evidence["observed_notices"] = notices
-            progress.remember_dialog(decision, self.view, view, evidence)
-            if view or refresh_failed:
-                self.view = view
-                view_index = None
-            if decision.changed or (updates and updates.changed):
-                self.interrupted.extend(decision.receipts)
-                return "WAIT"
-            skipped = decision.scroll_skipped
-            repeat = decision.repeat_review
-            if repeat:
-                if self.trace:
-                    self.trace.record("repeat_review", effect="none")
-                continue
-            if skipped:
-                progress.scroll.skipped += 1
-                if self.trace:
-                    self.trace.record("scroll_skipped", effect="none", attempts=progress.scroll.skipped)
-                if progress.scroll.skipped >= 3:
-                    return "UNVERIFIED" if self.panel else "已停止重复滚动，任务未完成。请核对已执行的操作。"
-                continue
-            if decision.end == "finish" or decision.control is not None:
-                # A quoted answer (including "DONE") has a finish end AND a value.
-                done = decision.control is None or (decision.end is None and decision.control == "DONE")
-                can_review = review_at is None and iteration + 1 < self.config.max_iterations
-                needs_review = can_review and (scroll_cycle or multi_goal)
-                if done and not decision.error and needs_review:
-                    review_at = iteration + 1
-                    if self.trace:
-                        self.trace.record(
-                            "completion_review", reason="scroll_cycle" if scroll_cycle else "multiple_clauses"
-                        )
-                    continue
-                return self._outcome(decision)
-            # An unexecuted malformed reply gets one correction, not another
-            # permanent dialogue pair. Real receipts and fresh views survive.
-            syntax_errors = syntax_errors + 1 if decision.syntax_error else 0
-            transient = decision.syntax_only and not decision.receipts
-            if not transient:
-                choosing_window = bool(
-                    (multi_goal or progress.scroll.period and not progress.scroll.explicit)
-                    and view
-                    and decision.receipts
-                    and decision.receipts[-1]["op"] == "windows"
-                    and decision.receipts[-1]["ok"]
-                )
-            warning = progress.check(decision, view)
-            scroll_cycle |= bool(progress.scroll.period)
-            folded = 0
-            if not transient:
-                folded = progress.scroll.fold(turns, decision)
-                if accepted := decision.history_output:
-                    turns.append(AssistantMessage(content=accepted))
-                if view or earlier_reads:
-                    view_index = len(turns)
-                turns.append(_feedback(decision, folded=folded, evidence=evidence))
-            latest = _feedback(
-                decision,
-                warning,
-                task=reminder,
-                syntax_errors=syntax_errors,
-                folded=folded,
-                evidence=evidence,
-                notices=unseen,
-            )
-        self.exhausted = True
-        decision.error = decision.error or "已达到本次操作轮数上限"
-        return self._outcome(decision)
-
     async def stream(self, inputs):
         conversation = inputs["conversation_id"]
         if self.conversation != conversation:
@@ -473,7 +308,7 @@ class OrdinaryAgent:
         updates = turn_updates.get()
         # A pending speech revision belongs to the original task, even across midnight.
         if self.pending is None or self.pending is not updates:
-            self._task_clock = _clock_hint()
+            self.task_clock = _clock_hint()
         if self.pending is not None and self.pending is not updates:
             await self._clear_task()
         if self.config.check_desktop and not self.checked:
@@ -512,6 +347,221 @@ class OrdinaryAgent:
                 await self._clear_task()
 
 
+class OrdinaryAgent(CommandHost):
+    """Reference scheduler for the direct SDK path."""
+
+    async def _decide(self, query, updates):
+        turn = CommandTurn(self, query, updates)
+        await turn.prepare()
+        while True:
+            decision, messages = turn.request()
+            result = await turn.run(decision, messages)
+            if result is not None:
+                return result
+
+
+class CommandTurn:
+    """Build one model request and incorporate its effects, independently of scheduling."""
+
+    def __init__(self, host, query, updates):
+        self.host = host
+        self.query = query
+        self.updates = updates
+        self.iteration = 0
+        # Keep compact text turns. Only the latest observation owns live bindings.
+        self.turns = [UserMessage(content=self.query)]
+        self.progress = ActionProgress(self.query)
+        self.latest = None
+        self.warning = None
+        self.view_index = None
+        self.earlier_reads = ()
+        self.reminder = self.query
+        self.task_text = self.query
+        self.multi_goal = False
+        if host.progress:
+            # Only interrupted batches need progress receipts after a speech revision.
+            interrupted = _brief(host.interrupted)
+            previous = {"receipts": interrupted} if interrupted else {}
+            self.turns.append(_feedback_message(previous))
+            self.latest = _feedback_message(previous, self.reminder)
+            if host.view:
+                self.view_index = len(self.turns) - 1
+        self.literal = None
+        self.history = list(host.history)
+        self.after_dispatch = False
+        self.syntax_errors = 0
+        self.transient = False
+        self.review_at = None
+        self.scroll_cycle = False
+        self.skipped = False
+        self.choosing_window = False
+        self.repeat = None
+
+    async def prepare(self):
+        host = self.host
+        if not host.progress and not getattr(self.updates, "phrases", None) and (text := quoted_input(self.query)):
+            host.worker.cancel = ExecutionCancellation()
+            self.literal = await host.worker.call(lambda session: session.executor.bind_text(text))
+            if self.query.count(text) == 1:
+                self.reminder = self.query.replace(text, f"${self.literal.index}", 1)
+        self.task_text = _task_text(self.reminder, self.updates)
+        self.multi_goal = multiple_clauses(self.task_text)
+
+    def request(self):
+        host = self.host
+        image = any(block.get("type") == "image_url" for block in host.view)
+        view_text = host.view[0]["text"] if host.view else ""
+        hints = command_hints(
+            self.query,
+            host.progress,
+            image=image,
+            literal=self.literal,
+            view_text=view_text,
+            multi_goal=self.multi_goal,
+        )
+        if self.warning:
+            hints += PROGRESS_HINT
+        messages = [SystemMessage(content=host.desktop_prompt + host.task_clock + hints), *self.history, *self.turns]
+        if self.transient:
+            messages.append(self.latest)
+        elif self.latest is not None:
+            messages[-1] = self.latest
+        if self.view_index is not None:
+            index = 1 + len(self.history) + self.view_index
+            text = messages[index].content
+            messages[index] = UserMessage(content=[{"type": "text", "text": text}, *self.earlier_reads, *host.view])
+        stalled = (
+            self.multi_goal
+            and self.progress.revisits >= 3
+            and not self.progress.scroll.explicit
+            and not long_dropdown(view_text)
+        )
+        reviewing = self.iteration == self.review_at or self.repeat
+        needs_guidance = (
+            self.choosing_window or stalled or (self.progress.scroll.period and not self.progress.scroll.explicit)
+        )
+        if reviewing or needs_guidance:
+            # Reuse the actual last view and evidence. The tentative finish and
+            # the review request both stay out of the next action's history.
+            content = messages[-1].content
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+            if self.repeat:
+                blocks = [
+                    *blocks,
+                    {"type": "text", "text": json.dumps({"prior_input": self.repeat}, ensure_ascii=False)},
+                ]
+                instruction = repeat_check(host.panel)
+            elif self.iteration == self.review_at:
+                instruction = completion_check(host.panel)
+            elif self.choosing_window:
+                instruction = (
+                    "按当前列表选与未完成项最相关的窗口，直接用 open@w编号 切换，或用 read@w编号 查看。"
+                    "裸 read 会替换当前编号表。不要重复提交。"
+                )
+            elif self.progress.scroll.period:
+                instruction = scroll_guidance(self.skipped, host.panel, dropdown=self.progress.scroll.dropdown)
+            else:
+                instruction = navigation_hint(host.panel)
+            messages[-1] = UserMessage(content=[*blocks, {"type": "text", "text": instruction}])
+        size = _fit_history(messages, len(self.history), host.config.context_window)
+        history_end = 1 + size
+        self.history = messages[1:history_end]
+        decision = Decision(host, after_dispatch=self.after_dispatch, progress=self.progress, reviewed=self.repeat)
+        return decision, messages
+
+    async def run(self, decision, messages):
+        try:
+            async with asyncio.timeout(self.host.timeout):
+                await decision.run(messages)
+        finally:
+            self.host.progress.extend(decision.receipts)
+        result = self._accept(decision)
+        self.iteration += 1
+        if result is None and self.iteration >= self.host.config.max_iterations:
+            self.host.exhausted = True
+            decision.error = decision.error or "已达到本次操作轮数上限"
+            return self.host.outcome(decision)
+        return result
+
+    def _accept(self, decision):
+        host = self.host
+        # Only the immediately preceding decision can request another view on a syntax error.
+        self.after_dispatch = decision.observed_dispatch()
+        # A failed refresh must not turn a pre-input read into evidence of the input's effect.
+        last = decision.receipts[-1] if decision.receipts else None
+        refresh_failed = last and last["op"] == "observe" and not last["ok"]
+        view = () if refresh_failed else latest_view(decision.blocks)
+        evidence = observed_evidence(decision, host.view, view, self.task_text if self.multi_goal else "")
+        self.earlier_reads, notices, unseen = batch_extras(decision, view)
+        if notices:
+            evidence["observed_notices"] = notices
+        self.progress.remember_dialog(decision, host.view, view, evidence)
+        if view or refresh_failed:
+            host.view = view
+            self.view_index = None
+        if decision.changed or (self.updates and self.updates.changed):
+            host.interrupted.extend(decision.receipts)
+            return "WAIT"
+        self.skipped = decision.scroll_skipped
+        self.repeat = decision.repeat_review
+        if self.repeat:
+            if host.trace:
+                host.trace.record("repeat_review", effect="none")
+            return None
+        if self.skipped:
+            self.progress.scroll.skipped += 1
+            if host.trace:
+                host.trace.record("scroll_skipped", effect="none", attempts=self.progress.scroll.skipped)
+            if self.progress.scroll.skipped >= 3:
+                return "UNVERIFIED" if host.panel else "已停止重复滚动，任务未完成。请核对已执行的操作。"
+            return None
+        if decision.end == "finish" or decision.control is not None:
+            # A quoted answer (including "DONE") has a finish end AND a value.
+            done = decision.control is None or (decision.end is None and decision.control == "DONE")
+            can_review = self.review_at is None and self.iteration + 1 < host.config.max_iterations
+            needs_review = can_review and (self.scroll_cycle or self.multi_goal)
+            if done and not decision.error and needs_review:
+                self.review_at = self.iteration + 1
+                if host.trace:
+                    host.trace.record(
+                        "completion_review", reason="scroll_cycle" if self.scroll_cycle else "multiple_clauses"
+                    )
+                return None
+            return host.outcome(decision)
+        # An unexecuted malformed reply gets one correction, not another
+        # permanent dialogue pair. Real receipts and fresh views survive.
+        self.syntax_errors = self.syntax_errors + 1 if decision.syntax_error else 0
+        self.transient = decision.syntax_only and not decision.receipts
+        if not self.transient:
+            self.choosing_window = bool(
+                (self.multi_goal or self.progress.scroll.period and not self.progress.scroll.explicit)
+                and view
+                and decision.receipts
+                and decision.receipts[-1]["op"] == "windows"
+                and decision.receipts[-1]["ok"]
+            )
+        self.warning = self.progress.check(decision, view)
+        self.scroll_cycle |= bool(self.progress.scroll.period)
+        folded = 0
+        if not self.transient:
+            folded = self.progress.scroll.fold(self.turns, decision)
+            if accepted := decision.history_output:
+                self.turns.append(AssistantMessage(content=accepted))
+            if view or self.earlier_reads:
+                self.view_index = len(self.turns)
+            self.turns.append(_feedback(decision, folded=folded, evidence=evidence))
+        self.latest = _feedback(
+            decision,
+            self.warning,
+            task=self.reminder,
+            syntax_errors=self.syntax_errors,
+            folded=folded,
+            evidence=evidence,
+            notices=unseen,
+        )
+        return None
+
+
 def create_cli_agent(
     model,
     *,
@@ -537,7 +587,14 @@ def create_cli_agent(
             output_instructions=output_instructions,
             rails=rails,
         )
-    return OrdinaryAgent(
+    agent = OrdinaryAgent
+    options = {}
+    if os.environ.get("COMPUTER_USE_SHORT_COMMAND_AGENT") == "deep":
+        from .short_deep import DeepCommandAgent
+
+        agent = DeepCommandAgent
+        options["rails"] = rails
+    return agent(
         model,
         config=config,
         completion_timeout=completion_timeout,
@@ -545,4 +602,5 @@ def create_cli_agent(
         output_instructions=output_instructions,
         trace=trace,
         compact_panel=compact_panel,
+        **options,
     )

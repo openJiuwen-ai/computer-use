@@ -8,6 +8,19 @@ open@"日历"|click["搜索"]|type"项目评审"|key{Enter}
 
 每收到一个顶层 `|`，前面的动作就能进入执行队列。生成后续动作时，唯一的执行线程按顺序操作 SDK。队列最多容纳 8 条待处理命令，满时暂停消费模型流。模型正常结束输出时，解析器提交最后一个完整动作。动作行不带结束符。
 
+## 试用 DeepAgent 调度
+
+本地普通模式默认使用 `OrdinaryAgent`。可在启动命令前设置 `COMPUTER_USE_SHORT_COMMAND_AGENT=deep`，仅对本次进程启用 [DeepAgent 实现](../computer_use_agent/short_deep.py)。浏览器、外部 MCP 和实时模式仍使用原入口。开发面板的 trace 在 `session.agent` 中记录实际实现。
+
+```sh
+COMPUTER_USE_SHORT_COMMAND_AGENT=deep .venv/bin/computer-use-agent
+COMPUTER_USE_SHORT_COMMAND_AGENT=deep .venv/bin/openjiuwen-cua
+```
+
+DeepAgent 管理 ReAct 迭代和工具调度。每批首次需要调用 SDK 时，适配器将该批标识和首个动作名交给内部工具 `desktop_batch`。工具放行后，SDK 依次消费同一条模型流中的动作，仍逐项检查目标和输入权限。已执行的批次无法再次派发。语法修正和完成复核可请求下一轮，单独的答复无需调用桌面工具。
+
+两组共用提示词、模型输入历史、解析器、SDK 和执行反馈。模型看不到内部工具名与批次标识。框架会话只用于当前任务，不保存第二份对话检查点。当前验证版本为 `openjiuwen 0.1.23.post1`。
+
 ## 模型每轮收到什么
 
 普通模式用[分层提示](../computer_use_agent/ordinary_prompt.py)介绍短命令。模型先考虑整个任务，把能确定且已获授权的动作按顺序用 `|` 连起来。当下一步需要新结果时，模型停笔。SDK 在本批结束时自动反馈最新界面和已捕获的提示，异常时附相关回执。末步已经取得观察时直接复用。若只想查看当前界面，单独写 `read`。

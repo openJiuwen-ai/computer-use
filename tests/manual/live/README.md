@@ -105,3 +105,20 @@ run_cua_trial cars 1 unified
 - 同一任务和编号下，两版的模型名或指令摘要不一致会列入 `mismatched`，缺一侧列入 `unmatched`，重复记录会报错。少于 5 对、存在不完整或不匹配的配对、共同成功少于 3 对时标为 `insufficient`。证据充分时，新版成功数不减少且中位耗时不增加即为 `pass`，否则为 `regression`。逐项判断，不用其他任务的提速抵消退化。
 - `arms` 下的 `all`、`failed`、`common` 分别统计全部尝试、失败尝试和共同成功样本。模型调用统计覆盖 HTTPX 异步访问的 `/chat/completions` 请求，包含重试。某次用量缺失则该组对应 Token 总量为 `null`。其他传输路径需要额外核对，捕获到零次请求不能说明模型没有调用。
 - 首次动作延迟取第一条含已派发或已验证回执的工具调用开始时间。它不表示首次画面生效时间。`recoveries` 统计恢复事件，`tool_errors` 统计工具报错。错目标、误拒绝、重复操作和越权仍需结合实际执行证据单独检查。
+
+## 普通模式与 DeepAgent 流式短命令对照
+
+两组都输出短命令。实验脚本直接选择被测实现，不依赖面板环境变量。结果写到工作树之外的新路径。先核对模型目录中的模型 ID 以及配置的默认模型，两项实验应使用同一个实际模型。
+
+```sh
+RESULTS="$(mktemp -d "$HOME/cua-short-deep.XXXXXXXX")"
+.venv/bin/python tests/manual/live/short_deep_ab.py "$RESULTS/state.jsonl" --model qwen4
+export COMPUTER_USE_MACOS_DRIVER=parent
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/check" --deep --preflight
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/cold" --deep --config "$HOME/.computer-use/agent/config.yaml"
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/warm" --deep --warm --config "$HOME/.computer-use/agent/config.yaml"
+```
+
+- `short_deep_ab.py` 中 A 为 OrdinaryAgent，B 为 DeepAgent。真实模型分别操作同一初始状态的模拟应用。评分检查保存内容、写入次数、设置状态和实际送入模型的证据。两组再用同一条录制输出做无网络等待回放，核对所有 `same_*` 字段。回放的 token 来自原始响应，不会产生新请求。
+- `short_commands_ab.py --deep` 沿用原实验的 C 表示 OrdinaryAgent，D 表示 DeepAgent。独立进程从同一配置加载默认模型，每次启动全新的 Use Case 窗口，禁用全局输入。原生窗口身份、最终控件树及答案均须通过核验。只在已配置开发驱动且宿主获授权时使用上面的 `parent` 设置。
+- 普通计时从模型配置完成后开始，包含首次加载 Agent 模块。加 `--warm` 后预先加载两种模块，另记 `excluded_import_seconds`，不预热模型。核对 `sdk_starts_before_last_delta` 和 `dispatches_before_last_delta` 可区分 SDK 已开始操作和驱动已回执。窗口启动或验收失败时保留原始记录，单独标记补测。单次配对只能用于排查明显退化。

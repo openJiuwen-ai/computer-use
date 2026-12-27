@@ -346,3 +346,28 @@ def test_initial_fixture_rechecks_a_transient_catalogue_failure_before_any_actio
     verifier.list_windows.side_effect = [local_failure("directory unavailable", "timeout"), full]
     assert runner._window(verifier) is full.windows[0]
     verifier.app.assert_not_called()
+
+
+def test_deep_schedule_is_balanced_and_keeps_failures_separate(runner):
+    pairs = runner.selection(None, schedule=runner.DEEP_SCHEDULE)
+    assert pairs == (("cars", "C"), ("cars", "D"), ("studio", "D"), ("studio", "C"))
+    rows = [
+        {"case": case, "arm": arm, "model": "M", "query_hash": case, "ok": index != 2}
+        for index, (case, arm) in enumerate(pairs)
+    ]
+    report = runner.compare(rows, schedule=pairs)
+    assert list(report["common"]) == ["cars"]
+    assert report["arms"]["D"]["failed"] == ["studio"]
+    assert report["arms"]["C"]["passed"] == 2
+
+
+def test_empty_visible_catalogue_verifies_by_original_window_reference_only(runner, monkeypatch):
+    verifier = _desktop()
+    initial = verifier.list_windows.return_value.windows[0]
+    verifier.list_windows.return_value = SimpleNamespace(windows=(), stop_reasons=())
+    verifier.app.return_value.read.return_value.text = "pinned current tree"
+    clock = iter((0.0, 5.0))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    assert runner._read_tree(verifier, initial) == "pinned current tree"
+    verifier.app.assert_called_once_with(initial.app_id)
+    verifier.app.return_value.read.assert_called_once_with(window=initial.window_ref, view="tree", full=True)

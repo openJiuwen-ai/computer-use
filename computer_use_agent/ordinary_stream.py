@@ -157,6 +157,10 @@ class DesktopWorker:
             self.pool.shutdown()
 
 
+class _CommandError(ValueError):
+    """A recoverable response error. Provider exceptions must never become command feedback."""
+
+
 class Decision:
     """A queue is private to one completion. No generator or model retry can replay it."""
 
@@ -183,6 +187,7 @@ class Decision:
         self._stop = threading.Event()
         self._closed = False
         self._producer = None
+        self.start_batch = None
         self.output = []
         self.end = None
         self.control = None
@@ -253,9 +258,9 @@ class Decision:
         def parsed(commands):
             try:
                 yield from commands
-            except ValueError:
+            except ValueError as exc:
                 self._invalid_tail = True
-                raise
+                raise _CommandError(str(exc)) from exc
 
         async def ready(commands):
             for command in parsed(commands):
@@ -312,7 +317,7 @@ class Decision:
                 usage = {"tokens": self.tokens} if self.tokens is not None else {}
                 self.trace.response(self.number, "".join(self.output), (), **usage)
             if finish_reason not in (None, "stop", "end_turn", "stop_sequence"):
-                raise ValueError("Model output was interrupted. Check prior receipts before continuing.")
+                raise _CommandError("Model output was interrupted. Check prior receipts before continuing.")
             text = "".join(self.output).strip()
             waiting = self.agent.speech and text == "WAIT"
             if waiting or (self.agent.panel and _panel_control(text)):
@@ -340,6 +345,11 @@ class Decision:
         return not self.changed
 
     async def _step(self, step, *, automatic=False):
+        # A hosted batch waits for the framework tool before its first SDK call.
+        # Recheck the speech revision and cancellation after that boundary.
+        if self.start_batch is not None:
+            await self.start_batch(step.op)
+            self.start_batch = None
         if not await self._current():
             return False
         if self.agent.pause:
@@ -443,7 +453,7 @@ class Decision:
             if self._stop.is_set():
                 return
             if isinstance(item, Exception):
-                if not isinstance(item, ValueError):
+                if not isinstance(item, _CommandError):
                     raise item
                 # A queued parse error only governs feedback if earlier SDK
                 # operations completed and the consumer actually reached it.
