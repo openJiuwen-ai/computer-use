@@ -17,7 +17,7 @@ from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.ordinary import OrdinaryAgent
 
 
-def test_only_the_latest_paired_view_survives_while_commands_and_receipts_remain():
+def test_only_the_latest_paired_view_survives_while_commands_and_errors_remain():
     task = "选中订单并打开详情，然后核对配送方式"
     replies = ["read", "click 4", "click 5", "click 6", '"已查看详情"']
     views = [
@@ -70,10 +70,9 @@ def test_only_the_latest_paired_view_survives_while_commands_and_receipts_remain
                 },
             ]
         ]
-        if turn >= 2:
-            assert "dispatched" in str(feedback[1])
+        assert all("receipts" not in row for i, row in enumerate(payloads) if i != 2)
         if turn >= 3:
-            assert "目标失效" in str(feedback[2])
+            assert "目标失效" in str(feedback[2]) and payloads[2]["receipts"]
 
 
 def test_latest_feedback_tracks_each_task_even_without_an_image_or_a_valid_command():

@@ -74,7 +74,7 @@ class ExecutionCancellation:
 
 
 @contextmanager
-def execution_scope(executor, cancellation=None):
+def execution_scope(executor, cancellation=None, *, batch_observations=False):
     if cancellation is not None:
         cancellation.track_executor(executor)
     owner = _executor.set(executor)
@@ -82,7 +82,7 @@ def execution_scope(executor, cancellation=None):
     try:
         with (
             cancellation_scope(cancellation.cancelled.is_set if cancellation is not None else None),
-            observation_scope(),
+            observation_scope(batch=batch_observations),
         ):
             yield
     finally:

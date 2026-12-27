@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Shared execution of a selected native command within its existing call scope."""
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING
 from computer_use.interaction.write.model import AttemptOutcome, RecordedStep
 from computer_use.interaction.write.progress import failure
 from computer_use.native.contracts import Dispatch
+from computer_use.session.events import before_input
 
 if TYPE_CHECKING:
     from computer_use.interaction.write.model import NativeInvocation
@@ -43,6 +43,7 @@ async def send_native_unit(invocation: NativeInvocation, native: NativePort, sta
     if check is not None:
         await check()
         budget = min(budget, bound.remaining())
+    before_input()
     state.steps.append(RecordedStep(command))
     try:
         step = await native.execute(bound.operation, len(state.steps), command, budget)

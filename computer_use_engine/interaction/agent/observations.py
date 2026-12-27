@@ -28,7 +28,7 @@ from computer_use.native.queries import write_result_observation
 from computer_use.native.query.directory import select_surface
 from computer_use.native.scopes import window_binding
 from computer_use.session.capture_options import visual_text_scope
-from computer_use.session.events import observation_after_receipt
+from computer_use.session.events import input_check, observation_after_receipt
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import (
@@ -72,7 +72,7 @@ def current_observations(controller):
         executor = getattr(controller, "_executor", None)
         if executor is None:
             return None
-        script.queues[controller] = ScriptObservations(controller, executor)
+        script.queues[controller] = ScriptObservations(controller, executor, batch=script.batch)
     return script.queues[controller]
 
 
@@ -123,6 +123,7 @@ class _Capture:
     result: PendingObservation
     outcome: ObservedAction | None = None
     edit: LocalEdit | None = None
+    check: Callable | None = None
 
     def covers(self, request):
         """Decide only whether a following request needs this UI before proceeding."""
@@ -189,9 +190,10 @@ class _ProtectedInput:
 class ScriptObservations:
     """Serialize each input, its protected response and its one pending capture."""
 
-    def __init__(self, controller, executor):
+    def __init__(self, controller, executor, *, batch=False):
         self.controller = controller
         self.executor = executor
+        self._batch = batch
         self.pending = None
         self._modal = None
         self._detached = False
@@ -209,6 +211,15 @@ class ScriptObservations:
             try:
                 with release_owned_resource():
                     return await complete(pending.outcome, primary)
+            except ComputerUseError as error:
+                # The monitor belongs to the original write, even when the next
+                # SDK call is the one that joins its return. Hand the failure
+                # to that batch once, without charging it to the next action
+                # or losing the entire batch when its scope closes.
+                if pending.check is None:
+                    raise
+                pending.check("failed", f"输入后的前台恢复失败，保留原派发结果。{error}")
+                return None
             finally:
                 result.seal_impact()
                 self.executor.forget_foreground_return(self)
@@ -315,7 +326,17 @@ class ScriptObservations:
             if pending is not None and (
                 pending.session != self.controller.transport.session_identity or not pending.covers(request)
             ):
-                await self.publish()
+                explicit_window = (
+                    isinstance(request, ObserveUI) and request.window is not None and request.menu_path is None
+                )
+                if self._batch and explicit_window and pending.session == self.controller.transport.session_identity:
+                    # An explicitly addressed new window needs its own live
+                    # read. A private view of the previous window cannot supply
+                    # that binding, or become the new window's input context.
+                    await self._finish_response()
+                    self.supersede()
+                else:
+                    await self.publish()
             # An implicit key resolves its live receiver before the
             # first input claim. All other writes must join the prior owner now.
             shared_key = (
@@ -427,12 +448,14 @@ class ScriptObservations:
         result = PendingObservation(self.finish)
         self.pending = _Capture(
             _app(request.owner), session, receipt, current_operation_budget().operation_id, related, observe, result,
-            edit=edit,
+            edit=edit, check=input_check(),
         )
         return result
 
     def supersede(self):
         if self.pending is not None:
+            if self.pending.check is not None:
+                self.pending.check("superseded")
             self.pending.result.settle()
             self.pending = None
 
@@ -443,6 +466,8 @@ class ScriptObservations:
         result = self.controller.adapters.action_result(pending.receipt, observation=outcome)
         pending.result.settle(result)
         self.pending = None
+        if pending.check is not None:
+            pending.check("observed" if outcome.observation is not None else "unconfirmed", outcome.observation_status)
         data = observation_data(outcome.observation) or {}
         original = window_binding(pending.related.original)
         child = _selected_modal(data.get("directory"), original)
@@ -540,7 +565,8 @@ class ScriptObservations:
 
 
 class _Script:
-    def __init__(self):
+    def __init__(self, *, batch=False):
+        self.batch = batch
         self._token = None
         self.queues = {}
         self.closed = False
@@ -572,12 +598,17 @@ class _Script:
 
 
 @contextmanager
-def observation_scope():
+def observation_scope(*, batch=False):
     """Limit outstanding reads to this script, including copied worker contexts."""
     previous = _script.get()
     if previous is not None:
         previous.finish()
-    with _Script() as script:
+    with _Script(batch=batch) as script:
+        if batch:
+            # A short-command batch owns its final read. Still close all input
+            # resources, but never start a redundant capture after that read.
+            yield
+            return
         try:
             yield
         except Exception as primary:

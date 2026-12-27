@@ -11,8 +11,7 @@ from dataclasses import dataclass
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
-from computer_use.interaction.read.views.notices import baseline, notice_feedback
-from computer_use.session.observation_data import observation_data
+from computer_use.interaction.read.views.notices import notice_feedback, notice_input, notice_read
 from computer_use.session.operations import host_cancelled
 from computer_use.session.results import display_read_results, displayed_read
 from computer_use.types import ClickOption
@@ -41,12 +40,6 @@ class _Binding:
     @property
     def address(self):
         return self.point if self.point is not None else self.element
-
-
-def _receipt(result):
-    """A successful dispatch alone is not evidence of a verified UI change."""
-    # Let the batch boundary request the next observation, without forcing deferred reads here.
-    return {"status": result.status, "target": result.target, "detail": result.detail}
 
 
 def _after_action(error, receipt):
@@ -184,6 +177,14 @@ class CommandExecutor:
         with notice_feedback(before):
             return self._read(scope, self._view, click=self._last_click)
 
+    def _receipt(self, result, *, scope=None):
+        """Preserve the dispatch evidence without resolving a deferred observation."""
+        scope = scope or self._observation_scope
+        if scope and self._view != "image":
+            before = self._notice_baseline if self._visible and self._visible.app is scope.app else None
+            notice_input(scope.app, before)
+        return {"status": result.status, "target": result.target, "detail": result.detail}
+
     def _read(self, scope, view, *, display=True, click=None):
         if scope is None:
             observation = self.computer.read(view=view)
@@ -194,8 +195,10 @@ class CommandExecutor:
                 observation = scope.app.read(view=view, window=scope.window)
             if view != "image":
                 self._read_scopes.add(scope)
+        app = scope.app if scope and view != "image" else None
+        current = notice_read(observation, app, display=display)
         if display:
-            self._notice_baseline = baseline((observation_data(observation) or {}).get("directory"))
+            self._notice_baseline = current
             self._input_pending = False
             windows = {}
             foreground = capture_scopes(observation, scope, self.computer, windows)
@@ -286,7 +289,7 @@ class CommandExecutor:
         self._current = scope
         self._observation_scope = scope
         if scope.window is None and windowless(state):
-            receipt = _receipt(scope.app.reopen())
+            receipt = self._receipt(scope.app.reopen())
             try:
                 self._read(scope, self._view)
             except ComputerUseError as error:
@@ -337,9 +340,9 @@ class CommandExecutor:
                     raise
         else:
             raise local_failure("This window has no identifiable browser address bar.", "unsupported_operation")
-        entry = _receipt(field.type_text(url, replace=True))
+        entry = self._receipt(field.type_text(url, replace=True))
         try:
-            submit = _receipt(field.press_key("Enter"))
+            submit = self._receipt(field.press_key("Enter"))
         except ComputerUseError as error:
             _after_action(error, entry)
             raise
@@ -438,7 +441,7 @@ class CommandExecutor:
             if self._visible and self._visible.window == scope.window:
                 self._visible = self._current
         self._observation_scope = self._current if result.window_lifecycle == "closed" else scope
-        return {**_receipt(result), "window_lifecycle": result.window_lifecycle}
+        return {**self._receipt(result, scope=scope), "window_lifecycle": result.window_lifecycle}
 
     def _apply(self, command, binding, *, previous_click=None):
         op = command.op
@@ -540,14 +543,14 @@ class CommandExecutor:
             if binding.point is not None:
                 kwargs["at"] = binding.point
         if op == "key":
-            return _receipt(receiver.press_key(value, **kwargs))
+            return self._receipt(receiver.press_key(value, **kwargs))
         if binding.element is not None and op in ("fill", "type"):
             date_text = date_for_editor(receiver, value)
             if date_text is not None or op == "fill":
-                return _receipt(receiver.type_text(date_text if date_text is not None else value, replace=True))
+                return self._receipt(receiver.type_text(date_text if date_text is not None else value, replace=True))
         if op == "paste" or any(char in value for char in "\r\n\t\u2028\u2029"):
-            return _receipt(receiver.paste(value, **kwargs))
-        return _receipt(receiver.type_text(value, **kwargs))
+            return self._receipt(receiver.paste(value, **kwargs))
+        return self._receipt(receiver.type_text(value, **kwargs))
 
     def _option_tree(self, scope):
         with display_read_results(lambda _result: None):
@@ -583,7 +586,7 @@ class CommandExecutor:
             if option is None:
                 result = {"status": "verified", "target": label, "detail": "Already selected"}
             else:
-                result = _receipt(option.click(observe=False))
+                result = self._receipt(option.click(observe=False))
         except ComputerUseError as error:
             if opening:
                 if error.action_receipt is not None:
@@ -608,8 +611,7 @@ class CommandExecutor:
                 # A private sample is optional. The public read still reports its own result.
                 break
 
-    @staticmethod
-    def _stateful(op, element):
+    def _stateful(self, op, element):
         with display_read_results(lambda _result: None):
             state = element.state_in(element.read())
         if op == "open":
@@ -624,29 +626,29 @@ class CommandExecutor:
             satisfied = (state.toggle == "on") == (op == "check")
         if satisfied:
             return {"status": "verified", "target": "element", "detail": "Already satisfied"}
-        return _receipt(element.click(observe=False))
+        return self._receipt(element.click(observe=False))
 
     def _click(self, op, binding):
         args = {"double": (ClickOption(count=2),), "right": (ClickOption(button="right"),)}.get(op, ())
         if binding.element is not None:
-            return _receipt(binding.element.click(*args, observe=False))
+            return self._receipt(binding.element.click(*args, observe=False))
         if binding.scope is None:
-            return _receipt(self.computer.click(*args, target=binding.point))
+            return self._receipt(self.computer.click(*args, target=binding.point))
         scope = binding.scope
-        return _receipt(scope.app.click(*args, at=binding.point, window=scope.window, observe=False))
+        return self._receipt(scope.app.click(*args, at=binding.point, window=scope.window, observe=False))
 
     def _scroll(self, binding, direction, pages):
         scope = binding.scope
         if binding.point is None:
             element = binding.element if binding.element is not None else self._focused(scope).element
-            return _receipt(element.scroll(direction, pages=pages))
+            return self._receipt(element.scroll(direction, pages=pages))
         if scope is None:
-            return _receipt(self.computer.scroll(direction, target=binding.point, pages=pages))
-        return _receipt(scope.app.scroll(direction, at=binding.point, pages=pages, window=scope.window))
+            return self._receipt(self.computer.scroll(direction, target=binding.point, pages=pages))
+        return self._receipt(scope.app.scroll(direction, at=binding.point, pages=pages, window=scope.window))
 
     def _drag(self, start, end):
         if start.scope != end.scope:
             raise local_failure("Drag endpoints must be in the same scope.", "outside_window_scope")
         if start.scope is None:
-            return _receipt(self.computer.drag(start.point, end.point))
-        return _receipt(start.scope.app.drag(start.address, end.address, window=start.scope.window))
+            return self._receipt(self.computer.drag(start.point, end.point))
+        return self._receipt(start.scope.app.drag(start.address, end.address, window=start.scope.window))

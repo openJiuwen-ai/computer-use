@@ -2,6 +2,7 @@
 
 """Keep one display and report evidence from repeated desktop actions."""
 
+import json
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -90,6 +91,54 @@ def latest_view(blocks):
     return tuple(blocks[start:])
 
 
+def _read_source(step):
+    """Name the requested source without exposing the contents of a read."""
+    name = "read" if step.op == "observe" else step.op
+    for target in (step.scope, step.target):
+        if target is None:
+            continue
+        value = json.dumps(target.value, ensure_ascii=False)
+        if target.kind == "window":
+            name += "@w" + value
+        elif target.kind == "app":
+            name += "@" + value
+        elif target.kind == "number":
+            name += " " + value
+        else:
+            name += "[]" if target.kind == "same" else f"[{value}]"
+    return name
+
+
+def batch_extras(decision, current):
+    """Pair earlier requested reads with their images. Only the final display owns live bindings."""
+    end = len(decision.blocks) - len(current)
+    sources = {offset: _read_source(step) for step, offset in decision.reads}
+    earlier = []
+    visible = set()
+    notices = dict.fromkeys(match[1] for line in decision.notices if (match := _NOTICE.fullmatch(line)))
+    for offset, block in enumerate(decision.blocks):
+        if block["type"] != "text":
+            continue
+        text = block["text"]
+        if text.startswith(CONTROL_HEADER) or notices:
+            found = _NOTICE.findall(text)
+            if text.startswith(CONTROL_HEADER):
+                notices.update(dict.fromkeys(found))
+            if offset in sources or offset == end:
+                visible.update(found)
+        if offset >= end or offset not in sources:
+            continue
+        earlier.append({"type": "text", "text": f"较早读取 {sources[offset]}（编号和坐标仅供参考）\n{text}"})
+        for index in range(offset + 1, end):
+            if decision.blocks[index]["type"] != "image_url":
+                break
+            earlier.append(decision.blocks[index])
+    if earlier and current:
+        source = sources.get(end, "自动观察")
+        earlier.append({"type": "text", "text": f"最新结果 {source}（只使用此处的编号和坐标）"})
+    return earlier, list(notices), [text for text in notices if text not in visible]
+
+
 def _control_view(view):
     return bool(view) and view[0]["text"].startswith(CONTROL_HEADER)
 
@@ -124,9 +173,6 @@ def observed_evidence(decision, previous, current, task):
     title = new_window_title(decision, previous, current)
     if title:
         facts["observed_window_title"] = title
-    notices = _NOTICE.findall(current[0]["text"])
-    if notices:
-        facts["observed_notices"] = notices
     action = decision.actions[-1]
     if action.op not in {"check", "uncheck", "click", "open"}:
         return facts

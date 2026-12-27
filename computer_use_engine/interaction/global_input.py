@@ -18,7 +18,12 @@ from computer_use.native.contracts import Binding, Cleanup, Confirmation, Dispat
 from computer_use.native.transport import encode_target
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
-from computer_use.session.events import action_completed, observations_before_write, publish_cancelled_action
+from computer_use.session.events import (
+    action_completed,
+    before_input,
+    observations_before_write,
+    publish_cancelled_action,
+)
 
 
 def foreground_enabled(controller):
@@ -243,6 +248,8 @@ async def global_receipt(port, scope, intent, remaining):
     receipt = None
     try:
         async with port.calls.operation(scope, remaining, intent=intent) as operation:
+            if intent.kind != "drag_end":
+                before_input()
             timeout = remaining()
             entered = True
             step = await port.execute_global(operation.token, scope, intent, timeout)

@@ -67,7 +67,8 @@ def test_recovered_action_has_clean_history_and_original_trace(intro, buffered):
     assert intro not in str(inputs[-1])
     assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
     assert [r["round"] for k, r in records if k == "format_recovered"] == [1]
-    assert feedback(inputs[-1])["receipts"][0]["status"] == "dispatched"
+    assert "receipts" not in feedback(inputs[-1])
+    assert next(r["value"] for k, r in records if k == "result")["status"] == "dispatched"
 
 
 def test_invalid_prose_is_transient_even_with_a_refresh_and_another_parse_error():
@@ -79,12 +80,13 @@ def test_invalid_prose_is_transient_even_with_a_refresh_and_another_parse_error(
         assert all(text not in str(request) for text in invalid)
         assert str(request).count("Expected a desktop action") == 1
         assert "当前画面2" in str(request) and "当前画面1" not in str(request)
-        assert "click[4]" in str(request) and "dispatched" in str(request)
+        assert "click[4]" in str(request) and "dispatched" not in str(request)
         error = feedback(request)
         assert error["task"] == "检查导出选项" and "说明" in error["repair"]
         assert ("连续" in error["repair"]) == (i > 1)
     assert len(inputs[3]) == len(inputs[4])
     assert "repair" not in str(inputs[-1]) and "Expected a desktop action" not in str(inputs[-1])
+    assert "receipts" not in str(inputs[-1])
     assert "当前画面3" in str(inputs[-1]) and "当前画面2" not in str(inputs[-1])
     assert [r["value"] for k, r in records if k == "output"][1:4] == invalid
 

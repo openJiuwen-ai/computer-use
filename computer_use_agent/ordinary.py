@@ -16,7 +16,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage, SystemMessage, User
 
 from .activity import DesktopPause, build_idle_probe
 from .connection import turn_updates
-from .ordinary_feedback import ActionProgress, latest_view, observed_evidence
+from .ordinary_feedback import ActionProgress, batch_extras, latest_view, observed_evidence
 from .ordinary_prompt import (
     ANSWER_REPAIR,
     PROGRESS_HINT,
@@ -101,10 +101,11 @@ def _step_result(receipts):
 
 
 def _brief(receipts):
-    """Keep the outcome and usable references after the next view replaces this one."""
+    """Keep actual progress on interrupted or failed batches, omitting routine refreshes."""
     return [
-        {key: value for key, value in row.items() if key not in {"detail", "automatic"}} if row.get("ok") else row
+        {key: value for key, value in row.items() if key != "detail"} if row.get("ok") else row
         for row in receipts
+        if not row.get("automatic") or not row.get("ok")
     ]
 
 
@@ -115,8 +116,15 @@ def _feedback_message(content, task=None):
     return UserMessage(content=json.dumps(content, ensure_ascii=False, default=str))
 
 
-def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, evidence=None):
-    content = {"receipts": _brief(decision.receipts) if task is None else decision.receipts}
+def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, evidence=None, notices=()):
+    content = {}
+    if decision.error:
+        if task is not None:
+            content["receipts"] = decision.receipts
+        elif progress := _brief(decision.receipts):
+            content["receipts"] = progress
+    if notices:
+        content["observed_notices"] = notices
     if evidence:
         # In the paired view, the explicit boolean disambiguates the empty
         # checkbox glyph. Other text is already present in that view.
@@ -125,11 +133,18 @@ def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, evid
         elif "observed_toggle" in evidence:
             content["observed_toggle"] = evidence["observed_toggle"]
     if folded:
-        content["scroll_history"] = {"dispatched": folded, "summary": "此前连续滚动，回到已看过的内容"}
+        content["scroll_history"] = "此前连续滚动，回到已看过的内容"
     if hint:
         content["no_progress"] = hint
     if decision.error and (task is not None or not decision.syntax_error):
         content.update(error=decision.error, remaining="后续未派发。不要重放已执行部分。")
+        if decision.failed_index is not None:
+            last = max(row["index"] for row in decision.receipts if not row.get("automatic"))
+            content["failed_index"] = decision.failed_index
+            content["remaining"] = (
+                f"回执 {decision.failed_index} 对应的输入检查失败。本批已尝试到回执 {last}，其后动作未派发。"
+                "请核对回执，不要重放已执行部分。"
+            )
         if not decision.agent.panel and "".join(decision.output).lstrip().startswith('"'):
             content["format"] = ANSWER_REPAIR
         elif syntax_errors:
@@ -197,6 +212,7 @@ class OrdinaryAgent:
         self.conversation = self.pending = None
         self._task_clock = ""
         self.progress = []
+        self.interrupted = []
         self.view = ()
         self.checked = False
         self.exhausted = False
@@ -239,9 +255,13 @@ class OrdinaryAgent:
 
     async def reset(self):
         self.history.clear()
-        self.progress.clear()
-        self.view = ()
         self.pending = None
+        await self._clear_task()
+
+    async def _clear_task(self):
+        self.progress.clear()
+        self.interrupted.clear()
+        self.view = ()
         await self.worker.clear(reset=True)
 
     async def compact(self, *, conversation_id):
@@ -280,17 +300,18 @@ class OrdinaryAgent:
         return _step_result(self.progress) or "已结束。"
 
     async def _decide(self, query, updates):
-        # Keep compact, immutable text turns. Only the current request gets a full
-        # receipt and one paired view, attached to the turn that actually obtained it.
+        # Keep compact text turns. Only the latest observation owns live bindings.
         turns = [UserMessage(content=query)]
         progress = ActionProgress(query)
         latest = None
         warning = None
         view_index = None
+        earlier_reads = ()
         reminder = query
         if self.progress:
-            # A speech revision keeps the actual receipts but replaces the earlier request.
-            previous = {"receipts": _brief(self.progress)}
+            # Only interrupted batches need progress receipts after a speech revision.
+            interrupted = _brief(self.interrupted)
+            previous = {"receipts": interrupted} if interrupted else {}
             turns.append(_feedback_message(previous))
             latest = _feedback_message(previous, reminder)
             if self.view:
@@ -328,14 +349,14 @@ class OrdinaryAgent:
             if view_index is not None:
                 index = 1 + len(history) + view_index
                 text = messages[index].content
-                messages[index] = UserMessage(content=[{"type": "text", "text": text}, *self.view])
+                messages[index] = UserMessage(content=[{"type": "text", "text": text}, *earlier_reads, *self.view])
             stalled = (
                 multi_goal and progress.revisits >= 3 and not progress.scroll.explicit and not long_dropdown(view_text)
             )
             reviewing = iteration == review_at or repeat
             needs_guidance = choosing_window or stalled or (progress.scroll.period and not progress.scroll.explicit)
             if reviewing or needs_guidance:
-                # Reuse the actual last view and receipts. The tentative finish and
+                # Reuse the actual last view and evidence. The tentative finish and
                 # the review request both stay out of the next action's history.
                 content = messages[-1].content
                 blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
@@ -368,12 +389,20 @@ class OrdinaryAgent:
                 self.progress.extend(decision.receipts)
             # Only the immediately preceding decision can request another view on a syntax error.
             after_dispatch = decision.observed_dispatch()
-            view = latest_view(decision.blocks)
+            # A failed refresh must not turn a pre-input read into evidence of the input's effect.
+            last = decision.receipts[-1] if decision.receipts else None
+            refresh_failed = last and last["op"] == "observe" and not last["ok"]
+            view = () if refresh_failed else latest_view(decision.blocks)
             evidence = observed_evidence(decision, self.view, view, task_text if multi_goal else "")
+            earlier_reads, notices, unseen = batch_extras(decision, view)
+            if notices:
+                evidence["observed_notices"] = notices
             progress.remember_dialog(decision, self.view, view, evidence)
-            if view:
+            if view or refresh_failed:
                 self.view = view
+                view_index = None
             if decision.changed or (updates and updates.changed):
+                self.interrupted.extend(decision.receipts)
                 return "WAIT"
             skipped = decision.scroll_skipped
             repeat = decision.repeat_review
@@ -420,11 +449,17 @@ class OrdinaryAgent:
                 folded = progress.scroll.fold(turns, decision)
                 if accepted := decision.history_output:
                     turns.append(AssistantMessage(content=accepted))
-                if view:
+                if view or earlier_reads:
                     view_index = len(turns)
                 turns.append(_feedback(decision, folded=folded, evidence=evidence))
             latest = _feedback(
-                decision, warning, task=reminder, syntax_errors=syntax_errors, folded=folded, evidence=evidence
+                decision,
+                warning,
+                task=reminder,
+                syntax_errors=syntax_errors,
+                folded=folded,
+                evidence=evidence,
+                notices=unseen,
             )
         self.exhausted = True
         decision.error = decision.error or "已达到本次操作轮数上限"
@@ -440,9 +475,7 @@ class OrdinaryAgent:
         if self.pending is None or self.pending is not updates:
             self._task_clock = _clock_hint()
         if self.pending is not None and self.pending is not updates:
-            self.progress.clear()
-            self.view = ()
-            await self.worker.clear(reset=True)
+            await self._clear_task()
         if self.config.check_desktop and not self.checked:
             self.emit("desktop_check", {})
             self.worker.cancel = ExecutionCancellation()
@@ -476,9 +509,7 @@ class OrdinaryAgent:
         finally:
             self.pending = updates if keep else None
             if not keep:
-                self.progress.clear()
-                self.view = ()
-                await self.worker.clear(reset=True)
+                await self._clear_task()
 
 
 def create_cli_agent(

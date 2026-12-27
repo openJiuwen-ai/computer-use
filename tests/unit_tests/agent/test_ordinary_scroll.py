@@ -85,8 +85,8 @@ def test_alternating_points_and_window_controls_use_repeated_viewports_and_compa
     assert "滚动" in _feedback(requests[5])["no_progress"]
     last = requests[-1]
     assert [m.content for m in last if m.role == "assistant"] == ["click 9", _UP]
-    assert "click" in last[3].content and "dispatched" in last[3].content
-    assert _feedback(last)["scroll_history"]["dispatched"] == 5
+    assert "receipts" not in str(last) and "dispatched" not in str(last)
+    assert "连续滚动" in _feedback(last)["scroll_history"]
     assert "windows" in str(last[-1].content) and "read@w" in str(last[-1].content)
     assert "区域 0" in last[-1].content[1]["text"] and "区域 596" not in str(last)
     assert sum(b["type"] == "image_url" for b in last[-1].content) == 1
@@ -164,7 +164,8 @@ def test_no_history_folding_across_unrelated_targets():
     requests, sent, _, _ = _run(["scroll[88] down", *_CYCLE], [123, *_POSITIONS])
     assert len(sent) == 7
     assert "scroll[88] down" in [m.content for m in requests[-1] if m.role == "assistant"]
-    assert _feedback(requests[-1])["scroll_history"]["dispatched"] == 5
+    assert "连续滚动" in _feedback(requests[-1])["scroll_history"]
+    assert "dispatched" not in str(requests[-1])
 
 
 def test_unchanged_escape_does_not_erase_a_loop_but_changed_content_allows_navigation():
@@ -259,7 +260,7 @@ def test_replanning_retains_a_short_observed_title_and_guides_the_next_window_ch
     chosen = requests[-2]
     previous = json.loads(chosen[3].content)
     assert previous["observed_window_title"] == "导出成功"
-    assert previous["receipts"][0]["status"] == "dispatched"
+    assert "receipts" not in previous
     assert "导出成功" not in chosen[0].content
     assert "旧内容不可操作" not in str(chosen) and "17 window" not in str(chosen)
     assert "未完成" in chosen[-1].content[-1]["text"] and "open@w" in chosen[-1].content[-1]["text"]

@@ -146,8 +146,8 @@ def test_popup_reopening_with_new_ids_does_not_hide_the_same_wrong_coordinate_re
     assert not _hint(calls[-1])
     assert "no_progress" not in str(calls[-1])
     assert "329 1小时" not in str(calls[3]) and "337 1小时" in str(calls[3])
-    assert str(calls[3]).count("本轮完整回执") == 1
-    assert all("dispatched" in str(m) for m in calls[3][3::2])
+    assert "本轮完整回执" not in str(calls[3]) and "dispatched" not in str(calls[3])
+    assert [m.content for m in calls[3][2::2]] == actions[:4]
 
 
 def test_batch_repetition_uses_end_result_and_does_not_block_explicit_clicks():

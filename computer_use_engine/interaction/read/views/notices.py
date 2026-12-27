@@ -20,6 +20,8 @@ from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget
 from computer_use.session.surface_content import content_kind
 
+_NOTICE = "App notice ({0}, observed after input) {1}"
+
 
 @dataclass(frozen=True)
 class _Baseline:
@@ -48,6 +50,52 @@ class _Feedback:
 
 
 _feedback = ContextVar("post_input_notices", default=None)
+
+
+@dataclass
+class _Batch:
+    latest: dict[object, _Baseline] = field(default_factory=dict)
+    starts: dict[tuple[str, str], str] = field(default_factory=dict)
+    messages: dict[str, None] = field(default_factory=dict)
+
+
+_batch = ContextVar("command_notices", default=None)
+
+
+@contextmanager
+def notice_batch(emit):
+    """Keep passive AX events from existing reads, separate from the current view and its bindings."""
+    batch = _Batch()
+    token = _batch.set(batch)
+    try:
+        yield
+    finally:
+        _batch.reset(token)
+        # Emit on the worker once. A delayed SDK callback never owns the sink.
+        for text in tuple(batch.messages):
+            emit(_NOTICE.format("AX event", text))
+
+
+def notice_input(app, before):
+    """Start at the first input in each application, even if a later read switches windows."""
+    batch = _batch.get()
+    if batch is not None:
+        previous = batch.latest.get(app, before)
+        if previous and previous.token:
+            batch.starts.setdefault((previous.session, previous.application), previous.token)
+
+
+def notice_read(observation, app, *, display):
+    """Reuse a single baseline for retained reads and the next visible observation."""
+    batch = _batch.get()
+    if batch is None and not display:
+        return None
+    directory = (observation_data(observation) or {}).get("directory")
+    current = baseline(directory)
+    if batch is not None and app is not None and current:
+        batch.latest[app] = current
+        _batch_events(directory)
+    return current
 
 
 @contextmanager
@@ -134,11 +182,11 @@ async def _sample(controller, target, allow_ocr, feedback):
     return "", "AX"
 
 
-def _created_notices(feedback, directory):
+def _created_notices(token, directory):
     stamp = directory.get("appChange")
     if not stamp:
         return
-    previous = app_change_epoch(stamp, feedback.before.token)
+    previous = app_change_epoch(stamp, token)
     current = app_change_epoch(stamp, stamp["token"])
     if previous is None or current is None:
         return
@@ -147,20 +195,31 @@ def _created_notices(feedback, directory):
         if epoch is not None and previous < epoch <= current:
             text = _summary([event["text"]])
             if text:
-                feedback.messages.setdefault(text, "AX event")
+                yield text
+
+
+def _batch_events(directory):
+    batch = _batch.get()
+    if batch is None or not directory.get("appNotices"):
+        return
+    token = batch.starts.get((directory["session"], directory["application"]))
+    for text in _created_notices(token, directory):
+        batch.messages[text] = None
 
 
 async def collect_notices(controller, instance, directory, request, plan):
     """Probe before collecting the primary image. Never activate or expand another window."""
     feedback = _feedback.get()
-    if feedback is None or request.view == "image":
+    if request.view == "image":
         return ()
-    if request.explicit_window or plan.strict_window:
+    _batch_events(directory)
+    if feedback is None or request.explicit_window or plan.strict_window:
         return ()
     before = feedback.before
     if (directory["session"], directory["application"]) != (before.session, before.application):
         return ()
-    _created_notices(feedback, directory)
+    for text in _created_notices(before.token, directory):
+        feedback.messages.setdefault(text, "AX event")
     budget = current_operation_budget()
     for item in directory["surfaces"]:
         if len(feedback.sampled) >= 2 or feedback.messages:
@@ -181,6 +240,6 @@ async def collect_notices(controller, instance, directory, request, plan):
     if pending_image():
         return (template("Temporary app window observed after input. Text recognition unavailable."),)
     return tuple(
-        template("App notice ({0}, observed after input) {1}", source, text)
+        template(_NOTICE, source, text)
         for text, source in feedback.messages.items()
     )

@@ -135,7 +135,7 @@ def test_a_transient_notice_survives_a_window_change_as_data_only():
     for request in requests[2:]:
         row = json.loads(request[3].content)
         assert row["observed_notices"] == ["报表已导出"]
-        assert row["receipts"][0]["status"] == "dispatched"
+        assert "receipts" not in row
         assert "报表已导出" not in request[0].content
         assert "8 button" not in str(request)
     requests, _, _, _ = _run("查看文件", ["read", "read", "done"], [notice, "其他内容"])
@@ -181,7 +181,7 @@ def test_check_state_history_uses_observed_value_for_the_same_control_only(after
     views = [first, CONTROL_HEADER + after, "新窗口"]
     requests, _, _, _ = _run("关闭桌面提醒并导出", ["click 3", "uncheck[42]", "click 9", "done", "done"], views)
     prior = json.loads(requests[-1][5].content)
-    assert prior["receipts"][0]["status"] == "dispatched"
+    assert "receipts" not in prior
     if expected is None:
         assert "observed_toggle" not in prior
     else:

@@ -99,8 +99,8 @@ def test_next_decision_uses_the_latest_view_and_done_reports_the_correction():
         if feedback == "选中分钟":
             yield chunk("click[147]")
             return
-        receipt, view = feedback
-        batches.append([row["op"] for row in json.loads(receipt["text"])["receipts"]])
+        metadata, view = feedback
+        batches.append(json.loads(metadata["text"]))
         yield chunk({"选中小时": "key{Right}", "选中分钟": "done"}[view["text"]])
 
     async def run():
@@ -108,7 +108,7 @@ def test_next_decision_uses_the_latest_view_and_done_reports_the_correction():
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=3), executor=device
         ) as agent:
             assert await Session(agent, Mock()).run("选中分钟") == "按键已确认。"
-        assert batches == [["click", "observe"], ["key", "observe"]]
+        assert batches == [{"task": "选中分钟"}] * 2
         assert [c.args[0].op for c in device.execute.call_args_list] == ["click", "key"]
         assert device.observe.call_count == 2
 
@@ -246,7 +246,7 @@ def test_prose_after_dispatch_refreshes_once_without_replaying_the_previous_acti
     failure = json.loads(latest if read_fails else latest[0]["text"])
     assert failure["error"] == "Expected a desktop action"
     assert len(failure["receipts"]) == 1 and failure["receipts"][0]["automatic"]
-    assert "dispatched" in str(requests[2])
+    assert "click[44]" in str(requests[2]) and "dispatched" not in str(requests[2])
     if read_fails:
         assert failure["receipts"][0]["error"] == "观察失败"
     else:
@@ -564,7 +564,7 @@ def test_panel_distinguishes_blocked_from_uncertain_input_after_an_observation()
     asyncio.run(run())
 
 
-def test_short_context_keeps_current_instruction_and_receipts_while_dropping_old_frames():
+def test_short_context_keeps_current_instruction_and_commands_while_dropping_old_frames():
     async def run():
         requests = []
 
@@ -586,7 +586,8 @@ def test_short_context_keeps_current_instruction_and_receipts_while_dropping_old
         ) as agent:
             assert await Session(agent, Mock()).run("查找当天订单") == "完成"
         assert "过期树" in requests[1] and "过期树" not in requests[2]
-        assert all(item in requests[2] for item in ("查找当天订单", "最新树", "dispatched"))
+        assert all(item in requests[2] for item in ("查找当天订单", "最新树", "click[8]"))
+        assert "receipts" not in requests[2]
 
     asyncio.run(run())
 

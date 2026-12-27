@@ -59,6 +59,11 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
         outputs.append(("open[5]",))
     outputs.extend([("open ", "5"), ("click 1", "47|", "key{Right}"), ("do", "ne")])
     requests = []
+    receipts = []
+
+    def event(kind, data):
+        if kind == "tool_result":
+            receipts.extend(data["result"]["_meta"]["computer-use"]["receipts"])
 
     async def stream(*, messages, **kwargs):
         requests.append(messages[-1].content)
@@ -70,6 +75,7 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=len(outputs)),
             executor=CommandExecutor(computer),
+            on_event=event,
         ) as agent:
             return await Session(agent, Mock()).run("点一下日历的开始时间，再按右方向键")
 
@@ -85,8 +91,8 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
     assert "分钟已选中" not in controls
     feedback, latest = requests[-1]
     assert "分钟已选中" in latest["text"]
-    receipts = json.loads(feedback["text"])["receipts"]
-    assert [(r["op"], r["status"]) for r in receipts] == [
+    assert "receipts" not in json.loads(feedback["text"])
+    assert [(r["op"], r["status"]) for r in receipts[-3:]] == [
         ("click", "verified"),
         ("key", "dispatched"),
         ("observe", "observed"),

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Feed prior control meanings and the current request through a real ordinary session."""
+"""Keep semantic labels in execution events and send only current evidence to the model."""
 
 import asyncio
 import json
@@ -61,6 +61,7 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
         controls.append(control)
     app.element.side_effect = controls
     requests = []
+    clicks = []
     replies = iter(["read", "click 1", "click[1]", "done", "done"])
     task = "导出文件并检查权限"
 
@@ -68,9 +69,17 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
         requests.append(messages)
         yield SimpleNamespace(content=next(replies))
 
+    def event(kind, data):
+        if kind == "tool_result":
+            rows = data["result"]["_meta"]["computer-use"]["receipts"]
+            clicks.extend(row for row in rows if row["op"] == "click")
+
     async def run():
         async with OrdinaryAgent(
-            SimpleNamespace(stream=stream), config=AgentConfig(), executor=CommandExecutor(computer, app="Editor")
+            SimpleNamespace(stream=stream),
+            config=AgentConfig(),
+            executor=CommandExecutor(computer, app="Editor"),
+            on_event=event,
         ) as agent:
             return await Session(agent, Mock()).run(task)
 
@@ -79,12 +88,13 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
     assert requests[4][-1].content[:-1] == requests[3][-1].content
     assert requests[4][-3].content == requests[3][-3].content
     assert all(not control.read.called for control in controls)
-    immediate = json.loads(requests[2][-1].content[0]["text"])["receipts"][0]
+    immediate, last_click = clicks
     assert immediate["label"] == expected
     assert immediate["status"] == "dispatched" and immediate["target"] == "Element 1"
-    previous = json.loads(requests[3][-3].content)
-    assert previous["receipts"][0]["label"] == expected and "task" not in previous
+    assert last_click["label"] == "检查权限"
+    assert "receipts" not in str(requests)
+    assert "task" not in json.loads(requests[3][-3].content)
     final = json.loads(requests[3][-1].content[0]["text"])
-    assert final["task"] == task and final["receipts"][0]["label"] == "检查权限"
+    assert final["task"] == task
     assert "操作结果" in requests[3][-1].content[1]["text"]
     assert expected not in requests[3][0].content

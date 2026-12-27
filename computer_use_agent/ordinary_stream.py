@@ -5,14 +5,17 @@
 import asyncio
 import base64
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext
 from dataclasses import replace
 from uuid import uuid4
 
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
-from computer_use.interaction.read.views.notices import notice_image
+from computer_use.diagnostics import local_failure
+from computer_use.interaction.read.views.notices import notice_batch, notice_image
+from computer_use.session.events import listen_to_input_checks
 from computer_use.session.results import display_read_results
 from computer_use.short_commands import Command, CommandSession, Parser, Target, steps
 
@@ -82,9 +85,22 @@ class DesktopWorker:
         self.owner = SessionExecutor(loop=asyncio.get_running_loop())
         self.session = None
         self.cancel = None
+        self._batch = None
+        self._scope = None
+
+    def begin(self, notices):
+        self.cancel = ExecutionCancellation()
+        self._batch = notices
 
     def _call(self, callback, display):
-        with execution_scope(self.owner, self.cancel), display_read_results(display):
+        # Enter and close on the same single worker. Display callbacks remain
+        # local to a step, even when the SDK shares its pending observation.
+        if self._batch is not None and self._scope is None:
+            self._scope = ExitStack()
+            self._scope.enter_context(notice_batch(self._batch.append))
+            self._scope.enter_context(execution_scope(self.owner, self.cancel, batch_observations=True))
+        scope = nullcontext() if self._scope else execution_scope(self.owner, self.cancel)
+        with scope, display_read_results(display):
             if self.session is None:
                 self.session = CommandSession(self.factory())
             return callback(self.session)
@@ -120,10 +136,18 @@ class DesktopWorker:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
+    def _clear(self, reset):
+        scope, self._scope, self._batch = self._scope, None, None
+        with scope or nullcontext():
+            if self.session:
+                if reset:
+                    self.session.reset()
+                else:
+                    self.session.executor.abort_stream()
+
     async def clear(self, *, reset):
-        if self.session:
-            action = self.session.reset if reset else self.session.executor.abort_stream
-            await asyncio.get_running_loop().run_in_executor(self.pool, action)
+        if self.session or self._batch is not None:
+            await asyncio.get_running_loop().run_in_executor(self.pool, self._clear, reset)
 
     async def close(self):
         try:
@@ -145,6 +169,7 @@ class Decision:
         self.scroll_skipped = False
         self.syntax_error = False
         self._invalid_tail = False
+        self._attempted_end = None
         self.parser = Parser()
         self.worker = agent.worker
         self.queue = asyncio.Queue(maxsize=8)
@@ -152,6 +177,12 @@ class Decision:
         self.actions = []
         self.field = None
         self.blocks = []
+        self.reads = []
+        self.notices = []
+        self.failed_index = None
+        self._stop = threading.Event()
+        self._closed = False
+        self._producer = None
         self.output = []
         self.end = None
         self.control = None
@@ -161,6 +192,33 @@ class Decision:
         self.usage = {}
         self.trace = agent.trace
         self.number = self.trace.round + 1 if self.trace else 0
+        self._trace_task = self.trace.task if self.trace else None
+        self._origin = self.trace.origin if self.trace else None
+
+    def _check_result(self, index, state, detail=""):
+        """Only a definite, step-bound failure can stop further inputs."""
+        if not self._closed and state == "failed" and self.failed_index is None:
+            self.failed_index = index
+            self.error = detail or "输入检查确认失败。"
+            if self._producer is not None and not self._producer.done():
+                self._producer.cancel()
+            if self.queue.empty():
+                self.queue.put_nowait(None)
+        if self.trace:
+            self.trace.record(
+                "input_check",
+                number=self.number,
+                task=self._trace_task,
+                index=index,
+                state=state,
+                detail=detail,
+                late=self._closed,
+                atMs=(time.perf_counter() - self._origin) * 1000,
+            )
+
+    def _before_input(self):
+        if self._stop.is_set():
+            raise local_failure("An earlier input failed. This input was not dispatched.", "execution_failed")
 
     @property
     def syntax_only(self):
@@ -172,6 +230,8 @@ class Decision:
         """Keep the raw model output in the trace, only accepted command text in context."""
         if self.syntax_only:
             return ""
+        if self.error and self._attempted_end is not None:
+            return "".join(self.output).lstrip()[: self._attempted_end].rstrip()
         if self._invalid_tail:
             return "".join(self.output).lstrip()[: self.parser.prefix_end].rstrip()
         return self.parser.recovered or "".join(self.output)
@@ -204,10 +264,13 @@ class Decision:
                     if parser.recovered:
                         self.trace.record("format_recovered", number=self.number, name=command.op)
                     self.trace.record("command_ready", number=self.number, name=command.op, end=command.end)
+                # Capture the parser's offset now. Generation can be several
+                # commands ahead by the time the consumer learns of a failure.
+                item = command, parser.prefix_end if command.end == "|" else None
                 if self.agent.buffered:
-                    pending.append(command)
+                    pending.append(item)
                 else:
-                    await self.queue.put(command)
+                    await self.queue.put(item)
 
         try:
             stream = self.agent.model.stream(messages=messages, tools=[])
@@ -280,9 +343,13 @@ class Decision:
         if not await self._current():
             return False
         if self.agent.pause:
-            self.error = await self.agent.pause.wait(self.agent.emit)
-            if self.error or not await self._current():
+            paused = await self.agent.pause.wait(self.agent.emit)
+            if paused:
+                self.error = self.error or paused
+            if paused or not await self._current():
                 return False
+        if not automatic and self._stop.is_set():
+            return False
         if self.trace:
             key = uuid4().hex
             block_start = len(self.blocks)
@@ -293,15 +360,35 @@ class Decision:
             self.trace.tool_start(key)
 
         def display(value):
+            if not automatic and step.op in ("read", "apps", "windows", "observe"):
+                self.reads.append((step, len(self.blocks)))
             _display(self.blocks, value)
             if step.op == "observe":
                 self.field = edit_field(self.actions, value)
+
+        loop = asyncio.get_running_loop()
+
+        def execute(session):
+            index = session.index + 1
+
+            def report(state, detail=""):
+                # An SDK coroutine may be about to send input in this very
+                # loop turn. Close the gate before scheduling bookkeeping.
+                if state == "failed" and not self._closed:
+                    self._stop.set()
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(self._check_result, index, state, detail)
+
+            with listen_to_input_checks(report, self._before_input):
+                if not automatic and self._stop.is_set():
+                    return session.failure(step.op, local_failure("Skipped after an earlier failed check."))
+                return session.execute(step)
 
         started = time.monotonic()
         self.agent.emit("tool_call", {"name": step.op, "arguments": {"title": step.op}})
         self.mark("sdk_start", step.op)
         try:
-            receipt = await self.worker.call(lambda task: task.execute(step), display)
+            receipt = await self.worker.call(execute, display)
         except asyncio.CancelledError as error:
             cause = self.worker.cancel.interrupted_input or getattr(error, "input_failure", None)
             receipt = {"op": step.op, "ok": False, "effect": "possible"}
@@ -343,24 +430,27 @@ class Decision:
         if self.worker.cancel.cancelled.is_set():
             raise asyncio.CancelledError
         if not receipt["ok"]:
-            self.error = receipt["error"]
+            self.error = self.error or receipt["error"]
             return False
         if not automatic and receipt.get("status") == "dispatched":
             if step.target and step.target.kind == "number":
                 step = replace(step, target=Target("ref", step.target.value))
             self.actions.append(step)
-        return True
+        return self.failed_index is None
 
     async def _consume(self):
-        while (command := await self.queue.get()) is not None:
-            if isinstance(command, Exception):
-                if not isinstance(command, ValueError):
-                    raise command
+        while not self._stop.is_set() and (item := await self.queue.get()) is not None:
+            if self._stop.is_set():
+                return
+            if isinstance(item, Exception):
+                if not isinstance(item, ValueError):
+                    raise item
                 # A queued parse error only governs feedback if earlier SDK
                 # operations completed and the consumer actually reached it.
                 self.syntax_error = self._invalid_tail
-                self.error = str(command)
+                self.error = str(item)
                 return
+            command, self._attempted_end = item
             self.end = command.end
             if command.op in ("answer", "finish"):
                 self.control = command.value
@@ -410,17 +500,18 @@ class Decision:
         )
 
     async def run(self, messages):
-        self.worker.cancel = ExecutionCancellation()
-        producer = asyncio.create_task(self._read(messages))
+        self.worker.begin(self.notices)
+        producer = self._producer = asyncio.create_task(self._read(messages))
         consumer = asyncio.create_task(self._consume())
         try:
             done, _ = await asyncio.wait((producer, consumer), return_when=asyncio.FIRST_COMPLETED)
-            if producer in done:
+            if producer in done and not (producer.cancelled() and self.failed_index is not None):
                 await producer
             await consumer
             if self._needs_failure_view():
                 # Stop the model immediately. Reuse the normal read and tracing path, never the queued suffix.
-                producer.cancel()
+                if not producer.cancelling():
+                    producer.cancel()
                 original = self.error
                 try:
                     await self._step(Command("observe", end="observe"), automatic=True)
@@ -431,6 +522,11 @@ class Decision:
                 if not task.done() and not task.cancelling():
                     task.cancel()
             await asyncio.gather(producer, consumer, return_exceptions=True)
+            try:
+                await self.worker.clear(reset=False)
+            finally:
+                self._closed = True
+                self._producer = None
             if self.trace and self.trace.round < self.number:
                 self.trace.response(self.number, "".join(self.output), ())
             if self.trace:
@@ -444,4 +540,3 @@ class Decision:
                     usage=self.usage,
                     interrupted=producer.cancelled() or consumer.cancelled(),
                 )
-            await self.worker.clear(reset=False)
