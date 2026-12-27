@@ -134,6 +134,17 @@ def test_no_invented_values_and_no_ui_content_in_prompt():
     assert "$4" in hints and "click[100]" not in hints and "括号内" not in hints
 
 
+def test_collecting_facts_can_keep_a_short_memo_across_pages_without_publishing_its_contents():
+    from computer_use_agent.ordinary_prompt import command_hints
+
+    hints = command_hints("比较两份资料，整理到文档", [])
+    assert 'memo"' in hints and "切换" in hints and "写入" in hints
+    assert 'memo"' not in command_hints("点击关闭", [])
+    saved = {"op": "memo", "saved": 5, "ok": True, "detail": "原始资料"}
+    hints = command_hints("继续", [saved])
+    assert "$5" in hints and "原始资料" not in hints
+
+
 def test_host_reference_requires_one_unambiguous_payload_and_preserves_whitespace():
     from computer_use_agent.ordinary_prompt import quoted_input
 

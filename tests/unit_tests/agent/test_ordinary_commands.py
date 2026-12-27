@@ -108,7 +108,10 @@ def test_next_decision_uses_the_latest_view_and_done_reports_the_correction():
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=3), executor=device
         ) as agent:
             assert await Session(agent, Mock()).run("选中分钟") == "按键已确认。"
-        assert batches == [{"task": "选中分钟"}] * 2
+        assert batches == [
+            {"task": "选中分钟", "receipts": [{"op": "click", "status": "dispatched"}]},
+            {"task": "选中分钟", "receipts": [{"op": "key", "status": "verified"}]},
+        ]
         assert [c.args[0].op for c in device.execute.call_args_list] == ["click", "key"]
         assert device.observe.call_count == 2
 
@@ -214,11 +217,12 @@ def test_failed_recovery_read_cannot_replace_the_failed_action_or_trigger_anothe
 
 
 @pytest.mark.parametrize("read_fails", [False, True])
-def test_prose_after_dispatch_refreshes_once_without_replaying_the_previous_action(read_fails):
+@pytest.mark.parametrize("suffix", ["", '|memo"待保存"'])
+def test_prose_after_dispatch_refreshes_once_without_replaying_the_previous_action(read_fails, suffix):
     device = Mock()
-    device.execute.return_value = {"status": "dispatched", "target": "save"}
+    device.execute.side_effect = [{"status": "dispatched", "target": "save"}, {"status": "saved", "saved": 1}]
     requests = []
-    outputs = iter(["click[44]", "等待保存完成", "仍在等待", "done"])
+    outputs = iter(["click[44]" + suffix, "等待保存完成", "仍在等待", "done"])
 
     @displayed_read
     def observe():
@@ -239,20 +243,24 @@ def test_prose_after_dispatch_refreshes_once_without_replaying_the_previous_acti
             return await Session(agent, Mock()).run("保存文档")
 
     result = asyncio.run(run())
-    device.execute.assert_called_once()
+    assert [c.args[0].op for c in device.execute.call_args_list] == (["click", "memo"] if suffix else ["click"])
     assert device.observe.call_count == 2
     assert "保存中" in str(requests[1])
     latest = requests[2][-1].content
     failure = json.loads(latest if read_fails else latest[0]["text"])
     assert failure["error"] == "Expected a desktop action"
     assert len(failure["receipts"]) == 1 and failure["receipts"][0]["automatic"]
-    assert "click[44]" in str(requests[2]) and "dispatched" not in str(requests[2])
+    assert requests[2][2].content == "click[44]" + suffix
+    expected = [{"op": "click", "status": "dispatched", "target": "save"}]
+    if suffix:
+        expected.append({"op": "memo", "status": "saved", "saved": 1})
+    assert json.loads(requests[2][3].content)["receipts"] == expected
     if read_fails:
         assert failure["receipts"][0]["error"] == "观察失败"
     else:
         assert "保存中" not in str(requests[2])
         assert latest[1]["text"] == "保存完成" and latest[2]["image_url"]["url"].endswith("c2F2ZWQ=")
-        assert result == "点击已派发，效果未确认。"
+        assert result == ("已在本次任务中暂存文字。" if suffix else "点击已派发，效果未确认。")
     second_error = json.loads(requests[3][-1].content)
     assert second_error["error"] and not second_error["receipts"]
 
@@ -587,7 +595,7 @@ def test_short_context_keeps_current_instruction_and_commands_while_dropping_old
             assert await Session(agent, Mock()).run("查找当天订单") == "完成"
         assert "过期树" in requests[1] and "过期树" not in requests[2]
         assert all(item in requests[2] for item in ("查找当天订单", "最新树", "click[8]"))
-        assert "receipts" not in requests[2]
+        assert "receipts" in requests[2] and "dispatched" in requests[2]
 
     asyncio.run(run())
 

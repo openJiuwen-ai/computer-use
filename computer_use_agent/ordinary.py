@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
+from itertools import groupby
 from types import SimpleNamespace
 
 from computer_use import Computer
@@ -23,8 +24,10 @@ from .ordinary_prompt import (
     command_hints,
     command_repair,
     completion_check,
+    describes_next_step,
     fixed_prompt,
     long_dropdown,
+    mixed_answer,
     multiple_clauses,
     navigation_hint,
     quoted_input,
@@ -64,6 +67,7 @@ _READ_RESULTS = {
     ("observe", "observed"): "已读取当前界面。",
     ("read", "observed"): "已读取目标。",
     ("read", "read"): "已读取文本。",
+    ("memo", "saved"): "已在本次任务中暂存文字。",
     ("wait", "verified"): "已确认目标出现。",
     ("wait", "waited"): "等待结束。",
 }
@@ -88,6 +92,31 @@ def _brief(receipts):
     ]
 
 
+def _success_receipts(receipts):
+    """Keep the SDK's pre-action label and outcome, without replaying data or transport details."""
+    summary = []
+
+    def identity(row):
+        return row["op"], row.get("status"), row.get("target"), row.get("label"), row.get("saved")
+
+    explicit = (row for row in receipts if not row.get("automatic"))
+    for (op, status, target, label, saved), rows in groupby(explicit, identity):
+        if op == "type_end":
+            continue
+        item = {"op": op, "status": status}
+        if label:
+            item["label"] = label
+        elif target is not None and saved is None:
+            item["target"] = target
+        if saved is not None:
+            item["saved"] = saved
+        # Stream fragments belong to one text input, regardless of token boundaries.
+        if op != "type_part" and (count := sum(1 for _ in rows)) > 1:
+            item["count"] = count
+        summary.append(item)
+    return summary
+
+
 def _feedback_message(content, task=None):
     """Attach the current request only to the newest feedback, outside the system prompt."""
     if task is not None:
@@ -95,13 +124,17 @@ def _feedback_message(content, task=None):
     return UserMessage(content=json.dumps(content, ensure_ascii=False, default=str))
 
 
-def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, evidence=None, notices=()):
+def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, clicks=0, evidence=None, notices=()):
     content = {}
     if decision.error:
         if task is not None:
             content["receipts"] = decision.receipts
         elif progress := _brief(decision.receipts):
             content["receipts"] = progress
+    elif progress := _success_receipts(decision.receipts):
+        if clicks > 1:
+            progress[0]["count"] = clicks
+        content["receipts"] = progress
     if notices:
         content["observed_notices"] = notices
     if evidence:
@@ -124,14 +157,15 @@ def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, evid
                 f"回执 {decision.failed_index} 对应的输入检查失败。本批已尝试到回执 {last}，其后动作未派发。"
                 "请核对回执，不要重放已执行部分。"
             )
-        if not decision.agent.panel and "".join(decision.output).lstrip().startswith('"'):
+        source = "".join(decision.output).strip()
+        if not decision.agent.panel and source.startswith('"') and not mixed_answer(source):
             content["format"] = ANSWER_REPAIR
         elif syntax_errors:
             content["repair"] = command_repair(
                 decision.error,
                 panel=decision.agent.panel,
                 repeated=syntax_errors > 1,
-                tagged="".join(decision.output).lstrip().startswith("<"),
+                source=source,
             )
     return _feedback_message(content, task)
 
@@ -298,7 +332,9 @@ class DeepCommandAgent:
             effect = self.step_result() if last_error else ""
             return f"操作未完成，{error}。{effect}"
         if self.panel:
-            effects = [r for r in self.progress if r.get("status") not in {"observed", "ended", "read", "waited"}]
+            effects = [
+                r for r in self.progress if r.get("status") not in {"observed", "ended", "read", "saved", "waited"}
+            ]
             return "DONE" if effects and all(r.get("status") == "verified" for r in effects) else "UNVERIFIED"
         return self.step_result() or "已结束。"
 
@@ -381,6 +417,7 @@ class CommandTurn:
         self.history = list(host.history)
         self.after_dispatch = False
         self.syntax_errors = 0
+        self.mixed_reply = False
         self.transient = False
         self.review_at = None
         self.scroll_cycle = False
@@ -423,7 +460,7 @@ class CommandTurn:
             messages[index] = UserMessage(content=[{"type": "text", "text": text}, *self.earlier_reads, *host.view])
         stalled = (
             self.multi_goal
-            and self.progress.revisits >= 3
+            and (self.progress.revisits >= 3 or self.progress.revisiting_documents)
             and not self.progress.scroll.explicit
             and not long_dropdown(view_text)
         )
@@ -431,7 +468,7 @@ class CommandTurn:
         needs_guidance = (
             self.choosing_window or stalled or (self.progress.scroll.period and not self.progress.scroll.explicit)
         )
-        if reviewing or needs_guidance:
+        if reviewing or needs_guidance or self.progress.click_count > 1:
             # Reuse the actual last view and evidence. The tentative finish and
             # the review request both stay out of the next action's history.
             content = messages[-1].content
@@ -451,6 +488,8 @@ class CommandTurn:
                 )
             elif self.progress.scroll.period:
                 instruction = scroll_guidance(self.skipped, host.panel, dropdown=self.progress.scroll.dropdown)
+            elif self.progress.click_count > 1:
+                instruction = self.progress.click_guidance(image)
             else:
                 instruction = navigation_hint(host.panel)
             messages[-1] = UserMessage(content=[*blocks, {"type": "text", "text": instruction}])
@@ -502,33 +541,43 @@ class CommandTurn:
             return "WAIT"
         self.skipped = decision.scroll_skipped
         self.repeat = decision.repeat_review
-        if self.repeat:
-            if host.trace:
-                host.trace.record("repeat_review", effect="none")
-            return None
+        if self.repeat and host.trace:
+            host.trace.record("repeat_review", effect="none")
         if self.skipped:
             self.progress.scroll.skipped += 1
             if host.trace:
                 host.trace.record("scroll_skipped", effect="none", attempts=self.progress.scroll.skipped)
             if self.progress.scroll.skipped >= 3:
                 return "UNVERIFIED" if host.panel else "已停止重复滚动，任务未完成。请核对已执行的操作。"
+        deferred = self.repeat or self.skipped
+        if deferred and not decision.receipts:
             return None
         if decision.end == "finish" or decision.control is not None:
-            # A quoted answer (including "DONE") has a finish end AND a value.
             done = decision.control is None or (decision.end is None and decision.control == "DONE")
             can_review = self.review_at is None and self.iteration + 1 < host.config.max_iterations
-            needs_review = can_review and (self.scroll_cycle or self.multi_goal)
-            if done and not decision.error and needs_review:
+            reason = None
+            if done and (self.scroll_cycle or self.multi_goal):
+                reason = "scroll_cycle" if self.scroll_cycle else "multiple_clauses"
+            elif decision.end == "finish" and not done and not host.panel:
+                # A retry that dropped a rejected action can look like a valid final answer.
+                if self.mixed_reply:
+                    reason = "mixed_reply"
+                elif describes_next_step(decision.control) and any(
+                    row.get("status") in ("dispatched", "verified") for row in host.progress
+                ):
+                    reason = "progress_reply"
+            if can_review and not decision.error and reason:
                 self.review_at = self.iteration + 1
                 if host.trace:
-                    host.trace.record(
-                        "completion_review", reason="scroll_cycle" if self.scroll_cycle else "multiple_clauses"
-                    )
+                    host.trace.record("completion_review", reason=reason)
                 return None
             return host.outcome(decision)
         # An unexecuted malformed reply gets one correction, not another
         # permanent dialogue pair. Real receipts and fresh views survive.
         self.syntax_errors = self.syntax_errors + 1 if decision.syntax_error else 0
+        self.mixed_reply = decision.syntax_error and (
+            self.mixed_reply or mixed_answer("".join(decision.output).strip())
+        )
         self.transient = decision.syntax_only and not decision.receipts
         if not self.transient:
             self.choosing_window = bool(
@@ -538,8 +587,13 @@ class CommandTurn:
                 and decision.receipts[-1]["op"] == "windows"
                 and decision.receipts[-1]["ok"]
             )
-        self.warning = self.progress.check(decision, view)
+        # A deferred input can have a committed memo prefix. Keep its receipt
+        # without treating the prefix as a new viewport or resetting the loop.
+        if not deferred:
+            self.warning = self.progress.check(decision, view)
         self.scroll_cycle |= bool(self.progress.scroll.period)
+        self.progress.fold_click(self.turns, decision, view, evidence)
+        clicks = self.progress.click_count
         folded = 0
         if not self.transient:
             folded = self.progress.scroll.fold(self.turns, decision)
@@ -547,13 +601,14 @@ class CommandTurn:
                 self.turns.append(AssistantMessage(content=accepted))
             if view or self.earlier_reads:
                 self.view_index = len(self.turns)
-            self.turns.append(_feedback(decision, folded=folded, evidence=evidence))
+            self.turns.append(_feedback(decision, folded=folded, clicks=clicks, evidence=evidence))
         self.latest = _feedback(
             decision,
             self.warning,
             task=self.reminder,
             syntax_errors=self.syntax_errors,
             folded=folded,
+            clicks=clicks,
             evidence=evidence,
             notices=unseen,
         )

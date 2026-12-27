@@ -11,6 +11,7 @@ from computer_use.interaction.read.acquisition.view_facts import captured_node
 from computer_use.interaction.read.presentation.document import DisplayTree
 
 from .ordinary_display import CONTROL_HEADER, observation_parts
+from .ordinary_prompt import visible_dropdowns
 from .ordinary_scroll import ScrollProgress
 
 _EDIT = {"type", "fill", "paste"}
@@ -22,6 +23,7 @@ _TOGGLE = re.compile(
 )
 _FOCUSED_TITLE = re.compile(r'^\d+ window \(reports focus\) (?:"([^"\r\n]{1,64})"|([^",\r\n]{1,64}))$', re.MULTILINE)
 _BUTTON = re.compile(r"^[ \t]*(\d+) (?:button|按钮)\b", re.MULTILINE)
+_DOCUMENT = re.compile(r"^[ \t]*\d+ window (Name: .+, Document: .+)$", re.MULTILINE)
 _ACTIONS = _EDIT | {"click", "key", "select", "check", "uncheck", "double", "right"}
 _TEMPORARY_SOURCE = re.compile(
     r'^Interface source (\d+): "" (\((?:modal unknown, )?(?:parent unknown, )?not expanded\)); '
@@ -235,18 +237,124 @@ def _comparable_batch(actions, rows, scrolling):
     return not all(step.op == "key" and not step.target for step in actions)
 
 
+class _DropdownProgress:
+    """A fresh opening may reset a list even after the keys moved its viewport."""
+
+    def __init__(self):
+        self._owner = None
+        self._opening = None
+        self._moves = deque(maxlen=8)
+
+    def _reset(self, owner=None):
+        self._owner = owner
+        self._opening = None
+        self._moves.clear()
+
+    def check(self, decision, view):
+        if decision.syntax_only:
+            return None
+        actions = decision.actions
+        action = actions[0] if len(actions) == 1 else None
+        toggle = action and action.op in {"click", "open"}
+        keys = actions and all(
+            step.op == "key" and step.value in {"Up", "Down", "PageUp", "PageDown", "Home", "End"} for step in actions
+        )
+        if decision.error or not _control_view(view):
+            self._reset()
+            return None
+        if action and action.op == "key" and action.value == "Escape":
+            self._moves.clear()
+            return None
+        dropdowns = list(visible_dropdowns(view[0]["text"])) if toggle or keys else []
+        same_toggle = toggle and self._opening and self._opening[0] == action.target
+        if not dropdowns and same_toggle:
+            # Toggling the same control closed leaves its previous opening as evidence.
+            self._moves.clear()
+            return None
+        if len(dropdowns) != 1:
+            self._reset()
+            return None
+        owner, options = dropdowns[0]
+        _, _, control = owner
+        if any(
+            step.target and step.target.kind == "ref" and not control.startswith(f"{step.target.value} ")
+            for step in actions
+        ):
+            self._reset()
+            return None
+        if owner != self._owner:
+            self._reset(owner)
+        if toggle:
+            self._moves.clear()
+            opening = action.target, hash(options)
+            repeated = self._opening == opening
+            self._opening = opening
+            if repeated:
+                return (
+                    "下拉控件和选项范围与上次展开时相同。不要反复点击展开按钮。"
+                    "目标可见就点最新编号，否则保持展开，向目标方向移动后回读范围和高亮。"
+                )
+        else:
+            move = tuple(actions), hash(options)
+            repeated = move in self._moves
+            self._moves.append(move)
+            if repeated:
+                return "下拉列表重复导航后回到相同范围。核对高亮和当前值，目标可见点最新编号，否则换翻页或小步移动。"
+        return None
+
+
 class ActionProgress:
     """Track the actual effects of repeated batches without inferring task completion."""
 
     def __init__(self, task=""):
         self._recent = deque(maxlen=2)
         self._views = deque(maxlen=8)
+        self._documents = deque(maxlen=5)
         self.revisits = 0
         self._dialogs = {}
+        self._dropdown = _DropdownProgress()
         self.scroll = ScrollProgress(task)
         self._last_view = None
         self._reopen = None
         self._warning = None
+        self._click = None
+        self._click_notices = ()
+        self.click_count = 0
+
+    def fold_click(self, turns, decision, view, evidence):
+        """Compact only adjacent single-click pairs. SDK events and the current display stay intact."""
+        rows = decision.receipts
+        single_click = len(decision.actions) == 1 and decision.actions[0].op == "click"
+        refreshed = len(rows) == 2 and rows[-1].get("automatic") and decision.observed_dispatch()
+        comparable = _control_view(view) and evidence.keys() <= {"observed_notices"}
+        if not single_click or not refreshed or not comparable:
+            self._click = None
+            self.click_count = 0
+            return
+        text = _TEMPORARY_SOURCE.sub("", _NOTICE.sub("", view[0]["text"])).replace("\n\n", "\n").strip()
+        receipt = {key: value for key, value in rows[0].items() if key != "index"}
+        current = decision.actions[0], receipt, hash(text)
+        if self._click != current:
+            self._click = current
+            self._click_notices = ()
+            self.click_count = 0
+        # A new notice gets its own permanent pair. Its identical reappearance
+        # between otherwise unchanged frames does not erase the first report.
+        notices = evidence.get("observed_notices")
+        if notices and notices != self._click_notices:
+            self._click_notices = notices
+            self.click_count = 0
+            return
+        if self.click_count:
+            del turns[-2:]
+        self.click_count += 1
+
+    def click_guidance(self, image):
+        visual = "对照最新截图的像素标尺、图标和悬浮提示，重新定位实际命中项。" if image else ""
+        return (
+            f"同一点击已派发 {self.click_count} 次，回读控件树相同。先核实效果，可能已生效的操作不要重放。"
+            f"{visual}若仍未达成且用户未要求重复，请换其他控件、位置或入口，不要照抄上一条点击。"
+        )
 
     def remember_dialog(self, decision, origin, view, evidence):
         """A button leading to a single-button dialog may already have had an effect."""
@@ -281,14 +389,26 @@ class ActionProgress:
             return None
         return prior
 
+    @property
+    def revisiting_documents(self):
+        # A -> B -> A -> B -> A, independent of regenerated control IDs.
+        return len(self._documents) == self._documents.maxlen and len(set(self._documents)) == 2
+
     def check(self, decision, view):
-        rows = decision.receipts
+        rows = decision.desktop_receipts
         # A read, menu and failed click may alternate indefinitely while the
         # same few screens keep returning. This signal only guides the model.
         if view and not decision.syntax_only:
             screen = _signature(view)
             self.revisits = self.revisits + 1 if screen in self._views else 0
             self._views.append(screen)
+            # Use a document only for a navigation hint. It cannot establish
+            # unchanged content, a binding, or permission to skip an action.
+            documents = _DOCUMENT.findall(view[0]["text"]) if _control_view(view) else []
+            if len(documents) != 1 or any(a.op not in {"click", "open"} for a in decision.actions):
+                self._documents.clear()
+            elif not self._documents or self._documents[-1] != hash(documents[0]):
+                self._documents.append(hash(documents[0]))
         if _control_view(view) and (self.scroll.period or any(step.op == "scroll" for step in decision.actions)):
             # A disappearing, unexpanded directory entry is not new viewport content.
             signature = hash(_TEMPORARY_SOURCE.sub("", view[0]["text"]).replace("\n\n", "\n"))
@@ -312,11 +432,15 @@ class ActionProgress:
                 return self._warning
             if len(actions) == 1 and actions[0].op == "key" and actions[0].value == "Escape":
                 return self._warning
-        if not view or decision.error or not _comparable_batch(actions, rows, scrolling):
+        dropdown = self._dropdown.check(decision, view)
+        observed = view and not decision.error
+        if dropdown or not observed or not _comparable_batch(actions, rows, scrolling):
             self._recent.clear()
             self.scroll.clear()
-            self._last_view = self._reopen = self._warning = None
-            return None
+            self._last_view = signature if dropdown else None
+            self._reopen = None
+            self._warning = dropdown
+            return self._warning
 
         self._last_view = signature
         if scrolling:

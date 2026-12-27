@@ -70,9 +70,13 @@ def test_only_the_latest_paired_view_survives_while_commands_and_errors_remain()
                 },
             ]
         ]
-        assert all("receipts" not in row for i, row in enumerate(payloads) if i != 2)
+        assert payloads[0]["receipts"] == [{"op": "observe", "status": "observed"}]
+        if turn >= 2:
+            assert payloads[1]["receipts"] == [{"op": "click", "status": "dispatched"}]
         if turn >= 3:
             assert "目标失效" in str(feedback[2]) and payloads[2]["receipts"]
+        if turn == 4:
+            assert payloads[3]["receipts"] == [{"op": "click", "status": "verified"}]
 
 
 def test_latest_feedback_tracks_each_task_even_without_an_image_or_a_valid_command():

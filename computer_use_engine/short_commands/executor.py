@@ -385,10 +385,13 @@ class CommandExecutor:
 
     def execute(self, command: Command) -> dict:
         """Run one action. Exceptions preserve SDK error codes, effects and partial progress."""
-        previous_click, self._last_click = self._last_click, None
-        self._observation_scope = self._current
         if command.repeat != 1:
             raise local_failure("Expand repeats before executing.")
+        if command.op == "memo":
+            # No desktop effect. Keep the prior action's pending view and target bindings.
+            return {"status": "saved", "saved": self.bind_text(command.value).index}
+        previous_click, self._last_click = self._last_click, None
+        self._observation_scope = self._current
         if command.op in ("type_part", "type_end"):
             return self._stream_input(command)
         self.abort_stream()

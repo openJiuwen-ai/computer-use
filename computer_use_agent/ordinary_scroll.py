@@ -127,7 +127,8 @@ class ScrollProgress:
 
     def fold(self, turns, decision):
         """Collapse only successful scroll pairs from this area. Always retain the newest pair."""
-        can_fold = not self.explicit and bool(self._moves)
+        # A task-local save must remain paired with its reference in the model's history.
+        can_fold = not self.explicit and self._moves and all(row["op"] != "memo" for row in decision.receipts)
         if not can_fold or not decision.actions or any(step.op != "scroll" for step in decision.actions):
             self._start = None
             return 0
@@ -144,7 +145,7 @@ class ScrollProgress:
 
 
 def scroll_guidance(skipped, panel, *, dropdown=False):
-    refusal = "与已验证的循环重复，本批未派发，后续动作也未执行。请重新选择操作。\n" if skipped else ""
+    refusal = "与已验证的循环重复，本次滚动及后续动作未派发。请重新选择操作。\n" if skipped else ""
     blocked = "受阻用 BLOCKED，结果不确定用 UNVERIFIED。" if panel else "确实受阻才用双引号说明已完成和未完成项。"
     if dropdown:
         return (

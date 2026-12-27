@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from compat_application_fixtures import ref, setup
+from compat_application_fixtures import directory, ref, setup, surface
 from computer_use import App, ClickOption, Computer, ComputerUseError, Element
 from computer_use.client.execution import execution_scope
 from computer_use.interaction.read.presentation.content import DisplayText
@@ -17,6 +17,7 @@ from computer_use.interaction.read.presentation.document import DisplayDocument,
 from computer_use.native.contracts import Binding
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation import CapturedTextDocument, LazyObservation
+from computer_use.session.observation_data import retain_observation_data
 from computer_use.session.operations import cancellation_scope
 from computer_use.session.results import display_read_results
 from computer_use.short_commands import CommandSession
@@ -75,6 +76,32 @@ def test_name_is_live_ref_is_bound_empty_brackets_reuse_and_no_target_follows_fo
     assert json.loads(json.dumps(receipt))["status"] == "dispatched"
     computer.type_text.assert_not_called()
     computer.click.assert_not_called()
+
+
+def test_memo_binds_only_task_data_without_sending_input_or_disturbing_the_current_target(sdk):
+    runner, computer, app, control = sdk
+    session = CommandSession(runner)
+    assert runner.bind_text("保留").index == 1
+    text = '资料 | "甲"\nclick[99]'
+    source = f"click[3]|memo{json.dumps(text, ensure_ascii=False)}|fill[]$2"
+    rows = list(session.run(iter(source)))
+    assert [row["op"] for row in rows] == ["click", "memo", "fill", "observe"]
+    assert rows[1] == {"op": "memo", "ok": True, "index": 2, "status": "saved", "saved": 2}
+    control.click.assert_called_once()
+    control.type_text.assert_called_once_with(text, replace=True)
+    assert app.read.call_count == 2
+    computer.click.assert_not_called()
+    session.reset()
+    assert "Undefined task value" in next(session.run(["fill[3]$2"]))["error"]
+
+
+@pytest.mark.parametrize("text", ['memo[4]"正文"', 'memo@w3"正文"', 'memo" "', 'memo"未闭合', "memo$1"])
+def test_malformed_memo_does_not_save_or_release_suffix(sdk, text):
+    runner, _, _, control = sdk
+    rows = list(CommandSession(runner).run([text + "|click[3]"]))
+    assert len(rows) == 1 and rows[0]["op"] == "protocol"
+    assert runner.bind_text("未占用").index == 1
+    control.click.assert_not_called()
 
 
 def test_open_prefers_current_control_and_never_retries_a_possible_input(sdk):
@@ -390,6 +417,28 @@ def test_explicit_app_open_reopens_a_confirmed_windowless_application_but_read_d
     result = runner.execute(Command("open", target))
     app.reopen.assert_called_once()
     assert result["status"] == "dispatched" and result["observed"]
+
+
+@pytest.mark.parametrize(
+    "catalogue,expected",
+    [(directory(focus=None), True), (directory(partial=True), False), (directory(surface("a")), False), (None, False)],
+)
+def test_open_from_apps_uses_retained_window_roots_even_for_a_headerless_menu(sdk, catalogue, expected):
+    runner, computer, app, _ = sdk
+    computer.list_apps.return_value = [SimpleNamespace(id=2, display_name="编辑器")]
+    # Application menus have no interface_header. Displayed words alone are not lifecycle evidence.
+    menu = LazyObservation(DisplayDocument.join(("No working window is bound; this is the application menu only.",)))
+    retain_observation_data(menu, (), (), directory=catalogue)
+    app.read.return_value = menu
+    app.reopen.return_value = action()
+    runner.execute(Command("apps"))
+    target = Target("app", 2)
+    runner.execute(Command("read", scope=target))
+    app.reopen.assert_not_called()
+    result = runner.execute(Command("open", target))
+    assert result["status"] == ("dispatched" if expected else "observed")
+    # The immediate follow-up can still be menu-only. Do not dispatch twice.
+    assert app.reopen.call_count == int(expected)
 
 
 @pytest.mark.parametrize("op", ["read", "wait", "check", "uncheck", "select", "fill"])

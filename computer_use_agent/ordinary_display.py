@@ -36,11 +36,16 @@ def observation_text(value):
             return f"{_APPLICATIONS}\n{body}"
         # An embedded desktop fallback lacks the published app and window maps.
         if part.kind == "desktop" and len(part.values) == 3:
-            _, apps, windows = part.values
+            desktop, apps, windows = part.values
+            front = desktop.get("frontmost") or {}
+            app = apps.get(front.get("selector"))
+            guide = "" if app is None else f"当前是桌面概览。若目标在前台应用，先用 open@{app} 获取控件编号和页面文字。"
             if windows:
-                return f"桌面（open 编号 和 read 编号 使用窗口号 window=编号，也可写 @w编号，应用用 @编号）\n{body}"
+                return (
+                    f"桌面（open 编号 和 read 编号 使用窗口号 window=编号，也可写 @w编号，应用用 @编号）{guide}\n{body}"
+                )
             if apps:
-                return f"桌面（computer.app(编号) 用 @编号）\n{body}"
+                return f"桌面（computer.app(编号) 用 @编号）{guide}\n{body}"
     return body
 
 

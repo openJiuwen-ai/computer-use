@@ -51,17 +51,44 @@ def _dispatched(step):
     return {"status": "dispatched", "label": "内部目标", "target": "Element 1", "detail": "内部回执"}
 
 
-def test_no_success_receipts_or_counts_in_prompt_or_history_and_events_retain_all_steps():
-    actions = 'click[1]|key{Home}|key{Shift+End}|type"明天"|click[2]'
+def test_compact_success_receipts_survive_view_changes_while_events_retain_all_steps():
+    actions = 'click[1]|key{Up}*12|type"明天"|click[2]'
     calls, results = _run([actions, "read", "done"], _dispatched)
-    assert [row["op"] for row in results] == ["click", "key", "key", "type", "click", "observe", "observe"]
-    assert all(r["status"] == "dispatched" and r["label"] == "内部目标" for r in results[:5])
+    assert [row["op"] for row in results] == ["click"] + ["key"] * 12 + ["type", "click", "observe", "observe"]
+    assert all(r["status"] == "dispatched" and r["label"] == "内部目标" for r in results[:-2])
     for messages in calls[1:]:
         assert actions in [m.content for m in messages if m.role == "assistant"]
         feedback = str([m.content for m in messages if m.role == "user"])
-        assert "receipts" not in feedback and "内部目标" not in feedback and "内部回执" not in feedback
-        assert "dispatched" not in feedback and feedback.count("最终状态") == 1
-    assert json.loads(calls[1][-1].content[0]["text"]) == {"task": "处理表单"}
+        assert "内部回执" not in feedback and feedback.count("最终状态") == 1
+    current = json.loads(calls[1][-1].content[0]["text"])
+    history = json.loads(calls[2][3].content)
+    assert current["task"] == "处理表单" and "task" not in history
+    assert current["receipts"] == history["receipts"]
+    assert history["receipts"] == [
+        {"op": "click", "status": "dispatched", "label": "内部目标"},
+        {"op": "key", "status": "dispatched", "label": "内部目标", "count": 12},
+        {"op": "type", "status": "dispatched", "label": "内部目标"},
+        {"op": "click", "status": "dispatched", "label": "内部目标"},
+    ]
+    assert json.loads(calls[2][-1].content[0]["text"])["receipts"] == [{"op": "observe", "status": "observed"}]
+
+
+def test_compact_receipts_distinguish_targets_and_effects_and_omit_stream_cleanup():
+    results = [
+        {"status": "verified", "target": "A"},
+        {"status": "dispatched", "target": "A"},
+        {"status": "dispatched", "target": "B"},
+        {"status": "dispatched", "target": "B"},
+        {"status": "ended"},
+    ]
+    calls, events = _run(['click[1]|click[1]|click[2]|type[2]~"值"', "done"], results)
+    assert [r["op"] for r in events] == ["click", "click", "click", "type_part", "type_end", "observe"]
+    assert json.loads(calls[1][-1].content[0]["text"])["receipts"] == [
+        {"op": "click", "status": "verified", "target": "A"},
+        {"op": "click", "status": "dispatched", "target": "A"},
+        {"op": "click", "status": "dispatched", "target": "B"},
+        {"op": "type_part", "status": "dispatched", "target": "B"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -114,7 +141,10 @@ def test_intermediate_notice_survives_without_implicit_view_or_private_saved_tex
     for messages in calls[1:]:
         assert "请输入日期" in str(messages)
         assert "已保存 $2" in messages[0].content
-        assert "不应保留" not in str(messages) and "receipts" not in str(messages)
+        assert "不应保留" not in str(messages)
+        content = messages[3].content
+        batch = json.loads(content[0]["text"] if isinstance(content, list) else content)
+        assert batch["receipts"][1] == {"op": "read", "status": "read", "saved": 2}
 
 
 def test_delayed_failure_does_not_mark_later_dispatched_actions_as_skipped():

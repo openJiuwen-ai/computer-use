@@ -48,6 +48,8 @@ def _run(commands, positions, task="导出报表并关闭提醒", *, actions_per
         return SimpleNamespace(text=text, screenshot=f"image{n}".encode())
 
     def execute(step):
+        if step.op == "memo":
+            return {"status": "saved", "saved": device.execute.call_count}
         target = "Window 2"
         if step.target and step.target.kind == "ref":
             target += f" / Element {step.target.value}"
@@ -67,7 +69,7 @@ def _run(commands, positions, task="导出报表并关闭提醒", *, actions_per
             return await Session(agent, Mock()).run(task)
 
     result = asyncio.run(run())
-    sent = [c.args[0].op for c in device.execute.call_args_list]
+    sent = [c.args[0].op for c in device.execute.call_args_list if c.args[0].op != "memo"]
     assert len(sent) == device.observe.call_count * actions_per_view
     skipped = [data for (kind, data), _ in log.log.record.call_args_list if kind == "scroll_skipped"]
     return prompts, sent, skipped, result
@@ -85,7 +87,8 @@ def test_alternating_points_and_window_controls_use_repeated_viewports_and_compa
     assert "滚动" in _feedback(requests[5])["no_progress"]
     last = requests[-1]
     assert [m.content for m in last if m.role == "assistant"] == ["click 9", _UP]
-    assert "receipts" not in str(last) and "dispatched" not in str(last)
+    assert json.loads(last[3].content)["receipts"] == [{"op": "click", "status": "dispatched", "target": "Window 2"}]
+    assert _feedback(last)["receipts"] == [{"op": "scroll", "status": "dispatched", "target": "Window 2"}]
     assert "连续滚动" in _feedback(last)["scroll_history"]
     assert "windows" in str(last[-1].content) and "read@w" in str(last[-1].content)
     assert "区域 0" in last[-1].content[1]["text"] and "区域 596" not in str(last)
@@ -100,6 +103,16 @@ def test_proven_repetition_is_not_dispatched_or_added_to_history_and_model_can_c
     assert "区域 0" in str(requests[7][-1].content)
     assert "click 99" not in str(requests[-1]) and "未派发" not in str(requests[-1][-1].content)
     assert "click 8" in str(requests[-1]) and result == "测试结束"
+
+
+def test_memos_do_not_reset_scroll_evidence_or_disappear_when_scroll_history_is_compacted():
+    commands = [f'memo"记录{i}"|{_DOWN}' for i in range(1, 5)]
+    requests, sent, skipped, _ = _run(commands + ["click 8"], [0] * 5)
+    assert sent == ["scroll"] * 3 + ["click"]
+    assert [event["round"] for event in skipped] == [4]
+    assert "未派发" in str(requests[4][-1].content) and "区域 0" in str(requests[4])
+    assert _feedback(requests[4])["receipts"] == [{"op": "memo", "status": "saved", "saved": 7}]
+    assert [m.content for m in requests[-1] if m.role == "assistant"] == [*commands[:3], 'memo"记录4"', "click 8"]
 
 
 def test_stalled_dropdown_keeps_navigation_local_until_the_options_close():
@@ -165,7 +178,9 @@ def test_no_history_folding_across_unrelated_targets():
     assert len(sent) == 7
     assert "scroll[88] down" in [m.content for m in requests[-1] if m.role == "assistant"]
     assert "连续滚动" in _feedback(requests[-1])["scroll_history"]
-    assert "dispatched" not in str(requests[-1])
+    assert json.loads(requests[-1][3].content)["receipts"] == [
+        {"op": "scroll", "status": "dispatched", "target": "Window 2 / Element 88"}
+    ]
 
 
 def test_unchanged_escape_does_not_erase_a_loop_but_changed_content_allows_navigation():
@@ -260,7 +275,7 @@ def test_replanning_retains_a_short_observed_title_and_guides_the_next_window_ch
     chosen = requests[-2]
     previous = json.loads(chosen[3].content)
     assert previous["observed_window_title"] == "导出成功"
-    assert "receipts" not in previous
+    assert previous["receipts"] == [{"op": "click", "status": "dispatched", "target": "Window 1"}]
     assert "导出成功" not in chosen[0].content
     assert "旧内容不可操作" not in str(chosen) and "17 window" not in str(chosen)
     assert "未完成" in chosen[-1].content[-1]["text"] and "open@w" in chosen[-1].content[-1]["text"]

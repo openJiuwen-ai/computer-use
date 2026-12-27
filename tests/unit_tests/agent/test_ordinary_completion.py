@@ -43,6 +43,47 @@ def _run(task, replies, screens, *, panel=False, limit=20):
     return requests, device, result, checks
 
 
+def test_progress_after_a_rejected_mixed_reply_resumes_without_another_read_or_replay():
+    task = "筛选两项，记录到文档"
+    progress = '"已记录第一项。现在返回列表找第二项。"'
+    requests, device, _, checks = _run(
+        task,
+        ["click 4", progress + "\n\nclick(70)", progress, "click 8", "done"],
+        ["第一项", "8 列表 70 关闭", "第二项"],
+    )
+    assert [call.args[0].target.value for call in device.execute.call_args_list] == [4, 8]
+    assert device.observe.call_count == 3
+    assert [e["round"] for e in checks] == [3]
+    assert requests[3][-1].content[1:3] == requests[2][-1].content[1:3]
+    assert "遗漏" in requests[3][-1].content[-1]["text"]
+    assert "click(70)" not in str(requests[2:]) and "现在返回" not in str(requests[4])
+
+
+@pytest.mark.parametrize("reply", ['"已打开列表。接下来检查其他项目。"', '"First item saved. I will check the rest."'])
+def test_a_plan_is_not_a_terminal_answer_even_without_a_syntax_error(reply):
+    requests, device, result, checks = _run(
+        "打开列表并核对项目", ["click 4", reply, '"需要您提供项目编号。"'], ["项目列表"]
+    )
+    assert len(requests) == 3 and len(checks) == 1
+    assert result == "需要您提供项目编号。"
+    device.execute.assert_called_once()
+    device.observe.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("task", "action", "answer"),
+    [
+        ("查看标题和作者", "read", "下一步计划，张三"),
+        ("打开目录，告诉我选中的项目", "click 4", "项目甲"),
+        ("保存并退出", "click 4", "请问要保存到哪个目录？"),
+        ("导出并分享", "click 4", "导出后无法继续，需要登录。"),
+    ],
+)
+def test_terminal_information_and_clarification_stay_direct(task, action, answer):
+    requests, _, result, checks = _run(task, [action, json.dumps(answer)], ["信息"])
+    assert result == answer and len(requests) == 2 and not checks
+
+
 def test_first_done_keeps_the_paired_view_and_resumes_only_the_missing_goal():
     task = "导出报表，关闭桌面提醒"
     requests, device, result, checks = _run(
@@ -135,7 +176,7 @@ def test_a_transient_notice_survives_a_window_change_as_data_only():
     for request in requests[2:]:
         row = json.loads(request[3].content)
         assert row["observed_notices"] == ["报表已导出"]
-        assert "receipts" not in row
+        assert row["receipts"] == [{"op": "click", "status": "dispatched", "target": "Element 8"}]
         assert "报表已导出" not in request[0].content
         assert "8 button" not in str(request)
     requests, _, _, _ = _run("查看文件", ["read", "read", "done"], [notice, "其他内容"])
@@ -152,6 +193,22 @@ def test_a_requested_already_off_switch_is_kept_when_checking_another_window():
     assert json.loads(requests[1][-1].content[0]["text"])["observed_toggle"] == history["observed_toggle"]
     assert "[ ]" in requests[1][0].content and "不要再次点击" in requests[1][0].content
     assert "其他设置" not in str(requests[-1])
+
+
+def test_revisiting_two_documents_with_fresh_control_ids_points_to_the_remaining_output():
+    from computer_use_agent.ordinary_display import CONTROL_HEADER
+
+    def document(ref, name):
+        header = CONTROL_HEADER + "Window 1: (current, reports input); window=1\n"
+        return header + f"{ref} window Name: {name}, Document: /{name}"
+
+    views = [document(ref, name) for ref, name in enumerate("甲乙甲乙甲丙", 10)]
+    commands = ["read", "click 11", "click 12", "click 13", "click 14", "click 15"]
+    requests, _, _, _ = _run("对比资料，写入文档", commands + ["done", "done"], views)
+    assert "反复" not in str(requests[3][-1].content)
+    assert "反复" in requests[5][-1].content[-1]["text"]
+    assert "open@" in requests[5][-1].content[-1]["text"]
+    assert "反复" not in str(requests[6][-1].content)
 
 
 def test_repeated_navigation_feedback_survives_alternating_reads_and_clears_on_new_evidence():
@@ -181,7 +238,7 @@ def test_check_state_history_uses_observed_value_for_the_same_control_only(after
     views = [first, CONTROL_HEADER + after, "新窗口"]
     requests, _, _, _ = _run("关闭桌面提醒并导出", ["click 3", "uncheck[42]", "click 9", "done", "done"], views)
     prior = json.loads(requests[-1][5].content)
-    assert "receipts" not in prior
+    assert prior["receipts"] == [{"op": "uncheck", "status": "dispatched", "target": "Element 42"}]
     if expected is None:
         assert "observed_toggle" not in prior
     else:
@@ -201,10 +258,13 @@ def _revisit_panel(commands, screens):
     device.observe.side_effect = displayed_read(
         lambda: SimpleNamespace(text=CONTROL_HEADER + next(views), screenshot=None)
     )
-    device.execute.side_effect = lambda step: {
-        "status": "dispatched",
-        "label": {24: "上传", 70: "返回"}.get(step.target.value, "其他"),
-    }
+
+    def execute(step):
+        if step.op == "memo":
+            return {"status": "saved", "saved": 8}
+        return {"status": "dispatched", "label": {24: "上传", 70: "返回"}.get(step.target.value, "其他")}
+
+    device.execute.side_effect = execute
 
     async def stream(messages, **kwargs):
         requests.append(messages)
@@ -217,7 +277,8 @@ def _revisit_panel(commands, screens):
             return await Session(agent, Mock()).run("上传文件并检查设置")
 
     result = asyncio.run(run())
-    return requests, events, [c.args[0].target.value for c in device.execute.call_args_list], result
+    sent = [c.args[0].target.value for c in device.execute.call_args_list if c.args[0].op != "memo"]
+    return requests, events, sent, result
 
 
 _UPLOAD = "1 window (reports focus) 上传列表\n24 button 上传\n25 button 帮助"
@@ -234,6 +295,18 @@ def test_repeat_after_dialog_requires_review_before_replaying_the_same_input_and
     assert "未派发" in latest[-1]["text"] and "连接中断" in str(latest)
     assert "连接中断" not in requests[-1][0].content and "click 25" not in str(requests[-1])
     assert len([k for k, _ in events if k == "call"]) == 5
+
+
+def test_saved_prefix_survives_review_of_a_repeated_button_without_executing_its_suffix():
+    memo = 'memo"第一个文件|结果待核实"'
+    commands = ["read", "click 24", "click 70", memo + "|open[24]|click 25", '"尚未确认"']
+    requests, events, sent, _ = _revisit_panel(commands, [_UPLOAD, _NOTICE, _UPLOAD, "后续"])
+    assert sent == [24, 70] and any(k == "repeat_review" for k, _ in events)
+    latest = requests[-1]
+    assert latest[-2].content == memo and "click 25" not in str(latest)
+    assert json.loads(latest[-1].content[0]["text"])["receipts"] == [{"op": "memo", "status": "saved", "saved": 8}]
+    assert "上传列表" in str(latest) and "连接中断" in str(latest[-1].content)
+    assert "未派发" in latest[-1].content[-1]["text"]
 
 
 def test_repeat_review_allows_a_deliberate_retry_and_does_not_follow_a_changed_form():

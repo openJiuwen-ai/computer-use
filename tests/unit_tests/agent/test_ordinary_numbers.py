@@ -91,7 +91,9 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
     assert "分钟已选中" not in controls
     feedback, latest = requests[-1]
     assert "分钟已选中" in latest["text"]
-    assert "receipts" not in json.loads(feedback["text"])
+    compact = json.loads(feedback["text"])["receipts"]
+    assert [(r["op"], r["status"]) for r in compact] == [("click", "verified"), ("key", "dispatched")]
+    assert compact[1]["target"] == "焦点"
     assert [(r["op"], r["status"]) for r in receipts[-3:]] == [
         ("click", "verified"),
         ("key", "dispatched"),

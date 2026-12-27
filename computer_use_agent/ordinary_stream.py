@@ -235,7 +235,8 @@ class Decision:
         """Keep the raw model output in the trace, only accepted command text in context."""
         if self.syntax_only:
             return ""
-        if self.error and self._attempted_end is not None:
+        stopped_early = self.error or self.repeat_review or self.scroll_skipped
+        if stopped_early and self._attempted_end is not None:
             return "".join(self.output).lstrip()[: self._attempted_end].rstrip()
         if self._invalid_tail:
             return "".join(self.output).lstrip()[: self.parser.prefix_end].rstrip()
@@ -449,6 +450,7 @@ class Decision:
         return self.failed_index is None
 
     async def _consume(self):
+        initial_view = True
         while not self._stop.is_set() and (item := await self.queue.get()) is not None:
             if self._stop.is_set():
                 return
@@ -460,20 +462,21 @@ class Decision:
                 self.syntax_error = self._invalid_tail
                 self.error = str(item)
                 return
-            command, self._attempted_end = item
+            command, end_offset = item
             self.end = command.end
             if command.op in ("answer", "finish"):
                 self.control = command.value
                 continue
-            if not self.receipts and self.progress:
-                # Only the first command has a known starting screen. Its dependent
-                # suffix cannot be dispatched when this command needs replanning.
+            if initial_view and command.op != "memo" and self.progress:
+                # Task-local saves leave the starting screen and the need for review intact.
+                initial_view = False
                 repeat = self.progress.take_repeat(command, self.agent.view, self.reviewed)
                 if repeat or self.progress.scroll.repeats(command):
                     if await self._current():
                         self.repeat_review = repeat
                         self.scroll_skipped = not repeat
                     return
+            self._attempted_end = end_offset
             for step in steps(command):
                 if not await self._step(step):
                     return
@@ -485,13 +488,19 @@ class Decision:
                 return
         await self._current()
 
+    @property
+    def desktop_receipts(self):
+        """Match desktop input to its observation independently of task-local saves."""
+        return [row for row in self.receipts if row["op"] != "memo"]
+
     def observed_dispatch(self):
         """A dispatched input can still be settling when its first observation arrives."""
-        if self.error or len(self.receipts) < 2:
+        rows = self.desktop_receipts
+        if self.error or len(rows) < 2:
             return False
-        action, view = self.receipts[-2:]
-        if action["op"] == "type_end" and len(self.receipts) > 2:
-            action = self.receipts[-3]
+        action, view = rows[-2:]
+        if action["op"] == "type_end" and len(rows) > 2:
+            action = rows[-3]
         return view["op"] == "observe" and view.get("observed") and action.get("status") == "dispatched"
 
     def _needs_failure_view(self):
@@ -506,7 +515,7 @@ class Decision:
         # A local catalogue error should keep the numbering that its correction refers to.
         return any(
             row["op"] not in ("apps", "windows", "observe", "read", "wait") and row.get("target") != "catalogue"
-            for row in self.receipts
+            for row in self.desktop_receipts
         )
 
     async def run(self, messages):

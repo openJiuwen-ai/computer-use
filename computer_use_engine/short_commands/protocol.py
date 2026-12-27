@@ -69,6 +69,11 @@ def _name(source: str) -> str:
     return value
 
 
+def _remainder(match: re.Match[str]) -> str:
+    start = match.end()
+    return match.string[start:].lstrip()
+
+
 def _target(source: str) -> tuple[Target | None, str]:
     if match := _CONTROL.match(source):
         value = match[1]
@@ -84,7 +89,7 @@ def _target(source: str) -> tuple[Target | None, str]:
         target = Target("last_point") if match[1] is None else Target("point", (int(match[1]), int(match[2])))
     else:
         return None, source
-    return target, source[match.end():].lstrip()
+    return target, _remainder(match)
 
 
 def _prefix(source: str, end: str) -> tuple[Command, str]:
@@ -94,8 +99,8 @@ def _prefix(source: str, end: str) -> tuple[Command, str]:
     op = verb[0]
     if op in {"open", "click", "read", "fill"} and (number := _NUMBER.match(source, verb.end())):
         # Only the executor knows which catalogue or control tree the caller last saw.
-        return Command(op, Target("number", int(number[1])), end=end), source[number.end():].lstrip()
-    rest = source[verb.end():].lstrip()
+        return Command(op, Target("number", int(number[1])), end=end), _remainder(number)
+    rest = _remainder(verb)
     scope = None
     if match := _SCOPE.match(rest):
         window, app_id, name = match.groups()
@@ -103,7 +108,7 @@ def _prefix(source: str, end: str) -> tuple[Command, str]:
             scope = Target("window", int(window))
         else:
             scope = Target("app", int(app_id) if app_id is not None else _name(name))
-        rest = rest[match.end():].lstrip()
+        rest = _remainder(match)
     if op in {"open", "close", "windows"} and scope and not rest:
         return Command(op, scope, end=end), ""
     target, rest = _target(rest)
@@ -125,6 +130,8 @@ def _open_target(source: str) -> Target:
 
 def _arguments(command: Command, rest: str) -> Command:
     op, target = command.op, command.target
+    if op == "memo" and target is None and command.scope is None:
+        return replace(command, value=_name(rest))
     if op == "open" and not target:
         return replace(command, target=_open_target(rest))
     if op == "drag" and target:
@@ -164,7 +171,8 @@ def _parse(source: str, end: str) -> Command:
         if command.op not in _POINTER | {"key", "scroll", "drag"}:
             raise ValueError(f"Repetition not supported for {command.op}")
         command = replace(command, repeat=int(count[1]))
-        rest = rest[:count.start()].rstrip()
+        repeat_start = count.start()
+        rest = rest[:repeat_start].rstrip()
     return _arguments(command, rest)
 
 

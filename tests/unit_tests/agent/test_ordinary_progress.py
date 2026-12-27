@@ -146,7 +146,10 @@ def test_popup_reopening_with_new_ids_does_not_hide_the_same_wrong_coordinate_re
     assert not _hint(calls[-1])
     assert "no_progress" not in str(calls[-1])
     assert "329 1小时" not in str(calls[3]) and "337 1小时" in str(calls[3])
-    assert "本轮完整回执" not in str(calls[3]) and "dispatched" not in str(calls[3])
+    assert "本轮完整回执" not in str(calls[3])
+    assert json.loads(calls[3][3].content)["receipts"] == [
+        {"op": "click", "status": "dispatched", "target": "Window 2"}
+    ]
     assert [m.content for m in calls[3][2::2]] == actions[:4]
 
 

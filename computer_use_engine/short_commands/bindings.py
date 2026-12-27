@@ -13,6 +13,7 @@ from computer_use.interaction.application_reopen import has_working_window
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayTree
 from computer_use.session.observation import observation_document, observation_presentation
+from computer_use.session.observation_data import observation_data
 
 from .protocol import Target
 
@@ -238,9 +239,13 @@ def focused_element(scope, observation):
 
 
 def windowless(observation):
-    """An absent image alone does not determine whether a running app needs a window."""
-    for part in getattr(observation_document(observation), "parts", ()):
-        if isinstance(part, DisplayText) and part.kind == "interface_header":
-            directory = part.values[0].directory
-            return directory.get("rootDiscoveryComplete") is True and not has_working_window(directory)
-    return False
+    """Menu-only reads retain the native window directory without an interface header."""
+    directory = (observation_data(observation) or {}).get("directory")
+    if directory is None:
+        for part in getattr(observation_document(observation), "parts", ()):
+            if isinstance(part, DisplayText) and part.kind == "interface_header":
+                directory = part.values[0].directory
+                break
+    return (
+        directory is not None and directory.get("rootDiscoveryComplete") is True and not has_working_window(directory)
+    )

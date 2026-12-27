@@ -79,6 +79,19 @@ def test_desktop_window_guidance_requires_published_window_references():
     assert delivered == observation.text
 
 
+def test_desktop_overview_can_direct_the_model_to_the_front_app_without_guessing_from_window_titles():
+    foreground = {"name": "Window 7", "selector": "calendar"}
+    desktop = {"frontmost": foreground, "windows": [], "omittedWindows": 0, "displays": []}
+    for apps, action in [({"calendar": 0}, "open@0"), ({"other": 7}, None)]:
+        document = DisplayDocument((DisplayText("desktop", (desktop, apps, {})),))
+        observation = lazy_observation(document)
+        header, delivered = _blocks(observation)[0]["text"].split("\n", 1)
+        assert delivered == observation.text
+        assert "open@7" not in header
+        if action:
+            assert action in header and "控件" in header
+
+
 def test_tree_only_desktop_uses_application_numbers_but_preserves_the_entire_sdk_directory():
     app = template("{0} {1!r} ({2}); computer.app({0})", 5, "日历 window=5", "running")
     directory = DisplayDocument.join(["Desktop application directory (not a recursive system tree):", app])

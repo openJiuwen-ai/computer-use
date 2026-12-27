@@ -55,6 +55,30 @@ def feedback(messages):
     return json.loads(body[0]["text"] if isinstance(body, list) else body)
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    ['"已读取第一项，接下来返回列表。"\n\nclick(2630)', '"第一项"|click(2630)', "click(2630)"],
+)
+def test_malformed_control_reference_gets_action_guidance_without_replaying_the_target(invalid):
+    inputs, device, _ = run([invalid, "click 8", "done"])
+    info = feedback(inputs[1])
+    assert "format" not in info and "短命令" in info["repair"]
+    assert "方括号" in info["repair"] and "坐标" in info["repair"]
+    assert "2630" not in str(inputs[1:]) and "第一项" not in str(inputs[1:])
+    device.execute.assert_called_once()
+    assert device.execute.call_args.args[0].target.value == 8
+
+
+@pytest.mark.parametrize("command", ["click[42]", 'fill[9]"标题"', "key{Up}*4", "read"])
+def test_quote_followed_by_action_requests_only_the_next_action(command):
+    inputs, device, _ = run([f'"计划处理另一项"\n{command}', "read", "done"])
+    info = feedback(inputs[1])
+    assert "format" not in info and "短命令" in info["repair"]
+    assert "计划处理另一项" not in str(inputs[1:])
+    device.execute.assert_not_called()
+    device.observe.assert_called_once()
+
+
 @pytest.mark.parametrize("intro", ['点击"导出"标签。', "I will open the export settings."])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_recovered_action_has_clean_history_and_original_trace(intro, buffered):
@@ -67,7 +91,7 @@ def test_recovered_action_has_clean_history_and_original_trace(intro, buffered):
     assert intro not in str(inputs[-1])
     assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
     assert [r["round"] for k, r in records if k == "format_recovered"] == [1]
-    assert "receipts" not in feedback(inputs[-1])
+    assert feedback(inputs[-1])["receipts"] == [{"op": "click", "status": "dispatched", "target": "一项"}]
     assert next(r["value"] for k, r in records if k == "result")["status"] == "dispatched"
 
 
@@ -80,13 +104,13 @@ def test_invalid_prose_is_transient_even_with_a_refresh_and_another_parse_error(
         assert all(text not in str(request) for text in invalid)
         assert str(request).count("Expected a desktop action") == 1
         assert "当前画面2" in str(request) and "当前画面1" not in str(request)
-        assert "click[4]" in str(request) and "dispatched" not in str(request)
+        assert "click[4]" in str(request) and str(request).count("dispatched") == 1
         error = feedback(request)
         assert error["task"] == "检查导出选项" and "说明" in error["repair"]
         assert ("连续" in error["repair"]) == (i > 1)
     assert len(inputs[3]) == len(inputs[4])
     assert "repair" not in str(inputs[-1]) and "Expected a desktop action" not in str(inputs[-1])
-    assert "receipts" not in str(inputs[-1])
+    assert str(inputs[-1]).count("dispatched") == 2
     assert "当前画面3" in str(inputs[-1]) and "当前画面2" not in str(inputs[-1])
     assert [r["value"] for k, r in records if k == "output"][1:4] == invalid
 

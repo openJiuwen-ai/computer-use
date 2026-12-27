@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Keep semantic labels in execution events and send only current evidence to the model."""
+"""Keep pre-action labels in compact model receipts when control IDs are reused."""
 
 import asyncio
 import json
@@ -92,9 +92,12 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
     assert immediate["label"] == expected
     assert immediate["status"] == "dispatched" and immediate["target"] == "Element 1"
     assert last_click["label"] == "检查权限"
-    assert "receipts" not in str(requests)
-    assert "task" not in json.loads(requests[3][-3].content)
+    current = json.loads(requests[2][-1].content[0]["text"])
+    history = json.loads(requests[3][-3].content)
+    assert current["receipts"] == history["receipts"] == [{"op": "click", "status": "dispatched", "label": expected}]
+    assert "task" not in history
     final = json.loads(requests[3][-1].content[0]["text"])
     assert final["task"] == task
+    assert final["receipts"] == [{"op": "click", "status": "dispatched", "label": "检查权限"}]
     assert "操作结果" in requests[3][-1].content[1]["text"]
     assert expected not in requests[3][0].content
