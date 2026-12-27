@@ -37,7 +37,7 @@ def test_local_clock_follows_the_fixed_prefix_and_refreshes_only_for_a_new_task(
         yield SimpleNamespace(content=next(outputs))
 
     async def run():
-        async with ordinary.OrdinaryAgent(
+        async with ordinary.DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(), executor=device
         ) as agent:
             prefix = agent.desktop_prompt
@@ -73,7 +73,7 @@ def test_voice_revision_after_midnight_reuses_the_same_task_clock(monkeypatch):
         yield SimpleNamespace(content=next(outputs))
 
     async def run():
-        async with ordinary.OrdinaryAgent(
+        async with ordinary.DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(), executor=Mock(), compact_panel=True
         ) as agent:
             panel = Session(agent, Mock())

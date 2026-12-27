@@ -14,7 +14,7 @@ from computer_use.short_commands import DataRef
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def test_only_the_latest_paired_view_survives_while_commands_and_errors_remain():
@@ -38,7 +38,7 @@ def test_only_the_latest_paired_view_survives_while_commands_and_errors_remain()
         yield SimpleNamespace(content=replies[len(requests) - 1])
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=len(replies)), executor=device
         ) as agent:
             assert await Session(agent, Mock()).run(task) == "已查看详情"
@@ -85,7 +85,7 @@ def test_latest_feedback_tracks_each_task_even_without_an_image_or_a_valid_comma
         yield SimpleNamespace(content=next(replies))
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=Mock()) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=Mock()) as agent:
             session = Session(agent, Mock())
             for query in queries:
                 await session.run(query)
@@ -111,7 +111,7 @@ def test_long_bound_text_is_referenced_in_the_task_reminder_and_retained_in_the_
         yield SimpleNamespace(content="read" if len(calls) == 1 else "done")
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             await Session(agent, Mock()).run(query)
 
     asyncio.run(run())

@@ -21,7 +21,7 @@ from computer_use.short_commands import CommandExecutor
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def _desktop():
@@ -71,7 +71,7 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
             yield SimpleNamespace(content=part)
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=len(outputs)),
             executor=CommandExecutor(computer),

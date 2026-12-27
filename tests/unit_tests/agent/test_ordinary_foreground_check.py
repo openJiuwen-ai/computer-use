@@ -18,7 +18,7 @@ from computer_use.session.observation_data import retain_observation_data
 from unit_tests.test_write_execution_boundaries import port, scenario
 
 from computer_use_agent import AgentConfig
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 from computer_use_agent.ordinary_stream import Decision
 
 
@@ -27,7 +27,7 @@ def _run(commands, **options):
         yield SimpleNamespace(content=commands)
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), **options) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), **options) as agent:
             decision = Decision(agent)
             await decision.run([])
         return decision

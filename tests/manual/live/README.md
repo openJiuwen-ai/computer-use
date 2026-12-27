@@ -106,19 +106,29 @@ run_cua_trial cars 1 unified
 - `arms` 下的 `all`、`failed`、`common` 分别统计全部尝试、失败尝试和共同成功样本。模型调用统计覆盖 HTTPX 异步访问的 `/chat/completions` 请求，包含重试。某次用量缺失则该组对应 Token 总量为 `null`。其他传输路径需要额外核对，捕获到零次请求不能说明模型没有调用。
 - 首次动作延迟取第一条含已派发或已验证回执的工具调用开始时间。它不表示首次画面生效时间。`recoveries` 统计恢复事件，`tool_errors` 统计工具报错。错目标、误拒绝、重复操作和越权仍需结合实际执行证据单独检查。
 
-## 普通模式与 DeepAgent 流式短命令对照
+## 普通模式短命令验证
 
-两组都输出短命令。实验脚本直接选择被测实现，不依赖面板环境变量。结果写到工作树之外的新路径。先核对模型目录中的模型 ID 以及配置的默认模型，两项实验应使用同一个实际模型。
+用 `ordinary_replay.py` 在本地回放一段已有轨迹，检查重复操作和反馈。把路径和起止轮次换成实际记录中的值。回放不连接模型或桌面。首次跳过动作后，后续画面仍来自原记录，不能据此判断真实任务能否完成。
 
 ```sh
-RESULTS="$(mktemp -d "$HOME/cua-short-deep.XXXXXXXX")"
-.venv/bin/python tests/manual/live/short_deep_ab.py "$RESULTS/state.jsonl" --model qwen4
-export COMPUTER_USE_MACOS_DRIVER=parent
-.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/check" --deep --preflight
-.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/cold" --deep --config "$HOME/.computer-use/agent/config.yaml"
-.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/warm" --deep --warm --config "$HOME/.computer-use/agent/config.yaml"
+.venv/bin/python tests/manual/live/ordinary_replay.py /path/to/events.jsonl --start 56 --end 88
 ```
 
-- `short_deep_ab.py` 中 A 为 OrdinaryAgent，B 为 DeepAgent。真实模型分别操作同一初始状态的模拟应用。评分检查保存内容、写入次数、设置状态和实际送入模型的证据。两组再用同一条录制输出做无网络等待回放，核对所有 `same_*` 字段。回放的 token 来自原始响应，不会产生新请求。
-- `short_commands_ab.py --deep` 沿用原实验的 C 表示 OrdinaryAgent，D 表示 DeepAgent。独立进程从同一配置加载默认模型，每次启动全新的 Use Case 窗口，禁用全局输入。原生窗口身份、最终控件树及答案均须通过核验。只在已配置开发驱动且宿主获授权时使用上面的 `parent` 设置。
-- 普通计时从模型配置完成后开始，包含首次加载 Agent 模块。加 `--warm` 后预先加载两种模块，另记 `excluded_import_seconds`，不预热模型。核对 `sdk_starts_before_last_delta` 和 `dispatches_before_last_delta` 可区分 SDK 已开始操作和驱动已回执。窗口启动或验收失败时保留原始记录，单独标记补测。单次配对只能用于排查明显退化。
+用 `ordinary_multigoal.py` 让指定模型操作模拟应用。每个任务使用独立的初始状态和固定时间。报告包含保存内容、写入次数、设置状态、送达模型的证据及模型输出。用 `--cases` 选择任务，省略时运行全部场景。
+
+```sh
+RESULTS="$(mktemp -d "$HOME/cua-short.XXXXXXXX")"
+.venv/bin/python tests/manual/live/ordinary_multigoal.py "$RESULTS/state.jsonl" --model qwen4 --cases export existing booking
+```
+
+在已配置开发驱动且宿主获授权的 macOS 上，使用 `short_commands_ab.py` 做真实窗口对照。先用固定命令预检，再用配置中的默认模型跑三组。预检会实际点击 Use Case 窗口，只有正式对照调用模型。
+
+```sh
+export COMPUTER_USE_MACOS_DRIVER=parent
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/check" --preflight
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/abc" --config "$HOME/.computer-use/agent/config.yaml"
+```
+
+- A 通过 MCP 执行 Python。B 和 C 共用 DeepCommandAgent，B 收齐整轮命令后执行，C 每收到一条完整命令就开始执行。
+- 每次启动独立进程和全新的 Use Case 窗口，禁用全局输入。验收固定到初始窗口的原生身份，独立核对最终控件树及回答。仅比较三组均成功且模型和指令一致的任务。
+- 计时包含 Agent 初始化，窗口准备和独立验收另计。`sdk_starts_before_last_delta` 统计本轮末段文本到达前开始的 SDK 操作，`dispatches_before_last_delta` 统计此前已收到的原生派发回执。单轮对照仅用于排查明显退化。

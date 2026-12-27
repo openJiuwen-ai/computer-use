@@ -164,7 +164,7 @@ class _CommandError(ValueError):
 class Decision:
     """A queue is private to one completion. No generator or model retry can replay it."""
 
-    def __init__(self, agent, *, after_dispatch=False, progress=None, reviewed=None):
+    def __init__(self, agent, *, start_batch=None, after_dispatch=False, progress=None, reviewed=None):
         self.agent = agent
         self.after_dispatch = after_dispatch
         self.progress = progress
@@ -187,7 +187,7 @@ class Decision:
         self._stop = threading.Event()
         self._closed = False
         self._producer = None
-        self.start_batch = None
+        self.start_batch = start_batch
         self.output = []
         self.end = None
         self.control = None

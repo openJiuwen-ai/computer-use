@@ -13,7 +13,7 @@ from computer_use.session.results import displayed_read
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent, _feedback
+from computer_use_agent.ordinary import DeepCommandAgent, _feedback
 from computer_use_agent.ordinary_display import CONTROL_HEADER
 from computer_use_agent.ordinary_feedback import batch_extras
 
@@ -34,7 +34,7 @@ def _run(replies, execute, current="最终状态"):
         yield SimpleNamespace(content=replies[len(calls) - 1])
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=len(replies)),
             executor=device,

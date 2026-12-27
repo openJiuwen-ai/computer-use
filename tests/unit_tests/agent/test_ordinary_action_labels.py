@@ -19,7 +19,7 @@ from computer_use.short_commands import CommandExecutor
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def _screen(token, role, title, *, value=None, description=None):
@@ -75,7 +75,7 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
             clicks.extend(row for row in rows if row["op"] == "click")
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(),
             executor=CommandExecutor(computer, app="Editor"),

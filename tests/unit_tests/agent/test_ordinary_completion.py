@@ -12,7 +12,7 @@ from computer_use.session.results import displayed_read
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.cli.panel_trace import Trace
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def _run(task, replies, screens, *, panel=False, limit=20):
@@ -29,7 +29,7 @@ def _run(task, replies, screens, *, panel=False, limit=20):
         yield SimpleNamespace(content=replies[len(requests) - 1])
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=limit),
             executor=device,
@@ -211,7 +211,7 @@ def _revisit_panel(commands, screens):
         yield SimpleNamespace(content=commands[len(requests) - 1])
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, trace=trace
         ) as agent:
             return await Session(agent, Mock()).run("上传文件并检查设置")

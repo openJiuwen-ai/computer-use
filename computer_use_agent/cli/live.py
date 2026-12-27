@@ -177,7 +177,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         extra["compact_panel"] = not dev
     trace = None
     if dev and not getattr(config, "browser", False):
-        from .panel_trace import ordinary_trace
+        from .panel_trace import Trace, ordinary_trace
 
         def forward(event):
             if session.pending or session.closed:
@@ -185,12 +185,13 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             if session.current or event.get("kind") == "cache":
                 send(dict(event, id=str(session.revision)))
 
-        trace, rail = ordinary_trace(forward)
-        # Local short commands trace actual model deltas and individual SDK calls.
-        # Only the MCP path needs the framework rail to reconstruct those events.
-        extra["trace"] = trace
         if config.mcp is not None:
+            trace, rail = ordinary_trace(forward)
             extra["rails"] = [rail]
+        else:
+            # Local commands already trace model deltas and SDK steps individually.
+            trace = Trace(forward)
+            extra["trace"] = trace
     async with create_cli_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:

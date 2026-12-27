@@ -13,7 +13,7 @@ from computer_use.session.results import displayed_read
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def _run(actions, views, targets=None, *, executed=None):
@@ -43,7 +43,7 @@ def _run(actions, views, targets=None, *, executed=None):
         yield SimpleNamespace(content=next(outputs))
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=len(actions) + 1), executor=device
         ) as agent:
             await Session(agent, Mock()).run("把时长改为一小时")
@@ -215,7 +215,7 @@ def test_multiple_displays_within_one_operation_keep_the_final_pair_even_if_text
         yield SimpleNamespace(content='open@"编辑器"' if len(calls) == 1 else "done")
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             await Session(agent, Mock()).run("进入编辑器")
 
     asyncio.run(run())
@@ -256,7 +256,7 @@ def test_click_error_keeps_the_warning_only_when_no_input_or_view_change_occurre
         yield SimpleNamespace(content=actions[len(calls) - 1])
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             await Session(agent, Mock()).run("更改选项")
 
     asyncio.run(run())

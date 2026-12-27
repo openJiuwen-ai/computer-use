@@ -11,7 +11,7 @@ from computer_use.session.results import displayed_read
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def chunk(text):
@@ -48,7 +48,7 @@ def test_generation_and_device_make_progress_together():
 
     async def run():
         device.execute.side_effect = execute
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=2), executor=device, on_event=event
         ) as agent:
             result = await Session(agent, Mock()).run("操作")
@@ -72,7 +72,7 @@ def test_buffered_runs_after_generation_and_observes_once_before_answer():
         yield chunk(next(replies))
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(),
             executor=device,
@@ -104,7 +104,7 @@ def test_next_decision_uses_the_latest_view_and_done_reports_the_correction():
         yield chunk({"选中小时": "key{Right}", "选中分钟": "done"}[view["text"]])
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=3), executor=device
         ) as agent:
             assert await Session(agent, Mock()).run("选中分钟") == "按键已确认。"
@@ -134,7 +134,7 @@ def test_failure_stops_infinite_generation_and_drops_queued_commands():
             closed.set()
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=3), executor=device
         ) as agent:
             answer = await asyncio.wait_for(Session(agent, Mock()).run("操作"), 3)
@@ -175,7 +175,7 @@ def test_failed_input_replaces_the_previous_frame_even_if_no_key_was_sent(prefix
         yield chunk(next(replies))
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             return await Session(agent, Mock()).run("填写输入框")
 
     result = asyncio.run(run())
@@ -202,7 +202,7 @@ def test_failed_recovery_read_cannot_replace_the_failed_action_or_trigger_anothe
         yield chunk('fill[19]"value"' if len(requests) == 1 else "done")
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             return await Session(agent, Mock()).run("填写输入框")
 
     result = asyncio.run(run())
@@ -235,7 +235,7 @@ def test_prose_after_dispatch_refreshes_once_without_replaying_the_previous_acti
         yield chunk(next(outputs))
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             return await Session(agent, Mock()).run("保存文档")
 
     result = asyncio.run(run())
@@ -273,7 +273,7 @@ def test_no_extra_refresh_for_read_only_verified_or_transport_failures(prior):
             yield chunk("done")
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             return await Session(agent, Mock()).run("保存文档")
 
     asyncio.run(run())
@@ -288,7 +288,7 @@ def test_panel_question_is_a_control_line_even_with_command_punctuation():
 
     async def run():
         device = Mock()
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=1), executor=device, compact_panel=True
         ) as agent:
             assert await Session(agent, Mock()).run("确认") == "ASK A|B? click[4]!"
@@ -320,7 +320,7 @@ def test_panel_supersedes_queued_action_and_keeps_first_receipt():
             yield chunk(("click[1]|click[2]", "WAIT", "click[3]", "UNVERIFIED")[len(calls) - 1])
 
         device.execute.side_effect = execute
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, compact_panel=True
         ) as agent:
             panel = Session(agent, lambda *args: events.append(args), stream_text=False)
@@ -352,7 +352,7 @@ def test_cancelled_model_cannot_leave_the_device_waiting_for_eof():
     async def run():
         device = Mock()
         device.execute.return_value = {"status": "dispatched"}
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             try:
                 await asyncio.wait_for(Session(agent, Mock()).run("操作"), 0.5)
             except asyncio.CancelledError:
@@ -384,7 +384,7 @@ def test_cancel_during_input_reports_native_progress_and_discards_pending():
     async def run():
         device = Mock()
         device.execute.side_effect = execute
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(),
             executor=device,
@@ -447,7 +447,7 @@ def test_panel_trace_separates_generation_and_completion_and_tracks_inputs():
     async def run():
         device = Mock()
         device.execute.side_effect = execute
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(),
             executor=device,
@@ -480,7 +480,7 @@ def test_compaction_isolated_from_decisions_and_keeps_latest_turn():
     async def run():
         device = Mock()
         model = SimpleNamespace(stream=stream, invoke=AsyncMock(return_value=chunk("click[88]")))
-        async with OrdinaryAgent(model, config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(model, config=AgentConfig(), executor=device) as agent:
             panel = Session(agent, Mock())
             for text in ("第一轮", "第二轮", "第三轮"):
                 assert await panel.run(text) == "完成"
@@ -524,7 +524,7 @@ def test_preview_is_local_metadata_and_never_an_action(monkeypatch):
             yield chunk('"完成"')
 
         monkeypatch.setattr("computer_use_mcp.preview.window_preview", preview)
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(continuous_observation=True),
             executor=device,
@@ -551,7 +551,7 @@ def test_panel_distinguishes_blocked_from_uncertain_input_after_an_observation()
             error = ValueError("target lost")
             error.effect = effect
             device.execute.side_effect = error
-            async with OrdinaryAgent(
+            async with DeepCommandAgent(
                 SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, compact_panel=True
             ) as agent:
                 assert await Session(agent, Mock()).run("操作") == expected
@@ -581,7 +581,7 @@ def test_short_context_keeps_current_instruction_and_commands_while_dropping_old
 
         device.observe = observe
         device.execute.return_value = {"status": "dispatched"}
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(context_window=2000), executor=device
         ) as agent:
             assert await Session(agent, Mock()).run("查找当天订单") == "完成"
@@ -609,7 +609,7 @@ def test_invalid_suffix_can_be_corrected_without_replaying_the_dispatched_prefix
             requests.append(messages[-1].content)
             yield chunk(next(replies))
 
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             assert await Session(agent, Mock()).run("按顺序点击两项，查看结果") == "已完成"
         receipt, view = requests[1]
         failure = json.loads(receipt["text"])

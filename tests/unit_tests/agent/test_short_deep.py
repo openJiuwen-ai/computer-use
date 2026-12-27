@@ -14,7 +14,7 @@ from openjiuwen.core.single_agent.rail.base import AgentRail
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.short_deep import DeepCommandAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 class Counter(AgentRail):
@@ -219,17 +219,14 @@ def test_concurrent_task_isolation():
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
-def test_only_explicit_local_opt_in_changes_cli_and_panel(monkeypatch):
+def test_local_cli_and_panel_use_deepagent_and_preserve_external_sessions(monkeypatch):
     import computer_use_agent
     from computer_use_agent import McpConfig
-    from computer_use_agent.ordinary import OrdinaryAgent, create_cli_agent
+    from computer_use_agent.ordinary import create_cli_agent
 
     def select(config):
         return create_cli_agent(None, config=config, completion_timeout=10)
 
-    monkeypatch.delenv("COMPUTER_USE_SHORT_COMMAND_AGENT", raising=False)
-    assert isinstance(select(AgentConfig()), OrdinaryAgent)
-    monkeypatch.setenv("COMPUTER_USE_SHORT_COMMAND_AGENT", "deep")
     assert isinstance(select(AgentConfig()), DeepCommandAgent)
     existing = Mock()
     monkeypatch.setattr(computer_use_agent, "create_agent", existing)
@@ -297,7 +294,6 @@ def test_developer_panel_traces_each_real_step_once(monkeypatch, tmp_path):
     def build(*args, **kwargs):
         return SimpleNamespace(stream=stream), AgentConfig(workspace=str(tmp_path))
 
-    monkeypatch.setenv("COMPUTER_USE_SHORT_COMMAND_AGENT", "deep")
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
     monkeypatch.setattr(live, "build", build)
     monkeypatch.setattr("computer_use_agent.ordinary.CommandExecutor", lambda *args, **kwargs: device)
@@ -305,6 +301,7 @@ def test_developer_panel_traces_each_real_step_once(monkeypatch, tmp_path):
 
     async def run():
         async with live._ordinary({"model": "test-only"}, trace_events.append, dev=True) as panel:
+            assert isinstance(panel.agent, DeepCommandAgent)
             panel.submit("选择")
             await panel.worker
             assert not panel.unconfirmed

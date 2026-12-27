@@ -114,6 +114,7 @@ def test_native_receipt_during_generation_requires_dispatched_execute(runner, tm
     row = trace.metrics(path)
     assert row["native_dispatches"] == 1
     assert 0 < row["first_native_receipt_seconds"] < 10
+    assert row["sdk_starts_before_last_delta"] == 1
     assert row["dispatches_before_last_delta"] == 1
     assert "secret" not in json.dumps(row)
     assert "private" not in path.read_text()
@@ -162,7 +163,7 @@ def test_command_evidence_omits_private_arguments_answers_and_cross_turn_overlap
 
 @pytest.mark.parametrize("arm", ["B", "C"])
 def test_short_command_preflight_uses_feedback_before_finishing(runner, monkeypatch, tmp_path, arm):
-    from computer_use_agent.ordinary import OrdinaryAgent
+    from computer_use_agent.ordinary import DeepCommandAgent
 
     device = Mock()
     device.execute.return_value = {"status": "dispatched"}
@@ -170,7 +171,7 @@ def test_short_command_preflight_uses_feedback_before_finishing(runner, monkeypa
 
     @asynccontextmanager
     async def isolated(arm, model, config, identity, trace, path, timeout):
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             model, config=config, buffered=arm == "B", executor=device, on_event=trace.event
         ) as agent:
             yield agent
@@ -346,19 +347,6 @@ def test_initial_fixture_rechecks_a_transient_catalogue_failure_before_any_actio
     verifier.list_windows.side_effect = [local_failure("directory unavailable", "timeout"), full]
     assert runner._window(verifier) is full.windows[0]
     verifier.app.assert_not_called()
-
-
-def test_deep_schedule_is_balanced_and_keeps_failures_separate(runner):
-    pairs = runner.selection(None, schedule=runner.DEEP_SCHEDULE)
-    assert pairs == (("cars", "C"), ("cars", "D"), ("studio", "D"), ("studio", "C"))
-    rows = [
-        {"case": case, "arm": arm, "model": "M", "query_hash": case, "ok": index != 2}
-        for index, (case, arm) in enumerate(pairs)
-    ]
-    report = runner.compare(rows, schedule=pairs)
-    assert list(report["common"]) == ["cars"]
-    assert report["arms"]["D"]["failed"] == ["studio"]
-    assert report["arms"]["C"]["passed"] == 2
 
 
 def test_empty_visible_catalogue_verifies_by_original_window_reference_only(runner, monkeypatch):

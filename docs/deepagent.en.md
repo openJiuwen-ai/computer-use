@@ -27,7 +27,7 @@ uv run --python 3.12 --no-sync computer-use-permissions
 
 ## 3. Create a desktop agent
 
-For a wheel installation, select the `agent` extra. It includes MCP and requires `openjiuwen>=0.1.19.post3`.
+For a wheel installation, select the `agent` extra. It includes MCP and requires `openjiuwen>=0.1.23`.
 
 Configure a model that supports tool calls and image input using openJiuwen's `ModelClientConfig` and `ModelRequestConfig`. The example reads the provider, endpoint, credentials and model name from `MODEL_PROVIDER`, `API_BASE`, `API_KEY` and `MODEL_NAME`.
 

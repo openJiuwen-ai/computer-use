@@ -13,7 +13,7 @@ from computer_use.session import events
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_trace import Trace
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 from computer_use_agent.ordinary_stream import Decision
 
 
@@ -23,7 +23,7 @@ def _agent(device, *outputs, trace=None):
     async def stream(**_kwargs):
         yield SimpleNamespace(content=next(replies))
 
-    return OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, trace=trace)
+    return DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, trace=trace)
 
 
 def test_one_observation_scope_per_decision_including_the_last_read():
@@ -104,7 +104,7 @@ def test_check_wakes_idle_consumer_and_stops_open_generation():
     async def run():
         device = Mock()
         device.execute.side_effect = execute
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             decision = Decision(agent)
             future = asyncio.create_task(decision.run([]))
             assert await asyncio.to_thread(started.wait, 3)
@@ -186,7 +186,7 @@ def test_explicit_scoped_read_replaces_unneeded_capture_and_final_read_is_shared
 
     async def run():
         computer.app.side_effect = application
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(),
             computer=computer,
@@ -266,7 +266,7 @@ def test_deferred_native_return_failure_reaches_waiting_host_once(idle):
     async def run():
         device = Mock()
         device.execute.side_effect = execute
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             decision = Decision(agent)
             await asyncio.wait_for(decision.run([]), 3)
         assert decision.failed_index == 1 and "foreground return failed" in decision.error
@@ -300,7 +300,7 @@ def test_failure_stops_stream_before_waiting_for_in_flight_release():
     async def run():
         device = Mock()
         device.execute.side_effect = execute
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             decision = Decision(agent)
             future = asyncio.create_task(decision.run([]))
             try:

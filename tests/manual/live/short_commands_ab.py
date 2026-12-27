@@ -4,8 +4,6 @@
 .venv/bin/python tests/manual/live/short_commands_ab.py /private/tmp/cua-abc --config <model.yaml>
 
 A uses Python MCP, B buffers the command stream, C executes complete commands as they arrive.
-Use --deep for the paired C (OrdinaryAgent) and D (DeepAgent) streaming comparison.
-Add --warm to load both agent modules before timing, as in an already running panel.
 Times include Agent setup through the answer, excluding fixture setup and independent verification.
 """
 
@@ -22,7 +20,6 @@ import sys
 import time
 import traceback
 from contextlib import aclosing, asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
-from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,7 +35,6 @@ from lab import APP_NAME, browser
 from short_commands_lab import LabComputer, native_receipts
 
 SCHEDULE = (("cars", "A"), ("cars", "B"), ("cars", "C"), ("studio", "B"), ("studio", "C"), ("studio", "A"))
-DEEP_SCHEDULE = (("cars", "C"), ("cars", "D"), ("studio", "D"), ("studio", "C"))
 METRICS = (
     "seconds",
     "first_native_receipt_seconds",
@@ -56,10 +52,10 @@ _PUBLIC_UI = APP_NAME + "".join(
 )
 
 
-def selection(only, *, schedule=SCHEDULE):
+def selection(only):
     if only is None:
-        return schedule
-    chosen = tuple((case, arm) for case, arm in schedule if f"{case}-{arm}" in only)
+        return SCHEDULE
+    chosen = tuple((case, arm) for case, arm in SCHEDULE if f"{case}-{arm}" in only)
     if not chosen or len(chosen) != len(only):
         raise ValueError("Unknown or repeated trial in --only")
     return chosen
@@ -102,14 +98,14 @@ def _methods(code):
     ]
 
 
-def compare(rows, *, schedule=SCHEDULE):
+def compare(rows):
     """Never pool different tasks or compare incomplete or failed trials."""
     trials = {}
-    arms = {arm: {"attempts": 0, "passed": 0, "failed": []} for _, arm in schedule}
+    arms = {arm: {"attempts": 0, "passed": 0, "failed": []} for arm in "ABC"}
     common, mismatched, incomplete = {}, [], []
     for row in rows:
         case, arm = row["case"], row["arm"]
-        if (case, arm) not in schedule or arm in trials.setdefault(case, {}):
+        if (case, arm) not in SCHEDULE or arm in trials.setdefault(case, {}):
             raise ValueError("Unexpected or duplicate trial")
         trials[case][arm] = row
         arms[arm]["attempts"] += 1
@@ -320,14 +316,11 @@ async def agent_for(arm, model, config, identity, trace, path, timeout):
                 with scoped_scripts(agent.toolkit.connection, identity, path):
                     yield agent
     else:
-        if arm == "D":
-            from computer_use_agent.short_deep import DeepCommandAgent as Agent
-        else:
-            from computer_use_agent.ordinary import OrdinaryAgent as Agent
+        from computer_use_agent.ordinary import DeepCommandAgent
 
         with Computer(allow_global_input=False) as computer, native_receipts(path):
             lab = LabComputer(computer, identity)
-            async with Agent(
+            async with DeepCommandAgent(
                 model,
                 config=config,
                 on_event=trace.event,
@@ -373,8 +366,8 @@ async def trial(row, query, settings, directory, identity, timeout):
         row.update(trace.metrics(path))
 
 
-def run_one(case, arm, results, settings, timeout, *, warm=False):
-    if (case, arm) not in SCHEDULE + DEEP_SCHEDULE:
+def run_one(case, arm, results, settings, timeout):
+    if (case, arm) not in SCHEDULE:
         raise ValueError("Unsupported trial")
     directory = results / f"{case}-{arm}"
     directory.mkdir(exist_ok=False)
@@ -389,11 +382,6 @@ def run_one(case, arm, results, settings, timeout, *, warm=False):
     }
     stage = "fixture"
     try:
-        if warm:
-            started = time.monotonic()
-            import_module("computer_use_agent.ordinary")
-            import_module("computer_use_agent.short_deep")
-            row["excluded_import_seconds"] = time.monotonic() - started
         with fixture(case) as (identity, check):
             stage = "agent"
             answer = ""
@@ -423,7 +411,7 @@ def _record(results, directory, row):
     return row
 
 
-def _worker(case, arm, results, config, timeout, warm):
+def _worker(case, arm, results, config, timeout):
     """Resolve the model only here. No credentials or model state cross the process boundary."""
     with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
         try:
@@ -436,7 +424,7 @@ def _worker(case, arm, results, config, timeout, warm):
             row = {"case": case, "arm": arm, "pid": os.getpid(), "ok": False, **_failure("configuration", exc)}
             _record(results, directory, row)
             return
-        run_one(case, arm, results, settings, timeout, warm=warm)
+        run_one(case, arm, results, settings, timeout)
 
 
 def _spawn(target, *args):
@@ -448,11 +436,11 @@ def _spawn(target, *args):
     return code
 
 
-def isolated(case, arm, results, config, timeout, *, warm=False):
+def isolated(case, arm, results, config, timeout):
     directory = results / f"{case}-{arm}"
     if directory.exists():
         raise FileExistsError(directory)
-    code = _spawn(_worker, case, arm, results, config, timeout, warm)
+    code = _spawn(_worker, case, arm, results, config, timeout)
     path = directory / "result.json"
     if path.is_file():
         return json.loads(path.read_text())
@@ -516,8 +504,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--deep", action="store_true", help="Compare direct and DeepAgent short commands (C/D)")
-    parser.add_argument("--warm", action="store_true", help="Exclude and report imports for both streaming agents")
     parser.add_argument("--timeout", type=float, default=150)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true")
@@ -525,11 +511,8 @@ def main():
         "--only", nargs="+", metavar="CASE-ARM", help="Run a subset in schedule order, e.g. cars-B studio-C"
     )
     args = parser.parse_args()
-    if args.warm and not args.deep:
-        parser.error("--warm requires --deep")
     try:
-        full_schedule = DEEP_SCHEDULE if args.deep else SCHEDULE
-        schedule = selection(args.only, schedule=full_schedule)
+        schedule = selection(args.only)
     except ValueError as exc:
         parser.error(str(exc))
     run_pairs._require_checkout()
@@ -541,16 +524,16 @@ def main():
     if any(root.iterdir()):
         parser.error("Refusing to overwrite or repeat a previous attempt")
     if args.preflight:
-        for arm in dict.fromkeys(arm for _, arm in full_schedule):
+        for arm in "ABC":
             if _spawn(preflight, root, arm):
                 parser.exit(1, f"{arm} isolated preflight failed\n")
         return
     rows = []
     output = _output_logger()
     for case, arm in schedule:
-        row = isolated(case, arm, root, args.config, args.timeout, warm=args.warm)
+        row = isolated(case, arm, root, args.config, args.timeout)
         rows.append(row)
-        summary = compare(rows, schedule=full_schedule)
+        summary = compare(rows)
         (root / "summary.json").write_text(json.dumps(summary, indent=2))
         output.info("%s", json.dumps({k: v for k, v in row.items() if k not in {"events", "tools", "requests"}}))
 

@@ -5,7 +5,6 @@
 import asyncio
 import json
 import logging
-import os
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -33,6 +32,7 @@ from .ordinary_prompt import (
 )
 from .ordinary_scroll import scroll_guidance
 from .ordinary_stream import Decision, DesktopWorker
+from .short_deep import run_command_turn
 
 _ACTION_NAMES = {
     "open": "打开",
@@ -77,28 +77,6 @@ def _clock_hint():
         f"任务开始时本机时间为 {now:%Y-%m-%d %H:%M} 星期{weekday} UTC{offset[:3]}:{offset[3:]}。"
         "相对日期和时间默认以此为基准。\n"
     )
-
-
-def _step_result(receipts):
-    """Report only the current action, without copying targets, text, or field values."""
-    if not receipts:
-        return ""
-    index = len(receipts) - 1
-    while index and receipts[index].get("automatic"):
-        index -= 1
-    receipt = receipts[index]
-    # The end of streamed input only clears its binding. Its last chunk carries the effect.
-    if receipt["op"] == "type_end" and index and receipts[index - 1]["op"] == "type_part":
-        receipt = receipts[index - 1]
-    name = _ACTION_NAMES.get(receipt["op"])
-    status = receipt.get("status") or receipt.get("effect")
-    if message := _READ_RESULTS.get((receipt["op"], status)):
-        return message
-    accepted = (receipt.get("action_receipt") or {}).get("status")
-    if name and accepted in ("verified", "dispatched"):
-        # A later step in the same command failed, e.g. submitting an entered URL.
-        return name + "操作的部分步骤" + _EFFECTS[accepted]
-    return name + _EFFECTS[status] if name and status in _EFFECTS else ""
 
 
 def _brief(receipts):
@@ -176,8 +154,8 @@ def _task_text(task, updates):
     return task
 
 
-class CommandHost:
-    """One ordinary host conversation, with a separate lifetime for each task's bindings."""
+class DeepCommandAgent:
+    """CLI and panel conversation with one DeepAgent tool loop per desktop task."""
 
     tools = ()
 
@@ -196,12 +174,14 @@ class CommandHost:
         output_instructions="",
         compact_panel=False,
         trace=None,
+        rails=None,
         completion_timeout=600,
     ):
         self.model, self.config, self.on_event = model, config, on_event
         self.toolkit = self
         self.buffered = buffered
         self.trace = trace
+        self.rails = rails or ()
         self.panel = compact_panel
         self.speech = compact_panel or bool(output_instructions)
         self.timeout = completion_timeout
@@ -280,6 +260,28 @@ class CommandHost:
         ]
         return {"result": "compressed"}
 
+    def step_result(self):
+        """Report only the current action, without copying targets, text, or field values."""
+        receipts = self.progress
+        if not receipts:
+            return ""
+        index = len(receipts) - 1
+        while index and receipts[index].get("automatic"):
+            index -= 1
+        receipt = receipts[index]
+        # The end of streamed input only clears its binding. Its last chunk carries the effect.
+        if receipt["op"] == "type_end" and index and receipts[index - 1]["op"] == "type_part":
+            receipt = receipts[index - 1]
+        name = _ACTION_NAMES.get(receipt["op"])
+        status = receipt.get("status") or receipt.get("effect")
+        if message := _READ_RESULTS.get((receipt["op"], status)):
+            return message
+        accepted = (receipt.get("action_receipt") or {}).get("status")
+        if name and accepted in ("verified", "dispatched"):
+            # A later step in the same command failed, e.g. submitting an entered URL.
+            return name + "操作的部分步骤" + _EFFECTS[accepted]
+        return name + _EFFECTS[status] if name and status in _EFFECTS else ""
+
     def outcome(self, decision):
         if decision.control is not None and not decision.error:
             return decision.control
@@ -293,12 +295,12 @@ class CommandHost:
                     for r in self.progress
                 )
                 return "UNVERIFIED" if uncertain else "BLOCKED"
-            effect = _step_result(self.progress) if last_error else ""
+            effect = self.step_result() if last_error else ""
             return f"操作未完成，{error}。{effect}"
         if self.panel:
             effects = [r for r in self.progress if r.get("status") not in {"observed", "ended", "read", "waited"}]
             return "DONE" if effects and all(r.get("status") == "verified" for r in effects) else "UNVERIFIED"
-        return _step_result(self.progress) or "已结束。"
+        return self.step_result() or "已结束。"
 
     async def stream(self, inputs):
         conversation = inputs["conversation_id"]
@@ -327,7 +329,9 @@ class CommandHost:
         keep = False
         try:
             async with self.worker.preview(self.config.continuous_observation, self.emit):
-                result = await self._decide(query, updates)
+                turn = CommandTurn(self, query, updates)
+                await turn.prepare()
+                result = await run_command_turn(turn)
             keep = bool(updates and (updates.unfinished or updates.changed or result == "WAIT"))
             if not keep:
                 self.history.extend((UserMessage(content=query), AssistantMessage(content=result)))
@@ -347,21 +351,8 @@ class CommandHost:
                 await self._clear_task()
 
 
-class OrdinaryAgent(CommandHost):
-    """Reference scheduler for the direct SDK path."""
-
-    async def _decide(self, query, updates):
-        turn = CommandTurn(self, query, updates)
-        await turn.prepare()
-        while True:
-            decision, messages = turn.request()
-            result = await turn.run(decision, messages)
-            if result is not None:
-                return result
-
-
 class CommandTurn:
-    """Build one model request and incorporate its effects, independently of scheduling."""
+    """Keep the compact model history and execution evidence across DeepAgent iterations."""
 
     def __init__(self, host, query, updates):
         self.host = host
@@ -407,7 +398,7 @@ class CommandTurn:
         self.task_text = _task_text(self.reminder, self.updates)
         self.multi_goal = multiple_clauses(self.task_text)
 
-    def request(self):
+    def _messages(self):
         host = self.host
         image = any(block.get("type") == "image_url" for block in host.view)
         view_text = host.view[0]["text"] if host.view else ""
@@ -466,10 +457,17 @@ class CommandTurn:
         size = _fit_history(messages, len(self.history), host.config.context_window)
         history_end = 1 + size
         self.history = messages[1:history_end]
-        decision = Decision(host, after_dispatch=self.after_dispatch, progress=self.progress, reviewed=self.repeat)
-        return decision, messages
+        return messages
 
-    async def run(self, decision, messages):
+    async def run(self, start_batch):
+        messages = self._messages()
+        decision = Decision(
+            self.host,
+            start_batch=start_batch,
+            after_dispatch=self.after_dispatch,
+            progress=self.progress,
+            reviewed=self.repeat,
+        )
         try:
             async with asyncio.timeout(self.host.timeout):
                 await decision.run(messages)
@@ -480,8 +478,8 @@ class CommandTurn:
         if result is None and self.iteration >= self.host.config.max_iterations:
             self.host.exhausted = True
             decision.error = decision.error or "已达到本次操作轮数上限"
-            return self.host.outcome(decision)
-        return result
+            result = self.host.outcome(decision)
+        return decision, result
 
     def _accept(self, decision):
         host = self.host
@@ -587,14 +585,7 @@ def create_cli_agent(
             output_instructions=output_instructions,
             rails=rails,
         )
-    agent = OrdinaryAgent
-    options = {}
-    if os.environ.get("COMPUTER_USE_SHORT_COMMAND_AGENT") == "deep":
-        from .short_deep import DeepCommandAgent
-
-        agent = DeepCommandAgent
-        options["rails"] = rails
-    return agent(
+    return DeepCommandAgent(
         model,
         config=config,
         completion_timeout=completion_timeout,
@@ -602,5 +593,5 @@ def create_cli_agent(
         output_instructions=output_instructions,
         trace=trace,
         compact_panel=compact_panel,
-        **options,
+        rails=rails,
     )

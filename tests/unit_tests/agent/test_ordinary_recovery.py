@@ -13,7 +13,7 @@ from computer_use.session.results import displayed_read
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.cli.panel_trace import Trace
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def run(outputs, *, panel=False, buffered=False):
@@ -36,7 +36,7 @@ def run(outputs, *, panel=False, buffered=False):
             yield value
 
     async def interact():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=len(outputs)),
             executor=device,
@@ -138,7 +138,7 @@ def test_sdk_failure_is_not_overwritten_by_an_already_parsed_invalid_suffix():
         yield SimpleNamespace(content="click[8]|invalid[5]" if len(inputs) == 1 else "done")
 
     async def interact():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             await Session(agent, Mock()).run("检查导出选项")
 
     asyncio.run(interact())

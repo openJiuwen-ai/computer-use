@@ -12,7 +12,7 @@ from computer_use.session.results import displayed_read
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.cli.panel_trace import Trace
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 from computer_use_agent.ordinary_display import CONTROL_HEADER
 from computer_use_agent.ordinary_feedback import new_window_title
 
@@ -61,7 +61,7 @@ def _run(commands, positions, task="导出报表并关闭提醒", *, actions_per
     device.execute.side_effect = execute
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(), executor=device, trace=log
         ) as agent:
             return await Session(agent, Mock()).run(task)
@@ -253,7 +253,7 @@ def test_replanning_retains_a_short_observed_title_and_guides_the_next_window_ch
         yield SimpleNamespace(content=next(script))
 
     async def run():
-        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
             await Session(agent, Mock()).run("导出报表并关闭提醒")
 
     asyncio.run(run())

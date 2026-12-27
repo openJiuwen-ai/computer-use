@@ -86,7 +86,7 @@ async def replay(args):
     from computer_use_agent import AgentConfig
     from computer_use_agent.cli.panel_session import Session
     from computer_use_agent.cli.panel_trace import Trace
-    from computer_use_agent.ordinary import OrdinaryAgent
+    from computer_use_agent.ordinary import DeepCommandAgent
 
     query, rounds = _read(args)
     current = args.start - 1
@@ -146,7 +146,7 @@ async def replay(args):
         continuous_observation=False,
         pause_on_user_input=False,
     )
-    async with OrdinaryAgent(SimpleNamespace(stream=stream), config=config, executor=device, trace=trace) as agent:
+    async with DeepCommandAgent(SimpleNamespace(stream=stream), config=config, executor=device, trace=trace) as agent:
         await Session(agent, Mock()).run(query)
 
     last = min(current, args.end)

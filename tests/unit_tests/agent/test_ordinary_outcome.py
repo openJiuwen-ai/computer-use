@@ -9,7 +9,7 @@ import pytest
 
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def run_session(outputs, receipts, *, compact=False, instructions=""):
@@ -24,7 +24,7 @@ def run_session(outputs, receipts, *, compact=False, instructions=""):
             yield SimpleNamespace(content=delta)
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream),
             config=AgentConfig(max_iterations=len(outputs)),
             executor=device,
@@ -141,7 +141,7 @@ def test_incomplete_model_stop_does_not_dispatch_even_a_syntactically_valid_tail
             yield SimpleNamespace(content="", finish_reason="null")
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=2), executor=device
         ) as agent:
             return await Session(agent, Mock()).run("点击两个目标")
@@ -164,7 +164,7 @@ def test_auto_read_failure_preserves_dispatch_and_does_not_repeat_the_action():
         yield SimpleNamespace(content="click 7" if len(requests) == 1 else '"点击已派发，未能确认。"')
 
     async def run():
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=2), executor=device
         ) as agent:
             return await Session(agent, Mock()).run("点击一次")

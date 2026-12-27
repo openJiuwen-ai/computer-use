@@ -23,7 +23,7 @@ from computer_use_agent import AgentConfig
 from computer_use_agent.cli.live import _SPEECH, ModelCatalog, build, read
 from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.cli.panel_trace import Trace
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 from computer_use_agent.ordinary_display import CONTROL_HEADER
 
 BOOKING = "请在腾讯会议预约明早10点开始的一小时会议，每天重复至1月1日，并关闭美颜"
@@ -271,9 +271,8 @@ class Workspace:
         }
 
 
-async def trial(model, case, *, timeout=90, progress=False, state=None, agent_type=OrdinaryAgent, on_event=None):
-    if state is None:
-        state = Workspace(case)
+async def trial(model, case, *, timeout=90, progress=False):
+    state = Workspace(case)
     events = []
     output = logging.getLogger(f"{__name__}.progress")
     output.setLevel(logging.INFO)
@@ -297,8 +296,8 @@ async def trial(model, case, *, timeout=90, progress=False, state=None, agent_ty
         "computer_use_agent.ordinary._clock_hint",
         return_value="任务开始时本机时间为 2026-12-27 13:35 星期日 UTC+08:00。相对日期和时间默认以此为基准。\n",
     ):
-        async with agent_type(
-            model, config=config, executor=state, trace=trace, output_instructions=_SPEECH, on_event=on_event
+        async with DeepCommandAgent(
+            model, config=config, executor=state, trace=trace, output_instructions=_SPEECH
         ) as agent:
             timed_out = False
             try:
@@ -338,8 +337,9 @@ async def main():
     args = parser.parse_args()
     config = ModelCatalog.parse(read()).ordinary(args.model)
     model, _ = build(config, workspace=Path.cwd())
-    source = Path(sys.modules[OrdinaryAgent.__module__].__file__).parent
-    agent_hash = hashlib.sha256(b"".join(p.read_bytes() for p in sorted(source.glob("ordinary*.py")))).hexdigest()
+    source = Path(sys.modules[DeepCommandAgent.__module__].__file__).parent
+    files = [*sorted(source.glob("ordinary*.py")), source / "short_deep.py"]
+    agent_hash = hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()
     fixture_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     with args.output.open("x", encoding="utf-8") as report:
         for case in args.cases:

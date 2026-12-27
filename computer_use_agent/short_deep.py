@@ -20,8 +20,6 @@ from openjiuwen.core.session.checkpointer import NoopCheckpointer
 from openjiuwen.core.single_agent.rail.base import AgentRail
 from openjiuwen.harness.factory import create_deep_agent
 
-from .ordinary import CommandHost, CommandTurn, _step_result
-
 _PROVIDER = "ComputerUseShortCommands"
 _TOOL = "desktop_batch"
 _active = ContextVar("computer_use_command_turn")
@@ -90,9 +88,9 @@ class CommandRail(AgentRail):
         self.failure = None
         self.allowed = None
 
-    async def _run(self, decision, messages):
+    async def _run(self, start_batch):
         try:
-            self.result = await self.turn.run(decision, messages)
+            decision, self.result = await self.turn.run(start_batch)
             return decision
         except (Exception, asyncio.CancelledError) as error:
             # The framework may turn tool errors into messages. A broken stream
@@ -105,7 +103,6 @@ class CommandRail(AgentRail):
             raise self.failure
         if self.running is not None or self.result is not None:
             raise RuntimeError("Unexpected duplicate command request")
-        decision, messages = self.turn.request()
         first = asyncio.get_running_loop().create_future()
         self.allowed = asyncio.Event()
 
@@ -113,8 +110,7 @@ class CommandRail(AgentRail):
             first.set_result(op)
             await self.allowed.wait()
 
-        decision.start_batch = start
-        self.running = asyncio.create_task(self._run(decision, messages))
+        self.running = asyncio.create_task(self._run(start))
         await asyncio.wait((first, self.running), return_when=asyncio.FIRST_COMPLETED)
         if self.running.done():
             # Text, protocol correction, review or a speech update with no SDK input.
@@ -168,68 +164,58 @@ class CommandRail(AgentRail):
             await asyncio.gather(self.running, return_exceptions=True)
 
 
-class DeepCommandAgent(CommandHost):
-    """Keep the CLI/panel session contract while DeepAgent owns ReAct iteration and dispatch."""
+def _harness(rail):
+    host = rail.turn.host
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=_PROVIDER,
+            client_id=rail.identity,
+            stream_first_chunk_timeout=None,
+            stream_idle_timeout=None,
+        ),
+        model_config=ModelRequestConfig(model="desktop-commands"),
+    )
+    return create_deep_agent(
+        model,
+        tools=[BatchTool(rail.identity, host.timeout)],
+        tool_owner_id=rail.identity,
+        rails=[*host.rails, rail],
+        workspace=host.config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),
+        auto_create_workspace=False,
+        prompt_mode="none",
+        system_prompt_sections=(),
+        max_iterations=host.config.max_iterations,
+        on_max_iterations="error",
+        parallel_tool_calls=False,
+        enable_sys_operation=False,
+        enable_tool_resilience_rail=False,
+        enable_model_anomaly_detection_rail=False,
+    )
 
-    def __init__(self, model, *, rails=(), **kwargs):
-        super().__init__(model, **kwargs)
-        self.rails = rails or ()
 
-    def _harness(self, rail):
-        model = Model(
-            model_client_config=ModelClientConfig(
-                client_provider=_PROVIDER,
-                client_id=rail.identity,
-                stream_first_chunk_timeout=None,
-                stream_idle_timeout=None,
-            ),
-            model_config=ModelRequestConfig(model="desktop-commands"),
-        )
-        return create_deep_agent(
-            model,
-            tools=[BatchTool(rail.identity, self.timeout)],
-            tool_owner_id=rail.identity,
-            rails=[*self.rails, rail],
-            workspace=self.config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),
-            auto_create_workspace=False,
-            prompt_mode="none",
-            system_prompt_sections=(),
-            max_iterations=self.config.max_iterations,
-            on_max_iterations="error",
-            parallel_tool_calls=False,
-            enable_sys_operation=False,
-            enable_tool_resilience_rail=False,
-            enable_model_anomaly_detection_rail=False,
-        )
-
-    async def _decide(self, query, updates):
-        turn = CommandTurn(self, query, updates)
-        await turn.prepare()
-        rail = CommandRail(turn)
-        token = _active.set(rail)
-        try:
-            async with AsyncExitStack() as stack:
-                harness = await stack.enter_async_context(aclosing(self._harness(rail)))
-                inputs = {"query": query, "conversation_id": rail.identity}
-                # CommandHost already owns the compact conversation and live bindings.
-                # The internal tool transcript must not enter the host checkpoint store.
-                session = create_agent_session(
-                    session_id=rail.identity, card=harness.card, checkpointer=NoopCheckpointer()
-                )
-                await session.pre_run(inputs=inputs)
-                stack.push_async_callback(session.post_run)
-                stack.push_async_callback(rail.close)
-                stream = await stack.enter_async_context(aclosing(harness.stream(inputs, session=session)))
-                async for chunk in stream:
-                    if rail.failure is not None:
-                        raise rail.failure
-                    if chunk.type == "answer" and chunk.payload.get("result_type") == "error":
-                        reason = chunk.payload.get("output") or chunk.payload.get("content") or "DeepAgent 已停止"
-                        raise RuntimeError(f"{reason} {_step_result(self.progress)}".strip())
-            if rail.failure is not None:
-                raise rail.failure
-            if rail.result is None:
-                raise RuntimeError("Missing DeepAgent command result")
-            return rail.result
-        finally:
-            _active.reset(token)
+async def run_command_turn(turn):
+    """Run one isolated DeepAgent session without persisting a second conversation."""
+    rail = CommandRail(turn)
+    token = _active.set(rail)
+    try:
+        async with AsyncExitStack() as stack:
+            harness = await stack.enter_async_context(aclosing(_harness(rail)))
+            inputs = {"query": turn.query, "conversation_id": rail.identity}
+            session = create_agent_session(session_id=rail.identity, card=harness.card, checkpointer=NoopCheckpointer())
+            await session.pre_run(inputs=inputs)
+            stack.push_async_callback(session.post_run)
+            stack.push_async_callback(rail.close)
+            stream = await stack.enter_async_context(aclosing(harness.stream(inputs, session=session)))
+            async for chunk in stream:
+                if rail.failure is not None:
+                    raise rail.failure
+                if chunk.type == "answer" and chunk.payload.get("result_type") == "error":
+                    reason = chunk.payload.get("output") or chunk.payload.get("content") or "DeepAgent 已停止"
+                    raise RuntimeError(f"{reason} {turn.host.step_result()}".strip())
+        if rail.failure is not None:
+            raise rail.failure
+        if rail.result is None:
+            raise RuntimeError("Missing DeepAgent command result")
+        return rail.result
+    finally:
+        _active.reset(token)

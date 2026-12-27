@@ -11,7 +11,7 @@ from computer_use.short_commands import CommandExecutor
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.live import _SPEECH
 from computer_use_agent.cli.panel_session import Session
-from computer_use_agent.ordinary import OrdinaryAgent
+from computer_use_agent.ordinary import DeepCommandAgent
 
 
 def responses(outputs, prompts):
@@ -25,8 +25,8 @@ def responses(outputs, prompts):
 
 
 def test_panel_and_text_use_separate_endings():
-    panel = OrdinaryAgent(None, config=AgentConfig(), output_instructions=_SPEECH, compact_panel=True)
-    text = OrdinaryAgent(None, config=AgentConfig())
+    panel = DeepCommandAgent(None, config=AgentConfig(), output_instructions=_SPEECH, compact_panel=True)
+    text = DeepCommandAgent(None, config=AgentConfig())
     assert panel.desktop_prompt.count(_SPEECH) == 1
     assert "DONE" in panel.desktop_prompt and '\n"42"\n' not in panel.desktop_prompt
     assert "DONE" not in text.desktop_prompt and '\n"42"\n' in text.desktop_prompt and "done" in text.desktop_prompt
@@ -34,7 +34,7 @@ def test_panel_and_text_use_separate_endings():
 
 def test_fixed_prompt_preserves_command_syntax_without_scripting_a_workflow():
     for compact in (False, True):
-        prompt = OrdinaryAgent(None, config=AgentConfig(), compact_panel=compact).desktop_prompt
+        prompt = DeepCommandAgent(None, config=AgentConfig(), compact_panel=compact).desktop_prompt
         assert 'select[3]"完整选项文本"' in prompt
         assert "不猜" in prompt and "坐标" in prompt
         assert all(tip not in prompt for tip in ("下拉箭头", "日期", "失焦", "提交前", "提交后", "wait 500"))
@@ -42,7 +42,7 @@ def test_fixed_prompt_preserves_command_syntax_without_scripting_a_workflow():
 
 def test_both_endings_distinguish_action_evidence_from_whole_task_completion():
     for compact in (False, True):
-        prompt = OrdinaryAgent(
+        prompt = DeepCommandAgent(
             None, config=AgentConfig(), output_instructions=_SPEECH, compact_panel=compact
         ).desktop_prompt
         assert "task" in prompt and "逐项" in prompt and "继续" in prompt
@@ -56,7 +56,7 @@ def test_prompt_follows_successful_saves_but_not_prior_tasks_or_arbitrary_receip
         device.execute.return_value = {"status": "read", "saved": 7, "target": "private text!"}
         prompts = []
         model = responses(["read[17]>$7", '"完成"', '"完成"'], prompts)
-        async with OrdinaryAgent(model, config=AgentConfig(), executor=device) as agent:
+        async with DeepCommandAgent(model, config=AgentConfig(), executor=device) as agent:
             session = Session(agent, Mock())
             await session.run("读取内容")
             await session.run("点击指定按钮")
@@ -79,7 +79,7 @@ def test_only_relevant_examples_follow_the_fixed_prefix():
             "按 Tab 再按回车",
         ]
         model = responses(['"完成"'] * len(queries), prompts)
-        async with OrdinaryAgent(model, config=AgentConfig(), executor=Mock()) as agent:
+        async with DeepCommandAgent(model, config=AgentConfig(), executor=Mock()) as agent:
             panel = Session(agent, Mock())
             for q in queries:
                 await panel.run(q)
@@ -104,7 +104,7 @@ def test_quoted_multiline_input_survives_observation_and_does_not_leak_to_next_t
         prompts = []
         text = '上行 |click[99]?! "ABC"\\\n下一行 $1'
         model = responses(["read", "fill[8]$1", "done", "done", "fill[8]$1", "done"], prompts)
-        async with OrdinaryAgent(model, config=AgentConfig(), executor=executor) as agent:
+        async with DeepCommandAgent(model, config=AgentConfig(), executor=executor) as agent:
             session = Session(agent, Mock())
             result = await session.run(f"用下面两行原文替换正文，保留全部符号。〔{text}〕")
             assert "已派发" in result
@@ -187,7 +187,7 @@ def test_malformed_text_answer_gets_a_format_example_only_in_its_error_feedback(
             requests.append((messages[0].content, messages[-1].content))
             yield SimpleNamespace(content=invalid if len(requests) == 1 else corrected)
 
-        async with OrdinaryAgent(
+        async with DeepCommandAgent(
             SimpleNamespace(stream=stream), config=AgentConfig(max_iterations=2), executor=device, compact_panel=panel
         ) as agent:
             result = await Session(agent, Mock()).run("返回编号")
