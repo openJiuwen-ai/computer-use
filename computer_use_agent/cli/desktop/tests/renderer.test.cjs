@@ -16,7 +16,8 @@ function panel(dev = true, voice = false, windows = false) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+    "({PanelTask, roundText, roundView, debugView, configure, configureSession, configureTraceLog, settings, modelName, ui, " +
+      "releaseTask, inputHint, inputControls, " +
       "deferText, editor, voiceState, heading, developerStrip, developerTask, timingShares, permissionItems, audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
   );
@@ -172,6 +173,27 @@ test("use label when available and preserve legacy model names", () => {
   configure({ models, modelId: "b" });
   assert.equal(modelName(settings.current), "b-1");
 });
+
+test("developer sessions show only the current local trace, with escaped paths and write errors", () => {
+  const { configure, configureSession, configureTraceLog, ui, debugView } = panel();
+  ui.tab = 3;
+  configure({ type: "status", tracePath: "/tmp/<run>&/events.jsonl" });
+  assert.match(debugView(), /本机轨迹[^]*\/tmp\/&lt;run&gt;&amp;\/events\.jsonl/);
+  assert.match(debugView(), /界面文字/);
+  assert.doesNotMatch(debugView(), /<run>/);
+  configureTraceLog({ type: "trace_log", traceError: "无法写入 <原因>" });
+  assert.match(debugView(), /无法写入 &lt;原因&gt;/);
+  assert.doesNotMatch(debugView(), /events\.jsonl|界面文字/);
+  configureSession({ type: "session", conversation: "fresh", tracePath: "/next/events.jsonl" });
+  assert.match(debugView(), /fresh[^]*\/next\/events\.jsonl/);
+  assert.doesNotMatch(debugView(), /无法写入/);
+  configure({ type: "mode", mode: "realtime", tracePath: "unavailable" });
+  assert.doesNotMatch(debugView(), /本机轨迹|unavailable|无法写入/);
+  const release = panel(false);
+  release.configure({ type: "status", tracePath: "private", traceError: "private" });
+  assert.doesNotMatch(JSON.stringify(release.settings), /private/);
+});
+
 test("show cumulative token usage only if every response provides it", () => {
   const { PanelTask } = panel();
   const task = new PanelTask("1", { kind: "text" });

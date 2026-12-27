@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 from rich.console import Console
 
@@ -106,7 +107,7 @@ def test_redirected_multiturn_input():
 
 
 def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
-    server = model_server([tool_call("print('cli evidence')"), answer("CLI task complete")])
+    server = model_server([answer('"CLI task complete"')])
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
@@ -124,14 +125,16 @@ def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
     assert "foreground" in output
     records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
     assert len(records) == 1
-    assert "cli evidence" in records[0].read_text()
+    assert "CLI task complete" in records[0].read_text()
+    assert len(server.requests) == 1 and not server.requests[0].get("tools")
     start = json.loads(records[0].read_text().splitlines()[0])["data"]
     assert start["input_mode"] == "foreground" and start["pause_on_user_input"] is False
 
 
 def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server, tmp_path, monkeypatch, capsys):
-    reply = tool_call("print('one execution')")
-    reply["content"] = "I will run the operation."
+    desktop = Mock()
+    monkeypatch.setattr("computer_use_agent.ordinary.Computer", Mock(return_value=desktop))
+    reply = answer("wait 1")
     server = model_server([reply])
     path = tmp_path / "model.json"
     path.write_text(
@@ -153,6 +156,7 @@ def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server,
     assert "Max iterations reached without completion" in output
     assert result == 1
     assert len(server.requests) == 1
+    desktop.read.assert_called_once()
 
 
 def _wait_for_cli_start(process, home):
@@ -178,6 +182,7 @@ def _wait_for_cli_start(process, home):
 def _running_cli(server, home, *args):
     path = home / "model.json"
     config = {"model": "test-model", "api_key": "test-only", "api_base": server.api_base, "check_desktop": False}
+    config["mcp"] = {"command": sys.executable, "args": ["-m", "computer_use_mcp", "--no-allow-global-input"]}
     path.write_text(json.dumps(config), encoding="utf-8")
     # Isolate the child journal and model configuration without changing the parent.
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
@@ -201,7 +206,7 @@ def _running_cli(server, home, *args):
             process.communicate(timeout=5)
 
 
-def test_interactive_commands_preserve_execution_session(model_server, tmp_path):
+def test_custom_mcp_interactive_commands_preserve_execution_session(model_server, tmp_path):
     server = model_server(
         [
             tool_call("counter = 7; print(counter)"),
@@ -259,7 +264,7 @@ def test_multiline_terminal_input_restores_key_sequences(monkeypatch):
     assert ANSI_SEQUENCES.get("\x1b[13;2u") == previous
 
 
-def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path):
+def test_custom_mcp_cli_cancel_does_not_repeat_tool(model_server, tmp_path):
     import pytest
 
     if os.name != "posix":

@@ -171,7 +171,10 @@ function sessionView(task?: PanelTask) {
     pair("协议", settings.current.protocol || "—", "mono") +
     pair("会话", settings.conversation || "—", "mono") +
     pair("全局键鼠", settings.globalInput === true ? "已开启" : settings.globalInput === false ? "已关闭" : "—") +
-    pair("结束状态", task?.phase || "—")
+    pair("结束状态", task?.phase || "—") +
+    (settings.tracePath ? pair("本机轨迹", settings.tracePath, "mono") : "") +
+    (settings.traceError ? pair("记录异常", settings.traceError, "warn") : "") +
+    (settings.tracePath ? note("轨迹可能包含任务内容和界面文字，分享前请检查。") : "")
   );
 }
 function debugView() {

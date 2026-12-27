@@ -226,7 +226,7 @@ function acknowledge(message: PanelEvent) {
     configure(message);
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
-    settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
+    configureSession(message);
     if (dev) tell("已开启新会话");
   }
 }
@@ -286,6 +286,9 @@ function receive(message: PanelEvent) {
       break;
     case "config":
       configure(message);
+      break;
+    case "trace_log":
+      configureTraceLog(message);
       break;
     default:
       if (message.type === "status" && !message.id) configure(message);

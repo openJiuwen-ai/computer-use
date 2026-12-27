@@ -245,6 +245,19 @@ test("a multi-frame tool result reaches the developer view only once", () => {
   );
 });
 
+test("only the active ordinary developer session receives trace log changes", () => {
+  for (const [dev, realtime] of [[false, false], [true, false], [true, true]]) {
+    const view = [];
+    const bridge = new Bridge({ view: (m) => view.push(m), host() {}, native() {} }, dev, realtime);
+    bridge.command({ action: "new_session", request: "next" });
+    bridge.host({ type: "session", request: "next", success: true, generation: "new" });
+    const change = { type: "trace_log", generation: "new", traceError: "写入失败" };
+    bridge.host({ ...change, generation: "old" });
+    bridge.host(change);
+    assert.deepEqual(view.filter((m) => m.type === "trace_log"), dev && !realtime ? [change] : []);
+  }
+});
+
 test("an unavailable voice helper turns the microphone off", async () => {
   const { bridge, view } = setup();
   await bridge.native({ type: "unavailable" });

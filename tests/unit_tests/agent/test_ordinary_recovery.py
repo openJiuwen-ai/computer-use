@@ -1,0 +1,155 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Exercise the complete prompt, parser, action, history and trace boundary."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from computer_use.session.results import displayed_read
+
+from computer_use_agent import AgentConfig
+from computer_use_agent.cli.panel_session import Session
+from computer_use_agent.cli.panel_trace import Trace
+from computer_use_agent.ordinary import OrdinaryAgent
+
+
+def run(outputs, *, panel=False, buffered=False):
+    model_inputs, records = [], []
+    device = Mock()
+    device.execute.return_value = {"status": "dispatched", "target": "一项"}
+    device.observe.side_effect = displayed_read(
+        lambda: SimpleNamespace(text=f"当前画面{device.observe.call_count}", screenshot=None)
+    )
+    trace = Trace(lambda _: None)
+    trace.log = SimpleNamespace(record=lambda kind, data: records.append((kind, data)))
+
+    async def stream(messages, **kwargs):
+        model_inputs.append(messages)
+        value = outputs[len(model_inputs) - 1]
+        if isinstance(value, str):
+            for char in value:
+                yield SimpleNamespace(content=char)
+        else:
+            yield value
+
+    async def interact():
+        async with OrdinaryAgent(
+            SimpleNamespace(stream=stream),
+            config=AgentConfig(max_iterations=len(outputs)),
+            executor=device,
+            compact_panel=panel,
+            buffered=buffered,
+            trace=trace,
+        ) as agent:
+            await Session(agent, Mock()).run("检查导出选项")
+
+    asyncio.run(interact())
+    return model_inputs, device, records
+
+
+def feedback(messages):
+    body = messages[-1].content
+    return json.loads(body[0]["text"] if isinstance(body, list) else body)
+
+
+@pytest.mark.parametrize("intro", ['点击"导出"标签。', "I will open the export settings."])
+@pytest.mark.parametrize("buffered", [False, True])
+def test_recovered_action_has_clean_history_and_original_trace(intro, buffered):
+    raw = intro + "\nclick[7]"
+    inputs, device, records = run([raw, "done"], buffered=buffered)
+    device.execute.assert_called_once()
+    assert device.execute.call_args.args[0].target.value == 7
+    device.observe.assert_called_once()
+    assert inputs[-1][-2].content == "click[7]"
+    assert intro not in str(inputs[-1])
+    assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
+    assert [r["round"] for k, r in records if k == "format_recovered"] == [1]
+    assert feedback(inputs[-1])["receipts"][0]["status"] == "dispatched"
+
+
+def test_invalid_prose_is_transient_even_with_a_refresh_and_another_parse_error():
+    invalid = ["我还需要再想想", "无效回复二", "不完整回复三"]
+    inputs, device, records = run(["click[4]", *invalid, "click[7]", "done"])
+    assert device.observe.call_count == 3
+    assert [c.args[0].target.value for c in device.execute.call_args_list] == [4, 7]
+    for i, request in enumerate(inputs[2:5], 1):
+        assert all(text not in str(request) for text in invalid)
+        assert str(request).count("Expected a desktop action") == 1
+        assert "当前画面2" in str(request) and "当前画面1" not in str(request)
+        assert "click[4]" in str(request) and "dispatched" in str(request)
+        error = feedback(request)
+        assert error["task"] == "检查导出选项" and "说明" in error["repair"]
+        assert ("连续" in error["repair"]) == (i > 1)
+    assert len(inputs[3]) == len(inputs[4])
+    assert "repair" not in str(inputs[-1]) and "Expected a desktop action" not in str(inputs[-1])
+    assert "当前画面3" in str(inputs[-1]) and "当前画面2" not in str(inputs[-1])
+    assert [r["value"] for k, r in records if k == "output"][1:4] == invalid
+
+
+@pytest.mark.parametrize("panel,finish", [(True, "DONE"), (False, "done")])
+def test_completion_needs_a_standalone_output_and_prompt_uses_the_right_dialect(panel, finish):
+    inputs, device, _ = run(["任务完成。\n" + finish, finish], panel=panel)
+    assert len(inputs) == 2
+    assert finish in feedback(inputs[1])["repair"]
+    assert "任务完成。" not in str(inputs[1])
+    device.execute.assert_not_called()
+
+
+def test_invalid_suffix_retains_only_the_real_prefix_and_its_receipts():
+    inputs, device, _ = run(['  fill[4]"a|b"|click[7]|错误后缀', "click 9", "done"])
+    assert [c.args[0].target.value for c in device.execute.call_args_list] == [4, 7, 9]
+    assert inputs[1][-2].content == 'fill[4]"a|b"|click[7]'
+    assert "错误后缀" not in str(inputs[1:])
+    assert "不要重放" in feedback(inputs[1])["remaining"]
+    assert "repair" not in str(inputs[2]) and "dispatched" in str(inputs[2])
+
+
+def test_tagged_tool_output_requests_raw_short_commands_without_executing_inner_text():
+    raw = '<tool_call name="click">click[17]</tool_call>'
+    inputs, device, _ = run([raw, "click 23", "done"])
+    assert "标签" in feedback(inputs[1])["repair"]
+    assert "纯文本" in inputs[2][0].content and "工具调用标签" in inputs[2][0].content
+    assert "click[17]" not in str(inputs[1:])
+    device.execute.assert_called_once()
+    assert device.execute.call_args.args[0].target.value == 23
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_truncated_explanations_never_trigger_recovery(reason):
+    raw = SimpleNamespace(content="选择导出。\nclick[7]", finish_reason=reason)
+    inputs, device, records = run([raw, "done"])
+    assert "interrupted" in feedback(inputs[1])["error"]
+    assert all(k != "format_recovered" for k, _ in records)
+    device.execute.assert_not_called()
+
+
+def test_sdk_failure_is_not_overwritten_by_an_already_parsed_invalid_suffix():
+    device = Mock()
+    device.execute.side_effect = ValueError("窗口已关闭")
+    inputs = []
+
+    async def stream(messages, **kwargs):
+        inputs.append(messages)
+        yield SimpleNamespace(content="click[8]|invalid[5]" if len(inputs) == 1 else "done")
+
+    async def interact():
+        async with OrdinaryAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
+            await Session(agent, Mock()).run("检查导出选项")
+
+    asyncio.run(interact())
+    info = feedback(inputs[-1])
+    assert info["error"] == "窗口已关闭" and "repair" not in info
+    assert inputs[-1][-2].content == "click[8]"
+
+
+def test_detail_is_specific_and_format_escalation_resets_on_an_accepted_action():
+    inputs, device, _ = run(["click[1,2]", "fill[2]value", "read", "click[4", "done"])
+    hints = [feedback(x).get("repair", "") for x in inputs[1:]]
+    assert "一个编号" in hints[0]
+    assert "双引号" in hints[1] and "连续" in hints[1]
+    assert not hints[2]
+    assert "括号" in hints[3] and "连续" not in hints[3]
+    device.execute.assert_not_called()

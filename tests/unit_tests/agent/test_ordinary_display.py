@@ -1,0 +1,126 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""The ordinary agent labels only SDK-published references in the delivered view."""
+
+from types import SimpleNamespace
+
+from computer_use.identity import FrozenRecord
+from computer_use.interaction.read.presentation.content import DisplayText, template
+from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.session.observation import CapturedTextDocument, bind_observation_presentation, lazy_observation
+
+from computer_use_agent.ordinary_stream import _display
+
+
+def _blocks(result):
+    blocks = []
+    _display(blocks, result)
+    return blocks
+
+
+def test_app_labels_use_published_ids_and_preserve_names_and_window_summaries():
+    row = "'日历 app=5' (running) · 1 window 'window=4'"
+    app = FrozenRecord({"id": 5, "display_name": "日历 app=5"}, display=f"app=5 {row}")
+    other = FrozenRecord({"id": 0, "display_name": "备忘录"}, display="app=0 '备忘录'")
+    header, first, second = _blocks([app, other])[0]["text"].splitlines()
+    assert "应用列表" in header and "open" in header and "read" in header
+    assert first == f"@5 {row}"
+    assert second == "@0 '备忘录'"
+    assert str(app) == f"app=5 {row}"
+
+
+def test_window_catalogue_preserves_owner_title_foreground_state_and_partial_read():
+    row = "'app=5 window=4 147 步进器' (foreground app)"
+    window = FrozenRecord({"app_id": 5, "window_ref": 4}, display=f"app=5 window=4 {row}")
+    catalogue = FrozenRecord({"windows": (window,), "stop_reasons": ("部分窗口不可用",)})
+    header, item, warning = _blocks(catalogue)[0]["text"].splitlines()
+    assert "窗口列表" in header and "open" in header and "read" in header
+    assert item.startswith("@w4 ") and "@5" in item and item.endswith(row)
+    assert warning == "部分窗口不可用"
+    assert str(window) == f"app=5 window=4 {row}"
+
+
+def test_controls_label_only_the_delivered_tree_and_keep_its_text_and_png_paired():
+    body = '147 步进器 "147 步进器" 值=147\n2026 年\nwindow=4'
+    tree = DisplayTree(SimpleNamespace(refs=("147",)))
+    observation = lazy_observation(CapturedTextDocument("源文档"), b"source")
+    bind_observation_presentation(observation, SimpleNamespace(parts=(tree,), text=body), b"png")
+    label, image = _blocks(observation)
+    header, delivered = label["text"].split("\n", 1)
+    assert "控件" in header and "[编号]" in header
+    assert delivered == body == observation.text
+    assert image == {"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}
+    assert tree.prepared.refs == ("147",)
+
+
+def test_desktop_distinguishes_application_and_window_references():
+    window = {
+        "app": "日历",
+        "selector": "calendar",
+        "title": "window=8",
+        "rect": {"x": 3, "y": 0, "width": 100, "height": 100},
+    }
+    desktop = {"frontmost": None, "windows": [window], "omittedWindows": 0, "displays": []}
+    document = DisplayDocument((DisplayText("desktop", (desktop, {"calendar": 5}, {"0": 7})),))
+    observation = lazy_observation(document)
+    header, delivered = _blocks(observation)[0]["text"].split("\n", 1)
+    assert "桌面" in header and "@w编号" in header and "@编号" in header
+    assert "open 编号" in header and "read 编号" in header and "窗口" in header
+    assert '"window=8"' in delivered and "window=7" in delivered and "computer.app(5)" in delivered
+    assert delivered == observation.text
+
+
+def test_desktop_window_guidance_requires_published_window_references():
+    foreground = {"name": "window=7", "selector": "calendar"}
+    desktop = {"frontmost": foreground, "windows": [], "omittedWindows": 0, "displays": []}
+    observation = lazy_observation(DisplayDocument((DisplayText("desktop", (desktop, {"calendar": 5}, {})),)))
+    header, delivered = _blocks(observation)[0]["text"].split("\n", 1)
+    assert "@编号" in header and "@w编号" not in header and "open 编号" not in header
+    assert delivered == observation.text
+
+
+def test_tree_only_desktop_uses_application_numbers_but_preserves_the_entire_sdk_directory():
+    app = template("{0} {1!r} ({2}); computer.app({0})", 5, "日历 window=5", "running")
+    directory = DisplayDocument.join(["Desktop application directory (not a recursive system tree):", app])
+    observation = lazy_observation(directory)
+    header, delivered = _blocks(observation)[0]["text"].split("\n", 1)
+    assert "应用" in header and "open 编号" in header and "read 编号" in header and "@编号" in header
+    assert delivered == observation.text
+    assert "5 '日历 window=5' (running); computer.app(5)" in delivered
+
+
+def test_other_templates_and_embedded_desktops_are_not_numbered_as_desktop_catalogues():
+    note = template("Launch: {0}", "5 '日历' (running); computer.app(5)")
+    desktop = {"frontmost": None, "windows": [], "omittedWindows": 0, "displays": []}
+    document = DisplayDocument.join([note, DisplayText("desktop", (desktop,))])
+    observation = lazy_observation(document)
+    assert _blocks(observation) == [{"type": "text", "text": document.text}]
+
+
+def test_other_values_and_unstructured_screenshots_are_unchanged():
+    text = "app=5 window=4 147 步进器"
+    assert _blocks(text) == [{"type": "text", "text": text}]
+    assert _blocks(SimpleNamespace(text=text, screenshot=b"png")) == [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}},
+    ]
+    empty = FrozenRecord({"windows": (), "stop_reasons": ()}, display="No visible windows observed for 'App'.")
+    assert _blocks(empty) == [{"type": "text", "text": str(empty)}]
+
+
+def test_unrelated_window_metadata_without_published_refs_does_not_become_a_catalogue():
+    metadata = FrozenRecord({"windows": ("window=5",), "stop_reasons": ()}, display="window=5")
+    assert _blocks(metadata) == [{"type": "text", "text": "window=5"}]
+
+
+def test_temporary_notice_is_paired_with_the_latest_observation_without_replacing_its_coordinates(monkeypatch):
+    from computer_use_agent import ordinary_stream
+    from computer_use_agent.ordinary_feedback import latest_view
+
+    monkeypatch.setattr(ordinary_stream, "notice_image", lambda _: b"notice")
+    blocks = _blocks(SimpleNamespace(text="表单", screenshot=b"main"))
+    view = latest_view([{"type": "text", "text": "旧观察"}, *blocks])
+    assert len(view) == 3
+    assert "表单" in view[0]["text"] and "坐标" in view[0]["text"]
+    assert view[1]["image_url"]["url"].endswith("bm90aWNl")
+    assert view[2]["image_url"]["url"].endswith("bWFpbg==")

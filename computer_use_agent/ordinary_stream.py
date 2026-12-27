@@ -1,0 +1,447 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Read one decision while the single desktop worker consumes committed actions."""
+
+import asyncio
+import base64
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import replace
+from uuid import uuid4
+
+from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
+from computer_use.interaction.read.views.notices import notice_image
+from computer_use.session.results import display_read_results
+from computer_use.short_commands import Command, CommandSession, Parser, Target, steps
+
+from .connection import interruption, turn_updates
+from .ordinary_display import observation_text, read_text
+from .ordinary_feedback import edit_field
+
+
+def _display(blocks, value):
+    if hasattr(value, "screenshot") and hasattr(value, "text"):
+        text = observation_text(value)
+        notice = notice_image(value)
+        if notice:
+            text += "\n首图是操作后短暂出现的应用提示，仅供阅读，不可用作点击坐标。"
+            if value.screenshot:
+                text += "末图是当前操作界面。"
+        blocks.append({"type": "text", "text": text})
+        for image in (notice, value.screenshot):
+            if image:
+                data = base64.b64encode(image).decode("ascii")
+                blocks.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}})
+    else:
+        blocks.append({"type": "text", "text": read_text(value)})
+
+
+def _panel_control(text):
+    if text in {"BLOCKED", "DONE", "UNVERIFIED"}:
+        return True
+    return text.startswith("ASK ") and len(text.splitlines()) == 1 and bool(text[4:].strip())
+
+
+async def _watch(computer, emit):
+    """Subscribe only to frame metadata. Explicit reads own the images and their bindings."""
+    from computer_use_mcp.preview import window_preview
+
+    previous = None
+    try:
+        async with window_preview(computer) as preview:
+            while True:
+                frame = await preview.snapshot(current=True, metadata=True)
+                if not frame["available"]:
+                    previous = None
+                else:
+                    identity = frame["generation"], frame["contentVersion"]
+                    if identity != previous:
+                        emit(
+                            "preview_changed",
+                            {
+                                "generation": identity[0],
+                                "sequence": frame["sequence"],
+                                "received": time.monotonic(),
+                                "same_target": previous is not None and previous[0] == identity[0],
+                            },
+                        )
+                        previous = identity
+                await asyncio.sleep(0.125)
+    except Exception as exc:  # noqa: BLE001 - a missing optional viewer does not disable SDK reads
+        emit("preview_unavailable", {"reason": type(exc).__name__})
+
+
+class DesktopWorker:
+    """Own synchronous SDK calls and their native cancellation/cleanup channel."""
+
+    def __init__(self, executor_factory):
+        self.factory = executor_factory
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ordinary-desktop")
+        self.owner = SessionExecutor(loop=asyncio.get_running_loop())
+        self.session = None
+        self.cancel = None
+
+    def _call(self, callback, display):
+        with execution_scope(self.owner, self.cancel), display_read_results(display):
+            if self.session is None:
+                self.session = CommandSession(self.factory())
+            return callback(self.session)
+
+    async def call(self, callback, display=None):
+        future = asyncio.get_running_loop().run_in_executor(
+            self.pool, self._call, callback, display or (lambda _: None)
+        )
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            self.cancel.cancel()
+            # Let the caller collect an in-flight receipt before propagating cancellation.
+            try:
+                receipt = await asyncio.shield(future)
+                if receipt is None or not isinstance(receipt, dict):
+                    raise asyncio.CancelledError
+                return receipt
+            finally:
+                await self.cancel.drain()
+
+    @asynccontextmanager
+    async def preview(self, enabled, emit):
+        if not enabled:
+            yield
+            return
+        self.cancel = ExecutionCancellation()
+        computer = await self.call(lambda session: session.executor.computer, [])
+        reader = asyncio.create_task(_watch(computer, emit))
+        try:
+            yield
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    async def clear(self, *, reset):
+        if self.session:
+            action = self.session.reset if reset else self.session.executor.abort_stream
+            await asyncio.get_running_loop().run_in_executor(self.pool, action)
+
+    async def close(self):
+        try:
+            await self.clear(reset=True)
+            await self.owner.aclose()
+        finally:
+            self.pool.shutdown()
+
+
+class Decision:
+    """A queue is private to one completion. No generator or model retry can replay it."""
+
+    def __init__(self, agent, *, after_dispatch=False, progress=None, reviewed=None):
+        self.agent = agent
+        self.after_dispatch = after_dispatch
+        self.progress = progress
+        self.reviewed = reviewed
+        self.repeat_review = None
+        self.scroll_skipped = False
+        self.syntax_error = False
+        self._invalid_tail = False
+        self.parser = Parser()
+        self.worker = agent.worker
+        self.queue = asyncio.Queue(maxsize=8)
+        self.receipts = []
+        self.actions = []
+        self.field = None
+        self.blocks = []
+        self.output = []
+        self.end = None
+        self.control = None
+        self.error = None
+        self.changed = False
+        self.tokens = None
+        self.usage = {}
+        self.trace = agent.trace
+        self.number = self.trace.round + 1 if self.trace else 0
+
+    @property
+    def syntax_only(self):
+        """An automatic refresh can follow a parse error without any requested step running."""
+        return self.syntax_error and all(row.get("automatic") for row in self.receipts)
+
+    @property
+    def history_output(self):
+        """Keep the raw model output in the trace, only accepted command text in context."""
+        if self.syntax_only:
+            return ""
+        if self._invalid_tail:
+            return "".join(self.output).lstrip()[: self.parser.prefix_end].rstrip()
+        return self.parser.recovered or "".join(self.output)
+
+    def mark(self, phase, op=None, **extra):
+        self.agent.emit("short_command", {"phase": phase, "at_ns": time.monotonic_ns(), "op": op, **extra})
+
+    async def _read(self, messages):
+        self.mark("generation_start")
+        if self.trace:
+            self.trace.model_start(self.number)
+            if self.trace.log:
+                self.trace.record("model_input", number=self.number, messages=tuple(messages))
+        parser = self.parser
+        pending = []
+        control_line = None
+        finish_reason = None
+
+        def parsed(commands):
+            try:
+                yield from commands
+            except ValueError:
+                self._invalid_tail = True
+                raise
+
+        async def ready(commands):
+            for command in parsed(commands):
+                self.mark("ready", command.op)
+                if self.trace:
+                    if parser.recovered:
+                        self.trace.record("format_recovered", number=self.number, name=command.op)
+                    self.trace.record("command_ready", number=self.number, name=command.op, end=command.end)
+                if self.agent.buffered:
+                    pending.append(command)
+                else:
+                    await self.queue.put(command)
+
+        try:
+            stream = self.agent.model.stream(messages=messages, tools=[])
+            async with aclosing(stream) as chunks:
+                async for chunk in chunks:
+                    # A usage-only final chunk can follow the actual stop marker.
+                    reason = getattr(chunk, "finish_reason", None)
+                    if reason and (reason != "null" or finish_reason is None):
+                        finish_reason = reason
+                    usage = getattr(chunk, "usage_metadata", None)
+                    if isinstance(usage, dict):
+                        self.tokens = usage.get("total_tokens") or self.tokens
+                    if self.trace and self.trace.log and usage:
+                        for key in (
+                            "input_tokens",
+                            "output_tokens",
+                            "total_tokens",
+                            "cache_read_tokens",
+                            "cache_creation_input_tokens",
+                            "prompt_tokens",
+                            "completion_tokens",
+                        ):
+                            count = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+                            if isinstance(count, int):
+                                self.usage[key] = count
+                    delta = getattr(chunk, "content", None)
+                    if not isinstance(delta, str) or not delta:
+                        continue
+                    if self.trace and not self.output:
+                        self.trace.record("first_delta", number=self.number)
+                    self.mark("delta", text=delta)
+                    self.output.append(delta)
+                    if control_line is None and delta.strip():
+                        control_line = delta.lstrip()[0].isupper()
+                    if not control_line:
+                        await ready(parser.feed(delta))
+            self.mark("generation_end")
+            if self.trace:
+                usage = {"tokens": self.tokens} if self.tokens is not None else {}
+                self.trace.response(self.number, "".join(self.output), (), **usage)
+            if finish_reason not in (None, "stop", "end_turn", "stop_sequence"):
+                raise ValueError("Model output was interrupted. Check prior receipts before continuing.")
+            text = "".join(self.output).strip()
+            waiting = self.agent.speech and text == "WAIT"
+            if waiting or (self.agent.panel and _panel_control(text)):
+                self.control = text
+            else:
+                if control_line:
+                    # An uppercase opening may also be narration. Only examine it
+                    # after a clean stop has ruled out an actual panel control.
+                    await ready(parser.feed(text))
+                await ready(parser.finish())
+            for command in pending:
+                await self.queue.put(command)
+        except Exception as exc:  # noqa: BLE001 - keep the prefix and expose transport/protocol errors
+            await self.queue.put(exc)
+        await self.queue.put(None)
+
+    async def _current(self):
+        updates = turn_updates.get()
+        if updates:
+            await updates.wait_ready()
+            self.changed = updates.changed
+        stopped = interruption.get()
+        if self.worker.cancel.cancelled.is_set() or (stopped and stopped.is_set()):
+            raise asyncio.CancelledError
+        return not self.changed
+
+    async def _step(self, step, *, automatic=False):
+        if not await self._current():
+            return False
+        if self.agent.pause:
+            self.error = await self.agent.pause.wait(self.agent.emit)
+            if self.error or not await self._current():
+                return False
+        if self.trace:
+            key = uuid4().hex
+            block_start = len(self.blocks)
+            arguments = {"target": str(step.target), "end": step.end}
+            if step.scope:
+                arguments["scope"] = str(step.scope)
+            self.trace.call(self.number, key, step.op, arguments)
+            self.trace.tool_start(key)
+
+        def display(value):
+            _display(self.blocks, value)
+            if step.op == "observe":
+                self.field = edit_field(self.actions, value)
+
+        started = time.monotonic()
+        self.agent.emit("tool_call", {"name": step.op, "arguments": {"title": step.op}})
+        self.mark("sdk_start", step.op)
+        try:
+            receipt = await self.worker.call(lambda task: task.execute(step), display)
+        except asyncio.CancelledError as error:
+            cause = self.worker.cancel.interrupted_input or getattr(error, "input_failure", None)
+            receipt = {"op": step.op, "ok": False, "effect": "possible"}
+            if self.worker.session and cause is not None:
+                receipt = self.worker.session.failure(step.op, cause)
+            self.receipts.append(receipt)
+            if self.trace:
+                self.trace.receipt(key, receipt, "error")
+            self.agent.emit(
+                "tool_cancelled", {"name": step.op, "error": "已停止，操作可能已派发。", "receipt": receipt}
+            )
+            raise
+        finally:
+            self.mark("sdk_end", step.op)
+            if self.trace and len(self.blocks) > block_start:
+                self.trace.record(
+                    "observation", number=self.number, callId=key, name=step.op, blocks=self.blocks[block_start:]
+                )
+        if self.agent.pause:
+            intent = {
+                "type": "insert",
+                "type_part": "insert",
+                "fill": "replace",
+                "double": "click",
+                "right": "click",
+            }.get(step.op, step.op)
+            self.agent.pause.record_input(started, time.monotonic(), {"receipts": [dict(receipt, intent=intent)]})
+        if automatic:
+            receipt["automatic"] = True
+        self.receipts.append(receipt)
+        if self.trace:
+            self.trace.receipt(key, receipt, "result" if receipt["ok"] else "error")
+        result = {
+            "isError": not receipt["ok"],
+            "_meta": {"computer-use": {"receipts": [receipt]}},
+            "content": [{"type": "text", "text": json.dumps(receipt, ensure_ascii=False, default=str)}],
+        }
+        self.agent.emit("tool_result", {"name": step.op, "result": result})
+        if self.worker.cancel.cancelled.is_set():
+            raise asyncio.CancelledError
+        if not receipt["ok"]:
+            self.error = receipt["error"]
+            return False
+        if not automatic and receipt.get("status") == "dispatched":
+            if step.target and step.target.kind == "number":
+                step = replace(step, target=Target("ref", step.target.value))
+            self.actions.append(step)
+        return True
+
+    async def _consume(self):
+        while (command := await self.queue.get()) is not None:
+            if isinstance(command, Exception):
+                if not isinstance(command, ValueError):
+                    raise command
+                # A queued parse error only governs feedback if earlier SDK
+                # operations completed and the consumer actually reached it.
+                self.syntax_error = self._invalid_tail
+                self.error = str(command)
+                return
+            self.end = command.end
+            if command.op in ("answer", "finish"):
+                self.control = command.value
+                continue
+            if not self.receipts and self.progress:
+                # Only the first command has a known starting screen. Its dependent
+                # suffix cannot be dispatched when this command needs replanning.
+                repeat = self.progress.take_repeat(command, self.agent.view, self.reviewed)
+                if repeat or self.progress.scroll.repeats(command):
+                    if await self._current():
+                        self.repeat_review = repeat
+                        self.scroll_skipped = not repeat
+                    return
+            for step in steps(command):
+                if not await self._step(step):
+                    return
+            if (
+                command.end == "observe"
+                and not self.receipts[-1].get("observed")
+                and not await self._step(Command("observe", end="observe"), automatic=True)
+            ):
+                return
+        await self._current()
+
+    def observed_dispatch(self):
+        """A dispatched input can still be settling when its first observation arrives."""
+        if self.error or len(self.receipts) < 2:
+            return False
+        action, view = self.receipts[-2:]
+        if action["op"] == "type_end" and len(self.receipts) > 2:
+            action = self.receipts[-3]
+        return view["op"] == "observe" and view.get("observed") and action.get("status") == "dispatched"
+
+    def _needs_failure_view(self):
+        """Input preparation can change focus even if the requested input never dispatched."""
+        if not self.error or self.changed:
+            return False
+        if not self.receipts:
+            return self.syntax_error and self.after_dispatch
+        last = self.receipts[-1]
+        if last["op"] == "observe" or last.get("observed"):
+            return False
+        # A local catalogue error should keep the numbering that its correction refers to.
+        return any(
+            row["op"] not in ("apps", "windows", "observe", "read", "wait") and row.get("target") != "catalogue"
+            for row in self.receipts
+        )
+
+    async def run(self, messages):
+        self.worker.cancel = ExecutionCancellation()
+        producer = asyncio.create_task(self._read(messages))
+        consumer = asyncio.create_task(self._consume())
+        try:
+            done, _ = await asyncio.wait((producer, consumer), return_when=asyncio.FIRST_COMPLETED)
+            if producer in done:
+                await producer
+            await consumer
+            if self._needs_failure_view():
+                # Stop the model immediately. Reuse the normal read and tracing path, never the queued suffix.
+                producer.cancel()
+                original = self.error
+                try:
+                    await self._step(Command("observe", end="observe"), automatic=True)
+                finally:
+                    self.error = original
+        finally:
+            for task in (producer, consumer):
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(producer, consumer, return_exceptions=True)
+            if self.trace and self.trace.round < self.number:
+                self.trace.response(self.number, "".join(self.output), ())
+            if self.trace:
+                self.trace.record(
+                    "round_end",
+                    number=self.number,
+                    end=self.end,
+                    error=self.error,
+                    superseded=self.changed,
+                    blocks=len(self.blocks),
+                    usage=self.usage,
+                    interrupted=producer.cancelled() or consumer.cancelled(),
+                )
+            await self.worker.clear(reset=False)

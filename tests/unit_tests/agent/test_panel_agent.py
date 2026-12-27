@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from computer_use.session.results import displayed_read
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
 from computer_use_agent.cli import live
@@ -92,7 +93,9 @@ def test_interruption_waits_for_cleanup_and_suppresses_late_output():
                 closed.set()
 
         updates = []
-        panel = live.Session(SimpleNamespace(stream=stream), lambda text, busy, step=False: updates.append((text, busy)))
+        panel = live.Session(
+            SimpleNamespace(stream=stream), lambda text, busy, step=False: updates.append((text, busy))
+        )
         panel.submit("旧")
         await started.wait()
         panel.submit("中间")
@@ -218,7 +221,7 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
     agent = MagicMock()
     factory = MagicMock()
     factory.return_value.__aenter__.return_value = agent
-    monkeypatch.setattr("computer_use_agent.create_agent", factory)
+    monkeypatch.setattr("computer_use_agent.ordinary.create_cli_agent", factory)
     panel = MagicMock()
     incoming = MagicMock()
     incoming.__aiter__.return_value = []
@@ -229,7 +232,7 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
 
     result = asyncio.run(live.launch(SimpleNamespace(text=text), {"model_timeout": 42}))
 
-    extra = {"output_instructions": live._COMMANDS} if text is None else {}
+    extra = {"output_instructions": live._SPEECH, "compact_panel": True} if text is None else {}
     factory.assert_called_once_with(model, config=config, completion_timeout=42, **extra)
     if text is None:
         panel.assert_called_once()
@@ -278,9 +281,12 @@ print('edits', edits, 'final', end.read_text().text)
 
 
 def test_release_only_requests_commands_and_exposes_clarification(model_server, tmp_path, monkeypatch):
-    server = model_server([answer("ASK 要打开哪个文件？"), tool_call("print(42)"), answer("DONE")])
+    server = model_server([answer("ASK 要打开哪个文件？"), answer("wait 1"), answer("DONE"), answer("DONE")])
     config = AgentConfig(workspace=str(tmp_path))
     monkeypatch.setattr(live, "build", lambda *_args, **_kwargs: (server.model(), config))
+    desktop = Mock()
+    desktop.read.side_effect = displayed_read(lambda **kwargs: SimpleNamespace(text="等待后的界面", screenshot=None))
+    monkeypatch.setattr("computer_use_agent.ordinary.Computer", Mock(return_value=desktop))
     events = []
 
     async def run():
@@ -306,8 +312,14 @@ def test_release_only_requests_commands_and_exposes_clarification(model_server, 
             assert not any("ASK " in e.get("text", "") or "DONE" in e.get("text", "") for e in events)
 
     asyncio.run(run())
-    requests = [r for r in server.requests if r.get("tools")]
-    assert len(requests) == 3
+    requests = server.requests
+    assert len(requests) == 4 and all(not r.get("tools") for r in requests)
+    desktop.read.assert_called_once()
+    feedback = str(requests[-1]["messages"][-1]["content"])
+    assert "逐项核对" in feedback and "逐项核对" not in str(requests[-2]["messages"][-1]["content"])
+    assert "等待后的界面" in feedback and "task" in feedback and "改成计算六乘七" in feedback
     for request in requests:
         system = str([m["content"] for m in request["messages"] if m["role"] == "system"])
-        assert "ASK " in system and "DONE" in system and "computer_use" in system
+        assert "ASK " in system and "DONE" in system
+        assert "一行纯文本短命令" in system and "不输出工具调用标签、代码" in system
+        assert "自动反馈" in system and "read" in system

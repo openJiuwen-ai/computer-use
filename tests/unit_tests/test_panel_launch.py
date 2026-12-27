@@ -12,7 +12,6 @@ from unittest.mock import Mock
 
 import pytest
 
-import computer_use_agent
 from computer_use_agent.cli import live, panel_trace
 
 
@@ -69,8 +68,8 @@ sys.exit(int(sys.argv[1]))
     async def create(*args, **kwargs):
         yield agent
 
-    # Replacing the module attribute via getattr would load the optional Agent before the fake is installed.
-    monkeypatch.setitem(vars(computer_use_agent), "create_agent", create)
+    # Keep the private pipe test independent of the optional model stack.
+    monkeypatch.setitem(sys.modules, "computer_use_agent.ordinary", SimpleNamespace(create_cli_agent=create))
     monkeypatch.setattr(panel_trace, "ordinary_trace", lambda send: (panel_trace.Trace(send), Mock()))
     monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
     args = Namespace(text=None, realtime_config=None, dev=dev)

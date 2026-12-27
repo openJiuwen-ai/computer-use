@@ -13,7 +13,7 @@ from computer_use_agent.cli import live
 from computer_use_agent.cli.voice_cache import Warmup, supported
 from computer_use_agent.connection import turn_updates
 
-from .conftest import answer, tool_call
+from .conftest import answer
 from .test_voice_versions import host, speech
 
 
@@ -25,7 +25,7 @@ def test_missing_fixed_prompt_skips_only_warmup(monkeypatch):
     async def create(*args, **kwargs):
         yield SimpleNamespace(toolkit=SimpleNamespace(on_event=None))
 
-    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr("computer_use_agent.ordinary.create_cli_agent", create)
 
     async def run():
         settings = {"model": "qwen4-35b-a3b", "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1"}
@@ -39,7 +39,11 @@ def test_missing_fixed_prompt_skips_only_warmup(monkeypatch):
 
 @pytest.mark.parametrize("dev", [False, True])
 def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch, dev):
-    server = model_server([tool_call("must_not_run()"), answer("DONE")])
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+    desktop = Mock()
+    monkeypatch.setattr("computer_use_agent.ordinary.Computer", desktop)
+    replies = [answer('"已完成"')] if dev else [answer("DONE"), answer("DONE")]
+    server = model_server([answer('click["must_not_run"]'), *replies])
     model = server.model()
     monkeypatch.setattr(live, "build", lambda *a, **k: (model, AgentConfig(workspace=str(tmp_path))))
     settings = {
@@ -58,21 +62,28 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch, de
                     break
                 await asyncio.sleep(0.01)
             assert len(server.requests) == 1 and not panel.busy and not events
-            await speech(panel, "final", 1, 1, "私人内容示例", start=True)
+            await speech(panel, "final", 1, 1, "私人内容示例，按回车", start=True)
             await asyncio.wait_for(panel.worker, 8)
             assert not panel.unconfirmed
 
     asyncio.run(run())
-    warm, real = [r for r in server.requests if r.get("tools")]
-    assert warm["tools"] == real["tools"]
+    warm, real, *review = server.requests
+    assert len(review) == (0 if dev else 1)
+    if review:
+        assert review[0]["messages"][0] == real["messages"][0]
+        assert "逐项核对" in str(review[0]["messages"][-1])
+    assert not warm.get("tools") and not real.get("tools")
     fixed = warm["messages"][0]["content"]
     assert fixed[0]["cache_control"] == {"type": "ephemeral"}
     assert fixed[0] == real["messages"][0]["content"][0]
+    assert "key{Tab}" not in str(warm)
+    assert "key{Tab}" in real["messages"][0]["content"][1]["text"]
     assert "homophones" in fixed[0]["text"] and "typed input" in fixed[0]["text"]
     assert sum(block["text"].count(live._SPEECH) for block in real["messages"][0]["content"]) == 1
     assert warm["max_tokens"] == 1
     assert "私人内容示例" not in str(warm) and "私人内容示例" in str(real)
     assert "must_not_run" not in str(events)
+    desktop.assert_not_called()
     markers = [e for e in events if e.get("kind") == "cache"]
     if not dev:
         assert not markers

@@ -25,14 +25,38 @@ class Trace:
         self.origin = perf_counter()
         self.calls = {}
         self.round = 0
+        self.log = None
+        self.task = 0
 
-    def reset(self):
+    def reset(self, task=0):
         self.origin = perf_counter()
         self.calls.clear()
         self.round = 0
+        self.task = task
+        self.record("task_start")
+
+    def finish_task(self, status):
+        if self.task:
+            self.record("task_end", status=status)
+            self.task = 0
+
+    def record(self, kind, *, number=None, **data):
+        """Local-only detail. Do not send model inputs or images to the renderer."""
+        if self.log:
+            self.log.record(
+                kind,
+                {
+                    "task": self.task,
+                    "round": self.round if number is None else number,
+                    "atMs": (perf_counter() - self.origin) * 1000,
+                    **data,
+                },
+            )
 
     def emit(self, kind, value, *, key="", name="", number=None, **usage):
         at_ms = (perf_counter() - self.origin) * 1000
+        if self.log:
+            self.record(kind, number=number, atMs=at_ms, callId=key, name=name, value=value, **usage)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
         self.send(
             {
@@ -60,8 +84,11 @@ class Trace:
         self.emit("output", text if isinstance(text, str) else "", **usage)
         for call in calls:
             key = getattr(call, "call_id", None) or getattr(call, "id", None) or uuid4().hex
-            self.calls[key] = (number, call.name)
-            self.emit("call", call.arguments, key=key, name=call.name)
+            self.call(number, key, call.name, call.arguments)
+
+    def call(self, number, key, name, arguments):
+        self.calls[key] = (number, name)
+        self.emit("call", arguments, key=key, name=name, number=number)
 
     def receipt(self, key, value, kind="result"):
         pair = self.calls.pop(key, None)

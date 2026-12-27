@@ -1,0 +1,64 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Short-command labels for the ordinary agent's read results."""
+
+from computer_use.interaction.read.presentation.content import DisplayText
+from computer_use.interaction.read.presentation.document import DisplayTree
+from computer_use.session.observation import observation_document, observation_presentation
+from computer_use.session.results import read_value_text
+from computer_use.short_commands.bindings import desktop_app_row, window_button_roles
+
+CONTROL_HEADER = "控件树（裸编号指控件，也可写 [编号]）\n"
+_APPLICATIONS = "应用列表（open 编号 或 read 编号 指向应用，也可写 @编号，click 和 fill 仅用于控件）"
+_WINDOW_BUTTONS = {"close": "关闭", "minimize": "最小化", "zoom": "缩放", "fullscreen": "全屏"}
+
+
+def observation_parts(value):
+    """Use the presentation delivered to the model, including any host projection."""
+    presentation = observation_presentation(value)
+    document = presentation.document if presentation is not None else observation_document(value)
+    return getattr(document, "parts", ())
+
+
+def observation_text(value):
+    """Keep the SDK's rendered text paired with its image, including any host projection."""
+    body = str(value.text)
+    for part in observation_parts(value):
+        if isinstance(part, DisplayTree) and part.prepared.refs:
+            roles = window_button_roles(value)
+            if roles:
+                buttons = "、".join(f"{ref} {_WINDOW_BUTTONS[role]}" for ref, role in sorted(roles.items()))
+                return f"{CONTROL_HEADER}窗口按钮（{buttons}）。目标只在截图中出现时用截图坐标。\n{body}"
+            return CONTROL_HEADER + body
+        if not isinstance(part, DisplayText):
+            continue
+        if desktop_app_row(part) is not None:
+            return f"{_APPLICATIONS}\n{body}"
+        # An embedded desktop fallback lacks the published app and window maps.
+        if part.kind == "desktop" and len(part.values) == 3:
+            _, apps, windows = part.values
+            if windows:
+                return f"桌面（open 编号 和 read 编号 使用窗口号 window=编号，也可写 @w编号，应用用 @编号）\n{body}"
+            if apps:
+                return f"桌面（computer.app(编号) 用 @编号）\n{body}"
+    return body
+
+
+def read_text(value):
+    """Replace only each catalogue row's SDK-generated prefix, preserving names and status."""
+    if isinstance(value, list) and value and all(hasattr(app, "display_name") and hasattr(app, "id") for app in value):
+        lines = [_APPLICATIONS]
+        for app in value:
+            row = str(app).removeprefix(f"app={app.id} ")
+            lines.append(f"@{app.id} {row}")
+        return "\n".join(lines)
+    windows = getattr(value, "windows", None)
+    catalogue = isinstance(windows, (tuple, list)) and windows and hasattr(value, "stop_reasons")
+    if catalogue and all(hasattr(window, "app_id") and hasattr(window, "window_ref") for window in windows):
+        lines = ["窗口列表（open 编号 或 read 编号 指向窗口，click 和 fill 仅用于控件）"]
+        for window in windows:
+            row = str(window).removeprefix(f"app={window.app_id} window={window.window_ref} ")
+            lines.append(f"@w{window.window_ref} (应用 @{window.app_id}) {row}")
+        lines.extend(value.stop_reasons)
+        return "\n".join(lines)
+    return str(read_value_text(value))

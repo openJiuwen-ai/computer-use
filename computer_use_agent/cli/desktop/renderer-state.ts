@@ -55,6 +55,8 @@ const settings = {
   globalInput: undefined as unknown,
   configured: false,
   conversation: "",
+  tracePath: "",
+  traceError: "",
   switching: "",
   checking: "",
   permissions: {} as PanelEvent,
@@ -82,7 +84,18 @@ function configure(event: PanelEvent) {
   settings.globalInput = event.globalInput;
   settings.configured = event.configured !== false;
   settings.configError = asText(event.configError);
+  configureSession(event);
+}
+
+function configureSession(event: PanelEvent) {
   settings.conversation = asText(event.conversation) || asText(event.sessionId) || asText(event.generation);
+  configureTraceLog(event);
+}
+
+function configureTraceLog(event: PanelEvent) {
+  const enabled = dev && !isRealtime();
+  settings.tracePath = enabled ? asText(event.tracePath) : "";
+  settings.traceError = enabled ? asText(event.traceError) : "";
 }
 
 const eventNames = new Map(
