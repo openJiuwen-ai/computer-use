@@ -10,19 +10,23 @@ import ApplicationServices
     private let windowElement: AXUIElement?
     private let element: AXUIElement?
     private let ancestors: [AXUIElement]
+    private let interactionSurface: AXUIElement?
+    private var attachment: NativeForegroundAttachment<AXUIElement>?
     private typealias ListChoice = NativeForegroundListChoice<AXUIElement, NativeProcessIdentity>
     private var choice: ListChoice?
     let point: () throws -> CGPoint
     private let onInput: (pid_t) -> Void
 
     init(application: NSRunningApplication, window: CGWindowID?, windowElement: AXUIElement?,
-         element: AXUIElement?, ancestors: [AXUIElement] = [], onInput: @escaping (pid_t) -> Void = { _ in },
+         element: AXUIElement?, ancestors: [AXUIElement] = [], interactionSurface: AXUIElement? = nil,
+         onInput: @escaping (pid_t) -> Void = { _ in },
          point: @escaping () throws -> CGPoint) {
         self.application = application
         self.window = window
         self.windowElement = windowElement
         self.element = element
         self.ancestors = ancestors
+        self.interactionSurface = interactionSurface
         self.onInput = onInput
         self.point = point
     }
@@ -58,7 +62,7 @@ import ApplicationServices
     /// renderer answer while the current move propagates. Recheck before
     /// each unheld event, including button-down. Do not gate raw coordinates,
     /// container clicks or an unknown AX hit on support for this query.
-    private static let controls: Set<String> = [
+    nonisolated private static let controls: Set<String> = [
         kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, "AXLink"
     ]
     private lazy var clickRole: String? = {
@@ -87,19 +91,34 @@ import ApplicationServices
     }
 
     private func receiver(at point: CGPoint, target: AXUIElement) -> Exposure {
-        guard var node = NativeInputWindowQuery.pointHit(at: point).element else { return .unresolved }
+        Self.receiver(NativeInputWindowQuery.pointHit(at: point).element, target: target, same: CFEqual,
+            role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+            parent: { AXAccess.element($0, kAXParentAttribute) })
+    }
+
+    nonisolated static func receiver<Node>(
+        _ hit: Node?, target: Node, same: (Node, Node) -> Bool,
+        role: (Node) throws -> String?, parent: (Node) throws -> Node?
+    ) rethrows -> Exposure {
+        guard var node = hit else { return .unresolved }
         for _ in 0..<4 {
-            if node == target { return .target }
-            guard let role = AXAccess.read(node, kAXRoleAttribute).value as? String else { break }
+            if same(node, target) { return .target }
+            guard let role = try role(node) else { break }
             if Self.controls.contains(role) { return .otherControl }
             guard [kAXStaticTextRole, kAXImageRole, kAXGroupRole].contains(role),
-                let parent = AXAccess.element(node, kAXParentAttribute) else { break }
+                let parent = try parent(node) else { break }
             node = parent
         }
         return .unresolved
     }
 
     func clickPoint() throws -> CGPoint {
+        if let attachment {
+            let at = try menuButtonPoint() ?? point()
+            let hit = try attachedExposure(attachment, at: at)
+            guard hit == .target else { throw DriverError(hit.failure, code: .inputUnavailable) }
+            return at
+        }
         if let choice {
             guard let at = try placement(choice).visiblePoint else {
                 throw DriverError("the list item is no longer in view", code: .inputUnavailable)
@@ -163,6 +182,17 @@ import ApplicationServices
         return try choice.exposure(
             windowHit: BackgroundEvents.inputWindow(at: point),
             pointHit: NativeInputWindowQuery.pointHit(at: point).element, facts: popupFacts(), same: CFEqual)
+    }
+
+    private func attachedExposure(_ control: NativeForegroundAttachment<AXUIElement>, at point: CGPoint) throws -> Exposure {
+        guard BackgroundTarget(application).isForeground else { return .unresolved }
+        return try control.exposure(
+            windowHit: BackgroundEvents.inputWindow(at: point),
+            pointHit: NativeInputWindowQuery.pointHit(at: point).element,
+            facts: popupFacts(), same: CFEqual, owned: { id in
+                guard let info = WindowServerInfo.window(id) else { return false }
+                return (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == application.processIdentifier
+            })
     }
 
     private func listBounds(_ list: AXUIElement) -> CGRect? {
@@ -242,10 +272,26 @@ import ApplicationServices
         return at
     }
 
-    private func windowExposure() -> Exposure {
+    private func windowExposure() throws -> Exposure {
         guard let window else { return .target }
         guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else { return .unresolved }
+        // A sheet can be the exact key window even though AXWindow on its
+        // editor names the document. Once chosen, never fall back to the
+        // parent if the sheet closes while the keyboard sequence is pending.
+        if let attachment {
+            return try attachment.keyboardExposure(
+                focused: focused.element, id: focused.id, facts: popupFacts(), same: CFEqual)
+        }
         if let windowElement, CFEqual(windowElement, focused.element) { return .target }
+        if let id = focused.id, id != window, let interactionSurface, let element,
+            CFEqual(focused.element, interactionSurface) {
+            let control = NativeForegroundAttachment(
+                document: window, physicalID: id, surface: interactionSurface, element: element, ancestors: ancestors)
+            if try control.keyboardExposure(focused: focused.element, id: id, facts: popupFacts(), same: CFEqual) == .target {
+                attachment = control
+                return .target
+            }
+        }
         return Exposure(window: window, hit: focused.id)
     }
 
@@ -260,7 +306,7 @@ import ApplicationServices
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
             throw DriverError("the application lost the foreground before keyboard delivery", code: .inputUnavailable)
         }
-        guard windowExposure() == .target else {
+        guard try windowExposure() == .target else {
             throw DriverError("the original window does not have keyboard focus", code: .inputUnavailable)
         }
         if requireFocus && !focused {
@@ -271,6 +317,7 @@ import ApplicationServices
     /// A focus click is only appropriate on an editor, never on an arbitrary
     /// focusable control (which could submit a form or toggle a setting).
     private func editorPoint(_ editor: AXUIElement) throws -> CGPoint {
+        if attachment != nil { return try clickPoint() }
         let at = try exposedPoint()
         if let hit = NativeInputWindowQuery.pointHit(at: at).element, !CFEqual(hit, editor) {
             let role = AXAccess.read(hit, kAXRoleAttribute).value as? String
@@ -299,7 +346,7 @@ import ApplicationServices
             }, receives: {
                 // The editor and key window can publish their focus changes on
                 // different turns. Re-sample both without posting a second down.
-                self.focused && self.windowExposure() == .target && BackgroundTarget(self.application).isForeground
+                try self.focused && self.windowExposure() == .target && BackgroundTarget(self.application).isForeground
             },
             selectionWritable: { AXAccess.writable(editor, kAXSelectedTextRangeAttribute).value == true },
             restoreSelection: { range in
@@ -341,7 +388,7 @@ import ApplicationServices
                 }
                 try check()
                 _ = AXMessaging.setAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue,
-                                                  window: window, timeout: 0.15) {
+                                                  window: attachment?.physicalID ?? window, timeout: 0.15) {
                     receipt.recordPreparation("focus requested control")
                 }
                 let started = ProcessInfo.processInfo.systemUptime
@@ -413,13 +460,13 @@ import ApplicationServices
             if click, let at = menuButtonPoint() { return at }
             return try point()
         }
-        func receiver(at point: CGPoint) -> Exposure { keyboard ? windowExposure() : exposure(at: point) }
+        func receiver(at point: CGPoint) throws -> Exposure { keyboard ? try windowExposure() : exposure(at: point) }
         try check()
         let target = BackgroundTarget(application)
         try target.validate(input: true)
         let regularWindow = window != nil && application.activationPolicy == .regular
         var at = click && !keyboard ? menuButtonPoint() ?? initial : initial
-        var hit = receiver(at: at)
+        var hit = try receiver(at: at)
         if !keyboard, !regularWindow, hit == .target { return at }
         var recovery: ForegroundActivation.Recovery?
         defer { recovery?.stop() }
@@ -429,13 +476,26 @@ import ApplicationServices
                                                        stage: .preparation)
             record(.activate)
             at = try location()
-            hit = receiver(at: at)
+            hit = try receiver(at: at)
         }
+        if keyboard, attachment != nil, hit == .target, target.isForeground { return at }
         // Raising the document can dismiss its own popup. Only an element
         // click with both exact paths and a matching point can skip the raise.
         if let clickReceipt, !keyboard,
             let visible = try await prepareChoice(at: at, hit: hit, receipt: clickReceipt, check: check) {
             return visible
+        }
+        // An attached surface can own a physical window while its controls'
+        // AXWindow still names the document. Never raise the document over a
+        // proven receiver. Recheck the same surface before move and down.
+        if click, !keyboard, case .otherWindow(let id) = hit, let window, let element,
+            let surface = interactionSurface ?? (clickRole == kAXMenuItemRole ? windowElement : nil) {
+            let control = NativeForegroundAttachment(
+                document: window, physicalID: id, surface: surface, element: element, ancestors: ancestors)
+            if try attachedExposure(control, at: at) == .target {
+                attachment = control
+                return at
+            }
         }
         if let window {
             // An exposed document can still spend the first mouse-down selecting itself.
@@ -464,7 +524,7 @@ import ApplicationServices
                         }
                     }
                     at = try location()
-                    hit = receiver(at: at)
+                    hit = try receiver(at: at)
                 }
             }
         }
@@ -492,7 +552,7 @@ import ApplicationServices
                 try await Task.sleep(for: .milliseconds(12))
             }
             at = try location()
-            hit = receiver(at: at)
+            hit = try receiver(at: at)
         }
     }
 

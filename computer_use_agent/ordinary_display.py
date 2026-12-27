@@ -2,15 +2,37 @@
 
 """Short-command labels for the ordinary agent's read results."""
 
+import re
+
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayTree
 from computer_use.session.observation import observation_document, observation_presentation
 from computer_use.session.results import read_value_text
-from computer_use.short_commands.bindings import desktop_app_row, window_button_roles
+from computer_use.short_commands.bindings import control_hints, desktop_app_row
 
 CONTROL_HEADER = "控件树（裸编号指控件，也可写 [编号]）\n"
 _APPLICATIONS = "应用列表（open 编号 或 read 编号 指向应用，也可写 @编号，click 和 fill 仅用于控件）"
 _WINDOW_BUTTONS = {"close": "关闭", "minimize": "最小化", "zoom": "缩放", "fullscreen": "全屏"}
+_STEPPER_BUTTONS = {"increment": "递增", "decrement": "递减"}
+_STATIC_LABEL = re.compile(
+    r"(?:^[+~ ]?[ \t]*(?:Field: |Region: )?| \| )(\d+) (?:static text (?:Value: )?|Value: )"
+    r"([^,|\r\n]{1,80})(?=,| \||$)",
+    re.MULTILINE,
+)
+
+
+def _selector_lines(hints, body):
+    if not hints.selector_labels and not hints.same_row:
+        return
+    # A delta may omit a captured label. Repeat only a complete, displayed caption under its own ID.
+    visible = set(_STATIC_LABEL.findall(body))
+    for title, pairs in (("选择器 ← 关联标签", hints.selector_labels), ("同一行（选择器 ← 左侧标签）", hints.same_row)):
+        if pairs:
+            items = []
+            for control, (label, caption) in sorted(pairs.items()):
+                text = f"「{caption}」" if (str(label), caption) in visible else ""
+                items.append(f"{control} ← {label}{text}")
+            yield title + " " + "、".join(items)
 
 
 def observation_parts(value):
@@ -25,11 +47,21 @@ def observation_text(value):
     body = str(value.text)
     for part in observation_parts(value):
         if isinstance(part, DisplayTree) and part.prepared.refs:
-            roles = window_button_roles(value)
-            if roles:
-                buttons = "、".join(f"{ref} {_WINDOW_BUTTONS[role]}" for ref, role in sorted(roles.items()))
-                return f"{CONTROL_HEADER}窗口按钮（{buttons}）。目标只在截图中出现时用截图坐标。\n{body}"
-            return CONTROL_HEADER + body
+            hints = control_hints(value, body)
+            lines = []
+            if hints.window_buttons:
+                buttons = "、".join(
+                    f"{ref} {_WINDOW_BUTTONS[role]}" for ref, role in sorted(hints.window_buttons.items())
+                )
+                lines.append(f"窗口按钮（{buttons}）。目标只在截图中出现时用截图坐标。")
+            lines.extend(f"{ref} 日期时间（本机时区）{stamp}" for ref, stamp in sorted(hints.local_times.items()))
+            if hints.stepper_buttons:
+                arrows = "、".join(
+                    f"{ref} {_STEPPER_BUTTONS[role]}" for ref, role in sorted(hints.stepper_buttons.items())
+                )
+                lines.append(f"步进按钮（{arrows}）")
+            lines.extend(_selector_lines(hints, body))
+            return CONTROL_HEADER + "\n".join([*lines, body])
         if not isinstance(part, DisplayText):
             continue
         if desktop_app_row(part) is not None:

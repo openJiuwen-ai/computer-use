@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
+from .envelopes import unwrap_action
+
 
 @dataclass(frozen=True, slots=True)
 class Target:
@@ -259,6 +261,12 @@ class Parser:
             except ValueError:
                 continue
             raise ValueError("Found multiple action lines. Separate actions with |.")
+        return self._recover_action(line)
+
+    def _recover_action(self, line: str) -> Command:
+        # Never recurse into a second wrapper, an explanation or a quoted answer.
+        if not line or not line[0].islower() or len(line.splitlines()) != 1:
+            raise ValueError("Expected a single desktop action.")
         parser = Parser()
         commands = [*parser.feed(line), *parser.finish()]
         if len(commands) == 1:
@@ -347,7 +355,7 @@ class Parser:
         if not isinstance(delta, str):
             raise TypeError("Expected text deltas")
         if not any((self._sealed, self._started, self._buffer, self._stream)):
-            if self._wrapped or delta.lstrip().startswith("`"):
+            if self._wrapped or delta.lstrip().startswith(("`", "<")):
                 self._wrapped.append(delta)
                 return
             delta = delta.lstrip()
@@ -367,7 +375,11 @@ class Parser:
         if not self._sealed:
             self._sealed = True
             if self._wrapped:
-                yield from _parse_wrapped("".join(self._wrapped).strip())
+                source = "".join(self._wrapped).strip()
+                if source.startswith("<"):
+                    yield self._recover_action(unwrap_action(source))
+                else:
+                    yield from _parse_wrapped(source)
                 return
             yield from self._commit("observe")
 
@@ -377,7 +389,7 @@ def _parse_wrapped(source: str) -> list[Command]:
     body = re.fullmatch(r"```(?:text|plaintext)?[ \t]*\r?\n([^\r\n]+)\r?\n```", source) or re.fullmatch(
         r"`([^`\r\n]+)`", source
     )
-    if not body or body[1].lstrip().startswith("`"):
+    if not body or body[1].lstrip().startswith(("`", "<")):
         raise ValueError("Expected a single line of desktop commands without additional text.")
     parser = Parser()
     return [*parser.feed(body[1]), *parser.finish()]

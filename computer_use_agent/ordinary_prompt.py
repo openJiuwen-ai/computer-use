@@ -20,11 +20,17 @@ _NEXT_STEP = re.compile(
     r"|\b(?:I(?:['’]ll| will| am going to)|next I|let me)\s+",
     re.IGNORECASE,
 )
+_COMPLETION_CLAIM = re.compile(
+    r"(?:全部|所有|各项|两项|两件|均|都)(?:任务|要求|操作|事项|工作)?(?:均|都)?(?:已|已经)?(?:完成|办好|处理完)"
+    r"|\b(?:all|both)(?: tasks| steps| requests)?(?: are| have been)? (?:done|complete[d]?|finished)\b",
+    re.IGNORECASE,
+)
 
 _MULTI_GOAL_HINT = (
     "把可独立完成的要求分开做。先核对表单的必要条件，满足后完成已授权的操作。"
     "应用级设置可用 windows 列窗口，直接用 open@w编号 切换，避免为找入口重复提交。"
     "历史 observed_ 字段是当时的回读数据。结果明确且未被改变就沿用。"
+    '切换界面前可用 memo"简短核对结果" 保留关键事实。关窗后仍需核对独立的设置开关。'
     "结果不明只核查，不重试可能已生效的操作。受阻仍可先做其他独立事项。"
 )
 
@@ -58,6 +64,10 @@ def describes_next_step(answer):
     return not answer.rstrip().endswith(("?", "？")) and bool(_NEXT_STEP.search(_QUOTED.sub("…", answer)))
 
 
+def claims_completion(answer):
+    return not answer.rstrip().endswith(("?", "？")) and bool(_COMPLETION_CLAIM.search(_QUOTED.sub("…", answer)))
+
+
 def completion_check(panel):
     incomplete = (
         "受阻用 BLOCKED，效果未确认用 UNVERIFIED。"
@@ -67,6 +77,7 @@ def completion_check(panel):
     ending = "DONE" if panel else "done"
     return (
         "逐项核对当前有效指令，查找遗漏。成功提示只证明对应事项。不要重放已有或可能已生效的操作。"
+        "若要求改设置，请核对对应开关或操作反馈。关闭窗口不能证明设置已更改。"
         "已确认且未被后续操作改变的结果可沿用。证据齐全立即结束，不做用户未要求的退出、关窗等收尾操作。\n"
         "只输出一行，不解释、不汇报核对过程。\n"
         "有遗漏或未检查的项，直接输出下一条短命令。可以自行换入口查找，无需询问如何导航。\n"
@@ -149,11 +160,18 @@ _LIST = re.compile(r"\d+ (?:list(?: box)?|列表框?)(?! item)\b", re.IGNORECASE
 _UNAVAILABLE = re.compile(r" \([^)]*\b(?:collapsed|hidden|disabled)\b[^)]*\)")
 _OPTION = re.compile(r"\d+ (?:Description:|Value:|static text|list item|option|静态文本|列表项)(?:\s|$)", re.IGNORECASE)
 _LONG_LIST = (
-    "下拉列表的当前值、高亮项、可见范围可能不同。目标可见优先点其最新编号。"
-    "目标在范围外时核对焦点和列表响应，向目标翻一页，如 key{PageUp} 或 key{PageDown}，停笔回读。"
+    '下拉列表的当前值、高亮项、可见范围可能不同。目标名称明确时优先 select[3]"完整选项文本"，'
+    "用菜单控件编号，SDK 会尝试在列表内查找。已看到精确匹配项也可点击其编号。"
+    "没有匹配时核对焦点和列表响应，向目标翻一页，如 key{PageUp} 或 key{PageDown}，停笔回读。"
     "也可按实际间隔小步移动，如 key{Up}*2。不要填菜单按钮、随意点中间项或盲接 Enter。"
 )
 _WINDOW = '列窗口 windows@"应用名" 窗口号用 @w，进入 open@w3 观察 read@w3 关闭 close@w3'
+_SEGMENTED = (
+    "日期时间步进器按界面本地时区读值，带 +00:00 的是 UTC。先核对焦点和当前分段。"
+    "聚焦后用 key{Up} 或 key{Down} 试一步并回读，确认增减方向与步长后按差值批量移动，如 key{Up}*3。"
+    "左右键切换分段。每批按最新值重算剩余步数，核对是否跨日。日期和时间可能需要分别启用。"
+)
+_TIMESTAMP = re.compile(r"\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 _TRANSFER = """跨窗口写入用 fill@w4["字段名"]$1，窗口号写在 @w 后，方括号只放控件。变量是数字，不加引号。
 保存和填写要连写，多项示例
 read[6]>$1|read[9]>$2|fill@w4["姓名"]$1|fill@w4["城市"]$2
@@ -259,6 +277,10 @@ def command_hints(query, receipts, *, image=False, literal=None, view_text="", m
     lines = []
     if image or _POINTER_REQUEST.search(query):
         lines.append(_POINTER)
+    if " 日期时间（本机时区）" in view_text or ("incrementor" in view_text and _TIMESTAMP.search(view_text)):
+        lines.append(_SEGMENTED)
+        if re.search(r"^\s*\d+ (?:popover|sheet|dialog)\b", view_text, re.MULTILINE):
+            lines.append("浮层里可能只是草稿。按界面提示保存后回到原界面核对，Escape 可能取消编辑。")
     if long_dropdown(view_text):
         lines.append(_LONG_LIST)
     elif multi_goal:
@@ -271,11 +293,14 @@ def command_hints(query, receipts, *, image=False, literal=None, view_text="", m
     if _COLLECT_REQUEST.search(query):
         lines.append(_COLLECT)
     transfer = _TRANSFER_REQUEST.search(query) or (window_request and "原文" in query)
-    if saved or (not literal and transfer):
-        lines.append(_TRANSFER)
     if saved:
         refs = "、".join(f"${i}" for i in saved)
-        lines.append(f'已保存 {refs}。直接引用，如 fill@w4["名称"]${saved[0]}，使用实际窗口和字段。')
+        lines.append(
+            f'已保存 {refs}。引用时不加引号，如 fill@w4["名称"]${saved[0]}，使用实际窗口和字段。'
+            "另存时用空闲编号，不要覆盖已有变量。"
+        )
+    elif not literal and transfer:
+        lines.append(_TRANSFER)
     lines.extend(example for pattern, example in _EXAMPLES if pattern.search(query))
     if literal and literal.index not in saved:
         ref = f"${literal.index}"

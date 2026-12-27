@@ -51,6 +51,31 @@ def _dispatched(step):
     return {"status": "dispatched", "label": "内部目标", "target": "Element 1", "detail": "内部回执"}
 
 
+@pytest.mark.parametrize("entry", ['type[3]"甲乙"', 'fill[3]"甲乙"', 'paste[3]"甲乙"', 'type[3]~"甲乙"'])
+def test_partial_text_failure_adds_a_one_turn_repair_after_the_current_view(entry):
+    failure = ValueError("keyboard focus changed")
+    failure.effect = "partial"
+    tree = CONTROL_HEADER + "3 text field Value: 甲\n4 button 推荐"
+    calls, results = _run([entry + "|click 4", "read", "done"], [failure], tree)
+    assert [r["op"] for r in results[1:]] == ["observe", "observe"]
+    blocks = calls[1][-1].content
+    assert json.loads(blocks[0]["text"])["receipts"][0]["effect"] == "partial"
+    assert blocks[-2]["text"] == tree
+    hint = blocks[-1]["text"]
+    assert all(s in hint for s in ("原字段", "实际值", "焦点", "缺口", "粘贴", "提交", "建议", "重放"))
+    assert hint not in str(calls[2])
+
+
+@pytest.mark.parametrize(
+    "command,effect", [('type[3]"甲乙"', "possible"), ("click 3", "partial"), ("key{Tab}", "partial")]
+)
+def test_uncertain_or_non_text_effects_do_not_suggest_replacing_text(command, effect):
+    failure = ValueError("keyboard focus changed")
+    failure.effect = effect
+    calls, _ = _run([command, "done"], [failure])
+    assert calls[1][-1].content[-1]["text"] == "最终状态"
+
+
 def test_compact_success_receipts_survive_view_changes_while_events_retain_all_steps():
     actions = 'click[1]|key{Up}*12|type"明天"|click[2]'
     calls, results = _run([actions, "read", "done"], _dispatched)

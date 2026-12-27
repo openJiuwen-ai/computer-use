@@ -326,3 +326,24 @@ def test_a_different_decision_after_review_does_not_authorize_replay_later():
     _, events, sent, _ = _revisit_panel(commands, [_UPLOAD, _NOTICE, _UPLOAD, _UPLOAD, _NOTICE])
     assert sent == [24, 70]
     assert sum(k == "repeat_review" for k, _ in events) == 2
+
+
+@pytest.mark.parametrize("claim", ["两项任务均已完成。", "已全部完成。", "Both tasks are complete."])
+def test_explicit_all_done_claim_cannot_skip_a_missing_switch_after_a_dialog_closed(claim):
+    requests, device, _, checks = _run(
+        "导出列表并关闭通知",
+        ["click 5", "click 7", json.dumps(claim), "click 8", "uncheck[9]", "done"],
+        ["导出成功，7 button 关闭", "8 button 偏好设置", "9 [x] check box 通知", "9 [ ] check box 通知"],
+    )
+    assert len(checks) == 1 and checks[0]["round"] == 3
+    assert [call.args[0].target.value for call in device.execute.call_args_list] == [5, 7, 8, 9]
+    assert "开关" in str(requests[3][-1].content) and claim not in str(requests[3])
+    assert device.observe.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "answer", ["两个项目的状态栏分别为「已全部完成」和「排队中」。", "都已完成吗？", "已完成导出，剩余操作受阻。"]
+)
+def test_information_questions_and_partial_outcomes_do_not_claim_full_completion(answer):
+    requests, _, result, checks = _run("导出列表并关闭通知", ["click 5", json.dumps(answer)], ["界面"])
+    assert result == answer and len(requests) == 2 and not checks

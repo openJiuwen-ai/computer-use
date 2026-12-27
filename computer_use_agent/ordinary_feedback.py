@@ -6,9 +6,11 @@ import json
 import re
 from collections import deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from computer_use.interaction.read.acquisition.view_facts import captured_node
 from computer_use.interaction.read.presentation.document import DisplayTree
+from computer_use.short_commands import Command, Target
 
 from .ordinary_display import CONTROL_HEADER, observation_parts
 from .ordinary_prompt import visible_dropdowns
@@ -202,6 +204,37 @@ def _signature(view):
     return hash((text, view[-1]["image_url"]["url"]))
 
 
+_CURRENT_WINDOW = re.compile(r"^Window (\d+): .*\bcurrent\b.*$", re.MULTILINE)
+_OTHER_WINDOW = re.compile(r"^(?:Window |Interface source )\d+:", re.MULTILINE)
+_ROW_NUMBER = re.compile(r"^([ \t]*)\d+ (?=[a-zA-Z\[])", re.MULTILINE)
+
+
+def _navigation_signature(view):
+    """An advisory comparison, never authority to rebind or suppress an input."""
+    if _control_view(view):
+        text = view[0]["text"]
+        current = _CURRENT_WINDOW.search(text)
+        if current:
+            app = next((s for s in text.splitlines() if s.startswith("App: ")), "")
+            start = current.end()
+            body = _OTHER_WINDOW.split(text[start:], 1)[0]
+            if _ROW_NUMBER.search(body):
+                return hash((app, current[1], _ROW_NUMBER.sub(r"\1", body)))
+    return _signature(view)
+
+
+def _focused_date(actions, view):
+    if len(actions) != 1 or actions[0].op != "click" or not _control_view(view):
+        return None
+    target = actions[0].target
+    if target and target.kind == "ref":
+        text = view[0]["text"]
+        prefix = f"{target.value} 日期时间（本机时区）"
+        if prefix in text and re.search(rf"^[ \t]*{target.value} unknown \(reports focus\)", text, re.MULTILINE):
+            return next((s for s in text.splitlines() if s.startswith(prefix)), None)
+    return None
+
+
 def _hint(actions, field):
     if field:
         selection = f"选中「{field.selected}」。" if field.selected else ""
@@ -303,6 +336,161 @@ class _DropdownProgress:
         return None
 
 
+_MENU_ITEM = re.compile(r"^([ \t]*)(\d+) menu item\b(.*)$")
+_CONTAINER_TIME = re.compile(
+    r"^([ \t]*(\d+) container [^\n]*?, Value: )(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3,6}\+00:00)(?=,|$)",
+    re.MULTILINE,
+)
+
+
+def _failure_view(text, ref):
+    """A parent can report the sampling instant while the target and all labels stay unchanged."""
+
+    def stable(match):
+        if match[2] != ref:
+            try:
+                if abs((datetime.now(UTC) - datetime.fromisoformat(match[3])).total_seconds()) < 5:
+                    return match[1] + match[3][:10] + " <clock>"
+            except ValueError:
+                pass
+        return match[0]
+
+    return hash(_CONTAINER_TIME.sub(stable, _TEMPORARY_SOURCE.sub(r"Interface source \2", text)))
+
+
+def _menu_rows(text, ref):
+    """Keep the window, opener and consecutive sibling menu items around a failed target."""
+    if " menu item " not in text:
+        return ()
+    app = window = ""
+    group, rows = [], []
+    for line in text.splitlines() + [""]:
+        item = _MENU_ITEM.match(line)
+        if item and (not rows or item[1] == rows[0][1]):
+            rows.append(item)
+            continue
+        if any(row[2] == ref for row in rows):
+            return (app, window, *group, *(row[0] for row in rows))
+        if line.startswith("App: "):
+            app, window = line, ""
+        elif line.startswith(("Window ", "Interface source ")):
+            window = line
+        group = [*group[-1:], line]
+        rows = [item] if item else []
+    return ()
+
+
+def _menu_hint(rows, ref):
+    items = [item for line in rows if (item := _MENU_ITEM.match(line))]
+    selected = [i for i, item in enumerate(items) if item[3].startswith(" (selected)")]
+    if len(selected) != 1:
+        return None
+    target = next(i for i, item in enumerate(items) if item[2] == ref)
+    lo, hi = sorted((selected[0], target))
+    if lo == hi or any("(disabled)" in items[i][3] for i in range(lo, hi + 1)):
+        return None
+    key = "Down" if target == hi else "Up"
+    suffix = f"*{hi - lo}" if hi - lo > 1 else ""
+    return (
+        f"菜单项点击未派发。目标与当前选中项相距 {hi - lo} 行，若该菜单仍接收键盘可用 key{{{key}}}{suffix}。"
+        "先回读高亮，匹配后再用 key{Enter}。"
+    )
+
+
+class FailedInput:
+    """Defer an identical failed first input only on the same published control view."""
+
+    def __init__(self):
+        self._last: tuple | None
+        self._foldable: bool
+        self._reset()
+
+    @staticmethod
+    def _key(command):
+        target = command.target
+        if command.op not in {"click", "open", "scroll"} or not target:
+            return None
+        if target.kind not in {"number", "ref", "point"}:
+            return None
+        kind = "ref" if target.kind == "number" else target.kind
+        # A separator or end of response does not change the input itself.
+        return Command(command.op, Target(kind, target.value), command.value, command.scope, repeat=command.repeat)
+
+    @staticmethod
+    def _screen(key, view):
+        ref = str(key.target.value)
+        if key.op == "click" and key.target.kind == "ref" and (rows := _menu_rows(view[0]["text"], ref)):
+            return rows
+        if key.target.kind == "point":
+            return _signature(view), tuple(hash(b["image_url"]["url"]) for b in view if b["type"] == "image_url")
+        return _failure_view(view[0]["text"], ref)
+
+    def repeats(self, command, view):
+        if self.count < 2 or not _control_view(view):
+            return False
+        key = self._key(command)
+        return key == self._last[0] and self._screen(key, view) == self._last[1]
+
+    def record(self, decision, view, turns, evidence, previous=()):
+        if decision.failure_deferred:
+            self._foldable = False
+            if not _control_view(view) or self._screen(self._last[0], view) != self._last[1]:
+                self._reset()
+            else:
+                self.skipped += 1
+            return "本次重复输入和后续动作未派发。已重新读取界面，请按新状态换路线，或先做独立的剩余要求。"
+        rows = decision.desktop_receipts
+        if not decision.error or not rows or not _control_view(view):
+            self._reset()
+            return None
+        failed = rows[0]
+        key = self._key(decision.first_command) if decision.first_command else None
+        if not key or failed["ok"] or failed.get("action_receipt"):
+            self._reset()
+            return None
+        code = failed.get("code")
+        if code not in {"observation_incomplete", "input_unavailable", "invalid_request"}:
+            self._reset()
+            return None
+        attempts = (failed.get("impact") or {}).get("attempts") or ()
+        if attempts:
+            undelivered = all(item.get("dispatch") == "notDispatched" for item in attempts)
+        else:
+            undelivered = failed.get("effect") == "none"
+        if not undelivered:
+            self._reset()
+            return None
+        current = key, self._screen(key, view), code, failed.get("target"), failed.get("error")
+        if current != self._last:
+            self._reset()
+            self._last = current
+        self.count += 1
+        # Keep any saved prefix, application notices and their original receipts.
+        foldable = len(rows) == len(decision.receipts) and not evidence
+        if foldable and self._foldable:
+            del turns[-2:]
+        self._foldable = foldable
+        screen = current[1]
+        menu = key.target.kind == "ref" and isinstance(screen, tuple)
+        unchanged_menu = menu and _control_view(previous) and screen == self._screen(key, previous)
+        if unchanged_menu and (hint := _menu_hint(screen, str(key.target.value))):
+            return hint
+        if self.count < 2:
+            return None
+        if key.target.kind == "point":
+            hint = "坐标未命中。改用控件编号，或根据最新截图和窗口边界重新定位。"
+        elif code == "observation_incomplete":
+            hint = "先让目标可见，或选可见的同义入口、键盘导航或截图内坐标。"
+        else:
+            hint = "先核对当前弹窗、窗口和焦点，改用当前可操作的控件或快捷键。"
+        return f"同一输入已连续 {self.count} 次未派发，不要重试原命令。" + hint
+
+    def _reset(self):
+        self._last = None
+        self._foldable = False
+        self.count = self.skipped = 0
+
+
 class ActionProgress:
     """Track the actual effects of repeated batches without inferring task completion."""
 
@@ -310,6 +498,8 @@ class ActionProgress:
         self._recent = deque(maxlen=2)
         self._views = deque(maxlen=8)
         self._documents = deque(maxlen=5)
+        self._edits = deque(maxlen=32)
+        self.failures = FailedInput()
         self.revisits = 0
         self._dialogs = {}
         self._dropdown = _DropdownProgress()
@@ -394,12 +584,31 @@ class ActionProgress:
         # A -> B -> A -> B -> A, independent of regenerated control IDs.
         return len(self._documents) == self._documents.maxlen and len(set(self._documents)) == 2
 
+    def repeated_edit(self, decision, view):
+        """Notice a repeated edit across recreated controls. Do not infer success from it."""
+        key = None
+        if _control_view(view) and len(decision.actions) == 1:
+            step = decision.actions[0]
+            if step.op in _EDIT and isinstance(step.value, str):
+                row = next(r for r in decision.receipts if r.get("status") == "dispatched")
+                text = view[0]["text"]
+                app = next((s for s in text.splitlines() if s.startswith("App: ")), "")
+                if app and step.value in text:
+                    key = hash((app, step.op, row.get("label"), step.value))
+        self._edits.append(key)
+        if key is not None and self._edits.count(key) >= 3:
+            return (
+                "已在同一应用反复填写相同内容，回读仍能看到它。先核对已有记录和其他字段，避免重复新建。"
+                "改用其他入口或键盘导航修正未满足的字段，受阻时先执行其他独立要求。"
+            )
+        return None
+
     def check(self, decision, view):
         rows = decision.desktop_receipts
         # A read, menu and failed click may alternate indefinitely while the
         # same few screens keep returning. This signal only guides the model.
         if view and not decision.syntax_only:
-            screen = _signature(view)
+            screen = _navigation_signature(view)
             self.revisits = self.revisits + 1 if screen in self._views else 0
             self._views.append(screen)
             # Use a document only for a navigation hint. It cannot establish
@@ -450,14 +659,20 @@ class ActionProgress:
             return self._warning
         self.scroll.clear()
         batch = (actions, tuple(row.get("target") for row in rows[:-1]))
-        current = (batch, decision.field or signature)
+        focused_date = _focused_date(actions, view)
+        current = (batch, decision.field or focused_date or signature)
         # An overlay can have different option IDs every time it opens. If the
         # same coordinate led back to the same closed view, remind the model
         # about it when it reopens the overlay and can see the current options.
         if batch == self._reopen:
             self._reopen = None
         elif current in self._recent:
-            self._warning = _hint(actions, decision.field)
+            if focused_date:
+                self._warning = (
+                    "该日期时间控件已有焦点，重复点击后值相同。请核对分段，尝试 key{Up} 或 key{Down} 一步后回读。"
+                )
+            else:
+                self._warning = _hint(actions, decision.field)
             point = len(actions) == 1 and actions[0].op == "click" and actions[0].target.kind == "point"
             self._reopen = self._recent[-1][0] if point and current != self._recent[-1] else None
         else:

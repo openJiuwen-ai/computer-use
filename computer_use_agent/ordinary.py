@@ -5,6 +5,8 @@
 import asyncio
 import json
 import logging
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import groupby
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ from .ordinary_feedback import ActionProgress, batch_extras, latest_view, observ
 from .ordinary_prompt import (
     ANSWER_REPAIR,
     PROGRESS_HINT,
+    claims_completion,
     command_hints,
     command_repair,
     completion_check,
@@ -142,8 +145,8 @@ def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, clic
         # checkbox glyph. Other text is already present in that view.
         if task is None:
             content.update(evidence)
-        elif "observed_toggle" in evidence:
-            content["observed_toggle"] = evidence["observed_toggle"]
+        else:
+            content.update({key: evidence[key] for key in ("observed_toggle", "failed_attempts") if key in evidence})
     if folded:
         content["scroll_history"] = "此前连续滚动，回到已看过的内容"
     if hint:
@@ -188,6 +191,52 @@ def _task_text(task, updates):
     return task
 
 
+_CONTINUE = re.compile(
+    r"^(?:好的?[，, ]*)?(?:(?:请|可以)?继续(?:吧|做|执行)?|接着做|按原计划|就按这个|continue|resume|go ahead)"
+    r"(?=$|[，,。.!！\n])"
+    r"|^(?:好的?|可以|行|是的?|没问题|确认|yes|ok(?:ay)?|(?:选(?:择)?\s*)?第?\s*[一二三四五六七八九十两\d]+\s*[个项条份]?)"
+    r"[。.!！]*$",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class _TaskFacts:
+    """Keep task data across speech revisions and questions, independently of UI bindings."""
+
+    saved: dict = field(default_factory=dict)
+    effects: list = field(default_factory=list)
+    literal: object = None
+    multi_goal: bool = False
+
+    def record(self, decision, evidence):
+        self.saved.update(decision.saved_text)
+        for action in _success_receipts(row for row in decision.receipts if row.get("ok")):
+            if action.get("status") in ("verified", "dispatched"):
+                self.effects.append({k: v for k, v in action.items() if k != "target"})
+        for row in decision.receipts:
+            if row.get("ok"):
+                continue
+            # A failed compound action may already have sent an input. Its partial
+            # receipt does not verify the whole action or justify retrying it.
+            status = (row.get("action_receipt") or {}).get("status")
+            effect = row.get("effect")
+            if effect in ("partial", "possible") or status in ("verified", "dispatched"):
+                item = {"op": row["op"], "ok": False, "effect": effect}
+                if status in ("verified", "dispatched"):
+                    item["action_receipt"] = {"status": status}
+                self.effects.append(item)
+        if evidence:
+            self.effects.append(evidence.copy())
+        del self.effects[:-24]
+
+    def feedback(self):
+        return {
+            "prior_actions": self.effects,
+            "notes": {f"${n}": text for n, text in self.saved.items() if text is not None},
+        }
+
+
 class DeepCommandAgent:
     """CLI and panel conversation with one DeepAgent tool loop per desktop task."""
 
@@ -225,6 +274,8 @@ class DeepCommandAgent:
             self.desktop_prompt += f"当前已限定在 {app} 窗口。直接用 read 查看当前界面，不必重新打开应用。\n"
         self.history = []
         self.conversation = self.pending = None
+        self.clarification = None
+        self.facts = _TaskFacts()
         self.task_clock = ""
         self.progress = []
         self.interrupted = []
@@ -274,10 +325,30 @@ class DeepCommandAgent:
         await self._clear_task()
 
     async def _clear_task(self):
+        self.clarification = None
+        self.facts = _TaskFacts()
         self.progress.clear()
         self.interrupted.clear()
         self.view = ()
         await self.worker.clear(reset=True)
+
+    async def _pause_task(self, turn):
+        self.clarification = turn.task_text
+        self.facts.multi_goal = turn.multi_goal
+        self.progress.clear()
+        self.interrupted.clear()
+        self.view = ()
+        if not self.worker.session:
+            return
+        if callable(getattr(self.worker.session.executor, "clear_targets", None)):
+            await self.worker.call(lambda session: session.executor.clear_targets())
+        else:
+            # Older injected executors reset bindings and variables together.
+            await self.worker.clear(reset=True)
+            if self.facts.literal:
+                self.clarification = turn.query
+            self.facts.literal = None
+            self.facts.saved.clear()
 
     async def compact(self, *, conversation_id):
         if conversation_id != self.conversation or len(self.history) <= 2:
@@ -345,10 +416,17 @@ class DeepCommandAgent:
             self.conversation = conversation
         updates = turn_updates.get()
         # A pending speech revision belongs to the original task, even across midnight.
-        if self.pending is None or self.pending is not updates:
-            self.task_clock = _clock_hint()
+        query = inputs["query"]
         if self.pending is not None and self.pending is not updates:
             await self._clear_task()
+        # A provisional reply can change the task boundary in either direction.
+        if self.clarification and updates and updates.unfinished:
+            yield SimpleNamespace(type="answer", payload={"content": "WAIT"})
+            return
+        if self.clarification and not _CONTINUE.match(_task_text(query, updates).strip()):
+            await self._clear_task()
+        if not self.clarification and (self.pending is None or self.pending is not updates):
+            self.task_clock = _clock_hint()
         if self.config.check_desktop and not self.checked:
             self.emit("desktop_check", {})
             self.worker.cancel = ExecutionCancellation()
@@ -360,9 +438,9 @@ class DeepCommandAgent:
             except Exception as error:  # noqa: BLE001 - diagnostic only
                 self.emit("desktop_check_failed", {"error": str(error)})
             self.checked = True
-        query = inputs["query"]
         self.exhausted = False
         keep = False
+        paused = False
         try:
             async with self.worker.preview(self.config.continuous_observation, self.emit):
                 turn = CommandTurn(self, query, updates)
@@ -370,6 +448,7 @@ class DeepCommandAgent:
                 result = await run_command_turn(turn)
             keep = bool(updates and (updates.unfinished or updates.changed or result == "WAIT"))
             if not keep:
+                paused = result.startswith("ASK ") if self.panel else result.rstrip().endswith(("？", "?"))
                 self.history.extend((UserMessage(content=query), AssistantMessage(content=result)))
                 while (
                     len(self.history) > 2
@@ -383,7 +462,9 @@ class DeepCommandAgent:
             yield SimpleNamespace(type="answer", payload=payload)
         finally:
             self.pending = updates if keep else None
-            if not keep:
+            if paused:
+                await self._pause_task(turn)
+            elif not keep:
                 await self._clear_task()
 
 
@@ -405,15 +486,19 @@ class CommandTurn:
         self.reminder = self.query
         self.task_text = self.query
         self.multi_goal = False
-        if host.progress:
-            # Only interrupted batches need progress receipts after a speech revision.
-            interrupted = _brief(host.interrupted)
-            previous = {"receipts": interrupted} if interrupted else {}
+        if host.progress or host.clarification:
+            previous = host.facts.feedback()
+            if host.clarification:
+                self.reminder = f"{host.clarification}\n用户补充：{_task_text(query, updates).strip()}"
+                previous["resume"] = (
+                    "按用户补充继续原任务。暂存文字仅作资料。先重新读取界面，核对可能已生效的操作，不要重复提交。"
+                )
+            if interrupted := _brief(host.interrupted):
+                previous["receipts"] = interrupted
             self.turns.append(_feedback_message(previous))
             self.latest = _feedback_message(previous, self.reminder)
             if host.view:
                 self.view_index = len(self.turns) - 1
-        self.literal = None
         self.history = list(host.history)
         self.after_dispatch = False
         self.syntax_errors = 0
@@ -424,26 +509,33 @@ class CommandTurn:
         self.skipped = False
         self.choosing_window = False
         self.repeat = None
+        self.partial_edit = False
 
     async def prepare(self):
         host = self.host
-        if not host.progress and not getattr(self.updates, "phrases", None) and (text := quoted_input(self.query)):
+        if not host.clarification and not host.progress and not getattr(self.updates, "phrases", None):
+            text = quoted_input(self.query)
+        else:
+            text = None
+        if text:
             host.worker.cancel = ExecutionCancellation()
-            self.literal = await host.worker.call(lambda session: session.executor.bind_text(text))
+            host.facts.literal = await host.worker.call(lambda session: session.executor.bind_text(text))
             if self.query.count(text) == 1:
-                self.reminder = self.query.replace(text, f"${self.literal.index}", 1)
-        self.task_text = _task_text(self.reminder, self.updates)
-        self.multi_goal = multiple_clauses(self.task_text)
+                self.reminder = self.query.replace(text, f"${host.facts.literal.index}", 1)
+        # Count the user's clauses, not the separator before our follow-up label.
+        current = _task_text(self.query if host.clarification else self.reminder, self.updates)
+        self.task_text = self.reminder if host.clarification else current
+        self.multi_goal = host.facts.multi_goal or multiple_clauses(current)
 
     def _messages(self):
         host = self.host
         image = any(block.get("type") == "image_url" for block in host.view)
         view_text = host.view[0]["text"] if host.view else ""
         hints = command_hints(
-            self.query,
-            host.progress,
+            self.task_text if host.clarification else self.query,
+            [{"op": "read", "ok": True, "saved": i} for i in host.facts.saved],
             image=image,
-            literal=self.literal,
+            literal=host.facts.literal,
             view_text=view_text,
             multi_goal=self.multi_goal,
         )
@@ -465,15 +557,21 @@ class CommandTurn:
             and not long_dropdown(view_text)
         )
         reviewing = self.iteration == self.review_at or self.repeat
-        needs_guidance = (
-            self.choosing_window or stalled or (self.progress.scroll.period and not self.progress.scroll.explicit)
-        )
-        if reviewing or needs_guidance or self.progress.click_count > 1:
+        scroll_warning = self.progress.scroll.period and not self.progress.scroll.explicit
+        needs_guidance = self.choosing_window or stalled or scroll_warning
+        failed = self.progress.failures.count >= 2
+        if any((self.partial_edit, reviewing, needs_guidance, failed, self.progress.click_count > 1)):
             # Reuse the actual last view and evidence. The tentative finish and
             # the review request both stay out of the next action's history.
             content = messages[-1].content
             blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
-            if self.repeat:
+            if self.partial_edit:
+                instruction = (
+                    "文字输入只完成了部分步骤。先核对原字段的实际值和预期全文，未确认完整前不要采纳建议或提交。"
+                    "有缺口先恢复原字段焦点，核对光标和选区，只补缺失内容，不要盲目重放。"
+                    "若允许整段替换，可选中原文后一次粘贴完整内容。修正后回读确认。"
+                )
+            elif self.repeat:
                 blocks = [
                     *blocks,
                     {"type": "text", "text": json.dumps({"prior_input": self.repeat}, ensure_ascii=False)},
@@ -481,6 +579,12 @@ class CommandTurn:
                 instruction = repeat_check(host.panel)
             elif self.iteration == self.review_at:
                 instruction = completion_check(host.panel)
+            elif failed:
+                instruction = (
+                    "重复输入未派发。下一步必须换操作。优先核对焦点，改用键盘导航或其他可见控件。"
+                    "若原意是取消当前搜索或收起浮层，先核实焦点后用 key{Escape}。"
+                    "若无法继续，先完成其他独立要求。"
+                )
             elif self.choosing_window:
                 instruction = (
                     "按当前列表选与未完成项最相关的窗口，直接用 open@w编号 切换，或用 read@w编号 查看。"
@@ -522,16 +626,24 @@ class CommandTurn:
 
     def _accept(self, decision):
         host = self.host
+        self.partial_edit = any(
+            row.get("ok") is False
+            and row.get("effect") == "partial"
+            and row["op"] in {"type", "type_part", "fill", "paste"}
+            for row in decision.receipts
+        )
         # Only the immediately preceding decision can request another view on a syntax error.
         self.after_dispatch = decision.observed_dispatch()
         # A failed refresh must not turn a pre-input read into evidence of the input's effect.
         last = decision.receipts[-1] if decision.receipts else None
         refresh_failed = last and last["op"] == "observe" and not last["ok"]
         view = () if refresh_failed else latest_view(decision.blocks)
-        evidence = observed_evidence(decision, host.view, view, self.task_text if self.multi_goal else "")
+        previous = host.view
+        evidence = observed_evidence(decision, previous, view, self.task_text if self.multi_goal else "")
         self.earlier_reads, notices, unseen = batch_extras(decision, view)
         if notices:
             evidence["observed_notices"] = notices
+        host.facts.record(decision, evidence)
         self.progress.remember_dialog(decision, host.view, view, evidence)
         if view or refresh_failed:
             host.view = view
@@ -562,10 +674,11 @@ class CommandTurn:
                 # A retry that dropped a rejected action can look like a valid final answer.
                 if self.mixed_reply:
                     reason = "mixed_reply"
-                elif describes_next_step(decision.control) and any(
-                    row.get("status") in ("dispatched", "verified") for row in host.progress
-                ):
-                    reason = "progress_reply"
+                elif any(row.get("status") in ("dispatched", "verified") for row in host.progress):
+                    if describes_next_step(decision.control):
+                        reason = "progress_reply"
+                    elif self.multi_goal and claims_completion(decision.control):
+                        reason = "completion_claim"
             if can_review and not decision.error and reason:
                 self.review_at = self.iteration + 1
                 if host.trace:
@@ -591,6 +704,17 @@ class CommandTurn:
         # without treating the prefix as a new viewport or resetting the loop.
         if not deferred:
             self.warning = self.progress.check(decision, view)
+            self.warning = self.progress.repeated_edit(decision, view) or self.warning
+        failures = self.progress.failures
+        if hint := failures.record(decision, view, self.turns, evidence, previous):
+            self.warning = hint
+        if failures.count > 1:
+            evidence["failed_attempts"] = failures.count
+        if decision.failure_deferred:
+            if host.trace:
+                host.trace.record("failure_deferred", attempts=failures.count, effect="none")
+            if failures.skipped >= 3:
+                return "UNVERIFIED" if host.panel else "同一输入多次未派发，已停止重复尝试。任务尚未完成。"
         self.scroll_cycle |= bool(self.progress.scroll.period)
         self.progress.fold_click(self.turns, decision, view, evidence)
         clicks = self.progress.click_count

@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -133,3 +134,177 @@ def test_window_controls_identified_by_captured_subrole_not_order_or_caption():
         assert f"{tree.aliases[str(index)]} {caption}" in body
     assert f"{tree.aliases['plain']} 关闭" not in body
     assert str(obs.text) in body
+
+
+@pytest.mark.usefixtures("native_read")
+def test_date_time_and_reversed_stepper_buttons_use_published_native_facts():
+    from compat_read_fixtures import children, scalar
+
+    from computer_use_agent.ordinary_display import observation_text
+
+    instant = datetime(2026, 12, 20, 16, tzinfo=UTC)
+    seconds = (instant - datetime(2001, 1, 1, tzinfo=UTC)).total_seconds()
+    date = element("date", "AXDateTimeArea", "")
+    date["properties"].extend(
+        [
+            {"key": ["macos.ax", "AXValue"], "value": {"nativeType": "CFDate", "data": seconds}},
+            children(["stepper"]),
+        ]
+    )
+    stepper = element("stepper", "AXIncrementor", "")
+    buttons = [element("less", "AXButton", ""), element("more", "AXButton", "")]
+    for button, subrole in zip(buttons, ("AXDecrementArrow", "AXIncrementArrow"), strict=True):
+        button["properties"].append({"key": ["macos.ax", "AXSubrole"], "value": scalar(subrole)})
+    buttons.append(element("plain", "AXButton", "AXIncrementArrow"))
+    stepper["properties"].append(children([button["id"] for button in buttons]))
+    tree = snapshot(Binding("session", "instance", "window", "surface", "date"), nodes=[date, stepper, *buttons])
+    obs = lazy_observation(DisplayDocument.tree(prepare_snapshot(tree)))
+    body = observation_text(obs)
+    assert f"{tree.aliases['date']} 日期时间（本机时区）{instant.astimezone().isoformat(sep=' ')}" in body
+    assert f"{tree.aliases['less']} 递减" in body
+    assert f"{tree.aliases['more']} 递增" in body
+    assert f"{tree.aliases['plain']} 递增" not in body
+    assert instant.isoformat() in obs.text and str(obs.text) in body
+
+
+@pytest.mark.usefixtures("native_read")
+def test_date_like_text_does_not_claim_a_local_time_conversion():
+    from compat_read_fixtures import scalar
+
+    from computer_use_agent.ordinary_display import observation_text
+
+    date = element("date", "AXDateTimeArea", "")
+    date["properties"].append({"key": ["macos.ax", "AXValue"], "value": scalar("2026-12-20T16:00:00+00:00")})
+    tree = snapshot(Binding("session", "instance", "window", "surface", "date"), nodes=[date])
+    obs = lazy_observation(DisplayDocument.tree(prepare_snapshot(tree)))
+    assert "本机时区" not in observation_text(obs)
+
+
+def _form_item(token, role, text, x, y, *, title=""):
+    from compat_read_fixtures import scalar
+
+    row = element(token, role, title)
+    row["properties"].append({"key": ["macos.ax", "AXValue"], "value": scalar(text)})
+    for name, kind, args in (
+        ("AXPosition", "AXValue.CGPoint", {"x": x, "y": y}),
+        ("AXSize", "AXValue.CGSize", {"width": 60, "height": 20}),
+    ):
+        fields = [[key, scalar(value)] for key, value in args.items()]
+        row["properties"].append({"key": ["macos.ax", name], "value": {"nativeType": kind, "data": {"fields": fields}}})
+    return row
+
+
+def _form_hint(items):
+    from compat_read_fixtures import children
+
+    from computer_use_agent.ordinary_display import observation_text
+
+    root = element("box", "AXWindow", "Form")
+    root["properties"].append(children([item["id"] for item in items]))
+    tree = snapshot(Binding("session", "instance", "window", "surface", "box"), nodes=[root, *items])
+    obs = lazy_observation(DisplayDocument.tree(prepare_snapshot(tree)))
+    return tree.aliases, observation_text(obs).removesuffix(str(obs.text))
+
+
+@pytest.mark.usefixtures("native_read")
+def test_anonymous_selectors_use_the_same_row_instead_of_tree_order_or_current_value():
+    refs, hint = _form_hint(
+        [
+            _form_item("top", "AXPopUpButton", "默认", 100, 5),
+            _form_item("bottom_label", "AXStaticText", "排序", 30, 46),
+            _form_item("bottom", "AXPopUpButton", "默认", 100, 44),
+            _form_item("top_label", "AXStaticText", "分组", 30, 7),
+        ]
+    )
+    assert "同一行" in hint
+    for position, caption in (("top", "分组"), ("bottom", "排序")):
+        assert f"{refs[position]} ← {refs[position + '_label']}「{caption}」" in hint
+
+
+@pytest.mark.usefixtures("native_read")
+@pytest.mark.parametrize("relation", ["AXTitleUIElement", "AXServesAsTitleForUIElements"])
+def test_explicit_selector_title_takes_precedence_over_an_adjacent_label(relation):
+    from compat_read_fixtures import children
+
+    control = _form_item("menu", "AXPopUpButton", "默认", 100, 10)
+    label = _form_item("title", "AXStaticText", "方向", 30, 50)
+    owner, target = (control, "title") if relation == "AXTitleUIElement" else (label, "menu")
+    link = children([target])
+    link["key"][-1] = relation
+    owner["properties"].append(link)
+    refs, hint = _form_hint([control, label, _form_item("near", "AXStaticText", "单位", 30, 10)])
+    assert f"{refs['menu']} ← {refs['title']}「方向」" in hint
+    assert "同一行" not in hint
+
+
+@pytest.mark.usefixtures("native_read")
+def test_incomplete_title_relationship_cannot_assert_a_unique_label_or_infer_one_from_geometry():
+    from compat_read_fixtures import children, scalar
+
+    control = _form_item("menu", "AXPopUpButton", "默认", 100, 5)
+    link = children(["label"])
+    link["key"][-1] = "AXTitleUIElement"
+    link["read"]["complete"] = False
+    details = dict(link["read"]["details"])
+    details.update(state=scalar("partial"), total=scalar(2))
+    link["read"]["details"] = list(details.items())
+    control["properties"].append(link)
+    _, hint = _form_hint([control, _form_item("label", "AXStaticText", "排序", 30, 5)])
+    assert "←" not in hint
+
+
+@pytest.mark.usefixtures("native_read")
+@pytest.mark.parametrize("case", ["named", "right", "distant", "two_labels", "two_controls", "different_row"])
+def test_no_layout_hint_if_selector_is_named_or_the_left_neighbor_is_not_unique(case):
+    x, y = {"right": (175, 5), "distant": (-190, 5), "different_row": (30, 40)}.get(case, (30, 5))
+    items = [
+        _form_item("menu", "AXPopUpButton", "默认", 100, 5, title="分组" if case == "named" else ""),
+        _form_item("label", "AXStaticText", "排序", x, y),
+    ]
+    if case == "two_labels":
+        items.append(_form_item("alt", "AXStaticText", "日期", 31, 6))
+    if case == "two_controls":
+        items.append(_form_item("other", "AXComboBox", "默认", 102, 7))
+    _, hint = _form_hint(items)
+    assert "←" not in hint
+
+
+@pytest.mark.usefixtures("native_read")
+def test_multiline_caption_is_not_expanded_in_a_selector_hint():
+    _, hint = _form_hint(
+        [
+            _form_item("menu", "AXPopUpButton", "默认", 100, 5),
+            _form_item("label", "AXStaticText", "第一行\n第二行", 30, 5),
+        ]
+    )
+    assert "第一行" not in hint and "第二行" not in hint
+
+
+@pytest.mark.parametrize("missing", ["x", "y", "width", "height", "space"])
+def test_incomplete_geometry_skips_only_the_row_hint_and_keeps_explicit_links(missing):
+    from computer_use.interaction.read.presentation.document import DisplayTree
+    from computer_use.session.observation import LazyObservation
+    from computer_use.short_commands.bindings import control_hints
+
+    box = {"valid": True, "space": "screen", "x": 0, "y": 0, "width": 50, "height": 24}
+    menu = {"role": "popup_button", "geometry": {"bounds": {**box, "x": 55}}}
+    del box[missing]
+    items = {"menu": menu, "title": {"role": "static_text", "name": "方向", "geometry": {"bounds": box}}}
+    capture = SimpleNamespace(scope_kind="window", node_view=lambda token, fields: items[token])
+    tree = SimpleNamespace(capture=capture, refs={"1": "menu", "2": "title"})
+    part = DisplayTree(SimpleNamespace(snapshot=tree, refs=tuple(tree.refs)))
+    view = LazyObservation(DisplayDocument((part,)))
+    assert not control_hints(view, "方向").same_row
+    menu["relations"] = {"labelled_by": {"targets": ["title"]}}
+    assert control_hints(view, "方向").selector_labels == {1: (2, "方向")}
+
+
+def test_selector_caption_must_be_visible_under_the_exact_label_id():
+    from computer_use.short_commands.bindings import ControlHints
+
+    from computer_use_agent.ordinary_display import _selector_lines
+
+    hints = ControlHints(same_row={4: (7, "排序：")})
+    for text in ("8 static text Value: 排序：", "7 static text Value: 排序：其他", "7 static text Value: 排…"):
+        assert "排序：" not in next(_selector_lines(hints, text))
+    assert "4 ← 7「排序：」" in next(_selector_lines(hints, "\t7 static text Value: 排序："))

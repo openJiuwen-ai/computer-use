@@ -94,6 +94,205 @@ def test_select_uses_the_only_exact_option_below_the_target(sdk):
     controls[6].click.assert_not_called()
 
 
+def _page(first, second, *, virtualized=True, root=2):
+    return {
+        1: node("menu_button", root, expanded="expanded"),
+        root: node("list", 3, 4, virtualized=virtualized),
+        3: node("static_text", value=first),
+        4: node("static_text", value=second),
+    }
+
+
+def test_select_can_find_an_offscreen_choice_in_the_same_lists_unclipped_subtree(sdk):
+    from computer_use.session.results import display_read_results, displayed_read
+
+    task, app, controls = sdk
+    view = tree(_page("第12行", "第13行", virtualized=False))
+    full = tree({2: node("list", 5, 3, 4), 5: node("static_text", value="第2行")})
+    app.read.side_effect = displayed_read(lambda **kwargs: view)
+    controls[2].read.side_effect = displayed_read(lambda **kwargs: full)
+    published = []
+    with display_read_results(published.append):
+        result, observed = task.run(['select[1]"第2行"'])
+    assert result["target"] == 5 and result["status"] == "dispatched" and observed["ok"]
+    assert published == [view]
+    controls[5].click.assert_called_once_with(observe=False)
+    controls[2].scroll.assert_not_called()
+    assert not any(control.press_key.called for control in controls.values())
+
+
+@pytest.mark.parametrize(
+    ("first", "target", "direction"),
+    [(("第11项", "第12项"), "第9项", "up"), (("B", "C"), "D", "down"), (("版本 8", "版本 7"), "版本 6", "down")],
+)
+def test_select_navigates_only_the_bound_virtual_list_then_resolves_the_fresh_row(sdk, first, target, direction):
+    task, app, controls = sdk
+    before = tree(_page(*first))
+    after = tree({1: node("menu_button", 2), 2: node("list", 6), 6: node("option", value=target)})
+    app.read.side_effect = lambda **kwargs: after if controls[2].scroll.called else before
+    controls[2].read.return_value = before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+    result, _ = task.run([f'select[1]"{target}"'])
+    assert result["target"] == 6 and result["scrolls"][0]["direction"] == direction
+    controls[2].scroll.assert_called_once()
+    assert controls[2].scroll.call_args.args == (direction,)
+    controls[6].click.assert_called_once_with(observe=False)
+    assert [k for k, v in controls.items() if v.click.called] == [6]
+    assert not any(control.press_key.called for control in controls.values())
+
+
+@pytest.mark.parametrize("changed", ["root", "duplicate", "disabled", "same", "error"])
+def test_failed_paging_preserves_opening_and_scroll_without_clicking_a_substitute(sdk, changed):
+    task, app, controls = sdk
+    before = tree(_page("B", "C"))
+    next_nodes = _page("C", "D")
+    if changed == "root":
+        next_nodes = _page("C", "D", root=7)
+    if changed == "duplicate":
+        next_nodes[3]["description"] = "D"
+    if changed == "disabled":
+        next_nodes[4]["states"]["enabled"] = False
+    if changed == "same":
+        next_nodes = {
+            1: node("menu_button", 2),
+            2: node("list", 8, 9, virtualized=True),
+            8: node("option", value="B"),
+            9: node("option", value="C"),
+        }
+
+    def read(**kwargs):
+        if not controls[1].click.called:
+            return tree({1: node("menu_button", expanded="collapsed")})
+        if not controls[2].scroll.called:
+            return before
+        if changed == "error":
+            raise ComputerUseError(
+                {"code": "disconnected", "target": "app", "effect": "none", "detail": "connection lost"}
+            )
+        return tree(next_nodes)
+
+    app.read.side_effect = read
+    controls[2].read.return_value = before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+    (failure,) = task.run(['select[1]"D"|click[11]'])
+    assert failure["effect"] == "partial"
+    prior = failure["action_receipt"]
+    assert prior["opening"]["target"] == 1 and prior["scrolls"][0]["target"] == 2
+    expected = {
+        "root": "stale_target",
+        "duplicate": "ambiguous_target",
+        "disabled": "input_unavailable",
+        "same": "element_not_found",
+        "error": "disconnected",
+    }
+    assert failure["code"] == expected[changed]
+    assert [k for k, v in controls.items() if v.click.called] == [1]
+    controls[2].scroll.assert_called_once()
+
+
+def test_select_reverses_once_at_an_unknown_order_boundary_using_the_list_providers_scroll_evidence(sdk):
+    task, app, controls = sdk
+    before = tree(_page("橘子", "苹果", virtualized=False))
+    root = {**node("list", 3, 4), "structure": {"scroll_y": {"scrollable": True}}}
+    # The provider only publishes its scroll capability in a detailed local read.
+    controls[2].read.return_value = tree({2: root, 3: node("option", value="橘子"), 4: node("option", value="苹果")})
+    after = tree(_page("草莓", "橘子"))
+    app.read.side_effect = lambda **kwargs: after if controls[2].scroll.call_count > 1 else before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+    result, _ = task.run(['select[1]"草莓"'])
+    assert result["target"] == 3
+    assert [s["direction"] for s in result["scrolls"]] == ["down", "up"]
+    controls[3].click.assert_called_once_with(observe=False)
+
+
+@pytest.mark.parametrize("same_root", [True, False])
+def test_list_cannot_be_replaced_by_a_different_list_in_the_detailed_read(sdk, same_root):
+    task, app, controls = sdk
+    app.read.return_value = tree(_page("A", "B"))
+    nodes = {7: node("list", 8), 8: node("option", value="C")}
+    if same_root:
+        nodes[2] = node("combo_box", 7)
+    controls[2].read.return_value = tree(nodes)
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+    (failure,) = task.run(['select[1]"C"'])
+    assert failure["code"] == "stale_target" and failure["effect"] == "none"
+    assert not any(v.scroll.called or v.click.called for v in controls.values())
+
+
+def test_select_backtracks_with_shorter_steps_after_skipping_the_requested_row(sdk):
+    task, app, controls = sdk
+    before = tree(_page("A1", "A2"))
+    controls[2].read.return_value = before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+
+    def read(**kwargs):
+        scroll = controls[2].scroll.call_args
+        if scroll is None:
+            return before
+        if scroll.args == ("up",) and scroll.kwargs["pages"] < 0.5:
+            return tree(_page("A4", "A5"))
+        return tree(_page("A7", "A8"))
+
+    app.read.side_effect = read
+    result, _ = task.run(['select[1]"A5"'])
+    assert [s["direction"] for s in result["scrolls"]] == ["down", "up"]
+    assert [k for k, v in controls.items() if v.click.called] == [4]
+    controls[4].click.assert_called_once_with(observe=False)
+
+
+def test_scrolling_input_budget_stops_a_never_ending_virtual_list_and_reports_partial_effects(sdk):
+    task, app, controls = sdk
+    controls[2].read.return_value = tree(_page("A01", "A02"))
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+
+    def read(**kwargs):
+        offset = controls[2].scroll.call_count
+        return tree(_page(f"A{offset + 1}", f"A{offset + 2}"))
+
+    app.read.side_effect = read
+    (failure,) = task.run(['select[1]"A1000"|click[11]'])
+    assert failure["effect"] == "partial" and failure["code"] == "element_not_found"
+    assert len(failure["action_receipt"]["scrolls"]) == controls[2].scroll.call_count == 8
+    assert not any(v.click.called for v in controls.values())
+
+
+def test_slow_refresh_stops_new_wheel_events_but_keeps_the_dispatched_scroll(sdk, clock):
+    task, app, controls = sdk
+    before = tree(_page("A1", "A2"))
+    controls[2].read.return_value = before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+
+    def read(**kwargs):
+        if controls[2].scroll.called:
+            clock.now += 3.1
+            return tree(_page("A3", "A4"))
+        return before
+
+    app.read.side_effect = read
+    (failure,) = task.run(['select[1]"A5"'])
+    assert failure["effect"] == "partial" and failure["action_receipt"]["scrolls"][0]["target"] == 2
+    controls[2].scroll.assert_called_once()
+    assert not any(v.click.called for v in controls.values())
+
+
+def test_paging_keeps_uncertain_option_click_and_does_not_replay_or_continue(sdk):
+    task, app, controls = sdk
+    before = tree(_page("A1", "A2"))
+    after = tree(_page("A3", "A4"))
+    controls[2].read.return_value = before
+    controls[2].scroll.return_value = SimpleNamespace(status="dispatched", target=2, detail="wheel")
+    app.read.side_effect = lambda **kwargs: after if controls[2].scroll.called else before
+    error = ComputerUseError({"code": "execution_unknown", "target": "control", "effect": "possible", "detail": "lost"})
+    error.action_receipt = {"target": 4, "status": "dispatched", "detail": "sent"}
+    controls[4].click.side_effect = error
+    (failure,) = task.run(['select[1]"A4"|click[11]'])
+    assert failure["effect"] == "partial" and failure["code"] == "execution_unknown"
+    prior = failure["action_receipt"]
+    assert prior["target"] == 4 and prior["scrolls"][0]["target"] == 2
+    controls[4].click.assert_called_once_with(observe=False)
+    controls[11].click.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "record",
     [
@@ -120,6 +319,7 @@ def test_missing_or_private_label_does_not_change_click_dispatch(sdk, record):
 def test_mismatch_reports_actual_options_without_clicking_or_following_the_chain(sdk):
     task, app, controls = sdk
     app.read.return_value = tree(opened())
+    controls[2].read.return_value = tree(opened())
     (failure,) = task.run(['select[1]"每天重复"|click[6]'])
     assert failure["code"] == "element_not_found" and failure["effect"] == "none"
     assert "不重复" in failure["detail"] and "每天" in failure["detail"]
@@ -129,6 +329,7 @@ def test_mismatch_reports_actual_options_without_clicking_or_following_the_chain
 def test_open_a_closed_menu_once_and_preserve_its_receipt_if_option_missing(sdk):
     task, app, controls = sdk
     app.read.side_effect = [tree({1: node("menu_button", expanded="collapsed")}), tree(opened())]
+    controls[2].read.return_value = tree(opened())
     (failure,) = task.run(['select[1]"每周"'])
     assert failure["effect"] == "partial" and failure["action_receipt"]["target"] == 1
     controls[1].click.assert_called_once_with(observe=False)

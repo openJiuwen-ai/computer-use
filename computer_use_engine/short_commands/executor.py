@@ -127,6 +127,9 @@ class CommandExecutor:
         self._current: Scope | None
         self._visible: Scope | None
         self._observation_scope: Scope | None
+        self._numbers: PublishedNumbers
+        self._windows: dict[int, Scope]
+        self._read_scopes: set[Scope]
         self._foreground: Scope | None
         self._desktop_image: bool
         self._desktop_anchor: object | None
@@ -140,6 +143,11 @@ class CommandExecutor:
 
     def reset(self):
         """Drop task-local objects and text without closing the caller's session."""
+        self._values = {}
+        self.clear_targets()
+
+    def clear_targets(self):
+        """Discard UI bindings while awaiting clarification within the same task."""
         self._current = self._initial
         self._visible = self._current
         self._observation_scope = self._current
@@ -151,7 +159,6 @@ class CommandExecutor:
         self._foreground = None
         self._desktop_image = False
         self._desktop_anchor = None
-        self._values = {}
         self._last_element = self._last_point = self._last_click = None
         self._notice_baseline = None
         self._input_pending = False
@@ -559,6 +566,67 @@ class CommandExecutor:
         with display_read_results(lambda _result: None):
             return self._read(scope, "tree", display=False)
 
+    @staticmethod
+    def _option_subtree(root, menu):
+        # Foreground window reads may omit clipped children. Element.read can
+        # expose the original row, letting the native click reveal that same row.
+        try:
+            with display_read_results(lambda _: None):
+                observation = root.read(timeout_ms=1500)
+        except ComputerUseError as error:
+            if error.effect != "none" or error.code not in {"unsupported_operation", "observation_incomplete"}:
+                raise
+            return None
+        return menu.subtree(root, observation)
+
+    @staticmethod
+    def _read_scrolled_options(menu, refresh, deadline):
+        for delay in (40, 80, 160):
+            _sleep(delay)
+            current = refresh()
+            menu.require_same_list(current)
+            if menu.labels != current.labels or time.monotonic() >= deadline:
+                break
+        return current
+
+    def _seek_option(self, scope, menu, label, refresh, scrolls):
+        """Try the exact list subtree before moving an explicitly paged viewport."""
+        if not menu.items or menu.contains(label):
+            return menu
+        root = menu.list_element(scope)
+        if root is None:
+            return menu
+        deadline = time.monotonic() + 3
+        subtree = self._option_subtree(root, menu)
+        if subtree and subtree.contains(label):
+            return subtree
+        scrollable = subtree.scrollable() if subtree else None
+        if scrollable is False or (scrollable is None and not menu.scrollable()):
+            return menu
+        direction = menu.direction(label)
+        step = direction or "down"
+        pages = 0.5
+        visited = set()
+        for _ in range(8):
+            before = menu.labels
+            if (step, before) in visited or time.monotonic() >= deadline:
+                break
+            visited.add((step, before))
+            result = self._receipt(root.scroll(step, pages=pages))
+            scrolls.append({**result, "direction": step, "pages": pages})
+            menu = self._read_scrolled_options(menu, refresh, deadline)
+            if menu.contains(label):
+                return menu
+            if menu.labels == before:
+                if direction or step == "up":
+                    break
+                step = "up"
+            elif direction and (preferred := menu.direction(label)) and preferred != step:
+                # A wheel event can move further than the height of a small popup.
+                step = preferred
+                pages /= 2
+        return menu
+
     def _select_option(self, binding, label, previous_click):
         opener, clicked_at = previous_click or (None, None)
 
@@ -567,6 +635,7 @@ class CommandExecutor:
 
         menu = options()
         opening = None
+        scrolls = []
         if menu.current == label:
             return {"status": "verified", "target": label, "detail": "Control already displays this value"}
         if menu.can_open:
@@ -585,19 +654,26 @@ class CommandExecutor:
                     break
                 _sleep(delay)
                 menu = options()
+            menu = self._seek_option(binding.scope, menu, label, options, scrolls)
             option, token = menu.resolve(binding.scope, label)
             if option is None:
                 result = {"status": "verified", "target": label, "detail": "Already selected"}
             else:
                 result = self._receipt(option.click(observe=False))
         except ComputerUseError as error:
-            if opening:
+            if scrolls:
+                prior = {**(error.action_receipt or scrolls[-1]), "scrolls": scrolls}
+                error.action_receipt = {**prior, "opening": opening} if opening else prior
+                error.effect = "partial"
+            elif opening:
                 if error.action_receipt is not None:
                     error.action_receipt = {**error.action_receipt, "opening": opening}
                 _after_action(error, opening)
             raise
         if result["status"] == "dispatched":
             self._wait_option_change(binding.scope, menu, token)
+        if scrolls:
+            result = {**result, "scrolls": scrolls}
         return {**result, "opening": opening} if opening else result
 
     def _wait_option_change(self, scope, menu, token):

@@ -2,7 +2,9 @@
 
 """Resolve a labelled option within the original control's current accessible list."""
 
+import re
 from dataclasses import replace
+from itertools import pairwise
 
 from computer_use.diagnostics import local_failure
 from computer_use.interaction.read.views.presentations import CONTENTS, OPENERS
@@ -28,6 +30,14 @@ def _related(node, kind="children"):
 def _labels(node):
     values = node.get("name"), node.get("description"), (node.get("control_value") or {}).get("value")
     return tuple(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
+
+
+def _order(value):
+    # A direction hint only. Labels still have to match the requested text exactly.
+    return tuple(
+        (len(part.lstrip("0")), part.lstrip("0")) if index % 2 else part
+        for index, part in enumerate(re.split(r"(\d+)", value.casefold()))
+    )
 
 
 def _bounds(node):
@@ -87,7 +97,7 @@ class OptionList:
             raise local_failure(
                 "Several lists are associated with this control. Select a list by ID.", "ambiguous_target"
             )
-        self._root = roots[0] if roots else None
+        self.root_token = roots[0] if roots else None
         self._control_labels = _labels(control)
         self.can_open = (
             not roots
@@ -147,6 +157,80 @@ class OptionList:
             elif role in CONTENTS | {"group", "scroll_area", "row", "cell", "list_item", "menu_item"}:
                 pending.extend(reversed(_related(node)))
 
+    @property
+    def labels(self):
+        return tuple(labels for _, _, labels in self.items)
+
+    def contains(self, label):
+        return any(label.strip() in labels for _, _, labels in self.items)
+
+    def require_same_list(self, other):
+        if self.root_token != other.root_token or self.target != other.target:
+            raise local_failure("The original option list changed while scrolling.", "stale_target")
+
+    def list_element(self, scope):
+        if self.root_token is None or self.root_token not in self.snapshot.aliases:
+            return None
+        return self._element(scope, self.root_token, "Option list")
+
+    def subtree(self, root, observation):
+        """The detailed read must describe this list itself, not a new opener or its siblings."""
+        snapshot = target_snapshot(observation, element_binding(root))
+        if snapshot is None:
+            raise local_failure("The detailed read no longer identifies the original list.", "stale_target")
+        node = snapshot.capture.node_view(self.root_token, ("role", "states")) or {}
+        if node.get("role") != self._node(self.root_token).get("role") or not _visible(node):
+            raise local_failure("The original option list is no longer present.", "stale_target")
+        return OptionList(observation, root, None)
+
+    def scrollable(self):
+        """Seek within a materialized slice, never scroll a short static menu's parent."""
+        if not self.items:
+            return False
+        root = self.snapshot.capture.node_view(self.root_token, ("states", "structure", "relations")) or {}
+        structure = root.get("structure") or {}
+        vertical = (structure.get("scroll_y") or {}).get("scrollable")
+        if vertical is False or _state(root, "enabled") is False:
+            return False
+        if vertical or _state(root, "virtualized") or structure.get("collection_mode") == "virtualized":
+            return True
+        children = (root.get("relations") or {}).get("children") or {}
+        count = structure.get("row_count") or children.get("total")
+        if count and count > len(_related(root)):
+            return True
+        return None
+
+    def direction(self, label):
+        """Prefer the nearer side of an ordered slice. Unknown order can be searched both ways."""
+        labels = [item[0] for item in self.labels]
+        if len(labels) < 2:
+            return None
+        # Different scripts have locale-specific collation. Numeric runs in
+        # an otherwise identical caption still give a useful direction.
+        if not label.isascii() and len({re.sub(r"\d+", "", s) for s in (*labels, label)}) > 1:
+            return None
+        values = [_order(s) for s in labels]
+        if all(a > b for a, b in pairwise(values)):
+            values.reverse()
+            lower, higher = "down", "up"
+        elif all(a < b for a, b in pairwise(values)):
+            lower, higher = "up", "down"
+        else:
+            return None
+        target = _order(label.strip())
+        if target < values[0]:
+            return lower
+        return higher if target > values[-1] else None
+
+    def _element(self, scope, token, description):
+        ref = self.snapshot.aliases.get(token)
+        if ref is None:
+            raise local_failure(f"{description} has no current control ID.", "observation_incomplete")
+        element = scope.app.element(int(ref), window=scope.window)
+        if not element.matches_binding(replace(self.target, node=token)):
+            raise local_failure(f"{description} changed before selection.", "stale_target")
+        return element
+
     def resolve(self, scope, label):
         matches = [(token, node) for token, node, labels in self.items if label.strip() in labels]
         if not matches:
@@ -160,21 +244,15 @@ class OptionList:
             return None, token
         if _state(node, "enabled") is False:
             raise local_failure(f"Option {label!r} is disabled.", "input_unavailable")
-        ref = self.snapshot.aliases.get(token)
-        if ref is None:
-            raise local_failure(f"Option {label!r} has no current control ID.", "observation_incomplete")
-        option = scope.app.element(int(ref), window=scope.window)
-        if not option.matches_binding(replace(self.target, node=token)):
-            raise local_failure(f"Option {label!r} changed before selection.", "stale_target")
-        return option, token
+        return self._element(scope, token, f"Option {label!r}"), token
 
     def unchanged(self, observation, token):
         """Stop polling on a new value, selection or dismissal. None of these promotes the receipt."""
         current = target_snapshot(observation, self.target)
-        if current is None or self._root not in current.aliases or token not in current.aliases:
+        if current is None or self.root_token not in current.aliases or token not in current.aliases:
             return False
         control = current.capture.node_view(self.target.node, _FIELDS) or {}
-        root = current.capture.node_view(self._root, ("states",)) or {}
+        root = current.capture.node_view(self.root_token, ("states",)) or {}
         option = current.capture.node_view(token, ("states",)) or {}
         return (
             _labels(control) == self._control_labels

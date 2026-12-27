@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from datetime import datetime
+from math import isfinite
 
 from computer_use.client.computer import App
 from computer_use.diagnostics import local_failure
@@ -43,24 +47,156 @@ def element_binding(element):
     return element.target._binding  # pylint: disable=protected-access
 
 
-def window_button_roles(observation):
-    """Recover window chrome subroles omitted by the compact renderer for published buttons."""
-    roles = {}
+@dataclass
+class ControlHints:
+    """Native facts omitted by the compact renderer, scoped to published control IDs."""
+
+    window_buttons: dict[int, str] = field(default_factory=dict)
+    stepper_buttons: dict[int, str] = field(default_factory=dict)
+    local_times: dict[int, str] = field(default_factory=dict)
+    selector_labels: dict[int, tuple[int, str]] = field(default_factory=dict)
+    same_row: dict[int, tuple[int, str]] = field(default_factory=dict)
+
+
+def _local_time(snapshot, token, text):
+    node = snapshot.capture.node_view(token, ("control_value", "states")) or {}
+    value = (node.get("control_value") or {}).get("value")
+    if (node.get("states") or {}).get("protected") or not isinstance(value, dict):
+        return None
+    # Preserve the source value and only translate an instant already shown in the tree.
+    stamp = value.get("datetime")
+    if not isinstance(stamp, str) or not stamp or stamp not in text:
+        return None
+    try:
+        instant = datetime.fromisoformat(stamp)
+        return instant.astimezone().isoformat(sep=" ") if instant.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _control_hint(hints, snapshot, token, ref, text, node):
+    role, detail = node.get("role"), node.get("role_detail")
+    if role == "button" and detail in ("close", "minimize", "zoom", "fullscreen"):
+        hints.window_buttons[ref] = detail
+        return
+    if role not in ("button", "unknown") or snapshot.capture.backend != "macos":
+        return
+    node = snapshot.capture.node_view(token, ("supplements",)) or {}
+    facts = {item["key"]: item["value"] for item in node.get("supplements") or ()}
+    arrows = {"AXIncrementArrow": "increment", "AXDecrementArrow": "decrement"}
+    if role == "button" and (direction := arrows.get(facts.get("provider.role_detail"))):
+        hints.stepper_buttons[ref] = direction
+    elif (
+        role == "unknown"
+        and facts.get("provider.role") == "AXDateTimeArea"
+        and (local := _local_time(snapshot, token, text))
+    ):
+        hints.local_times[ref] = local
+
+
+def _row_bounds(node):
+    bounds = (node.get("geometry") or {}).get("bounds") or {}
+    if not bounds.get("valid") or not bounds.get("space"):
+        return None
+    for key in ("x", "y", "width", "height"):
+        number = bounds.get(key)
+        if type(number) not in (float, int) or not isfinite(number):
+            return None
+    return bounds if bounds["width"] > 0 and bounds["height"] > 0 else None
+
+
+def _row_items(capture, tokens, relation, edges, captions=None):
+    fields = ("name", "geometry", "states", "relations")
+    if relation == "labels":
+        fields += ("control_value",)
+    items = {}
+    for token in tokens:
+        node = capture.node_view(token, fields) or {}
+        link = (node.get("relations") or {}).get(relation) or {}
+        targets = link.get("targets") or ()
+        for peer in targets:
+            edges[token].add(peer)
+            edges[peer].add(token)
+        # A single sampled title can be just one member of a longer relation.
+        if link.get("unavailable_positions") or (link.get("total") or 0) > len(targets):
+            continue
+        states = node.get("states") or {}
+        if (
+            states.get("offscreen")
+            or states.get("protected")
+            or any(states.get(k) is False for k in ("visible", "showing"))
+        ):
+            continue
+        if relation == "labelled_by" and node.get("name"):
+            continue
+        if captions is not None:
+            caption = short_label(node.get("name") or (node.get("control_value") or {}).get("value"))
+            if not caption:
+                continue
+            captions[token] = caption
+        items[token] = _row_bounds(node)
+    return items
+
+
+def _selector_hints(hints, capture, selectors, labels):
+    """Only pair published IDs in one window. A provider edge always outranks geometry."""
+    if not selectors or not labels or capture.scope_kind != "window":
+        return
+    edges = defaultdict(set)
+    buttons = _row_items(capture, selectors, "labelled_by", edges)
+    if not buttons:
+        return
+    captions = {}
+    titles = _row_items(capture, labels, "labels", edges, captions)
+
+    # Compare only labels whose vertical center lies inside this control.
+    linked = set(edges)
+    rows = sorted((b["y"] + b["height"] / 2, t) for t, b in titles.items() if b and t not in linked)
+    centers = [y for y, _ in rows]
+    for token, box in buttons.items():
+        if not box or token in linked:
+            continue
+        center = box["y"] + box["height"] / 2
+        start, end = bisect_left(centers, box["y"]), bisect_right(centers, box["y"] + box["height"])
+        for y, label in rows[start:end]:
+            left = titles[label]
+            gap = box["x"] - left["x"] - left["width"]
+            if box["space"] == left["space"] and abs(y - center) <= left["height"] / 2 and 0 <= gap <= box["height"]:
+                edges[token].add(label)
+                edges[label].add(token)
+    for token in buttons:
+        if len(edges[token]) != 1:
+            continue
+        label = next(iter(edges[token]))
+        if label in titles and len(edges[label]) == 1:
+            pairs = hints.selector_labels if token in linked else hints.same_row
+            pairs[selectors[token]] = labels[label], captions[label]
+
+
+def control_hints(observation, text):
+    """Use only the delivered capture. Reading additional properties from the app can move focus."""
+    hints = ControlHints()
     for part in _parts(observation):
         if not isinstance(part, DisplayTree):
             continue
         snapshot = getattr(part.prepared, "snapshot", None)
         if snapshot is None:
             continue
+        selectors, labels = {}, {}
         for ref in part.prepared.refs:
             token = snapshot.refs.get(str(ref))
             if token is None:
                 continue
             node = snapshot.capture.node_view(token, ("role", "role_detail")) or {}
-            detail = node.get("role_detail")
-            if node.get("role") == "button" and detail in ("close", "minimize", "zoom", "fullscreen"):
-                roles[int(ref)] = detail
-    return roles
+            role = node.get("role")
+            if role in {"popup_button", "menu_button", "combo_box"}:
+                selectors[token] = int(ref)
+            elif role == "static_text":
+                labels[token] = int(ref)
+            elif role in {"button", "unknown"}:
+                _control_hint(hints, snapshot, token, int(ref), text, node)
+        _selector_hints(hints, snapshot.capture, selectors, labels)
+    return hints
 
 
 def target_snapshot(observation, target, *, published=False):

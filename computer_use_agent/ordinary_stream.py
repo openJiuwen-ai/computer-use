@@ -171,6 +171,8 @@ class Decision:
         self.reviewed = reviewed
         self.repeat_review = None
         self.scroll_skipped = False
+        self.first_command = None
+        self.failure_deferred = False
         self.syntax_error = False
         self._invalid_tail = False
         self._attempted_end = None
@@ -178,6 +180,7 @@ class Decision:
         self.worker = agent.worker
         self.queue = asyncio.Queue(maxsize=8)
         self.receipts = []
+        self.saved_text = {}
         self.actions = []
         self.field = None
         self.blocks = []
@@ -235,6 +238,8 @@ class Decision:
         """Keep the raw model output in the trace, only accepted command text in context."""
         if self.syntax_only:
             return ""
+        if self.failure_deferred:
+            return "".join(self.output).lstrip()[: self._attempted_end or 0].rstrip()
         stopped_early = self.error or self.repeat_review or self.scroll_skipped
         if stopped_early and self._attempted_end is not None:
             return "".join(self.output).lstrip()[: self._attempted_end].rstrip()
@@ -443,6 +448,9 @@ class Decision:
         if not receipt["ok"]:
             self.error = self.error or receipt["error"]
             return False
+        if "saved" in receipt and step.op in {"memo", "read"}:
+            # A later read can overwrite a memo. Never expose an undisplayed read as a note.
+            self.saved_text[receipt["saved"]] = step.value if step.op == "memo" else None
         if not automatic and receipt.get("status") == "dispatched":
             if step.target and step.target.kind == "number":
                 step = replace(step, target=Target("ref", step.target.value))
@@ -470,6 +478,11 @@ class Decision:
             if initial_view and command.op != "memo" and self.progress:
                 # Task-local saves leave the starting screen and the need for review intact.
                 initial_view = False
+                self.first_command = command
+                if self.progress.failures.repeats(command, self.agent.view):
+                    self.failure_deferred = True
+                    await self._step(Command("observe", end="observe"), automatic=True)
+                    return
                 repeat = self.progress.take_repeat(command, self.agent.view, self.reviewed)
                 if repeat or self.progress.scroll.repeats(command):
                     if await self._current():

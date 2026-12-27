@@ -145,6 +145,16 @@ def test_collecting_facts_can_keep_a_short_memo_across_pages_without_publishing_
     assert "$5" in hints and "原始资料" not in hints
 
 
+def test_transfer_examples_do_not_offer_to_overwrite_a_task_variable():
+    from computer_use_agent.ordinary_prompt import command_hints
+
+    data = [{"op": op, "ok": True, "saved": n} for n, op in enumerate(("memo", "read"), 1)]
+    hints = command_hints("把资料复制到新窗口", data)
+    assert ">$1" not in hints and ">$2" not in hints
+    assert "覆盖" in hints and "fill@w" in hints and "$1" in hints and "$2" in hints
+    assert "read[6]>$1" in command_hints("把资料复制到新窗口", [])
+
+
 def test_host_reference_requires_one_unambiguous_payload_and_preserves_whitespace():
     from computer_use_agent.ordinary_prompt import quoted_input
 
@@ -274,3 +284,22 @@ def test_short_closed_or_unrelated_lists_do_not_offer_dropdown_navigation():
         "\t3 list\n" + rows,
     ):
         assert not command_hints("选择", [], view_text=view)
+
+
+def test_segmented_date_feedback_guides_one_step_then_uses_only_the_observed_interval():
+    from computer_use_agent.ordinary_prompt import command_hints
+
+    tree = "52 unknown (reports focus) Value: 2028-02-11T16:00:00+00:00\n  53 incrementor Value: 0.5"
+    hint = command_hints("填写表单", [], view_text=tree)
+    assert "key{Up}" in hint and "key{Down}" in hint and "回读" in hint and "时区" in hint
+    assert "2028" not in hint
+    assert "步进" not in command_hints("填写表单", [], view_text=tree.splitlines()[0])
+
+
+def test_temporary_editor_prompts_to_verify_after_commit_instead_of_relying_on_draft():
+    from computer_use_agent.ordinary_prompt import command_hints
+
+    text = "10 popover (reports focus)\n11 unknown Value: 2029-10-01T12:00:00+00:00\n 12 incrementor"
+    hint = command_hints("编辑", [], view_text=text)
+    assert "Escape" in hint and "保存" in hint and "最新" in hint and "跨日" in hint
+    assert "Escape" not in command_hints("编辑", [], view_text=text.replace("popover", "container"))

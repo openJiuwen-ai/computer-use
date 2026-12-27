@@ -151,6 +151,7 @@ import ApplicationServices
         let window = AXAccess.element(element, kAXWindowAttribute) ?? surface?.element
         let id = window.flatMap(BackgroundEvents.nativeWindowID) ?? surface?.native?.mapping.id
         return .init(application: app, window: id, windowElement: window, element: element, ancestors: retained.ancestors,
+                     interactionSurface: retained.observedInteractionSurface,
                      onInput: directory.noteForegroundInput, point: { try Self.elementCenter(element) })
     }
 
