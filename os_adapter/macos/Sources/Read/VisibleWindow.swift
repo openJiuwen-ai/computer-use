@@ -155,6 +155,44 @@ enum VisibleWindow {
             return .init(fields: keys, raw: raw)
         }
 
+        // Some editors expose their display through AXStringForRange and an
+        // empty AXValue. Probe just these visible editors, never the whole tree.
+        @MainActor func editorText(
+            role: String, frame: CGRect?, packet: AXAttributeReader.Packet, until deadline: TimeInterval,
+            api: AXTextContentReader.API = .init(),
+            hidden: (AXUIElement) -> AXRead<CFTypeRef> = { AXAccess.read($0, kAXHiddenAttribute) }
+        ) throws -> [[String: Any]] {
+            guard [kAXIncrementorRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
+                let frame, !frame.isEmpty, scope.intersects(frame) else { return [] }
+            let raw = packet.raw as [AnyObject]
+            var values = [String: Any](), failures = [String: Any]()
+            for key in [kAXValueAttribute, kAXSubroleAttribute] {
+                guard let index = packet.fields.firstIndex(of: key) else { return [] }
+                let fact = AXFactEncoding.scalar(raw[index])
+                values[key] = fact.value
+                failures[key] = fact.failure
+            }
+            var checked = false
+            defer { if checked { AXMessaging.configure(element) } }
+            func canRead() throws -> Bool {
+                try RequestDiagnostics.checkCancellation()
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                return remaining >= 0.001 && AXMessaging.configure(
+                    element, timeout: Float(min(0.045, remaining))) == .success
+            }
+            return try AXTextContentReader.read(element, values: values, failures: failures, api: api) {
+                guard !checked else { return try canRead() }
+                guard try canRead() else { return false }
+                checked = true
+                switch hidden(element) {
+                case .unsupported, .unavailable(.noValue): break
+                case .value(let value) where AXAccess.enabledValue(value) == false: break
+                default: return false
+                }
+                return try canRead()
+            }
+        }
+
         func children(role: String, slots: [AnyObject], offset: Int) -> [AXUIElement]? {
             guard let all = childArray(slots[offset]) else { return nil }
             guard all.isEmpty || ["AXRow", "AXTable", "AXOutline"].contains(role) else { return all }
@@ -305,6 +343,7 @@ extension NativeFactCollector {
                     var requested = [String]()
                     var missing = [String: [String: Any]]()
                     let secure = values[subrole] as? String == "AXSecureTextField"
+                    let text = try slot.editorText(role: role, frame: frame, packet: packet, until: deadline)
                     for (i, name) in fields.enumerated() {
                         if secure && (name == "AXValue" || name == "AXValueDescription") { continue }
                         let value = values[i]
@@ -316,7 +355,10 @@ extension NativeFactCollector {
                             var error = AXError.success
                             let raw = unsafeDowncast(value, to: AXValue.self)
                             guard AXValueGetValue(raw, .axError, &error) else { return nil }
-                            if error != .attributeUnsupported && error != .noValue && error != .notImplemented {
+                            // The document consumer requires explicit proof of an
+                            // absent scalar and non-secure subrole for range text.
+                            let evidence = !text.isEmpty && (name == kAXSubroleAttribute || name == kAXValueAttribute)
+                            if evidence || (error != .attributeUnsupported && error != .noValue && error != .notImplemented) {
                                 missing[name] = AXFactEncoding.scalar(value).failure
                                 requested.append(name)
                                 reads[name] = .batch(i)
@@ -350,6 +392,7 @@ extension NativeFactCollector {
                     }
                     nodes.append(.init(
                         id: id, requested: requested, values: [:], statuses: missing, actions: actions,
+                        extra: text.map { .raw($0) },
                         read: .batch(fields: packet.fields, status: 0, queried: true), nativeReads: reads, nativeValues: captured))
                     let inherited = slot.scope.childScope(role: role, frame: frame)
                     var web = slot.web

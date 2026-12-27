@@ -5,6 +5,28 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeGlobalClickExposureTests: XCTestCase {
+    func testMenuButtonClickPrefersDisclosureOverEditableCenter() throws {
+        let frame = CGRect(x: 500, y: 200, width: 96, height: 32)
+        let at = try XCTUnwrap(NativeGlobalClickTarget.menuButtonPoint(
+            in: frame, role: "AXMenuButton", actions: ["AXShowMenu", "AXPress"]))
+        XCTAssertEqual(at.x, 583, accuracy: 0.5)
+        XCTAssertEqual(at.y, frame.midY)
+        let narrow = CGRect(x: -300, y: 0, width: 18, height: 32)
+        XCTAssertEqual(NativeGlobalClickTarget.menuButtonPoint(
+            in: narrow, role: "AXMenuButton", actions: ["AXShowMenu"]), CGPoint(x: -291, y: 16))
+    }
+
+    func testMenuPointRequiresBothMenuButtonRoleAndShowMenu() {
+        let frame = CGRect(x: 500, y: 200, width: 96, height: 32)
+        for role in ["AXButton", "AXPopUpButton", "AXTextField", "AXComboBox"] {
+            XCTAssertNil(NativeGlobalClickTarget.menuButtonPoint(in: frame, role: role, actions: ["AXShowMenu"]))
+        }
+        XCTAssertNil(NativeGlobalClickTarget.menuButtonPoint(in: frame, role: nil, actions: nil))
+        XCTAssertNil(NativeGlobalClickTarget.menuButtonPoint(in: frame, role: "AXMenuButton", actions: ["AXPress"]))
+        XCTAssertNil(NativeGlobalClickTarget.menuButtonPoint(in: frame, role: "AXMenuButton", actions: nil))
+        XCTAssertNil(NativeGlobalClickTarget.menuButtonPoint(in: .zero, role: "AXMenuButton", actions: ["AXShowMenu"]))
+    }
+
     func testShowWindowNeedsAnExplicitGlobalRequest() throws {
         let input: [String: Any] = ["kind": "showWindow", "globalInput": true, "parameters": ["window": [:]]]
         XCTAssertEqual(try NativeIntent(input, mode: "write").kind, "showWindow")

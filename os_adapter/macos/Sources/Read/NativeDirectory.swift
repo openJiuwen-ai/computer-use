@@ -190,6 +190,10 @@ import ApplicationServices
     }
     func applicationRoot(_ id: String) -> ApplicationRoot? { applicationRoots[id] }
 
+    func noteForegroundInput(pid: pid_t) {
+        state.appObserver.noteForegroundInput(pid: pid)
+    }
+
     private func changeStatus(_ owner: NSRunningApplication, application: String,
                               arm: Bool = true) throws -> NativeAppObserver.Status {
         guard windowServices.trusted() else { return .init(stamp: nil, notifications: []) }
@@ -1213,6 +1217,10 @@ import ApplicationServices
         value["provider"] = provider
         value["focusedWindow"] = focusedWindow as Any? ?? NSNull()
         if let appChange { value["appChange"] = appChange.wire }
+        if profile == .foreground, let appChange {
+            let notices = state.appObserver.windowNotices(owner: app, through: appChange)
+            if !notices.isEmpty { value["appNotices"] = notices }
+        }
         if let response, rootDiscoveryComplete, reasons.isEmpty {
             value["responseRevision"] = responseEvidence.record(response)
         }

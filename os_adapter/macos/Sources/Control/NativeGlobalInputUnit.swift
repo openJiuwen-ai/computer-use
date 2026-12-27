@@ -15,15 +15,6 @@ import CoreGraphics
             try operation.check(write: true)
             try Input.requireDesktopInput()
         }
-        let recordDispatch: @MainActor () -> Void = {
-            operation.recordInputDispatch()
-            receipt.dispatch = "unknown"
-            onEffect()
-        }
-        let dispatched: @MainActor () throws -> Void = {
-            try check()
-            recordDispatch()
-        }
         let posted: @MainActor () -> Void = { receipt.recordAccepted() }
         func cleanupUnknown() { receipt.recordCleanupUnknown() }
         let kind = operation.request.kind
@@ -46,6 +37,16 @@ import CoreGraphics
         }
         try check()
         let window = try locator.map(resolve)
+        let recordDispatch: @MainActor () -> Void = {
+            operation.recordInputDispatch()
+            receipt.dispatch = "unknown"
+            window?.noteInput()
+            onEffect()
+        }
+        let dispatched: @MainActor () throws -> Void = {
+            try check()
+            recordDispatch()
+        }
         guard let input = NativeGlobalInputKind(rawValue: operation.request.kind) else {
             throw DriverError("unsupported global input intent", code: .invalidRequest)
         }
@@ -100,7 +101,8 @@ import CoreGraphics
                 } else {
                     _ = try NativePointerIntent(unit: "pointer_sequence", kind: kind, parameters: parameters,
                                                 foreground: false, element: true)
-                    let start = try await window.prepare(at: window.point(), receipt: receipt, check: check)
+                    let start = try await window.prepare(
+                        at: window.point(), receipt: receipt, check: check, click: kind == "click")
                     parameters["x"] = start.x
                     parameters["y"] = start.y
                     if kind == "scroll", parameters["pages"] == nil { parameters["pages"] = 1 }
@@ -199,6 +201,33 @@ import CoreGraphics
             device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
         event.post(tap: .cghidEventTap)
         effect?.returned()
+    }
+
+    /// Only the final click is requested input. The wheel is relative to the
+    /// list's viewport, not the display, and can move the cursor before posting.
+    static func scrollToReveal(
+        _ sample: NativeForegroundListViewport, direction: String, pages: Double,
+        receipt: NativeExecutionReceipt, validate: () throws -> Void
+    ) async throws {
+        let at = sample.anchor
+        let wheel = try NativePointerIntent(unit: "pointer_sequence", kind: "scroll",
+            parameters: ["x": at.x, "y": at.y, "direction": direction, "pages": pages],
+            foreground: false, screen: true)
+        let events = try NativePointerEvents(request: wheel, from: at, to: nil,
+            viewport: sample.viewport.size, source: Input.source())
+        try await NativeInputActivity.$stage.withValue(.preparation) {
+            try await events.deliver(
+                check: { _, _ in try validate() },
+                post: { event, _ in
+                    if event.type == .scrollWheel {
+                        receipt.recordNonRepeatablePreparation("scroll list to reveal original item")
+                    } else {
+                        receipt.recordPreparation("position system pointer over original list")
+                    }
+                    postPointer(event, at: at, request: wheel)
+                }, canRelease: { true }, skipped: receipt.recordCleanupUnknown,
+                onDispatch: { try Input.requireDesktopInput() }, onPosted: {})
+        }
     }
 
     /// Use the same physical click sequence as a requested click. Only the later
