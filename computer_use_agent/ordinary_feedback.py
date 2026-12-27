@@ -5,7 +5,7 @@
 import json
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from computer_use.interaction.read.acquisition.view_facts import captured_node
@@ -397,6 +397,13 @@ def _menu_hint(rows, ref):
     )
 
 
+def control_input(command):
+    """Compare alternate spellings of a control input without changing the SDK's address space."""
+    if command.target and command.target.kind == "number":
+        return replace(command, target=Target("ref", command.target.value))
+    return command
+
+
 class FailedInput:
     """Defer an identical failed first input only on the same published control view."""
 
@@ -412,9 +419,8 @@ class FailedInput:
             return None
         if target.kind not in {"number", "ref", "point"}:
             return None
-        kind = "ref" if target.kind == "number" else target.kind
         # A separator or end of response does not change the input itself.
-        return Command(command.op, Target(kind, target.value), command.value, command.scope, repeat=command.repeat)
+        return control_input(Command(command.op, target, command.value, command.scope, repeat=command.repeat))
 
     @staticmethod
     def _screen(key, view):

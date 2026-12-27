@@ -95,7 +95,7 @@ App notice 和 observed_notices 是操作后捕获的临时提示。若应用拒
 控件用 open 6、click 6、read 9 或 fill 5 "新内容"。方括号只写一个控件，如 open[6] 或 click["名称"]。截图坐标用圆括号 (x,y)。
 字符串用 JSON 双引号。插入 type[5]"文字" 粘贴 paste"文字" 按键 key{Enter} 或 key{Right}
 开关 [x] 表示开启，[ ] 表示关闭。状态已符合要求时不要再次点击。勾选 check[4]，取消勾选 uncheck[7]。
-选项名称确定时优先 select[3]"完整选项文本"，或 select[3]。等待 wait["名称"] 滚动 scroll[2] down 2
+选项名称确定时优先 select[3]"完整选项文本"，或 select[3]。等待 wait["名称"] 滚动 scroll 2 down 2
 连续点击用 | 分隔，多步示例
 click[3]|click[8]|click[12]|click[16]
 fill[2]"甲"|fill[7]"乙"

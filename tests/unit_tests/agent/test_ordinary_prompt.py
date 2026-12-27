@@ -232,7 +232,7 @@ def test_number_guide_and_whole_task_ending_are_in_the_model_prefix():
 
     for panel in (True, False):
         prompt = fixed_prompt(_SPEECH, panel)
-        for sample in ("open 5", "click 6", "read 9", 'fill 5 "新内容"', "@5", "@w3", "[6]"):
+        for sample in ("open 5", "click 6", "read 9", 'fill 5 "新内容"', "scroll 2 down 2", "@5", "@w3", "[6]"):
             assert sample in prompt
         assert "整个任务" in prompt and "中间步骤" in prompt
         assert "自动反馈" in prompt and "key{Right}" in prompt

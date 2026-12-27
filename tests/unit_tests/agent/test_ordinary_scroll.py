@@ -51,7 +51,7 @@ def _run(commands, positions, task="导出报表并关闭提醒", *, actions_per
         if step.op == "memo":
             return {"status": "saved", "saved": device.execute.call_count}
         target = "Window 2"
-        if step.target and step.target.kind == "ref":
+        if step.target and (step.target.kind == "ref" or (step.op == "scroll" and step.target.kind == "number")):
             target += f" / Element {step.target.value}"
         return {"status": "dispatched", "target": target}
 
@@ -163,6 +163,16 @@ def test_known_transition_stays_known_across_window_bar_and_point_changes():
     actions = [_DOWN, _UP, "scroll[10] down 5", _UP, "scroll[20] down 3", _UP, "scroll[10] down 5"]
     _, sent, skipped, _ = _run(actions, [*_POSITIONS, 596])
     assert len(sent) == 6 and len(skipped) == 1
+
+
+def test_bare_and_bracketed_scroll_share_viewport_history_and_repeat_checks():
+    bare, bracketed = "scroll 20 down 2", "scroll[20] down 2"
+    requests, sent, skipped, _ = _run([bracketed, bare, bracketed, bare + "|click 9", "scroll 20 down 1"], [0] * 5)
+    assert [event["round"] for event in skipped] == [4]
+    assert sent == ["scroll"] * 4
+    assert "连续滚动" in _feedback(requests[2])["scroll_history"]
+    assert [m.content for m in requests[2] if m.role == "assistant"] == [bare]
+    assert "click 9" not in str(requests[-1])
 
 
 def test_reversing_into_an_unchanged_edge_cannot_restart_the_same_loop():

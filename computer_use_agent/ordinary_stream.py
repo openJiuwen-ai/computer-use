@@ -9,7 +9,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext
-from dataclasses import replace
 from uuid import uuid4
 
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
@@ -17,11 +16,11 @@ from computer_use.diagnostics import local_failure
 from computer_use.interaction.read.views.notices import notice_batch, notice_image
 from computer_use.session.events import listen_to_input_checks
 from computer_use.session.results import display_read_results
-from computer_use.short_commands import Command, CommandSession, Parser, Target, steps
+from computer_use.short_commands import Command, CommandSession, Parser, steps
 
 from .connection import interruption, turn_updates
 from .ordinary_display import observation_text, read_text
-from .ordinary_feedback import edit_field
+from .ordinary_feedback import control_input, edit_field
 
 
 def _display(blocks, value):
@@ -452,9 +451,7 @@ class Decision:
             # A later read can overwrite a memo. Never expose an undisplayed read as a note.
             self.saved_text[receipt["saved"]] = step.value if step.op == "memo" else None
         if not automatic and receipt.get("status") == "dispatched":
-            if step.target and step.target.kind == "number":
-                step = replace(step, target=Target("ref", step.target.value))
-            self.actions.append(step)
+            self.actions.append(control_input(step))
         return self.failed_index is None
 
     async def _consume(self):
@@ -484,7 +481,7 @@ class Decision:
                     await self._step(Command("observe", end="observe"), automatic=True)
                     return
                 repeat = self.progress.take_repeat(command, self.agent.view, self.reviewed)
-                if repeat or self.progress.scroll.repeats(command):
+                if repeat or self.progress.scroll.repeats(control_input(command)):
                     if await self._current():
                         self.repeat_review = repeat
                         self.scroll_skipped = not repeat

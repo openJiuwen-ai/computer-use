@@ -24,6 +24,7 @@ def test_app_labels_use_published_ids_and_preserve_names_and_window_summaries():
     other = FrozenRecord({"id": 0, "display_name": "备忘录"}, display="app=0 '备忘录'")
     header, first, second = _blocks([app, other])[0]["text"].splitlines()
     assert "应用列表" in header and "open" in header and "read" in header
+    assert "裸编号仅用于" in header
     assert first == f"@5 {row}"
     assert second == "@0 '备忘录'"
     assert str(app) == f"app=5 {row}"
@@ -35,6 +36,7 @@ def test_window_catalogue_preserves_owner_title_foreground_state_and_partial_rea
     catalogue = FrozenRecord({"windows": (window,), "stop_reasons": ("部分窗口不可用",)})
     header, item, warning = _blocks(catalogue)[0]["text"].splitlines()
     assert "窗口列表" in header and "open" in header and "read" in header
+    assert "裸编号仅用于" in header
     assert item.startswith("@w4 ") and "@5" in item and item.endswith(row)
     assert warning == "部分窗口不可用"
     assert str(window) == f"app=5 window=4 {row}"

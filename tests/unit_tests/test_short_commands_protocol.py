@@ -63,12 +63,14 @@ def test_open_names_and_explicit_scopes():
 
 
 def test_bare_numbers_preserve_the_observation_binding_across_deltas():
-    source = 'open 0|click 12*2|read 5>$1|fill 6 $1|fill 7 "名|字?!"'
+    source = 'open 0|click 12*2|read 5>$1|fill 6 $1|scroll 17 down 2|scroll 35 left 0.5*2|fill 7 "名|字?!"'
     expected = [
         Command("open", Target("number", 0)),
         Command("click", Target("number", 12), repeat=2),
         Command("read", Target("number", 5), save=1),
         Command("fill", Target("number", 6), DataRef(1)),
+        Command("scroll", Target("number", 17), ("down", 2.0)),
+        Command("scroll", Target("number", 35), ("left", 0.5), repeat=2),
         Command("fill", Target("number", 7), "名|字?!", end="observe"),
     ]
     assert parse(*source) == expected
@@ -98,6 +100,19 @@ def test_bare_number_commits_only_when_the_delimiter_arrives():
     assert list(parser.feed("40|open@")) == [Command("click", Target("number", 340))]
     assert not list(parser.feed("5"))
     assert list(parser.finish()) == [Command("open", Target("app", 5), end="observe")]
+
+
+def test_bare_scroll_waits_for_the_full_distance_and_preserves_other_targets():
+    parser = Parser()
+    for chunk in ("scroll 0", " right ", "0.", "25"):
+        assert not list(parser.feed(chunk))
+    assert list(parser.feed("|scroll 17 down|scroll[0] up|scroll(8,9) left|scroll down")) == [
+        Command("scroll", Target("number", 0), ("right", 0.25)),
+        Command("scroll", Target("number", 17), ("down", 1.0)),
+        Command("scroll", Target("ref", 0), ("up", 1.0)),
+        Command("scroll", Target("point", (8, 9)), ("left", 1.0)),
+    ]
+    assert list(parser.finish()) == [Command("scroll", value=("down", 1.0), end="observe")]
 
 
 @pytest.mark.parametrize("op", ["click", "double", "right", "check", "uncheck", "select"])
@@ -317,6 +332,14 @@ def test_wait_and_escaped_control_name():
         "close 5",
         "key{Tab}*0",
         "scroll down 0",
+        "scroll 17",
+        "scroll 17 2",
+        "scroll 17down 2",
+        "scroll 17,35 down 2",
+        "scroll 17 up 0",
+        "scroll 17 up 2 click 9",
+        "scroll 17\nup 2|click 9",
+        "scroll 17 up\n2",
         "drag(1,2)",
         "open<>",
         "key{}",
@@ -368,6 +391,7 @@ def test_bad_stream_cannot_leak_buffered_text_on_later_deltas():
         "Next I will open the file.\r\n  open 5  \r\n",
         '在这里填写。\nfill[8]"A|B?!~"',
         "现在向下滚动。\nscroll[179] down 3",
+        "现在向下滚动。\nscroll 179 down 3",
         "查看最新的结果。\nread",
         "我先查看页面。\n接着再判断。\n\nclick(519,420)",
     ],
@@ -399,6 +423,10 @@ def test_explanation_and_one_action_wait_for_clean_eof_regardless_of_chunks(sour
         "click[2]\nclick[3]",
         "read\nclick[3]",
         "scroll down 3\nclick[3]",
+        "先按 scroll 17 down 2 操作。\nclick 3",
+        "scroll 17 down\nclick 3",
+        "说明。\nscroll 17 down 2|click 3",
+        "click 3\nscroll 17 down 2",
         "先看看。\nscroll up\nclick[3]",
         "不需要执行。\nclick[3]",
         "先运行 click[2]。\nclick[3]",

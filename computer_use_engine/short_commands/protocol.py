@@ -51,7 +51,7 @@ _AMBIGUOUS_INTRO = re.compile(
     r'[`|~@\[\]{}()<>$;=\\?？]|^["\']|^\s*(?:ASK|WAIT|BLOCKED|UNVERIFIED)\b'
     r"|\b(?:done|example|not|never|instead|avoid|cancel|skip|don[’\']t)\b"
     r"|示例|举例|例如|比如|不(?:要|应|能|可|会|需|执行|点击)|禁止|请勿|取消执行|无需执行|仅供|忽略以下"
-    r"|(?<![a-z])(?:click|open|read|fill|wait)\s*[0-9]",
+    r"|(?<![a-z])(?:click|open|read|fill|scroll|wait)\s*[0-9]",
     re.IGNORECASE,
 )
 
@@ -99,7 +99,9 @@ def _prefix(source: str, end: str) -> tuple[Command, str]:
     if not verb:
         raise ValueError("Expected a desktop action")
     op = verb[0]
-    if op in {"open", "click", "read", "fill"} and (number := _NUMBER.match(source, verb.end())):
+    if op in {"open", "click", "read", "fill", "scroll"} and (number := _NUMBER.match(source, verb.end())):
+        if op == "scroll" and (not source.startswith((" ", "\t"), number.end()) or len(source.splitlines()) != 1):
+            raise ValueError("Use scroll <control ID> <direction> [pages] on one line.")
         # Only the executor knows which catalogue or control tree the caller last saw.
         return Command(op, Target("number", int(number[1])), end=end), _remainder(number)
     rest = _remainder(verb)

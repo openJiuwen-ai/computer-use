@@ -11,7 +11,8 @@ from computer_use.session.results import read_value_text
 from computer_use.short_commands.bindings import control_hints, desktop_app_row
 
 CONTROL_HEADER = "控件树（裸编号指控件，也可写 [编号]）\n"
-_APPLICATIONS = "应用列表（open 编号 或 read 编号 指向应用，也可写 @编号，click 和 fill 仅用于控件）"
+_CATALOGUE_IDS = "裸编号仅用于 open 编号 或 read 编号"
+_APPLICATIONS = f"应用列表（{_CATALOGUE_IDS}，也可写 @编号）"
 _WINDOW_BUTTONS = {"close": "关闭", "minimize": "最小化", "zoom": "缩放", "fullscreen": "全屏"}
 _STEPPER_BUTTONS = {"increment": "递增", "decrement": "递减"}
 _STATIC_LABEL = re.compile(
@@ -92,7 +93,7 @@ def read_text(value):
     windows = getattr(value, "windows", None)
     catalogue = isinstance(windows, (tuple, list)) and windows and hasattr(value, "stop_reasons")
     if catalogue and all(hasattr(window, "app_id") and hasattr(window, "window_ref") for window in windows):
-        lines = ["窗口列表（open 编号 或 read 编号 指向窗口，click 和 fill 仅用于控件）"]
+        lines = [f"窗口列表（{_CATALOGUE_IDS}，也可写 @w编号）"]
         for window in windows:
             row = str(window).removeprefix(f"app={window.app_id} window={window.window_ref} ")
             lines.append(f"@w{window.window_ref} (应用 @{window.app_id}) {row}")

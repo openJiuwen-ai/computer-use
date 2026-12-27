@@ -581,6 +581,27 @@ def _control_view(*numbers):
     return LazyObservation(DisplayDocument((tree,)))
 
 
+def test_bare_scroll_resolves_published_controls_only_and_stops_at_catalogues(sdk):
+    runner, computer, app, control = sdk
+    task = CommandSession(runner)
+    app.read.return_value = _control_view(0, 17)
+    rows = list(task.run(["read|scroll 1", "7 left 0.5*2|scroll 1 down 2|click[0]"]))
+    assert [row["op"] for row in rows if row["ok"]] == ["read", "scroll", "scroll"]
+    assert rows[-1]["code"] == "stale_target"
+    app.element.assert_called_with(17, window=3)
+    assert control.scroll.call_args_list == [call("left", pages=0.5)] * 2
+    computer.list_apps.return_value = [SimpleNamespace(id=17, display_name="编辑器")]
+    computer.list_windows.return_value = SimpleNamespace(windows=[SimpleNamespace(app_id=17, window_ref=17)])
+    for catalogue in ("apps", "windows"):
+        assert _one_receipt(task, catalogue)["ok"]
+        error = _one_receipt(task, "scroll 17 down 2|click[0]")
+        assert error["op"] == "scroll" and error["target"] == "catalogue" and error["effect"] == "none"
+    assert control.scroll.call_count == 2
+    control.click.assert_not_called()
+    app.scroll.assert_not_called()
+    computer.scroll.assert_not_called()
+
+
 def test_bare_app_id_is_not_an_ordinal_or_a_hidden_foreground_control(sdk):
     _, computer, app, field = sdk
     computer.list_apps.return_value = [SimpleNamespace(id=i, display_name="日历") for i in (13, 5)]
