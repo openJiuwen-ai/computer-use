@@ -83,6 +83,13 @@ function fitWindow() {
   if (lastSize !== size) bridge.resize(width, height);
   lastSize = size;
 }
+function renderControls() {
+  // Replacing a pressed button between pointer down and up loses its click.
+  const controls = element("editor").hidden ? undefined : inputControls();
+  update(element("micControl"), controls?.mic ?? "");
+  update(element("stopControl"), controls?.stop ?? "");
+  update(element("sendControl"), controls?.send ?? "");
+}
 function render() {
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
@@ -102,7 +109,7 @@ function render() {
   element("editor").className = dev ? "compose" : "field";
   editor.placeholder = inputHint();
   element("controls").className = dev ? "row controls" : "";
-  update(element("controls"), element("editor").hidden ? "" : inputControls());
+  renderControls();
   update(element("foot"), dev && !ui.folded ? developerFooter() : "");
   update(element("debug"), dev && !ui.folded && ui.debug ? debugView() : "");
   update(element("menu"), popup());
@@ -326,7 +333,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 editor.addEventListener("input", () => {
-  update(element("controls"), inputControls());
+  renderControls();
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;

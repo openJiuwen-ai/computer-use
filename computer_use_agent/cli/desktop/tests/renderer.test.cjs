@@ -16,7 +16,8 @@ function panel(dev = true, voice = false, windows = false) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
+      "inputControls: () => Object.values(inputControls()).join(''), " +
       "deferText, editor, voiceState, heading, environment, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,

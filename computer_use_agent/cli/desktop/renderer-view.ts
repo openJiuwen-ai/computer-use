@@ -114,13 +114,13 @@ function submitButton(phrase = false) {
   );
 }
 function inputControls() {
-  if (dev)
-    return (
-      micButton() +
-      (running() ? stopButton() : "") +
-      (voiceState.speaking ? submitButton(true) : running() && isRealtime() ? "" : submitButton())
-    );
-  return micButton() + (running() ? stopButton() : submitButton());
+  const speaking = dev && voiceState.speaking;
+  const showSend = speaking || !running() || (dev && !isRealtime());
+  return {
+    mic: micButton(),
+    stop: running() ? stopButton() : "",
+    send: showSend ? submitButton(speaking) : "",
+  };
 }
 function inputHint() {
   if (!dev) return running() || voiceState.active || voiceState.preparing || voiceState.downloading ? "" : "输入任务…";
