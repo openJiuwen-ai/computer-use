@@ -155,9 +155,6 @@ svg.i {
   overflow-wrap: anywhere;
   line-height: 1.3;
 }
-.protocol {
-  white-space: nowrap;
-}
 .env {
   gap: 7px;
 }
@@ -1022,6 +1019,7 @@ main {
   -webkit-app-region: drag;
   app-region: drag;
 }
+/* These two labels also receive double-clicks. The preload handles their drags. */
 .head .title,
 .strip .status,
 button,

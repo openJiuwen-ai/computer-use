@@ -185,7 +185,7 @@ function environment() {
     "查看本机权限",
     missing.length ? "warn" : "",
   );
-  return `<div class="row env">${trigger}${divider}<span class="protocol">${modeName(settings.current)}</span>${gap}${permissions}</div>`;
+  return `<div class="row env">${trigger}${gap}${permissions}</div>`;
 }
 
 function issueView() {
@@ -295,7 +295,7 @@ function popup() {
   const option = (action: string, label: string, hint = "", selected = false) =>
     button(
       action,
-      `${escapeText(label)}${gap}<small>${hint}</small>${selected ? symbolPath("check", 14) : ""}`,
+      `${escapeText(label)}${gap}${hint ? `<small>${hint}</small>` : ""}${selected ? symbolPath("check", 14) : ""}`,
       label,
       selected ? "option on" : "option",
     );
@@ -314,13 +314,21 @@ function popup() {
         ${item("new", "new", "新会话", restriction || mod + "N", !!restriction)}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
         ${extra}${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
     }
-    case "model":
-      title = settings.catalog ? "选择模型" : "切换模式";
+    case "model": {
+      title = "选择模型";
+      const names = settings.models.map(modelName);
+      const counts = new Map<string, number>();
+      for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
       body = settings.models
-        .map((m, j) => option("model-" + j, modelName(m), modeName(m), settings.current.id === m.id))
+        .map((m, j) => {
+          const name = names[j];
+          const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
+          return option("model-" + j, label, "", settings.current.id === m.id);
+        })
         .join("");
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
+    }
     case "perms":
       title = "本机权限";
       for (const [key, name] of permissionItems()) {

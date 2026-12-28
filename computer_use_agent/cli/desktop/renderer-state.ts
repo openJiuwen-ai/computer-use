@@ -67,7 +67,6 @@ const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
-const modeName = (model: ModelChoice) => (model.mode === "realtime" ? "实时模式" : "普通模式");
 
 function configure(event: PanelEvent) {
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
@@ -75,8 +74,8 @@ function configure(event: PanelEvent) {
   settings.models = settings.catalog
     ? (event.models as ModelChoice[])
     : [
-        { id: "normal", mode: "normal", model: asText(event.model), label: asText(event.model) || "普通模式" },
-        { id: "realtime", mode: "realtime", label: asText(event.profile) || "实时模式" },
+        { id: "normal", mode: "normal", model: asText(event.model), label: asText(event.model) || "对话模型" },
+        { id: "realtime", mode: "realtime", label: asText(event.profile) || "语音对话模型" },
       ];
   settings.current = settings.models.find((m) => m.id === (event.modelId ?? mode)) ?? { id: mode, mode };
   settings.globalInput = event.globalInput;

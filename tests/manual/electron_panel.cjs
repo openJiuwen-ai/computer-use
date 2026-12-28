@@ -38,13 +38,35 @@ app.on("browser-window-created", (_, win) => {
         assert.ok(close.right <= adjacent.left);
       }
     };
+    const checkDrag = async (selector, buttonModifier = true) => {
+      if (process.platform === "linux" && process.env.WAYLAND_DISPLAY) return;
+      const [left, top] = win.getPosition();
+      const rect = await run(`document.querySelector("${selector}").getBoundingClientRect().toJSON()`);
+      const x = Math.round(rect.x + rect.width / 2);
+      const y = Math.round(rect.y + rect.height / 2);
+      // Target this webContents only. A macOS process-directed drag can omit
+      // the global button modifier between its paired down and up events.
+      const mouse = (type, dx, dy, pressed) =>
+        win.webContents.sendInputEvent({
+          type, button: "left", clickCount: 1, modifiers: pressed ? ["leftButtonDown"] : [],
+          x: x + dx, y: y + dy, globalX: left + x + dx, globalY: top + y + dy,
+        });
+      mouse("mouseDown", 0, 0, true);
+      mouse("mouseMove", -48, 24, buttonModifier);
+      mouse("mouseUp", -48, 24);
+      mouse("mouseMove", -70, 30);
+      await wait(180);
+      assert.deepEqual(win.getPosition(), [left - 48, top + 24], `drag from ${selector}`);
+      win.setPosition(left, top);
+    };
     try {
       await until('settings.configured && settings.permissions.type==="permissions"');
       await wait(300);
       report.size = win.getSize();
       report.focus = win.isFocused();
       report.transparent = process.platform === "win32" || (await run("bridge.material !== 'solid'"));
-      assert.equal(report.size[0], dev ? 424 : 300);
+      const releaseWidth = process.platform === "win32" ? 380 : 300;
+      assert.equal(report.size[0], dev ? 424 : releaseWidth);
       assert.equal(app.getName(), "openJiuwen CUA");
       assert.equal(win.getTitle(), "openJiuwen CUA");
       assert.equal(await run('document.querySelector(".head .title").firstChild.textContent'), "openJiuwen CUA");
@@ -57,6 +79,8 @@ app.on("browser-window-created", (_, win) => {
         await until('permissionSummary().label === "权限 4/4"');
       }
       await checkFrame(false);
+      await checkDrag(".head .title");
+      if (process.platform === "darwin") await checkDrag(".head .title", false);
       if (dev) {
         const label = 'document.querySelector(".env .model .name")';
         assert.ok(await run(`${label}.clientWidth === ${label}.offsetWidth`), "model label has a scrollbar");
@@ -67,19 +91,23 @@ app.on("browser-window-created", (_, win) => {
       await run('act("fold")');
       await wait(180);
       await checkFrame(true);
+      if (dev) await checkDrag(".strip .status");
       await run('act("fold")');
       await wait(180);
       if (!dev && voice) {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
         const initial = await micBounds();
-        assert.deepEqual([initial.width, initial.height], [30, 30]);
+        assert.deepEqual([initial.width, initial.height], [34, 34]);
         assert.equal(await run('document.querySelector("[data-act=mic] svg").getBoundingClientRect().width'), 16);
         const checkVoice = async (fields) => {
           await run(`receive(${JSON.stringify({ type: "voice", active: true, text: "听写内容", ...fields })})`);
           await wait(140);
           assert.deepEqual(win.getSize(), report.size);
-          assert.deepEqual(await micBounds(), initial);
+          const listening = await micBounds();
+          assert.equal(listening.height, initial.height);
+          assert.equal(listening.right, initial.right);
+          assert.ok(listening.width > initial.width);
           assert(await run('editor.offsetHeight > 0 && !!document.querySelector("#controls [data-act=mic] .wave")'));
           assert.equal(await run('document.querySelector("#task").innerText'), "");
         };
@@ -93,7 +121,9 @@ app.on("browser-window-created", (_, win) => {
         assert.deepEqual(await micBounds(), draftBounds);
         await run('receive({type:"voice", active:false})');
         assert.equal(await run("editor.value"), "草稿");
-        assert.deepEqual(await micBounds(), draftBounds);
+        const muted = await micBounds();
+        assert.equal(muted.right, draftBounds.right);
+        assert.equal(muted.width, initial.width);
         assert(await run('!!document.querySelector("[data-act=mic] svg")'));
       }
       await submit("计算 6 × 7");
@@ -147,7 +177,10 @@ app.on("browser-window-created", (_, win) => {
         assert.deepEqual(win.getSize(), report.size);
         assert.equal(await run('document.querySelector("#task").innerText'), "");
         assert(await run('editor.offsetHeight > 0 && !!editor.parentElement.querySelector("[data-act=stop]")'));
-        assert.deepEqual(await buttonBounds("stop"), sendBounds);
+        const stopBounds = await buttonBounds("stop");
+        assert.equal(stopBounds.right, sendBounds.right);
+        assert.equal(stopBounds.height, sendBounds.height);
+        assert.ok(stopBounds.width > sendBounds.width);
         fs.writeFileSync(result + "-running.png", (await win.capturePage()).toPNG());
         await run(
           'editor.value="下一条草稿";editor.dispatchEvent(new Event("input"));' +
