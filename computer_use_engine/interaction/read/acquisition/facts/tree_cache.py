@@ -33,7 +33,9 @@ _TTL_S = 30.0
 # A window subscription can omit provider notifications. Bound that risk
 # independently of the directory generation and reserve time for a real walk.
 _WINDOW_TTL_S = 1.0
-_MIN_PROBE_BUDGET_MS = 100
+_WALK_RESERVE_MS = 100
+_MAX_PROBE_MS = 100
+_MIN_PROBE_MS = 20
 _write_epoch = object()
 _lock = RLock()
 _MAX_ENTRIES = 8
@@ -178,23 +180,34 @@ class CacheKey(NamedTuple):
     max_depth: object
     scope_kind: object
     options: str
-    window_epoch: object = None
+    write_epoch: object = None
     application: object = None
 
 
 def window_epoch():
-    """Invalidate window probes across independent observer and writer sessions."""
+    """Invalidate retained reads across independent observer and writer sessions."""
     return _write_epoch
 
 
 def _requires_probe(key) -> bool:
-    return isinstance(key, CacheKey) and key.window_epoch is not None
+    return isinstance(key, CacheKey) and key.token is None
+
+
+def _obsolete(key):
+    return isinstance(key, CacheKey) and key.write_epoch is not None and key.write_epoch is not _write_epoch
+
+
+def probe_timeout(expiry, remaining_ms):
+    """Bound IPC separately from the 1 ms native event wait. Reserve a real walk."""
+    ttl_ms = int((expiry - time.monotonic()) * 1000)
+    allowance = min(_MAX_PROBE_MS, ttl_ms - 1, remaining_ms - _WALK_RESERVE_MS)
+    return allowance if allowance >= _MIN_PROBE_MS else 0
 
 
 def _candidate(key):
     with _lock:
         now = time.monotonic()
-        for entry in [name for name, (expiry, _) in _entries.items() if expiry <= now]:
+        for entry in [name for name, (expiry, _) in _entries.items() if expiry <= now or _obsolete(name)]:
             _entries.pop(entry, None)
         return _entries.get(key)
 
@@ -253,7 +266,7 @@ def previous_window(target, stamp):
         for key, entry in reversed(_entries.items()):
             if not isinstance(key, CacheKey) or key.scope_kind != "window":
                 continue
-            if key.application != stamp["application"]:
+            if _obsolete(key) or key.application != stamp["application"]:
                 continue
             if key.incarnation != stamp["incarnation"] or entry[1].profile.scope.target != target:
                 continue
@@ -296,9 +309,10 @@ async def lookup_verified(key: CacheKey, plan, port, timeout_ms: int) -> Collect
     if entry is not None:
         token = _window_token(key, entry[1])
         read = plan.scope.request.read
-        if token and timeout_ms >= _MIN_PROBE_BUDGET_MS:
+        allowance = probe_timeout(entry[0], timeout_ms)
+        if token and allowance:
             try:
-                result = await port.wait_for_change(read.token, plan.scope.target, token, 1, timeout_ms)
+                result = await port.wait_for_change(read.token, plan.scope.target, token, 1, allowance)
             except ComputerUseError as error:
                 if not recoverable_probe_error(error):
                     raise
@@ -308,11 +322,11 @@ async def lookup_verified(key: CacheKey, plan, port, timeout_ms: int) -> Collect
 
                 reply = await window_reply(port, plan, entry, result)
                 if reply is not None:
-                    updated = promote(key, entry, key, reply, key.window_epoch)
+                    updated = promote(key, entry, key, reply, key.write_epoch)
                     if updated is not None:
                         return replace(updated, profile=plan)
             with _lock:
-                valid = unchanged(result) and key.window_epoch is _write_epoch and _candidate(key) is entry
+                valid = unchanged(result) and key.write_epoch is _write_epoch and _candidate(key) is entry
             if valid:
                 return _hit(entry, plan)
         invalidate(key, entry)
@@ -326,7 +340,9 @@ def store(key: CacheKey | tuple, facts: CollectedFacts) -> None:
     token = _window_token(key, facts) if window else key[1]
     lifetime = min(_WINDOW_TTL_S, _TTL_S) if window or incremental() else _TTL_S
     with _lock:
-        if window and (key.window_epoch is not _write_epoch or not token):
+        if _obsolete(key):
+            return
+        if window and (key.write_epoch is None or not token):
             return
         while len(_entries) >= _MAX_ENTRIES and key not in _entries:
             oldest = min(_entries, key=lambda entry: _entries[entry][0])
@@ -376,7 +392,7 @@ def window_evidence():
 
 def current_window(evidence):
     key = evidence["cache_key"]
-    if not enabled() or key.window_epoch is not window_epoch():
+    if not enabled() or key.write_epoch is not window_epoch():
         return False
     entry = _candidate(key)
     return entry is not None and entry[0] == evidence["expiry"] and _window_token(key, entry[1]) == evidence["token"]

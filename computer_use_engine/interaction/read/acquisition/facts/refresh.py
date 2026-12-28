@@ -18,9 +18,11 @@ def _value_source(change):
     events = set(change.get("events") or ())
     if not source or change.get("reason") != "event" or not events:
         return None
-    if not events <= {"text", "property", "AXValueChanged"}:
+    if len(events) != 1 or not events <= {"text", "property", "AXValueChanged"}:
         return None
-    if "property" in events and source != change.get("valueSourceNode"):
+    if change.get("valueSourceNode", source) != source or change.get("focusSourceNode"):
+        return None
+    if "property" in events and not change.get("valueSourceNode"):
         return None
     return source
 
@@ -55,13 +57,18 @@ async def window_reply(port, plan, entry, change):
 
     node = _value_source(change)
     token = change.get("nextToken")
-    if not node or not token or node == plan.scope.target.node or budget() < _RESERVE_MS:
+    if not node or not token or node == plan.scope.target.node:
+        return None
+    if budget() < _RESERVE_MS:
         return None
     try:
         reply = await _merge(port, read, entry, node, token, budget)
         if reply is None or budget() < _RESERVE_MS:
             return None
-        verdict = await port.wait_for_change(read.token, plan.scope.target, token, 1, budget())
+        allowance = tree_cache.probe_timeout(entry[0], budget())
+        if not allowance:
+            return None
+        verdict = await port.wait_for_change(read.token, plan.scope.target, token, 1, allowance)
     except ComputerUseError as error:
         if not tree_cache.recoverable_probe_error(error):
             raise

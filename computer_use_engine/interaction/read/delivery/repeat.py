@@ -37,7 +37,7 @@ _MAX_KEYS = 8
 # byte for byte.
 _CAPTURE_INTERVAL = re.compile(r"historical capture \(\d+\.\d+–\d+\.\d+ native ns\)")
 # expiry, digest, rendered text, and the app generation this text was collected at.
-_LAST: dict[tuple, tuple[float, str, str, dict | None]] = {}
+_LAST: dict[tuple, tuple[float, str, str, dict | None, object]] = {}
 # How many reads in a row were answered without collecting; a real read clears it.
 _REPLAYS: dict[tuple, int] = {}
 _MAX_REPLAYS = 3
@@ -131,7 +131,7 @@ def note(controller, instance, view: str, observation, *, full: bool = False, ge
     if retained is not None and retained[1] == current:
         _collapsed += 1
         # Refresh the proof after a real read without extending the text lifetime.
-        _LAST[key] = (*retained[:3], generation)
+        _LAST[key] = (*retained[:3], generation, tree_cache.window_epoch())
         _REPLAYS[key] = 0
         diagnostic({"kind": "observation_delivery_gate", "result": "unchanged", "view": view})
         _SUMMARY.set(observation, unchanged_summary(text))
@@ -177,7 +177,7 @@ def _remember(key: tuple, now: float, current: str, text: str, generation: dict 
         oldest = min(_LAST, key=lambda entry: _LAST[entry][0])
         _LAST.pop(oldest, None)
         _REPLAYS.pop(oldest, None)
-    _LAST[key] = (now + _TTL_S, current, text, generation)
+    _LAST[key] = (now + _TTL_S, current, text, generation, tree_cache.window_epoch())
     _REPLAYS[key] = 0
 
 
@@ -245,12 +245,12 @@ async def replay(controller, instance, view: str, *, full: bool, menu_path=None,
     entry = _LAST.get(key)
     if entry is None or entry[0] <= time.monotonic() or not isinstance(entry[3], dict):
         return None
-    if _REPLAYS.get(key, 0) >= _MAX_REPLAYS:
+    if entry[4] is not tree_cache.window_epoch() or _REPLAYS.get(key, 0) >= _MAX_REPLAYS:
         return None
     verdict = await _verify(controller, entry[3], directory)
     if verdict is None or _LAST.get(key) is not entry or entry[0] <= time.monotonic():
         return None
-    if verdict.changed or verdict.reason != "timeout":
+    if entry[4] is not tree_cache.window_epoch() or verdict.changed or verdict.reason != "timeout":
         diagnostic({
             "kind": "observation_replay", "result": "collect", "reason": verdict.reason,
             "events": verdict.events, "elapsedMs": verdict.elapsed_ms,

@@ -67,7 +67,7 @@ def test_same_window_validates_subscription_without_recollecting(port):
     assert isinstance(second, CollectedFacts) and second.reply is first.reply
     assert second.profile is not first.profile
     port.nodes.assert_awaited_once()
-    port.wait_for_change.assert_awaited_once_with("lease", ROOT, "subscription:1", 1, 5000)
+    port.wait_for_change.assert_awaited_once_with("lease", ROOT, "subscription:1", 1, 100)
 
 
 @pytest.mark.parametrize(
@@ -339,3 +339,32 @@ def test_discard_only_invalidates_the_requested_surface(port):
     assert collect(port, plan(other)).reply is sibling.reply
     assert collect(port).reply is not first.reply
     assert port.nodes.await_count == 3
+
+
+def test_missing_write_epoch_disables_reuse(port, monkeypatch):
+    monkeypatch.setattr(tree_cache, "window_epoch", lambda: None)
+    collect(port)
+    collect(port)
+    assert port.nodes.await_count == 2
+    assert tree_cache.stats()["entries"] == 0
+
+
+def test_write_from_another_connection_invalidates_application(port):
+    token = tree_cache.publish({"session": "session", "token": "inc:1", "incarnation": "inc"})
+    try:
+        first = collect(port)
+        assert collect(port).reply is first.reply
+        tree_cache.forget_target(replace(ROOT, session="writer", instance="other"))
+        assert collect(port).reply is not first.reply
+    finally:
+        tree_cache.release(token)
+
+
+def test_probe_skipped_near_expiry(port, monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(tree_cache, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    collect(port)
+    clock[0] += 0.9999
+    collect(port)
+    port.wait_for_change.assert_not_awaited()
+    assert port.nodes.await_count == 2

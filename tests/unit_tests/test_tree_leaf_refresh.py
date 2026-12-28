@@ -86,7 +86,19 @@ def test_preserves_base_and_refreshes_lookup_and_rendering(native_read, platform
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
 @pytest.mark.parametrize(
-    "case", ["value", "property", "ambiguous", "structure", "racing", "unbound", "different_token", "invalidated"]
+    "case",
+    [
+        "value",
+        "property",
+        "ambiguous",
+        "structure",
+        "racing",
+        "unbound",
+        "different_token",
+        "invalidated",
+        "mixed",
+        "focus",
+    ],
 )
 def test_window_refresh_requires_stable_single_source(native_read, platform, case):
     base = graph(native_read, platform, "before", 1)
@@ -96,6 +108,11 @@ def test_window_refresh_requires_stable_single_source(native_read, platform, cas
     if case in {"property", "ambiguous"}:
         event["events"] = ["property"]
         event["valueSourceNode"] = "editor" if case == "property" else "other"
+    if case == "mixed":
+        event["events"] = ["text", "property"]
+        event["valueSourceNode"] = "editor"
+    if case == "focus":
+        event["focusSourceNode"] = "another"
     if case == "structure":
         event["events"] = ["structure"]
     if case == "unbound":
@@ -157,3 +174,12 @@ def test_app_refresh_uses_matching_directory_generation(native_read, racing):
         assert port.nodes.await_args_list[1].args[1].node == "editor"
     finally:
         tree_cache.release(token)
+
+
+def test_overlap_and_missing_retained_evidence_are_rejected(native_read, monkeypatch):
+    base = graph(native_read, "windows", "before", 2).capture
+    overlapping = graph(native_read, "windows", "after", 2, local=True).capture
+    assert base.refresh_leaf(overlapping, "editor", ["Value.Value"]) is None
+    monkeypatch.setenv("COMPUTER_USE_TREE_INCREMENTAL", "0")
+    ordinary = graph(native_read, "windows", "after", 3, local=True).capture
+    assert base.refresh_leaf(ordinary, "editor", ["Value.Value"]) is None

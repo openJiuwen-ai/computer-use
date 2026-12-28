@@ -55,6 +55,12 @@ fn value_change(row: &Value, local: &Value, field: &str) -> Option<Value> {
     (updated == *local).then_some(updated)
 }
 
+fn compatible_window(base: &Value, local: &Value) -> bool {
+    base.get("focusedElement").is_none()
+        && local.get("focusedElement").is_none()
+        && base.get("mobileSnapshot") == local.get("mobileSnapshot")
+}
+
 impl Query {
     pub(crate) fn refresh_leaf(
         &self,
@@ -71,13 +77,18 @@ impl Query {
         }
         if !complete(base)
             || !complete(local)
-            || local.get("focusedElement").is_some()
+            || !compatible_window(base, local)
             || self.provider_ordinals.is_some()
             || source.provider_ordinals.is_some()
             || self.has_semantic_urls
             || source.has_semantic_urls
             || leaf_edges(base, node)? != leaf_edges(local, node)?
         {
+            return None;
+        }
+        // Only a single-source event and a subsequent quiet probe can
+        // authorize retaining the rest of the window. Reject extra sources.
+        if local.get("relations")?.as_seq()?.len() != leaf_edges(local, node)?.len() {
             return None;
         }
         let [root] = local.get("roots")?.as_seq()? else {
@@ -124,10 +135,70 @@ impl Query {
         let [next, finish] = source.interval.as_seq()? else {
             return None;
         };
-        if next.as_i64()? < end.as_i64()? {
+        if next.as_i64()? < end.as_i64()? || finish.as_i64()? < next.as_i64()? {
             return None;
         }
         query.interval = Value::Seq(vec![start.clone(), finish.clone()]);
         Some(query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{map, text};
+    use super::*;
+
+    fn row(value: Value) -> Value {
+        map([
+            ("values", map([("field", value)])),
+            ("node", text("editor")),
+        ])
+    }
+
+    #[test]
+    fn only_one_scalar_can_change() {
+        let before = row(text("a"));
+        let after = row(text("b"));
+        assert!(value_change(&before, &after, "field").is_some());
+        assert!(value_change(&before, &before, "field").is_none());
+        assert!(value_change(&before, &row(Value::Seq(vec![])), "field").is_none());
+        let mut moved = after;
+        *moved.get_mut("node").unwrap() = text("other");
+        assert!(value_change(&before, &moved, "field").is_none());
+    }
+
+    fn graph(state: &'static str, targets: Vec<Value>) -> Value {
+        let edge = map([
+            ("source", text("editor")),
+            ("state", text(state)),
+            ("targets", Value::Seq(targets)),
+        ]);
+        map([
+            ("relations", Value::Seq(vec![edge])),
+            ("unread", Value::Seq(vec![])),
+            ("stopReasons", Value::Seq(vec![])),
+        ])
+    }
+
+    #[test]
+    fn incomplete_or_non_leaf_relations_block_refresh() {
+        for state in ["absent", "unsupported", "complete"] {
+            assert!(complete(&graph(state, vec![])));
+        }
+        assert!(!complete(&graph("partial", vec![])));
+        assert!(leaf_edges(&graph("complete", vec![text("child")]), "editor").is_none());
+        assert!(leaf_edges(&graph("complete", vec![]), "editor").is_some());
+    }
+
+    #[test]
+    fn reject_unverified_window_metadata() {
+        let base = graph("complete", vec![]);
+        let mut local = base.clone();
+        assert!(compatible_window(&base, &local));
+        local = map([("focusedElement", text("editor"))]);
+        assert!(!compatible_window(&local, &base));
+        assert!(!compatible_window(&base, &local));
+        let mobile = map([("mobileSnapshot", text("rotated"))]);
+        assert!(!compatible_window(&base, &mobile));
     }
 }
