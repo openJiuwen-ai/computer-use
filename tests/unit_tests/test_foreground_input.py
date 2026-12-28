@@ -3,17 +3,28 @@
 """Foreground mode must keep the original address all the way to the physical driver."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from computer_use import Computer, ComputerUseError
+from compat_application_fixtures import directory, setup, surface
+from computer_use import Computer, ComputerUseError, Element
 from computer_use.client.targets import Target
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
-from computer_use.native.contracts import Binding, Dispatch, GlobalTarget, Intent, OpenedOperation, StepResult
+from computer_use.native.contracts import (
+    Binding,
+    Dispatch,
+    GlobalTarget,
+    InputEffect,
+    Intent,
+    Knowledge,
+    NativeImpact,
+    OpenedOperation,
+    StepResult,
+)
 from computer_use.native.transport import encode_target
 from computer_use.pipeline import Control
 from computer_use.protocol.execution import decode_begin
@@ -140,3 +151,63 @@ def test_agent_mode_reaches_mcp():
     assert "Only Computer requests global" not in input_description("foreground")
     assert "Only Computer requests global" in input_description("default")
     assert AgentConfig(input_mode="foreground").mcp_config().args[-2:] == ("--input-mode", "foreground")
+
+
+@pytest.mark.parametrize("available,method,pressed", [
+    (True, "activate", True),
+    (True, "activate", False),
+    (True, "click", False),
+    (False, "activate", False),
+])
+def test_activation_is_an_opt_in_on_the_original_element(available, method, pressed):
+    controller, app = setup(surface("a"))
+    controller.input_mode = "foreground"
+    controller.transport.retain_session = lambda _: nullcontext()
+    controller.transport.capabilities = ["nativeGlobalWindowClickV1"]
+    if available:
+        controller.transport.capabilities.append("nativeForegroundElementActivationV1")
+    controller.reader.directory._query = AsyncMock(return_value=directory(surface("a")))
+    controller.interfaces.read = AsyncMock(side_effect=AssertionError("unexpected observation"))
+    port = controller.port
+    port.connect = AsyncMock(return_value="session")
+    mechanism = (
+        ("element", "accessibility", "AXPress") if pressed else ("mouse", "globalHID", "CGEvent.post.cghidEventTap")
+    )
+    effect = InputEffect("input", *mechanism, "invoked")
+    impact = NativeImpact("complete", (effect,), Knowledge.NO, "notUsed")
+    port.execute_global = AsyncMock(return_value=StepResult(SCOPE, Dispatch.DISPATCHED, "sent", impact=impact))
+
+    @asynccontextmanager
+    async def operation(target, remaining, *, intent):
+        assert target == SCOPE and intent.global_input
+        decode_begin({"mode": "write", "target": encode_target(target), "intent": port._intent_payload(intent, target)})
+        yield OpenedOperation("operation", target)
+
+    port.calls.operation = operation
+    target = Binding("session", "owner:a", "a", "surface:a", node="node:a")
+    element = Element(controller, app, {"binding": target}, _internal=True)
+    result = getattr(element, method)(observe=False)
+    port.execute_global.assert_awaited_once()
+    intent = port.execute_global.await_args.args[2]
+    assert intent.kind == "click"
+    expected = {"button": "left", "count": 1, "windowPoint": {"target": encode_target(target), "point": None}}
+    if available and method == "activate":
+        expected["preferPress"] = True
+    assert intent.parameters == expected
+    assert result.status == "dispatched" and result.observation_status == "not_requested"
+    controller.interfaces.read.assert_not_awaited()
+    actual, = result.impact.attempts[0].actual.effects
+    assert (actual.device, actual.transport, actual.mechanism) == mechanism
+    assert actual.stage == "input" and actual.state == "invoked"
+
+
+def test_activation_does_not_repeat_an_uncertain_axpress(monkeypatch):
+    with Computer(input_mode="foreground") as computer:
+        port = setup_port(monkeypatch, computer, "macos")
+        port.execute_global.return_value = StepResult(
+            SCOPE, Dispatch.UNKNOWN, "foreground action returned AX error", error_code="input_unavailable"
+        )
+        with pytest.raises(ComputerUseError) as error:
+            write(computer, ELEMENT, "click", {"button": "left", "count": 1, "preferPress": True})
+        assert error.value.effect == "possible"
+        port.execute_global.assert_awaited_once()

@@ -5,6 +5,58 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeGlobalClickExposureTests: XCTestCase {
+    @MainActor
+    func testActivationQueriesOnceBeforeChoosingAPointerOrAPress() async throws {
+        let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: ["button": "left"],
+                                            foreground: false, element: true)
+        for names in [nil, [], ["AXShowMenu"], ["AXPress", "AXPress"]] as [[String]?] {
+            var reads = 0, presses = 0
+            let pressed = try await NativeGlobalClickTarget.pressIfOffered(click, actions: {
+                reads += 1
+                return names
+            }) { presses += 1 }
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(pressed, names?.contains("AXPress") == true)
+            XCTAssertEqual(presses, pressed ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testUncertainActivationDoesNotReturnToPointerRoute() async throws {
+        struct Uncertain: Error {}
+        let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: [String: Any](),
+                                            foreground: false, element: true)
+        var reads = 0, presses = 0
+        do {
+            _ = try await NativeGlobalClickTarget.pressIfOffered(click, actions: {
+                reads += 1
+                return ["AXPress"]
+            }) {
+                presses += 1
+                throw Uncertain()
+            }
+            XCTFail("a failed press must propagate the error")
+        } catch is Uncertain {}
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(presses, 1)
+    }
+
+    @MainActor
+    func testActivationExcludesExplicitPointerGestures() async throws {
+        let options: [[String: Any]] = [["button": "right"], ["count": 2], ["x": 20, "y": 10]]
+        for option in options {
+            let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: option,
+                                                foreground: false, element: option["x"] == nil)
+            do {
+                _ = try await NativeGlobalClickTarget.pressIfOffered(click, actions: {
+                    XCTFail("an explicit pointer gesture cannot query actions")
+                    return nil
+                }) { XCTFail("an explicit pointer gesture cannot activate") }
+                XCTFail("expected invalid activation")
+            } catch is DriverError {}
+        }
+    }
+
     func testShowWindowNeedsAnExplicitGlobalRequest() throws {
         let input: [String: Any] = ["kind": "showWindow", "globalInput": true, "parameters": ["window": [:]]]
         XCTAssertEqual(try NativeIntent(input, mode: "write").kind, "showWindow")

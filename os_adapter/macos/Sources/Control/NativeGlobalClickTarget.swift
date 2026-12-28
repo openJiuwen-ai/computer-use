@@ -229,10 +229,41 @@ import ApplicationServices
         try checkReceiver(requireFocus: intent != nil)
     }
 
+    private static func offeredActions(_ element: AXUIElement) -> [String]? {
+        var raw: CFArray?
+        guard AXUIElementCopyActionNames(element, &raw) == .success else { return nil }
+        return raw as? [String]
+    }
+
+    // Only the pre-dispatch capability query may choose the ordinary pointer route.
+    // An error during preparation or AXPress is final, even if its effect is unknown.
+    static func pressIfOffered(
+        _ click: NativePointerIntent, actions: () -> [String]?, press: () async throws -> Void
+    ) async throws -> Bool {
+        guard click.kind == .click, click.start == nil, click.button == "left", click.count == 1 else {
+            throw DriverError("activation requires one primary element click", code: .invalidRequest)
+        }
+        guard actions()?.contains(kAXPressAction) == true else { return false }
+        try await press()
+        return true
+    }
+
+    func pressIfOffered(_ click: NativePointerIntent, receipt: NativeExecutionReceipt,
+                        check: @escaping @MainActor () throws -> Void, onCall: () -> Void) async throws -> Bool {
+        guard let element else { throw DriverError("activation requires an original element", code: .invalidRequest) }
+        return try await Self.pressIfOffered(click, actions: { Self.offeredActions(element) }) {
+            try await prepareReceiver(receipt: receipt, check: check, intent: nil)
+            try check()
+            let status = AXMessaging.performAction(element, kAXPressAction as CFString, window: window, onCall: onCall)
+            guard status == .success else {
+                throw DriverError("foreground AXPress returned AX error \(status.rawValue)", code: .inputUnavailable)
+            }
+        }
+    }
+
     func perform(_ request: NativeObjectIntent, dispatch: () throws -> Void) throws {
         guard let element else { throw DriverError("action requires a control", code: .invalidRequest) }
-        var raw: CFArray?
-        guard AXUIElementCopyActionNames(element, &raw) == .success, let actions = raw as? [String] else {
+        guard let actions = Self.offeredActions(element) else {
             throw DriverError("could not read the control's actions", code: .inputUnavailable)
         }
         var name = request.value ?? kAXShowMenuAction

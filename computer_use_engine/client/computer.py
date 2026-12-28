@@ -1292,9 +1292,28 @@ class Element:
     @synchronous
     def click(self, options=None, *, observe=True):
         """Click this element. Set observe=False only when verifying the outcome separately."""
+        return self._click(parameters.click(options), observe)
+
+    @synchronous
+    def activate(self, *, observe=True):
+        """Activate the original element once, without requiring a physical pointer event.
+
+        In macOS foreground mode a compatible driver prefers a directly offered AXPress.
+        Otherwise this uses a regular primary click. Verify the outcome separately for observe=False.
+        """
+        from computer_use.interaction.global_input import foreground_enabled
+
+        options = parameters.click(None)
+        if foreground_enabled(self._controller) and (
+            "nativeForegroundElementActivationV1" in self._controller.transport.capabilities
+        ):
+            options["preferPress"] = True
+        return self._click(options, observe)
+
+    def _click(self, options, observe):
         if observe is not True and observe is not False:
             raise local_failure("observe must be a boolean")
-        request = ActOnElement(self._owner, self._snapshot, "click", parameters.click(options), observe=observe)
+        request = ActOnElement(self._owner, self._snapshot, "click", options, observe=observe)
         return operation(lambda: self._controller.run(request))
 
     @synchronous
