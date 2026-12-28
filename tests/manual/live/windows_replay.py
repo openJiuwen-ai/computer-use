@@ -98,7 +98,7 @@ def replay(path, expected, *, dev):
         assert result["partial"], result
         assert result["reply"].splitlines()[1:] == expected, result
     else:
-        assert not result["partial"] and not result["exposed"], result
+        assert not result["partial"] and not result["exposed"] and result["shown"], result
     report(f"已验证 {len(expected)} 句，界面显示、逐句提交和自动关麦均通过。")
 
 
@@ -110,7 +110,7 @@ if __name__ == "__main__":
         windows_voice.main()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--release", action="store_true", help="验证正式版保留手打草稿，隐藏听写和回复正文")
+        parser.add_argument("--release", action="store_true", help="验证正式版保留手打草稿，显示已提交任务，隐藏听写和回复正文")
         parser.add_argument("wav", type=Path)
         parser.add_argument("expected", nargs="+", help="按顺序提供每句预期文字，各句间停顿 2 至 4 秒")
         args = parser.parse_args()

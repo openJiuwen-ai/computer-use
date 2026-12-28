@@ -185,10 +185,8 @@ class PanelTask {
     readonly id: string,
     message: PanelEvent,
   ) {
-    if (dev) {
-      this.addInstruction(message);
-      this.source = asText(message.frontApp);
-    }
+    this.addInstruction(message);
+    if (dev) this.source = asText(message.frontApp);
     this.record(message);
   }
   get question() {
@@ -322,7 +320,7 @@ class PanelTask {
       this.dismissed = false;
       this.outcome = this.reply = "";
       // Busy status is the current step. The host speech receipt is not the spoken supplement.
-      if (dev && type === "resumed") this.addInstruction(message);
+      if (type === "resumed") this.addInstruction(message);
     }
     this.record(message);
     if (type === "trace") {
@@ -342,7 +340,7 @@ class PanelTask {
       }
     }
     if (dev && type === "text") this.partial += asText(message.text);
-    if (dev && type === "status" && message.busy) {
+    if (type === "status" && message.busy && (dev || message.step === true)) {
       const step = asText(message.text);
       if (step) this.progress = step;
     }

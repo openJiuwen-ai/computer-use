@@ -977,6 +977,23 @@ textarea::placeholder {
   color: var(--ink);
   padding: 6px 4px 0 8px;
 }
+.release .task {
+  padding: 8px 8px 4px;
+}
+.release .question {
+  font-size: 13px;
+  line-height: 20px;
+  max-height: 60px;
+}
+.release .progress .status {
+  min-width: 0;
+  max-width: 100%;
+}
+.release .step {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 520;
+}
 .release .pop.left {
   left: auto;
   right: 10px;

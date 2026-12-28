@@ -181,8 +181,9 @@ test("ordinary stop followed by a new phrase before acknowledgement starts a fre
   assert.equal(host.at(-1).start, true);
   assert.equal(view.filter((m) => m.type === "started").at(-1).id, "3");
   assert.equal(host.at(-1).text, "next");
-  assert.equal(view.filter((m) => m.type === "started").at(-1).text, undefined);
+  assert.equal(view.filter((m) => m.type === "started").at(-1).text, "next");
 });
+
 test("ordinary speech accepted across task completion is still stoppable", async () => {
   const { bridge, host, cmd, audio } = setup();
   cmd("submit", "first");
@@ -257,7 +258,7 @@ test("release shows microphone activity while dictation goes to the agent", asyn
   await audio("activity");
   assert.equal(view.at(-1).speaking, true);
   await audio("transcript", { text: "新建一个文件夹", final: true });
-  assert.equal(view.find((m) => m.type === "started").text, undefined);
+  assert.equal(view.find((m) => m.type === "started").text, "新建一个文件夹");
   assert.equal(host.at(-1).text, "新建一个文件夹");
   assert.equal(view.at(-1).type, "voice");
   assert.equal(view.at(-1).active, true);
@@ -311,7 +312,7 @@ test("ordinary punctuation updates one cumulative utterance while listening", as
   );
   const captions = view.filter(m => m.type === "started" || m.type === "resumed");
   assert.equal(captions.length, host.length);
-  assert.ok(captions.every(m => m.text === undefined));
+  assert.deepEqual(captions.map(m => m.text), host.map(m => m.text));
   assert.ok(captions.every(m => m.utterance === host[0].utterance));
 });
 
@@ -342,11 +343,11 @@ test("numbers, website names and bare delimiters do not submit fragments", async
   assert.equal(host[0].text, "输入3.14和1,000到example.com；");
 });
 
-test("empty previews never pause submitted work on either platform, but a missing final still fails", async () => {
+test("empty previews never pause submitted work on either platform, and a missing final keeps the submitted text", async () => {
   for (const windows of [false, true]) {
-    const host = [], native = [];
+    const host = [], native = [], view = [];
     const bridge = new Bridge({
-      host: m => host.push(m), native: m => native.push(m), view() {}, releaseFocus() {},
+      host: m => host.push(m), native: m => native.push(m), view: m => view.push(m), releaseFocus() {},
     }, false, false, windows);
     bridge.command({ action: "mic" });
     const capture = native.at(-1).capture;
@@ -359,9 +360,39 @@ test("empty previews never pause submitted work on either platform, but a missin
     await send("transcript", { text: "打开日历。" });
     await send("transcript", { text: "，！" });
     assert.deepEqual(host.map(m => m.event ?? m.type), ["mic_open", "update"]);
-    await send("skipped");
-    assert.deepEqual(host.slice(1).map(m => [m.event, m.seq, m.version]), [["update", 1, 1], ["failed", 2, 1]]);
+    await send("skipped", { error: "没有听清，请再说一次。" });
+    assert.deepEqual(host.slice(1).map(m => [m.event, m.seq, m.version, m.text]), [
+      ["update", 1, 1, "打开日历，"],
+      ["final", 2, 1, "打开日历，"],
+    ]);
+    assert.notEqual(view.findLast(m => m.type === "voice")?.error, "没有听清，请再说一次。");
   }
+});
+
+test("a later transcript of the same sentence replaces a recognition failure", async () => {
+  const { bridge, host, view, native, cmd, audio } = setup();
+  await audio("transcript", { text: "打开日历", final: true, utterance: "1" });
+  cmd("mic");
+  cmd("mic");
+  const capture = native.at(-1).capture;
+  const send = (type, fields = {}) => bridge.native({ type, capture, utterance: "1", ...fields });
+  await send("ready");
+  await send("activity");
+  await send("skipped", { error: "没有听清，请再说一次。" });
+  assert.equal(host.at(-1).event, "failed");
+  assert.equal(view.findLast(m => m.type === "voice").error, "听写未完成，已执行的操作可能生效。");
+  await send("transcript", { text: "改到明天", final: true });
+  assert.deepEqual(
+    host.filter(m => m.type === "speech" && m.capture === capture).map(m => [m.event, m.seq, m.text]),
+    [
+      ["failed", 1, undefined],
+      ["final", 2, "改到明天"],
+    ],
+  );
+  await send("activity");
+  await send("transcript", { text: "下一步", utterance: "2", final: true });
+  assert.equal(host.at(-1).utterance, "2");
+  assert.equal(host.at(-1).text, "下一步");
 });
 
 test("a provisional change holds the previous version and final takes precedence", async () => {
@@ -392,8 +423,12 @@ test("stop discards the remainder of a partially sent phrase, skip resets the pr
   await audio("skipped", { error: "识别失败" });
   await audio("transcript", { text: "继续？", final: true });
   assert.deepEqual(
-    host.slice(2).map((m) => m.event),
-    ["update", "failed", "final"],
+    host.slice(2).map((m) => [m.event, m.text]),
+    [
+      ["update", "继续？"],
+      ["final", "继续？"],
+      ["final", "继续？"],
+    ],
   );
 });
 
@@ -709,7 +744,7 @@ test("Windows switches workers and preserves realtime frame order during foregro
   for (const worker of workers) worker.emit("exit");
 });
 
-test("both release panels deliver dictation to the agent without forwarding captions to the window", async () => {
+test("both panels deliver dictation to the agent and show the submitted task on the window", async () => {
   for (const windows of [false, true]) {
     for (const dev of [false, true]) {
       const host = [], view = [], native = [];
@@ -731,9 +766,13 @@ test("both release panels deliver dictation to the agent without forwarding capt
       assert.deepEqual(spoken.map(m => m.event), ["update", "hold", "update", "final"]);
       assert.equal(spoken.at(-1).text, "打开日历，查看明天。");
       assert.ok(view.some(m => m.type === "voice" && m.speaking));
-      assert.ok(view.some(m => m.type === "started" && m.kind === "voice"));
-      for (const words of ["私有草稿", "打开日记", "打开日历", "查看明天"]) {
-        assert.equal(JSON.stringify(view).includes(words), dev, words);
+      const started = view.find(m => m.type === "started" && m.kind === "voice");
+      assert.equal(started.text, "打开日记。");
+      const captions = view.filter(m => (m.type === "started" || m.type === "resumed") && m.text);
+      assert.deepEqual(captions.map(m => m.text), spoken.filter(m => m.text).map(m => m.text));
+      assert.equal(JSON.stringify(view).includes("私有草稿"), dev);
+      for (const words of ["打开日记", "打开日历", "查看明天"]) {
+        assert.equal(JSON.stringify(view).includes(words), true, words);
       }
     }
   }

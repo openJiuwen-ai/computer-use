@@ -60,7 +60,7 @@ export class Bridge {
       } else {
         if (message.type === "speech") {
           // A lost correction or final would leave the host waiting on the old version.
-          this.recordings.get(String(message.capture))?.discard();
+          // Keep the capture so a later smaller transcript of the same sentence can replace the failure.
           delete message.text;
           message.event = "failed";
           if (!oversized()) this.ports.host(message);
@@ -157,7 +157,7 @@ export class Bridge {
     this.taskStart = performance.now();
     const kind = voice ? "voice" : "text";
     this.ports.view({
-      type: "started", id, kind, text: voice && !this.dev ? undefined : text,
+      type: "started", id, kind, text,
       capture: speech?.capture, utterance: speech?.utterance,
     });
     if (!this.realtime) {
@@ -313,11 +313,11 @@ export class Bridge {
     if (msg.type === "transcript" || msg.type === "skipped" || msg.type === "pause" || end) {
       const frame = recording.accept(msg);
       if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
-      else if (msg.error) error = String(msg.error);
+      else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
       if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
         this.busy = this.linked = true;
         const { text, capture, utterance } = frame;
-        this.ports.view({ type: "resumed", id: this.token, text: this.dev ? text : undefined, capture, utterance });
+        this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
         this.write({ ...frame, id: this.token });
       } else if (frame?.text) await this.begin(String(frame.text), true, frame);
     }

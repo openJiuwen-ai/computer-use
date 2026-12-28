@@ -29,6 +29,11 @@ def use_utf8_stdio() -> None:
             reconfigure(encoding="utf-8")
 
 
+def _native_load_failed(error: BaseException) -> bool:
+    # sounddevice raises OSError when PortAudio is missing, and PortAudioError if initialization fails.
+    return isinstance(error, (ImportError, OSError)) or type(error).__name__ == "PortAudioError"
+
+
 class PanelVoice:
     def __init__(
         self,
@@ -57,11 +62,15 @@ class PanelVoice:
         speech_ok = True
         try:
             import sounddevice  # noqa: F401
-        except ImportError:
+        except Exception as error:
+            if not _native_load_failed(error):
+                raise
             microphone_ok = False
         try:
             import sherpa_onnx  # noqa: F401
-        except ImportError:
+        except Exception as error:
+            if not _native_load_failed(error):
+                raise
             speech_ok = False
         self.send({"type": "permissions", "microphone": microphone_ok, "speech": speech_ok})
 
@@ -230,6 +239,31 @@ def _prepare_failed(task: asyncio.Task | None) -> bool:
     return task.exception() is not None
 
 
+def preload_native_speech() -> None:
+    """Import Windows speech extensions before the stdin reader starts.
+
+    A blocking read on the helper stdin pipe deadlocks the first load of these
+    extension modules. The panel keeps that pipe open for the life of the helper.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import numpy  # noqa: F401
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
+    try:
+        import sherpa_onnx  # noqa: F401
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
+    try:
+        import sounddevice  # noqa: F401
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
+
+
 def emit_frame(frame: dict) -> None:
     """Write one helper frame. The panel reads stdout as JSON lines."""
     handler = next((item for item in _LOG.handlers if isinstance(item, logging.StreamHandler)), None)
@@ -244,6 +278,7 @@ def emit_frame(frame: dict) -> None:
 
 
 async def _serve() -> None:
+    preload_native_speech()
     voice = PanelVoice(emit_frame)
     voice.start_prepare()
     while True:
