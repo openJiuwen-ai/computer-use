@@ -115,7 +115,11 @@ async def converse(agent, *, task, terminal, journal):
                 terminal.line("已开始新对话。")
                 continue
             if command == "/compact":
-                if agent.react_agent.context_engine.get_context(session_id=conversation_id) is None:
+                if hasattr(agent, "history"):
+                    empty = not agent.history
+                else:
+                    empty = agent.react_agent.context_engine.get_context(session_id=conversation_id) is None
+                if empty:
                     terminal.line("当前还没有可压缩的对话。")
                     continue
                 terminal.line("正在压缩上下文…")
@@ -123,7 +127,9 @@ async def converse(agent, *, task, terminal, journal):
                 journal.record("compaction", {"result": result})
                 code = result.get("result") if isinstance(result, dict) else result
                 state = "已压缩上下文" if code == "compressed" else "当前无需压缩"
-                session = "浏览器" if agent.toolkit.config.browser else "Python "
+                session = "桌面" if hasattr(agent, "history") else "Python "
+                if agent.toolkit.config.browser:
+                    session = "浏览器"
                 terminal.line(f"{state}；{session}会话保持。")
                 continue
             if command == "/help":
@@ -201,13 +207,15 @@ async def main(argv=None):
                         "propagate": False,
                     }
                 )
-                from computer_use_agent import create_agent
+                from computer_use_agent.ordinary import create_cli_agent
 
                 from .config import build
 
                 model, config = build(settings, workspace=journal.directory / "workspace")
 
             def event(kind, data):
+                if kind == "short_command":
+                    data = {k: v for k, v in data.items() if k != "text"}
                 journal.record(kind, data)
                 terminal.event(kind, data)
 
@@ -239,7 +247,7 @@ async def main(argv=None):
                     installed.append(sig)
                 except RuntimeError:
                     pass
-            async with create_agent(
+            async with create_cli_agent(
                 model,
                 config=config,
                 on_event=event,

@@ -462,6 +462,7 @@ export class Bridge {
     }
     if (msg.generation !== this.generation) return;
     if (msg.type === "trace" && !this.dev) return;
+    if (msg.type === "trace_log" && (!this.dev || this.realtime)) return;
     if (msg.id) {
       if (!this.realtime && this.stopping) {
         if (msg.id !== String(this.revision)) return;

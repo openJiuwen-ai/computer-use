@@ -71,10 +71,14 @@ import ApplicationServices
     /// Borrows the original scoped object. The caller validates the specific
     /// relation or geometry for which it needs that object.
     func retainedElement(_ ref: String, scope: String?) throws -> AXUIElement {
+        try retainedTarget(ref, scope: scope).element
+    }
+
+    func retainedTarget(_ ref: String, scope: String?) throws -> ApplicationElements.Target {
         guard let target = registry.target(ref), target.scope == scope,
             !target.application.isTerminated, target.application.launchDate == target.launched
         else { throw DriverError("original scoped element expired", code: .staleTarget) }
-        return target.element
+        return target
     }
 
     func observationScope(_ app: NSRunningApplication, window: AXUIElement?, reference: String? = nil) -> String {

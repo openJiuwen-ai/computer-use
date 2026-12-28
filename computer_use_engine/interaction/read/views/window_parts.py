@@ -238,6 +238,8 @@ class WindowBatch:
     parts: list[WindowPart]
     gaps: list[ObservationGap]
     supplemental: WindowPart | None
+    notices: tuple[DisplayText, ...] = ()
+    notice_image: bytes | None = None
 
     def separate_related(self, requested):
         """Partition acquired components without widening an explicit view or fixed window."""

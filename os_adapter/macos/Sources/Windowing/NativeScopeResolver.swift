@@ -123,7 +123,7 @@ import ApplicationServices
             let pixel = try object(locator["point"], keys: ["x", "y"])
             let position = CGPoint(x: try number(pixel["x"], label: "x"), y: try number(pixel["y"], label: "y"))
             return .init(application: entry.surface.owner, window: entry.mapping.id,
-                         windowElement: entry.surface.element, element: nil,
+                         windowElement: entry.surface.element, element: nil, onInput: directory.noteForegroundInput,
                          point: { try Self.capturedPoint(entry, pixel: position) })
         }
         if target.node == nil, target.capture == nil, locator["point"] is NSNull, let instance = target.instance {
@@ -136,20 +136,23 @@ import ApplicationServices
             let surface = try directory.windowScope(instance: instance, root: target.rootWindow, surface: scope).surface
             return .init(application: surface.owner, window: surface.native?.mapping.id
                 ?? surface.element.flatMap(BackgroundEvents.nativeWindowID), windowElement: surface.element,
-                element: nil, point: { throw DriverError("pointer input requires a point", code: .invalidRequest) })
+                element: nil, onInput: directory.noteForegroundInput,
+                point: { throw DriverError("pointer input requires a point", code: .invalidRequest) })
         }
         guard locator["point"] is NSNull, target.capture == nil, let node = target.node else {
             throw DriverError("window click requires an original image point or element", code: .invalidRequest)
         }
-        let element = try applications.retainedElement(node, scope: target.surface)
+        let retained = try applications.retainedTarget(node, scope: target.surface)
+        let element = retained.element
         let surface = directory.surface(scope)
         guard let app = surface?.owner ?? directory.applicationRoot(scope)?.owner else {
             throw DriverError("the element's application ended", code: .staleTarget)
         }
         let window = AXAccess.element(element, kAXWindowAttribute) ?? surface?.element
         let id = window.flatMap(BackgroundEvents.nativeWindowID) ?? surface?.native?.mapping.id
-        return .init(application: app, window: id, windowElement: window, element: element,
-                     point: { try Self.elementCenter(element) })
+        return .init(application: app, window: id, windowElement: window, element: element, ancestors: retained.ancestors,
+                     interactionSurface: retained.observedInteractionSurface,
+                     onInput: directory.noteForegroundInput, point: { try Self.elementCenter(element) })
     }
 
     func observationSurface(_ binding: [String: Any]) throws -> NativeDirectory.Surface {

@@ -109,8 +109,6 @@ class Session:
             return
         if text is None and self.warmup:
             self.warmup.stop()
-        if self.trace:
-            self.trace.reset()
         self.revision += 1
         self._answer = None
         self._continues = 0
@@ -157,6 +155,11 @@ class Session:
                     result, self._answer = self._answer, None
                     if result == "WAIT":
                         result = "ASK 请补充下一步需要执行的操作。"
+                    if self.trace:
+                        status = "unconfirmed" if self.unconfirmed else "returned"
+                        if getattr(self.agent, "exhausted", False) is True:
+                            status = "iteration_limit"
+                        self.trace.finish_task(status)
                     self.publish(result, False)
                 return
             if self.pending and self.inputs.phrases and self.warmup:
@@ -165,10 +168,18 @@ class Session:
                 await self.warmup.wait_first()
                 if self.closed or self.inputs.held or self.pending is not pending:
                     continue
+            # The old worker can still deliver its last receipt after submit() requests a stop.
+            # Advance the trace only after that worker and its native cleanup have returned.
+            if self.trace and self.pending:
+                self.trace.finish_task("cancelled")
+                if self.pending[1] is not None:
+                    self.trace.reset(self.revision)
             revision, text = self._next()
             self.unconfirmed = False
             result = _STOPPED
             if text is not None:
+                if self.trace:
+                    self.trace.record("turn", query=text, source="speech" if self.inputs.phrases else "text")
                 self.recovery = None
                 self.publish("正在处理…", True, True)
                 self.signal = asyncio.Event()
@@ -177,7 +188,9 @@ class Session:
                     result = await self.current
                 except asyncio.CancelledError:
                     pass
-                except Exception:  # noqa: BLE001 - model and transport errors are private to the host
+                except Exception as exc:  # noqa: BLE001 - model and transport errors are private to the host
+                    if self.trace:
+                        self.trace.record("turn_error", error_type=type(exc).__name__)
                     self.unconfirmed = True
                     result = self.recovery or _UNCONFIRMED
                 finally:
@@ -253,3 +266,5 @@ class Session:
             await self.warmup.close()
         if self.worker:
             await self.worker
+        if self.trace:
+            self.trace.finish_task("cancelled")

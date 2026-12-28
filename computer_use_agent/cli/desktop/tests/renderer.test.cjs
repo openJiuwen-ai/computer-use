@@ -16,7 +16,8 @@ function panel(dev = true, voice = false, windows = false) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+    "({PanelTask, roundText, roundView, debugView, configure, configureSession, configureTraceLog, settings, modelName, ui, " +
+      "releaseTask, inputHint, inputControls, " +
       "deferText, editor, voiceState, heading, environment, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
@@ -137,6 +138,38 @@ test("group raw tool results by call id across rounds and retain pure replies", 
   assert.match(roundView(task), /&lt;script&gt;/);
   assert.doesNotMatch(roundView(task), /<script>/);
 });
+test("developer reasoning stays with its round and never ends a model timing or becomes a reply", () => {
+  const { PanelTask, roundText, roundView, debugView, setTask, ui } = panel();
+  const task = new PanelTask("1", { kind: "text", text: "task" });
+  setTask(task);
+  const frame = { type: "trace", round: 1 };
+  task.receive({ ...frame, kind: "model_start", atMs: 10 });
+  const events = task.events.length;
+  task.receive({ ...frame, kind: "reasoning", text: "<核对>&\n第二行", partial: false, atMs: 20 });
+  assert.equal(task.events.length, events);
+  assert.equal(task.timings[0].end, undefined);
+  task.receive({ ...frame, kind: "output", text: "read", tokens: 42, atMs: 40 });
+  assert.equal(task.timings[0].end, 40);
+  assert.equal(task.selected.output, "read");
+  assert.equal(task.tokens, 42);
+  assert.equal(task.count, 0);
+  assert.match(roundView(task), /模型思考[^]*&lt;核对&gt;&amp;\n第二行[^]*Agent 输出[^]*read/);
+  assert.doesNotMatch(roundView(task), /<核对>|中断/);
+  assert.match(debugView(), /复制本轮轨迹.*含模型思考/);
+  assert.match(roundText(task.selected), /模型思考\n<核对>&\n第二行\nAgent 输出\nread/);
+  task.receive({ ...frame, kind: "reasoning", round: 2, text: " ", partial: false });
+  assert.equal(task.rounds.length, 1);
+  task.receive({ ...frame, kind: "reasoning", round: 2, text: "片段".repeat(5000), partial: true });
+  assert.match(roundView(task), /模型思考.*中断/);
+  assert.doesNotMatch(roundView(task), /片段片段|核对/);
+  assert.match(roundText(task.selected), /中断[^]*片段片段/);
+  task.selected.reasoning.expanded = true;
+  assert.ok(roundView(task).includes("片段".repeat(5000)));
+  ui.round = 1;
+  assert.doesNotMatch(roundText(task.selected), /片段|中断/);
+  task.receive({ type: "cancelled" });
+  assert.doesNotMatch(task.reply, /核对>&|片段/);
+});
 test("do not promote a streaming claim when the terminal outcome is unverified", () => {
   const { PanelTask } = panel();
   const task = new PanelTask("1", { kind: "voice" });
@@ -153,6 +186,7 @@ test("release records the submitted instruction and omits foreground application
   task.receive({ type: "vision", app: "app name", state: "sent" });
   task.receive({ type: "trace", kind: "model_start", round: 1, atMs: 1 });
   task.receive({ type: "trace", kind: "output", text: "debug answer", round: 1 });
+  task.receive({ type: "trace", kind: "reasoning", text: "private", round: 1 });
   assert.equal(task.question, "dictation");
   assert.equal(task.source, "");
   assert.equal(task.rounds.length, 0);
@@ -172,6 +206,29 @@ test("use label when available and preserve legacy model names", () => {
   assert.equal(modelName(settings.current), "A");
   configure({ models, modelId: "b" });
   assert.equal(modelName(settings.current), "b-1");
+});
+
+test("developer sessions show only the current local trace, with escaped paths and write errors", () => {
+  const { configure, configureSession, configureTraceLog, ui, debugView } = panel();
+  ui.tab = 3;
+  configure({ type: "status" });
+  configureTraceLog({ type: "trace_log", conversation: "first", tracePath: "/tmp/<run>&/events.jsonl" });
+  assert.match(debugView(), /first/);
+  assert.match(debugView(), /本机轨迹[^]*\/tmp\/&lt;run&gt;&amp;\/events\.jsonl/);
+  assert.match(debugView(), /界面文字/);
+  assert.doesNotMatch(debugView(), /<run>/);
+  configureTraceLog({ type: "trace_log", traceError: "无法写入 <原因>" });
+  assert.match(debugView(), /first/);
+  assert.match(debugView(), /无法写入 &lt;原因&gt;/);
+  assert.doesNotMatch(debugView(), /events\.jsonl|界面文字/);
+  configureSession({ type: "session", conversation: "fresh", tracePath: "/next/events.jsonl" });
+  assert.match(debugView(), /fresh[^]*\/next\/events\.jsonl/);
+  assert.doesNotMatch(debugView(), /无法写入/);
+  configure({ type: "mode", mode: "realtime", tracePath: "unavailable" });
+  assert.doesNotMatch(debugView(), /本机轨迹|unavailable|无法写入/);
+  const release = panel(false);
+  release.configure({ type: "status", tracePath: "private", traceError: "private" });
+  assert.doesNotMatch(JSON.stringify(release.settings), /private/);
 });
 
 test("model controls show names without mode labels and keep both choices selectable", () => {

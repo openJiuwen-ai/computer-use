@@ -9,16 +9,29 @@ import ApplicationServices
     private let window: CGWindowID?
     private let windowElement: AXUIElement?
     private let element: AXUIElement?
+    private let ancestors: [AXUIElement]
+    private let interactionSurface: AXUIElement?
+    private var attachment: NativeForegroundAttachment<AXUIElement>?
+    private typealias ListChoice = NativeForegroundListChoice<AXUIElement, NativeProcessIdentity>
+    private var choice: ListChoice?
     let point: () throws -> CGPoint
+    private let onInput: (pid_t) -> Void
 
     init(application: NSRunningApplication, window: CGWindowID?, windowElement: AXUIElement?,
-         element: AXUIElement?, point: @escaping () throws -> CGPoint) {
+         element: AXUIElement?, ancestors: [AXUIElement] = [], interactionSurface: AXUIElement? = nil,
+         onInput: @escaping (pid_t) -> Void = { _ in },
+         point: @escaping () throws -> CGPoint) {
         self.application = application
         self.window = window
         self.windowElement = windowElement
         self.element = element
+        self.ancestors = ancestors
+        self.interactionSurface = interactionSurface
+        self.onInput = onInput
         self.point = point
     }
+
+    func noteInput() { onInput(application.processIdentifier) }
 
     enum Exposure: Equatable {
         case target, otherWindow(CGWindowID), otherControl, unresolved
@@ -49,31 +62,80 @@ import ApplicationServices
     /// renderer answer while the current move propagates. Recheck before
     /// each unheld event, including button-down. Do not gate raw coordinates,
     /// container clicks or an unknown AX hit on support for this query.
-    private static let controls: Set<String> = [
+    nonisolated private static let controls: Set<String> = [
         kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, "AXLink"
     ]
-    private lazy var checkControl: Bool = {
-        guard window != nil, let element, let role = AXAccess.read(element, kAXRoleAttribute).value as? String
-        else { return false }
-        return Self.controls.contains(role)
+    private lazy var clickRole: String? = {
+        guard window != nil, let element else { return nil }
+        return AXAccess.read(element, kAXRoleAttribute).value as? String
+    }()
+    private lazy var menuActions: [String]? = {
+        guard clickRole == kAXMenuButtonRole, let element else { return nil }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success else { return nil }
+        return names as? [String]
     }()
     private var offset: CGPoint?
 
+    // The middle of a split menu button may be an editor. Aim at the
+    // disclosure area; narrow buttons have no separate area to target.
+    nonisolated static func menuButtonPoint(in frame: CGRect, role: String?, actions: [String]?) -> CGPoint? {
+        guard role == kAXMenuButtonRole, actions?.contains(kAXShowMenuAction) == true, !frame.isEmpty else { return nil }
+        let inset = min(frame.width / 2, frame.height * 0.4)
+        return CGPoint(x: frame.maxX - inset, y: frame.midY)
+    }
+
+    private func menuButtonPoint() -> CGPoint? {
+        guard let menuActions, let element, let frame = AXAccess.frame(element) else { return nil }
+        return Self.menuButtonPoint(in: frame, role: clickRole, actions: menuActions)
+    }
+
     private func receiver(at point: CGPoint, target: AXUIElement) -> Exposure {
-        guard var node = NativeInputWindowQuery.pointHit(at: point).element else { return .unresolved }
+        Self.receiver(NativeInputWindowQuery.pointHit(at: point).element, target: target, same: CFEqual,
+            role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+            parent: { AXAccess.element($0, kAXParentAttribute) })
+    }
+
+    nonisolated static func receiver<Node>(
+        _ hit: Node?, target: Node, same: (Node, Node) -> Bool,
+        role: (Node) throws -> String?, parent: (Node) throws -> Node?
+    ) rethrows -> Exposure {
+        guard var node = hit else { return .unresolved }
         for _ in 0..<4 {
-            if node == target { return .target }
-            guard let role = AXAccess.read(node, kAXRoleAttribute).value as? String else { break }
+            if same(node, target) { return .target }
+            guard let role = try role(node) else { break }
             if Self.controls.contains(role) { return .otherControl }
             guard [kAXStaticTextRole, kAXImageRole, kAXGroupRole].contains(role),
-                let parent = AXAccess.element(node, kAXParentAttribute) else { break }
+                let parent = try parent(node) else { break }
             node = parent
         }
         return .unresolved
     }
 
     func clickPoint() throws -> CGPoint {
-        guard checkControl, let element else { return try exposedPoint() }
+        if let attachment {
+            let at = try menuButtonPoint() ?? point()
+            let hit = try attachedExposure(attachment, at: at)
+            guard hit == .target else { throw DriverError(hit.failure, code: .inputUnavailable) }
+            return at
+        }
+        if let choice {
+            guard let at = try placement(choice).visiblePoint else {
+                throw DriverError("the list item is no longer in view", code: .inputUnavailable)
+            }
+            let hit = try choiceExposure(choice, at: at)
+            guard hit == .target else { throw DriverError(hit.failure, code: .inputUnavailable) }
+            return at
+        }
+        if let at = menuButtonPoint(), let element {
+            let hit = exposure(at: at)
+            guard hit == .target else { throw DriverError(hit.failure, code: .inputUnavailable) }
+            guard receiver(at: at, target: element) == .target else {
+                throw DriverError(Exposure.otherControl.failure, code: .inputUnavailable)
+            }
+            return at
+        }
+        guard let clickRole, Self.controls.contains(clickRole), let element else { return try exposedPoint() }
         let center = try point()
         let at = offset.map { CGPoint(x: center.x + $0.x, y: center.y + $0.y) } ?? center
         let status = exposure(at: at)
@@ -109,10 +171,127 @@ import ApplicationServices
         return AXAccess.elements(root, kAXWindowsAttribute, limit: 256)?.first { BackgroundEvents.nativeWindowID($0) == id }
     }
 
-    private func windowExposure() -> Exposure {
+    private func popupFacts() -> NativePopupFacts<AXUIElement, NativeProcessIdentity> {
+        NativePopupAXFacts(
+            pid: application.processIdentifier, until: RequestDiagnostics.deadline ?? .infinity,
+            check: { try RequestDiagnostics.checkCancellation() }).facts()
+    }
+
+    private func choiceExposure(_ choice: ListChoice, at point: CGPoint) throws -> Exposure {
+        guard BackgroundTarget(application).isForeground else { return .unresolved }
+        return try choice.exposure(
+            windowHit: BackgroundEvents.inputWindow(at: point),
+            pointHit: NativeInputWindowQuery.pointHit(at: point).element, facts: popupFacts(), same: CFEqual)
+    }
+
+    private func attachedExposure(_ control: NativeForegroundAttachment<AXUIElement>, at point: CGPoint) throws -> Exposure {
+        guard BackgroundTarget(application).isForeground else { return .unresolved }
+        return try control.exposure(
+            windowHit: BackgroundEvents.inputWindow(at: point),
+            pointHit: NativeInputWindowQuery.pointHit(at: point).element,
+            facts: popupFacts(), same: CFEqual, owned: { id in
+                guard let info = WindowServerInfo.window(id) else { return false }
+                return (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == application.processIdentifier
+            })
+    }
+
+    private func listBounds(_ list: AXUIElement) -> CGRect? {
+        guard let frame = AXAccess.frame(list), !frame.isEmpty, !frame.isInfinite else { return nil }
+        if let parent = ancestors.dropLast().last,
+            AXAccess.read(parent, kAXRoleAttribute).value as? String == kAXScrollAreaRole,
+            let clip = AXAccess.frame(parent) {
+            return frame.intersection(clip)
+        }
+        return frame
+    }
+
+    private func placement(_ item: ListChoice) throws -> NativeForegroundListViewport {
+        guard let list = item.ancestors.last, let frame = listBounds(list),
+            let row = AXAccess.frame(item.element), !row.isEmpty, !row.isInfinite
+        else { throw DriverError("the original list geometry is unavailable", code: .inputUnavailable) }
+        let viewport = AXAccess.frame(item.popup).map { frame.intersection($0) } ?? frame
+        guard !viewport.isEmpty, !viewport.isInfinite else {
+            throw DriverError("the original list is outside its window", code: .inputUnavailable)
+        }
+        return .init(row: row, viewport: viewport)
+    }
+
+    private func prepareChoice(
+        at point: CGPoint, hit: Exposure, receipt: NativeExecutionReceipt, check: () throws -> Void
+    ) async throws -> CGPoint? {
+        guard let window, let windowElement, let element, let list = ancestors.last, ListChoice.isItem(clickRole),
+            AXAccess.read(list, kAXRoleAttribute).value as? String == kAXListRole,
+            let frame = listBounds(list)
+        else { return nil }
+        guard !frame.isEmpty else {
+            throw DriverError("the list is outside its scroll area", code: .inputUnavailable)
+        }
+        // The row's center may be over the opener or a different window.
+        // Resolve the physical list independently, before raising the owner.
+        let owner = try ListChoice.observedOwner(
+            window: windowElement, id: window, ancestors: ancestors, facts: popupFacts(), same: CFEqual)
+        let popupID: CGWindowID
+        if window != owner.id {
+            popupID = window
+        } else if let id = [BackgroundEvents.nativeWindowID(list), BackgroundEvents.nativeWindowID(element)]
+            .compactMap({ $0 }).first(where: { $0 != window }) {
+            popupID = id
+        } else if case .otherWindow(let id) = hit, frame.contains(point) {
+            popupID = id
+        } else {
+            if frame.contains(point), hit == .target { return nil }
+            popupID = BackgroundEvents.inputWindow(at: CGPoint(x: frame.midX, y: frame.midY)) ?? window
+        }
+        guard let popup = originalWindow(popupID), let process = NativeProcessIdentity.read(application.processIdentifier)
+        else {
+            if frame.contains(point) { return nil }
+            throw DriverError("cannot identify the original list window", code: .inputUnavailable)
+        }
+        let candidate = ListChoice(
+            process: process, owner: owner.window, ownerID: owner.id, ancestors: ancestors,
+            element: element, popup: popup, popupID: popupID)
+        let at = try await NativeForegroundListViewport.reveal(
+            check: check, sample: { try placement(candidate) },
+            scroll: { sample, direction, pages in
+                try await NativeGlobalInputUnit.scrollToReveal(sample, direction: direction, pages: pages, receipt: receipt) {
+                    try check()
+                    let anchor = sample.anchor
+                    guard BackgroundTarget(self.application).isForeground,
+                        try self.placement(candidate) == sample,
+                        try candidate.permitsScroll(windowHit: BackgroundEvents.inputWindow(at: anchor),
+                            pointHit: NativeInputWindowQuery.pointHit(at: anchor).element,
+                            facts: self.popupFacts(), same: CFEqual)
+                    else { throw DriverError("the original list lost the wheel point", code: .inputUnavailable) }
+                    try check()
+                }
+            })
+        guard try choiceExposure(candidate, at: at) == .target else {
+            throw DriverError("the original list item does not receive the click", code: .inputUnavailable)
+        }
+        choice = candidate
+        return at
+    }
+
+    private func windowExposure() throws -> Exposure {
         guard let window else { return .target }
         guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else { return .unresolved }
+        // A sheet can be the exact key window even though AXWindow on its
+        // editor names the document. Once chosen, never fall back to the
+        // parent if the sheet closes while the keyboard sequence is pending.
+        if let attachment {
+            return try attachment.keyboardExposure(
+                focused: focused.element, id: focused.id, facts: popupFacts(), same: CFEqual)
+        }
         if let windowElement, CFEqual(windowElement, focused.element) { return .target }
+        if let id = focused.id, id != window, let interactionSurface, let element,
+            CFEqual(focused.element, interactionSurface) {
+            let control = NativeForegroundAttachment(
+                document: window, physicalID: id, surface: interactionSurface, element: element, ancestors: ancestors)
+            if try control.keyboardExposure(focused: focused.element, id: id, facts: popupFacts(), same: CFEqual) == .target {
+                attachment = control
+                return .target
+            }
+        }
         return Exposure(window: window, hit: focused.id)
     }
 
@@ -127,7 +306,7 @@ import ApplicationServices
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
             throw DriverError("the application lost the foreground before keyboard delivery", code: .inputUnavailable)
         }
-        guard windowExposure() == .target else {
+        guard try windowExposure() == .target else {
             throw DriverError("the original window does not have keyboard focus", code: .inputUnavailable)
         }
         if requireFocus && !focused {
@@ -138,6 +317,7 @@ import ApplicationServices
     /// A focus click is only appropriate on an editor, never on an arbitrary
     /// focusable control (which could submit a form or toggle a setting).
     private func editorPoint(_ editor: AXUIElement) throws -> CGPoint {
+        if attachment != nil { return try clickPoint() }
         let at = try exposedPoint()
         if let hit = NativeInputWindowQuery.pointHit(at: at).element, !CFEqual(hit, editor) {
             let role = AXAccess.read(hit, kAXRoleAttribute).value as? String
@@ -166,7 +346,7 @@ import ApplicationServices
             }, receives: {
                 // The editor and key window can publish their focus changes on
                 // different turns. Re-sample both without posting a second down.
-                self.focused && self.windowExposure() == .target && BackgroundTarget(self.application).isForeground
+                try self.focused && self.windowExposure() == .target && BackgroundTarget(self.application).isForeground
             },
             selectionWritable: { AXAccess.writable(editor, kAXSelectedTextRangeAttribute).value == true },
             restoreSelection: { range in
@@ -208,7 +388,7 @@ import ApplicationServices
                 }
                 try check()
                 _ = AXMessaging.setAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue,
-                                                  window: window, timeout: 0.15) {
+                                                  window: attachment?.physicalID ?? window, timeout: 0.15) {
                     receipt.recordPreparation("focus requested control")
                 }
                 let started = ProcessInfo.processInfo.systemUptime
@@ -260,25 +440,33 @@ import ApplicationServices
     }
 
     func prepare(at initial: CGPoint, receipt: NativeExecutionReceipt,
-                 check: @escaping @MainActor () throws -> Void, keyboard: Bool = false) async throws -> CGPoint {
-        try await prepareWindow(at: initial, keyboard: keyboard, check: check,
+                 check: @escaping @MainActor () throws -> Void, keyboard: Bool = false,
+                 click: Bool = false) async throws -> CGPoint {
+        try await prepareWindow(at: initial, keyboard: keyboard, clickReceipt: click ? receipt : nil, check: check,
                                 onCleanupUnknown: receipt.recordCleanupUnknown) {
             receipt.recordPreparation($0.rawValue)
         }
     }
 
-    /// Window preparation alone never changes the selected control or posts input.
-    func prepareWindow(at initial: CGPoint, keyboard: Bool, check: @escaping @MainActor () throws -> Void,
+    /// Observation and keyboard preparation never post pointer input. Only an
+    /// explicit foreground click can supply a receipt for revealing a list item.
+    func prepareWindow(at initial: CGPoint, keyboard: Bool, clickReceipt: NativeExecutionReceipt? = nil,
+                       check: @escaping @MainActor () throws -> Void,
                        onCleanupUnknown: @escaping @MainActor () -> Void,
                        record: (WindowChange) -> Void) async throws -> CGPoint {
-        func location() throws -> CGPoint { keyboard ? initial : try point() }
-        func receiver(at point: CGPoint) -> Exposure { keyboard ? windowExposure() : exposure(at: point) }
+        let click = clickReceipt != nil
+        func location() throws -> CGPoint {
+            if keyboard { return initial }
+            if click, let at = menuButtonPoint() { return at }
+            return try point()
+        }
+        func receiver(at point: CGPoint) throws -> Exposure { keyboard ? try windowExposure() : exposure(at: point) }
         try check()
         let target = BackgroundTarget(application)
         try target.validate(input: true)
         let regularWindow = window != nil && application.activationPolicy == .regular
-        var at = initial
-        var hit = receiver(at: at)
+        var at = click && !keyboard ? menuButtonPoint() ?? initial : initial
+        var hit = try receiver(at: at)
         if !keyboard, !regularWindow, hit == .target { return at }
         var recovery: ForegroundActivation.Recovery?
         defer { recovery?.stop() }
@@ -288,7 +476,26 @@ import ApplicationServices
                                                        stage: .preparation)
             record(.activate)
             at = try location()
-            hit = receiver(at: at)
+            hit = try receiver(at: at)
+        }
+        if keyboard, attachment != nil, hit == .target, target.isForeground { return at }
+        // Raising the document can dismiss its own popup. Only an element
+        // click with both exact paths and a matching point can skip the raise.
+        if let clickReceipt, !keyboard,
+            let visible = try await prepareChoice(at: at, hit: hit, receipt: clickReceipt, check: check) {
+            return visible
+        }
+        // An attached surface can own a physical window while its controls'
+        // AXWindow still names the document. Never raise the document over a
+        // proven receiver. Recheck the same surface before move and down.
+        if click, !keyboard, case .otherWindow(let id) = hit, let window, let element,
+            let surface = interactionSurface ?? (clickRole == kAXMenuItemRole ? windowElement : nil) {
+            let control = NativeForegroundAttachment(
+                document: window, physicalID: id, surface: surface, element: element, ancestors: ancestors)
+            if try attachedExposure(control, at: at) == .target {
+                attachment = control
+                return at
+            }
         }
         if let window {
             // An exposed document can still spend the first mouse-down selecting itself.
@@ -317,7 +524,7 @@ import ApplicationServices
                         }
                     }
                     at = try location()
-                    hit = receiver(at: at)
+                    hit = try receiver(at: at)
                 }
             }
         }
@@ -345,7 +552,7 @@ import ApplicationServices
                 try await Task.sleep(for: .milliseconds(12))
             }
             at = try location()
-            hit = receiver(at: at)
+            hit = try receiver(at: at)
         }
     }
 

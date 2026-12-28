@@ -61,7 +61,7 @@ class Prefix:
         messages = request["messages"]
         if self.disabled or self.tools is None:
             return request
-        if not messages or not request.get("tools"):
+        if not messages or "tools" not in request:
             return request
         first = messages[0]
         text = getattr(first, "content", None)

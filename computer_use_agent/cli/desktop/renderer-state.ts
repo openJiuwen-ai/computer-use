@@ -34,6 +34,7 @@ interface Round {
   at: number;
   output: string;
   summary: string;
+  reasoning?: { text: string; partial: boolean; expanded: boolean };
   tokens?: number;
   calls: Map<string, ToolCall>;
 }
@@ -55,6 +56,8 @@ const settings = {
   globalInput: undefined as unknown,
   configured: false,
   conversation: "",
+  tracePath: "",
+  traceError: "",
   switching: "",
   checking: "",
   permissions: {} as PanelEvent,
@@ -81,7 +84,19 @@ function configure(event: PanelEvent) {
   settings.globalInput = event.globalInput;
   settings.configured = event.configured !== false;
   settings.configError = asText(event.configError);
+  configureSession(event);
+}
+
+function configureSession(event: PanelEvent) {
   settings.conversation = asText(event.conversation) || asText(event.sessionId) || asText(event.generation);
+  configureTraceLog(event);
+}
+
+function configureTraceLog(event: PanelEvent) {
+  const enabled = dev && !isRealtime();
+  if (enabled && event.conversation) settings.conversation = asText(event.conversation);
+  settings.tracePath = enabled ? asText(event.tracePath) : "";
+  settings.traceError = enabled ? asText(event.traceError) : "";
 }
 
 const eventNames = new Map(
@@ -244,12 +259,17 @@ class PanelTask {
       if (call) this.timing(message, number, call);
       return;
     }
+    const text = asText(message.text);
+    if (message.kind === "reasoning" && !text.trim()) return;
     if (!round) {
       round = { number, at: this.elapsed, output: "", summary: "", calls: new Map() };
       this.rounds.push(round);
     }
-    const text = asText(message.text);
-    if (message.kind === "output") {
+    if (message.kind === "reasoning") {
+      // Keep the command in view when a long response arrives before it.
+      const expanded = text.length <= 96 && text.split("\n", 4).length < 4;
+      round.reasoning = { text, partial: message.partial === true, expanded };
+    } else if (message.kind === "output") {
       this.timing(message, number);
       round.output += text;
       if (typeof message.tokens === "number") round.tokens = message.tokens;
@@ -275,7 +295,7 @@ class PanelTask {
   }
 
   private record(message: PanelEvent) {
-    if (!dev) return;
+    if (!dev || (message.type === "trace" && message.kind === "reasoning")) return;
     const name = asText(message.type === "trace" ? message.kind : message.type);
     const detail = [
       asText(message.outcome) || (message.type === "trace" && name === "result" ? "工具回执" : eventNames.get(name)),

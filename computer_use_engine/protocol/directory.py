@@ -101,6 +101,7 @@ _schemas = {
             kind=enum("surfaces"),
             application=identity,
             appChange=app_change.nullable().optional(),
+            appNotices=array(obj({"token": identity, "text": string(nonblank=True, max=1024)}), max=2).optional(),
             responseRevision=unknown().optional(),
             surfaces=array(obj({**_surface_fields, "windowLayoutToken": unknown().optional()}), max=512),
             rootDiscoveryComplete=boolean(),

@@ -190,7 +190,7 @@ def test_first_text_only_arrives_after_user_reopened_mic():
     asyncio.run(run())
 
 
-def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server, tmp_path, monkeypatch):
+def test_custom_mcp_harness_corrects_during_tool_and_preserves_receipts(model_server, tmp_path, monkeypatch):
     from mcp.types import CallToolResult, TextContent
 
     from computer_use_agent import AgentConfig
@@ -202,7 +202,8 @@ def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server
     batch = tool_call("open_app()")
     batch["tool_calls"].append({**tool_call("old_recipient()")["tool_calls"][0], "id": "old"})
     server = model_server([batch, model_answer("WAIT"), tool_call("send_to_corrected()"), model_answer("DONE")])
-    monkeypatch.setattr(live, "build", lambda *a, **k: (server.model(), AgentConfig(workspace=str(tmp_path))))
+    config = AgentConfig(workspace=str(tmp_path), mcp=AgentConfig().mcp_config())
+    monkeypatch.setattr(live, "build", lambda *a, **k: (server.model(), config))
     started, release = asyncio.Event(), asyncio.Event()
     actions, events = [], []
 

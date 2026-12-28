@@ -169,15 +169,18 @@ def _from_realtime(settings):
 
 @asynccontextmanager
 async def _ordinary(settings, send, *, dev=False, command_only=True):
-    from computer_use_agent import create_agent
+    from computer_use_agent.ordinary import create_cli_agent
 
     model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
     extra = {}
     if command_only:
-        extra["output_instructions"] = _SPEECH if dev else _COMMANDS
+        external = getattr(config, "browser", False) or getattr(config, "mcp", None)
+        extra["output_instructions"] = _COMMANDS if external and not dev else _SPEECH
+        extra["compact_panel"] = not dev
     trace = None
     if dev and not getattr(config, "browser", False):
-        from .panel_trace import ordinary_trace
+        from .journal import redact
+        from .panel_trace import Trace, ordinary_trace
 
         def forward(event):
             if session.pending or session.closed:
@@ -185,9 +188,17 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             if session.current or event.get("kind") == "cache":
                 send(dict(event, id=str(session.revision)))
 
-        trace, rail = ordinary_trace(forward)
-        extra["rails"] = [rail]
-    async with create_agent(
+        if config.mcp is not None:
+            trace, rail = ordinary_trace(forward)
+            extra["rails"] = [rail]
+        else:
+            # Local commands already trace model deltas and SDK steps individually.
+            trace = Trace(forward)
+            extra["trace"] = trace
+        keys = settings.get("api_key"), (settings.get("model_client_config") or {}).get("api_key")
+        secrets = tuple(key for key in keys if isinstance(key, str) and key)
+        trace.reasoning_filter = partial(redact, secrets=secrets)
+    async with create_cli_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
 
@@ -218,13 +229,33 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             if prompt and supported(settings) and not config.browser:
                 session.warmup = Warmup(model, agent.toolkit, trace, prompt=prompt)
         session.model_name = settings.get("model")
+        if trace and config is not None and config.mcp is None:
+            from .panel_log import PanelLog
+
+            trace.log = PanelLog(secrets, send)
+            session.trace_fields = trace.log.fields
+            trace.record(
+                "session",
+                conversation=session.conversation,
+                agent=type(agent).__name__,
+                model=session.model_name,
+                protocol=settings.get("protocol", "chat_completions"),
+                allow_global_input=config.allow_global_input,
+                input_mode=config.input_mode,
+                max_iterations=config.max_iterations,
+                context_window=config.context_window,
+            )
         previous = agent.toolkit.on_event
         agent.toolkit.on_event = session.event
         try:
             yield session
         finally:
             agent.toolkit.on_event = previous
-            await session.close()
+            try:
+                await session.close()
+            finally:
+                if trace and trace.log:
+                    await trace.log.close()
 
 
 def _send(write, generation, event):
@@ -400,6 +431,7 @@ async def serve(
         fields = catalog.panel(selected) if catalog else {}
         if dev and getattr(active, "conversation", None):
             fields["conversation"] = active.conversation
+            fields.update(getattr(active, "trace_fields", {}))
         if mode == "normal":
             config = getattr(getattr(getattr(active, "agent", None), "toolkit", None), "config", None)
             if config is not None and not config.mcp:
@@ -435,7 +467,12 @@ async def serve(
         active = await open_model(stack, selected, send)
         configured = mode == "normal" or not active.config_error
         fields = panel_fields()
-        if mode != "normal":
+        if mode == "normal":
+            # The initial status precedes agent startup. Publish the new trace
+            # without sending another idle status over an in-flight submission.
+            if dev and getattr(active, "trace_fields", None):
+                send({"type": "trace_log", "conversation": active.conversation, **active.trace_fields})
+        else:
             send(
                 {
                     "type": "config",
@@ -476,6 +513,7 @@ async def serve(
                             "request": event.get("request"),
                             "text": reason,
                             "conversation": fields.get("conversation") if ready else None,
+                            **(getattr(active, "trace_fields", {}) if ready and dev else {}),
                         }
                     )
                     continue
@@ -506,9 +544,9 @@ async def serve(
 def _preload_ordinary_agent():
     # Importing the desktop agent costs several seconds. Start it beside the panel process
     # so the microphone can become available as soon as the window is shown.
-    from computer_use_agent import create_agent
+    from computer_use_agent.ordinary import create_cli_agent
 
-    return create_agent
+    return create_cli_agent
 
 
 def _scope_hint(active, mode, restricted):
