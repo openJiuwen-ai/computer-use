@@ -141,14 +141,58 @@ namespace ComputerUse.Windows
             subscriptions = new NativeReadSubscription<Listener>(Attach, Detach);
         }
 
-        internal string Observe(NativeWindowRecord selected)
+        // Read and polled on the same serialized worker as the observation.
+        // Desktop input and window moves can race or omit UIA notifications.
+        uint? desktopInput;
+        Native.RECT desktopRect;
+
+        internal void PrimeForeground(NativeWindowRecord selected)
+        {
+            // Registration may overlap root discovery. It grants no token
+            // until Observe actually sees a fully connected listener.
+            subscriptions.Observe(selected, true);
+        }
+
+        internal string Observe(NativeWindowRecord selected, bool foreground)
         {
             selected.Native.Validate();
-            var active = subscriptions.Observe(selected);
+            var active = subscriptions.Observe(selected, foreground);
+            desktopInput = null;
+            if (foreground && active != null)
+            {
+                IntPtr hwnd = selected.Native.Handle;
+                if (hwnd == Native.GetForegroundWindow() && Native.GetWindowRect(hwnd, out desktopRect))
+                    desktopInput = NativeDesktopImpact.LastActivity;
+            }
             return active == null ? null : active.Token;
         }
 
-        Listener Attach(NativeWindowRecord selected)
+        bool SameDesktop(IntPtr hwnd)
+        {
+            Native.RECT current;
+            if (!desktopInput.HasValue || desktopInput != NativeDesktopImpact.LastActivity)
+                return false;
+            return hwnd == Native.GetForegroundWindow() && Native.GetWindowRect(hwnd, out current) &&
+                   desktopRect.Box == current.Box;
+        }
+
+        static int[] WatchedProperties(bool foreground)
+        {
+            // The desktop also publishes geometry, range, read-only and
+            // password state. Keep background event filtering unchanged.
+            if (foreground)
+                return NativeReadSchema.Properties.Values.Select(p => p.Id)
+                    .Concat(UiaClient.Patterns.Select(p => p.Available))
+                    .Concat(new[] { AutomationElement.LabeledByProperty.Id }).Distinct().ToArray();
+            return new[] {
+                AutomationElement.HasKeyboardFocusProperty.Id, AutomationElement.NameProperty.Id,
+                AutomationElement.IsEnabledProperty.Id, AutomationElement.IsOffscreenProperty.Id,
+                ValuePattern.ValueProperty.Id, TogglePattern.ToggleStateProperty.Id,
+                ExpandCollapsePattern.ExpandCollapseStateProperty.Id, SelectionItemPattern.IsSelectedProperty.Id
+            };
+        }
+
+        Listener Attach(NativeWindowRecord selected, bool foreground)
         {
             if (NeedsRestart) return null;
             try
@@ -166,12 +210,8 @@ namespace ComputerUse.Windows
                     structure = true;
                     // HasKeyboardFocus changes are scoped. Global focus
                     // callbacks cannot be restricted to the selected window.
-                    client.AddPropertyChangedEventHandler(root, (UIA.TreeScope)5, cache, listener, new int[] {
-                        AutomationElement.HasKeyboardFocusProperty.Id, AutomationElement.NameProperty.Id,
-                        AutomationElement.IsEnabledProperty.Id, AutomationElement.IsOffscreenProperty.Id,
-                        ValuePattern.ValueProperty.Id, TogglePattern.ToggleStateProperty.Id,
-                        ExpandCollapsePattern.ExpandCollapseStateProperty.Id, SelectionItemPattern.IsSelectedProperty.Id
-                    });
+                    client.AddPropertyChangedEventHandler(root, (UIA.TreeScope)5, cache, listener,
+                                                          WatchedProperties(foreground));
                     properties = true;
                     client.AddAutomationEventHandler(20015, root, (UIA.TreeScope)5, cache, listener);
                     text = true;
@@ -195,6 +235,8 @@ namespace ComputerUse.Windows
             double start = Wire.Now, end = Math.Min(request.Deadline, start + milliseconds);
             string reason = "unavailable";
             var active = subscriptions.Current(selected);
+            if (milliseconds == 0 && !SameDesktop(selected.Native.Handle))
+                active = null;
             if (active != null && active.Owns(after))
             {
                 reason = "timeout";

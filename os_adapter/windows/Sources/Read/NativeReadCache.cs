@@ -24,6 +24,16 @@ namespace ComputerUse.Windows
         readonly HashSet<string> subtreeKeys = new HashSet<string>();
         readonly Dictionary<string, UiaElement> prefetchParents = new Dictionary<string, UiaElement>();
         readonly Dictionary<string, ArraySegment<UiaElement>> foregroundChildren;
+        // Samples belong only to one exact BuildUpdatedCache proxy. A live
+        // property fallback must never be stored here.
+        sealed class BatchMember
+        {
+            internal string Runtime;
+            internal NativeNodeRecord Body;
+            internal object Role, Password, Offscreen, Focus;
+            internal IntPtr? Handle;
+        }
+        readonly Dictionary<UiaElement, BatchMember> batch;
         readonly Dictionary<string, UiaClient.Pattern[]> patterns = new Dictionary<string, UiaClient.Pattern[]>();
         readonly NativeReadObjectKeys<UiaElement> keys;
         bool subtree;
@@ -53,7 +63,10 @@ namespace ComputerUse.Windows
             this.note = note;
             this.failedCachedRead = failedCachedRead;
             if (foreground)
+            {
                 foregroundChildren = new Dictionary<string, ArraySegment<UiaElement>>();
+                batch = new Dictionary<UiaElement, BatchMember>();
+            }
             keys = new NativeReadObjectKeys<UiaElement>(
                 NativeReadStore.Runtime, () => NativeReadStore.Token("unidentified"), check,
                 error =>
@@ -142,7 +155,10 @@ namespace ComputerUse.Windows
                     prefetchParents.Remove(id);
                 }
                 if (foregroundChildren != null)
+                {
                     foregroundChildren.Clear();
+                    batch.Clear();
+                }
                 subtree = false;
                 prefetchFailure = error.Message;
             }
@@ -153,9 +169,14 @@ namespace ComputerUse.Windows
             check();
             if (element == null || depth > 1999 || subtreeKeys.Count >= 4096)
                 return true;
-            string id = Key(element);
+            // BuildUpdatedCache already requested RuntimeId. Keep that exact
+            // sample for the key and its child edge, never for input checks.
+            string runtime = batch == null ? null : ReadCachedRuntime(element, true);
+            string id = keys.Get(element, runtime);
             if (!subtreeKeys.Add(id))
                 return true;
+            if (batch != null)
+                batch[element] = new BatchMember { Runtime = runtime };
             if (!snapshots.ContainsKey(id))
             {
                 snapshots[id] = element;
@@ -189,15 +210,18 @@ namespace ComputerUse.Windows
             // A provider's empty cache still gets the live child fallback.
             // A nonempty list projected to zero is already accounted for.
             foregroundChildren[id] = new ArraySegment<UiaElement>(children, 0, retained);
-            if (parent == null || retained != 0)
-                return true;
+            return parent == null || retained != 0 || KeepForegroundLeaf(element);
+        }
+
+        bool KeepForegroundLeaf(UiaElement element)
+        {
             try
             {
-                var hidden = element.GetCachedPropertyValue(AutomationElement.IsOffscreenProperty, true);
-                return NativeReadPrefetch.KeepForegroundBranch(
-                    retained, hidden, Equals(hidden, true)
-                        ? element.GetCachedPropertyValue(AutomationElement.HasKeyboardFocusProperty, true)
-                        : null);
+                var item = batch[element];
+                item.Offscreen = element.GetCachedPropertyValue(AutomationElement.IsOffscreenProperty, true);
+                if (Equals(item.Offscreen, true))
+                    item.Focus = element.GetCachedPropertyValue(AutomationElement.HasKeyboardFocusProperty, true);
+                return NativeReadPrefetch.KeepForegroundBranch(0, item.Offscreen, item.Focus);
             }
             catch (Exception error)
             {
@@ -219,6 +243,70 @@ namespace ComputerUse.Windows
             ArraySegment<UiaElement> projection;
             return foregroundChildren != null && foregroundChildren.TryGetValue(Key(element), out projection) &&
                    projection.Count < projection.Array.Length;
+        }
+
+        BatchMember Member(UiaElement element)
+        {
+            BatchMember item;
+            return batch != null && element != null && batch.TryGetValue(element, out item) ? item : null;
+        }
+
+        internal void RememberBody(NativeNodeRecord node)
+        {
+            var item = Member(node.Element);
+            if (item != null)
+                item.Body = node;
+        }
+
+        internal static bool CanReuseParent(NativeNodeRecord child, NativeNodeRecord parent,
+                                            UiaElement peer, IntPtr? handle)
+        {
+            // A fresh live parent, a foreign HWND or an unverified replacement
+            // must still go through KeepObservedParent. This is only the
+            // boundary of an already admitted row in this same observation.
+            if (parent.Element != peer || parent.Window != child.Window || parent.Surface != child.Surface)
+                return false;
+            if (parent.Ownership.ForeignHandle != IntPtr.Zero)
+                return false;
+            return NativeReadParentBoundary.CanReuseBody(handle, child.ObservationOnly, parent.ObservationOnly);
+        }
+
+        internal NativeNodeRecord RetainedParent(NativeNodeRecord child, UiaElement peer, IntPtr? handle)
+        {
+            var item = Member(peer);
+            if (item == null || item.Body == null)
+                return null;
+            return CanReuseParent(child, item.Body, peer, handle) ? item.Body : null;
+        }
+
+        internal bool KnownNonWindow(UiaElement element)
+        {
+            var item = Member(element);
+            return item != null && item.Role != null && item.Role as ControlType != ControlType.Window;
+        }
+
+        object CachedValue(UiaElement snapshot, int property)
+        {
+            var item = Member(snapshot);
+            if (item == null)
+                return snapshot.GetCachedPropertyValue(property, true, UnavailableArrayMember);
+            if (property == AutomationElement.ControlTypeProperty.Id)
+            {
+                if (item.Role == null)
+                    item.Role = snapshot.GetCachedPropertyValue(property, true, UnavailableArrayMember);
+                return item.Role;
+            }
+            if (property == AutomationElement.IsPasswordProperty.Id)
+            {
+                if (item.Password == null)
+                    item.Password = snapshot.GetCachedPropertyValue(property, true, UnavailableArrayMember);
+                return item.Password;
+            }
+            if (property == AutomationElement.IsOffscreenProperty.Id && item.Offscreen != null)
+                return item.Offscreen;
+            if (property == AutomationElement.HasKeyboardFocusProperty.Id && item.Focus != null)
+                return item.Focus;
+            return snapshot.GetCachedPropertyValue(property, true, UnavailableArrayMember);
         }
 
         internal UiaElement Snapshot(UiaElement element)
@@ -264,7 +352,7 @@ namespace ComputerUse.Windows
             else
             {
                 value = NativeCachedPropertyGate.Read(
-                    () => snapshot.GetCachedPropertyValue(property, true, UnavailableArrayMember),
+                    () => CachedValue(snapshot, property),
                     () => element.GetCurrentPropertyValue(property, true, UnavailableArrayMember),
                     error =>
                     {
@@ -298,12 +386,20 @@ namespace ComputerUse.Windows
         internal IntPtr? RelationHandle(UiaElement member)
         {
             check();
+            var item = Member(member);
+            if (item != null && item.Handle.HasValue)
+                return item.Handle;
             try
             {
                 // Use the same UIA default (zero) as Current.NativeWindowHandle.
                 object handle = member.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty);
                 if (handle is int)
-                    return new IntPtr((int)handle);
+                {
+                    var value = new IntPtr((int)handle);
+                    if (item != null)
+                        item.Handle = value;
+                    return value;
+                }
             }
             catch (Exception error)
             {
@@ -358,10 +454,16 @@ namespace ComputerUse.Windows
         {
             if (!subtree)
                 return null;
+            var item = Member(element);
+            return item != null ? item.Runtime : ReadCachedRuntime(element, false);
+        }
+
+        string ReadCachedRuntime(UiaElement element, bool prefetched)
+        {
             try
             {
-                var snapshot = Snapshot(element);
-                if (uncached.Contains(Key(element)))
+                var snapshot = prefetched ? element : Snapshot(element);
+                if (!prefetched && uncached.Contains(Key(element)))
                     return null;
                 object value = snapshot.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty.Id, true);
                 var runtime = value as int[];

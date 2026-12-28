@@ -58,8 +58,11 @@ namespace ComputerUse.Windows
                     Wire.Str(query, "installation");
                 break;
             case "surfaces":
-                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow,settleVisualInput");
+                Wire.Keys(query, "kind,application", "includeAccessibility,rootWindow,settleVisualInput,profile");
                 Wire.Str(query, "application");
+                if (query.ContainsKey("profile") &&
+                    (Wire.Str(query, "profile") != "foreground" || query.ContainsKey("includeAccessibility")))
+                    throw new Failure("invalid_request", "invalid foreground surface profile");
                 if (query.ContainsKey("settleVisualInput"))
                     Wire.Bool(query, "settleVisualInput");
                 if (query.ContainsKey("includeAccessibility"))
@@ -137,7 +140,7 @@ namespace ComputerUse.Windows
             case "readChange":
                 Wire.Keys(query, "kind,after,timeoutMs");
                 Wire.Str(query, "after");
-                Wire.Num(query, "timeoutMs", 1, 400, true);
+                Wire.Num(query, "timeoutMs", 0, 400, true);
                 break;
             case "capturedText":
                 Wire.Keys(query, "kind,textRef,offset,length");

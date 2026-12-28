@@ -14,7 +14,39 @@ SOURCES = (
     ROOT / "os_adapter/windows/Sources/Read/NativeReadPrefetch.cs",
     ROOT / "os_adapter/windows/Sources/Read/NativeReadParentBoundary.cs",
     ROOT / "os_adapter/windows/Sources/Read/NativeReadChildRoute.cs",
+    ROOT / "os_adapter/windows/Sources/Read/NativeReadObjectKeys.cs",
 )
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not (ROOT / "os_adapter/windows/.build/computer-use-driver.exe").is_file(),
+    reason="build the Windows driver first",
+)
+def test_ready_root_probes_wake_without_a_polling_interval():
+    # Exercise the shipping Framework worker without querying any live UIA
+    # provider. A sleep-based poll took >=10 ms even for a completed empty batch.
+    script = """
+$ErrorActionPreference = "Stop"
+$driver = [Reflection.Assembly]::LoadFrom((Resolve-Path os_adapter/windows/.build/computer-use-driver.exe))
+$flags = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+$type = $driver.GetType('ComputerUse.Windows.NativeRootProbe')
+$probe = [Activator]::CreateInstance($type, $true)
+$method = $type.GetMethod('Read', $flags)
+$arguments = @([Threading.CancellationToken]::None, 5000, $false)
+$request = [Activator]::CreateInstance($driver.GetType('ComputerUse.Windows.Request'), $flags, $null, $arguments, $null)
+$windows = [Array]::CreateInstance($driver.GetType('ComputerUse.Windows.NativeWindowRecord'), 0)
+$samples = for ($i = 0; $i -lt 13; $i++) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $roots = $method.Invoke($probe, @($windows, $request))
+    $watch.Stop()
+    if ($null -eq $roots -or $roots.Count -ne 0) { throw 'Expected an empty root batch' }
+    $watch.Elapsed.TotalMilliseconds
+}
+if (($samples | Sort-Object)[6] -ge 9) { throw 'Paid a full poll interval on a ready root probe' }
+"""
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], cwd=ROOT, check=True, timeout=12
+    )
 
 
 @pytest.mark.skipif(not CSC.exists(), reason="The Framework C# compiler is required.")
@@ -30,6 +62,24 @@ static class Program
 {
     static void Main()
     {
+        int live = 0, compared = 0;
+        var keys = new NativeReadObjectKeys<object>(
+            value => { live++; return "fresh"; }, () => "local", () => {},
+            error => { throw error; }, (a, b) => { compared++; return false; });
+        var first = new object();
+        if (keys.Get(first, "7.2") != "7.2" || keys.Get(first) != "7.2" || live != 0)
+            throw new Exception("A prefetched RuntimeId must not cause a second live query.");
+        if (keys.Get(new object(), "7.2") != "local" || compared != 1 || live != 0)
+            throw new Exception("Conflicting identities still need independent native comparison.");
+        if (keys.Get(new object(), null) != "fresh" || live != 1)
+            throw new Exception("A missing prefetched identity must keep the live fallback.");
+        if (!NativeReadParentBoundary.CanReuseBody(IntPtr.Zero, false, false) ||
+            NativeReadParentBoundary.CanReuseBody(new IntPtr(43), false, false) ||
+            NativeReadParentBoundary.CanReuseBody(null, false, false))
+            throw new Exception("A host HWND or missing handle must still follow the live boundary route.");
+        if (NativeReadParentBoundary.CanReuseBody(IntPtr.Zero, true, false) ||
+            NativeReadParentBoundary.CanReuseBody(IntPtr.Zero, false, true))
+            throw new Exception("Reusing the boundary cannot bypass a restricted reference.");
         if (NativeReadPrefetch.KeepForegroundBranch(0, true, false))
             throw new Exception("An entirely offscreen branch should not spend the foreground node budget.");
         if (!NativeReadPrefetch.KeepForegroundBranch(1, true, false) ||

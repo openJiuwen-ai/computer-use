@@ -382,6 +382,9 @@ class ConnectionPort:
         if default_surfaces and reading_foreground_tree.get() and "nativeForegroundTreeV1" in self.capabilities:
             query = dict(query, profile="foreground")
         windows_surfaces = query["kind"] == "surfaces" and self.platform == "windows"
+        prime = windows_surfaces and reading_foreground_tree.get() and "nativeReadChangePollV1" in self.capabilities
+        if prime and "profile" not in query and "includeAccessibility" not in query:
+            query = {**query, "profile": "foreground"}
         if windows_surfaces and reading_write_result.get() and "nativeVisualResponseV1" in self.capabilities:
             # Discover newly owned windows after the existing pixel grace.
             # Ordinary discovery and input preparation do not request it.
@@ -1114,14 +1117,10 @@ class ConnectionPort:
         )
         if invalid_target_condition:
             raise ValueError("Event-assisted waiting requires a compatible observed window node")
-        invalid_after = (
-            True
-            # Exact types preserve scalar validation and identity contracts.
-            # pylint: disable-next=unidiomatic-typecheck
-            if not isinstance(after, str) or not after or type(delay_ms) is not int or not 1 <= delay_ms <= 400
-            else False
-        )
-        if invalid_after:
+        minimum = 0 if "nativeReadChangePollV1" in self.capabilities else 1
+        # pylint: disable-next=unidiomatic-typecheck
+        valid_delay = type(delay_ms) is int and minimum <= delay_ms <= 400
+        if not isinstance(after, str) or not after or not valid_delay:
             raise ValueError("Invalid event-assisted wait token or delay")
         result = await self.connection.request(
             "inspect",

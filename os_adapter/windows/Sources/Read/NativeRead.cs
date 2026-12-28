@@ -209,6 +209,12 @@ namespace ComputerUse.Windows
                 trace(value);
         }
 
+        void TraceMember(string kind, string id, string name)
+        {
+            if (trace != null)
+                trace(kind + " " + id + " " + name);
+        }
+
         void RecordCachedFailure(string key, int property, Exception error)
         {
             if (cachedFailures.Count >= 128)
@@ -307,6 +313,9 @@ namespace ComputerUse.Windows
             Wire.Obj("state", "unsupported", "detail", "");
         static readonly Dictionary<string, object> MissingPattern =
             Wire.Obj("state", "unsupported", "detail", "UIA does not expose the required pattern");
+        const string NonWindowDetail = "native host scope is only requested for Window content boundaries";
+        static readonly Dictionary<string, object> NonWindowStatus =
+            Status(new NativeFieldUnavailable("unsupported", NonWindowDetail));
 
         UiaClient.Pattern[] Patterns(UiaElement e)
         {
@@ -366,7 +375,6 @@ namespace ComputerUse.Windows
 
         object Field(NativeNodeRecord node, string name, int textLimit = NativeCapturedText.PreviewUnits + 1)
         {
-            Trace("field " + node.Id + " " + name);
             var e = node.Element;
             if (name == "Win32.ClientRectangle")
             {
@@ -395,8 +403,7 @@ namespace ComputerUse.Windows
                 // the nearest native host without using title or process name.
                 object role = Get(e, AutomationElement.ControlTypeProperty);
                 if (ReferenceEquals(role, AutomationElement.NotSupported) || role as ControlType != ControlType.Window)
-                    throw new NativeFieldUnavailable(
-                        "unsupported", "native host scope is only requested for Window content boundaries");
+                    throw new NativeFieldUnavailable("unsupported", NonWindowDetail);
                 Check();
                 node.Window.Native.Validate();
                 IntPtr host = store.NativeHandle(e, request);
@@ -436,7 +443,6 @@ namespace ComputerUse.Windows
 
             if (name.StartsWith("Text.", StringComparison.Ordinal))
                 return TextReader(node, name).Field(name, textLimit);
-            RequirePattern(e, name);
             if (name == "Value.Value")
             {
                 object password = Get(e, AutomationElement.IsPasswordProperty);
@@ -630,7 +636,8 @@ namespace ComputerUse.Windows
                 return parent;
             IntPtr? handle;
             var member = cache.Parent(node.Element, out handle);
-            parent = store.KeepObservedParent(node, member, handle, request);
+            parent = cache.RetainedParent(node, member, handle) ??
+                     store.KeepObservedParent(node, member, handle, request);
             observedParents[node.Id] = parent;
             return parent;
         }
@@ -699,7 +706,7 @@ namespace ComputerUse.Windows
 
         Dictionary<string, object> Edge(NativeNodeRecord node, string property, int limit, string cursor = null)
         {
-            Trace("relation " + node.Id + " " + property);
+            TraceMember("relation", node.Id, property);
             double membershipStart = Wire.Now;
             if (node.Outside)
                 return Wire.Obj(
@@ -1053,10 +1060,10 @@ namespace ComputerUse.Windows
             internal Dictionary<string, object> Values, Statuses, Result;
             internal bool EarlyRead, TextTimedOut;
 
-            internal int UpdateCharge()
+            internal int UpdateCharge(Func<object, string> encode)
             {
                 int prior = ChargedBytes;
-                ChargedBytes = Encoding.UTF8.GetByteCount(Wire.Json(Result));
+                ChargedBytes = Encoding.UTF8.GetByteCount(encode(Result));
                 return ChargedBytes - prior;
             }
         }
@@ -1126,16 +1133,22 @@ namespace ComputerUse.Windows
                         continue;
                     }
 
-                    // Availability comes from this observation's UIA cache.
-                    // An absent optional pattern is a normal fact, not an
-                    // exception per field and node. The direct Field path
-                    // retains its existing guard for independently requested
-                    // facts. Actual provider failures still enter the catch.
+                    // Field is reached only through this pattern check.
+                    // Unavailable providers still enter the catch below.
                     AutomationPattern requiredPattern;
                     if (NativeReadSchema.RequiredPatterns.TryGetValue(field, out requiredPattern) &&
                         !Patterns(row.Node.Element).Any(pattern => pattern.Id == requiredPattern.Id))
                     {
                         row.Statuses[field] = MissingPattern;
+                        continue;
+                    }
+                    TraceMember("field", row.Node.Id, field);
+                    // A prefetched non-window role already establishes the
+                    // exact unsupported result without throwing on every row.
+                    if (field == "Win32.WindowContentScope" && cache.KnownNonWindow(row.Node.Element))
+                    {
+                        Check();
+                        row.Statuses[field] = NonWindowStatus;
                         continue;
                     }
                     object value = Field(row.Node, field, budget.RequestLimit);
@@ -1262,12 +1275,12 @@ namespace ComputerUse.Windows
             }
             else
                 ObserveForegroundFocus(root.Window);
-            string changeToken = events.Observe(root.Window);
             var rootPage = query.ContainsKey("relationPage")   ? Wire.Object(query["relationPage"])
                            : query.ContainsKey("childrenPage") ? Wire.Object(query["childrenPage"])
                                                                : null;
             bool subtreePrefetch = rootPage == null && depthLimit > 0 && root.Id == root.Window.RootNode;
             bool foreground = subtreePrefetch && query.ContainsKey("visibleOnly") && Wire.Bool(query, "visibleOnly");
+            string changeToken = events.Observe(root.Window, foreground);
             string pageProperty = rootPage != null && rootPage.ContainsKey("property") ? Wire.Str(rootPage, "property")
                                                                                        : "RawViewChildren";
             // Range records reference the same embedded objects as this edge,
@@ -1313,6 +1326,9 @@ namespace ComputerUse.Windows
             var textFields = fields.Except(ordinaryFields).ToArray();
             var ordinaryRelations = properties.Where(p => p != "Text.Children").ToArray();
             var textRelations = properties.Except(ordinaryRelations).ToArray();
+            // Only the compact boundary check can consume an admitted row.
+            // Explicit parent edges still retain their own relation evidence.
+            bool reuseParentBoundary = foreground && strictWindow && !properties.Contains("RawViewParent");
             var textBudget = texts.BeginBatch();
             var seen = new HashSet<string>();
             var outside = new HashSet<string>();
@@ -1320,6 +1336,9 @@ namespace ComputerUse.Windows
             var edges = new List<object>();
             var notes = observationNotes;
             int edgeBudget = 8000, wireBytes = 0;
+            Func<object, string> encode = Wire.Json;
+            if (foreground)
+                encode = new NativeObservationGraph.RowEncoder().Encode;
             Action<NodeRead, string[]> readEdges = (row, names) =>
             {
                 foreach (string property in names)
@@ -1352,7 +1371,7 @@ namespace ComputerUse.Windows
                     var children = Wire.Array(edge["targets"]).Cast<string>().ToArray();
                     edgeBudget -= children.Length;
                     edges.Add(edge);
-                    wireBytes += Encoding.UTF8.GetByteCount(Wire.Json(edge));
+                    wireBytes += Encoding.UTF8.GetByteCount(encode(edge));
                     foreach (string child in children)
                     {
                         bool expand = row.Depth < depthLimit &&
@@ -1417,7 +1436,7 @@ namespace ComputerUse.Windows
                     until = saved;
                 }
 
-                wireBytes += row.UpdateCharge();
+                wireBytes += row.UpdateCharge(encode);
             };
             while (pending.Count > 0 && nodes.Count < maximum || deferred.Count > 0)
             {
@@ -1495,6 +1514,8 @@ namespace ComputerUse.Windows
                     continue;
                 }
                 seen.Add(item.Item1);
+                if (reuseParentBoundary)
+                    cache.RememberBody(node);
                 structureBatch++;
                 var values = new Dictionary<string, object>();
                 var statuses = new Dictionary<string, object>();
@@ -1511,7 +1532,7 @@ namespace ComputerUse.Windows
                     rowRead.Result["requestedFields"] = ordinaryFields;
                 else if (textFields.Length != 0 || textRelations.Length != 0)
                     deferred.Add(rowRead);
-                wireBytes += rowRead.UpdateCharge();
+                wireBytes += rowRead.UpdateCharge(encode);
             }
 
             if (nodes.Count == 0)
@@ -1738,6 +1759,12 @@ namespace ComputerUse.Windows
                 NativeReadStore.Note(notes, "The selected surface directory reached 512 windows.");
             }
             var probes = NativeRootProbe.Candidates(entries, rootWindow);
+            if (accessibility && query.ContainsKey("profile") && (string)query["profile"] == "foreground")
+            {
+                IntPtr hwnd = Native.GetForegroundWindow();
+                var active = probes.FirstOrDefault(entry => entry.Native.Handle == hwnd);
+                if (active != null) events.PrimeForeground(active);
+            }
             var roots = probes.Length != 0 && accessibility && !NeedsRestart ? rootProbe.Read(probes, request) : null;
             if (NeedsRestart)
             {
@@ -1878,21 +1905,24 @@ namespace ComputerUse.Windows
             textReaders.Clear();
             cachedFailures.Clear();
             rangeNodes.Clear();
-            cache = new NativeReadCache(
-                new string[0], Check, message => NativeReadStore.Note(observationNotes, message), RecordCachedFailure);
+            // Nodes builds its exact cache after choosing a field profile.
+            // Directory and subscription checks do not read node properties.
+            cache = null;
             if (kind == "applications" || kind == "surfaces" || kind == "windowCatalogue")
                 return Directory(query);
             if (kind == "nodes")
                 return Nodes(target, query);
             if (kind == "readChange")
                 return events.Wait(session, store.Validate(target, r, true), Wire.Str(query, "after"),
-                                   (int)Wire.Num(query, "timeoutMs", 1, 400, true), r, store);
+                                   (int)Wire.Num(query, "timeoutMs", 0, 400, true), r, store);
             if (kind == "capturedText")
                 return Wire.Obj("kind", kind, "session", session, "textRef", Wire.Str(query, "textRef"), "page",
                                 texts.Page(Wire.Str(query, "textRef"),
                                            (long)Wire.Num(query, "offset", 0, 9007199254740991, true),
                                            (int)Wire.Num(query, "length", 2, NativeCapturedText.PreviewUnits, true)));
             double start = Wire.Now;
+            cache = new NativeReadCache(
+                new string[0], Check, message => NativeReadStore.Note(observationNotes, message), RecordCachedFailure);
             var node = store.ReadNode((string)target["node"], (string)target["surface"], request);
             var edge = Edge(node, Wire.Str(query, "property"), (int)Wire.Num(query, "limit", 1, 2000, true),
                             query["cursor"] as string);

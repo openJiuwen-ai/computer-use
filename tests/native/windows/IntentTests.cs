@@ -90,9 +90,10 @@ namespace ComputerUse.Windows
                 bool blocked = false;
                 int detached = 0;
                 using (var subscription = new NativeReadSubscription<NativeWindowRecord>(
-                    selected => {
+                    (selected, foreground) => {
                         threads.Add(Thread.CurrentThread.ManagedThreadId);
                         seen.Add(selected);
+                        Require(foreground == (seen.Count == 3), "incorrect window event profile");
                         return selected;
                     },
                     () => {
@@ -112,11 +113,23 @@ namespace ComputerUse.Windows
                             "a retired listener became authoritative");
                     release.Set();
                     Require(SpinWait.SpinUntil(() => subscription.Current(last) == last, 2000), "lost the new window");
+                    Require(subscription.Observe(last, true) == null, "retained a narrower background subscription");
+                    Require(SpinWait.SpinUntil(() => subscription.Current(last) == last, 2000), "lost foreground listener");
+                    Require(subscription.Observe(last, true) == last, "dropped a stable foreground listener");
                 }
-                Require(!blocked && seen.SequenceEqual(new[] { first, last }) && detached == 2,
+                Require(!blocked && seen.SequenceEqual(new[] { first, last, last }) && detached == 3,
                         "event maintenance blocked the caller or subscribed an obsolete window");
                 Require(threads.Count == 1 && !threads.Contains(Thread.CurrentThread.ManagedThreadId),
                         "UIA subscription lifecycle escaped its single worker");
+            }
+            int attempts = 0;
+            using (var retry = new NativeReadSubscription<NativeWindowRecord>(
+                (window, foreground) => ++attempts == 1 ? null : window, () => {}))
+            {
+                retry.Observe(first, true);
+                Require(SpinWait.SpinUntil(() => retry.Observe(first, true) == first, 1000),
+                        "a cold registration failure disabled all following foreground checks");
+                Require(attempts == 2, "a healthy listener should remain attached");
             }
         }
 

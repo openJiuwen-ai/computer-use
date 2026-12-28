@@ -113,12 +113,15 @@ namespace ComputerUse.Windows
                 }
             });
             double until = Math.Min(request.Deadline, Wire.Now + 1000);
+            Task[] tasks = { completion.Task };
             try
             {
                 while (!completion.Task.IsCompleted && Wire.Now < until)
                 {
                     request.Check();
-                    Thread.Sleep(10);
+                    // Wake immediately on completion, but still check the
+                    // caller's cancellation and deadline during a stalled probe.
+                    Task.WaitAny(tasks, Math.Min(10, Math.Max(1, (int)Math.Ceiling(until - Wire.Now))));
                 }
 
                 request.Check();

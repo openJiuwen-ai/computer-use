@@ -104,6 +104,7 @@ namespace ComputerUse.Windows
             var fragments = new string[rows.Length];
             var next = new Frame { Rows = rows, Fragments = fragments, Scope = scope, WorkerId = workerId, PublicId = publicId };
             var used = new HashSet<int>();
+            NativeObservationGraph.RowEncoder encoder = null;
             for (int i = 0; i < rows.Length; i++)
             {
                 if (rows[i] is int)
@@ -115,7 +116,10 @@ namespace ComputerUse.Windows
                     fragments[i] = prior.Fragments[index];
                 }
                 else
-                    fragments[i] = Wire.Json(Wire.Object(rows[i]));
+                {
+                    if (encoder == null) encoder = new NativeObservationGraph.RowEncoder();
+                    fragments[i] = encoder.Encode(Wire.Object(rows[i]));
+                }
             }
             graph["nodes"] = rows;
             return new NativeObservationGraph.Publication(graph, fragments,

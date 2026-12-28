@@ -41,7 +41,7 @@ namespace ComputerUse.Windows
             this.same = same;
             this.conflict = conflict;
         }
-        internal string Get(T value)
+        internal string Get(T value, string observedRuntime = null)
         {
             string key;
             if (keys.TryGetValue(value, out key))
@@ -49,7 +49,9 @@ namespace ComputerUse.Windows
             check();
             try
             {
-                key = runtime(value);
+                // Only the key lookup is supplied by the batch. Different
+                // native proxies still go through the same comparison below.
+                key = String.IsNullOrEmpty(observedRuntime) ? runtime(value) : observedRuntime;
             }
             catch (Exception error)
             {

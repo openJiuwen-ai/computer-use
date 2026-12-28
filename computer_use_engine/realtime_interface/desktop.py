@@ -15,6 +15,7 @@ from threading import Lock
 
 from computer_use import App, ClickOption, Computer, ComputerUseError, Frame
 from computer_use import Observation as Capture
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.delivery import repeat
 from computer_use.session.results import display_read_results
 from computer_use.session.window_catalogue import is_foreground_window
@@ -167,12 +168,18 @@ class Screen:
         self.max_side = max_side
         self.stream = None
         self.previous = None
+        self._resize_pool = None
 
     def close(self):
         stream, self.stream = self.stream, None
+        pool, self._resize_pool = self._resize_pool, None
         self.previous = None
-        if stream is not None:
-            stream.close()
+        try:
+            if stream is not None:
+                stream.close()
+        finally:
+            if pool is not None:
+                pool.shutdown()
 
     def start(self):
         if self.stream is None:
@@ -211,15 +218,46 @@ class Screen:
             and self.previous.source == (frame.width, frame.height)
         ):
             return replace(self.previous, frame=metadata)
-        image = Image.frombytes("RGB", (frame.width, frame.height), frame.pixels, "raw", "BGRX")
-        self.previous = encode(image, self.max_side, metadata)
+        source = frame.width, frame.height
+        # Splitting channels costs more than it saves on tiny images.
+        resize = max(source) > self.max_side and frame.width * frame.height >= 256 * 256
+        if sys.platform == "win32" and frame.kind == "desktop" and resize:
+            if self._resize_pool is None:
+                self._resize_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
+            image = _resize_bgrx(frame.pixels, source, self.max_side, self._resize_pool)
+            self.previous = _jpeg(image, source, metadata)
+        else:
+            image = Image.frombytes("RGB", source, frame.pixels, "raw", "BGRX")
+            self.previous = encode(image, self.max_side, metadata)
         return self.previous
+
+
+def _thumbnail(image, max_side, *, streamed):
+    gap = 1.5 if streamed and max(image.size) >= 4800 else 2.0
+    image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS, reducing_gap=gap)
+    return image
+
+
+def _resize_bgrx(pixels, source, max_side, pool):
+    # Map the immutable BGRX bytes without a full-size RGB copy. Lanczos treats
+    # channels independently, so every task uses the original sampling grid.
+    packed = Image.frombuffer("RGBX", source, pixels, "raw", "RGBX", 0, 1)
+
+    def channel(index):
+        return _thumbnail(packed.getchannel(index), max_side, streamed=True)
+
+    red = pool.submit(channel, 2)
+    green = pool.submit(channel, 1)
+    blue = channel(0)
+    return Image.merge("RGB", (red.result(), green.result(), blue))
 
 
 def encode(image, max_side, frame=None, anchor=None):
     source = image.size
-    gap = 1.5 if frame and max(source) >= 4800 else 2.0
-    image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS, reducing_gap=gap)
+    return _jpeg(_thumbnail(image, max_side, streamed=frame is not None), source, frame, anchor)
+
+
+def _jpeg(image, source, frame, anchor=None):
     buffer = BytesIO()
     image.save(buffer, "JPEG", quality=85, subsampling=0)
     return Screenshot(buffer.getvalue(), image.width, image.height, frame, anchor, source)
@@ -253,6 +291,9 @@ class Desktop:
         self._front = None
         self._paired_text = None
         self._paired_floor = 0.0
+        self._desktop_epoch = None
+        self._verified = False
+        self._inventory = None
         with ExitStack() as stack:
 
             def connect():
@@ -273,6 +314,8 @@ class Desktop:
                 # during the first UIA read. Continuous sampling retains a separate
                 # connection so a refresh never queues behind a long input.
                 share = sys.platform == "win32" and on_demand and mode == "hybrid"
+                if share:
+                    self._desktop_epoch = object()
                 self.screen = Screen(self.writer if share else connect(), max_side)
             self._encoder = (
                 stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame"))
@@ -285,6 +328,14 @@ class Desktop:
 
     def close(self):
         self._resources.close()
+
+    def _observe_inventory(self, windows):
+        if self._desktop_epoch is None:
+            return
+        inventory = tuple((w.app_id, w.window_ref, w.title, is_foreground_window(w)) for w in windows)
+        if not inventory or inventory != self._inventory:
+            self._inventory = inventory
+            self._desktop_epoch = object()
 
     def _foreground(self):
         def candidates():
@@ -304,9 +355,11 @@ class Desktop:
             candidates_for_app = [w for w in windows if w.app_is_foreground]
             if candidates_for_app:
                 self._front = name
+                self._observe_inventory(candidates_for_app)
                 active = next((w for w in candidates_for_app if is_foreground_window(w)), None)
                 ref = active.window_ref if active and len(candidates_for_app) > 1 else None
                 return self.ax.app(candidates_for_app[0].app_id), ref
+        self._observe_inventory(())
         caption = self.ax.read(view="image", visual="never").text
         found = re.search(r'^Foreground: ("(?:[^"\\]|\\.)*"); computer\.app\((\d+)\)$', caption, re.MULTILINE)
         if not found:
@@ -318,7 +371,9 @@ class Desktop:
         with self._lock, display_read_results(lambda _: None):
             app, ref = self._foreground()
             scope = {"window": ref} if ref is not None else {}
-            capture = app.read(view="tree", full=self._full, visual="never", **scope)
+            with tree_cache.desktop_observation(self._desktop_epoch) as observation:
+                capture = app.read(view="tree", full=self._full, visual="never", **scope)
+            self._verified = observation is not None and observation.verified
             if not capture.text.strip() or _MISSING.search(capture.text):
                 raise _MissingTree("Missing AX tree in SDK observation")
             return app, capture, time.time()
@@ -327,6 +382,7 @@ class Desktop:
         try:
             return self._read_foreground(issues)
         except (_MissingTree, ComputerUseError) as exc:
+            self._observe_inventory(())
             if not self._image_fallback:
                 raise
             if isinstance(exc, ComputerUseError) and (exc.effect != "none" or exc.code not in _IMAGE_FALLBACK_CODES):
@@ -342,6 +398,7 @@ class Desktop:
                 raise
             # Resolve a vanished foreground window once. Never reissue an input.
             self._front = None
+            self._observe_inventory(())
             issues.append(str(exc))
         return self._foreground_tree()
 
@@ -359,25 +416,39 @@ class Desktop:
     def _pair(self, floor, issues):
         # Start the stream alongside the foreground read. Only accept an image
         # confirmed after the new tree or input. Static pixels can be reconfirmed.
-        opening = self._encoder.submit(self.screen.start)
+        new_input = floor > self._last_input
+        if new_input and self._desktop_epoch is not None:
+            self._desktop_epoch = object()
+        epoch = self._desktop_epoch
+        overlap = epoch is not None and not new_input and self._paired_text is not None
+        pending = (
+            self._encoder.submit(self.screen.read, self._paired_floor)
+            if overlap else self._encoder.submit(self.screen.start)
+        )
         try:
             app, capture, ended = self._read_ax(issues)
         finally:
-            opening.result()
-        changed = capture is None or capture.text != self._paired_text
-        new_input = floor > self._last_input
+            image = pending.result()
+        changed = capture is None or capture.text != self._paired_text or self._desktop_epoch is not epoch
         barrier = max(floor, ended) if changed or new_input else self._paired_floor
         if new_input and not changed:
+            if self._desktop_epoch is not None:
+                # The UI may still be painting after dispatch. This check
+                # must observe the provider again, even on a quiet window.
+                self._desktop_epoch = object()
+            epoch = self._desktop_epoch
             pending = self._encoder.submit(self.screen.read, barrier)
             try:
                 next_app, other, checked = self._read_ax(issues)
             finally:
                 image = pending.result()
-            if other is None or other.text != capture.text:
+            if other is None or other.text != capture.text or self._desktop_epoch is not epoch:
                 app, capture, barrier = next_app, other, max(floor, checked)
                 if image.frame.confirmed_at < barrier:
                     image = self.screen.read(barrier)
-        else:
+        elif changed or not self._verified or image is None:
+            # A fresh walk can take longer than a frame and can update
+            # geometry without changing the printed text. Get current pixels.
             image = self.screen.read(barrier)
         self._paired_text, self._paired_floor, self._last_input = capture.text if capture else None, barrier, floor
         return app, capture, image
