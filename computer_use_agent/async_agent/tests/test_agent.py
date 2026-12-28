@@ -27,11 +27,19 @@ MODULE = "computer_use_agent.async_agent.agent"
 
 
 class Entry(unittest.IsolatedAsyncioTestCase):
-    def mock(self, answer, screen=None):
+    def mock(self, answer, screen=None, *, inline=True):
+        # Chat-only fixtures. File projection is tested with a separate transport.
+        self.enterContext(patch.dict(os.environ))
+        if inline:
+            os.environ["CUA_DEEPSEEK_IMAGES"] = "inline"
+        else:
+            os.environ.pop("CUA_DEEPSEEK_IMAGES", None)
+
         def connect(provider, key):
             return httpx.AsyncClient(transport=httpx.MockTransport(answer), headers={"Authorization": "Bearer " + key})
 
         self.enterContext(patch(MODULE + ".client", side_effect=connect))
+        self.enterContext(patch("computer_use_agent.async_agent.pictures.client", side_effect=connect))
         if screen:
             self.enterContext(patch(MODULE + ".Runtime", return_value=screen))
 
@@ -45,6 +53,12 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 AsyncAgent(**kw)
+
+    def test_cli_reports_an_unavailable_tree_separately_from_the_answer(self):
+        with patch("sys.stderr", io.StringIO()) as warnings, patch("sys.stdout", io.StringIO()) as answers:
+            __main__.notify("observation_error", code="missing_ax", reason="本次观察缺少无障碍树")
+            self.assertIn("缺少无障碍树", warnings.getvalue())
+            self.assertFalse(answers.getvalue())
 
     def test_windows_redirected_answer_preserves_unicode(self):
         with (
@@ -116,6 +130,114 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(agent.history.messages)
                 self.assertFalse(agent.journal.cut)
 
+    async def test_canonical_reply_reaches_history_and_events_but_archive_keeps_original(self):
+        raw = "fact：选中目标\n```text\nclick 2\n```"
+        requests, events = [], []
+
+        def answer(req):
+            requests.append(json.loads(req.content)["messages"])
+            return stream(raw if len(requests) == 1 else "done ok", reason="HIDDEN")
+
+        screen = Screen()
+        self.mock(answer, screen)
+        folder = self.enterContext(TemporaryDirectory())
+        agent = AsyncAgent(
+            scope="desktop",
+            log_dir=folder,
+            api_key="offline",
+            on_event=lambda kind, **data: events.append((kind, data)),
+        )
+        result = await agent.run("choose")
+        self.assertEqual(result["answer"], "ok")
+        self.assertEqual(screen.sent, ["click 2"])
+        self.assertEqual(requests[1][:-2], requests[0])
+        self.assertEqual(requests[1][-2], {"role": "assistant", "content": "fact 选中目标\nclick 2"})
+        self.assertNotIn("HIDDEN", pack(events))
+        self.assertEqual([d["actor"] for kind, d in events if kind == "request"], ["think", "fast"])
+        self.assertEqual([d["text"] for kind, d in events if kind == "fact"], ["选中目标"])
+        self.assertEqual([d["request"] for kind, d in events if kind == "submitted"], ["click 2"])
+        self.assertEqual([d["status"] for kind, d in events if kind == "receipt"], ["dispatched"])
+        log = json.loads(gzip.decompress((agent.log_path / "1/session.json.gz").read_bytes()))
+        self.assertEqual(log["calls"][0]["text"], raw)
+        changes = [e for e in log["events"] if e["kind"] == "history_correction"]
+        self.assertEqual(changes[0]["history_content"], requests[1][-2]["content"])
+        await agent.aclose()
+
+    def test_default_serial_context_and_reset(self):
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        self.assertEqual(agent.history.limit, 256 * 1024)
+        self.assertEqual(next(agent.history.window_ids), 1)
+        self.assertEqual(next(agent.history.window_ids), 2)
+        agent.reset()
+        self.assertEqual(next(agent.history.window_ids), 1)
+
+    async def test_default_projects_files_only_on_wire_through_follow_up_and_reclaims_on_close(self):
+        chat, uploads, deleted = [], [], []
+        screen = Screen()
+
+        def answer(req):
+            if req.method == "DELETE":
+                deleted.append(req.url.path)
+                return httpx.Response(200, json={"deleted": True})
+            if req.url.path.endswith("/files"):
+                uploads.append(req.url.path)
+                now = int(time.time())
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "file-api-test",
+                        "purpose": "user_data",
+                        "bytes": len(screen.image.jpeg),
+                        "created_at": now,
+                        "expires_at": now + 3600,
+                    },
+                )
+            chat.append(json.loads(req.content)["messages"])
+            return stream("done ok")
+
+        self.mock(answer, screen, inline=False)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        await agent.run("look")
+        screen.frames.clear()
+        await agent.run("repeat")
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("data:image/jpeg;base64,", pack(chat[0]))
+        self.assertNotIn("data:image/", pack(chat[1]))
+        self.assertEqual(pack(chat[1]).count("file-api-test"), 2)
+        self.assertEqual(pack(agent.history.messages).count("data:image/jpeg;base64,"), 2)
+        self.assertFalse(deleted)
+        await agent.aclose()
+        self.assertEqual(deleted, [uploads[0] + "/file-api-test"])
+
+    async def test_action_vocabulary_matches_platform_and_scope(self):
+        for platform, scope, selection, desktop in (
+            ("win32", "desktop", False, True),
+            ("darwin", "desktop", True, True),
+            ("darwin", "window", False, False),
+        ):
+            with self.subTest(platform=platform, scope=scope), patch("sys.platform", platform):
+                views = []
+
+                def answer(request, views=views):
+                    views.append(json.loads(request.content)["messages"])
+                    return stream("key enter" if len(views) == 1 else "done ok")
+
+                screen = Screen()
+                screen.scope = scope
+                self.mock(answer, screen)
+                params = {"app": "A", "title": "B"} if scope == "window" else {}
+                await AsyncAgent(scope=scope, api_key="offline", **params).run("test")
+                system = views[0][0]["content"]
+                self.assertEqual("select " in system, selection)
+                self.assertEqual("replace " in system, desktop)
+                self.assertEqual("open W" in system, desktop)
+                self.assertIn("wait 单独一行", system)
+                self.assertNotIn("@window:", system)
+                fast = json.loads(views[1][-1]["content"][-1]["text"])["本轮"]
+                self.assertEqual("select" in fast, selection)
+                self.assertEqual("replace" in fast, desktop)
+                self.assertEqual("list_windows" in fast, desktop)
+
     def windows_clients(self):
         clients = [MagicMock() for _ in range(2)]
         for client in clients:
@@ -123,9 +245,7 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         writer, reader = clients
         reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
         reader.list_windows.return_value.windows = [SimpleNamespace(app_is_foreground=True, app_id=2)]
-        sent = SimpleNamespace(
-            status="dispatched", detail="", impact=None, observation_status="available"
-        )
+        sent = SimpleNamespace(status="dispatched", detail="", impact=None, observation_status="available")
         writer.press_key.return_value = writer.click.return_value = reader.click.return_value = sent
 
         def latest(**_):
@@ -134,9 +254,12 @@ class Entry(unittest.IsolatedAsyncioTestCase):
 
         writer.watch.return_value.latest.side_effect = latest
         self.enterContext(patch("sys.platform", "win32"))
-        self.enterContext(patch(
-            "computer_use.realtime_interface.desktop.Computer", side_effect=[*clients, AssertionError("cold writer")]
-        ))
+        self.enterContext(
+            patch(
+                "computer_use.realtime_interface.desktop.Computer",
+                side_effect=[*clients, AssertionError("cold writer")],
+            )
+        )
         return clients
 
     async def test_windows_on_demand_capture_warms_writer_and_keeps_separate_element_bindings(self):
@@ -267,7 +390,12 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             return stream("click_xy 3 2" if len(views) == 1 else "done ok")
 
         self.mock(answer)
-        result = await AsyncAgent(scope="desktop", api_key="offline").run("choose")
+        events = []
+        agent = AsyncAgent(
+            scope="desktop", api_key="offline", on_event=lambda kind, **data: events.append((kind, data))
+        )
+        result = await agent.run("choose")
+        self.assertTrue(any(kind == "observation_error" and d.get("code") == "missing_ax" for kind, d in events))
         self.assertEqual((views[0]["accessibility"], views[0]["tree"]), ("unavailable", ""))
         self.assertIn("7 button Back", views[1]["tree"])
         self.assertNotIn("accessibility", views[1])

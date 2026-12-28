@@ -16,14 +16,14 @@ PROOF = (
 EVIDENCE = "复核上述历史。先写一行可核对的进展证据，再单独一行给出 HELP 或 OK。"
 GRAMMAR = (
     "操作首行 fact 加空格和简短笔记，随后每行一条命令。"
-    "命令首词只用 open、list_windows、click、double、scroll、click_xy、double_xy、scroll_xy、key、type、wait。"
+    "命令首词只用 {windows}click、double、scroll、click_xy、double_xy、scroll_xy、key、type、{select}{replace}wait。"
     "引用控件直接写数字。答复只写 done 加空格和内容。末行只写 END，观察由系统提供。"
 )
 VERIFY = (
     "深度档。由你直接处理。对照目标和实际变化，重新核实先前判断。"
-    "原方法无进展时换方法，仍无法推进就如实告知用户障碍与所需帮助。" + GRAMMAR
+    "原方法无进展时换方法，仍无法推进就如实告知用户障碍与所需帮助。"
 )
-BRIEF = "快速档。无法判断单独写 think 加问题。" + GRAMMAR
+BRIEF = "快速档。无法判断单独写 think 加问题。"
 STAY = "处理完本批还需要你自己深入判断时，首行以 fact HIGH 开头。否则照常写 fact，下一批回快速档。"
 
 
@@ -61,7 +61,12 @@ def stable(view):
 class Progress:
     """One read-only High review at a time. Never wait for its verdict."""
 
-    def __init__(self, trace, journal):
+    def __init__(self, trace, journal, *, desktop, selection):
+        self.grammar = GRAMMAR.format(
+            windows="open、list_windows、" if desktop else "",
+            select="select、" if selection else "",
+            replace="replace、" if desktop else "",
+        )
         self.t, self.j = trace, journal
         self.errors = self.fast = 0
         self.last = None
@@ -126,11 +131,11 @@ class Progress:
         part = view.messages[-1]["content"][-1]
         state = json.loads(part["text"])
         if view.actor == "think":
-            state["本轮"] = VERIFY + STAY
+            state["本轮"] = VERIFY + self.grammar + STAY
             if reason == "review":
                 state["此前的进展复核（以本次观察为准）"] = advice
         else:
-            state["本轮"] = BRIEF
+            state["本轮"] = BRIEF + self.grammar
             self.fast += 1
         part["text"] = pack(state)
         if self.fast < 2 or self.task is not None:

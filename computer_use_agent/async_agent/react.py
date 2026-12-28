@@ -6,47 +6,56 @@ import sys
 
 from computer_use.realtime_interface import MENU_SETTLE_MS
 
+from . import operand, windows
 from .common import pack
-from .device import Device
+from .device import Device, desktop_handles
 from .history import SUMMARY
 from .progress import Progress
+from .replies import history_content, output_lines
+from .targets import evidence
 from .wire import Trace, View
 
-BASE = """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。"""
-CONTROL = """每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
+SYSTEM = {
+    "role": "system",
+    "content": """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
+每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
 key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样输入。
 {open_command}
-wait 毫秒数。仅写实际需要的指令，无代码围栏。"""
-SYSTEM = {
-    "role": "system",
-    "content": "\n".join(
-        [
-            BASE,
-            CONTROL.format(
-                open_command=(
-                    'open "应用名" 打开应用。当前观察列出的窗口用 open window=N。'
-                    'list_windows 查找其他窗口，返回的引用用 open "@window:N"。两套编号独立，原样照抄。'
-                )
-            ),
-            "只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件，显式鼠标左键用 click 编号 left。也可用 double 编号、scroll 编号 down。",
-            "你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。",
-            "每轮只选一种纯文本格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。",
-            "快速档操作时可在首行写 fact 加简短笔记，随后每行一条命令。",
-            "操作后默认快速档。快速档若需深入判断，单独写 think 加具体问题，暂不操作，以深度档继续。",
-            "答复时只写 done 加给用户的准确回答。",
-            "禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。",
-        ]
-    ),
+wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
+只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
+scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
+你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。
+每轮只选一种纯文本格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。
+快速档操作时可在首行写 fact 加简短笔记，随后每行一条命令。
+操作后默认快速档。快速档若需深入判断，单独写 think 加具体问题，暂不操作，以深度档继续。
+答复时只写 done 加给用户的准确回答。
+禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。""",
+}
+
+PLATFORM = {
+    "darwin": "当前操作系统是 macOS。Command 键写 cmd，Control 键写 ctrl。",
+    "win32": "当前操作系统是 Windows。按 Windows 习惯使用快捷键，如 key ctrl+a、key alt+tab、key win+e。",
+    "linux": "当前操作系统是 Linux。",
 }
 
 
-WINDOWS = """
-当前是 Windows 桌面。按 Windows 习惯使用快捷键，如 key ctrl+a、key alt+tab、key win+e。
-open "应用名" 使用开始菜单名称，list_windows 查询正在运行的窗口。切换应用后看新观察再定位。
-树显示 unchanged 或 patch 时沿用该窗口上次未变的编号。无障碍信息不可用时只根据当前截图定位。
-type 输入文字，需要保留复杂格式时可能使用系统剪贴板。"""
+def system_prompt(*, desktop, selection):
+    lines = [
+        PLATFORM.get(sys.platform, ""),
+        SYSTEM["content"].format(open_command=windows.CONTROL if desktop else ""),
+    ]
+    if desktop:
+        lines.append('整栏改写用 replace 编号 "单行新值"，指定控件并替换全部内容。type 在当前焦点输入。')
+        if sys.platform == "win32":
+            lines.append('open "应用名" 使用开始菜单名称。无障碍信息不可用时只根据当前截图定位。')
+    lines.append(
+        "树显示 unchanged 或 patch 时沿用该窗口上次未变的编号。已选原文就是当前选区。要替换它直接 type，重新点击会改变选区。"
+    )
+    if selection:
+        lines.append(operand.CONTROL)
+    return {"role": "system", "content": "\n".join(filter(None, lines))}
 
 
 def observation(frame, events, deep, previous=None):
@@ -72,7 +81,7 @@ def observation(frame, events, deep, previous=None):
                 {
                     "观察": frame.seq,
                     "毫秒": round(frame.observed_ms),
-                    "界面": frame.view.state(after=previous.view) if previous else frame.view.state(),
+                    "界面": frame.state(previous),
                     "本轮": "深度档。深度档操作时首行写 fact 加简短笔记，记录已确定的可直接采用的结果、适用对象和未决条件，保留原文要求。随后每行一条命令。"
                     if deep
                     else "快速档",
@@ -85,7 +94,7 @@ def observation(frame, events, deep, previous=None):
 
 def has_menu(frame):
     # AX role on a numbered tree line, never a match on a document title.
-    tree = frame.view.state().get("tree") or ""
+    tree = frame.state().get("tree") or ""
     return re.search(r"(?m)^[ \t]*\d+ menu item\b", tree)
 
 
@@ -99,16 +108,15 @@ class Serial:
             observation="hybrid",
             scope=scope,
             context_limit=history.limit,
-            fast_storage="inline",
+            command_labels="space-or-colon",
             high_reasoning_replay=False,
         )
         journal.add("user", "user", text=goal)
-        self.device = Device(port, journal, cancelled)
-        self.system = SYSTEM
-        if scope == "desktop" and sys.platform == "win32":
-            self.system = dict(SYSTEM, content=SYSTEM["content"] + WINDOWS)
+        self.device = Device(port, journal, cancelled, window_ids=history.window_ids)
+        desktop, selection = desktop_handles(port), operand.supported(port)
+        self.system = system_prompt(desktop=desktop, selection=selection)
         self.previous = None
-        self.progress = Progress(self.t, journal)
+        self.progress = Progress(self.t, journal, desktop=desktop, selection=selection)
 
     @property
     def issued(self):
@@ -169,7 +177,12 @@ class Serial:
             await self.device.refresh()
             # The summary may have removed the full base of a chain of patches.
             view = self.snapshot(deep, full=True)
-        await self.progress.route(view, self.j.events(view.cut, self.history.through))
+        events = self.j.events(view.cut, self.history.through)
+        # Geometry is diagnostic only. The chosen target still belongs to the decision frame.
+        position = evidence(view.frame, self.previous, (e.value for e in events if e.kind == "receipt"))
+        if position:
+            self.t.event("target_evidence", frame=view.frame.seq, evidence=position)
+        await self.progress.route(view, events)
         self.previous = view.frame
         return view
 
@@ -198,22 +211,18 @@ class Serial:
                 )
             raise
 
-    @staticmethod
-    def output_lines(output):
-        lines = [s.strip() for s in output.splitlines() if s.strip() and s.strip() != "END"]
-        if lines:
-            lines[0] = re.sub(r"^(fact|think|done)[:：]\s*(?=\S)", r"\1 ", lines[0])
-        return lines
-
     async def loop(self):
         deep = True
         while True:
             view = await self.next_view(deep)
             call = await self.decide(view)
             output = call["text"]
-            self.history.commit(view, output, call.get("prompt_tokens"))
             cid = call["id"]
-            lines = self.output_lines(output)
+            lines = output_lines(output)
+            content = history_content(output, lines, self.device.cfg)
+            if content != output:
+                self.t.event("history_correction", call=cid, history_content=content)
+            self.history.commit(view, content, call.get("prompt_tokens"))
             if lines and lines[0].startswith("fact "):
                 self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
             verb = lines[0].split()[0] if lines else ""
@@ -241,6 +250,9 @@ class Serial:
                 await self.device.refresh()
 
     async def run(self):
+        files = self.history.files
+        if files:
+            files.begin(self.t)
         try:
             answer = await self.loop()
             self.notify("closing")
@@ -251,5 +263,9 @@ class Serial:
                 "elapsed": self.t.now(),
             }
         finally:
-            await self.progress.close()
-            await self.history.close_turn(self.t.event)
+            try:
+                await self.progress.close()
+                await self.history.close_turn(self.t.event)
+            finally:
+                if files:
+                    await files.finish()

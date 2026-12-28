@@ -20,6 +20,9 @@ def write(text):
 def notify(kind, **data):
     if kind == "accepted":
         write("已收到")
+    elif kind == "observation_error" and data.get("code") == "missing_ax":
+        sys.stderr.write(data["reason"] + "\n")
+        sys.stderr.flush()
 
 
 def input_lines(loop, queue):
@@ -92,6 +95,19 @@ async def conversation(agent):
             await asyncio.gather(turn, return_exceptions=True)
 
 
+async def run(agent, task):
+    try:
+        if task is None:
+            await conversation(agent)
+        else:
+            result = await agent.run(task)
+            write(result.get("answer") or result)
+            if agent.log_path:
+                write(f"会话日志目录 {agent.log_path}")
+    finally:
+        await agent.aclose()
+
+
 def main():
     # Windows pipes can inherit a legacy code page even with a Unicode console.
     windows_pipe = sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper) and not sys.stdout.isatty()
@@ -119,13 +135,7 @@ def main():
             log_dir=args.log_dir,
             on_event=notify,
         )
-        if args.task is None:
-            asyncio.run(conversation(agent))
-        else:
-            result = asyncio.run(agent.run(args.task))
-            write(result.get("answer") or result)
-            if agent.log_path:
-                write(f"会话日志目录 {agent.log_path}")
+        asyncio.run(run(agent, args.task))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as exc:  # noqa: BLE001 - report a failed turn at the CLI boundary

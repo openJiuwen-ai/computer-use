@@ -16,7 +16,9 @@ from .archive import Archive
 from .common import PROVIDERS, client, error
 from .history import History
 from .journal import Journal
+from .pictures import ScreenFiles
 from .react import Serial
+from .stability import SIZE
 
 
 async def _run_until_stopped(session, stop):
@@ -72,15 +74,23 @@ class AsyncAgent:
         self._on_event = on_event
         self._stop = None
         self._session = None
+        self.files = ScreenFiles(self._provider, api_key)
         self.reset()
 
     def reset(self) -> None:
         """Start a new conversation without deleting any previous archives."""
         if self._stop is not None:
             raise RuntimeError("Finish the current turn before resetting.")
-        self.journal = Journal()
-        self.history = History()
+        self.files.reset()
+        self.journal = Journal(self._notify)
+        self.history = History(files=self.files)
         self.log_path = self._log_dir / uuid4().hex if self._log_dir is not None else None
+
+    async def aclose(self) -> None:
+        """After the last turn, drain best-effort cleanup of this conversation's remote screenshots."""
+        if self._stop is not None:
+            raise RuntimeError("Stop and await the current turn before closing.")
+        await self.files.close()
 
     @property
     def accepting(self) -> bool:
@@ -102,7 +112,11 @@ class AsyncAgent:
         if kind == "closing":
             self._session = None
         elif self._on_event:
-            self._on_event(kind, **data)
+            try:
+                self._on_event(kind, **data)
+            except Exception as exc:  # noqa: BLE001 - a disconnected panel cannot invalidate an SDK receipt
+                if self.journal.trace:
+                    self.journal.trace.event("notify_error", topic=kind, error=type(exc).__name__)
 
     async def run(self, goal: str) -> dict:
         """Run one task in this conversation and return its final answer and timings."""
@@ -123,7 +137,7 @@ class AsyncAgent:
         if self.log_path:
             folder = self.log_path / str(self.journal.turn + 1)
             folder.mkdir(mode=0o700, parents=True, exist_ok=False)
-        port = Runtime("hybrid", **self._device)
+        port = Runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
         session = self._session = Serial(
             port,
             http,

@@ -3,6 +3,8 @@
 import asyncio
 import gzip
 import queue
+import shutil
+import tempfile
 
 from .common import pack
 
@@ -11,11 +13,19 @@ class Archive:
     def __init__(self, folder, log):
         self.folder, self.log = folder, log
         self.pending = queue.SimpleQueue()
+        self.seen = set()
         self.worker = asyncio.get_running_loop().run_in_executor(None, self._write)
+
+    def screen(self, checksum, image):
+        # A follow-up may send only a server file ID. Keep the decision image
+        # independently inspectable after the conversation's files expire.
+        if checksum not in self.seen:
+            self.seen.add(checksum)
+            self.pending.put(("screen", checksum, image))
 
     def seal(self, meta, body):
         # The transport discards hidden reasoning before we see the record.
-        self.pending.put((meta.copy(), body))
+        self.pending.put(("call", meta.copy(), body))
 
     async def close(self, result):
         self.pending.put(None)
@@ -27,20 +37,35 @@ class Archive:
         partial = self.folder / "session.json.gz.partial"
         waiting = {}
         cursor = 0
-        with gzip.open(partial, "xb", compresslevel=1) as out:
-            out.write(b'{"calls":[')
-            for meta, body in iter(self.pending.get, None):
-                waiting[meta["id"]] = (meta, body)
-                while cursor in waiting:
-                    row, wire = waiting.pop(cursor)
-                    row["body"] = wire.decode()
-                    if cursor:
-                        out.write(b",")
-                    out.write(pack(row).encode())
-                    cursor += 1
-            if waiting:
-                raise ValueError("Missing call before a completed request")
-            out.write(b"]")
+        with partial.open("xb") as dest, tempfile.TemporaryFile(dir=self.folder) as spool:
+            with (
+                gzip.GzipFile(fileobj=dest, mode="wb", compresslevel=1) as out,
+                gzip.GzipFile(fileobj=spool, mode="wb", compresslevel=1) as screens,
+            ):
+                out.write(b'{"calls":[')
+                screens.write(b',"screens":{')
+                first = True
+                for kind, meta, body in iter(self.pending.get, None):
+                    if kind == "screen":
+                        if not first:
+                            screens.write(b",")
+                        screens.write(pack(meta).encode() + b":" + pack(body).encode())
+                        first = False
+                        continue
+                    waiting[meta["id"]] = (meta, body)
+                    while cursor in waiting:
+                        row, wire = waiting.pop(cursor)
+                        row["body"] = wire.decode()
+                        if cursor:
+                            out.write(b",")
+                        out.write(pack(row).encode())
+                        cursor += 1
+                if waiting:
+                    raise ValueError("Missing call before a completed request")
+                out.write(b"]")
+                screens.write(b"}")
+            spool.seek(0)
+            shutil.copyfileobj(spool, dest)
 
     def _finish(self, result):
         partial = self.folder / "session.json.gz.partial"

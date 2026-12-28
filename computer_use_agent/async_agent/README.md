@@ -2,6 +2,12 @@
 
 `computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B。
 
+## 桌面助手
+
+安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。选择 DeepSeek 或百炼，临时密钥仅保留到退出程序。也可在启动前设置对应环境变量。文字可在执行中补充，语音听写使用本地识别终稿。按 Esc 停止并关麦。首次准备听写模型需要联网下载约 240 MB，文字入口可独立使用。
+
+从源码启动需要 Python 3.11–3.13、Node.js 22.12+ 和平台构建环境。使用 `uv sync --python 3.12 --no-dev --extra desktop`，随后执行 `uv run --no-sync computer-use-build` 和 `uv run --no-sync openjiuwen-cua --async-agent`。发行包的用户无需准备这些工具。详见[桌面出包](../../PACKAGING.md#桌面助手安装包)。
+
 ## 安装与运行
 
 需要 Python 3.11 以上。按[项目说明](../../README_CN.md)准备 SDK。在仓库根目录执行以下命令。Windows 更新代码后请重新构建驱动和截图程序。
@@ -13,7 +19,7 @@ uv run --no-sync computer-use-build
 uv run --no-sync computer-use-permissions
 ```
 
-用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。模型须支持图片输入，无需单独的文件上传接口。
+用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。两种模型均接收截图。DeepSeek 第一次使用某张图时直接内联，同时异步上传。后续请求优先复用 `file_id`。上传失败保留内联，文件申请一小时有效期，重置和关闭时尝试删除本次上传。设置 `CUA_DEEPSEEK_IMAGES=inline` 可关闭文件上传。百炼始终内联。
 
 ```sh
 # macOS 可从 SDK 窗口目录选择一个应用和精确标题
@@ -42,8 +48,11 @@ from computer_use_agent.async_agent import AsyncAgent
 
 async def main():
     agent = AsyncAgent(scope="desktop")
-    result = await agent.run("说明当前前台窗口中可见的内容。")
-    return result["answer"]
+    try:
+        result = await agent.run("说明当前前台窗口中可见的内容。")
+        return result["answer"]
+    finally:
+        await agent.aclose()
 
 
 if __name__ == "__main__":
@@ -54,14 +63,15 @@ if __name__ == "__main__":
 
 ## 执行流程
 
-1. [观察和输入](device.py)使用同一个同步 `Runtime`，用工作线程避免阻塞事件循环。决策接收内联截图和前台无障碍树。Windows 使用精简的 UIA 树，部分离屏分支、重复容器文本和详细排版可能省略。只有树暂时不可用且截图有效时才交付带错误信息的纯图观察，不沿用旧编号。批内输入沿用同一决策帧，默认间隔 20 毫秒。失败时记录实际请求、错误和未发送的后续操作，不能确定效果的输入不自动重放。`issued` 统计进入 SDK 且未明确报告无效果的输入请求，实际结果以观察为准。
+1. [观察和输入](device.py)使用同一个同步 `Runtime`，用工作线程避免阻塞事件循环。决策接收当前截图和前台无障碍树。Windows 使用精简的 UIA 树，部分离屏分支、重复容器文本和详细排版可能省略。只有树暂时不可用且截图有效时才交付带错误信息的纯图观察，不沿用旧编号。批内输入沿用同一决策帧，默认间隔 20 毫秒。失败时记录实际请求、错误和未发送的后续操作，不能确定效果的输入不自动重放。`issued` 统计进入 SDK 且未明确报告无效果的输入请求，实际结果以观察为准。
 2. [前台循环](react.py)从 High 起步，可以直接回答或操作。`fact` 记录已确认的信息，之后每行一条操作。收到完整、正常结束的回复后才派发。后续默认为 Fast，`think` 只交回 High，本次不会派发混写的操作。High 可用 `fact HIGH` 继续深入判断。`done` 返回用户答复。
 3. [后台复核](progress.py)从连续第二轮 Fast 开始，最多一个任务在途，两次启动至少间隔三秒。复核只能提出建议，前台在下一个决策边界读取已完成的结果。收到 `HELP` 或连续两批出错时升至 High。用户新消息使前台重新深入判断。
-4. [连续历史](history.py)只追加公开回复、真实反馈和新观察，切档不改写旧消息。按服务端用量校正估算，默认预算一百万 token。约 90% 时异步摘要已完成的旧前缀。约 95% 时等待摘要，失败保留原历史。后台调用没有设备操作权。
+4. [连续历史](history.py)只追加公开回复、真实反馈和新观察，切档不改写旧消息。按服务端用量校正估算，默认预算 262,144 token。约 90% 时异步摘要已完成的旧前缀。约 95% 时等待摘要，失败保留原历史。后台调用没有设备操作权。
+5. 窗口目录和前台统一使用带应用与标题的 `Wn` 引用。控件激活和坐标点击分别处理，反馈区分派发与已确认效果。桌面模式支持整栏替换，macOS 桌面还支持按原文选择。普通批次完成后重新观察，单独的 `wait` 只用截图检测稳定性，显式毫秒等待仍按指定时长执行。可无歧义纠正的输出按规范写入公开历史，原始输出保留在可选归档中。
 
-## 与旧入口的差异
+## 其他入口
 
-此目录只保留单会话 Serial 路线。旧版 Dynamic、单独 Fast 档位与协议参数、纯 AX 运行、独立只读问答、文件上传及旧格式回放工具均已移除。命令行名称和 `AsyncAgent.run` 入口延续使用。其他目录下的 `computer-use-agent`、`openjiuwen-cua` 和语音面板不受影响。
+完整 `live` 安装仍支持 `openjiuwen-cua --legacy` 和 `--realtime`。已有传统模型或受限操作配置的用户继续使用原路径。独立桌面模式使用全局键鼠，启动时显式选择 `--async-agent`。
 
 ## 离线验证
 

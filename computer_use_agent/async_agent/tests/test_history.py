@@ -12,7 +12,7 @@ from computer_use_agent.async_agent.wire import View
 
 class TestHistory(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.h = History(10000)
+        self.h = History(10000, files=Mock())
         self.log = Mock()
         self.next = {"role": "user", "content": "next"}
 
@@ -49,6 +49,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await waiter)
         self.assertEqual(self.h.through, 9600)
         self.assertEqual(self.h.messages, tail)
+        self.h.files.retain.assert_called_once_with(tail)
         self.assertIn("earlier evidence", pack(self.h.memo))
         self.assertEqual(
             [c.args[0] for c in self.log.call_args_list],
@@ -75,4 +76,5 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             await self.h.prepare(self.next, failed, self.log)
         self.assertEqual(pack(self.h.messages), before)
         self.assertFalse(self.h.memo)
+        self.h.files.retain.assert_not_called()
         self.assertIsNone(self.h.pending)

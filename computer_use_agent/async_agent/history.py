@@ -2,6 +2,7 @@
 
 import asyncio
 from bisect import bisect_left
+from itertools import count
 
 from .common import pack
 
@@ -44,8 +45,10 @@ def message_cost(message):
 
 
 class History:
-    def __init__(self, limit=1_000_000):
+    def __init__(self, limit=256 * 1024, *, files=None):
         self.limit = limit
+        self.files = files
+        self.window_ids = count(1)
         self.memo = []
         self.messages = []  # completed (observation, public assistant response) pairs
         self.ends = []  # cumulative input usage through each pair
@@ -58,7 +61,7 @@ class History:
 
     def commit(self, view, output, prompt_tokens):
         # The actual provider count supersedes estimates. Hidden reasoning is
-        # not part of the next request. Keep even malformed public responses.
+        # not part of the next request. The public message is final on append.
         observation = view.messages[-1]
         if not self.ends:
             self.header = message_cost(view.messages[0])
@@ -108,6 +111,8 @@ class History:
         removed = self.ends[count - 1] - self.header - message_cost(self.memo[0])
         self.ends = [n - removed for n in self.ends[count:]]
         del self.messages[: 2 * count]
+        if self.files:
+            self.files.retain(self.messages)
         log("compact_apply", pairs=count, retained=len(self.ends))
         return True
 

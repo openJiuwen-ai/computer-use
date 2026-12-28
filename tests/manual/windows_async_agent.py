@@ -119,12 +119,14 @@ def exercise(stack, directory):
         if step == 5:
             windows = [w for app in receipts[-1]["result"] for w in app["windows"] if w["title"] == second.stem]
             assert len(windows) == 1
-            return reply(f'open "{windows[0]["ref"]}"')
+            handle = windows[0]["ref"]
+            assert re.fullmatch(r"W\d+", handle)
+            return reply(f"open {handle}")
         assert other_log.read_text(encoding="utf-8").splitlines() == ["seed|False"]
         if step == 6:
             assert second.stem in tree and "Tree: full" in tree
-            number = re.search(r"\.read\(window=(\d+)\)", tree)[1]
-            return reply(f"open window={number}")
+            handle = re.search(r"(?m)^Window (W\d+):", tree)[1]
+            return reply(f"open {handle}")
         if step == 7:
             return reply(f'open "{first.stem}"')
         assert first.stem in tree and "Tree: full" in tree
@@ -135,7 +137,9 @@ def exercise(stack, directory):
 
     async def run():
         with patch.object(agent, "client", side_effect=offline):
-            return await AsyncAgent(scope="desktop", api_key="offline").run("Exercise temporary controls")
+            # Use the inline provider so the test requires only the mock chat transport.
+            instance = AsyncAgent(scope="desktop", provider="bailian", api_key="offline")
+            return await instance.run("Exercise temporary controls")
 
     result = asyncio.run(run())
     assert result["answer"] == "passed" and result["issued"] == 7, result

@@ -9,6 +9,7 @@ import httpx
 
 from .common import digest, pack
 from .history import SUMMARY_LIMIT
+from .pictures import image_usage
 
 
 @dataclass
@@ -135,6 +136,7 @@ class Trace:
         self.fast_sent = asyncio.Event()
         self.fast_sent.set()
         self.archive = None
+        self.screen_files = None
 
     def now(self):
         return round((time.perf_counter_ns() - self.zero) / 1e6, 3)
@@ -170,6 +172,16 @@ class Trace:
                 self.fast_sent.set()
 
     async def call(self, journal, view):
+        if view.actor != "summary":
+            frames = self.log.setdefault("frame_images", {})
+            key = str(view.frame.seq)
+            if key not in frames:
+                raw = view.frame.view.image.jpeg
+                frames[key] = {"checksum": digest(raw), "bytes": len(raw)}
+                if self.archive:
+                    self.archive.screen(frames[key]["checksum"], view.frame.image)
+        if self.screen_files:
+            view = self.screen_files.request(self, view)
         body = completion(self.provider, view.actor, view.messages)
         wire = pack(body).encode()
         request = self.http.build_request(
@@ -184,6 +196,7 @@ class Trace:
             actor=view.actor,
             request=digest(wire),
             request_bytes=len(wire),
+            image_usage=image_usage(view.messages),
             start=self.now(),
             reasoning_chunks=0,
             text_chunks=0,
