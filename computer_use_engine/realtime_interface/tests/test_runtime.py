@@ -458,8 +458,8 @@ class HybridTests(unittest.TestCase):
         header = "Window 1\nTree: full\n"
         rows = [f"{n} button Item number {n}" for n in range(24)]
         with rig(interval=None, prefer_diff=True) as (rt, _, reader, _), rt:
-            def sample(lines, previous=None):
-                reader.app.return_value.read.return_value = captured(header + "\n".join(lines))
+            def sample(buttons, previous=None):
+                reader.app.return_value.read.return_value = captured(header + "\n".join(buttons))
                 return rt.observe(after=previous, timeout=2)
 
             old = sample(rows)
@@ -470,8 +470,16 @@ class HybridTests(unittest.TestCase):
             self.assertIn("23 button Confirm", body)
             self.assertNotIn("40", body)
             self.assertIn("Tree: full", changed.state()["tree"])
+            for other in (
+                replace(old, _owner=object()),
+                replace(old, id=changed.id),
+                replace(old, _app=MagicMock()),
+                replace(old, _native="different"),
+                replace(old, _windows=(99,)),
+            ):
+                self.assertEqual(changed.state(after=other), changed.state())
             current = changed
-            for prefix in ([*rows[:-1], "Focus changed"], [*rows[:-1], "2 button Duplicate"], rows[-2::-1]):
+            for prefix in ([*rows[:-1], "Focus changed"], [*rows[:-1], "2 button Duplicate"], reversed(rows[:-1])):
                 current = sample([*prefix, "23 button Confirm"], current)
                 self.assertEqual(current.state(after=old), current.state())
 

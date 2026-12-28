@@ -25,6 +25,7 @@ from .catalogue import Catalogue
 from .protocol import Action
 
 _MISSING = re.compile(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", re.MULTILINE)
+_IMAGE_FALLBACK_CODES = {"observation_unavailable", "observation_incomplete", "stale_target"}
 
 
 class _MissingTree(ValueError):
@@ -69,22 +70,27 @@ class Observation:
     def state(self, *, after: Observation | None = None) -> dict:
         """Optionally compare with the last observation retained by this consumer."""
         state = json.loads(self._state)
-        if (
-            after is not None and after._owner is self._owner and after.id < self.id
-            and self._app is not None and self._app is after._app
-            and self._native == after._native and self._windows == after._windows
-            and "Tree: full" in state.get("tree", "")
-        ):
-            old, new = after.state().get("tree", ""), state["tree"]
-            if "Tree: full" not in old:
-                return state
-            mode, body = repeat.from_baseline(old, new, age=(self.finished_ns - after.finished_ns) / 1e9)
-            if mode != "patch" or _patch_preserves_structure(old, new):
-                state["tree"] = body
+        if after is None or after.id >= self.id or not after.belongs_to(self._owner):
+            return state
+        new = state.get("tree", "")
+        if self._app is None or "Tree: full" not in new:
+            return state
+        if not after.matches_window(self._app, self._native, self._windows):
+            return state
+        old = after.state().get("tree", "")
+        if "Tree: full" not in old:
+            return state
+        mode, body = repeat.from_baseline(old, new, age=(self.finished_ns - after.finished_ns) / 1e9)
+        if mode != "patch" or _patch_preserves_structure(old, new):
+            state["tree"] = body
         return state
 
     def belongs_to(self, owner: object) -> bool:
         return self._owner is owner
+
+    def matches_window(self, app: App, native: object | None, windows: tuple[int, ...]) -> bool:
+        """A tree comparison requires the same app handle, active window and published window references."""
+        return self._app is app and self._native == native and self._windows == windows
 
     def resolve_window(self, ref: int, name: str) -> int:
         """Only a reference actually published by this observation can select its window."""
@@ -123,7 +129,8 @@ class Observation:
         inline = role == "menu_item" and self._native is not None and details.get("window") == self._native
         space = (details.get("geometry.bounds") or {}).get("space")
         mac = self._platform == "macos" or (not self._platform and space == "macos:screen")
-        if mac and implicit_click and (role in {"checkbox", "check_box"} or inline):
+        pressable = role in {"checkbox", "check_box"} or inline
+        if mac and implicit_click and pressable:
             feedback["semantic"] = True
         return feedback
 
@@ -320,9 +327,9 @@ class Desktop:
         try:
             return self._read_foreground(issues)
         except (_MissingTree, ComputerUseError) as exc:
-            if not self._image_fallback or isinstance(exc, ComputerUseError) and (
-                exc.effect != "none" or exc.code not in {"observation_unavailable", "observation_incomplete", "stale_target"}
-            ):
+            if not self._image_fallback:
+                raise
+            if isinstance(exc, ComputerUseError) and (exc.effect != "none" or exc.code not in _IMAGE_FALLBACK_CODES):
                 raise
             issues.append(str(exc))
             return None, None, time.time()

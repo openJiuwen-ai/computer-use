@@ -94,8 +94,8 @@ def published_windows(text, windows):
     first = _SINGLE.fullmatch(text.partition("\n")[0])
     if first:
         ref = int(first[1])
-        item = by_id.get(ref)
-        if item and item.get("in_scope") and (not first[2] or json.loads(first[2]) == item.get("title")):
+        item = by_id.get(ref, {})
+        if item.get("in_scope") and (not first[2] or json.loads(first[2]) == item.get("title")):
             found.add(ref)
     remaining = 0
     for line in text.split("\n"):

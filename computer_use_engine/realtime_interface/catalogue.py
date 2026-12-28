@@ -249,7 +249,8 @@ class Catalogue:
                 if key in preparation
             }
         foreground = binding.get("preparation", {}).get("foreground")
-        if foreground is False or (foreground is None and info and (info.visible_window_count or 0) > 1):
+        ambiguous = foreground is None and info and (info.visible_window_count or 0) > 1
+        if foreground is False or ambiguous:
             # The input connection has just selected the application's current
             # document. Show that exact window, never the first catalogue entry.
             windows = directory(observation).get("windows", ())
