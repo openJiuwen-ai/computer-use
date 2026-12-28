@@ -944,6 +944,21 @@ textarea::placeholder {
 .mini .field {
   min-width: 0;
 }
+.mini .miniStatus {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  padding: 0 2px;
+}
+.mini .miniStatus {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.release .mini .miniStatus {
+  color: var(--amber);
+}
 .mini .miniExpand {
   max-width: 100%;
   display: flex;
