@@ -32,7 +32,8 @@ const escapeText = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const valueOfMetric = (n?: number) => (n === undefined ? "—" : String(n));
 const running = () => !!activeTask?.running;
-const deferText = () => (running() && (!dev || isRealtime())) || (isRealtime() && voiceState.remaining > 0);
+const deferText = () =>
+  (!settings.asyncAgent && running() && (!dev || isRealtime())) || (isRealtime() && voiceState.remaining > 0);
 const timeLabel = (elapsed: number) =>
   `${String(Math.floor(elapsed / 60)).padStart(2, "0")}:${((Math.floor(elapsed * 10) % 600) / 10).toFixed(1).padStart(4, "0")}`;
 function symbolPath(k: SymbolName, size = 16, style = "") {
@@ -120,7 +121,7 @@ function inputControls() {
       (running() ? stopButton() : "") +
       (voiceState.speaking ? submitButton(true) : running() && isRealtime() ? "" : submitButton())
     );
-  return micButton() + (running() ? stopButton() : submitButton());
+  return micButton() + (running() ? stopButton() + (settings.asyncAgent ? submitButton() : "") : submitButton());
 }
 function foldedMiniStatus(task: PanelTask) {
   if (!ui.folded || task.running) return "";
@@ -137,6 +138,7 @@ function foldedMiniStatusView(task: PanelTask) {
 
 function inputHint() {
   if (!dev) {
+    if (settings.asyncAgent && running()) return "补充指令…";
     if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
     const task = visibleTask();
     if (
@@ -290,6 +292,12 @@ function releaseTask() {
     const step = task.progress || task.phase;
     return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
   }
+  if (task?.reply && settings.asyncAgent && !ui.folded) {
+    const style = task.warning ? "warn" : "accent-ink";
+    return `<div class="task"><div class="row progress"><span class="${style}">${task.phase}</span>${gap}
+      ${icon("copy", "copy", "复制回复")}${icon("clear", "close", "收起回复")}</div>
+      <div class="reply" role="status">${escapeText(task.reply)}</div></div>`;
+  }
   if (task?.outcome === "needs_input") {
     if (ui.folded) return foldedMiniStatusView(task);
     return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
@@ -343,6 +351,7 @@ function popup() {
           return option("model-" + j, label, "", settings.current.id === m.id);
         })
         .join("");
+      if (settings.asyncAgent) body += item("setup", "model", "设置 API Key…", "", !!sessionRestriction());
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     }
@@ -371,7 +380,7 @@ function popup() {
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       if (voiceEnabled()) {
         body += note(
-          (isRealtime()
+          (isRealtime() || settings.asyncAgent
             ? "停顿约 1.2 秒自动发送。"
             : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
             "任务进行中可继续补充，结束后再听 5 秒。",

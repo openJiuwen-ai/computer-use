@@ -739,7 +739,7 @@ test("Windows switches workers and preserves realtime frame order during foregro
   port.send({ action: "listen", capture: "normal", realtime: false });
   const ordinary = "computer_use_agent.cli.windows_voice";
   assert.deepEqual(workers.map(proc => proc.args.at(-1)), [ordinary, "computer_use_agent.voice.native", ordinary]);
-  for (const worker of workers) assert.deepEqual(worker.args.slice(0, 5), ["-I", "-u", "-X", "utf8", "-m"]);
+  for (const worker of workers) assert.deepEqual(worker.args.slice(0, 6), ["-I", "-B", "-u", "-X", "utf8", "-m"]);
   port.close();
   for (const worker of workers) worker.emit("exit");
 });
@@ -776,4 +776,34 @@ test("both panels deliver dictation to the agent and show the submitted task on 
       }
     }
   }
+});
+
+test("the desktop agent keeps the API key out of commands, UI events and native capture", async () => {
+  const host = [], view = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: false });
+  bridge.command({ action: "configure_model", modelId: "bailian", apiKey: "bad key", request: "invalid" });
+  assert.equal(host.pop().request, "invalid");
+  bridge.host({ type: "mode", request: "invalid", success: false });
+  const setup = { action: "configure_model", modelId: "bailian", apiKey: "only-host", request: "init" };
+  bridge.command(setup);
+  assert.deepEqual(host, [{ ...setup, generation: undefined }]);
+  bridge.host({ type: "mode", asyncAgent: true, request: "init", success: true, generation: "new", mode: "normal" });
+  bridge.command({ action: "mic" });
+  const capture = native.at(-1).capture;
+  const speech = (text, final) => bridge.native({ type: "transcript", capture, utterance: "1", text, final });
+  await speech("输入旧文字。", false);
+  await speech("输入旧文字。", false);
+  await bridge.native({ type: "pause", capture, quietMs: 380 });
+  assert.equal(host.filter(f => f.type === "speech").length, 0);
+  await speech("输入新文字。", true);
+  await speech("输入新文字。", true);
+  assert.deepEqual(host.filter(f => f.type === "speech").map(f => f.text), ["输入新文字。"]);
+  assert.equal(host.at(-1).start, true);
+  assert.equal(host.at(-1).generation, "new");
+  bridge.command({ action: "submit", text: "继续" });
+  assert.equal(host.at(-1).type, "text");
+  assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
 });

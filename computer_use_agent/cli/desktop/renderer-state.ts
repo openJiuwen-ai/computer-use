@@ -21,6 +21,7 @@ interface ModelChoice {
   label?: string;
   model?: string;
   protocol?: string;
+  ready?: boolean;
 }
 interface ToolCall {
   id: string;
@@ -49,6 +50,7 @@ const bridge = window.panel;
 const dev = bridge.dev;
 const drafts = new Map<string, string>();
 const settings = {
+  asyncAgent: false,
   catalog: false,
   models: [] as ModelChoice[],
   current: { id: "", mode: "normal" } as ModelChoice,
@@ -62,13 +64,14 @@ const settings = {
   notice: "",
 };
 const voiceState = { downloading: false, active: false, preparing: false, preparationText: "", speaking: false, recordingFirst: false, transcript: "", remaining: 0 };
-const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "" };
+const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "", setup: "" };
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
 
 function configure(event: PanelEvent) {
+  settings.asyncAgent = event.asyncAgent === true;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
   settings.catalog = Array.isArray(event.models) && event.models.length > 0;
   settings.models = settings.catalog
@@ -80,6 +83,7 @@ function configure(event: PanelEvent) {
   settings.current = settings.models.find((m) => m.id === (event.modelId ?? mode)) ?? { id: mode, mode };
   settings.globalInput = event.globalInput;
   settings.configured = event.configured !== false;
+  ui.setup = settings.asyncAgent && !settings.configured ? settings.current.id : "";
   settings.configError = asText(event.configError);
   settings.conversation = asText(event.conversation) || asText(event.sessionId) || asText(event.generation);
 }
@@ -174,6 +178,7 @@ class PanelTask {
   private readonly instructions = new Map<string, string>();
   source = "";
   vision = "";
+  missingAX = false;
   reason = "";
   frames?: number;
   calls?: number;
@@ -330,6 +335,7 @@ class PanelTask {
     if (typeof message.frames === "number") this.frames = message.frames;
     if (typeof message.corrections === "number") this.corrections = message.corrections;
     if (typeof message.tokens === "number") this.tokens = message.tokens;
+    if (typeof message.missingAX === "boolean") this.missingAX = message.missingAX;
     if (type === "vision" || message.visionState) {
       this.vision = asText(message.visionState || message.state);
       if (dev) {
@@ -356,6 +362,10 @@ class PanelTask {
         if (step.end === undefined) step.interrupted = true;
       }
       this.outcome = type === "cancelled" || type === "error" ? type : asText(message.outcome);
+      if (!dev && settings.asyncAgent) {
+        this.reply = asText(message.text);
+        return;
+      }
       if (!dev) {
         // Keep this id for late acknowledgements and follow-ups, but return to the compact input on success.
         this.reply = this.outcome === "needs_input" ? asText(message.text) : "";

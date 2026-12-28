@@ -590,3 +590,23 @@ test("release shows the submitted task and current step while keeping drafts and
     assert.equal(editor.value, "留着手写草稿");
   }
 });
+
+test("the desktop agent shows replies and allows a typed supplement alongside Stop", () => {
+  const ui = panel(false, true);
+  ui.configure({
+    type: "status", asyncAgent: true, configured: true, modelId: "deepseek",
+    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal", ready: true}],
+  });
+  const task = new ui.PanelTask("1", { kind: "text", text: "开始" });
+  ui.setTask(task);
+  ui.editor.value = "继续";
+  assert.equal(ui.deferText(), false);
+  assert.match(ui.inputControls(), /data-act="stop"/);
+  assert.match(ui.inputControls(), /data-act="submit"/);
+  task.receive({ type: "status", busy: true, step: true, text: "正在执行 click" });
+  assert.match(ui.releaseTask(), /正在执行 click/);
+  task.receive({ type: "status", busy: false, outcome: "answered", text: "<a>回答" });
+  assert.match(ui.releaseTask(), /&lt;a&gt;回答/);
+  assert.doesNotMatch(ui.releaseTask(), /<a>/);
+  assert.match(ui.releaseTask(), /data-act="copy"/);
+});

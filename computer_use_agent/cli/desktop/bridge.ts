@@ -36,6 +36,7 @@ export class Bridge {
   private local: Frame = {};
   private opening?: Promise<void>;
   private realtime: boolean;
+  private asyncAgent = false;
   constructor(
     private ports: Ports,
     private dev: boolean,
@@ -201,6 +202,7 @@ export class Bridge {
         break;
       case "switch_mode":
       case "switch_model":
+      case "configure_model":
       case "new_session":
         if (this.busy || this.capture || this.recordings.size || this.switching || typeof request !== "string") {
           this.ports.view({
@@ -210,6 +212,12 @@ export class Bridge {
             text: "请等待任务结束并关麦。",
           });
           return;
+        }
+        if (action === "configure_model") {
+          if (!this.asyncAgent || typeof msg.apiKey !== "string" || msg.apiKey.length > 4096) return;
+          this.switching = request;
+          this.write({ action, request, modelId: msg.modelId, apiKey: msg.apiKey });
+          break;
         }
         this.switching = request;
         this.write({ action, request, mode: msg.mode, modelId: msg.modelId });
@@ -250,7 +258,7 @@ export class Bridge {
         this.preparing = this.windows;
         if (!this.realtime) {
           this.write({ type: "mic_open", capture: this.capture });
-          const recording = new LocalCapture(this.capture, this.dev);
+          const recording = new LocalCapture(this.capture, this.dev, this.asyncAgent);
           if (this.recordings.size || (this.busy && this.linked && !this.stopping)) {
             recording.guard(() => this.releaseGuard(recording));
             if (this.busy && !this.stopping) {
@@ -314,7 +322,8 @@ export class Bridge {
       const frame = recording.accept(msg);
       if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
       else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
-      if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
+      if (frame && (!this.asyncAgent || frame.event === "final") &&
+          !this.stopping && (this.busy || (this.token && this.linked))) {
         this.busy = this.linked = true;
         const { text, capture, utterance } = frame;
         this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
@@ -461,6 +470,8 @@ export class Bridge {
       }
     }
     if (msg.generation !== this.generation) return;
+    if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id))
+      this.asyncAgent = msg.asyncAgent === true;
     if (msg.type === "trace" && !this.dev) return;
     if (msg.id) {
       if (!this.realtime && this.stopping) {

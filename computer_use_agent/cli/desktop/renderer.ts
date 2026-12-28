@@ -1,6 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 const editor = document.querySelector("textarea")!;
+const provider = document.querySelector<HTMLSelectElement>("#provider")!;
+const apiKey = document.querySelector<HTMLInputElement>("#apiKey")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
 const element = (id: string) => document.getElementById(id)!;
@@ -84,11 +86,30 @@ function fitWindow() {
   lastSize = size;
 }
 function render() {
+  const setup = !!ui.setup;
+  if (setup) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
   update(headerBar, heading);
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), dev && !ui.folded ? issueView() : "");
+  update(element("issue"), (dev || setup || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
+  element("credentials").hidden = !setup;
+  element("content").hidden = setup;
+  if (setup) {
+    update(provider, settings.models.map((m) => `<option value="${escapeText(m.id)}">${escapeText(modelName(m))}</option>`).join(""));
+    provider.value = ui.setup;
+    element("cancelKey").hidden = !settings.configured;
+    (element("applyKey") as HTMLButtonElement).disabled = !!settings.switching;
+  } else apiKey.value = "";
+  const missingAX = visibleTask()?.missingAX;
+  const scope = settings.asyncAgent && !setup && !ui.folded && (!running() || missingAX);
+  update(
+    element("scope"),
+    scope
+      ? `<div class="row">${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : "全局键鼠 · 截图与无障碍树"}
+        ${button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
+      : "",
+  );
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
   update(element("miniClose"), mini ? closeButton : "");
@@ -115,10 +136,14 @@ function checkPermissions(guide = false) {
   bridge.send({ action: guide ? "open_permission_guide" : "check_permissions", request: settings.checking });
 }
 function selectModel(model?: ModelChoice) {
-  if (settings.switching) return;
+  if (settings.switching || ui.setup) return;
   const restriction = sessionRestriction();
   if (restriction) {
     if (dev) tell(restriction);
+    return;
+  }
+  if (model && settings.asyncAgent && !model.ready) {
+    ui.setup = model.id;
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -137,6 +162,21 @@ function act(action: string) {
   const previous = ui.menu;
   ui.menu = "";
   switch (action) {
+    case "setup":
+      if (!sessionRestriction() && !settings.switching) ui.setup = settings.current.id;
+      break;
+    case "cancelKey":
+      if (settings.configured && !settings.switching) ui.setup = "";
+      break;
+    case "applyKey": {
+      if (!ui.setup || settings.switching || sessionRestriction()) break;
+      const key = apiKey.value.trim();
+      if (!key) return tell("请输入 API Key");
+      settings.switching = crypto.randomUUID();
+      bridge.send({ action: "configure_model", request: settings.switching, modelId: ui.setup, apiKey: key });
+      apiKey.value = "";
+      break;
+    }
     case "commands":
     case "model":
     case "perms":
@@ -188,7 +228,7 @@ function act(action: string) {
       break;
     }
     case "submit":
-      if (!editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
+      if (ui.setup || !editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
       submitted = editor.value;
       bridge.send({ action, text: submitted.trim() });
       break;
@@ -311,7 +351,9 @@ document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   const mod = event.metaKey || event.ctrlKey;
   let action = "";
-  if (event.key === "Escape") action = "interrupt";
+  if (ui.setup && event.key === "Enter" && event.target === apiKey) action = "applyKey";
+  else if (ui.setup && event.key === "Escape") action = "cancelKey";
+  else if (event.key === "Escape") action = "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
   else if (mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
@@ -320,6 +362,10 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     if (!event.repeat) act(action);
   }
+});
+provider.addEventListener("change", () => {
+  ui.setup = provider.value;
+  apiKey.value = "";
 });
 editor.addEventListener("input", () => {
   update(element("controls"), inputControls());

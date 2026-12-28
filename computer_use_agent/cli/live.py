@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Text and native dictation clients for the standard ComputerUseAgent."""
+"""Desktop panel for AsyncAgent, the traditional Agent and native realtime models."""
 
 import argparse
 import asyncio
@@ -190,7 +190,6 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
     async with create_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
-
         compact = command_only and not dev
 
         def publish(text, busy, step=False):
@@ -262,7 +261,7 @@ def _driver_permissions(guide):
     flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
     if not all(isinstance(value, bool) for value in flags.values()):
         raise ValueError("Invalid driver permission response")
-    if sys.platform == "darwin" and Path(status.get("executable") or "").match(MACOS_PARENT_DRIVER):
+    if sys.platform == "darwin" and Path(status.get("executable") or "").match(str(MACOS_PARENT_DRIVER)):
         if guide and not all(flags.values()):
             pane = "Privacy_ScreenCapture" if flags["accessibility"] and flags["input"] else "Privacy_Accessibility"
             subprocess.run(
@@ -433,8 +432,8 @@ async def serve(
                 except ImportError:
                     pass
         active = await open_model(stack, selected, send)
-        configured = mode == "normal" or not active.config_error
         fields = panel_fields()
+        configured = fields.get("configured", True) if mode == "normal" else not active.config_error
         if mode != "normal":
             send(
                 {
@@ -451,10 +450,16 @@ async def serve(
                 continue
             if event.get("generation") != generation:
                 continue
-            if event.get("action") in ("switch_model", "switch_mode", "new_session"):
+            if event.get("action") in ("switch_model", "switch_mode", "new_session", "configure_model"):
                 # Always acknowledge the request so the panel can leave its pending state on failure.
                 key = _selection(event, selected, modes, catalog)
                 fresh = event["action"] == "new_session"
+                if event["action"] == "configure_model" and not active.busy and hasattr(catalog, "configure"):
+                    try:
+                        key = catalog.configure(event)
+                    except SelectionError as exc:
+                        send({"type": "mode", "success": False, "request": event.get("request"), "text": str(exc)})
+                        continue
                 if key is None:
                     ready, reason = None, "请选择列表中的其他模型。"
                 elif fresh and not configured:
@@ -468,6 +473,7 @@ async def serve(
                     selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
                     fields = panel_fields()
+                    configured = fields.get("configured", True)
                 if fresh:
                     send(
                         {
@@ -512,6 +518,8 @@ def _preload_ordinary_agent():
 
 
 def _scope_hint(active, mode, restricted):
+    if getattr(active, "scope_hint", None):
+        return active.scope_hint
     if mode == "realtime":
         return (
             "仅观察 · 未共享窗口"
@@ -534,6 +542,13 @@ async def launch(args, settings):
     realtime = bool(catalog and catalog.mode(selected) == "realtime")
 
     extra = {"dev": True} if getattr(args, "dev", False) and args.text is None else {}
+    if getattr(args, "async_agent", False):
+        from .async_session import AsyncModels
+
+        models = AsyncModels()
+        async with _panel_channel(**extra) as (reader, write):
+            await serve(reader, write, catalog=models, normal=models.open, **extra)
+        return None
 
     def normal(send, key=None):
         options = {"command_only": False} if args.text is not None else extra
@@ -616,9 +631,12 @@ def _select_model(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="openJiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
+        description="openJiuwen CUA · 文字和本机听写操作桌面。指令和任务观察将发送给模型。",
         allow_abbrev=False,
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面助手，启用全局键鼠及无障碍树和截图")
+    mode.add_argument("--legacy", action="store_true", help="使用原版 ComputerUseAgent 悬浮窗")
     parser.add_argument(
         "--realtime",
         action="store_true",
@@ -646,12 +664,23 @@ def main(argv=None):
         parser.error("请提供非空指令")
     if args.voice and args.text is not None:
         parser.error("语音模式和 --text 不能同时使用")
+    traditional = any((args.config, args.model_id, args.realtime, args.realtime_config, args.voice, args.text))
+    if args.async_agent and traditional:
+        parser.error("--async-agent 仅用于独立桌面悬浮窗，不能与传统或实时入口参数混用。")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
-        args.catalog = _select_model(args)
+        args.catalog = None if args.async_agent else _select_model(args)
         if args.realtime and not args.catalog and not args.voice:
             return _realtime_panel(args.realtime_config, **({"dev": True} if args.dev else {}))
-        settings = None if args.catalog else settings_for(args)
+        settings = None
+        if not args.catalog and not args.async_agent:
+            try:
+                settings = settings_for(args)
+            except ValueError:
+                # Never broaden a legacy desktop permission or send a custom endpoint's credentials elsewhere.
+                if traditional or args.legacy or read() or os.getenv("QWEN_BASE_URL"):
+                    raise
+                args.async_agent = True
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
         # The optional voice console is itself the terminal, so its prompts must stay visible.

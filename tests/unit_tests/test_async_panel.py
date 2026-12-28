@@ -1,0 +1,173 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Offline tests for the Live panel's AsyncAgent boundary. No desktop or model calls."""
+
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from computer_use_agent import async_agent
+from computer_use_agent.cli import live
+from computer_use_agent.cli.async_session import AsyncModels, AsyncSession
+
+pytestmark = pytest.mark.usefixtures("isolated_realtime")
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_keys(monkeypatch):
+    for name in ("DEEPSEEK_API_KEY", "MODEL_NAME", "OPENAI_MODEL", "QWEN_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_only_clean_desktop_launch_defaults_to_async(monkeypatch):
+    launch = AsyncMock(return_value=None)
+    monkeypatch.setattr(live, "launch", launch)
+    assert live.main([]) == 0
+    assert launch.await_args.args[0].async_agent
+    assert live.main(["--legacy"]) == 1
+    assert launch.await_count == 1
+    monkeypatch.setattr(live, "read", lambda *_: {"allow_global_input": False})
+    assert live.main([]) == 1
+    assert launch.await_count == 1
+    with pytest.raises(SystemExit):
+        live.main(["--async-agent", "--realtime"])
+
+
+def test_first_launch_accepts_only_built_in_providers_and_never_echoes_keys(monkeypatch):
+    agent = Mock(
+        accepting=False, run=AsyncMock(return_value={"status": "reported", "answer": "完成"}), aclose=AsyncMock()
+    )
+    create = Mock(return_value=agent)
+    monkeypatch.setitem(vars(async_agent), "AsyncAgent", create)
+    sent = []
+
+    async def commands():
+        assert sent[-1]["asyncAgent"] and not sent[-1]["configured"]
+        assert not any(m["ready"] for m in sent[-1]["models"])
+        for provider, key in (("another", "secret"), ("deepseek", "invalid secret")):
+            yield {"action": "configure_model", "modelId": provider, "apiKey": key, "request": "a"}
+            assert not sent[-1]["success"]
+            create.assert_not_called()
+        yield {"action": "configure_model", "modelId": "bailian", "apiKey": "secret", "request": "b"}
+        assert sent[-1]["configured"] and sent[-1]["success"] and sent[-1]["globalInput"]
+        assert sent[-1]["modelId"] == "bailian" and not sent[-1]["models"][0]["ready"]
+        generation = sent[-1]["generation"]
+        yield {"type": "text", "text": "stale", "generation": "old"}
+        yield {"type": "text", "text": "hello", "generation": generation}
+        await asyncio.sleep(0)
+        assert sent[-1]["text"] == "完成"
+        agent.run.assert_awaited_once_with("hello")
+        yield {"action": "new_session", "request": "c", "generation": generation}
+        assert sent[-1]["success"] and sent[-1]["generation"] != generation
+
+    async def lines():
+        async for event in commands():
+            yield json.dumps(event).encode() + b"\n"
+
+    @asynccontextmanager
+    async def channel(**_):
+        yield lines(), lambda data: sent.append(json.loads(data))
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    monkeypatch.setattr(live, "settings_for", Mock(side_effect=AssertionError("must not load legacy settings")))
+    with monkeypatch.context() as detached:
+        detached.setattr(sys, "stdout", None)
+        detached.setattr(sys, "stderr", None)
+        assert live.main(["--async-agent"]) == 0
+    assert create.call_count == agent.aclose.await_count == 2
+    for call in create.call_args_list:
+        assert call.kwargs["provider"] == "bailian" and call.kwargs["api_key"] == "secret"
+        assert call.kwargs["scope"] == "desktop" and call.kwargs["observation"] == "hybrid"
+    assert "secret" not in str(sent)
+
+
+def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        events = []
+        agent = Mock(accepting=False, aclose=AsyncMock(), stop=stopped.set)
+        create = Mock(return_value=agent)
+        monkeypatch.setitem(vars(async_agent), "AsyncAgent", create)
+
+        async def turn(goal):
+            if goal == "问进度":
+                return {"status": "reported", "answer": "已停止输入"}
+            assert goal == "开始"
+            agent.accepting = True
+            started.set()
+            await stopped.wait()
+            agent.accepting = False
+            return {"status": "stopped"}
+
+        agent.run = AsyncMock(side_effect=turn)
+        session = AsyncSession(events.append, "deepseek", "secret")
+        session.submit("开始")
+        await started.wait()
+        session.submit("补充文字")
+        phrase = {"id": "2", "type": "speech", "capture": "x", "utterance": "1", "seq": 2, "version": 1}
+        await session.receive(dict(phrase, event="update", text="未确认"))
+        for _ in range(2):
+            await session.receive(dict(phrase, event="final", text="语音补充"))
+        assert [c.args[0] for c in agent.send.call_args_list] == ["补充文字", "语音补充"]
+        callback = create.call_args.kwargs["on_event"]
+        callback("observation_error", code="missing_ax", actor="observer")
+        callback("submitted", request="type 秘密")
+        assert events[-1]["missingAX"]
+        assert "type" in events[-1]["text"] and "秘密" not in str(events)
+        session.submit(None)
+        await session.worker
+        assert events[-1]["id"] == "3" and events[-1]["outcome"] == "stopped"
+        session.submit("问进度")
+        await session.worker
+        assert events[-1]["text"] == "已停止输入" and events[-1]["outcome"] == "answered"
+        assert not events[-1]["missingAX"]
+        await session.close()
+        agent.aclose.assert_awaited_once()
+        create.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_stop_before_reader_yields_never_starts_a_turn(monkeypatch):
+    async def run():
+        agent = Mock(accepting=False, aclose=AsyncMock(), run=AsyncMock())
+        monkeypatch.setitem(vars(async_agent), "AsyncAgent", Mock(return_value=agent))
+        events = []
+        session = AsyncSession(events.append, "deepseek", "secret")
+        session.submit("开始")
+        session.submit(None)
+        await session.worker
+        agent.run.assert_not_awaited()
+        assert events[-1]["outcome"] == "stopped"
+        await session.close()
+
+    asyncio.run(run())
+
+
+def test_provider_env_does_not_use_generic_authorization(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "private")
+    monkeypatch.setenv("API_KEY", "private")
+    assert not AsyncModels().panel("deepseek")["configured"]
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "other-private")
+    models = AsyncModels()
+    assert models.default == "bailian" and not models.panel("deepseek")["configured"]
+    assert "private" not in repr(models)
+
+
+def test_provider_http_error_shows_code_without_body(monkeypatch):
+    async def run():
+        failure = RuntimeError("HTTP 401 private")
+        agent = Mock(accepting=False, aclose=AsyncMock(), run=AsyncMock(side_effect=failure))
+        monkeypatch.setitem(vars(async_agent), "AsyncAgent", Mock(return_value=agent))
+        events = []
+        session = AsyncSession(events.append, "deepseek", "secret")
+        session.submit("开始")
+        await session.worker
+        assert "401" in events[-1]["text"] and "private" not in str(events)
+        await session.close()
+
+    asyncio.run(run())
