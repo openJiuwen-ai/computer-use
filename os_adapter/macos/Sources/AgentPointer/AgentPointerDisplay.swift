@@ -81,7 +81,7 @@ import QuartzCore
         appearance?.cancelFeedback()
     }
 
-    private func accept(_ frame: AgentPointerFrame) {
+    func accept(_ frame: AgentPointerFrame) {
         let now = ProcessInfo.processInfo.systemUptime
         if frame.kind != .observe { lastNotice = now }
         switch frame.kind {
@@ -97,8 +97,12 @@ import QuartzCore
             if hold.owner != nil && frame.continuesHold == true { return }
             hold = AgentPointerHold()
             role = frame.role
+            if !physical || frame.global != true {
+                revision &+= 1
+                target = nil
+                hide()
+            }
             physical = frame.global == true
-            if !physical { handoff.stop() }
             button = frame.button ?? "left"
             dragging = false
             clearFeedback()
@@ -139,21 +143,10 @@ import QuartzCore
         }
     }
 
-    /// Reads do not move an onscreen target. Keep the new observed surface so
-    /// a dismissed/hidden transient cannot strand the marker forever.
+    /// Observations alone never place a cursor at a guessed window centre.
     func observe(_ window: AgentPointerSurface) {
-        guard !visualState.expired else { return }
+        guard target != nil, !visualState.expired else { return }
         observedWindow = window
-        guard !active, target == nil else { return }
-        revision &+= 1
-        panel?.orderOut(nil)
-        clearFeedback()
-        visualState.observeNewWindow(at: ProcessInfo.processInfo.systemUptime)
-        target = Target(
-            window: window, point: nil,
-            restingOffset: CGPoint(x: window.frame.width / 2, y: window.frame.height / 2))
-        startTimer()
-        tick()
     }
 
     private func rememberAnchor(_ target: Target) {
@@ -228,7 +221,7 @@ import QuartzCore
         updateAppearance()
         // Failure cancels feedback, not the attempted position. Do not move
         // back to an older control or discard unresolved geometry.
-        if !success { handoff.stop(); role = nil; clearFeedback() }
+        if !success { hide(); role = nil; clearFeedback() }
         if target == nil { hide() }
     }
 
@@ -281,7 +274,7 @@ import QuartzCore
         let glyph = AgentPointerCursor.resolve(
             state: state, role: role, system: system, activeFor: active ? now - activeSince : 0,
             gesture: now < gestureUntil || pulsePending > 0 || direction != nil, drop: now < dropUntil)
-        appearance?.show(glyph)
+        appearance?.showPointer(physical, role: glyph)
     }
 
     private func tick() {
@@ -308,7 +301,12 @@ import QuartzCore
         // A hung geometry provider must not freeze a stale overlay over the
         // user's next window. Also coalesce dense drag events to <= 12.5 Hz;
         // Core Animation renders movement independently at display refresh.
-        handoff.update(at: now, holding: hold.owner != nil || active)
+        if physical {
+            guard handoff.update(at: now, holding: hold.owner != nil || active) else { return }
+        } else if !active && hold.owner == nil && now - lastNotice > 0.85 {
+            hide()
+            return
+        }
         if busy, now - lastPaint > 0.3 {
             handoff.restore()
             panel?.orderOut(nil)
@@ -317,9 +315,9 @@ import QuartzCore
         guard !busy, let target else { return }
         busy = true
         lastQuery = now
-        let revision = revision, ownWindows = Self.windowIDs
+        let revision = revision, ownWindows = Self.windowIDs, decoration = NativeDesktopDecoration.windowTitle
         queue.async { [weak self] in
-            let picture = Self.picture(target, excluding: ownWindows)
+            let picture = Self.picture(target, excluding: ownWindows, decoration: decoration)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.busy = false
@@ -354,14 +352,17 @@ import QuartzCore
         }
     }
 
-    nonisolated private static func picture(_ target: Target, excluding: Set<CGWindowID>) -> Resolution {
+    nonisolated private static func picture(
+        _ target: Target, excluding: Set<CGWindowID>, decoration: String
+    ) -> Resolution {
         guard
             let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]]
         else { return .unavailable }
         let windows = raw.filter { item in
             guard let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return false }
-            return !excluding.contains(id) && (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0
+            return !excluding.contains(id) && item[kCGWindowName as String] as? String != decoration
+                && (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0
         }
         func frame(_ item: [String: Any]) -> CGRect? {
             guard let raw = item[kCGWindowBounds as String] as? [String: Any],
@@ -416,14 +417,19 @@ import QuartzCore
         guard let panel, let appearance else { return }
         // A new panel missed by an in-flight capture can appear on the next timer tick.
         if !panel.isVisible && NativeDecorationCapture.inProgress { return }
-        let frame = AgentPointerGeometry.appKit(picture.frame, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)
-        let newWindow = shownWindow != picture.windowID || shownPID != picture.pid
+        let canvas = AgentPointerGeometry.canvas(picture.frame)
+        let frame = AgentPointerGeometry.appKit(canvas, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)
+        let newWindow = !panel.isVisible || shownWindow != picture.windowID || shownPID != picture.pid
         let movedWindow = panel.frame != frame
-        let position = CGPoint(x: picture.point.x - picture.frame.minX, y: picture.frame.maxY - picture.point.y)
+        let position = CGPoint(x: picture.point.x - canvas.minX, y: canvas.maxY - picture.point.y)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         panel.setFrame(frame, display: false)
         CATransaction.commit()
+        if newWindow || lastPoint != picture.point {
+            let tip = CGPoint(x: frame.minX + position.x, y: frame.minY + position.y)
+            appearance.orientArrow(AgentPointerGeometry.orientation(at: tip, screens: NSScreen.screens.map(\.frame)))
+        }
         lastPoint = picture.point
         appearance.moveTo(
             position, animated: !newWindow && !movedWindow, appear: newWindow,
@@ -446,14 +452,19 @@ import QuartzCore
             releasePending = false
         }
         updateAppearance()
-        // Keep decoration immediately above its actual surface, at the same
-        // level. WindowServer then composites transparent recording overlays,
-        // occluders and window switches correctly. A front window's rectangle
-        // alone is not evidence that its pixels cover the target.
-        panel.level = NSWindow.Level(rawValue: picture.level)
-        panel.order(.above, relativeTo: Int(picture.windowID))
+        // Global cursor artwork must survive an adjacent window covering its
+        // tail. Directed feedback stays next to the addressed surface.
+        if physical && !handoff.update(at: ProcessInfo.processInfo.systemUptime,
+                                       holding: hold.owner != nil || active, ready: true) { return }
+        if physical {
+            panel.level = .popUpMenu
+            panel.orderFrontRegardless()
+        } else {
+            panel.level = NSWindow.Level(rawValue: picture.level)
+            panel.order(.above, relativeTo: Int(picture.windowID))
+        }
         lastPaint = ProcessInfo.processInfo.systemUptime
-        handoff.update(at: lastPaint, holding: hold.owner != nil || active, painted: panel.isVisible)
+        if !panel.isVisible { handoff.restore() }
         shownWindow = picture.windowID
         shownPID = picture.pid
     }
@@ -466,6 +477,11 @@ import QuartzCore
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.animationBehavior = .none
+        handoff.retirePanel = { [weak self] in
+            self?.panel?.orderOut(nil)
+            self?.appearance?.hide()
+        }
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
@@ -483,6 +499,8 @@ import QuartzCore
 }
 
 private final class PointerPanel: NSPanel {
+    // AppKit must not move the padded canvas below a menu bar or away from a screen seam.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }

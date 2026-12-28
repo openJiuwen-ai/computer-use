@@ -126,7 +126,8 @@ struct AgentPointerPublisher {
             guard let frame = publisher.frame(event, now: ProcessInfo.processInfo.systemUptime),
                 var data = try? encoder.encode(frame), data.count < PIPE_BUF else { continue }
             if !started {
-                guard frame.kind != .stop && frame.kind != .finish else { continue }
+                // A read-only SDK connection has no pointer to display.
+                guard frame.kind == .begin else { continue }
                 do { try process.run() } catch { return }
                 started = true
                 if let identity = NativeProcessIdentity.read(process.processIdentifier) {

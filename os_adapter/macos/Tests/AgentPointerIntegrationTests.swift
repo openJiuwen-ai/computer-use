@@ -70,7 +70,9 @@ final class AgentPointerIntegrationTests: XCTestCase {
         for _ in 0..<2 {
             let first = try await DesktopCapture.localPixels(geometry) { exclude, visibleOnly in
                 let snapshot = try await ScreenCaptureReply.catalogue(exclude, onScreenWindowsOnly: visibleOnly)
-                pointer.observe(surface)
+                pointer.accept(.init(kind: .begin, generation: 1, global: false))
+                pointer.accept(.init(kind: .aim, generation: 1, window: surface,
+                                     point: CGPoint(x: area.midX, y: area.midY), pulses: 1))
                 try await Task.sleep(for: .milliseconds(450))
                 return snapshot
             }
