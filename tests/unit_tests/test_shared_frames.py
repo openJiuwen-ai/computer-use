@@ -647,3 +647,38 @@ def test_v1_geometry_loss_marks_stream_ended_for_legacy_readers(writer):
     assert writer.header()["flags"] & 1
     with pytest.raises(RuntimeError, match="ended"):
         writer.latest()
+
+
+@pytest.mark.parametrize("region", [None, (0, 0, 2, 1)])
+@pytest.mark.parametrize("advance", [False, True])
+def test_idle_desktop_requires_actual_pixels_on_first_read(controller, region, advance):
+    ring = FrameRing.create(new_ring_name(), width=2, height=1, kind="region" if region else "desktop")
+    wire = controller.transport
+    wire.writer = ring
+    request = wire.request
+    checks = []
+
+    async def refresh(method, params, options):
+        if params["action"] == "confirm":
+            checks.append(int(params["checkpoint"]))
+            if advance:
+                ring.publish(b"B" * 8, previous=b"A" * 8)
+            return {"confirmed": True}
+        return dict(await request(method, params, options), pid=0, windowId=0)
+
+    wire.request = refresh
+    try:
+        ring.publish(b"A" * 8, confirmed_monotonic_ns=1)
+        with asyncio.run(watch(controller, kind="desktop", fps=30, region=region)) as stream:
+            if advance:
+                fresh = stream.latest(timeout=0.3)
+                assert fresh.pixels == b"B" * 8
+                assert fresh.confirmed_monotonic_ns >= checks[0]
+                assert not stream.latest(timeout=0).changed
+            else:
+                with pytest.raises(ComputerUseError) as failure:
+                    stream.latest(timeout=0.15)
+                assert failure.value.code == "observation_unavailable"
+            assert len(checks) == 1
+    finally:
+        ring.unlink()

@@ -461,7 +461,9 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     /// idle callbacks. Share one bounded native observation, including its pixels,
     /// with all waiting readers. Never promote a timer or an old sample to "now".
     @MainActor func confirm(after checkpoint: UInt64) async throws -> Bool {
-        guard key.process != nil, available else { return false }
+        // Display streams have no process owner. Their filter and optional
+        // crop still bind the sample to the original source.
+        guard available else { return false }
         if confirmedSince(checkpoint) { return true }
         requestUpdate()
         let until = min(Self.confirmationCutoff, ProcessInfo.processInfo.systemUptime + 0.04)
@@ -474,7 +476,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if probe == nil {
             probe = Self.startProbe {
                 defer { self.probe = nil }
-                try await self.sampleWindow()
+                try await self.sampleSource()
             }
         }
         if let probe { try await Self.waitForProbe(probe) { available } }
@@ -512,7 +514,7 @@ final class FrameStreamProducer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
-    @MainActor private func sampleWindow() async throws {
+    @MainActor private func sampleSource() async throws {
         let limit = RequestDiagnostics.deadline ?? ProcessInfo.processInfo.systemUptime + Self.probeTimeout
         let options = configuration(fps)
         diagnose(["kind": "frame_stream_probe", "window": key.id])

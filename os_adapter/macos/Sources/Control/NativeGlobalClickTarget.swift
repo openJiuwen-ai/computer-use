@@ -58,6 +58,7 @@ import ApplicationServices
         return Self.controls.contains(role)
     }()
     private var offset: CGPoint?
+    private static let alternatives = [(0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8)]
 
     private func receiver(at point: CGPoint, target: AXUIElement) -> Exposure {
         guard var node = NativeInputWindowQuery.pointHit(at: point).element else { return .unresolved }
@@ -73,7 +74,7 @@ import ApplicationServices
     }
 
     func clickPoint() throws -> CGPoint {
-        guard checkControl, let element else { return try exposedPoint() }
+        guard checkControl || offset != nil, let element else { return try exposedPoint() }
         let center = try point()
         let at = offset.map { CGPoint(x: center.x + $0.x, y: center.y + $0.y) } ?? center
         let status = exposure(at: at)
@@ -84,7 +85,7 @@ import ApplicationServices
         guard let frame = AXAccess.frame(element) else {
             throw DriverError(Exposure.otherControl.failure, code: .inputUnavailable)
         }
-        for (dx, dy) in [(0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8), (0.5, 0.5)] {
+        for (dx, dy) in Self.alternatives + [(0.5, 0.5)] {
             let candidate = CGPoint(x: frame.minX + frame.width * dx, y: frame.minY + frame.height * dy)
             guard exposure(at: candidate) == .target, receiver(at: candidate, target: element) == .target
             else { continue }
@@ -229,10 +230,104 @@ import ApplicationServices
         try checkReceiver(requireFocus: intent != nil)
     }
 
+    /// An AX hit on a child counts for the target. A hit on a coarse parent,
+    /// missing ancestry or a dialog boundary supplies no evidence of coverage.
+    static func coveredHit<Node: Equatable>(hit: Node, target: Node, path: inout [Node],
+                                            parent: (Node) -> Node?) -> Exposure {
+        if hit == target { return .target }
+        if path.isEmpty {
+            path = [target]
+            while path.count < 16, let node = path.last, let next = parent(node) { path.append(next) }
+        }
+        if path.contains(hit) { return .unresolved }
+        var node = hit
+        for _ in 0..<16 {
+            guard let next = parent(node) else { break }
+            if next == target { return .target }
+            if path.contains(next) { return .otherControl }
+            node = next
+        }
+        return .unresolved
+    }
+
+    private static func activationParent(_ node: AXUIElement) -> AXUIElement? {
+        guard let role = AXAccess.read(node, kAXRoleAttribute).value as? String,
+              ![kAXWindowRole, kAXSheetRole, kAXApplicationRole, "AXPopover", "AXWebArea"].contains(role),
+              AXAccess.read(node, kAXModalAttribute).value as? Bool != true else { return nil }
+        let subrole = AXAccess.read(node, kAXSubroleAttribute).value as? String
+        guard subrole?.contains("Dialog") != true else { return nil }
+        return AXAccess.element(node, kAXParentAttribute)
+    }
+
+    /// nil means the complete stencil hit different controls. Unknown samples
+    /// preserve normal mouse routing. A positive point wins even after a miss.
+    static func pointerLocation(center: CGPoint, frame: () -> CGRect?,
+                                hit: (CGPoint) -> Exposure) -> CGPoint? {
+        guard hit(center) == .otherControl, let rect = frame(), !rect.isEmpty else { return center }
+        var certain = true
+        for (dx, dy) in alternatives {
+            let at = CGPoint(x: rect.minX + rect.width * dx, y: rect.minY + rect.height * dy)
+            switch hit(at) {
+            case .target: return at
+            case .otherControl: continue
+            default: certain = false
+            }
+        }
+        return certain ? nil : center
+    }
+
+    private func covered(_ target: AXUIElement) throws -> Bool {
+        guard window != nil, windowExposure() == .target else { return false }
+        let center = try point()
+        var path = [AXUIElement]()
+        let chosen = Self.pointerLocation(center: center, frame: { AXAccess.frame(target) }) { at in
+            guard exposure(at: at) == .target, let node = NativeInputWindowQuery.pointHit(at: at).element
+            else { return .unresolved }
+            return Self.coveredHit(hit: node, target: target, path: &path, parent: Self.activationParent)
+        }
+        guard let chosen else { return true }
+        if chosen != center { offset = CGPoint(x: chosen.x - center.x, y: chosen.y - center.y) }
+        return false
+    }
+
+    private static func offeredActions(_ element: AXUIElement) -> [String]? {
+        var raw: CFArray?
+        guard AXUIElementCopyActionNames(element, &raw) == .success else { return nil }
+        return raw as? [String]
+    }
+
+    // Only the pre-dispatch capability query may choose the ordinary pointer route.
+    // An error during preparation or AXPress is final, even if its effect is unknown.
+    static func pressIfOffered(
+        _ click: NativePointerIntent, considerPress: () throws -> Bool = { true },
+        actions: () -> [String]?, press: () async throws -> Void
+    ) async throws -> Bool {
+        guard click.kind == .click, click.start == nil, click.button == "left", click.count == 1 else {
+            throw DriverError("activation requires one primary element click", code: .invalidRequest)
+        }
+        guard try considerPress(), actions()?.contains(kAXPressAction) == true else { return false }
+        try await press()
+        return true
+    }
+
+    func pressIfOffered(_ click: NativePointerIntent, preferPress: Bool, receipt: NativeExecutionReceipt,
+                        check: @escaping @MainActor () throws -> Void, onCall: () -> Void) async throws -> Bool {
+        guard let element else { throw DriverError("activation requires an original element", code: .invalidRequest) }
+        return try await Self.pressIfOffered(click, considerPress: {
+            try preferPress || self.covered(element)
+        }, actions: { Self.offeredActions(element) }) {
+            try await prepareReceiver(receipt: receipt, check: check, intent: nil)
+            try check()
+            let status = AXMessaging.performAction(element, kAXPressAction as CFString, window: window, onCall: onCall)
+            guard status == .success else {
+                throw DriverError("foreground AXPress returned AX error \(status.rawValue)", code: .inputUnavailable)
+            }
+        }
+    }
+
     func perform(_ request: NativeObjectIntent, dispatch: () throws -> Void) throws {
         guard let element else { throw DriverError("action requires a control", code: .invalidRequest) }
-        var raw: CFArray?
-        guard AXUIElementCopyActionNames(element, &raw) == .success, let actions = raw as? [String] else {
+        guard let actions = Self.offeredActions(element) else {
             throw DriverError("could not read the control's actions", code: .inputUnavailable)
         }
         var name = request.value ?? kAXShowMenuAction
