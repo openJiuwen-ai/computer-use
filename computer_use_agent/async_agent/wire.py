@@ -1,4 +1,4 @@
-"""DeepSeek Chat Completions SSE stream with per-call metrics."""
+"""One complete, validated public reply per decision. Reasoning deltas are counted only."""
 
 import asyncio
 import json
@@ -7,16 +7,16 @@ from dataclasses import dataclass
 
 import httpx
 
-from .common import API, MODEL, digest
+from .common import digest, pack
+from .history import SUMMARY_LIMIT
 
-HIGH = {"solve", "strategy"}
 
-
-@dataclass(frozen=True)
-class Part:
-    label: str
-    text: str
-    sources: tuple[int, ...]
+@dataclass
+class View:
+    actor: str
+    cut: int
+    frame: object
+    messages: list
 
 
 def span(start, end):
@@ -24,7 +24,9 @@ def span(start, end):
 
 
 def _count(value):
-    return value if type(value) is int and value >= 0 else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
 
 
 def counts(usage):
@@ -73,185 +75,174 @@ def stream_stats(meta):
     )
 
 
-def completion(role, messages, limit):
-    """Share transport parameters with projections that supply their own messages."""
-    payload = {
-        "model": MODEL,
+def check_chunk(chunk, finished):
+    """One text completion. Empty deltas and usage may follow the finish."""
+    if not isinstance(chunk, dict) or chunk.get("error") is not None:
+        raise ValueError("Invalid completion stream")
+    choices = chunk.get("choices", [])
+    if not isinstance(choices, list) or len(choices) > 1:
+        raise ValueError("Invalid completion stream")
+    for choice in choices:
+        if not isinstance(choice, dict) or _count(choice.get("index", 0)) != 0 or choice.get("error") is not None:
+            raise ValueError("Invalid completion choice")
+        delta = choice.get("delta")
+        delta = {} if delta is None else delta
+        if not isinstance(delta, dict) or any(
+            delta.get(k) is not None for k in ("error", "tool_calls", "function_call")
+        ):
+            raise ValueError("Invalid completion delta")
+        text, end = delta.get("content"), choice.get("finish_reason")
+        if any(value is not None and not isinstance(value, str) for value in (text, end)):
+            raise ValueError("Invalid completion delta")
+        has_output = text or delta.get("reasoning_content")
+        if finished and (has_output or end not in (None, "", finished)):
+            raise ValueError("Unexpected output after completion")
+
+
+def completion(provider, actor, messages):
+    body = {
+        "model": provider.model,
         "messages": messages,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": limit,
+        "stop": ["\nEND"],
     }
-    if role in HIGH:
-        payload.update(thinking={"type": "enabled"}, reasoning_effort="high")
+    fast = actor == "fast"
+    if provider.name == "deepseek":
+        body["thinking"] = {"type": "disabled" if fast else "enabled"}
+        if not fast:
+            body["reasoning_effort"] = "high"
     else:
-        payload.update(thinking={"type": "disabled"}, temperature=0)
-    return payload
+        body["reasoning_effort"] = "none" if fast else "high"
+    if actor == "summary":
+        body["max_tokens"] = SUMMARY_LIMIT
+    return body
 
 
 class Trace:
-    def __init__(self, http, goal, *, compose, keep_requests=False, ordered=False):
-        self.http = http
-        self.compose = compose
-        self.keep_requests = keep_requests
+    """One turn. Only keep full request bodies when the user opts in to recording."""
+
+    def __init__(self, http, provider):
+        self.http, self.provider = http, provider
         self.zero = time.perf_counter_ns()
-        self.log = {"records": [], "calls": [], "events": []}
-        self.order = None
-        if ordered:
-            # One writer (the event loop). Ordering never depends on rounded clocks.
-            self.order = self.log["order"] = []
-        self.images = {}
-        self.goal = self.record("goal", goal)
-        self.log["utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.log = {
+            "provider": provider.name,
+            "model": provider.model,
+            "events": [],
+            "calls": [],
+            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self.fast_sent = asyncio.Event()
+        self.fast_sent.set()
+        self.archive = None
 
     def now(self):
         return round((time.perf_counter_ns() - self.zero) / 1e6, 3)
 
     def event(self, kind, **kw):
         self.log["events"].append(dict(at=self.now(), kind=kind, **kw))
-        if self.order is not None:
-            self.order.append(["event", len(self.log["events"]) - 1])
-
-    def record(self, kind, text, *, image=None, call=None):
-        records = self.log["records"]
-        idx = len(records)
-        r = {"at": self.now(), "kind": kind, "text": text}
-        if image is not None:
-            r["image"] = digest(image)
-            self.images[idx] = image
-        if call is not None:
-            r["call"] = call
-        records.append(r)
-        if self.order is not None:
-            self.order.append(["record", idx])
-        return idx
-
-    def text(self, ids):
-        return "".join(self.log["records"][i]["text"] for i in ids)
 
     async def _headers(self, request, meta):
-        return await self.http.send(request, stream=True)
+        fast = meta["actor"] == "fast"
 
-    async def call(self, role, fields, *, limit, publish=None):
-        fs = [Part(name, self.text(ids), tuple(ids)) for name, ids in fields]
-        wire = self.compose(role, fs, (), limit, "")
-        on_reasoning = None
+        async def timing(event, _info):
+            if event.endswith(".send_request_body.started"):
+                meta["body_start"] = self.now()
+            elif event.endswith(".send_request_body.complete"):
+                meta["body_sent"] = self.now()
+                if fast:
+                    self.fast_sent.set()
+
+        request.extensions["trace"] = timing
+        if fast:
+            self.fast_sent.clear()
+        try:
+            for attempt in range(2):
+                try:
+                    return await self.http.send(request, stream=True)
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                    # Only reconnect before response headers. Never replay a started SSE stream.
+                    if attempt:
+                        raise
+                    meta["header_retry"] = type(exc).__name__
+        finally:
+            if fast:
+                self.fast_sent.set()
+
+    async def call(self, journal, view):
+        body = completion(self.provider, view.actor, view.messages)
+        wire = pack(body).encode()
+        request = self.http.build_request(
+            "POST", self.provider.endpoint, content=wire, headers={"content-type": "application/json"}
+        )
         calls = self.log["calls"]
         cid = len(calls)
-        m = {
-            "id": cid,
-            "role": role,
-            "fields": {p.label: p.sources for p in fs},
-            "frames": (),
-            "continuation": (),
-            "limit": limit,
-            "request": digest(wire),
-            "request_bytes": len(wire),
-            "pieces": [],
-            "start": self.now(),
-            "reasoning_chunks": 0,
-            "text_chunks": 0,
-        }
-        if self.keep_requests:
-            # This is the reproducible public transcript. Never archive a reasoning delta.
-            m["body"] = wire.decode("utf-8")
-        native = getattr(self, "native", None) if role == "strategy" else None
-        if native:
-            wire = native.attach(wire, m)
-            on_reasoning = native.thought
-            m.update(
-                public_request=m["request"],
-                public_bytes=m["request_bytes"],
-                request=digest(wire),
-                request_bytes=len(wire),
-            )
-        calls.append(m)
-        req = self.http.build_request("POST", API, content=wire, headers={"content-type": "application/json"})
-        if req.content != wire:
-            raise ValueError("wire changed")
-        m["start"] = self.now()
-        if self.order is not None:
-            self.order.append(["open", cid])
+        link = {"call": cid, "through": view.cut, "frame": view.frame.seq, "observed_ms": view.frame.observed_ms}
+        journal.add(view.actor, "request", **link)
+        meta = dict(
+            id=cid,
+            actor=view.actor,
+            request=digest(wire),
+            request_bytes=len(wire),
+            start=self.now(),
+            reasoning_chunks=0,
+            text_chunks=0,
+            **link,
+        )
+        calls.append(meta)
+        pieces = []
         try:
-            async with asyncio.timeout(65):
-                for attempt in range(2):
+            response = await self._headers(request, meta)
+            try:
+                meta.update(status=response.status_code, headers=self.now())
+                if response.status_code != 200:
                     try:
-                        res = await self._headers(req, m) if attempt == 0 else await self.http.send(req, stream=True)
+                        meta["code"] = json.loads(await response.aread())["error"]["code"]
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                    raise RuntimeError(f"HTTP {response.status_code} {meta.get('code')}")
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
                         break
-                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
-                        # This catch ends at receipt of the response headers. No
-                        # SSE delta has been published and no tool could have
-                        # run from this request. Do not retry the stream below.
-                        if getattr(self, "recover_headers", False) and attempt == 0 and not m.get("header_retries"):
-                            m.setdefault("header_retries", []).append(
-                                {"at": self.now(), "cause": type(exc).__name__, "request": digest(req.content)}
-                            )
-                            continue
-                        raise
-                try:
-                    m.update(headers=self.now(), status=res.status_code)
-                    if self.order is not None:
-                        self.order.append(["headers", cid])
-                    if res.status_code != 200:
-                        try:
-                            err = json.loads(await res.aread())["error"]
-                            m["code"] = err.get("code")
-                        except (ValueError, TypeError, KeyError):
-                            pass
-                        raise RuntimeError(f"HTTP {res.status_code} {m.get('code')}")
-                    async for line in res.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if raw == "[DONE]":
-                            break
-                        if not raw:
-                            continue
-                        t = self.now()
-                        m.setdefault("first_sse", t)
-                        chunk = json.loads(raw)
-                        if chunk.get("usage"):
-                            m["usage"] = chunk["usage"]
-                            m["usage_at"] = t
-                        if chunk.get("model"):
-                            m["model"] = chunk["model"]
-                        for c in chunk.get("choices", []):
-                            d = c.get("delta") or {}
-                            if d.get("reasoning_content"):
-                                m.setdefault("first_reason", t)
-                                m["reasoning_chunks"] += 1
-                                if self.order is not None:
-                                    self.order.append(["thinking", cid, self.now()])
-                                m["last_delta"] = t
-                                if on_reasoning is not None:
-                                    on_reasoning(d["reasoning_content"])
-                            if native and ("tool_calls" in d or d.get("content")):
-                                native.delta(m, d, t)
-                            if not native and (s := d.get("content")):
-                                m.setdefault("first_text", t)
-                                m["text_chunks"] += 1
-                                m["last_delta"] = t
-                                i = self.record("text", s, call=cid)
-                                m["pieces"].append(i)
-                                if publish and publish(i, s) is True:
-                                    # Buffered SSE lines need not yield to the device task.
-                                    await asyncio.sleep(0)
-                            if c.get("finish_reason"):
-                                m["finish"] = c["finish_reason"]
-                                if native:
-                                    native.finish(m)
-                                if self.order is not None:
-                                    self.order.append(["finish", cid, self.now()])
-                finally:
-                    await res.aclose()
-            if m.get("finish") not in ("stop", "length") or not m["pieces"]:
-                raise RuntimeError(f"{role}: empty or incomplete public output ({m.get('finish')})")
-            return m
-        except BaseException as e:
-            m["error"] = type(e).__name__
+                    if not raw:
+                        continue
+                    t = self.now()
+                    meta.setdefault("first_sse", t)
+                    chunk = json.loads(raw)
+                    check_chunk(chunk, meta.get("finish"))
+                    if chunk.get("usage"):
+                        meta.update(usage=chunk["usage"], usage_at=t)
+                    if chunk.get("model"):
+                        meta["model"] = chunk["model"]
+                    for choice in chunk.get("choices", []):
+                        delta = choice.get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            meta.setdefault("first_reason", t)
+                            meta["reasoning_chunks"] += 1
+                            meta["last_delta"] = t
+                        text = delta.get("content")
+                        if text:
+                            pieces.append(text)
+                            meta.setdefault("first_text", t)
+                            meta["text_chunks"] += 1
+                            meta["last_delta"] = t
+                        end = choice.get("finish_reason")
+                        if end:
+                            meta["finish"] = end
+            finally:
+                await response.aclose()
+            if meta.get("finish") != "stop":
+                raise RuntimeError(f"Incomplete response ({meta.get('finish')})")
+            journal.add(view.actor, "response", **link)
+            return meta
+        except BaseException as exc:
+            meta["error"] = type(exc).__name__
             raise
         finally:
-            m["end"] = self.now()
-            if self.order is not None:
-                self.order.append(["close", cid])
-            m.update(stream_stats(m))
+            meta.update(text="".join(pieces), end=self.now())
+            meta.update(stream_stats(meta))
+            if self.archive:
+                self.archive.seal(meta, wire)

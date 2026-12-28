@@ -1,4 +1,4 @@
-"""Run a DeepSeek desktop conversation using the computer_use SDK."""
+"""Run the Serial Hybrid desktop agent using the computer_use SDK."""
 
 import argparse
 import asyncio
@@ -6,9 +6,8 @@ import sys
 import threading
 from pathlib import Path
 
-from . import DEFAULT_FAST_EFFORT, FAST_EFFORTS, HISTORY_IMAGES, OBSERVATIONS
 from .agent import AsyncAgent
-from .common import error
+from .common import PROVIDERS, error
 
 
 def write(text):
@@ -17,11 +16,7 @@ def write(text):
 
 
 def notify(kind, **data):
-    if kind == "side_answer":
-        write(data.get("text") or data.get("error"))
-    elif kind == "reply" and not data.get("final"):
-        write(data["text"])
-    elif kind == "accepted":
+    if kind == "accepted":
         write("已收到")
 
 
@@ -37,7 +32,7 @@ def input_lines(loop, queue):
 
 
 async def conversation(agent):
-    write("输入任务，执行中可追加指令。/ask 问题 只读追问，/stop 停止，/new 新会话，/quit 退出。")
+    write("输入任务，执行中可追加指令。/ask 问题 当前会话追问，/stop 停止，/new 新会话，/quit 退出。")
     queue = asyncio.Queue()
     threading.Thread(target=input_lines, args=(asyncio.get_running_loop(), queue), daemon=True).start()
     turn = None
@@ -101,9 +96,10 @@ def main():
     scope.add_argument("--desktop", action="store_true", help="允许全桌面前台操作及跨应用切换")
     scope.add_argument("--app", help="指定应用，仅操作与 --title 匹配的窗口")
     parser.add_argument("--title", default="", help="精确窗口标题")
-    parser.add_argument("--observation", choices=OBSERVATIONS, default="hybrid")
-    parser.add_argument("--fast-protocol", choices=(*HISTORY_IMAGES, "chat-text", "image-first"))
-    parser.add_argument("--fast-effort", choices=FAST_EFFORTS, default=DEFAULT_FAST_EFFORT)
+    parser.add_argument(
+        "--provider", choices=tuple(PROVIDERS), default="deepseek", help="模型服务，默认 DeepSeek Flash"
+    )
+    parser.add_argument("--observation", choices=("hybrid",), default="hybrid")
     parser.add_argument("--task", help="执行单个任务后退出")
     parser.add_argument("--log-dir", type=Path, help="可选，保存包含观察、截图和模型请求的本地日志")
     args = parser.parse_args()
@@ -113,8 +109,7 @@ def main():
             app=args.app,
             title=args.title,
             observation=args.observation,
-            fast_protocol=args.fast_protocol,
-            fast_effort=args.fast_effort,
+            provider=args.provider,
             log_dir=args.log_dir,
             on_event=notify,
         )

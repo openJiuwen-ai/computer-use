@@ -2,6 +2,6 @@
 
 from .desktop import Observation, Screenshot
 from .protocol import Action, parse
-from .runtime import Event, Receipt, Runtime
+from .runtime import MENU_SETTLE_MS, Event, Receipt, Runtime
 
-__all__ = ["Action", "Event", "Observation", "Receipt", "Runtime", "Screenshot", "parse"]
+__all__ = ["MENU_SETTLE_MS", "Action", "Event", "Observation", "Receipt", "Runtime", "Screenshot", "parse"]

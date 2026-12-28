@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from dataclasses import dataclass
@@ -40,7 +39,6 @@ class Journal:
     def __init__(self):
         self._start = time.monotonic_ns()
         self._events: list[Event] = []
-        self._changed = asyncio.Event()
         self.turn = 0
         self.trace = None
 
@@ -67,26 +65,9 @@ class Journal:
         if self.trace is not None:
             self.trace.log["journal"].append(event.public())
             self.trace.event("published", seq=event.seq, actor=actor, topic=kind)
-        self._changed.set()
-        self._changed = asyncio.Event()
         return event
-
-    def get(self, seq, through):
-        if type(seq) is not int or not 1 <= seq <= through <= self.cut:
-            raise ValueError("No such event in the decision's visible prefix")
-        return self._events[seq - 1]
 
     def events(self, through, after=0):
         if not 0 <= after <= through <= self.cut:
             raise ValueError("Invalid journal interval")
         return self._events[after:through]
-
-    async def wait(self, after, kinds):
-        """Registration and the prefix check run without an intervening await."""
-        while True:
-            end = self.cut
-            for event in self.events(end, after):
-                if event.kind in kinds:
-                    return event
-            after = end
-            await self._changed.wait()
