@@ -257,14 +257,30 @@ function developerStrip() {
 }
 function releaseTask() {
   const task = visibleTask();
-  if (task?.outcome !== "needs_input") return "";
+  if (task?.running) {
+    if (ui.folded) return "";
+    const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
+    const step = task.progress || task.phase;
+    return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
+  }
+  if (task?.outcome === "needs_input") {
+    if (ui.folded) {
+      return (
+        button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看追问", "miniExpand") +
+        (voiceState.active ? micButton() : "")
+      );
+    }
+    return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
+  }
+  if (!task?.warning) return "";
   if (ui.folded) {
     return (
-      button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看追问", "miniExpand") +
+      button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看未完成状态", "miniExpand") +
       (voiceState.active ? micButton() : "")
     );
   }
-  return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
+  const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
+  return `<div class="task">${said}<div class="issue" role="status"><span>${escapeText(task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div></div>`;
 }
 
 function sessionRestriction() {

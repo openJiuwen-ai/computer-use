@@ -15,18 +15,34 @@ _RECOVERY = {
 }
 _STOPPED = "已停止。已派发的操作可能生效，请核对窗口。"
 _UNCONFIRMED = "未能确认结果，请核对窗口状态和模型服务。"
+_CONTINUE = (
+    "上一条回复没有结束任务。继续完成用户要求的步骤，先核对已有结果，不要重复已经生效的操作。"
+    "需要用户决定时返回 ASK，遇到无法继续的障碍时返回 BLOCKED，全部核实后只返回 DONE。"
+)
+_CONTINUE_LIMIT = 4
+
+
+def _terminal(text):
+    line = text.strip()
+    if line in {"DONE", "BLOCKED", "WAIT", "UNVERIFIED"}:
+        return True
+    question = line[4:].strip()
+    return line.startswith("ASK ") and len(line.splitlines()) == 1 and bool(question)
 
 
 class Session:
     """Keep one conversation and at most one running tool producer across updates."""
 
-    def __init__(self, agent, publish, *, report=None, trace=None, stream_text=True):
+    def __init__(
+        self, agent, publish, *, report=None, trace=None, stream_text=True, require_completion=False
+    ):
         self.agent = agent
         self.warmup = None
         self.publish = publish
         self.report = report
         self.trace = trace
         self.stream_text = stream_text
+        self.require_completion = require_completion
         self.conversation = uuid4().hex
         self.worker = self.current = self.pending = None
         self.signal = asyncio.Event()
@@ -36,6 +52,7 @@ class Session:
         self.recovery = None
         self.inputs = SpeechInput()
         self._answer = None
+        self._continues = 0
 
     @property
     def busy(self):
@@ -96,6 +113,7 @@ class Session:
             self.trace.reset()
         self.revision += 1
         self._answer = None
+        self._continues = 0
         self.inputs.release()
         self.inputs = inputs or SpeechInput(text or "")
         self.pending = self.revision, text
@@ -114,14 +132,27 @@ class Session:
             self.pending = None
             return revision, self.inputs.take() or text
         text = self.inputs.take()
-        if self.stream_text and self._answer and self._answer != "WAIT":
+        if self._continues_task():
+            text = "\n".join(part for part in (text, _CONTINUE) if part)
+            self._continues += 1
+        elif self.stream_text and self._answer and self._answer != "WAIT":
             text += f"\n上次结果（仅供核对）：{self._answer}"
         return self.revision, text
+
+    def _continues_task(self):
+        return (
+            self.require_completion
+            and self._answer is not None
+            and self._answer not in {_STOPPED, _UNCONFIRMED}
+            and not _terminal(self._answer)
+            and self._continues < _CONTINUE_LIMIT
+        )
 
     async def _consume(self):
         while not self.closed and not self.inputs.held:
             resume = self.inputs.confirmed and self._answer == "WAIT"
-            if not (self.pending or self.inputs.changed or resume):
+            unfinished_reply = self._continues_task() and not self.inputs.unfinished
+            if not (self.pending or self.inputs.changed or resume or unfinished_reply):
                 if self._answer is not None and not self.inputs.unfinished:
                     result, self._answer = self._answer, None
                     if result == "WAIT":

@@ -226,6 +226,7 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
     run = AsyncMock(return_value="完成")
     monkeypatch.setattr(live, "_panel_channel", panel)
     monkeypatch.setattr(live.Session, "run", run)
+    monkeypatch.setattr(live, "_preload_ordinary_agent", lambda: factory)
 
     result = asyncio.run(live.launch(SimpleNamespace(text=text), {"model_timeout": 42}))
 
@@ -240,6 +241,41 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
         panel.assert_not_called()
         run.assert_awaited_once_with("打开腾讯会议")
         assert result == "完成"
+
+
+def test_panel_launch_preloads_the_agent_while_the_window_starts(monkeypatch):
+    import threading
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    order = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def preload():
+        order.append("preload-start")
+        started.set()
+        assert release.wait(2)
+        order.append("preload-done")
+        return object()
+
+    @asynccontextmanager
+    async def panel(**kwargs):
+        assert await asyncio.to_thread(started.wait, 2)
+        order.append("panel")
+        release.set()
+        incoming = MagicMock()
+        incoming.__aiter__.return_value = []
+        yield incoming, Mock()
+
+    async def serve(*args, **kwargs):
+        order.append("serve")
+
+    monkeypatch.setattr(live, "_preload_ordinary_agent", preload)
+    monkeypatch.setattr(live, "_panel_channel", panel)
+    monkeypatch.setattr(live, "serve", serve)
+    asyncio.run(live.launch(SimpleNamespace(text=None), {}))
+    assert order == ["preload-start", "panel", "preload-done", "serve"]
 
 
 @pytest.mark.parametrize("linked, expected", [("15:30", "edits []"), ("16:00", "edits ['15:30']")])

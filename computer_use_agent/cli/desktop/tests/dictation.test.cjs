@@ -63,14 +63,14 @@ test("a transient name rewrite resumes the previous version without replay", () 
   assert.deepEqual(d.advance("找小王，", true), { event: "final", text: "找小王，", draft: "", version: 1 });
 });
 
-test("empty or punctuation-only input cannot submit a command and a missing final fails an open submission", () => {
+test("empty or punctuation-only input cannot submit a command and a missing final keeps the submitted text", () => {
   const d = new Dictation();
   for (const text of [" ", "，！", "…——、；：“”"]) {
     assert.deepEqual(d.advance(text, false), { draft: "", version: 0 });
     assert.deepEqual(new Dictation().advance(text, true), { draft: "", version: 0 });
   }
   submit(d, "继续！");
-  assert.deepEqual(d.advance("  ", true), { event: "failed", draft: "", version: 1 });
+  assert.deepEqual(d.advance("  ", true), { event: "final", text: "继续！", draft: "", version: 1 });
 });
 
 test("numeric punctuation, domains and query parameters stay inside one clause", () => {

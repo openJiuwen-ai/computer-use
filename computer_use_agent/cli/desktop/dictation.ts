@@ -74,6 +74,7 @@ function scan(words: string, sent: string, previous?: Hypothesis) {
 
 export class Dictation {
   private sent = "";
+  private sentText = "";
   private version = 0;
   private held = false;
   private hypothesis?: Hypothesis;
@@ -116,7 +117,12 @@ export class Dictation {
     // A blank preview breaks consecutive evidence above. It says nothing
     // about the submitted text, so it cannot start or release a hold.
     if (!meaningful.test(key)) {
-      if (final && this.submitted) return { event: "failed", draft: "", version };
+      // An empty final does not erase a clause that was already submitted.
+      if (final && this.submitted) {
+        this.held = false;
+        this.reason = "终稿";
+        return { event: "final", text: this.sentText, draft: "", version: this.version };
+      }
       return { draft: "", version };
     }
     if (final) return this.commit("final", key, words, "");
@@ -159,6 +165,7 @@ export class Dictation {
     this.held = false;
     if (this.sent !== key) this.version++;
     this.sent = key;
+    this.sentText = text;
     return { event, text, draft, version: this.version };
   }
 }

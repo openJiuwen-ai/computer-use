@@ -43,9 +43,11 @@ _COMMANDS = (
     + """
 Compact panel output rules override prose reporting instructions. Use tool calls alone.
 Never narrate, greet or summarize. Keep requested edits and verification.
-End with one control line: DONE for verified completion, BLOCKED for an obstacle, UNVERIFIED for uncertain
-effects or partial results. Only when user input is required, return ASK followed by a space and one short
-question in the user's language. Example: ASK 要打开哪个文件？"""
+Finish every step the user requested before ending. An incomplete observation is not completion:
+read again when the next decision needs it, and continue the unfinished steps.
+End with one control line: DONE only after the requested work is verified, BLOCKED for an obstacle,
+UNVERIFIED for an effect that remains uncertain after that check. Only when user input is required,
+return ASK followed by a space and one short question in the user's language. Example: ASK 要打开哪个文件？"""
 )
 
 
@@ -189,18 +191,26 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
 
+        compact = command_only and not dev
+
         def publish(text, busy, step=False):
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
             if step:
                 event["step"] = True
-            compact = command_only and not dev
             if compact and not busy and not session.unconfirmed:
                 event.update(_command_result(text))
             elif not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)
 
-        session = Session(agent, publish, report=send, trace=trace, stream_text=dev or not command_only)
+        session = Session(
+            agent,
+            publish,
+            report=send,
+            trace=trace,
+            stream_text=dev or not command_only,
+            require_completion=compact,
+        )
         if command_only and callable(getattr(model, "stream", None)):
             from .voice_cache import Warmup, supported
 
@@ -453,6 +463,14 @@ async def serve(
         await stack.aclose()
 
 
+def _preload_ordinary_agent():
+    # Importing the desktop agent costs several seconds. Start it beside the panel process
+    # so the microphone can become available as soon as the window is shown.
+    from computer_use_agent import create_agent
+
+    return create_agent
+
+
 def _scope_hint(active, mode, restricted):
     if mode == "realtime":
         return (
@@ -493,7 +511,10 @@ async def launch(args, settings):
 
         await run(serve, args, settings)
         return None
+    preload = None if realtime else asyncio.get_running_loop().run_in_executor(None, _preload_ordinary_agent)
     async with _panel_channel(realtime=realtime, **extra) as (reader, write):
+        if preload is not None:
+            await preload
         await serve(
             reader,
             write,

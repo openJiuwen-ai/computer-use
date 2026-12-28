@@ -102,6 +102,24 @@ def test_failed_recognition_preserves_progress_and_never_confirms():
     asyncio.run(run())
 
 
+def test_later_transcript_replaces_a_failed_phrase():
+    async def run():
+        panel, calls = host("WAIT", "ASK 还要继续发送吗？", "DONE")
+        await speech(panel, "update", 1, 1, "发送给小王，", start=True)
+        assert panel.worker
+        await panel.worker
+        await speech(panel, "failed", 2, 1)
+        await panel.worker
+        assert "识别失败" in calls[1]
+        await speech(panel, "final", 3, 1, "发送给小王。")
+        await panel.worker
+        assert "发送给小王。" in calls[-1] and "识别失败" not in calls[-1]
+        panel.publish.assert_called_with("DONE", False)
+        assert not panel.busy
+
+    asyncio.run(run())
+
+
 def test_hold_blocks_tool_before_dispatch_and_resume_does_not_replan():
     from computer_use_agent.dispatch import ToolDispatch
 
@@ -278,6 +296,42 @@ def test_provisional_question_is_discarded_on_correction():
         await panel.worker
         assert len(calls) == 2 and "小王" not in calls[-1] and "小黄" in calls[-1]
         assert "小王" not in str(panel.publish.call_args_list)
+
+    asyncio.run(run())
+
+
+def test_release_continues_until_the_model_returns_done():
+    async def run():
+        queries = []
+
+        async def stream(request):
+            queries.append(request["query"])
+            yield answer("文件已新建，保存还没有完成。" if len(queries) == 1 else "DONE")
+
+        panel = Session(SimpleNamespace(stream=stream), Mock(), stream_text=False, require_completion=True)
+        panel.submit("新建文件并保存")
+        await panel.worker
+        assert len(queries) == 2 and "没有结束任务" in queries[1]
+        panel.publish.assert_called_with("DONE", False)
+        assert not panel.busy
+
+    asyncio.run(run())
+
+
+def test_release_stops_continuing_after_repeated_incomplete_replies():
+    async def run():
+        queries = []
+
+        async def stream(request):
+            queries.append(request["query"])
+            yield answer("还在处理。")
+
+        panel = Session(SimpleNamespace(stream=stream), Mock(), stream_text=False, require_completion=True)
+        panel.submit("新建文件并保存")
+        await panel.worker
+        assert len(queries) == 5
+        panel.publish.assert_called_with("还在处理。", False)
+        assert not panel.busy
 
     asyncio.run(run())
 

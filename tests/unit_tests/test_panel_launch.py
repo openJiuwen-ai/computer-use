@@ -73,6 +73,7 @@ sys.exit(int(sys.argv[1]))
     monkeypatch.setitem(vars(computer_use_agent), "create_agent", create)
     monkeypatch.setattr(panel_trace, "ordinary_trace", lambda send: (panel_trace.Trace(send), Mock()))
     monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(live, "_preload_ordinary_agent", lambda: create)
     args = Namespace(text=None, realtime_config=None, dev=dev)
     run = asyncio.wait_for(live._serve_media(dev=dev) if realtime else live.launch(args, {}), timeout=4)
     if launch_failed:

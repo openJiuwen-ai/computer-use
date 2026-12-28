@@ -79,11 +79,15 @@ class SpeechInput:
         if not all(isinstance(n, int) and not isinstance(n, bool) for n in (seq, version)):
             return False
         phrase = self.phrases.get((capture, key)) or Phrase(interjection=capture in self._opening)
-        if phrase.final or phrase.failed:
+        if phrase.final:
             return None
         if seq <= phrase.seq or version < phrase.version:
             return None
         kind = event.get("event")
+        recovered = phrase.failed
+        # A later transcript of the same sentence replaces the failure notice.
+        if recovered and kind not in ("update", "final"):
+            return None
         if kind in ("hold", "resume"):
             if not phrase.text or version != phrase.version:
                 return False
@@ -96,12 +100,13 @@ class SpeechInput:
             text = event.get("text")
             if not isinstance(text, str) or not text.strip() or version < 1:
                 return False
-            if version > phrase.version:
+            if version > phrase.version or recovered:
                 self.changed = True
             elif kind == "final":
                 self.confirmed = True
             else:
                 return None
+            phrase.failed = False
             phrase.text = text.strip()
             phrase.final = kind == "final"
             phrase.holding = False
