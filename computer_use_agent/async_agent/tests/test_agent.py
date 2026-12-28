@@ -1,156 +1,281 @@
-"""Check public entry points and the SDK boundary without touching the desktop."""
+"""Exercise the public entry point and outgoing HTTP bodies without a live desktop or model."""
 
 import asyncio
+import gzip
 import json
-import sys
+import threading
+import time
+import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
-from fixtures_async import Local, response, stream, tool
+from computer_use import Frame
+from fixtures_async import Screen, response, stream
 
 from computer_use_agent.async_agent import AsyncAgent
-from computer_use_agent.async_agent.audit import verify
-from computer_use_agent.async_agent.commands import configuration, parse
-from computer_use_agent.async_agent.common import load, pack
-from computer_use_agent.async_agent.coordination import WORK
-from computer_use_agent.async_agent.sdk import Device
+from computer_use_agent.async_agent.common import PROVIDERS, digest, pack
+from computer_use_agent.async_agent.history import SUMMARY
+from computer_use_agent.async_agent.progress import PROOF
+
+MODULE = "computer_use_agent.async_agent.agent"
 
 
-class Screen(Local):
-    sdk_tree = True
-    observation = "ax"
+class Entry(unittest.IsolatedAsyncioTestCase):
+    def mock(self, answer, screen=None):
+        def connect(provider, key):
+            return httpx.AsyncClient(transport=httpx.MockTransport(answer), headers={"Authorization": "Bearer " + key})
 
-    def __init__(self):
-        super().__init__()
-        self.acquisition = {}
+        self.enterContext(patch(MODULE + ".client", side_effect=connect))
+        if screen:
+            self.enterContext(patch(MODULE + ".Runtime", return_value=screen))
 
+    def test_arguments(self):
+        for kw in (
+            {"scope": "window"},
+            {"scope": "desktop", "app": "A"},
+            {"scope": "desktop", "provider": "other"},
+            {"scope": "desktop", "observation": "ax"},
+            {"scope": "desktop", "observation": "image"},
+        ):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                AsyncAgent(**kw)
 
-class Entry(IsolatedAsyncioTestCase):
-    def test_window_focus_only_with_bound_scope(self):
-        for observation in ("ax", "hybrid"):
-            config = configuration("window", observation=observation)
-            self.assertEqual(parse("focus_window", config), {"op": "focus_window"})
-            with self.assertRaises(ValueError):
-                parse("focus_window", configuration("desktop", observation=observation))
-            with self.assertRaises(ValueError):
-                parse("focus_window 2", config)
-            with self.assertRaisesRegex(ValueError, "Move facts.actions"):
-                parse('{"op":"act","facts":{"actions":[]}}', config)
+    async def test_model_wire_history_and_archive(self):
+        replies = ["fact choose West\nclick 2", "think：check", "done West", "done confirmed"]
+        requests = []
 
-    def configure(self, answer):
-        self.enterContext(patch("computer_use_agent.async_agent.agent.Device", side_effect=lambda **kw: Screen()))
-        self.enterContext(
-            patch(
-                "computer_use_agent.async_agent.agent.client",
-                side_effect=lambda key: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
-            )
+        def answer(req):
+            requests.append(req)
+            return stream(replies[(len(requests) - 1) % len(replies)], reason="PRIVATE-REASONING")
+
+        screen = Screen()
+        self.mock(answer, screen)
+        folder = self.enterContext(TemporaryDirectory())
+        for provider in PROVIDERS.values():
+            with self.subTest(provider=provider.name):
+                requests.clear()
+                screen.frames.clear()
+                screen.sent.clear()
+                options = {} if provider.name == "deepseek" else {"provider": provider.name}
+                agent = AsyncAgent(scope="desktop", log_dir=folder, api_key="OFFLINE-SECRET", **options)
+                self.assertEqual((await agent.run("choose West"))["answer"], "West")
+                screen.frames.clear()
+                self.assertEqual((await agent.run("check"))["answer"], "confirmed")
+                self.assertEqual(screen.sent, ["click 2"])
+                logs = [
+                    json.loads(gzip.decompress((Path(agent.log_path) / str(i) / "session.json.gz").read_bytes()))
+                    for i in (1, 2)
+                ]
+                self.assertNotIn("OFFLINE-SECRET", pack(logs))
+                self.assertNotIn("PRIVATE-REASONING", pack(logs))
+                calls = logs[0]["calls"] + logs[1]["calls"]
+                self.assertEqual(len(calls), 4)
+                previous = None
+                for i, (call, req) in enumerate(zip(calls, requests, strict=True)):
+                    self.assertEqual(str(req.url), provider.endpoint)
+                    self.assertEqual(req.content, call["body"].encode())
+                    self.assertEqual(digest(req.content), call["request"])
+                    self.assertEqual((call["prompt_cache_hit_tokens"], call["prompt_cache_miss_tokens"]), (24, 76))
+                    self.assertIsNotNone(call["ttft_ms"])
+                    body = json.loads(req.content)
+                    self.assertFalse({"temperature", "tools"} & body.keys())
+                    self.assertEqual(body["stop"], ["\nEND"])
+                    self.assertEqual(body["model"], provider.model)
+                    if provider.name == "bailian":
+                        self.assertNotIn("thinking", body)
+                        self.assertEqual(body["reasoning_effort"], "none" if i == 1 else "high")
+                    else:
+                        self.assertEqual(body["thinking"]["type"], "disabled" if i == 1 else "enabled")
+                        self.assertEqual(body.get("reasoning_effort"), None if i == 1 else "high")
+                    current = pack(body["messages"][-1])
+                    self.assertIn("button West", current)
+                    self.assertEqual(current.count("data:image/jpeg;base64,"), 1)
+                    if previous:
+                        self.assertEqual(body["messages"][:-1], previous)
+                    previous = [*body["messages"], {"role": "assistant", "content": replies[i]}]
+                agent.reset()
+                self.assertFalse(agent.history.messages)
+                self.assertFalse(agent.journal.cut)
+
+    async def test_real_runtime_consumes_hybrid_and_binds_one_control(self):
+        clients = [MagicMock() for _ in range(3)]
+        for client in clients:
+            client.__enter__.return_value = client
+        writer, reader, camera = clients
+        reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
+        reader.list_windows.return_value.windows = [SimpleNamespace(app_is_foreground=True, app_id=2)]
+        capture = reader.app.return_value.read.return_value
+        capture.text = "Window 1\nTree: full\n2 button West"
+        capture.read_details.return_value = SimpleNamespace(text='Details\nSource: {}\n\t"role": "button"', next=None)
+        reader.click.return_value = SimpleNamespace(
+            status="dispatched", detail="", impact=None, observation_status="available"
         )
 
-    async def test_followup_stop_and_archive(self):
-        started = asyncio.Event()
+        def latest(**_):
+            now = time.time()
+            return Frame("1", now, now, True, "desktop", 0, 0, 8, 4, (0, 0), (2, 2), (), bytes(128))
 
-        async def answer(req):
-            body = json.loads(req.content)
-            if body["messages"][0]["content"].endswith(WORK):
-                return stream("Current evidence")
-            if not body.get("tools"):
-                return stream("help sync")
-            if json.loads(body["messages"][-1]["content"])["owner"] == "fast":
-                return tool("get_progress")
-            goal = body["messages"][1]["content"]
-            if goal == "Hold":
-                started.set()
-                await asyncio.Event().wait()
-            if goal == "Recall":
-                self.assertIn("Earlier answer", pack(body))
-            return response(text="Earlier answer" if goal == "First" else "Remembered")
+        camera.watch.return_value.latest.side_effect = latest
+        cmds = iter(["fact choose\nclick 2\nkey enter", "done ok"])
+        writer.press_key.return_value = reader.click.return_value
 
-        self.configure(answer)
-        folder = self.enterContext(TemporaryDirectory())
-        agent = AsyncAgent(scope="window", app="Local", title="Notes", observation="ax", log_dir=folder)
-        async with asyncio.timeout(4):
-            self.assertEqual((await agent.run("First"))["answer"], "Earlier answer")
-            self.assertEqual((await agent.run("Recall"))["answer"], "Remembered")
-            running = asyncio.create_task(agent.run("Hold"))
-            await started.wait()
-            with self.assertRaises(RuntimeError):
-                await agent.run("Another")
-            agent.stop()
-            self.assertEqual((await running)["status"], "stopped")
-        logs = [load(agent.log_path / str(n) / "session.json.gz") for n in (1, 2, 3)]
-        self.assertEqual(verify(logs)["turns"], 3)
-        self.assertNotIn("PRIVATE-SENTINEL", pack(logs))
-        self.assertEqual(logs[-1]["journal"][-1]["kind"], "stopped")
+        def answer(req):
+            content = pack(json.loads(req.content)["messages"][-1])
+            self.assertIn("button West", content)
+            self.assertIn("data:image/jpeg", content)
+            return stream(next(cmds))
+
+        self.mock(answer)
+        with patch("computer_use.realtime_interface.desktop.Computer", side_effect=clients):
+            result = await AsyncAgent(scope="desktop", api_key="offline").run("choose")
+        self.assertEqual((result["answer"], result["issued"]), ("ok", 2))
+        reader.click.assert_called_once()
+        self.assertFalse(reader.app.return_value.read.call_args.kwargs["full"])
+        self.assertIs(reader.click.call_args.kwargs["target"], reader.app.return_value.element.return_value)
+        writer.press_key.assert_called_once_with("enter")
+        for client in clients:
+            client.__exit__.assert_called_once()
+
+    async def test_stop_after_dispatch_retains_receipt_and_does_not_send_tail(self):
+        screen = Screen()
+        started = threading.Event()
+        release = threading.Event()
+        execute = screen.execute
+
+        def delayed(request, **kwargs):
+            result = execute(request, **kwargs)
+            started.set()
+            release.wait(2)
+            return result
+
+        screen.execute = delayed
+        self.mock(lambda _: stream("key a\nkey b"), screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        task = asyncio.create_task(agent.run("type"))
+        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+        agent.stop()
+        release.set()
+        result = await asyncio.wait_for(task, 3)
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(screen.sent, ["key a"])
+        receipts = [e.value for e in agent.journal.events(agent.journal.cut) if e.kind == "receipt"]
+        self.assertEqual([e["status"] for e in receipts], ["dispatched"])
+        self.assertTrue(screen.closed)
         self.assertFalse(agent.accepting)
-        path = agent.log_path
-        agent.reset()
-        self.assertNotEqual(path, agent.log_path)
-        self.assertEqual(agent.journal.cut, 0)
 
-    async def test_update_and_question(self):
-        answered = asyncio.Event()
-        events = []
+    async def test_stop_during_reasoning_and_updates(self):
+        started = asyncio.Event()
+        requests = []
+
+        async def answer(req):
+            requests.append(json.loads(req.content))
+            if len(requests) == 1:
+                started.set()
+                await asyncio.Future()
+            return stream("done ok")
+
+        screen = Screen()
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        task = asyncio.create_task(agent.run("first"))
+        await asyncio.wait_for(started.wait(), 2)
+        with self.assertRaises(RuntimeError):
+            await agent.run("concurrent")
+        agent.send("another", question=True)
+        agent.stop()
+        self.assertEqual((await task)["status"], "stopped")
+        screen.frames.clear()
+        await agent.run("continue")
+        self.assertIn("another", pack(requests[1]))
+        self.assertIn("上轮已停止", pack(requests[1]))
+        self.assertFalse(screen.sent)
+
+    async def test_missing_ax_never_calls_cloud(self):
+        screen = Screen()
+        screen.tree = ""
+        self.mock(lambda _: self.fail("missing AX"), screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        with self.assertRaisesRegex(RuntimeError, "Incomplete Hybrid"):
+            await agent.run("task")
+
+    async def test_invalid_batch_reports_actual_input_and_unsent_tail(self):
+        bodies = []
+
+        def answer(req):
+            bodies.append(json.loads(req.content))
+            return stream("click_xy 1\nkey a" if len(bodies) == 1 else "done ok")
+
+        screen = Screen()
+        self.mock(answer, screen)
+        await AsyncAgent(scope="desktop", api_key="offline").run("try")
+        self.assertFalse(screen.sent)
+        current = pack(bodies[-1]["messages"][-1])
+        for text in ("click_xy 1", "not sent", "key a", "syntax"):
+            self.assertIn(text, current)
+
+    async def test_summary_and_supervisor_outputs_never_dispatch(self):
+        calls = []
+        summary = asyncio.Event()
 
         async def answer(req):
             body = json.loads(req.content)
-            state = json.loads(body["messages"][-1]["content"])
-            if body["messages"][0]["content"].endswith(WORK):
-                return stream("Current evidence")
-            self.assertIn("More information", pack(body))
-            if state.get("question"):
-                self.assertNotIn("tools", body)
-                answered.set()
-                return stream("Status report")
-            if not body.get("tools"):
-                return stream("help sync")
-            if state["owner"] == "fast":
-                return tool("get_progress")
-            await answered.wait()
-            return response(text="Done")
+            prompt = body["messages"][0]["content"]
+            if prompt == SUMMARY:
+                summary.set()
+                return stream("key s")
+            if prompt == PROOF:
+                return stream("key x\nOK")
+            calls.append(body)
+            if len(calls) == 2:
+                await asyncio.wait_for(summary.wait(), 2)
+            return stream("wait 1" if len(calls) < 4 else "done ok", tokens=90100 if len(calls) == 1 else 1000)
 
-        self.configure(answer)
-        agent = AsyncAgent(scope="desktop", observation="ax", on_event=lambda kind, **kw: events.append((kind, kw)))
-        async with asyncio.timeout(4):
-            running = asyncio.create_task(agent.run("Initial"))
-            await asyncio.sleep(0)
-            agent.send("More information")
-            agent.send("Status?", question=True)
-            self.assertEqual((await running)["status"], "reported")
-        self.assertEqual([v["text"] for k, v in events if k == "side_answer"], ["Status report"])
-        self.assertEqual(sum(k == "accepted" for k, _ in events), 2)
-        self.assertIsNone(agent.log_path)
+        screen = Screen()
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        agent.history.limit = 100000
+        self.assertEqual((await agent.run("try"))["answer"], "ok")
+        self.assertTrue(summary.is_set())
+        self.assertIn("earlier_history", pack(calls[-1]))
+        self.assertFalse(screen.sent)
 
-    async def test_window_input_uses_original_ax_observation(self):
-        window = SimpleNamespace(title="Window", app_id=8, window_ref=7, app_is_foreground=True)
-        output, reader = Mock(), Mock()
-        for port in (output, reader):
-            port.list_windows.return_value = SimpleNamespace(windows=[window])
-        output.click.return_value = SimpleNamespace(status="dispatched", observation_status="available")
-        sdk = SimpleNamespace(Computer=Mock(side_effect=[output, reader]), ClickOption=Mock())
-        meta = {"application": "Local", "windows": [{"title": "Window", "ref": 7}], "input_state": "member"}
+    async def test_malformed_or_truncated_stream_never_dispatches(self):
+        def chunk(text, end="stop"):
+            return {"choices": [{"delta": {"content": text}, "finish_reason": end}]}
 
-        def details(*, element=None, length):
-            if element is None:
-                text = "Captured interface metadata: " + pack(meta)
-            else:
-                box = {"space": "macos:screen", "x": 15, "y": 30, "width": 40, "height": 30}
-                fields = {"role": "window" if element == 0 else "button", "name": "OK", "geometry.bounds": box}
-                text = "Details\nSource: {}\n" + "\n".join(f'\t"{k}": {pack(v)}' for k, v in fields.items())
-            return SimpleNamespace(text=text, next=None)
+        command = chunk("key a")
+        for invalid in (
+            [{"choices": command["choices"] * 2}],
+            [command, chunk("key b")],
+            [chunk("key a", "length")],
+            [command, {"error": {"code": 1}}],
+            [command, None],
+            [command, {"choices": [None]}],
+            [command, {"choices": [{"delta": "extra"}]}],
+            [{"choices": [{"index": False, **command["choices"][0]}]}],
+            [chunk(["key a"])],
+            [chunk("key a", None)],
+        ):
+            with self.subTest(chunks=invalid):
+                await self.check_invalid_stream(invalid)
 
-        observation = SimpleNamespace(text="0 window Window\n\t1 button OK", read_details=details)
-        reader.app.return_value.read.return_value = observation
-        with patch.dict(sys.modules, computer_use=sdk):
-            async with Device("window", app="Local", title="Window", observation="ax") as device:
-                view = await device.read()
-                target = view.locate("OK")
-                result, _, _ = await device.issue({"op": "click"}, target, lambda: True)
-        self.assertEqual(result["point"], (35, 45))
-        self.assertEqual(output.click.call_args.kwargs["at"], (35, 45))
-        self.assertEqual(sdk.Computer.call_count, 2)
-        reader.app.return_value.read.assert_called_once()
-        for port in (output, reader):
-            port.close.assert_called_once()
+    async def check_invalid_stream(self, chunks):
+        screen = Screen()
+        requests = []
+
+        def answer(req):
+            requests.append(json.loads(req.content)["messages"])
+            return response(chunks) if len(requests) == 1 else stream("done ok")
+
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        with self.assertRaises((RuntimeError, ValueError)):
+            await agent.run("start")
+        screen.frames.clear()
+        await agent.run("follow")
+        self.assertEqual(requests[1][: len(requests[0])], requests[0])
+        self.assertIn("未派发", pack(requests[1][-1]))
+        self.assertFalse(screen.sent)

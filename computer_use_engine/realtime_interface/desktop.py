@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -14,6 +17,8 @@ from computer_use import Observation as Capture
 from computer_use.session.results import display_read_results
 from PIL import Image
 
+from . import evidence
+from .catalogue import Catalogue
 from .protocol import Action
 
 
@@ -22,11 +27,15 @@ class Screenshot:
     jpeg: bytes = field(repr=False)
     width: int
     height: int
-    frame: Frame = field(repr=False)  # Metadata only. No retained full-resolution pixel buffer.
+    frame: Frame | None = field(repr=False)  # Metadata only. No full-resolution pixel buffer.
+    anchor: object | None = field(default=None, repr=False)
+    source: tuple[int, int] | None = None
 
     def point(self, x: int, y: int) -> tuple[float, float]:
         if not (0 <= x < self.width and 0 <= y < self.height):
             raise ValueError(f"Pixel ({x}, {y}) outside the {self.width} x {self.height} decision image")
+        if self.anchor is not None:
+            return int(x * self.source[0] / self.width), int(y * self.source[1] / self.height)
         return self.frame.screen_point(x * self.frame.width / self.width, y * self.frame.height / self.height)
 
 
@@ -42,8 +51,33 @@ class Observation:
     _app: App | None = field(repr=False)
     _capture: Capture | None = field(repr=False)
 
+    _state: str = field(default="{}", repr=False)
+    _windows: tuple[int, ...] = ()
+    _native: object | None = field(default=None, repr=False)
+    _member: bool = False
+
+    def state(self) -> dict:
+        """A copy of only this observation's public AX, image grid and text position."""
+        return json.loads(self._state)
+
     def belongs_to(self, owner: object) -> bool:
         return self._owner is owner
+
+    def resolve_window(self, ref: int, name: str) -> int:
+        """Only a reference actually published by this observation can select its window."""
+        if ref not in self._windows:
+            raise ValueError("Copy window=N from this observation. Catalogue references use @window:N.")
+        if name and name.casefold() != self.state()["app"].casefold():
+            raise ValueError("Window belongs to a different application")
+        return ref
+
+    def resolve_input_app(self, window, windows) -> App:
+        """Check current window membership without replacing the original input binding."""
+        if not self._member or not any(
+            w.app_id == window.app_id and w.window_ref == window.window_ref and w.app_is_foreground for w in windows
+        ):
+            raise ValueError("Selected window is not the current input target")
+        return self._app
 
     def resolve_element(self, ref: int):
         """Verify membership locally and resolve the original SDK session's numeric binding."""
@@ -51,6 +85,22 @@ class Observation:
             raise ValueError("No AX tree in this observation. Supply image pixels")
         self._capture.read_details(element=ref, length=1)
         return self._app.element(ref)
+
+    def element_feedback(self, ref: int, *, implicit_click: bool) -> dict:
+        """Use retained geometry and window identity from the decision frame."""
+        try:
+            details = evidence.fields(self._capture, ref)
+        except (LookupError, ValueError, TypeError, ComputerUseError):
+            details = {}
+        role = details.get("role")
+        feedback = {"role": role}
+        point = evidence.image_point(details, self.image)
+        if point:
+            feedback["image_xy"] = point
+        inline = role == "menu_item" and self._native is not None and details.get("window") == self._native
+        if implicit_click and (role in {"checkbox", "check_box"} or inline):
+            feedback["semantic"] = True
+        return feedback
 
 
 class Screen:
@@ -91,14 +141,24 @@ class Screen:
             self.close()
             raise
         metadata = replace(frame, pixels=b"")
-        if self.previous is not None and self.previous.frame.frame_id == frame.frame_id:
+        if (
+            self.previous is not None
+            and self.previous.frame.frame_id == frame.frame_id
+            and self.previous.source == (frame.width, frame.height)
+        ):
             return replace(self.previous, frame=metadata)
         image = Image.frombytes("RGB", (frame.width, frame.height), frame.pixels, "raw", "BGRX")
-        image.thumbnail((self.max_side, self.max_side), Image.Resampling.LANCZOS, reducing_gap=1.5)
-        buffer = BytesIO()
-        image.save(buffer, "JPEG", quality=85, subsampling=0)
-        self.previous = Screenshot(buffer.getvalue(), image.width, image.height, metadata)
+        self.previous = encode(image, self.max_side, metadata)
         return self.previous
+
+
+def encode(image, max_side, frame=None, anchor=None):
+    source = image.size
+    gap = 1.5 if frame and max(source) >= 4800 else 2.0
+    image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS, reducing_gap=gap)
+    buffer = BytesIO()
+    image.save(buffer, "JPEG", quality=85, subsampling=0)
+    return Screenshot(buffer.getvalue(), image.width, image.height, frame, anchor, source)
 
 
 def _compact(text: str) -> str:
@@ -114,7 +174,13 @@ def _compact(text: str) -> str:
 class Desktop:
     """Applications, windows and element numbers belong to the session that supplied them."""
 
-    def __init__(self, mode: str, max_side: int):
+    def __init__(self, mode: str, max_side: int, *, app=None, title=None, prefer_diff=False):
+        self._full = not prefer_diff
+        self._scope = None
+        self._name = app
+        self.max_side = max_side
+        self._mode = mode
+        self._last_input = 0.0
         self._lock = Lock()
         self._front = None
         self._paired_text = None
@@ -126,7 +192,19 @@ class Desktop:
 
             self.writer = connect()
             self.ax = connect() if mode != "image" else None
-            self.screen = Screen(connect(), max_side) if mode != "ax" else None
+            self.catalogue = Catalogue(self.writer)
+            if app:
+                matches = [w for w in self.ax.list_windows(app_name=app).windows if w.title == title]
+                if len(matches) != 1:
+                    raise ValueError(f"Expected one exact window, found {len(matches)}")
+                self._scope = matches[0]
+                self.ax.show_window(window=self._scope.window_ref)
+            self.screen = Screen(connect(), max_side) if not app and mode != "ax" else None
+            self._encoder = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame"))
+                if self.screen
+                else None
+            )
             if self.screen:
                 stack.callback(self.screen.close)
             self._resources = stack.pop_all()
@@ -153,72 +231,216 @@ class Desktop:
                 if window.app_is_foreground:
                     self._front = name
                     return self.ax.app(window.app_id)
-        raise RuntimeError("No foreground window identified by the SDK")
+        caption = self.ax.read(view="image", visual="never").text
+        found = re.search(r'^Foreground: ("(?:[^"\\]|\\.)*"); computer\.app\((\d+)\)$', caption, re.MULTILINE)
+        if not found:
+            raise RuntimeError("No foreground window identified by the SDK")
+        self._front = json.loads(found[1])
+        return self.ax.app(int(found[2]))
+
+    def _foreground_tree(self):
+        with self._lock, display_read_results(lambda _: None):
+            app = self._foreground()
+            capture = app.read(view="tree", full=self._full, visual="never")
+            if not capture.text.strip():
+                raise ValueError("Missing foreground AX tree")
+            return app, capture, time.time()
+
+    def _read_ax(self, issues):
+        try:
+            return self._foreground_tree()
+        except ComputerUseError as exc:
+            if exc.code != "stale_target" or exc.effect != "none":
+                raise
+            # Resolve a vanished foreground window once. Never reissue an input.
+            self._front = None
+            issues.append(str(exc))
+        return self._foreground_tree()
+
+    def _window_pair(self):
+        with self._lock, display_read_results(lambda _: None):
+            ref = self._scope.window_ref
+            app = self.ax.app(self._scope.app_id)
+            capture = app.read(window=ref, view="both", full=self._full, visual="never")
+            if not capture.screenshot:
+                raise ValueError("Missing selected-window screenshot")
+            anchor = app.point((0, 0), window=ref)
+        with Image.open(BytesIO(capture.screenshot)) as image:
+            return app, capture, encode(image.convert("RGB"), self.max_side, anchor=anchor)
+
+    def _pair(self, floor, issues):
+        # Start the stream alongside the foreground read. Only accept an image
+        # confirmed after the new tree or input. Static pixels can be reconfirmed.
+        opening = self._encoder.submit(self.screen.start)
+        try:
+            app, capture, ended = self._read_ax(issues)
+        finally:
+            opening.result()
+        changed = capture.text != self._paired_text
+        new_input = floor > self._last_input
+        barrier = max(floor, ended) if changed or new_input else self._paired_floor
+        if new_input and not changed:
+            pending = self._encoder.submit(self.screen.read, barrier)
+            try:
+                next_app, other, checked = self._read_ax(issues)
+            finally:
+                image = pending.result()
+            if other.text != capture.text:
+                app, capture, barrier = next_app, other, max(floor, checked)
+                if image.frame.confirmed_at < barrier:
+                    image = self.screen.read(barrier)
+        else:
+            image = self.screen.read(barrier)
+        self._paired_text, self._paired_floor, self._last_input = capture.text, barrier, floor
+        return app, capture, image
 
     def sample(self, owner: object, seq: int, floor: float) -> Observation:
         started = time.monotonic_ns()
         issues = []
-        image = capture = app = None
-        text = ""
-        if self.ax:
+        app = capture = image = None
+        if self._scope:
+            app, capture, image = self._window_pair()
+        elif self._mode == "hybrid":
             try:
-                with self._lock, display_read_results(lambda _: None):
-                    app = self._foreground()
-                    capture = app.read(view="tree", full=True, visual="never")
-                    text = _compact(capture.text)
-            except Exception as error:
-                if not self.screen:
+                app, capture, image = self._pair(floor, issues)
+            except ComputerUseError as exc:
+                if exc.effect != "none" or (exc.code, str(exc).split("\n", 1)[0]) not in {
+                    ("observation_unavailable", "frame stream ended"),
+                    ("execution_failed", "frameStream [native request]: CancellationError()"),
+                }:
                     raise
-                issues.append(f"AX: {error}")
-                capture = app = None
-        if self.screen:
-            if text != self._paired_text and text:
-                self._paired_floor = time.time()
-            self._paired_text = text
-            try:
-                image = self.screen.read(max(floor, self._paired_floor))
-            except Exception as error:
-                if capture is None:
-                    raise RuntimeError("; ".join([*issues, f"Image: {error}"])) from error
-                issues.append(f"Image: {error}")
-            if image:
-                text = f"Image {image.width}x{image.height} px (0,0 top left)\n" + text
-        text = "\n".join([*issues, text.rstrip("\n")])
-        return Observation(seq, started, time.monotonic_ns(), text, image, tuple(issues), owner, app, capture)
+                issues.append(str(exc))
+                self.screen.close()
+                app, capture, image = self._pair(floor, issues)
+        elif self.ax:
+            app, capture, _ = self._read_ax(issues)
+        else:
+            image = self.screen.read(floor)
+        if capture and (
+            not capture.text.strip()
+            or re.search(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", capture.text, re.MULTILINE)
+        ):
+            raise ValueError("Missing AX tree in SDK observation")
+        meta = evidence.directory(capture, scoped=bool(self._scope)) if self._mode == "hybrid" else {}
+        current = evidence.current_window(meta)
+        tree = capture.text if capture else ""
+        if self._scope:
+            tree = evidence.scoped_tree(tree, meta)
+        state = {
+            "app": meta.get("application", self._name or self._front or ""),
+            "title": current.get("title", ""),
+            "tree": tree,
+        }
+        if capture and not self._scope and "reports focus" in tree:
+            with self._lock, display_read_results(lambda _: None):
+                hint = evidence.selection(capture, app)
+            if hint:
+                state["文本位置"] = hint
+        text = _compact(tree)
+        if image:
+            state["screen"] = {
+                "width": image.width,
+                "height": image.height,
+                "area": "selected window" if self._scope else "primary display",
+                "accessibility": "same window read" if self._scope else "foreground app, sampled concurrently",
+            }
+            text = f"Image {image.width}x{image.height} px (0,0 top left)\n" + text
+        return Observation(
+            seq,
+            started,
+            time.monotonic_ns(),
+            text.rstrip("\n"),
+            image,
+            tuple(issues),
+            owner,
+            app,
+            capture,
+            json.dumps(state, ensure_ascii=False),
+            evidence.published_windows(tree, meta.get("windows", [])),
+            current.get("native_window") if current.get("current") else None,
+            meta.get("input_state") == "member",
+        )
 
     @contextmanager
     def prepare(self, action: Action, frame: Observation):
-        """Resolve without dispatching. Keep the AX session exclusive through its input."""
+        """Resolve without dispatching. Keep the original SDK session through its input."""
         with ExitStack() as stack:
             stack.enter_context(display_read_results(lambda _: None))
-            if action.ref is not None or action.op == "open":
+            if self._scope or action.ref is not None or action.op == "open":
                 stack.enter_context(self._lock)
-            yield self._prepare(action, frame)
+            feedback = {}
+            yield self._prepare(action, frame, feedback), feedback
 
-    def _prepare(self, action: Action, frame: Observation):
+    def _open(self, action, frame):
+        if action.window is not None:
+            ref = frame.resolve_window(action.window, action.text)
+            return partial(self.ax.show_window, window=ref)
+        if self._mode == "image":
+            return partial(self.writer.app(action.text).read, view="image", visual="never")
+        info, window = self.catalogue.resolve(action.text, action.alternate)
+
+        def send():
+            result = self.catalogue.activate(info, window, action.alternate or action.text)
+            if info and result["status"] in ("verified", "dispatched"):
+                # A name can cross SDK connections. An application ID cannot.
+                self._front = info.display_name
+            return result
+
+        return send
+
+    def _prepare(self, action, frame, feedback):
         writer = self.writer
         op = action.op
+        scope = {}
+        if self._scope:
+            if op in {"open", "list_apps", "list_windows", "drag"}:
+                raise ValueError("Outside selected window")
+            window = self._scope
+            if op == "focus_window":
+                return partial(self.ax.show_window, window=window.window_ref)
+            windows = self.ax.list_windows(app_name=self._name).windows
+            app = frame.resolve_input_app(window, windows)
+            if op in {"key", "type", "paste"}:
+                writer, scope = app, {"window": window.window_ref}
+        if op == "focus_window":
+            raise ValueError("focus_window requires a selected window")
+        if op in {"list_apps", "list_windows"}:
+            return partial(self.catalogue.lookup, op, action.text)
         if op == "open":
-            app = writer.app(action.text)
-            return partial(app.read, view="tree" if self.ax else "image", visual="never")
+            return self._open(action, frame)
         if op in {"type", "paste"}:
-            paste = op == "paste" or any(c in action.text for c in "\r\n\t")
-            return partial(writer.paste if paste else writer.type_text, action.text)
+            paste = op == "paste" or any(s in action.text for s in ("\r", "\n", "\t", '"', "'", "  ", "--", "..."))
+            feedback["text_channel"] = "paste" if paste else "type_text"
+            return partial(writer.paste if paste else writer.type_text, action.text, **scope)
         if op == "key":
-            return partial(writer.press_key, action.text)
-
+            fn = writer.type_text if action.text in {"+", "*", "(", ")"} else writer.press_key
+            return partial(fn, action.text, **scope)
         if action.ref is not None:
             writer = self.ax
-            destination = {"target": frame.resolve_element(action.ref)}
+            element = frame.resolve_element(action.ref)
+            feedback["binding"] = "AX element"
+            if frame.image and not self._scope:
+                feedback.update(frame.element_feedback(action.ref, implicit_click=op == "click" and not action.button))
+                if feedback.get("semantic"):
+                    return partial(element.perform_action, "AXPress")
+            destination = {"target": element}
         else:
             image = frame.image
             if image is None:
-                raise ValueError("No screenshot in this observation. Supply an AX reference")
-            target = image.point(*(action.xy or (image.width // 2, image.height // 2)))
+                raise ValueError("No screenshot in this observation. Supply image pixels")
+            pixel = action.xy or (image.width // 2, image.height // 2)
+            target = image.point(*pixel)
+            feedback["image_xy"] = pixel
             if op == "drag":
                 return partial(writer.drag, target, image.point(*action.end))
-            destination = {"at": target}
+            if image.anchor is not None:
+                writer = self.ax
+                destination = {"target": image.anchor.at(target)}
+            else:
+                destination = {"at": target}
         if op == "scroll":
             return partial(writer.scroll, action.direction, pages=action.pages, **destination)
-        options = ClickOption(button="right" if op == "right_click" else "left", count=2 if op == "double" else 1)
+        options = ClickOption(
+            button=action.button or ("right" if op == "right_click" else "left"), count=2 if op == "double" else 1
+        )
         return partial(writer.click, options, **destination)

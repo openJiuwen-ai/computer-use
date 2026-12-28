@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
-from . import DEFAULT_FAST_EFFORT, FAST_EFFORTS, HISTORY_IMAGES, OBSERVATIONS, POLICY
+from computer_use.realtime_interface import Runtime
+
+from . import POLICY
 from .archive import Archive
-from .common import client, error
+from .common import PROVIDERS, client, error
+from .history import History
 from .journal import Journal
-from .runtime import Runtime
-from .sdk import Device
+from .react import Serial
 
 
 async def _run_until_stopped(session, stop):
@@ -21,7 +24,7 @@ async def _run_until_stopped(session, stop):
         signal = asyncio.create_task(stop.wait())
         try:
             await asyncio.wait((run, signal), return_when=asyncio.FIRST_COMPLETED)
-            if run.done():
+            if run.done() and not (run.cancelled() and stop.is_set()):
                 return run.result()
         finally:
             for task in (run, signal):
@@ -42,8 +45,7 @@ class AsyncAgent:
         app: str | None = None,
         title: str = "",
         observation: str = "hybrid",
-        fast_protocol: str | None = None,
-        fast_effort: str = DEFAULT_FAST_EFFORT,
+        provider: str = "deepseek",
         api_key: str | None = None,
         log_dir: str | Path | None = None,
         on_event: Callable | None = None,
@@ -54,14 +56,14 @@ class AsyncAgent:
             raise ValueError("Window scope requires app and title.")
         if scope == "desktop" and (app or title):
             raise ValueError("Use window scope to select an app and title.")
-        if observation not in OBSERVATIONS or fast_effort not in FAST_EFFORTS:
-            raise ValueError("Invalid observation or Fast effort.")
-        if fast_protocol is not None and (
-            observation != "hybrid" or fast_protocol not in (*HISTORY_IMAGES, "chat-text", "image-first")
-        ):
-            raise ValueError("Select a supported Fast protocol with hybrid observation.")
-        self._device = {"scope": scope, "app": app, "title": title, "observation": observation}
-        self._model = {"fast_effort": fast_effort, "fast_protocol": fast_protocol}
+        if observation != "hybrid":
+            raise ValueError("Serial requires both the AX tree and a screenshot (hybrid).")
+        if provider not in PROVIDERS:
+            raise ValueError("Choose deepseek or bailian.")
+        self._provider = PROVIDERS[provider]
+        self._scope = scope
+        self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
+        self._cancelled = threading.Event()
         self._api_key = api_key
         self._log_dir = Path(log_dir) if log_dir is not None else None
         self._on_event = on_event
@@ -74,6 +76,7 @@ class AsyncAgent:
         if self._stop is not None:
             raise RuntimeError("Finish the current turn before resetting.")
         self.journal = Journal()
+        self.history = History()
         self.log_path = self._log_dir / uuid4().hex if self._log_dir is not None else None
 
     @property
@@ -81,7 +84,7 @@ class AsyncAgent:
         return self._session is not None and not self._stop.is_set()
 
     def send(self, text: str, *, question: bool = False) -> None:
-        """Update the task, or ask a concurrent read-only question."""
+        """Append a user message or question for the next decision in this conversation."""
         if not self.accepting:
             raise RuntimeError("No active turn is accepting input.")
         self._session.user(text, question=question)
@@ -89,6 +92,7 @@ class AsyncAgent:
     def stop(self) -> None:
         """Revoke pending inputs. Already dispatched SDK calls may finish."""
         if self._stop is not None:
+            self._cancelled.set()
             self._stop.set()
 
     def _notify(self, kind, **data):
@@ -104,8 +108,9 @@ class AsyncAgent:
         if not goal.strip():
             raise ValueError("Empty message.")
         self._stop = asyncio.Event()
+        self._cancelled.clear()
         try:
-            async with client(self._api_key) as http:
+            async with client(self._provider, self._api_key) as http:
                 return await self._turn(http, goal)
         finally:
             self._session = self._stop = self.journal.trace = None
@@ -115,24 +120,39 @@ class AsyncAgent:
         if self.log_path:
             folder = self.log_path / str(self.journal.turn + 1)
             folder.mkdir(mode=0o700, parents=True, exist_ok=False)
-        port = Device(**self._device)
-        session = self._session = Runtime(port, http, self.journal, goal, self._stop, self._notify, **self._model)
+        port = Runtime("hybrid", **self._device)
+        session = self._session = Serial(
+            port,
+            http,
+            self.journal,
+            goal,
+            self._cancelled,
+            self._notify,
+            history=self.history,
+            scope=self._scope,
+            provider=self._provider,
+        )
         trace = session.t
         trace.log["policy"] = POLICY
         if folder:
             trace.archive = Archive(folder, trace.log)
         try:
-            async with port:
-                trace.log["acquisition"] = port.acquisition
+            opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
+            try:
+                await asyncio.shield(opening)
                 result = await _run_until_stopped(session, self._stop)
                 if result["status"] == "stopped":
                     self.journal.add("user", "stopped", issued=session.issued)
                 return result
+            finally:
+                self._cancelled.set()
+                self._session = None
+                await asyncio.gather(opening, return_exceptions=True)
+                await asyncio.to_thread(port.close)
         except BaseException as exc:
             result = {"status": "error", "reason": error(exc), "issued": session.issued, "elapsed": trace.now()}
             self.journal.add("runtime", "error", **result)
             raise
         finally:
-            self._session = None
             if folder:
                 await trace.archive.close(result)
