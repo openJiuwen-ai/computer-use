@@ -157,6 +157,9 @@ def test_agent_mode_reaches_mcp():
     (True, "activate", True),
     (True, "activate", False),
     (True, "click", False),
+    (True, "pointer_first", True),
+    (True, "pointer_first", False),
+    (False, "pointer_first", False),
     (False, "activate", False),
 ])
 def test_activation_is_an_opt_in_on_the_original_element(available, method, pressed):
@@ -165,7 +168,7 @@ def test_activation_is_an_opt_in_on_the_original_element(available, method, pres
     controller.transport.retain_session = lambda _: nullcontext()
     controller.transport.capabilities = ["nativeGlobalWindowClickV1"]
     if available:
-        controller.transport.capabilities.append("nativeForegroundElementActivationV1")
+        controller.transport.capabilities.extend(["nativeForegroundElementActivationV1", "nativePointerFirstActivationV1"])
     controller.reader.directory._query = AsyncMock(return_value=directory(surface("a")))
     controller.interfaces.read = AsyncMock(side_effect=AssertionError("unexpected observation"))
     port = controller.port
@@ -186,13 +189,16 @@ def test_activation_is_an_opt_in_on_the_original_element(available, method, pres
     port.calls.operation = operation
     target = Binding("session", "owner:a", "a", "surface:a", node="node:a")
     element = Element(controller, app, {"binding": target}, _internal=True)
-    result = getattr(element, method)(observe=False)
+    if method == "pointer_first":
+        result = element.activate(observe=False, pointer_first=True)
+    else:
+        result = getattr(element, method)(observe=False)
     port.execute_global.assert_awaited_once()
     intent = port.execute_global.await_args.args[2]
     assert intent.kind == "click"
     expected = {"button": "left", "count": 1, "windowPoint": {"target": encode_target(target), "point": None}}
-    if available and method == "activate":
-        expected["preferPress"] = True
+    if available and method != "click":
+        expected["preferPress"] = method == "activate"
     assert intent.parameters == expected
     assert result.status == "dispatched" and result.observation_status == "not_requested"
     controller.interfaces.read.assert_not_awaited()

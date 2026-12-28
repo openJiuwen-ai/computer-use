@@ -347,6 +347,8 @@ Use `control.activate()` for a single activation when a physical mouse event is 
 In macOS foreground mode a compatible driver checks the bound element's own actions once.
 It uses AXPress when offered, otherwise the usual primary click. An attempted press is never repeated
 as a pointer click. Other modes and older drivers keep the ordinary click path.
+Use `control.activate(pointer_first=True)` to prefer a mouse click. The driver looks for an exposed
+point and considers AXPress only if sampling identifies other elements inside the same window.
 A dispatched action still needs verification. Set `observe=False` when checking the result separately.
 
 On macOS, `field.select_text(literal, expected_value=observed_full_value)` selects one unique occurrence

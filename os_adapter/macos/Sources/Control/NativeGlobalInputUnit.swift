@@ -102,10 +102,9 @@ import CoreGraphics
                     let pointer = try NativePointerIntent(unit: "pointer_sequence", kind: kind, parameters: parameters,
                                                           foreground: false, element: true)
                     if let activation {
-                        guard try boolean(activation, label: "preferPress") else {
-                            throw DriverError("expected an explicit activation", code: .invalidRequest)
-                        }
-                        if try await window.pressIfOffered(pointer, receipt: receipt, check: check, onCall: recordDispatch) {
+                        let preferPress = try boolean(activation, label: "preferPress")
+                        if try await window.pressIfOffered(pointer, preferPress: preferPress,
+                                                          receipt: receipt, check: check, onCall: recordDispatch) {
                             posted()
                             receipt.dispatch = "dispatched"
                             receipt.detail = "AXPress dispatched to the original element."

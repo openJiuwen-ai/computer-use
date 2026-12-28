@@ -1295,19 +1295,21 @@ class Element:
         return self._click(parameters.click(options), observe)
 
     @synchronous
-    def activate(self, *, observe=True):
+    def activate(self, *, observe=True, pointer_first=False):
         """Activate the original element once, without requiring a physical pointer event.
 
         In macOS foreground mode a compatible driver prefers a directly offered AXPress.
-        Otherwise this uses a regular primary click. Verify the outcome separately for observe=False.
+        With pointer_first=True, prefer a mouse click and reserve AXPress for same-window
+        coverage. Older drivers use the pointer. Verify the outcome separately for observe=False.
         """
         from computer_use.interaction.global_input import foreground_enabled
 
+        if pointer_first is not True and pointer_first is not False:
+            raise local_failure("pointer_first must be a boolean")
         options = parameters.click(None)
-        if foreground_enabled(self._controller) and (
-            "nativeForegroundElementActivationV1" in self._controller.transport.capabilities
-        ):
-            options["preferPress"] = True
+        capability = "nativePointerFirstActivationV1" if pointer_first else "nativeForegroundElementActivationV1"
+        if foreground_enabled(self._controller) and capability in self._controller.transport.capabilities:
+            options["preferPress"] = not pointer_first
         return self._click(options, observe)
 
     def _click(self, options, observe):

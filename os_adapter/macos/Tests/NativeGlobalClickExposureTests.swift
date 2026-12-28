@@ -6,6 +6,48 @@ import XCTest
 
 final class NativeGlobalClickExposureTests: XCTestCase {
     @MainActor
+    func testPointerFirstRequiresPositiveCoverageAtEachPoint() {
+        typealias Target = NativeGlobalClickTarget
+        let center = CGPoint(x: 50, y: 50)
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let visible = CGPoint(x: 80, y: 50)
+        for status in [Target.Exposure.target, .unresolved, .otherWindow(7)] {
+            let point = Target.pointerLocation(center: center, frame: {
+                XCTFail("normal or unknown hits need no extra sampling")
+                return frame
+            }) { _ in status }
+            XCTAssertEqual(point, center)
+        }
+        let found = Target.pointerLocation(center: center, frame: { frame }) {
+            $0 == visible ? .target : .otherControl
+        }
+        XCTAssertEqual(found, visible)
+        for status in [Target.Exposure.unresolved, .otherWindow(7)] {
+            let point = Target.pointerLocation(center: center, frame: { frame }) {
+                $0 == visible ? status : .otherControl
+            }
+            XCTAssertEqual(point, center)
+        }
+        XCTAssertNil(Target.pointerLocation(center: center, frame: { frame }, hit: { _ in .otherControl }))
+    }
+
+    @MainActor
+    func testPointerFirstKeepsTargetAndModalBoundaries() {
+        // 1 and 2 are different children of 0. No edge leaves modal 6.
+        let parents = [1: 0, 2: 0, 3: 1, 4: 2, 5: 6]
+        var path = [Int]()
+        func classify(_ hit: Int) -> NativeGlobalClickTarget.Exposure {
+            NativeGlobalClickTarget.coveredHit(hit: hit, target: 1, path: &path) { parents[$0] }
+        }
+        XCTAssertEqual(classify(1), .target)
+        XCTAssertEqual(classify(3), .target)
+        XCTAssertEqual(classify(4), .otherControl)
+        XCTAssertEqual(classify(0), .unresolved)
+        XCTAssertEqual(classify(5), .unresolved)
+        XCTAssertEqual(classify(9), .unresolved)
+    }
+
+    @MainActor
     func testActivationQueriesOnceBeforeChoosingAPointerOrAPress() async throws {
         let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click", parameters: ["button": "left"],
                                             foreground: false, element: true)

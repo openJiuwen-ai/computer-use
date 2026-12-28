@@ -346,6 +346,7 @@ print(last.status)
 
 单次激活控件且无需指定鼠标操作时，可以用 `control.activate()`。macOS 前台输入模式下，
 支持该功能的驱动只查一次原控件的动作列表。提供 AXPress 时直接激活，否则按普通左键单击处理。
+使用 `control.activate(pointer_first=True)` 时优先用鼠标。仅在采样点都指向同窗内的其他元素时，才考虑激活原控件。
 尝试激活后不再补点。其他模式和旧驱动沿用普通点击路径。已派发仍需核对结果，另行观察时可以传 `observe=False`。
 
 macOS 上，支持原生文本选区的控件可用 `field.select_text(原文, expected_value=已观察到的完整值)` 选中唯一出现的一段文字。

@@ -181,7 +181,7 @@ import CoreGraphics
                                 "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
-                                "nativeForegroundElementActivationV1",
+                                "nativeForegroundElementActivationV1", "nativePointerFirstActivationV1",
                                 "nativeForegroundInputV1", "nativeForegroundTreeV1", "nativeViewportFeedbackV1",
                                 "nativeObservationPreparation", "nativeViewportLookupV1",
                                 "nativeForegroundLaunchV1", "nativeSpotlightLaunchV1",
