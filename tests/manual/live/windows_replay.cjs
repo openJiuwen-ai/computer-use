@@ -3,7 +3,7 @@ const { app } = require("electron");
 const fs = require("node:fs");
 const child = require("node:child_process");
 const [root, output, python, script, wav] = process.argv.slice(2);
-const report = { partial: false, speaking: false, exposed: false, closed: false };
+const report = { partial: false, speaking: false, exposed: false, shown: false, closed: false };
 const spawn = child.spawn;
 child.spawn = (exe, args, options) => {
   if (exe !== "test-wav-only") return spawn(exe, args, options);
@@ -29,7 +29,8 @@ app.on("browser-window-created", (_, win) => {
         })`);
         report.partial ||= state.partial;
         report.speaking ||= state.speaking;
-        report.exposed ||= !!(state.draft !== draft || state.transcript || state.question || state.reply);
+        report.shown ||= !!state.question;
+        report.exposed ||= !!(state.draft !== draft || state.transcript || state.reply);
         if (!state.preparing && !state.active) {
           report.closed = true;
           report.reply = state.reply;

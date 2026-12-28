@@ -292,6 +292,29 @@ def test_missing_input_device_raises_microphone_error(monkeypatch):
         raise AssertionError("device query failure must become MicrophoneError")
 
 
+def test_missing_portaudio_becomes_a_recoverable_microphone_error(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fail_sounddevice(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "sounddevice":
+            raise OSError("PortAudio library not found")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fail_sounddevice)
+
+    async def read():
+        await microphone().__anext__()
+
+    try:
+        asyncio.run(read())
+    except MicrophoneError as error:
+        assert "麦克风" in str(error)
+    else:
+        raise AssertionError("PortAudio load failure must become MicrophoneError")
+
+
 def test_archive_link_outside_the_voice_directory_is_rejected(tmp_path):
     archive = tmp_path / "model.tar.bz2"
     with tarfile.open(archive, "w:bz2") as bundle:

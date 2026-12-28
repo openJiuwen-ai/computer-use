@@ -12,6 +12,7 @@ export class LocalCapture {
   private seq = 0;
   private timer?: NodeJS.Timeout;
   private discarded = false;
+  private recovering = false;
   private quietMs = 0;
   private points: { at: number; kind: string; text: string; reason: string; quietMs: number; version: number }[] = [];
   speaking = false;
@@ -58,12 +59,24 @@ export class LocalCapture {
     this.release();
     this.points = [];
     this.discarded = this.speaking;
+    this.recovering = false;
     this.draft = "";
   }
 
   accept(msg: Frame): Frame | undefined {
     const id = typeof msg.utterance === "string" ? msg.utterance : "";
-    if (id && (this.completed.has(id) || (this.utterance && id !== this.utterance))) return;
+    if (id && this.completed.has(id)) return;
+    if (this.utterance && id && id !== this.utterance) {
+      // A failed phrase stays open for a later transcript of the same sentence.
+      // The next sentence closes that failure and starts a new phrase.
+      if (!this.recovering) return;
+      this.completed.add(this.utterance);
+      this.utterance = "";
+      this.seq = 0;
+      this.phrase = new Dictation();
+      this.recovering = false;
+      this.draft = "";
+    }
     const pause = msg.type === "pause";
     if (pause) {
       this.quietMs = Number(msg.quietMs) || 0;
@@ -95,13 +108,19 @@ export class LocalCapture {
       this.release();
     }
     if (final) {
-      if (id) this.completed.add(id);
       this.quietMs = 0;
-      if (!frame) this.points = [];
       this.speaking = this.discarded = false;
+      if (frame?.event === "failed") {
+        this.recovering = true;
+        this.draft = "";
+        return frame;
+      }
+      if (id) this.completed.add(id);
+      if (!frame) this.points = [];
       this.seq = 0;
       this.utterance = "";
       this.phrase = new Dictation();
+      this.recovering = false;
     }
     return frame;
   }
