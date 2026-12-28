@@ -27,7 +27,7 @@ uv run --python 3.12 --no-sync computer-use-permissions
 
 ## 3. 创建电脑操作 Agent
 
-通过 wheel 安装时选择 `agent` extra，其中包含 MCP，并要求 `openjiuwen>=0.1.19.post3`。
+通过 wheel 安装时选择 `agent` extra，其中包含 MCP，并要求 `openjiuwen>=0.1.23`。
 
 通过 openJiuwen 的 `ModelClientConfig`、`ModelRequestConfig` 配置支持工具调用和图片输入的模型。以下示例从 `MODEL_PROVIDER`、`API_BASE`、`API_KEY`、`MODEL_NAME` 环境变量读取服务提供方、地址、密钥和模型名称。
 
@@ -105,7 +105,7 @@ async def run(model):
 
 ## 5. 直接使用 CLI
 
-同一个 Agent 也可以通过 CLI 直接运行。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.yaml` 中填写 `model`、`provider`、`api_base`、`api_key`。如果已有 `config.json` 且没有 `config.yaml`，则继续使用原配置。随后进入对话或执行单次任务：
+本地普通 CLI 使用 [流式短命令](short-commands.md)。指定外部 MCP 或使用浏览器模式时，CLI 沿用上面的 Agent。首次执行 `uv run --python 3.12 --no-sync computer-use-agent --init-config`，在生成的 `~/.computer-use/agent/config.yaml` 中填写 `model`、`provider`、`api_base`、`api_key`。如果已有 `config.json` 且没有 `config.yaml`，则继续使用原配置。随后进入对话或执行单次任务：
 
 ```bash
 uv run --python 3.12 --no-sync computer-use-agent
@@ -115,6 +115,8 @@ uv run --python 3.12 --no-sync computer-use-agent "打开预定会议表单，�
 如需切换多个模型，可在同一文件中使用 [models 清单](examples/models.yaml)。`computer-use-agent --model-id work` 选择普通模型，悬浮窗支持选择全部模型。详见[模型选择和旧配置兼容](realtime.md)。
 
 命令行选项可通过 `uv run --python 3.12 --no-sync computer-use-agent --help` 查看。
+
+以下历史管理行为适用于 `create_agent` 的 DeepAgent 路径。普通短命令在当前任务内携带各轮回执与观察，任务结束后只保留对话，`/compact` 汇总早期对话。
 
 模型历史按观察范围保留截图。新截图与同一范围的现有截图完全相同时，引用已有图片；截图像素和坐标保持原样。最新一批截图保持完整；更早的工具提示、点预览、坐标已失效的画面，以及同一应用后来的读取已经不再列出的窗口截图，会从历史里拿掉。
 文字历史折叠完全相同的完整树。同一应用窗口再次出现后，较早的完整树和 diff 只保留窗口标题和关键事实；最新一次回复和最新一份完整树仍保持完整。同一应用后来的读取如果已经不再列出某个对话框或旧窗口，那份旧树也会收成标题和关键事实。窗口按应用名和窗口编号识别，保存或改名导致标题变化时仍视为同一窗口。模型打印或结果标注把窗口树夹在回执后面时，仍按树内的窗口标题登记和压缩。

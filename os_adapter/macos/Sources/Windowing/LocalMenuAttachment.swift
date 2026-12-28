@@ -21,13 +21,13 @@ enum LocalMenuAttachment {
 
     static func confirms<Node>(
         leaf: Node, ancestors: [Node], window: Node, requireKnownRoles: Bool = false, publishedBy popup: Node? = nil,
-        same: (Node, Node) -> Bool, role: (Node) -> String?,
+        same: (Node, Node) -> Bool, role: (Node) throws -> String?,
         children: (Node) throws -> [Node]
     ) rethrows -> Bool {
         guard let start = ancestors.lastIndex(where: { same($0, window) })
         else { return false }
         let path = Array(ancestors[start...]) + [leaf]
-        let roles = path.map { role($0) ?? "" }
+        let roles = try path.map { try role($0) ?? "" }
         // Missing physical membership needs positive evidence that no hidden
         // window/sheet/menu-bar boundary lies on this exact forward path. A
         // missing role is not evidence of a harmless wrapper. Keep the existing

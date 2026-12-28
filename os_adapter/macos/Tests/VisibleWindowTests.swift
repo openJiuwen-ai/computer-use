@@ -5,6 +5,61 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class VisibleWindowTests: XCTestCase {
+    @MainActor func testVisibleEditorWithAnEmptyScalarSuppliesTheRangeBackedDocument() throws {
+        let frame = CGRect(x: 2, y: 2, width: 96, height: 24)
+        let slot = VisibleWindow.Slot(AXUIElementCreateApplication(getpid()), parent: 0,
+                                      scope: .init(viewport: .infinite, displays: [frame]))
+        let api = AXTextContentReader.API(
+            names: { _ in (.success, [kAXStringForRangeParameterizedAttribute] as CFArray) },
+            string: { _, range in
+                XCTAssertEqual(range.location, 0)
+                XCTAssertEqual(range.length, 10)
+                return (.success, "2032/04/23" as CFString)
+            }, count: { _ in (.success, NSNumber(value: 10)) })
+        var error = AXError.attributeUnsupported
+        let absent = try XCTUnwrap(AXValueCreate(.axError, &error))
+        for (role, value) in [(kAXIncrementorRole, "" as CFTypeRef), (kAXTextFieldRole, absent as CFTypeRef)] {
+            let packet = AXAttributeReader.Packet(fields: ["AXSubrole", "AXValue"], raw: [absent, value] as CFArray)
+            let facts = try slot.editorText(role: role, frame: frame, packet: packet,
+                                            until: .infinity, api: api, hidden: { _ in .unsupported })
+            let result = facts.first { ($0["key"] as? [String]) == ["macos.ax", "AXStringForRange"] }
+            XCTAssertEqual((result?["value"] as? [String: Any])?["data"] as? String, "2032/04/23")
+        }
+    }
+
+    @MainActor func testVisibleEditorSkipsHiddenSecureUnclassifiedAndAlreadyValuedControls() throws {
+        let frame = CGRect(x: 2, y: 2, width: 96, height: 24)
+        let slot = VisibleWindow.Slot(AXUIElementCreateApplication(getpid()), parent: 0,
+                                      scope: .init(viewport: .infinite, displays: [frame]))
+        var error = AXError.cannotComplete
+        let unreadable = try XCTUnwrap(AXValueCreate(.axError, &error))
+        let api = AXTextContentReader.API(count: { _ in XCTFail("unexpected text probe"); return (.failure, nil) })
+        var visibilityChecks = 0
+        func check(role: String = kAXTextFieldRole, bounds: CGRect? = nil, subrole: Any = "AXSearchField",
+                   value: Any = "", deadline: TimeInterval = .infinity,
+                   hidden: AXRead<CFTypeRef> = .unsupported) throws {
+            let packet = AXAttributeReader.Packet(fields: ["AXSubrole", "AXValue"], raw: [subrole, value] as CFArray)
+            let facts = try slot.editorText(role: role, frame: bounds ?? frame, packet: packet,
+                                            until: deadline, api: api, hidden: { _ in
+                visibilityChecks += 1
+                return hidden
+            })
+            XCTAssertTrue(facts.isEmpty)
+        }
+        try check(role: kAXButtonRole)
+        try check(bounds: .zero)
+        try check(bounds: frame.offsetBy(dx: 100, dy: 0))
+        try check(subrole: kAXSecureTextFieldSubrole)
+        try check(subrole: unreadable)
+        try check(value: unreadable)
+        try check(value: "already visible")
+        try check(deadline: 0)
+        XCTAssertEqual(visibilityChecks, 0)
+        try check(hidden: .value(kCFBooleanTrue))
+        try check(hidden: .unavailable(.cannotComplete))
+        XCTAssertEqual(visibilityChecks, 2)
+    }
+
     @MainActor func testOnlyInvalidatedDescendantsRestartTheViewportOnceWithinItsBudget() throws {
         var attempts = 0
         func read(_ status: AXError, parent: Int? = 0, deadline: TimeInterval = .infinity,

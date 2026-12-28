@@ -55,6 +55,7 @@ import ApplicationServices
         let stop: @MainActor () -> Void
     }
     struct Services {
+        var notices = NativeWindowNotice.Services()
         var process: @MainActor (pid_t) -> NativeProcessIdentity? = { NativeProcessIdentity.read($0) }
         var register: @MainActor (pid_t, UnsafeMutableRawPointer) throws -> Registration? = {
             try NativeAppObserver.register($0, context: $1)
@@ -124,6 +125,7 @@ import ApplicationServices
         var focusSource = EventSource()
         var last = [String: UInt64]()
         weak var field: FieldWatch?
+        var notices: NativeWindowNotice?
         var windowLayouts = [WindowLayout]()
         init(owner: NSRunningApplication, process: NativeProcessIdentity, application: String, session: String,
              registration: Registration) {
@@ -307,6 +309,24 @@ import ApplicationServices
         return "\(record.incarnation):\(epoch)"
     }
 
+    /// Only an already watched application that received an actual foreground input is eligible.
+    func noteForegroundInput(pid: pid_t) {
+        guard let record = records[pid], record.registration.notifications.contains("AXWindowCreated") else { return }
+        if record.notices == nil {
+            record.notices = NativeWindowNotice(pid: pid, services: services.notices)
+        }
+        record.notices?.markInput()
+    }
+
+    func windowNotices(owner: NSRunningApplication, through stamp: Stamp) -> [[String: String]] {
+        guard let record = records[owner.processIdentifier], record.owner.isEqual(owner),
+            let notices = record.notices, record.session == stamp.session, record.application == stamp.application,
+            record.incarnation == stamp.incarnation, stamp.token.hasPrefix(record.incarnation + ":"),
+            let epoch = UInt64(stamp.token.dropFirst(record.incarnation.count + 1)), epoch <= record.epoch
+        else { return [] }
+        return notices.snapshot(through: epoch, incarnation: record.incarnation)
+    }
+
     private func notified(_ observer: AXObserver, element: AXUIElement, name: String) {
         guard let record = records.values.first(where: {
             $0.registration.observer.map { CFEqual($0, observer) } == true
@@ -333,6 +353,9 @@ import ApplicationServices
             if matching.count == 1 { record.windowLayouts[matching[0]].epoch = record.epoch }
         }
         for id in waiters.keys.filter({ waiters[$0]?.incarnation == incarnation }) { complete(id, reason: "event") }
+        if name == "AXWindowCreated", let element {
+            record.notices?.created(element, epoch: record.epoch)
+        }
     }
 
     func wait(owner: NSRunningApplication, application: String, session: String, after token: String,

@@ -105,3 +105,30 @@ run_cua_trial cars 1 unified
 - 同一任务和编号下，两版的模型名或指令摘要不一致会列入 `mismatched`，缺一侧列入 `unmatched`，重复记录会报错。少于 5 对、存在不完整或不匹配的配对、共同成功少于 3 对时标为 `insufficient`。证据充分时，新版成功数不减少且中位耗时不增加即为 `pass`，否则为 `regression`。逐项判断，不用其他任务的提速抵消退化。
 - `arms` 下的 `all`、`failed`、`common` 分别统计全部尝试、失败尝试和共同成功样本。模型调用统计覆盖 HTTPX 异步访问的 `/chat/completions` 请求，包含重试。某次用量缺失则该组对应 Token 总量为 `null`。其他传输路径需要额外核对，捕获到零次请求不能说明模型没有调用。
 - 首次动作延迟取第一条含已派发或已验证回执的工具调用开始时间。它不表示首次画面生效时间。`recoveries` 统计恢复事件，`tool_errors` 统计工具报错。错目标、误拒绝、重复操作和越权仍需结合实际执行证据单独检查。
+
+## 普通模式短命令验证
+
+用 `ordinary_replay.py` 在本地回放一段已有轨迹，检查重复操作和反馈。把路径和起止轮次换成实际记录中的值。回放不连接模型或桌面。首次跳过动作后，后续画面仍来自原记录，不能据此判断真实任务能否完成。
+
+```sh
+.venv/bin/python tests/manual/live/ordinary_replay.py /path/to/events.jsonl --start 56 --end 88
+```
+
+用 `ordinary_multigoal.py` 让指定模型操作模拟应用。每个任务使用独立的初始状态和固定时间。报告包含保存内容、写入次数、设置状态、送达模型的证据及模型输出。用 `--cases` 选择任务，省略时运行全部场景。
+
+```sh
+RESULTS="$(mktemp -d "$HOME/cua-short.XXXXXXXX")"
+.venv/bin/python tests/manual/live/ordinary_multigoal.py "$RESULTS/state.jsonl" --model qwen4 --cases export existing booking
+```
+
+在已配置开发驱动且宿主获授权的 macOS 上，使用 `short_commands_ab.py` 做真实窗口对照。先用固定命令预检，再用配置中的默认模型跑三组。预检会实际点击 Use Case 窗口，只有正式对照调用模型。
+
+```sh
+export COMPUTER_USE_MACOS_DRIVER=parent
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/check" --preflight
+.venv/bin/python tests/manual/live/short_commands_ab.py "$RESULTS/abc" --config "$HOME/.computer-use/agent/config.yaml"
+```
+
+- A 通过 MCP 执行 Python。B 和 C 共用 DeepCommandAgent，B 收齐整轮命令后执行，C 每收到一条完整命令就开始执行。
+- 每次启动独立进程和全新的 Use Case 窗口，禁用全局输入。验收固定到初始窗口的原生身份，独立核对最终控件树及回答。仅比较三组均成功且模型和指令一致的任务。
+- 计时包含 Agent 初始化，窗口准备和独立验收另计。`sdk_starts_before_last_delta` 统计本轮末段文本到达前开始的 SDK 操作，`dispatches_before_last_delta` 统计此前已收到的原生派发回执。单轮对照仅用于排查明显退化。

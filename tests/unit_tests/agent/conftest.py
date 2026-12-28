@@ -12,6 +12,15 @@ import pytest
 pytest.importorskip("openjiuwen")
 
 
+def _ordinary_request(request):
+    from computer_use_agent.ordinary_prompt import _CORE
+
+    content = request["messages"][0]["content"]
+    if isinstance(content, list):
+        content = content[0].get("text", "")
+    return content.startswith(_CORE)
+
+
 def tool_call(code):
     return {
         "role": "assistant",
@@ -49,7 +58,7 @@ class ModelServer:
                 # Compressors make independent requests without desktop tools.
                 reply = (
                     owner.replies.popleft()
-                    if request.get("tools")
+                    if request.get("tools") or _ordinary_request(request)
                     else answer("Task memory: retain counter and user intent.")
                 )
                 finish = "tool_calls" if reply.get("tool_calls") else "stop"

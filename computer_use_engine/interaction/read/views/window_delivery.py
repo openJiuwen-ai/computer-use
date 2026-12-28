@@ -17,6 +17,7 @@ from computer_use.interaction.read.presentation.content import DisplayText, join
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.records import instance_state
 from computer_use.session.interfaces import LookupContext, WindowIdentity
+from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import OperationDeadlineExceeded
 
 from .menus import remember_menu
@@ -351,6 +352,7 @@ def deliver_windows(controller, ui, request, batch, displayed_parts, pixels, doc
             )
     lines += [_gap_line(gap) for gap in collection_gaps]
     lines += notes
+    lines.extend(batch.notices)
     from .presentations import collect_presentations, presentation_notices
 
     presentations = collect_presentations(instance.content_presentations, directory, parts)
@@ -378,7 +380,7 @@ def deliver_windows(controller, ui, request, batch, displayed_parts, pixels, doc
     # Member gaps describe the parts in the published document. A window
     # omitted during final reconciliation can still have an earlier attempt.
     gaps = tuple(gap for _, part in displayed_parts for gap in part.gaps) + tuple(collection_gaps)
-    return publish(
+    observation = publish(
         controller,
         ui,
         DisplayDocument.join(lines),
@@ -406,3 +408,6 @@ def deliver_windows(controller, ui, request, batch, displayed_parts, pixels, doc
         on_observation=request.on_observation,
         transient_window=transient_window,
     )
+    if batch.notice_image is not None and (data := observation_data(observation)) is not None:
+        data["notice_image"] = batch.notice_image
+    return observation

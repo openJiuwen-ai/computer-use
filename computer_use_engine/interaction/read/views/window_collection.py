@@ -48,6 +48,7 @@ from .capture_companions import (
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
 from .initial_window import attached_child, read_initial_window
+from .notices import collect_notices, pending_image
 from .presentations import menus_sampled_with_host
 from .window_parts import (
     _OPTIONAL_COMPANION_IMAGE_GAP,
@@ -283,6 +284,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     # can see an event whose tree/pixels we have not acquired yet.
     change_directory = directory
     layout_baseline = directory
+    notices = await collect_notices(controller, instance, directory, request, plan)
     while True:
         plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(directory, parts, permitted)
@@ -592,4 +594,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         if part.identity.window in permitted:
             remember(controller, ui, part)
     scope = CollectedWindowScope(directory, permitted, principal, principal_error)
-    return WindowBatch(scope, plan, parts, collection_gaps, supplemental)
+    if directory is not layout_baseline:
+        notices = await collect_notices(controller, instance, directory, request, plan)
+    return WindowBatch(
+        scope, plan, parts, collection_gaps, supplemental, notices=notices,
+        notice_image=pending_image() if notices else None,
+    )

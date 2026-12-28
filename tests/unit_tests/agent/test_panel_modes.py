@@ -114,7 +114,7 @@ def test_ordinary_voice_followup_reaches_same_conversation_once_without_control_
         assert settings["input_mode"] == "default"
         return object(), SimpleNamespace(allow_global_input=False, mcp=None)
 
-    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr("computer_use_agent.ordinary.create_cli_agent", create)
     monkeypatch.setattr(live, "build", build)
     monkeypatch.setattr(
         live,
@@ -184,7 +184,7 @@ def test_new_session_replaces_ordinary_agent_and_conversation_only_after_ack(mon
         finally:
             closed.append(agent)
 
-    monkeypatch.setattr("computer_use_agent.create_agent", create)
+    monkeypatch.setattr("computer_use_agent.ordinary.create_cli_agent", create)
     monkeypatch.setattr(live, "build", lambda *_args, **_kwargs: (object(), object()))
 
     async def wait_for_answer(count):

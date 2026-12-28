@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 "Host delivery callbacks; these records do not execute computer operations."
@@ -12,6 +11,29 @@ _observation_deliveries = WeakIdentityMap()
 _after_receipt = ContextVar("computer_use_after_receipt", default=None)
 _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
+_input_check = ContextVar("computer_use_input_check", default=None)
+
+
+@contextmanager
+def listen_to_input_checks(report, check_dispatch):
+    """Bind delayed evidence and a pre-dispatch stop check to the originating command."""
+    token = _input_check.set((report, check_dispatch))
+    try:
+        yield
+    finally:
+        _input_check.reset(token)
+
+
+def input_check():
+    """Capture this at dispatch. A later caller may consume or replace the pending view."""
+    check = _input_check.get()
+    return check[0] if check else None
+
+
+def before_input():
+    check = _input_check.get()
+    if check:
+        check[1]()
 
 
 def input_dispatched(receipt) -> bool:
@@ -175,7 +197,7 @@ def observation_completed(observation):
             receipt, shared = origin
             if not observation.get("explicitRead") or shared:
                 observation = dict(observation, afterReceipt=receipt, sharedRead=shared)
-        _observation_handler(dict(kind="observed", observation=observation))
+        _observation_handler({"kind": "observed", "observation": observation})
     else:
         from computer_use.interaction.read.delivery.screenshot import present_sdk_screenshot
 
@@ -193,21 +215,21 @@ def action_observation_completed(result):
     """Deliver a read-suffix gap without replacing the original result or error."""
     try:
         if _observation_handler:
-            _observation_handler(dict(kind="action-observation", result=result))
-    except Exception as error:
+            _observation_handler({"kind": "action-observation", "result": result})
+    except Exception as error:  # noqa: BLE001 - host presentation must preserve the original result
         from computer_use.diagnostics import diagnostic
         from computer_use.errors import ComputerUseError
 
         failure = isinstance(result, ComputerUseError)
 
         diagnostic(
-            dict(
-                kind="action_observation_delivery_failed",
-                status=result.effect if failure else result["status"],
-                observationStatus=result.observation_status if failure else result["observation_status"],
-                errorType=type(error).__name__,
-                detail="The original action outcome and related observation error remain available to the caller.",
-            )
+            {
+                "kind": "action_observation_delivery_failed",
+                "status": result.effect if failure else result["status"],
+                "observationStatus": result.observation_status if failure else result["observation_status"],
+                "errorType": type(error).__name__,
+                "detail": "The original action outcome and related observation error remain available to the caller.",
+            }
         )
 
 
@@ -219,7 +241,7 @@ def retired_read(state):
 
 def observations_invalidated(source):
     if _observation_handler:
-        _observation_handler(dict(kind="invalidate", source=source))
+        _observation_handler({"kind": "invalidate", "source": source})
 
 
 def observations_before_write(source):
