@@ -77,6 +77,11 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                     query = applications_query(request.application_selector, capabilities=port.connection.capabilities)
                 elif "focusedProcess" in query and "nativeFocusedProcessCatalogue" not in port.connection.capabilities:
                     raise local_failure("Focused process lookup is unavailable", "unsupported_operation")
+                elif "includeForegroundWindow" in query and (
+                    "nativeForegroundWindowCatalogueV1" not in port.connection.capabilities
+                ):
+                    query = dict(query)
+                    query.pop("includeForegroundWindow")
                 elif query["kind"] == "applications":
                     query = dict(query)
                     if "nativeRunningApplicationsV1" not in port.connection.capabilities:

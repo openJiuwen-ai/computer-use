@@ -1,14 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 using System;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
+using Windows.Graphics.Imaging;
 
 namespace ComputerUse.Windows
 {
@@ -54,6 +53,7 @@ namespace ComputerUse.Windows
         {
             MemoryMappedFile file = null;
             MemoryMappedViewAccessor view = null;
+            Direct3D11CaptureFrame pending = null;
             try
             {
                 var p = Wire.Object(Wire.Serializer().DeserializeObject(Console.ReadLine()));
@@ -103,70 +103,81 @@ namespace ComputerUse.Windows
                     if (width < 1 || height < 1) return 1;
                     kind = "region";
                 }
-                int stride = width * 4;
-                int slotBytes = SlotMeta + stride * height;
+                int stride = checked(width * 4);
+                int slotBytes = checked(SlotMeta + stride * height);
                 long bytes = HeaderSize + (long)slotBytes * slots;
                 file = MemoryMappedFile.CreateOrOpen(name, bytes);
                 view = file.CreateViewAccessor(0, bytes);
                 WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                 int stopped = 0;
+                long requested = 0;
                 var waiter = new Thread(() =>
                 {
-                    try { Console.In.ReadLine(); }
-                    catch (Exception) { }
-                    Interlocked.Exchange(ref stopped, 1);
+                    try
+                    {
+                        string line;
+                        long mark;
+                        while ((line = Console.In.ReadLine()) != null && long.TryParse(line, out mark))
+                        {
+                            // Only this thread posts checkpoints. A retry from a slower
+                            // reader must not replace a newer request awaiting capture.
+                            if (mark > Interlocked.Read(ref requested))
+                                Interlocked.Exchange(ref requested, mark);
+                        }
+                    }
+                    catch (System.IO.IOException) { } // Parent pipe closed.
+                    finally { Interlocked.Exchange(ref stopped, 1); }
                 });
                 waiter.IsBackground = true;
                 waiter.Start();
+
                 var format = DirectXPixelFormat.B8G8R8A8UIntNormalized;
                 byte[] previous = null;
+                var pixels = new byte[stride * height];
                 ulong seq = 0;
-                long next = 0;
-                long interval = Math.Max(1, 1000 / Math.Max(1, fps));
+                long last = 0;
+                var interval = Stopwatch.Frequency / Math.Max(1, fps);
                 using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), format, 2, size))
                 using (var session = pool.CreateCaptureSession(item))
                 {
-                    if (global::Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
-                            "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled"))
-                        session.IsCursorCaptureEnabled = false;
-                    session.StartCapture();
+                    StartFrames(session);
                     var warmup = Stopwatch.StartNew();
-                    while (seq == 0 && warmup.ElapsedMilliseconds < 60 && Volatile.Read(ref stopped) == 0)
-                    {
-                        using (var initial = pool.TryGetNextFrame())
-                        {
-                            if (initial == null)
-                            {
-                                Thread.Sleep(2);
-                                continue;
-                            }
-                            if (initial.ContentSize.Width != size.Width || initial.ContentSize.Height != size.Height)
-                                break;
-                            byte[] pixels = Crop(initial, cropX, cropY, width, height);
-                            long stamp = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100;
-                            var dirty = Dirty(previous, pixels, width, height, stride);
-                            seq++;
-                            Publish(view, slots, slotBytes, stride, height, seq, stamp, dirty, pixels);
-                            previous = pixels;
-                            next = Environment.TickCount + interval;
-                        }
-                    }
-                    Console.WriteLine("ready " + width + " " + height);
-                    Console.Out.Flush();
+                    long next = Stopwatch.GetTimestamp();
+                    bool ready = false;
                     while (Volatile.Read(ref stopped) == 0)
                     {
+                        if (!ready && (seq != 0 || warmup.ElapsedMilliseconds >= 60))
+                        {
+                            Console.WriteLine("ready " + width + " " + height);
+                            Console.Out.Flush();
+                            ready = true;
+                        }
                         if (handle != IntPtr.Zero && (!IsWindow(handle) || IsIconic(handle)))
                         {
                             view.Write(76, 1u);
                             return 0;
                         }
-                        long now = Environment.TickCount;
-                        if (now < next)
+                        // A full WGC pool retains old frames. Drain it between
+                        // publications, keeping the last sample if changes stop.
+                        pending = Newest(pool, pending);
+                        var mark = Interlocked.Exchange(ref requested, 0);
+                        long now = Stopwatch.GetTimestamp();
+                        if (now < next && mark <= last)
                         {
                             Thread.Sleep(1);
                             continue;
                         }
-                        using (var frame = pool.TryGetNextFrame())
+                        // WGC may stop producing entirely on a static display.
+                        // Only a new sample can advance the confirmation time.
+                        var current = pending;
+                        pending = null;
+                        bool needProbe = mark > last && handle == IntPtr.Zero &&
+                            (current == null || current.SystemRelativeTime.Ticks * 100 < mark);
+                        if (needProbe && current != null) current.Dispose();
+                        using (var probe = needProbe
+                            ? Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), format, 1, size) : null)
+                        using (var pulse = probe == null ? null : probe.CreateCaptureSession(item))
+                        using (var frame = pulse == null ? current : Sample(probe, pulse, mark))
                         {
                             if (frame == null)
                             {
@@ -178,19 +189,26 @@ namespace ComputerUse.Windows
                                 view.Write(76, 3u);
                                 return 0;
                             }
-                            byte[] pixels = Crop(frame, cropX, cropY, width, height);
-                            next = now + interval;
-                            long stamp = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100;
-                            if (previous != null && Same(previous, pixels))
+                            long captured = frame.SystemRelativeTime.Ticks * 100;
+                            if (captured <= last) continue;
+                            long stamp = FrameUtc(captured);
+                            ReadPixels(frame, pixels, cropX, cropY, stride, height);
+                            // Early confirmations must not push the regular schedule
+                            // out. Resume from now after a long idle period.
+                            if (now >= next)
+                                next = now > next + interval ? now + interval : next + interval;
+                            last = captured;
+                            var dirty = Dirty(previous, pixels, width, height, stride);
+                            if (dirty == null)
                             {
-                                view.Write(40, seq);
-                                view.Write(48, stamp);
+                                Confirm(view, seq, stamp, captured, false);
                                 continue;
                             }
-                            var dirty = Dirty(previous, pixels, width, height, stride);
                             seq++;
-                            Publish(view, slots, slotBytes, stride, height, seq, stamp, dirty, pixels);
+                            Publish(view, slots, slotBytes, seq, stamp, captured, dirty, pixels);
+                            var spare = previous;
                             previous = pixels;
+                            pixels = spare ?? new byte[stride * height];
                         }
                     }
                 }
@@ -199,10 +217,12 @@ namespace ComputerUse.Windows
             }
             catch (Exception)
             {
+                if (view != null) view.Write(76, 1u);
                 return 1;
             }
             finally
             {
+                if (pending != null) pending.Dispose();
                 if (view != null) view.Dispose();
                 if (file != null) file.Dispose();
             }
@@ -231,60 +251,137 @@ namespace ComputerUse.Windows
             view.Write(116, (uint)SlotMeta);
         }
 
-        static byte[] Crop(Direct3D11CaptureFrame frame, int x, int y, int width, int height)
+        [DllImport("kernel32.dll")]
+        static extern void GetSystemTimePreciseAsFileTime(out long fileTime);
+
+        static long FrameUtc(long captured)
         {
-            using (var bitmap = FrameBitmap(frame, Stopwatch.StartNew()))
+            // SystemRelativeTime is the compositor's QPC timestamp. Charging
+            // readback, comparison or publication time to it admits old pixels.
+            long utc;
+            GetSystemTimePreciseAsFileTime(out utc);
+            var now = Stopwatch.GetTimestamp();
+            var qpcNs = now / Stopwatch.Frequency * 1000000000L +
+                        now % Stopwatch.Frequency * 1000000000L / Stopwatch.Frequency;
+            return (utc - 116444736000000000L) * 100 - (qpcNs - captured);
+        }
+
+        static void StartFrames(GraphicsCaptureSession session)
+        {
+            if (global::Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+                    "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled"))
+                session.IsCursorCaptureEnabled = false;
+            session.StartCapture();
+        }
+
+        static Direct3D11CaptureFrame Newest(Direct3D11CaptureFramePool pool, Direct3D11CaptureFrame pending)
+        {
+            // At most two frames can have queued during readback.
+            for (int i = 0; i < 2; i++)
             {
-                var data = bitmap.LockBits(
-                    new Rectangle(0, 0, bitmap.Width, bitmap.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-                try
+                var frame = pool.TryGetNextFrame();
+                if (frame == null) break;
+                if (pending != null) pending.Dispose();
+                pending = frame;
+            }
+            return pending;
+        }
+
+        static Direct3D11CaptureFrame Sample(
+            Direct3D11CaptureFramePool pool, GraphicsCaptureSession session, long checkpoint)
+        {
+            StartFrames(session);
+            var timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < 120)
+            {
+                var frame = pool.TryGetNextFrame();
+                if (frame != null)
                 {
-                    var pixels = new byte[width * height * 4];
+                    if (frame.SystemRelativeTime.Ticks * 100 >= checkpoint) return frame;
+                    frame.Dispose();
+                }
+                Thread.Sleep(2);
+            }
+            return null;
+        }
+
+        [ComImport, Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMemoryBufferByteAccess
+        {
+            void GetBuffer(out IntPtr data, out uint capacity);
+        }
+
+        static void ReadPixels(Direct3D11CaptureFrame frame, byte[] pixels, int x, int y, int stride, int height)
+        {
+            var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied);
+            using (var bitmap = PreviewResult(copy, Stopwatch.StartNew()))
+            using (var buffer = bitmap.LockBuffer(BitmapBufferAccessMode.Read))
+            using (var reference = buffer.CreateReference())
+            {
+                IntPtr data;
+                uint capacity;
+                ((IMemoryBufferByteAccess)reference).GetBuffer(out data, out capacity);
+                var plane = buffer.GetPlaneDescription(0);
+                int start = checked(plane.StartIndex + y * plane.Stride + x * 4);
+                if (data == IntPtr.Zero || start < 0 || plane.Stride < x * 4 + stride ||
+                    (long)start + (height - 1L) * plane.Stride + stride > capacity)
+                    throw new InvalidOperationException("readback size mismatch");
+                if (plane.Stride == stride)
+                    Marshal.Copy(IntPtr.Add(data, start), pixels, 0, pixels.Length);
+                else
                     for (int row = 0; row < height; row++)
-                        Marshal.Copy(IntPtr.Add(data.Scan0, (y + row) * data.Stride + x * 4), pixels, row * width * 4, width * 4);
-                    return pixels;
-                }
-                finally
-                {
-                    bitmap.UnlockBits(data);
-                }
+                        Marshal.Copy(IntPtr.Add(data, checked(start + row * plane.Stride)), pixels, row * stride, stride);
             }
         }
 
-        static bool Same(byte[] left, byte[] right)
-        {
-            if (left.Length != right.Length) return false;
-            for (int i = 0; i < left.Length; i++)
-                if (left[i] != right[i]) return false;
-            return true;
-        }
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int memcmp(IntPtr left, IntPtr right, UIntPtr count);
 
         static int[] Dirty(byte[] previous, byte[] current, int width, int height, int stride)
         {
             if (previous == null) return new[] { 0, 0, width, height };
             int left = width, top = height, right = 0, bottom = 0;
-            for (int y = 0; y < height; y++)
+            var before = GCHandle.Alloc(previous, GCHandleType.Pinned);
+            var after = GCHandle.Alloc(current, GCHandleType.Pinned);
+            try
             {
-                int row = y * stride;
-                for (int x = 0; x < width; x++)
+                var a = before.AddrOfPinnedObject();
+                var b = after.AddrOfPinnedObject();
+                for (int y = 0; y < height; y++)
                 {
-                    int i = row + x * 4;
-                    if (previous[i] == current[i] && previous[i + 1] == current[i + 1] &&
-                        previous[i + 2] == current[i + 2] && previous[i + 3] == current[i + 3])
-                        continue;
-                    if (x < left) left = x;
+                    int row = y * stride;
+                    if (memcmp(IntPtr.Add(a, row), IntPtr.Add(b, row), (UIntPtr)stride) == 0) continue;
                     if (y < top) top = y;
-                    if (x + 1 > right) right = x + 1;
-                    if (y + 1 > bottom) bottom = y + 1;
+                    bottom = y + 1;
+                    int start = 0, end = stride;
+                    while (start < left * 4 && previous[row + start] == current[row + start]) start++;
+                    while (end > right * 4 && previous[row + end - 1] == current[row + end - 1]) end--;
+                    left = start / 4;
+                    right = (end + 3) / 4;
                 }
             }
-            if (right <= left || bottom <= top) return new[] { 0, 0, width, height };
-            return new[] { left, top, right - left, bottom - top };
+            finally
+            {
+                before.Free();
+                after.Free();
+            }
+            return bottom == 0 ? null : new[] { left, top, right - left, bottom - top };
+        }
+
+        static void Confirm(MemoryMappedViewAccessor view, ulong seq, long stamp, long captured, bool changed)
+        {
+            // Keep both time bases paired with this version, even on static frames.
+            view.Write(40, 0UL);
+            view.Write(48, stamp);
+            view.Write(120, captured);
+            if (changed) view.Write(144, captured);
+            view.Write(40, seq);
         }
 
         static void Publish(
-            MemoryMappedViewAccessor view, int slots, int slotBytes, int stride, int height,
-            ulong seq, long stamp, int[] dirty, byte[] pixels)
+            MemoryMappedViewAccessor view, int slots, int slotBytes,
+            ulong seq, long stamp, long captured, int[] dirty, byte[] pixels)
         {
             int index = (int)((seq - 1) % (ulong)slots);
             long offset = HeaderSize + (long)index * slotBytes;
@@ -302,11 +399,13 @@ namespace ComputerUse.Windows
                 view.Write(offset + 40 + i * 16, dirty[i * 4 + 2]);
                 view.Write(offset + 44 + i * 16, dirty[i * 4 + 3]);
             }
-            view.WriteArray(offset + SlotMeta, pixels, 0, pixels.Length);
+            // Framework's SafeBuffer.WriteArray marshals each element. This
+            // zero-offset view remains owned by this thread through publication.
+            long address = view.SafeMemoryMappedViewHandle.DangerousGetHandle().ToInt64() + offset + SlotMeta;
+            Marshal.Copy(pixels, 0, new IntPtr(address), pixels.Length);
             view.Write(offset, 2UL);
             view.Write(56, seq);
-            view.Write(40, seq);
-            view.Write(48, stamp);
+            Confirm(view, seq, stamp, captured, true);
             view.Write(32, seq);
         }
     }

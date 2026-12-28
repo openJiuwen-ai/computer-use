@@ -8,6 +8,7 @@ namespace ComputerUse.Windows
 {
     internal interface INativeForegroundWindow
     {
+        void Show(Dictionary<string, object> target, Request request);
         void Prepare(Dictionary<string, object> target, bool focus, bool text, Request request, List<string> preparation);
         void Check(Dictionary<string, object> target, bool focus, bool text, bool pointer, Request request);
         NativePointerPoint Point(Dictionary<string, object> target, object pixel, Request request);
@@ -21,6 +22,12 @@ namespace ComputerUse.Windows
         readonly Dictionary<string, object> parameters, target, end;
         readonly object pixel, endPixel;
         readonly bool pointer, text, focus;
+        internal static bool Handles(Dictionary<string, object> intent)
+        {
+            string kind = (string)intent["kind"];
+            return kind == "showWindow" || kind != "click" && Wire.Object(intent["parameters"]).ContainsKey("windowPoint");
+        }
+
         static Dictionary<string, object> Locator(object raw, string session, bool pointer, out object pixel)
         {
             var locator = Wire.Object(raw);
@@ -46,6 +53,14 @@ namespace ComputerUse.Windows
             kind = Wire.Str(intent, "kind");
             string session = Wire.Str(global, "session");
             parameters = new Dictionary<string, object>(Wire.Object(intent["parameters"]));
+            if (kind == "showWindow")
+            {
+                Wire.Keys(parameters, "window");
+                target = NativeBinding.Resolve(parameters["window"], session);
+                if (target["surface"] == null || target["node"] != null || target["capture"] != null)
+                    throw new Failure("invalid_request", "showWindow requires an exact window binding");
+                return;
+            }
             pointer = kind == "scroll" || kind == "drag" || kind == "drag_begin";
             text = kind == "insert" || kind == "replace" || kind == "paste";
             target = Locator(parameters["windowPoint"], session, pointer, out pixel);
@@ -99,7 +114,13 @@ namespace ComputerUse.Windows
             try
             {
                 bool empty = text && kind != "replace" && Equals(parameters["text"], "");
-                if (!empty)
+                if (kind == "showWindow")
+                {
+                    r.Check();
+                    window.Show(target, r);
+                    check();
+                }
+                else if (!empty)
                 {
                     window.Prepare(target, focus, text, r, preparation);
                     check();
@@ -126,7 +147,12 @@ namespace ComputerUse.Windows
                     }
                     check();
                 }
-                if (kind == "focus")
+                if (kind == "showWindow")
+                {
+                    receipt["confirmation"] = "confirmed";
+                    receipt["detail"] = "The selected window is in the foreground.";
+                }
+                else if (kind == "focus")
                 {
                     receipt["confirmation"] = "confirmed";
                     receipt["detail"] = "The requested control has keyboard focus.";
@@ -172,6 +198,21 @@ namespace ComputerUse.Windows
                     original.Cleanup = inner.Cleanup;
                     if (inner.WorkerRetirementReason != null) original.RetireWorker(inner.WorkerRetirementReason);
                 }
+            }
+            // Here activation is the requested action. A failed recheck after
+            // restoration or activation cannot imply the desktop was untouched.
+            if (kind == "showWindow")
+            {
+                bool confirmed = receipt["errorCode"] == null;
+                if (r.Effect)
+                {
+                    original.Dispatched = r.Dispatched = true;
+                    receipt["dispatch"] = confirmed ? "dispatched" : "unknown";
+                }
+                var effect = Wire.Obj("stage", "input", "device", "focus", "transport", "activation",
+                    "mechanism", "foreground", "state", !r.Effect ? "notInvoked" : confirmed ? "invoked" : "possible");
+                receipt["impact"] = Wire.Obj("coverage", "partial", "effects", new[] { effect },
+                    "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
             }
             receipt["cleanup"] = original.Cleanup;
             receipt["preparation"] = preparation.Cast<object>().Concat(Wire.Array(receipt["preparation"])).ToArray();

@@ -279,6 +279,11 @@ namespace ComputerUse.Windows
                     window, new NativeUiaBoundary(windows).Validate(selected.Binding, selected.Within, r), r);
         }
 
+        void INativeForegroundWindow.Show(Dictionary<string, object> target, Request r)
+        {
+            Native.Foreground(windows.Validate(target, r).Native, true, r);
+        }
+
         void INativeForegroundWindow.Prepare(Dictionary<string, object> target, bool focus, bool text,
                                              Request r, List<string> preparation)
         {

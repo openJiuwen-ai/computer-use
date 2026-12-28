@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sys
 
 from computer_use.realtime_interface import MENU_SETTLE_MS
 
@@ -15,7 +16,7 @@ BASE = """你是操作电脑的助手。依据用户要求和已发生的真实�
 CONTROL = """每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
-key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样粘贴。
+key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样输入。
 {open_command}
 wait 毫秒数。仅写实际需要的指令，无代码围栏。"""
 SYSTEM = {
@@ -41,7 +42,14 @@ SYSTEM = {
 }
 
 
-def observation(frame, events, deep):
+WINDOWS = """
+当前是 Windows 桌面。按 Windows 习惯使用快捷键，如 key ctrl+a、key alt+tab、key win+e。
+open "应用名" 使用开始菜单名称，list_windows 查询正在运行的窗口。切换应用后看新观察再定位。
+树显示 unchanged 或 patch 时沿用该窗口上次未变的编号。无障碍信息不可用时只根据当前截图定位。
+type 输入文字，需要保留复杂格式时可能使用系统剪贴板。"""
+
+
+def observation(frame, events, deep, previous=None):
     parts = []
     for event in events:
         if event.kind in {"question", "user"}:
@@ -64,7 +72,7 @@ def observation(frame, events, deep):
                 {
                     "观察": frame.seq,
                     "毫秒": round(frame.observed_ms),
-                    "界面": frame.view.state(),
+                    "界面": frame.view.state(after=previous.view) if previous else frame.view.state(),
                     "本轮": "深度档。深度档操作时首行写 fact 加简短笔记，记录已确定的可直接采用的结果、适用对象和未决条件，保留原文要求。随后每行一条命令。"
                     if deep
                     else "快速档",
@@ -96,6 +104,9 @@ class Serial:
         )
         journal.add("user", "user", text=goal)
         self.device = Device(port, journal, cancelled)
+        self.system = SYSTEM
+        if scope == "desktop" and sys.platform == "win32":
+            self.system = dict(SYSTEM, content=SYSTEM["content"] + WINDOWS)
         self.previous = None
         self.progress = Progress(self.t, journal)
 
@@ -117,16 +128,16 @@ class Serial:
         call = await self.t.call(self.j, view)
         return call["text"]
 
-    def snapshot(self, deep):
+    def snapshot(self, deep, *, full=False):
         frame, cut = self.device.current, self.j.cut
         events = self.j.events(cut, self.history.through)
         deep = deep or any(e.kind in {"user", "question"} for e in events)
-        current = observation(frame, events, deep)
+        current = observation(frame, events, deep, None if full else self.previous)
         return View(
             "think" if deep else "fast",
             cut,
             frame,
-            self.history.request(SYSTEM, current),
+            self.history.request(self.system, current),
         )
 
     async def settle_menu(self, old, new):
@@ -156,7 +167,8 @@ class Serial:
         view = self.snapshot(deep)
         if await self.history.prepare(view.messages[-1], self.summarize, self.t.event):
             await self.device.refresh()
-            view = self.snapshot(deep)
+            # The summary may have removed the full base of a chain of patches.
+            view = self.snapshot(deep, full=True)
         await self.progress.route(view, self.j.events(view.cut, self.history.through))
         self.previous = view.frame
         return view

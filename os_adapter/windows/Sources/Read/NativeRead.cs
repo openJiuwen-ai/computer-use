@@ -673,13 +673,16 @@ namespace ComputerUse.Windows
             }
         }
 
-        object Actions(UiaElement e)
+        object Actions(UiaElement e, out bool hasTextRange)
         {
             var items = new List<object>();
+            hasTextRange = false;
             try
             {
                 Check();
                 var supported = new HashSet<int>(Patterns(e).Select(p => p.Id));
+                hasTextRange = supported.Contains(TextPattern.Pattern.Id) ||
+                               supported.Contains((int)UIA.UIA_PatternIds.UIA_TextChildPatternId);
                 request.Check();
                 foreach (string name in NativeUiaActions.Names(supported))
                     items.Add(Wire.Obj("name", name, "description", name));
@@ -766,7 +769,8 @@ namespace ComputerUse.Windows
                     state = NativeReadChildRoutes.Complete(collected.Complete, children.ConflictingEmptyCache)
                                 ? "complete"
                                 : "partial";
-                    node.HadChildren = state == "complete" && targets.Count != 0;
+                    node.HadChildren = state == "complete" &&
+                                       (targets.Count != 0 || cache.ProjectedChildren(node.Element));
                     detail = collected.Detail;
                     if (children.ConflictingEmptyCache)
                         detail =
@@ -1004,7 +1008,11 @@ namespace ComputerUse.Windows
                 result["detail"] = String.IsNullOrWhiteSpace(detail)
                                        ? "Native relation incomplete; total counts only the observed members."
                                        : NativeReadStore.Text(detail + " Total counts only the observed members.");
-            bool capturedNext = captured || weakShown;
+            // A filtered prefix cannot be compared with a future unfiltered
+            // Raw View enumeration. Continue that projection by exact refs.
+            bool capturedNext = captured || weakShown ||
+                                end < targets.Length && property == "RawViewChildren" &&
+                                cache != null && cache.ProjectedChildren(node.Element);
             if (captured || capturedNext && end < targets.Length)
             {
                 result["membershipObservedAt"] = membershipObservedAt;
@@ -1258,12 +1266,14 @@ namespace ComputerUse.Windows
             var rootPage = query.ContainsKey("relationPage")   ? Wire.Object(query["relationPage"])
                            : query.ContainsKey("childrenPage") ? Wire.Object(query["childrenPage"])
                                                                : null;
+            bool subtreePrefetch = rootPage == null && depthLimit > 0 && root.Id == root.Window.RootNode;
+            bool foreground = subtreePrefetch && query.ContainsKey("visibleOnly") && Wire.Bool(query, "visibleOnly");
             string pageProperty = rootPage != null && rootPage.ContainsKey("property") ? Wire.Str(rootPage, "property")
                                                                                        : "RawViewChildren";
             // Range records reference the same embedded objects as this edge,
             // including an explicit field-only request. Declare every identity.
             var properties =
-                Relations.Concat(followed)
+                (foreground ? new[] { "RawViewChildren", "LabeledBy" } : Relations).Concat(followed)
                     .Concat(fields.Contains("Text.ObjectRanges") ? new[] { "Text.Children" } : new string[0])
                     .Distinct()
                     .ToArray();
@@ -1277,8 +1287,7 @@ namespace ComputerUse.Windows
                     primaryFields.Add(field);
             cache = new NativeReadCache(fields.Concat(properties), Check,
                                         message => NativeReadStore.Note(observationNotes, message),
-                                        RecordCachedFailure);
-            bool subtreePrefetch = rootPage == null && depthLimit > 0 && root.Id == root.Window.RootNode;
+                                        RecordCachedFailure, foreground);
             if (subtreePrefetch)
             {
                 PrefetchWholeWindow(cache, root.Element);
@@ -1468,8 +1477,8 @@ namespace ComputerUse.Windows
                 {
                     try
                     {
-                        // Reuse the parent edge this read already requests,
-                        // before expanding a provider's cross-window child.
+                        // A compact foreground read omits parent edges from
+                        // the wire but must still check the actual boundary.
                         node.ObserveParentBoundary(ObservedParent(node));
                     }
                     catch (Exception error)
@@ -1491,14 +1500,18 @@ namespace ComputerUse.Windows
                 var statuses = new Dictionary<string, object>();
                 var rowRead = new NodeRead { Node = node, Depth = item.Item2, Values = values, Statuses = statuses };
                 ReadFields(rowRead, ordinaryFields, textBudget);
-                var actions = Actions(node.Element);
+                bool hasTextRange;
+                var actions = Actions(node.Element, out hasTextRange);
                 rowRead.Result = Wire.Obj("node", node.Id, "requestedFields", fields, "values", values, "fieldStatus",
                                           statuses, "actions", actions);
                 nodes.Add(rowRead.Result);
-                wireBytes += rowRead.UpdateCharge();
                 readEdges(rowRead, ordinaryRelations);
-                if (textFields.Length != 0 || textRelations.Length != 0)
+                if (foreground && textRelations.Length == 0 &&
+                    !NativeReadPrefetch.ForegroundText(values, hasTextRange, node.HadChildren))
+                    rowRead.Result["requestedFields"] = ordinaryFields;
+                else if (textFields.Length != 0 || textRelations.Length != 0)
                     deferred.Add(rowRead);
+                wireBytes += rowRead.UpdateCharge();
             }
 
             if (nodes.Count == 0)
@@ -1625,7 +1638,8 @@ namespace ComputerUse.Windows
                             "windowTitle", Wire.Obj("title", title, "complete", complete));
         }
 
-        object WindowCatalogue(List<NativeWindowRecord> all, string name, double start, List<string> notes)
+        object WindowCatalogue(List<NativeWindowRecord> all, string name, double start, List<string> notes,
+                               bool includeForegroundWindow)
         {
             var front = Native.GetForegroundWindow();
             var active = all.FirstOrDefault(x => x.Native.Handle == front);
@@ -1655,8 +1669,13 @@ namespace ComputerUse.Windows
                     var row = Wire.Obj("window", w.Ref, "instance", w.Selector, "surface", w.Scope, "node", null,
                                        "title", NativeReadStore.Text(title), "kind", "window", "parent", null,
                                        "parentState", "unknown", "modal", null, "nativeWindow", true, "accessibility", false);
-                    rows.Add(Wire.Obj("selector", entry.Application, "window", row, "appIsForeground",
-                                      active == null ? (bool?)null : active.Application == entry.Application));
+                    var choice = Wire.Obj("selector", entry.Application, "window", row, "appIsForeground",
+                                          active == null ? (bool?)null : active.Application == entry.Application);
+                    // Older clients validate exact keys. Only a foreground reader
+                    // asking for the individual HWND needs this additional fact.
+                    if (includeForegroundWindow)
+                        choice["windowIsForeground"] = active == null ? (bool?)null : front == w.Handle;
+                    rows.Add(choice);
                 }
                 catch (Failure error)
                 {
@@ -1683,7 +1702,8 @@ namespace ComputerUse.Windows
                 NativeWindowDiscovery.NeedsDesktopSupplement(kind, rootWindow, accessibility));
             var all = catalogue.Windows;
             if (kind == "windowCatalogue")
-                return WindowCatalogue(all, Wire.Str(query, "appName"), start, notes);
+                return WindowCatalogue(all, Wire.Str(query, "appName"), start, notes,
+                                       query.ContainsKey("includeForegroundWindow") && Wire.Bool(query, "includeForegroundWindow"));
             if (kind == "applications")
             {
                 var result = Wire.Obj(

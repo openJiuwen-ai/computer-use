@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import unittest
@@ -59,7 +60,9 @@ def rig(mode="hybrid", **options):
     clients = [writer]
     if mode != "image":
         clients.append(reader)
-    if mode != "ax":
+    if sys.platform == "win32" and options.get("interval", 60) is None and mode == "hybrid":
+        camera = writer
+    elif mode != "ax":
         clients.append(camera)
     reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
     window = SimpleNamespace(app_is_foreground=True, app_id=7)
@@ -187,6 +190,31 @@ class DesktopTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_equal_clock_ticks_do_not_make_a_cached_sample_new(self):
+        with (
+            patch("time.monotonic_ns", return_value=1),
+            patch("time.perf_counter_ns", return_value=1),
+            rig("ax", interval=None) as (rt, _, reader, _),
+            rt,
+        ):
+            first = rt.observe(timeout=2)
+            second = rt.observe(after=first, timeout=2)
+            self.assertGreater(second.id, first.id)
+            receipt = rt.execute("key enter", frame=second)
+            reader.app.return_value.read.return_value.text = "After"
+            third = rt.observe(after=receipt, timeout=2)
+            self.assertEqual(third.text, "After")
+            self.assertIs(rt.observe(timeout=0), third)
+
+    def test_dispatch_and_trace_share_the_performance_clock(self):
+        with patch("time.monotonic_ns", return_value=1), rig("ax", interval=None) as (rt, _, _, _), rt:
+            zero = time.perf_counter_ns()
+            frame = rt.observe(timeout=2)
+            receipt = rt.execute("key enter", frame=frame)
+            self.assertGreaterEqual(frame.started_ns, zero)
+            self.assertGreaterEqual(receipt.dispatch_ns, frame.finished_ns)
+            self.assertLessEqual(receipt.finished_ns, time.perf_counter_ns())
+
     def test_sampling_and_action_intervals(self):
         for value in (0, -1, float("nan"), float("inf")):
             with self.subTest(interval=value), self.assertRaisesRegex(ValueError, "interval"):
@@ -385,6 +413,107 @@ def captured(text, role="button", native=12, *, screenshot=None, member=True):
 
 
 class HybridTests(unittest.TestCase):
+    def test_windows_active_hwnd_overrides_first_sibling(self):
+        from computer_use.identity import FrozenRecord
+        from computer_use.session.window_catalogue import retain_foreground_window
+
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            windows = [
+                FrozenRecord({"app_is_foreground": True, "app_id": 7, "window_ref": i})
+                for i in (3, 6)
+            ]
+            retain_foreground_window(windows[1])
+            reader.list_windows.return_value.windows = windows
+            rt.observe(timeout=2)
+            reader.app.return_value.read.assert_called_once_with(window=6, view="tree", full=True, visual="never")
+
+    def test_windows_checkbox_and_menu_use_bound_mouse_click_and_pixel_feedback(self):
+        for role in ("checkbox", "menu_item"):
+            with self.subTest(role=role), rig(interval=None) as (rt, _, reader, _), rt:
+                cap = captured("1 control", role)
+                details = cap.read_details
+
+                def windows_details(details=details, **kwargs):
+                    page = details(**kwargs)
+                    page.text = page.text.replace("macos:screen", "windows:screen")
+                    return page
+
+                cap.read_details = windows_details
+                app = reader.app.return_value
+                app.read.return_value = cap
+                result = rt.execute("click 1", frame=rt.observe(timeout=2))
+                app.element.return_value.perform_action.assert_not_called()
+                reader.click.assert_called_once_with(ClickOption(), target=app.element.return_value)
+                self.assertEqual(result.feedback["image_xy"], [2, 1])
+
+    def test_explicit_active_window_header_keeps_its_observation_reference(self):
+        from computer_use.realtime_interface.evidence import published_windows
+
+        windows = [{"ref": 5, "title": "Two", "in_scope": True}]
+        text = 'Window 5: "Two", App: "Notes" (window scope); computer.app(7).read(window=5).'
+        self.assertEqual(published_windows(text, windows), (5,))
+        self.assertEqual(published_windows(text.replace("Two", "One"), windows), ())
+
+    def test_changes_compare_only_with_an_unambiguous_decision_tree(self):
+        header = "Window 1\nTree: full\n"
+        rows = [f"{n} button Item number {n}" for n in range(24)]
+        with rig(interval=None, prefer_diff=True) as (rt, _, reader, _), rt:
+            def sample(buttons, previous=None):
+                reader.app.return_value.read.return_value = captured(header + "\n".join(buttons))
+                return rt.observe(after=previous, timeout=2)
+
+            old = sample(rows)
+            intermediate = sample([*rows, "40 button temporary"], old)
+            changed = sample([*rows[:-1], "23 button Confirm"], intermediate)
+            body = changed.state(after=old)["tree"]
+            self.assertIn("Tree: patch", body)
+            self.assertIn("23 button Confirm", body)
+            self.assertNotIn("40", body)
+            self.assertIn("Tree: full", changed.state()["tree"])
+            for other in (
+                replace(old, _owner=object()),
+                replace(old, id=changed.id),
+                replace(old, _app=MagicMock()),
+                replace(old, _native="different"),
+                replace(old, _windows=(99,)),
+            ):
+                self.assertEqual(changed.state(after=other), changed.state())
+            current = changed
+            for prefix in ([*rows[:-1], "Focus changed"], [*rows[:-1], "2 button Duplicate"], reversed(rows[:-1])):
+                current = sample([*prefix, "23 button Confirm"], current)
+                self.assertEqual(current.state(after=old), current.state())
+
+    def test_single_window_header_and_directory_do_not_render_all_captured_details(self):
+        from computer_use.interaction.read.presentation.content import DisplayText, text
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+        from computer_use.interaction.read.presentation.headers import InterfaceHeader, MemberHeading
+        from computer_use.session.observation import LazyObservation
+
+        member = MemberHeading(3, "Draft", "w", False, True, False, None, "none", False, True, True)
+        header = InterfaceHeader("Editor", "application", None, 3, None, "unknown", (member,), (),
+                                 {"platform": "windows", "application": "editor"}, 7)
+        doc = DisplayDocument((DisplayText("interface_header", (header,)), text("\nTree: full\n0 window Draft")))
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            reader.app.return_value.read.return_value = LazyObservation(doc)
+            with patch.object(LazyObservation, "read_details", side_effect=AssertionError("rendered diagnostics")):
+                frame = rt.observe(timeout=2)
+            self.assertEqual(frame.state()["title"], "Draft")
+            self.assertEqual(frame.resolve_window(3, "Editor"), 3)
+            with self.assertRaises(ValueError):
+                frame.resolve_window(7, "Editor")
+
+    def test_desktop_fallback_keeps_screenshot_but_never_reuses_old_refs(self):
+        with rig(interval=None, allow_image_fallback=True) as (rt, writer, reader, _), rt:
+            first = rt.observe(timeout=2)
+            reader.app.return_value.read.return_value = captured("Window 1\nTree: unavailable")
+            frame = rt.observe(after=first, timeout=2)
+            self.assertTrue(frame.issues)
+            self.assertTrue(frame.image.jpeg)
+            self.assertFalse(rt.execute("click 0", frame=frame).ok)
+            self.assertTrue(rt.execute("click_xy 1 1", frame=frame).ok)
+            reader.click.assert_not_called()
+            writer.click.assert_called_once()
+
     def test_demand_pair_rechecks_ax_and_discards_crossed_tree(self):
         with rig(interval=None) as (rt, writer, reader, _):
             read = reader.app.return_value.read

@@ -15,6 +15,7 @@ namespace ComputerUse.Windows
         readonly UIA.IUIAutomationCacheRequest elementCache;
         UIA.IUIAutomationCacheRequest parentCache;
         readonly HashSet<int> cachedProperties;
+        readonly UiaClient.Pattern[] requestedPatterns;
         readonly Action check;
         readonly Action<string> note;
         readonly Action<string, int, Exception> failedCachedRead;
@@ -22,6 +23,7 @@ namespace ComputerUse.Windows
         readonly HashSet<string> uncached = new HashSet<string>();
         readonly HashSet<string> subtreeKeys = new HashSet<string>();
         readonly Dictionary<string, UiaElement> prefetchParents = new Dictionary<string, UiaElement>();
+        readonly Dictionary<string, ArraySegment<UiaElement>> foregroundChildren;
         readonly Dictionary<string, UiaClient.Pattern[]> patterns = new Dictionary<string, UiaClient.Pattern[]>();
         readonly NativeReadObjectKeys<UiaElement> keys;
         bool subtree;
@@ -45,11 +47,13 @@ namespace ComputerUse.Windows
         }
 
         internal NativeReadCache(IEnumerable<string> fields, Action check, Action<string> note,
-                                 Action<string, int, Exception> failedCachedRead = null)
+                                 Action<string, int, Exception> failedCachedRead = null, bool foreground = false)
         {
             this.check = check;
             this.note = note;
             this.failedCachedRead = failedCachedRead;
+            if (foreground)
+                foregroundChildren = new Dictionary<string, ArraySegment<UiaElement>>();
             keys = new NativeReadObjectKeys<UiaElement>(
                 NativeReadStore.Runtime, () => NativeReadStore.Token("unidentified"), check,
                 error =>
@@ -64,7 +68,27 @@ namespace ComputerUse.Windows
                     UiaClient.Call(() => UiaClient.Current.CompareElements(first.Native, second.Native)) != 0,
                 note);
             cachedProperties = RequestedProperties(fields);
-            elementCache = UiaClient.Cache(cachedProperties.Concat(UiaClient.Patterns.Select(p => p.Available)));
+            requestedPatterns = foreground ? ForegroundPatterns(fields) : UiaClient.Patterns;
+            elementCache = UiaClient.Cache(cachedProperties.Concat(requestedPatterns.Select(p => p.Available)));
+        }
+
+        // Full reads publish the entire pattern inventory. A foreground
+        // request only consumes action, editor and requested field patterns.
+        static UiaClient.Pattern[] ForegroundPatterns(IEnumerable<string> fields)
+        {
+            var needed = new HashSet<int>(NativeUiaActions.Patterns.Values.Select(p => p.Id)) {
+                ValuePattern.Pattern.Id, TextPattern.Pattern.Id, (int)UIA.UIA_PatternIds.UIA_TextChildPatternId,
+                (int)UIA.UIA_PatternIds.UIA_TextPattern2Id
+            };
+            foreach (string name in fields)
+            {
+                if (name == "SupportedPatterns" || name == "UIA.Collection")
+                    return UiaClient.Patterns;
+                AutomationPattern pattern;
+                if (NativeReadSchema.RequiredPatterns.TryGetValue(name, out pattern))
+                    needed.Add(pattern.Id);
+            }
+            return UiaClient.Patterns.Where(p => needed.Contains(p.Id)).ToArray();
         }
 
         internal static HashSet<int> RequestedProperties(IEnumerable<string> fields)
@@ -117,19 +141,21 @@ namespace ComputerUse.Windows
                     subtreeKeys.Remove(id);
                     prefetchParents.Remove(id);
                 }
+                if (foregroundChildren != null)
+                    foregroundChildren.Clear();
                 subtree = false;
                 prefetchFailure = error.Message;
             }
         }
 
-        void RememberSubtree(UiaElement element, UiaElement parent, List<string> indexed, int depth)
+        bool RememberSubtree(UiaElement element, UiaElement parent, List<string> indexed, int depth)
         {
             check();
             if (element == null || depth > 1999 || subtreeKeys.Count >= 4096)
-                return;
+                return true;
             string id = Key(element);
             if (!subtreeKeys.Add(id))
-                return;
+                return true;
             if (!snapshots.ContainsKey(id))
             {
                 snapshots[id] = element;
@@ -148,12 +174,37 @@ namespace ComputerUse.Windows
                 NativeReadBackend.Status(error);
                 check();
                 note("UIA subtree children unavailable; this branch keeps the per-node cache: " + error.Message);
-                return;
+                return true;
             }
             if (children == null)
-                return;
+                return true;
+            int retained = 0;
             for (int i = 0; i < children.Length; i++)
-                RememberSubtree(children[i], element, indexed, depth + 1);
+                if (RememberSubtree(children[i], element, indexed, depth + 1))
+                    children[retained++] = children[i];
+            if (foregroundChildren == null)
+                return true;
+            // Preserve these exact wrappers so traversing the tree does not
+            // fetch a second array and compare a fresh UIA proxy per member.
+            // A provider's empty cache still gets the live child fallback.
+            // A nonempty list projected to zero is already accounted for.
+            foregroundChildren[id] = new ArraySegment<UiaElement>(children, 0, retained);
+            if (parent == null || retained != 0)
+                return true;
+            try
+            {
+                var hidden = element.GetCachedPropertyValue(AutomationElement.IsOffscreenProperty, true);
+                return NativeReadPrefetch.KeepForegroundBranch(
+                    retained, hidden, Equals(hidden, true)
+                        ? element.GetCachedPropertyValue(AutomationElement.HasKeyboardFocusProperty, true)
+                        : null);
+            }
+            catch (Exception error)
+            {
+                NativeReadBackend.Status(error);
+                check();
+                return true;
+            }
         }
 
         internal bool HasSubtree
@@ -161,6 +212,13 @@ namespace ComputerUse.Windows
             get {
                 return subtree;
             }
+        }
+
+        internal bool ProjectedChildren(UiaElement element)
+        {
+            ArraySegment<UiaElement> projection;
+            return foregroundChildren != null && foregroundChildren.TryGetValue(Key(element), out projection) &&
+                   projection.Count < projection.Array.Length;
         }
 
         internal UiaElement Snapshot(UiaElement element)
@@ -230,7 +288,7 @@ namespace ComputerUse.Windows
             if (patterns.TryGetValue(id, out result))
                 return result;
             var snapshot = Snapshot(element);
-            result = snapshot.GetSupportedPatterns(!uncached.Contains(id));
+            result = snapshot.GetSupportedPatterns(!uncached.Contains(id), requestedPatterns);
             check();
             patterns[id] = result;
             return result;
@@ -401,6 +459,14 @@ namespace ComputerUse.Windows
             UiaElement snapshot;
             if (!subtreeKeys.Contains(id) || uncached.Contains(id) || !snapshots.TryGetValue(id, out snapshot))
                 return false;
+            ArraySegment<UiaElement> projected;
+            if (foregroundChildren != null && foregroundChildren.TryGetValue(id, out projected))
+            {
+                if (projected.Array.Length == 0)
+                    return false;
+                children = new NativeReadChildren(CachedChildren(projected.Array, projected.Count), true);
+                return true;
+            }
             try
             {
                 check();
@@ -420,9 +486,9 @@ namespace ComputerUse.Windows
             }
         }
 
-        IEnumerable<UiaElement> CachedChildren(UiaElement[] children)
+        IEnumerable<UiaElement> CachedChildren(UiaElement[] children, int limit = Int32.MaxValue)
         {
-            for (int i = 0; i < children.Length; i++)
+            for (int i = 0; i < children.Length && i < limit; i++)
             {
                 check();
                 var child = children[i];

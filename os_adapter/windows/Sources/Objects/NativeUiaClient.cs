@@ -343,10 +343,12 @@ namespace ComputerUse.Windows
         {
             return UiaClient.Elements(UiaClient.Call(() => Native.GetCachedChildren()), onUnavailable);
         }
-        internal UiaClient.Pattern[] GetSupportedPatterns(bool cached = false)
+        internal UiaClient.Pattern[] GetSupportedPatterns(bool cached = false, UiaClient.Pattern[] requested = null)
         {
-            var source = cached ? this : Snapshot(UiaClient.Cache(UiaClient.Patterns.Select(p => p.Available)));
-            return UiaClient.Patterns.Where(p => UiaClient.Call(() => source.Native.GetCachedPropertyValueEx(p.Available, 1)) as bool? == true).ToArray();
+            var candidates = requested ?? UiaClient.Patterns;
+            var source = cached ? this : Snapshot(UiaClient.Cache(candidates.Select(p => p.Available)));
+            return candidates.Where(p => UiaClient.Call(
+                () => source.Native.GetCachedPropertyValueEx(p.Available, 1)) as bool? == true).ToArray();
         }
 
         internal bool TryGetCurrentPattern(AutomationPattern pattern, out object result)

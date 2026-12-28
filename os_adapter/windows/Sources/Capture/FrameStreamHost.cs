@@ -28,6 +28,20 @@ namespace ComputerUse.Windows
         internal object Run(Dictionary<string, object> parameters)
         {
             string action = Wire.Str(parameters, "action");
+            if (action == "confirm")
+            {
+                long checkpoint;
+                if (!long.TryParse(Wire.Str(parameters, "checkpoint"), out checkpoint) || checkpoint <= 0)
+                    throw new Failure("invalid_request", "invalid frame checkpoint");
+                if (started == null || !Equals(started["kind"], "desktop") ||
+                    !Equals(started["name"], Wire.Str(parameters, "subscription")))
+                    throw new Failure("stale_target", "the original desktop stream ended");
+                // Only the compositor can confirm pixels. Let the reader wait
+                // on the ring, without blocking other requests on this driver.
+                try { worker.Send(checkpoint); }
+                catch (IOException) { throw new Failure("observation_unavailable", "frame stream ended"); }
+                return Wire.Obj("confirmed", false);
+            }
             if (action == "stop")
             {
                 var previous = started;
@@ -38,7 +52,7 @@ namespace ComputerUse.Windows
                 return previous;
             }
             if (action != "start")
-                throw new Failure("invalid_request", "frame stream action must be start or stop");
+                throw new Failure("invalid_request", "frame stream action must be start, confirm or stop");
             Stop();
             string kind = Wire.Str(parameters, "kind");
             string name = Wire.Str(parameters, "name");

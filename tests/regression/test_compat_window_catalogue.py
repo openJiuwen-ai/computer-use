@@ -10,6 +10,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
 from computer_use.protocol.directory import decode_directory
+from computer_use.protocol.execution import decode_inspect_query
 
 from regression.test_compat_d34_read_contracts import directory, window
 from regression.test_compat_observation_budget_delivery import Port
@@ -172,12 +173,17 @@ def test_windows_legacy_catalogue_joins_the_original_window_identities_without_a
         assert not native.queries
 
 
-def test_windows_metadata_catalogue_reuses_the_application_and_distinguishes_its_windows():
+@pytest.mark.parametrize("mode, supported", [("default", True), ("foreground", False), ("foreground", True)])
+def test_windows_metadata_catalogue_reuses_the_application_and_distinguishes_its_windows(mode, supported):
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
     native.connection.platform = "windows"
     native.capabilities.add("nativeWindowCatalogue")
+    if supported:
+        native.capabilities.add("nativeForegroundWindowCatalogueV1")
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
     controller = session_controller(native)
+    controller.input_mode = mode
+    requested = mode == "foreground" and supported
     entries = [
         {"selector": "application:a", "window": {**surface(k, "same"), "instance": "instance:" + k},
          "appIsForeground": True}
@@ -194,13 +200,23 @@ def test_windows_metadata_catalogue_reuses_the_application_and_distinguishes_its
     }
 
     async def lookup(_operation, _binding, query, _timeout):
-        assert query == {"kind": "windowCatalogue", "appName": "Fixture"}
+        expected = {"kind": "windowCatalogue", "appName": "Fixture"}
+        if requested:
+            expected["includeForegroundWindow"] = True
+            entries[0]["windowIsForeground"] = False
+            entries[1]["windowIsForeground"] = True
+        assert decode_inspect_query(query) == expected
         return decode_directory(answer)
 
     native.directory = lookup
     with computer_for_controller(controller) as computer:
         catalogue = computer.list_windows(app_name="Fixture")
         a, b = catalogue.windows
+        assert set(a) == set(b) == {"app_id", "window_ref", "title", "app_is_foreground"}
+        if requested:
+            from computer_use.session.window_catalogue import is_foreground_window
+
+            assert not is_foreground_window(a) and is_foreground_window(b)
         assert a.app_id == b.app_id and a.window_ref != b.window_ref
         assert catalogue.stop_reasons == ("one inaccessible window",)
         assert not native.queries

@@ -34,7 +34,8 @@ class Device:
             raise
         now = trace.now()
         state = view.state()
-        if not view.image or not view.image.jpeg or not state.get("tree", "").strip():
+        missing = not state.get("tree", "").strip() and state.get("accessibility") != "unavailable"
+        if not view.image or not view.image.jpeg or missing:
             self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
             raise RuntimeError("Incomplete Hybrid capture")
         for issue in view.issues:
@@ -54,7 +55,7 @@ class Device:
 
     def _record(self, actor, call, frame, receipt):
         t = self.journal.trace
-        if receipt.dispatch_ns is not None:
+        if receipt.dispatch_ns is not None and receipt.effect != "none":
             self.issued += 1
             self.last_dispatch = (receipt.dispatch_ns - t.zero) / 1e6
             t.event(
@@ -69,6 +70,8 @@ class Device:
         data = dict(receipt.feedback, call=call, frame=frame.seq, request=receipt.request, status=receipt.status)
         if not receipt.ok:
             data.update(code=receipt.code, reason=receipt.detail, effect=receipt.effect or "unknown")
+            if receipt.dispatch_ns is not None and receipt.effect == "none":
+                t.event("rejected", frame=frame.seq, call=call, request=receipt.request, code=receipt.code)
         self.journal.add(actor, "receipt", **data)
 
     async def _wait(self, actor, call, frame, line, ms):

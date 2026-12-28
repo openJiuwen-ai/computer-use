@@ -230,7 +230,7 @@ class Computer:
     @displayed_read
     @synchronous
     def list_windows(self, *, app_name):
-        """Print and return visible macOS windows for a display name or unique exact running-app alias."""
+        """Print and return visible windows on macOS or Windows by display name or exact running-app alias."""
         try:
             nonempty(app_name, "app_name")
         except ValueError as error:
@@ -293,7 +293,7 @@ class Computer:
 
     @synchronous
     def show_window(self, *, window):
-        """Bring this session's exact macOS window forward without clicking its contents."""
+        """Bring this session's exact window forward on macOS or Windows without clicking its contents."""
         parameters.reference(window, "window reference")
         return self._global_input("showWindow", {"window": window})
 

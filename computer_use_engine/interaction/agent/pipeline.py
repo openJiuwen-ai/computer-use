@@ -71,7 +71,7 @@ from computer_use.session.interfaces import (
     WindowLifetime,
 )
 from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
-from computer_use.session.window_catalogue import retain_window_identity
+from computer_use.session.window_catalogue import retain_foreground_window, retain_window_identity
 from computer_use.session.windows import WindowReferences
 
 from .requests import (
@@ -178,6 +178,8 @@ class AgentInterfacePipeline:
                     {"app_id": app_id, "window_ref": ref, "title": title, "app_is_foreground": foreground},
                     display=f"app={app_id} window={ref} {repr(title) if title else '<untitled>'} ({state})",
                 ))
+                if item.get("windowIsForeground") is True:
+                    retain_foreground_window(windows[-1])
                 if catalogue.get("platform") == "macos":
                     native = item.get("nativeIdentity")
                     retain_window_identity(windows[-1], native)
@@ -190,14 +192,15 @@ class AgentInterfacePipeline:
 
     async def _window_catalogue(self, app_name: str):
         directory = self.controller.reader.directory
-        exact = await directory.window_catalogue(app_name)
+        options = {"include_foreground_window": True} if foreground_enabled(self.controller) else {}
+        exact = await directory.window_catalogue(app_name, **options)
         if exact["windows"]:
             return exact
 
         bound = self.controller.bindings.bound_running(app_name, exact["session"])
         if bound is not None and bound.name.casefold() != app_name.strip().casefold():
             try:
-                catalogue = await directory.window_catalogue(bound.name)
+                catalogue = await directory.window_catalogue(bound.name, **options)
             except ComputerUseError as error:
                 if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
                     return exact
@@ -228,7 +231,7 @@ class AgentInterfacePipeline:
             if len(matches) != 1:
                 return exact
             match = matches[0]
-            catalogue = await directory.window_catalogue(match["displayName"])
+            catalogue = await directory.window_catalogue(match["displayName"], **options)
         except ComputerUseError as error:
             # An inconclusive optional alias lookup cannot invalidate the exact result.
             if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
