@@ -24,7 +24,9 @@ def span(start, end):
 
 
 def _count(value):
-    return value if type(value) is int and value >= 0 else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
 
 
 def counts(usage):
@@ -75,26 +77,26 @@ def stream_stats(meta):
 
 def check_chunk(chunk, finished):
     """One text completion. Empty deltas and usage may follow the finish."""
+    if not isinstance(chunk, dict) or chunk.get("error") is not None:
+        raise ValueError("Invalid completion stream")
     choices = chunk.get("choices", [])
-    if chunk.get("error") is not None or not isinstance(choices, list) or len(choices) > 1:
+    if not isinstance(choices, list) or len(choices) > 1:
         raise ValueError("Invalid completion stream")
     for choice in choices:
-        index = choice.get("index", 0)
+        if not isinstance(choice, dict) or _count(choice.get("index", 0)) != 0 or choice.get("error") is not None:
+            raise ValueError("Invalid completion choice")
         delta = choice.get("delta")
         delta = {} if delta is None else delta
-        text, end = delta.get("content"), choice.get("finish_reason")
-        if (
-            type(index) is not int
-            or index != 0
-            or choice.get("error") is not None
-            or delta.get("error") is not None
-            or delta.get("tool_calls") is not None
-            or delta.get("function_call") is not None
-            or (text is not None and not isinstance(text, str))
-            or (end is not None and not isinstance(end, str))
-            or (finished and (text or delta.get("reasoning_content") or (end and end != finished)))
+        if not isinstance(delta, dict) or any(
+            delta.get(k) is not None for k in ("error", "tool_calls", "function_call")
         ):
             raise ValueError("Invalid completion delta")
+        text, end = delta.get("content"), choice.get("finish_reason")
+        if any(value is not None and not isinstance(value, str) for value in (text, end)):
+            raise ValueError("Invalid completion delta")
+        has_output = text or delta.get("reasoning_content")
+        if finished and (has_output or end not in (None, "", finished)):
+            raise ValueError("Unexpected output after completion")
 
 
 def completion(provider, actor, messages):
@@ -221,12 +223,14 @@ class Trace:
                             meta.setdefault("first_reason", t)
                             meta["reasoning_chunks"] += 1
                             meta["last_delta"] = t
-                        if text := delta.get("content"):
+                        text = delta.get("content")
+                        if text:
                             pieces.append(text)
                             meta.setdefault("first_text", t)
                             meta["text_chunks"] += 1
                             meta["last_delta"] = t
-                        if end := choice.get("finish_reason"):
+                        end = choice.get("finish_reason")
+                        if end:
                             meta["finish"] = end
             finally:
                 await response.aclose()

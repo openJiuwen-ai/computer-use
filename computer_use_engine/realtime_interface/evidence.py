@@ -102,14 +102,14 @@ def fields(observation, ref):
     if not source:
         return {}
     scope = json.loads(source).get("scope", [])
-    fields = {"window": scope[2] if len(scope) >= 3 else None}
+    values = {"window": scope[2] if len(scope) >= 3 else None}
     for key, raw in _FIELD.findall(doc):
         try:
-            fields[key] = json.loads(raw)
+            values[key] = json.loads(raw)
         except json.JSONDecodeError:
             # The last page may end inside an unrelated field.
             continue
-    return fields
+    return values
 
 
 def published_windows(text, windows):
@@ -125,12 +125,14 @@ def published_windows(text, windows):
     for line in text.split("\n"):
         if line.startswith(("Tree:", "AX: ")):
             break
-        if group := _DIRECTORY.fullmatch(line):
+        group = _DIRECTORY.fullmatch(line)
+        if group:
             remaining = int(group[1])
             continue
         if not remaining:
             continue
-        if not (row := _MEMBER.fullmatch(line)):
+        row = _MEMBER.fullmatch(line)
+        if not row:
             remaining = 0
             continue
         remaining -= 1
@@ -185,17 +187,19 @@ def details(obs, ref):
     if len(sources) != 1:
         raise ValueError("no unique captured source")
     source = json.loads(sources[0])
-    fields = {}
+    values = {}
     pattern = r'^\t"(role|control_value.value|states.focused|text\.(?:unit|selections))"( status)?: (.+)$'
     for key, status, raw in re.findall(pattern, text, re.MULTILINE):
-        fields[key + status] = json.loads(raw)
-    return (source["session"], source["node"]), fields
+        values[key + status] = json.loads(raw)
+    return (source["session"], source["node"]), values
 
 
 def position(text, span):
     encoded = text.encode("utf-16-le")
     a, b = span["start"], span["end"]
-    if type(a) is not int or type(b) is not int or not (0 <= a <= b <= len(encoded) // 2):
+    if any(isinstance(n, bool) or not isinstance(n, int) for n in (a, b)):
+        raise ValueError("bad text range")
+    if not 0 <= a <= b <= len(encoded) // 2:
         raise ValueError("bad text range")
 
     def point(i):
@@ -215,16 +219,12 @@ def _position(capture, app, ref):
     current = element.read()
     root = int(re.match(r"Element (\d+):", current.text)[1])
     identity, new = details(current, root)
+    if source != identity or new.get("states.focused") is not True:
+        return None
+    if new.get("role") != role or new.get("control_value.value") != value:
+        return None
     spans = new.get("text.selections", [])
-    if (
-        source != identity
-        or new.get("states.focused") is not True
-        or new.get("role") != role
-        or new.get("control_value.value") != value
-        or new.get("text.unit") != "utf16_code_unit"
-        or new.get("text.selections status")
-        or len(spans) != 1
-    ):
+    if new.get("text.unit") != "utf16_code_unit" or new.get("text.selections status") or len(spans) != 1:
         return None
     return {"编号": ref, **position(value, spans[0])}
 
@@ -239,8 +239,8 @@ def selection(capture, app):
         return None
 
 
-def image_point(details, image):
-    box = details.get("geometry.bounds") or {}
+def image_point(attributes, image):
+    box = attributes.get("geometry.bounds") or {}
     if box.get("space") != "macos:screen" or box.get("valid") is False:
         return None
     rect = [box.get(k) for k in ("x", "y", "width", "height")]
@@ -250,12 +250,9 @@ def image_point(details, image):
     if w <= 0 or h <= 0:
         return None
     frame = image.frame
-    point = [
-        round((p - origin) * scale * length / source)
-        for p, origin, scale, length, source in zip(
-            (x + w / 2, y + h / 2), frame.origin, frame.scale, (image.width, image.height), image.source, strict=True
-        )
-    ]
+    center = (x + w / 2, y + h / 2)
+    axes = zip(center, frame.origin, frame.scale, (image.width, image.height), image.source, strict=True)
+    point = [round((p - origin) * scale * length / source) for p, origin, scale, length, source in axes]
     if 0 <= point[0] < image.width and 0 <= point[1] < image.height:
         return point
     return None

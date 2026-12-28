@@ -29,8 +29,7 @@ class Archive:
         cursor = 0
         with gzip.open(partial, "xb", compresslevel=1) as out:
             out.write(b'{"calls":[')
-            while (item := self.pending.get()) is not None:
-                meta, body = item
+            for meta, body in iter(self.pending.get, None):
                 waiting[meta["id"]] = (meta, body)
                 while cursor in waiting:
                     row, wire = waiting.pop(cursor)

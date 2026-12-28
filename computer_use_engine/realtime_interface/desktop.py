@@ -63,12 +63,44 @@ class Observation:
     def belongs_to(self, owner: object) -> bool:
         return self._owner is owner
 
+    def resolve_window(self, ref: int, name: str) -> int:
+        """Only a reference actually published by this observation can select its window."""
+        if ref not in self._windows:
+            raise ValueError("Copy window=N from this observation. Catalogue references use @window:N.")
+        if name and name.casefold() != self.state()["app"].casefold():
+            raise ValueError("Window belongs to a different application")
+        return ref
+
+    def resolve_input_app(self, window, windows) -> App:
+        """Check current window membership without replacing the original input binding."""
+        if not self._member or not any(
+            w.app_id == window.app_id and w.window_ref == window.window_ref and w.app_is_foreground for w in windows
+        ):
+            raise ValueError("Selected window is not the current input target")
+        return self._app
+
     def resolve_element(self, ref: int):
         """Verify membership locally and resolve the original SDK session's numeric binding."""
         if self._capture is None or self._app is None:
             raise ValueError("No AX tree in this observation. Supply image pixels")
         self._capture.read_details(element=ref, length=1)
         return self._app.element(ref)
+
+    def element_feedback(self, ref: int, *, implicit_click: bool) -> dict:
+        """Use retained geometry and window identity from the decision frame."""
+        try:
+            details = evidence.fields(self._capture, ref)
+        except (LookupError, ValueError, TypeError, ComputerUseError):
+            details = {}
+        role = details.get("role")
+        feedback = {"role": role}
+        point = evidence.image_point(details, self.image)
+        if point:
+            feedback["image_xy"] = point
+        inline = role == "menu_item" and self._native is not None and details.get("window") == self._native
+        if implicit_click and (role in {"checkbox", "check_box"} or inline):
+            feedback["semantic"] = True
+        return feedback
 
 
 class Screen:
@@ -206,21 +238,24 @@ class Desktop:
         self._front = json.loads(found[1])
         return self.ax.app(int(found[2]))
 
+    def _foreground_tree(self):
+        with self._lock, display_read_results(lambda _: None):
+            app = self._foreground()
+            capture = app.read(view="tree", full=self._full, visual="never")
+            if not capture.text.strip():
+                raise ValueError("Missing foreground AX tree")
+            return app, capture, time.time()
+
     def _read_ax(self, issues):
-        for attempt in range(2):
-            try:
-                with self._lock, display_read_results(lambda _: None):
-                    app = self._foreground()
-                    capture = app.read(view="tree", full=self._full, visual="never")
-                    if not capture.text.strip():
-                        raise ValueError("Missing foreground AX tree")
-                    return app, capture, time.time()
-            except ComputerUseError as exc:
-                if attempt or exc.code != "stale_target" or exc.effect != "none":
-                    raise
-                # Resolve a vanished foreground window again. Never reissue an input.
-                self._front = None
-                issues.append(str(exc))
+        try:
+            return self._foreground_tree()
+        except ComputerUseError as exc:
+            if exc.code != "stale_target" or exc.effect != "none":
+                raise
+            # Resolve a vanished foreground window once. Never reissue an input.
+            self._front = None
+            issues.append(str(exc))
+        return self._foreground_tree()
 
     def _window_pair(self):
         with self._lock, display_read_results(lambda _: None):
@@ -338,11 +373,8 @@ class Desktop:
 
     def _open(self, action, frame):
         if action.window is not None:
-            if action.window not in frame._windows:
-                raise ValueError("Copy window=N from this observation. Catalogue references use @window:N.")
-            if action.text and action.text.casefold() != frame.state()["app"].casefold():
-                raise ValueError("Window belongs to a different application")
-            return partial(self.ax.show_window, window=action.window)
+            ref = frame.resolve_window(action.window, action.text)
+            return partial(self.ax.show_window, window=ref)
         if self._mode == "image":
             return partial(self.writer.app(action.text).read, view="image", visual="never")
         info, window = self.catalogue.resolve(action.text, action.alternate)
@@ -367,12 +399,9 @@ class Desktop:
             if op == "focus_window":
                 return partial(self.ax.show_window, window=window.window_ref)
             windows = self.ax.list_windows(app_name=self._name).windows
-            if not frame._member or not any(
-                w.app_id == window.app_id and w.window_ref == window.window_ref and w.app_is_foreground for w in windows
-            ):
-                raise ValueError("Selected window is not the current input target")
+            app = frame.resolve_input_app(window, windows)
             if op in {"key", "type", "paste"}:
-                writer, scope = frame._app, {"window": window.window_ref}
+                writer, scope = app, {"window": window.window_ref}
         if op == "focus_window":
             raise ValueError("focus_window requires a selected window")
         if op in {"list_apps", "list_windows"}:
@@ -391,17 +420,8 @@ class Desktop:
             element = frame.resolve_element(action.ref)
             feedback["binding"] = "AX element"
             if frame.image and not self._scope:
-                try:
-                    details = evidence.fields(frame._capture, action.ref)
-                except (LookupError, ValueError, TypeError, ComputerUseError):
-                    details = {}
-                role = details.get("role")
-                feedback["role"] = role
-                inline = role == "menu_item" and frame._native is not None and details.get("window") == frame._native
-                if point := evidence.image_point(details, frame.image):
-                    feedback["image_xy"] = point
-                if op == "click" and not action.button and (role in {"checkbox", "check_box"} or inline):
-                    feedback["semantic"] = True
+                feedback.update(frame.element_feedback(action.ref, implicit_click=op == "click" and not action.button))
+                if feedback.get("semantic"):
                     return partial(element.perform_action, "AXPress")
             destination = {"target": element}
         else:

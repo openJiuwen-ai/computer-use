@@ -42,7 +42,8 @@ class Screen:
         self.closed = True
 
     def observe(self, *, after):
-        assert after is (self.frames[-1] if self.frames else None)
+        if after is not (self.frames[-1] if self.frames else None):
+            raise AssertionError("Observation must follow the latest frame")
         n = len(self.frames) + 1
         now = time.monotonic_ns()
         frame = Observation(n, now, now, self.tree, self.image, (), self, None, None, json.dumps({"tree": self.tree}))
@@ -50,12 +51,14 @@ class Screen:
         return frame
 
     def execute(self, request, *, frame, cancel):
-        assert frame is self.frames[-1]
+        if frame is not self.frames[-1]:
+            raise AssertionError("Action must use the decision frame")
         t = time.monotonic_ns()
         try:
             parse(request)
         except ValueError as exc:
             return Receipt(request, frame.id, t, None, t, "error", str(exc), code="syntax", effect="none")
-        assert not cancel.is_set()
+        if cancel.is_set():
+            raise AssertionError("Input already cancelled")
         self.sent.append(request)
         return Receipt(request, frame.id, t, t, t, "dispatched", "")

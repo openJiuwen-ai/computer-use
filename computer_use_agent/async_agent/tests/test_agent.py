@@ -252,23 +252,30 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             [command, chunk("key b")],
             [chunk("key a", "length")],
             [command, {"error": {"code": 1}}],
+            [command, None],
+            [command, {"choices": [None]}],
+            [command, {"choices": [{"delta": "extra"}]}],
+            [{"choices": [{"index": False, **command["choices"][0]}]}],
             [chunk(["key a"])],
             [chunk("key a", None)],
         ):
             with self.subTest(chunks=invalid):
-                screen = Screen()
-                requests = []
+                await self.check_invalid_stream(invalid)
 
-                def answer(req, rows=invalid, requests=requests):
-                    requests.append(json.loads(req.content)["messages"])
-                    return response(rows) if len(requests) == 1 else stream("done ok")
+    async def check_invalid_stream(self, chunks):
+        screen = Screen()
+        requests = []
 
-                self.mock(answer, screen)
-                agent = AsyncAgent(scope="desktop", api_key="offline")
-                with self.assertRaises((RuntimeError, ValueError)):
-                    await agent.run("start")
-                screen.frames.clear()
-                await agent.run("follow")
-                self.assertEqual(requests[1][: len(requests[0])], requests[0])
-                self.assertIn("未派发", pack(requests[1][-1]))
-                self.assertFalse(screen.sent)
+        def answer(req):
+            requests.append(json.loads(req.content)["messages"])
+            return response(chunks) if len(requests) == 1 else stream("done ok")
+
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        with self.assertRaises((RuntimeError, ValueError)):
+            await agent.run("start")
+        screen.frames.clear()
+        await agent.run("follow")
+        self.assertEqual(requests[1][: len(requests[0])], requests[0])
+        self.assertIn("未派发", pack(requests[1][-1]))
+        self.assertFalse(screen.sent)

@@ -24,7 +24,10 @@ SYSTEM = {
         [
             BASE,
             CONTROL.format(
-                open_command='open "应用名" 打开应用。当前观察列出的窗口用 open window=N。list_windows 查找其他窗口，返回的引用用 open "@window:N"。两套编号独立，原样照抄。'
+                open_command=(
+                    'open "应用名" 打开应用。当前观察列出的窗口用 open window=N。'
+                    'list_windows 查找其他窗口，返回的引用用 open "@window:N"。两套编号独立，原样照抄。'
+                )
             ),
             "只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件，显式鼠标左键用 click 编号 left。也可用 double 编号、scroll 编号 down。",
             "你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。",

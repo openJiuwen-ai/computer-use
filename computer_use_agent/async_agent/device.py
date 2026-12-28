@@ -105,7 +105,8 @@ class Device:
                     reason="Earlier command in this batch failed",
                 )
                 continue
-            if match := re.fullmatch(r"wait\s+(?:ms=)?([0-9]+)", line):
+            match = re.fullmatch(r"wait\s+(?:ms=)?([0-9]+)", line)
+            if match:
                 await self._wait(actor, call, frame, line, int(match[1]))
                 continue
             self.journal.add(actor, "submitted", call=call, request=line, frame=frame.seq)

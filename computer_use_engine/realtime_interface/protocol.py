@@ -40,29 +40,28 @@ def _unique(pairs):
 
 def _open(arg):
     """A catalogue reference and a window in the AX observation are different namespaces."""
-    if match := re.fullmatch(r'(?:(?:app[ \t]+)?("(?:[^"\\]|\\.)+")[ \t]+)?window=([0-9]+)', arg):
+    match = re.fullmatch(r'(?:(?:app[ \t]+)?("(?:[^"\\]|\\.)+")[ \t]+)?window=([0-9]+)', arg)
+    if match:
         return Action("open", text=json.loads(match[1]) if match[1] else "", window=int(match[2]))
     if arg.startswith("window="):
         raise ValueError("Expected open window=N from this observation")
     if arg.startswith("{"):
         obj = json.loads(arg, object_pairs_hook=_unique)
         name = obj.get("app", obj.get("name"))
-        if (
-            len(obj) != 1
-            or not isinstance(name, str)
-            or not name.strip()
-            or not name.isprintable()
-            or name.strip().startswith(("@", "window=", "{"))
-        ):
+        if len(obj) != 1 or not isinstance(name, str) or not name.isprintable():
             raise ValueError("Expected a single application name")
-        return Action("open", text=name.strip())
+        name = name.strip()
+        if not name or name.startswith(("@", "window=", "{")):
+            raise ValueError("Expected a single application name")
+        return Action("open", text=name)
     if arg.startswith('app "'):
         arg = arg[4:]
     text = json.loads(arg) if arg.startswith('"') else arg
     if not text.strip():
         raise ValueError("Expected an application name")
     alt = None
-    if match := re.fullmatch(r"“([\w-]+(?: [\w-]+)*)”|app[ \t]+(.+)", arg):
+    match = re.fullmatch(r"“([\w-]+(?: [\w-]+)*)”|app[ \t]+(.+)", arg)
+    if match:
         alt = match[1] or match[2]
     return Action("open", text=text.strip(), alternate=alt)
 
@@ -103,7 +102,8 @@ def parse(line: str) -> Action:
         button = words.pop()
     direction, pages = "", 1.0
     if op == "scroll":
-        if match := re.fullmatch(r"target(?:=|[ \t]+)([0-9]+)[ \t]+direction(?:=|[ \t]+)(up|down|left|right)", arg):
+        match = re.fullmatch(r"target(?:=|[ \t]+)([0-9]+)[ \t]+direction(?:=|[ \t]+)(up|down|left|right)", arg)
+        if match:
             words = list(match.groups())
         if words[-1] not in DIRECTIONS:
             pages = float(words.pop().removeprefix("pages="))

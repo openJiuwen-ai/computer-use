@@ -294,7 +294,8 @@ class Runtime:
                     else:
                         status, detail, impact = result.status, result.detail, result.impact
                         feedback["observation"] = getattr(result, "observation_status", None)
-                        if reason := getattr(result, "observation_error", None):
+                        reason = getattr(result, "observation_error", None)
+                        if reason:
                             feedback["observation_error"] = str(reason)
             except Exception as error:  # noqa: BLE001 - a failed SDK call may have already sent input
                 status = "error"
@@ -303,19 +304,16 @@ class Runtime:
                 effect = getattr(error, "effect", "unknown" if dispatch else "none")
                 impact = getattr(error, "impact", None)
                 action_receipt = getattr(error, "action_receipt", None)
-                if activation := getattr(error, "activation", None):
+                activation = getattr(error, "activation", None)
+                if activation:
                     feedback["activation"] = activation
             with self._state:
                 finished = time.monotonic_ns()
                 if dispatch is not None:
                     # Top up only the time until the next input. Observations need not wait.
                     gap = self._gap
-                    if (
-                        command.op == "click"
-                        and not command.button
-                        and feedback.get("role") == "menu_item"
-                        and status in {"verified", "dispatched"}
-                    ):
+                    menu_click = command.op == "click" and not command.button and feedback.get("role") == "menu_item"
+                    if menu_click and status in {"verified", "dispatched"}:
                         gap = max(gap, MENU_SETTLE_MS / 1000)
                     self._ready = time.monotonic() + gap
                     self._floor = time.time()

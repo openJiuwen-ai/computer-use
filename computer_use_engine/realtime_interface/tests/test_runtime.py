@@ -465,6 +465,29 @@ class HybridTests(unittest.TestCase):
                 self.assertTrue(rt.execute('open "@window:3"', frame=frame).ok)
                 writer.show_window.assert_called_once_with(window=3)
 
+    def test_same_name_catalogue_queries_once_and_keeps_window_owners(self):
+        with rig(interval=None) as (rt, writer, _, _), rt:
+            writer.list_apps.return_value = [
+                SimpleNamespace(
+                    display_name="A", id=i, identifier=str(i), aliases=(), is_running=True, visible_window_count=1
+                )
+                for i in (4, 8)
+            ]
+            writer.list_windows.return_value = SimpleNamespace(
+                windows=[SimpleNamespace(app_id=i, window_ref=i, title=str(i)) for i in (8, 4, 2)], stop_reasons=()
+            )
+            receipt = rt.execute("list_windows", frame=rt.observe(timeout=2))
+            self.assertTrue(receipt.ok, receipt)
+            writer.list_windows.assert_called_once_with(app_name="A")
+            rows = receipt.feedback["result"]
+            self.assertEqual(
+                [r["windows"] for r in rows],
+                [
+                    [{"ref": "@window:4", "title": "4"}],
+                    [{"ref": "@window:8", "title": "8"}],
+                ],
+            )
+
     def test_scoped_window_uses_one_capture_and_directed_keyboard(self):
         writer, reader = connection(), connection()
         window = SimpleNamespace(title="Draft", app_id=7, window_ref=3, app_is_foreground=True)
@@ -518,7 +541,7 @@ class HybridTests(unittest.TestCase):
         from computer_use.realtime_interface.evidence import selection
 
         def details(node):
-            lines = [
+            records = [
                 "Source: " + json.dumps({"session": 1, "node": node}),
                 '\t"role": "text_area"',
                 '\t"states.focused": true',
@@ -526,7 +549,7 @@ class HybridTests(unittest.TestCase):
                 '\t"text.unit": "utf16_code_unit"',
                 '\t"text.selections": [{"start":2,"end":5}]',
             ]
-            return SimpleNamespace(text="\n".join(lines), next=None)
+            return SimpleNamespace(text="\n".join(records), next=None)
 
         app = MagicMock()
         cap = MagicMock(text="3 text area (reports focus)")

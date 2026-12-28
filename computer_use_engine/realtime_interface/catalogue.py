@@ -23,7 +23,8 @@ class Catalogue:
         self.catalog = apps
         return apps
 
-    def _labels(self, app):
+    @staticmethod
+    def _labels(app):
         return tuple(
             dict.fromkeys(
                 filter(
@@ -56,11 +57,13 @@ class Catalogue:
         # One SDK query can contain several owners, including unrelated apps
         # with the same display name. Never distribute all titles to every owner.
         listings = {}
-        for name in dict.fromkeys(a.display_name for a in apps):
-            listings[name] = self.computer.list_windows(app_name=name)
         groups = []
         for app in apps:
-            listing = listings[app.display_name]
+            name = app.display_name
+            listing = listings.get(name)
+            if listing is None:
+                listing = self.computer.list_windows(app_name=name)
+                listings[name] = listing
             owned = [w for w in listing.windows if w.app_id == app.id]
             groups.append((app, owned, listing.stop_reasons))
         return groups
