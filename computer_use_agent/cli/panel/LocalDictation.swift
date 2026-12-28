@@ -94,10 +94,27 @@ import Foundation
     }
 
     func receive(_ frame: [String: Any]) {
-        guard let phrase = active, frame["phrase"] as? String == phrase.id,
-              let text = frame["text"] as? String, let final = frame["final"] as? Bool else { return }
+        guard let phrase = active, frame["phrase"] as? String == phrase.id else { return }
+        if let message = frame["skipped"] as? String {
+            active = nil
+            phrase.report(.skipped(message, selectionFailed: frame["selectionFailed"] as? Bool == true))
+            return
+        }
+        let endSample = frame["endSample"] as? Int
+        let reset = frame["resetHypothesis"] as? Bool == true
+        if let words = frame["turnEnd"] as? String, let endSample {
+            // Speaker change within a single native capture. The decoder and
+            // its sample clock stay active until the actual end of the phrase.
+            phrase.report(.turnEnd(words, endSample: endSample))
+            return
+        }
+        if frame["progress"] as? Bool == true, let endSample {
+            phrase.report(.progress(endSample: endSample, resetHypothesis: reset))
+            return
+        }
+        guard let text = frame["text"] as? String, let final = frame["final"] as? Bool else { return }
         if final { active = nil }
-        phrase.report(.transcript(text, final: final))
+        phrase.report(.transcript(text, final: final, endSample: endSample, resetHypothesis: reset))
     }
 
     @MainActor private final class Phrase: SpeechPhrase {
@@ -292,13 +309,13 @@ struct SpeechPause {
             fail("无法处理麦克风音频。")
             return
         }
-        // Use the same 16 kHz PCM clock as endpointing. A short pause is only
-        // a hint for the current transcript, never a request to end audio.
+        // The phrase clock is reset before replaying pre-roll, so it also covers
+        // partial taps and matches the sample count received by the decoder.
         if pause.heardSpeech {
             if previousQuiet >= 3200 && quiet == 0 {
-                report(.pause(0))
+                report(.pause(0, endSample: pause.samples))
             } else if shortPause || shouldFinish {
-                report(.pause(quiet / 16))
+                report(.pause(quiet / 16, endSample: pause.samples))
             }
         }
         if shouldFinish { finishPhrase() }
@@ -345,14 +362,15 @@ struct SpeechPause {
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, final: true):
+        case .transcript(let text, true, _, _):
             if text.isEmpty { complete(.skipped("没有听清，请再说一次。")) }
-            else { complete(.transcript(text, final: true)) }
-        case .transcript(let text, final: false):
+            else { complete(event) }
+        case .transcript(let text, false, _, _):
             let previousQuiet = pause.quiet
             pause.notePartial(text)
-            if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0)) }
-            report(.transcript(text, final: false))
+            if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0, endSample: pause.samples)) }
+            report(event)
+        case .skipped: complete(event)
         case .failure(let message): skip(message)
         default: report(event)
         }

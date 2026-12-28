@@ -15,6 +15,7 @@ from contextlib import (
     suppress,
 )
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -190,7 +191,6 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
     async with create_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
-
         compact = command_only and not dev
 
         def publish(text, busy, step=False):
@@ -629,18 +629,24 @@ def main(argv=None):
     parser.add_argument("--model-id", help="启动时选择配置中的模型 ID")
     parser.add_argument("--dev", action="store_true", help="打开含逐轮诊断信息的开发版悬浮窗")
     parser.add_argument("--text", help="在真实桌面执行一条指令后退出，不打开悬浮窗")
-    parser.add_argument("--import-voice", type=Path, metavar="DIR", help="校验并导入 SenseVoice Small 听写模型后退出")
+    voice_setup = parser.add_mutually_exclusive_group()
+    voice_setup.add_argument("--import-voice", type=Path, metavar="DIR", help="校验并导入本地听写或选声模型后退出")
+    voice_setup.add_argument("--prepare-speakers", action="store_true", help="下载并校验 Conv-TasNet 和 CAM++ 后退出")
     parser.add_argument("--voice", action="store_true", help="用控制台进入语音模式，不打开悬浮窗")
     args = parser.parse_args(argv)
-    if args.import_voice is not None:
-        from computer_use_agent.voice.model import import_sensevoice
+    if args.import_voice is not None or args.prepare_speakers:
+        from computer_use_agent.voice.model import import_voice, prepare_speakers
 
         try:
-            path = import_sensevoice(args.import_voice)
-        except (OSError, ValueError) as exc:
-            report(f"听写模型导入失败：{exc}", stream=sys.stderr)
+            path, speakers = (None, prepare_speakers()) if args.prepare_speakers else import_voice(args.import_voice)
+        except (OSError, ValueError, RuntimeError, HTTPException) as exc:
+            hint = " 可用 --import-voice DIR 离线导入。" if args.prepare_speakers else ""
+            report(f"语音模型准备失败：{exc}{hint}", stream=sys.stderr)
             return 1
-        report(f"SenseVoice Small 听写模型已就绪：{path}")
+        if path is not None:
+            report(f"SenseVoice Small 听写模型已就绪：{path}")
+        for speaker in speakers:
+            report(f"选声模型已就绪：{speaker}")
         return 0
     if args.text is not None and not args.text.strip():
         parser.error("请提供非空指令")

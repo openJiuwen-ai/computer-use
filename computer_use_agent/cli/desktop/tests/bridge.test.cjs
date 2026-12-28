@@ -625,6 +625,97 @@ test("late transcript during silence uses the audio boundary, speech resumption 
   );
 });
 
+test("a pause waits for the matching decoded prefix, including progress after duplicate suppression", async () => {
+  const { host, audio } = setup();
+  const send = (type, endSample, fields) => audio(type, { utterance: "u", endSample, ...fields });
+  await send("transcript", 10240, { text: "取消" });
+  await send("transcript", 15360, { text: "取消" });
+  await send("pause", 19200, { quietMs: 200 });
+  await send("progress", 18400);
+  assert.deepEqual(host, []);
+  await send("progress", 19200);
+  await send("progress", 20800);
+  assert.deepEqual(host.map(m => [m.event, m.text]), [["update", "取消"]]);
+  assert.ok(!("endSample" in host[0]) && !("progress" in host[0]));
+});
+
+test("a delayed pause and progress cannot count as two recognition results", async () => {
+  const { host, audio } = setup();
+  const send = (type, endSample, fields) => audio(type, { utterance: "u", endSample, ...fields });
+  await send("pause", 19200, { quietMs: 200 });
+  await send("transcript", 10240, { text: "取消" });
+  await send("progress", 16000);
+  await send("transcript", 17600, { text: "取消" });
+  assert.deepEqual(host, []);
+  await send("transcript", 19200, { text: "返回" });
+  await send("progress", 20800);
+  assert.deepEqual(host, []);
+  await send("transcript", 22400, { text: "返回" });
+  assert.deepEqual(host.map(m => m.text), ["返回"]);
+});
+
+test("resuming and skipping retire pending pauses, but draining keeps the last pause", async () => {
+  const { host, audio, cmd } = setup();
+  const send = (type, endSample, fields) => audio(type, { utterance: "u", endSample, ...fields });
+  await send("transcript", 10240, { text: "取消" });
+  await send("transcript", 15360, { text: "取消" });
+  await send("pause", 19200, { quietMs: 200 });
+  await send("pause", 20800, { quietMs: 0 });
+  await send("pause", 19200, { quietMs: 200 });
+  await send("progress", 19200);
+  assert.deepEqual(host, []);
+  await send("pause", 25600, { quietMs: 200 });
+  await send("skipped", 25600, { error: "请重说本句。" });
+  await send("progress", 25600);
+  assert.deepEqual(host, []);
+  await audio("transcript", { utterance: "next", endSample: 10240, text: "取消" });
+  await audio("transcript", { utterance: "next", endSample: 15360, text: "取消" });
+  await audio("pause", { utterance: "next", endSample: 19200, quietMs: 200 });
+  assert.deepEqual(host, []);
+  cmd("mic");
+  await audio("progress", { utterance: "next", endSample: 19200 });
+  await audio("transcript", { utterance: "next", endSample: 20000, text: "取消", final: true });
+  await audio("drained");
+  assert.deepEqual(host.map(m => [m.utterance, m.event, m.version]), [["next", "update", 1], ["next", "final", 1]]);
+});
+
+test("stale progress cannot restart a cancelled phrase or clear an explanation for a skipped phrase", async () => {
+  const { host, audio, view, cmd } = setup();
+  const send = (type, endSample, fields) => audio(type, { utterance: "u", endSample, ...fields });
+  await send("transcript", 10240, { text: "打开日历" });
+  await send("transcript", 15360, { text: "打开日历，" });
+  await send("skipped", 19200, { selectionFailed: true, error: "有多人同时说话，请重说未听清的部分。" });
+  assert.match(view.at(-1).error, /多人同时说话/);
+  const seen = view.length;
+  await send("progress", 19200);
+  assert.equal(view.length, seen);
+  await audio("transcript", { utterance: "next", endSample: 10240, text: "取消" });
+  await audio("transcript", { utterance: "next", endSample: 15360, text: "取消" });
+  await audio("pause", { utterance: "next", endSample: 19200, quietMs: 200 });
+  cmd("stop");
+  await audio("progress", { utterance: "next", endSample: 19200 });
+  await audio("transcript", { utterance: "next", endSample: 19200, final: true, text: "取消" });
+  assert.deepEqual(host.map(m => m.event ?? m.type), ["update", "final", "stop"]);
+  assert.equal(host[1].text, "打开日历，");
+  assert.equal(host[1].version, host[0].version);
+  assert.ok(!("selectionFailed" in host[1]));
+});
+
+test("switching tracks resets the draft without losing a submitted prefix or correction", async () => {
+  const { host, audio } = setup();
+  const send = (text, endSample, fields) => audio("transcript", { utterance: "u", text, endSample, ...fields });
+  await send("打开日历", 10240);
+  await send("打开日历，", 15360, { resetHypothesis: true });
+  assert.deepEqual(host, []);
+  await send("打开日历，", 20480);
+  await send("打开日记，", 25600, { resetHypothesis: true });
+  await audio("progress", { utterance: "u", endSample: 30720 });
+  await send("打开日历，", 35840);
+  await send("打开日历。", 40960, { final: true });
+  assert.deepEqual(host.map(m => [m.event, m.version]), [["update", 1], ["hold", 1], ["resume", 1], ["final", 1]]);
+  assert.ok(host.every(m => !("resetHypothesis" in m)));
+});
+
 test("a pause of the wrong utterance or a cancelled phrase cannot restart a task", async () => {
   const { host, audio, cmd } = setup();
   await audio("transcript", { text: "打开日历", utterance: "new" });

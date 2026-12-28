@@ -195,9 +195,13 @@ function issueView() {
   const error = settings.notice || settings.configError;
   const task = dev ? undefined : visibleTask();
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
-  const text = error || (settings.switching ? "正在开启会话…" : warning);
+  let text = error || (settings.switching ? "正在开启会话…" : warning);
+  let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
+  if (!text && !isRealtime() && voiceEnabled()) {
+    text = voiceState.modelNotice;
+    action = "dismissModelNotice";
+  }
   if (!text) return "";
-  const action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
   return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${action ? icon(action, "close", "收起提示") : ""}</div>`;
 }
 function audioStatus() {

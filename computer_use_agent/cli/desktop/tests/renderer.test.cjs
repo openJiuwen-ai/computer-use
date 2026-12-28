@@ -542,6 +542,20 @@ test("first-run download uses the release mic spinner and keeps details in More"
   assert.match(inputControls(), /data-act="mic"/);
 });
 
+test("a missing optional voice model leaves normal dictation available and stays out of realtime", () => {
+  for (const windows of [false, true]) {
+    const { voiceState, popup, ui, inputControls, configure } = panel(false, true, windows);
+    configure({ mode: "normal" });
+    ui.menu = "commands";
+    voiceState.modelNotice = "未安装多人语音模型，仍可使用普通听写。";
+    assert.match(popup(), /未安装多人语音模型/);
+    assert.match(inputControls(), /开启本机听写/);
+    assert.doesNotMatch(inputControls(), /正在下载|disabled/);
+    configure({ mode: "realtime" });
+    assert.doesNotMatch(popup(), /未安装多人语音模型/);
+  }
+});
+
 test("developer captions replace corrected clauses and keep other phrases", () => {
   const { PanelTask } = panel(true, true, true);
   const task = new PanelTask("1", { kind: "voice", capture: "old", utterance: "1", text: "查小王" });

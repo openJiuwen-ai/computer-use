@@ -11,18 +11,25 @@ import pytest
 def test_partial_decodes_use_cumulative_audio_on_the_device_clock(rate):
     from computer_use_agent.cli.dictation import Decoder
 
+    if rate != 16000:
+        pytest.importorskip("numpy")
     model = Mock()
     model.transcribe.side_effect = ["打开。", "打开日历。", "打开日历。", "打开日历。"]
     decoder = Decoder(model, rate)
     frame = b"\x03\x00" * (rate // 50)
     results = []
-    for i in range(1, 65):
+    for i in range(1, 66):
         text = decoder.feed(frame)
         if text is not None:
             results.append((i, text))
-    assert results == [(32, "打开。"), (48, "打开日历。"), (64, "打开日历。")]
+    # A symmetric resampling filter needs a little right context. With 20 ms
+    # device callbacks this is one packet, not a change of the ASR sample grid.
+    lag = int(rate != 16000)
+    assert results == [(32 + lag, "打开。"), (48 + lag, "打开日历。"), (64 + lag, "打开日历。")]
     assert decoder.feed(frame, final=True) == "打开日历。"
-    assert [c.args for c in model.transcribe.call_args_list] == [(frame * n, rate) for n in (32, 48, 64, 65)]
+    assert [c.args for c in model.transcribe.call_args_list] == [
+        (b"\x03\x00" * 320 * n, 16000) for n in (32, 48, 64, 66)
+    ]
     assert decoder.feed(b"", final=True) == ""
     assert decoder.feed(frame) is None
 

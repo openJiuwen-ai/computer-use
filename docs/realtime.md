@@ -109,6 +109,21 @@ macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onn
 
 两种方式都按固定版本校验 SHA-256。面板和语音控制台共用 `~/.computer-use/voice/` 中校验通过的 SenseVoice Small 文件。
 
+### 普通模式多人选声
+
+在 macOS 或 Windows 上，执行一次 `uv run --extra live openjiuwen-cua --prepare-speakers`，然后重新启动普通模式面板。已有权重通过 SHA-256 校验后直接复用。缺少分离模型时面板提示选声不可用，仍可使用 SenseVoice 听写。开麦不会下载选声模型。
+
+离线安装可以把以下两个文件放在同一目录，保留原文件名，执行 `uv run --extra live openjiuwen-cua --import-voice DIR`。也可以和 SenseVoice 一起导入。权重约 48 MB，保存到 `~/.computer-use/voice/`。版本和文件校验值见 [voice/model.py](../computer_use_agent/voice/model.py)。
+
+- [convtasnet_16k.onnx](https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/resolve/main/convtasnet_16k.onnx) 将重叠的语音分成两路。
+- [3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx) 提供 CAM++ 说话人特征，辅助判断插话和短暂停顿后换人。缺少它时仍可按波形连续性和音量选声。
+
+两端都将音频整理为 16 kHz、单声道、16 位 PCM，每 20 毫秒一帧。Mac 收到一块 100 毫秒的音频后拆成五帧，底层回调的延迟不变。Windows 保留原设备采样率和声道兼容，双声道先混为单声道，按句连续重采样。开口和停顿仍由 Mac 端的音量检测、Windows 端的 WebRTC VAD 判断。
+
+单人讲话时直接识别原声。检测到两组持续的基频和谐波时才尝试分离。有人插话时尽量延续当前说话人，同时开口时优先选有效音量较大的那路。两路接近时，首次选择可多听一小段，从首次受影响的解码机会起共用 320 毫秒预算。到期用已有候选，关麦不再等新音频。若分离失败且没有可用候选，面板会提示重说。识别、分句稳定和消息传递还需要时间。
+
+无需预录声纹，参考音频和说话人特征仅在本句处理期间使用。Agent 只收到选中一路的文字和原有分句事件。相近声线、极短的插话和三人同时说话仍可能串音。选声无法判断谁在对电脑下指令。实时模式沿用原有音频通路。
+
 ### Windows 本机听写
 
 Windows 实时模式在检测到人声后流式发送原始音频。首次在实时模式开麦时只准备 Silero 人声检测模型，无需下载听写模型。

@@ -39,7 +39,7 @@ import Foundation
     @MainActor static func checkQueuedBoundary() {
         let speech = SimulatedSpeech()
         var finals = [String]()
-        speech.begin { if case .transcript(let text, true) = $0 { finals.append(text) } }
+        speech.begin { if case .transcript(let text, true, _, _) = $0 { finals.append(text) } }
         speech.feed(2, 1)
         speech.finish()
         speech.feed(2, 2)
@@ -58,7 +58,7 @@ import Foundation
         speech.begin {
             switch $0 {
             case .skipped: events.append("跳过")
-            case .transcript(let text, true): events.append(text)
+            case .transcript(let text, true, _, _): events.append(text)
             case .drained: events.append("结束")
             default: break
             }
@@ -88,7 +88,7 @@ import Foundation
         var skipped = 0
         speech.begin { event in
             switch event {
-            case .transcript(let value, true): finals.append(value)
+            case .transcript(let value, true, _, _): finals.append(value)
             case .skipped: skipped += 1
             default: break
             }
@@ -129,7 +129,7 @@ import Foundation
         try old.append(Data([1, 2]), pause: false)
         old.cancel()
         var words = [String]()
-        let new = decoder.open { if case .transcript(let text, _) = $0 { words.append(text) } }
+        let new = decoder.open { if case .transcript(let text, _, _, _) = $0 { words.append(text) } }
         try new.append(Data([3, 4]), pause: true)
         new.finish()
         precondition(frames.count == 4 && frames[1]["cancel"] as? Bool == true)

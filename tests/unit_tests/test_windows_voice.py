@@ -116,6 +116,11 @@ def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatc
 
 
 class Decoder:
+    rate = 16_000
+    end_sample = 0
+    progress_sample = timeout = turn_end = None
+    reset_hypothesis = failed = False
+
     def __init__(self):
         self.audio = []
         self.frames = 0
@@ -274,6 +279,58 @@ def test_speech_activity_and_final_share_a_phrase_id():
         voice.accept(b"voice", True, i * 0.02)
     voice.finish()
     assert [event["utterance"] for event in events] == ["1"] * 4
+
+
+@pytest.mark.parametrize(
+    ("second_frames", "preview"), [(28, False), (36, True)], ids=["turn-on-drain", "turn-on-preview"]
+)
+def test_speaker_change_finishes_each_utterance_once_on_the_same_audio_clock(monkeypatch, second_frames, preview):
+    from computer_use_agent.cli import windows_voice as voice
+
+    device = SimpleNamespace(channels=1, samplerate=16000, close=Mock())
+    monkeypatch.setattr(voice, "open_microphone", lambda callback: device)
+    monkeypatch.setattr(voice, "detector", lambda rate: any)
+    events = []
+    worker = voice.Worker(events.append)
+    asr = Mock()
+    asr.transcribe.side_effect = lambda pcm, rate: "取消" if pcm[0] == 1 else "保存"
+    worker.recognizer = asr
+    worker.command({"action": "listen", "capture": "a"})
+    worker.step()
+    # Keep the real Decoder and its pause/turn timing, substituting only the speaker comparison.
+    worker.voice.decoder.selector = SimpleNamespace(different_voice=lambda left, right: True)
+    first, second = b"\x01\x00" * 320, b"\x02\x00" * 320
+    frames = [first] * 20 + [bytes(640)] * 10 + [second] * second_frames
+    for i, frame in enumerate(frames):
+        worker.capture_block("a", frame, i * 0.02)
+        worker.step()
+    # 560 ms is enough to compare voices at drain. At 720 ms the second preview already did so.
+    assert any(e.get("final") for e in events) is preview
+    if preview:
+        assert events[-1] == {
+            "type": "transcript",
+            "capture": "a",
+            "utterance": "2",
+            "text": "保存",
+            "endSample": (30 + 32) * 320,
+            "final": False,
+        }
+    worker.command({"action": "drain", "capture": "a"})
+    worker.step()
+    assert [
+        (e["type"], e.get("utterance"), e.get("text"), e.get("endSample"))
+        for e in events
+        if e["type"] in ("activity", "drained") or e.get("final")
+    ] == [
+        ("activity", "1", None, None),
+        ("transcript", "1", "取消", 30 * 320),
+        ("activity", "2", None, None),
+        ("transcript", "2", "保存", len(frames) * 320),
+        ("drained", None, None, None),
+    ]
+    assert all(e["capture"] == "a" for e in events)
+    asr.transcribe.assert_called_with(second * second_frames, 16000)
+    device.close.assert_called_once()
 
 
 def test_microphone_falls_back_to_device_format_and_keeps_started_handle(monkeypatch):

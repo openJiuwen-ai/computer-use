@@ -42,6 +42,22 @@ SENSEVOICE_FILES = (
 # the per-file downloads, whose hashes are already pinned.
 SENSEVOICE_SHA256 = "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
 
+SPEAKER_FILES = (
+    (
+        "convtasnet_16k.onnx",
+        "https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/resolve/main/convtasnet_16k.onnx",
+        "22185d8e13bf5251c0eeab09e52099ac76c063cd9a5e5df1f5c242f535f6f151",
+    ),
+    (
+        "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        (
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+            "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+        ),
+        "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",
+    ),
+)
+
 
 def voice_dir() -> Path:
     path = Path.home() / ".computer-use" / "voice"
@@ -55,6 +71,19 @@ def _digest(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def speaker_models() -> tuple[Path | None, Path | None]:
+    """Read the optional Conv-TasNet and CAM++ weights without triggering a download."""
+
+    def checked(name: str, _url: str, digest: str) -> Path | None:
+        try:
+            path = voice_dir() / name
+            return path if path.is_file() and _digest(path) == digest else None
+        except OSError:
+            return None
+
+    return checked(*SPEAKER_FILES[0]), checked(*SPEAKER_FILES[1])
 
 
 def ensure_file(path: Path, url: str, sha256: str, progress=None) -> Path:
@@ -112,22 +141,62 @@ def _extract_archive(archive: Path, destination: Path) -> None:
             bundle.extractall(destination)
 
 
+def _stage_weight(source: Path, stage: Path, name: str, digest: str) -> None:
+    shutil.copyfile(source / name, stage / name)
+    if _digest(stage / name) != digest:
+        raise ValueError(f"{name} 校验失败，请核对模型版本。")
+
+
 def import_sensevoice(source: Path) -> Path:
     """Verify the complete offline set before replacing any cached file."""
+    if not any((source / name).exists() for name, _, _ in SENSEVOICE_FILES):
+        raise ValueError("目录中未找到可导入的听写或选声模型。")
     root = voice_dir() / SENSEVOICE_NAME
     with TemporaryDirectory(dir=root.parent) as folder:
         stage = Path(folder)
         for name, _, digest in SENSEVOICE_FILES:
             cached = root / name
-            if cached.is_file() and _digest(cached) == digest:
+            if not (source / name).exists() and cached.is_file() and _digest(cached) == digest:
                 continue
-            shutil.copyfile(source / name, stage / name)
-            if _digest(stage / name) != digest:
-                raise ValueError(f"{name} 校验失败，请核对 SenseVoice Small 模型版本。")
+            _stage_weight(source, stage, name, digest)
         root.mkdir(exist_ok=True)
         for file in stage.iterdir():
             file.replace(root / file.name)
     return root
+
+
+def import_voice(source: Path) -> tuple[Path | None, list[Path]]:
+    """Allow speaker-only installs. Validate all supplied weights before replacing any."""
+    speakers = [(name, digest) for name, _, digest in SPEAKER_FILES if (source / name).exists()]
+    if not speakers:
+        return import_sensevoice(source), []
+    root = voice_dir()
+    with TemporaryDirectory(dir=root) as folder:
+        stage = Path(folder)
+        for name, digest in speakers:
+            _stage_weight(source, stage, name, digest)
+        dictation = None
+        if any((source / name).exists() for name, _, _ in SENSEVOICE_FILES):
+            dictation = import_sensevoice(source)
+        for name, _ in speakers:
+            (stage / name).replace(root / name)
+    return dictation, [root / name for name, _ in speakers]
+
+
+def prepare_speakers() -> list[Path]:
+    """Explicit preparation only. Keep it outside the microphone startup path."""
+    root = voice_dir()
+    missing = [spec for spec, cached in zip(SPEAKER_FILES, speaker_models(), strict=True) if cached is None]
+    paths = [root / name for name, _, _ in SPEAKER_FILES]
+    if not missing:
+        return paths
+    with TemporaryDirectory(dir=root) as folder:
+        stage = Path(folder)
+        for name, url, digest in missing:
+            ensure_file(stage / name, url, digest)
+        for file in stage.iterdir():
+            file.replace(root / file.name)
+    return paths
 
 
 def ensure_sensevoice(progress=None, *, on_missing=None) -> tuple[Path, Path]:

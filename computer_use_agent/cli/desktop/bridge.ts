@@ -310,9 +310,12 @@ export class Bridge {
     if (msg.type === "activity") recording.activity();
     const end = msg.type === "drained" || msg.type === "failure";
     let error: string | undefined;
-    if (msg.type === "transcript" || msg.type === "skipped" || msg.type === "pause" || end) {
+    if (msg.type === "transcript" || msg.type === "skipped" || msg.type === "pause" || msg.type === "progress" || end) {
       const frame = recording.accept(msg);
-      if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
+      if (!frame && msg.type === "progress" && !msg.resetHypothesis) return;
+      // Retain the submitted prefix, but tell the user when the remaining audio was lost.
+      if (msg.selectionFailed && msg.error) error = String(msg.error);
+      else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
       else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
       if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
         this.busy = this.linked = true;

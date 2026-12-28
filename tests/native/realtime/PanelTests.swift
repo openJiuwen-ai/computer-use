@@ -95,6 +95,7 @@ import Foundation
 @main struct PanelTests {
     @MainActor static func main() async {
         checkDecoderFailure()
+        checkLocalPositions()
         await checkShortPause()
         await checkDrainAndReopen()
         await checkScopedCancel()
@@ -131,6 +132,50 @@ import Foundation
         let previous = messages.count
         late?(Data(repeating: 1, count: 3200), 0.1)
         precondition(messages.count == previous && mic.chunk == nil)
+    }
+
+    @MainActor static func checkLocalPositions() {
+        let mic = TestMicrophone()
+        var frames = [[String: Any]]()
+        let voice = VoiceCapture(microphone: mic) { frames.append($0) }
+        voice.start("normal", realtime: false)
+        mic.feed(0, count: 8)
+        mic.feed(1, count: 2)
+        let id = frames.last!["phrase"] as! String
+        // Only five chunks survived pre-roll. A partial chunk must advance the clock too.
+        mic.chunk?(Data(count: 1600), 0)
+        mic.feed(0, count: 2)
+        let pause = frames.last!
+        precondition(pause["quietMs"] as? Int == 250)
+        precondition(pause["endSample"] as? Int == 12000, "Pause needs a phrase-relative sample position")
+        let utterance = pause["utterance"] as! String
+        voice.decoded(["phrase": id, "text": "继续", "final": false, "endSample": 10240])
+        precondition(frames.last?["endSample"] as? Int == 10240)
+        voice.decoded(["phrase": id, "progress": true, "endSample": 12000])
+        precondition(frames.last?["type"] as? String == "progress")
+        precondition(frames.last?["endSample"] as? Int == 12000 && frames.last?["utterance"] as? String == utterance)
+        mic.feed(1)
+        precondition(frames.last?["quietMs"] as? Int == 0 && frames.last?["endSample"] as? Int == 13600)
+        voice.decoded(["phrase": id, "turnEnd": "继续", "endSample": 12000])
+        precondition(frames.last?["final"] as? Bool == true && frames.last?["utterance"] as? String == utterance)
+        voice.decoded(["phrase": id, "text": "停止", "final": false, "endSample": 13600])
+        precondition(frames.last?["text"] as? String == "停止" && frames.last?["utterance"] as? String != utterance)
+        voice.finish()
+        voice.decoded(["phrase": id, "skipped": "请重说本句。", "selectionFailed": true])
+        precondition(frames.last?["selectionFailed"] as? Bool == true)
+        precondition(frames.last?["type"] as? String == "skipped" && frames.last?["error"] as? String == "请重说本句。")
+        mic.feed(2, count: 2)
+        let next = frames.last!["phrase"] as! String
+        precondition(next != id)
+        voice.decoded(["phrase": id, "progress": true, "endSample": 13600])
+        precondition(frames.last?["type"] as? String == "decode")
+        mic.feed(0, count: 2)
+        precondition(frames.last?["endSample"] as? Int == 6400)
+        voice.finish()
+        voice.decoded(["phrase": next, "text": "下一句", "final": true, "endSample": 6400])
+        precondition(frames.last?["utterance"] as? String != utterance)
+        precondition(frames.last?["text"] as? String == "下一句" && frames.last?["endSample"] as? Int == 6400)
+        voice.stop()
     }
 
     @MainActor static func checkDecoderFailure() {

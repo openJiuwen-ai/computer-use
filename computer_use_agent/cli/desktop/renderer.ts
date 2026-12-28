@@ -176,6 +176,9 @@ function act(action: string) {
     case "dismiss":
       settings.notice = settings.configError = "";
       break;
+    case "dismissModelNotice":
+      voiceState.modelNotice = "";
+      break;
     case "debug":
       ui.debug = !ui.debug;
       break;
@@ -261,6 +264,7 @@ function receive(message: PanelEvent) {
       return act("fold");
     case "voice_model":
       voiceState.downloading = message.downloading === true;
+      voiceState.modelNotice = asText(message.notice);
       if (message.error) settings.notice = asText(message.error);
       break;
     case "voice":

@@ -86,23 +86,39 @@ import Foundation
                     self.speaking = true
                     self.emit("activity")
                 }
-            case .pause(let quietMs):
+            case .pause(let quietMs, let endSample):
                 guard !active || self.eligible else { return }
-                self.emit("pause", ["quietMs": quietMs, "utterance": utterance], for: key)
-            case .transcript(let text, let final):
+                self.emit("pause", ["quietMs": quietMs, "utterance": utterance, "endSample": endSample], for: key)
+            case .turnEnd(let text, let endSample):
+                guard !active || self.eligible else { return }
+                self.emit("transcript", [
+                    "text": text, "final": true, "utterance": utterance, "endSample": endSample,
+                ], for: key)
+                utterance = UUID().uuidString
+            case .progress(let endSample, let reset):
+                guard !active || self.eligible else { return }
+                var fields: [String: Any] = ["utterance": utterance, "endSample": endSample]
+                if reset { fields["resetHypothesis"] = true }
+                self.emit("progress", fields, for: key)
+            case .transcript(let text, let final, let endSample, let reset):
                 guard !active || self.eligible else { return }
                 if active {
                     self.speaking = !final
                     if final { self.onset = nil }
                 }
-                self.emit("transcript", ["text": text, "final": final, "utterance": utterance], for: key)
+                var fields: [String: Any] = ["text": text, "final": final, "utterance": utterance]
+                fields["endSample"] = endSample
+                if reset { fields["resetHypothesis"] = true }
+                self.emit("transcript", fields, for: key)
                 if final { utterance = UUID().uuidString }
-            case .skipped(let message):
+            case .skipped(let message, let selectionFailed):
                 if active {
                     self.speaking = false
                     self.onset = nil
                 }
-                self.emit("skipped", ["error": message, "utterance": utterance], for: key)
+                self.emit("skipped", [
+                    "error": message, "utterance": utterance, "selectionFailed": selectionFailed,
+                ], for: key)
                 utterance = UUID().uuidString
             case .failure(let message):
                 self.emit("failure", ["error": message], for: key)
