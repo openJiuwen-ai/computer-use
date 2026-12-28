@@ -334,8 +334,29 @@ def _selection(event, selected, modes, catalog):
     return key
 
 
+def _ordinary_startup_fields(catalog, selected, settings):
+    fields = catalog.panel(selected) if catalog else {}
+    value = catalog.ordinary(selected) if catalog else settings
+    if value:
+        if not value.get("mcp"):
+            fields["globalInput"] = value.get("allow_global_input", True)
+        if not catalog and value.get("model"):
+            fields["model"] = value["model"]
+    return fields
+
+
 async def serve(
-    reader, write, *, normal=None, restricted=False, realtime_config=None, catalog=None, selected=None, dev=False
+    reader,
+    write,
+    *,
+    normal=None,
+    restricted=False,
+    realtime_config=None,
+    catalog=None,
+    selected=None,
+    dev=False,
+    settings=None,
+    ready=None,
 ):
     """One command reader. Only a successful selection replaces the current Session or Stream."""
     if catalog:
@@ -395,15 +416,34 @@ async def serve(
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
+        if mode == "normal":
+            # The window is already visible. Enable typing and dictation before the Agent import finishes.
+            send(
+                {
+                    "type": "status",
+                    "busy": False,
+                    "text": "请输入或听写指令",
+                    **_ordinary_startup_fields(catalog, selected, settings),
+                }
+            )
+            if ready is not None:
+                # Import stays off the event loop. A missing optional Agent is reported when the session starts.
+                try:
+                    await ready
+                except ImportError:
+                    pass
         active = await open_model(stack, selected, send)
         configured = mode == "normal" or not active.config_error
         fields = panel_fields()
-        if mode == "normal":
-            hint = "请输入或听写指令"
-            send({"type": "status", "busy": False, "text": hint, **fields})
-        else:
+        if mode != "normal":
             send(
-                {"type": "config", "configured": configured, "restricted": restricted, **active.configuration, **fields}
+                {
+                    "type": "config",
+                    "configured": not active.config_error,
+                    "restricted": restricted,
+                    **active.configuration,
+                    **fields,
+                }
             )
         async for event in _commands(reader):
             if event.get("action") in ("check_permissions", "open_permission_guide"):
@@ -513,8 +553,6 @@ async def launch(args, settings):
         return None
     preload = None if realtime else asyncio.get_running_loop().run_in_executor(None, _preload_ordinary_agent)
     async with _panel_channel(realtime=realtime, **extra) as (reader, write):
-        if preload is not None:
-            await preload
         await serve(
             reader,
             write,
@@ -522,6 +560,8 @@ async def launch(args, settings):
             realtime_config=getattr(args, "realtime_config", None),
             catalog=catalog,
             selected=selected,
+            settings=settings,
+            ready=preload,
             **extra,
         )
     return None

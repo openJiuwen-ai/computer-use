@@ -275,7 +275,8 @@ def test_panel_launch_preloads_the_agent_while_the_window_starts(monkeypatch):
     monkeypatch.setattr(live, "_panel_channel", panel)
     monkeypatch.setattr(live, "serve", serve)
     asyncio.run(live.launch(SimpleNamespace(text=None), {}))
-    assert order == ["preload-start", "panel", "preload-done", "serve"]
+    assert order[:2] == ["preload-start", "panel"]
+    assert "serve" in order
 
 
 @pytest.mark.parametrize("linked, expected", [("15:30", "edits []"), ("16:00", "edits ['15:30']")])

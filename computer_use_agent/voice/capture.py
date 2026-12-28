@@ -90,6 +90,12 @@ async def microphone() -> AsyncIterator[bytes]:
         import sounddevice as sd
     except ImportError as error:
         raise MicrophoneError("缺少 sounddevice，请安装 voice 组件后再使用语音。") from error
+    except OSError as error:
+        raise MicrophoneError("无法加载麦克风组件，请检查本机语音依赖后重试。") from error
+    except Exception as error:
+        if type(error).__name__ != "PortAudioError":
+            raise
+        raise MicrophoneError("无法加载麦克风组件，请检查本机语音依赖后重试。") from error
 
     loop = asyncio.get_running_loop()
     attempt = 0

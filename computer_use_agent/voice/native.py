@@ -29,6 +29,11 @@ def use_utf8_stdio() -> None:
             reconfigure(encoding="utf-8")
 
 
+def _native_load_failed(error: BaseException) -> bool:
+    # sounddevice raises OSError when PortAudio is missing, and PortAudioError if initialization fails.
+    return isinstance(error, (ImportError, OSError)) or type(error).__name__ == "PortAudioError"
+
+
 class PanelVoice:
     def __init__(
         self,
@@ -57,11 +62,15 @@ class PanelVoice:
         speech_ok = True
         try:
             import sounddevice  # noqa: F401
-        except ImportError:
+        except Exception as error:
+            if not _native_load_failed(error):
+                raise
             microphone_ok = False
         try:
             import sherpa_onnx  # noqa: F401
-        except ImportError:
+        except Exception as error:
+            if not _native_load_failed(error):
+                raise
             speech_ok = False
         self.send({"type": "permissions", "microphone": microphone_ok, "speech": speech_ok})
 
@@ -240,16 +249,19 @@ def preload_native_speech() -> None:
         return
     try:
         import numpy  # noqa: F401
-    except ImportError:
-        pass
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
     try:
         import sherpa_onnx  # noqa: F401
-    except ImportError:
-        pass
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
     try:
         import sounddevice  # noqa: F401
-    except ImportError:
-        pass
+    except Exception as error:
+        if not _native_load_failed(error):
+            raise
 
 
 def emit_frame(frame: dict) -> None:

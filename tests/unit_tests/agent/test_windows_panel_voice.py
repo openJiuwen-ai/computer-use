@@ -166,11 +166,17 @@ def test_stopping_the_mic_does_not_report_capture_failure():
     asyncio.run(scenario())
 
 
-def test_panel_voice_helper_becomes_ready_while_stdin_stays_open():
+def test_panel_voice_helper_answers_while_stdin_stays_open():
     if sys.platform != "win32":
         return
+    # Keep the helper on the real stdin pipe, but do not download models or open the microphone.
+    script = (
+        "from computer_use_agent.voice import native\n"
+        "native.prepare_voice_models = lambda report, *, dictation=True: None\n"
+        "native.main()\n"
+    )
     proc = subprocess.Popen(
-        [sys.executable, "-m", "computer_use_agent.voice.native"],
+        [sys.executable, "-u", "-X", "utf8", "-c", script],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -184,22 +190,53 @@ def test_panel_voice_helper_becomes_ready_while_stdin_stays_open():
 
     threading.Thread(target=reader, daemon=True).start()
     try:
-        proc.stdin.write(
-            json.dumps({"action": "listen", "capture": "live", "realtime": False, "activeTask": False}).encode()
-            + b"\n"
-        )
+        proc.stdin.write(json.dumps({"action": "permissions"}).encode() + b"\n")
         proc.stdin.flush()
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            if any('"type": "ready"' in line or '"type":"ready"' in line for line in lines):
+            if any('"type": "permissions"' in line or '"type":"permissions"' in line for line in lines):
                 break
             if proc.poll() is not None:
                 break
             time.sleep(0.1)
-        assert any('"type": "ready"' in line or '"type":"ready"' in line for line in lines), "".join(lines)
+        frames = [json.loads(line) for line in lines if line.strip()]
+        assert any(frame.get("type") == "permissions" for frame in frames), "".join(lines)
+        assert proc.poll() is None
     finally:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def test_preload_native_speech_survives_native_library_load_errors(monkeypatch):
+    if sys.platform != "win32":
+        return
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fail_sounddevice(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "sounddevice":
+            raise OSError("PortAudio library not found")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fail_sounddevice)
+    native.preload_native_speech()
+
+
+def test_permissions_treat_native_library_load_errors_as_unavailable(monkeypatch):
+    import builtins
+
+    sent = []
+    real_import = builtins.__import__
+
+    def fail_native(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in {"sounddevice", "sherpa_onnx"}:
+            raise OSError("DLL load failed")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fail_native)
+    PanelVoice(sent.append).permissions()
+    assert sent == [{"type": "permissions", "microphone": False, "speech": False}]
 
 
 def test_voice_helper_preloads_speech_modules_without_dunder_import():

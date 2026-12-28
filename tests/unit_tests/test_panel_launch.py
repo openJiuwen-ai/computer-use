@@ -82,3 +82,54 @@ sys.exit(int(sys.argv[1]))
     else:
         asyncio.run(run)
     assert agent.toolkit.on_event is original
+
+
+@pytest.mark.usefixtures("isolated_realtime")
+def test_ordinary_launch_keeps_the_panel_when_agent_preload_fails(monkeypatch):
+    """CI and hosts without the live extra still start the mocked panel; preload is optional overlap."""
+    served = []
+
+    def preload():
+        raise ModuleNotFoundError("openjiuwen")
+
+    @asynccontextmanager
+    async def channel(**kwargs):
+        async def incoming():
+            if False:
+                yield
+
+        yield incoming(), Mock()
+
+    async def serve(*args, **kwargs):
+        served.append(True)
+
+    monkeypatch.setattr(live, "_preload_ordinary_agent", preload)
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    monkeypatch.setattr(live, "serve", serve)
+    asyncio.run(live.launch(Namespace(text=None), {}))
+    assert served == [True]
+
+
+@pytest.mark.usefixtures("isolated_realtime")
+def test_ordinary_panel_is_ready_before_the_agent_finishes_starting():
+    """The visible panel can accept input while the ordinary Agent is still loading."""
+    import json
+    from contextlib import asynccontextmanager
+
+    order = []
+
+    @asynccontextmanager
+    async def normal(send):
+        order.append("agent")
+        yield SimpleNamespace(busy=False, submit=lambda text: None)
+
+    def write(data):
+        order.append(json.loads(data)["type"])
+
+    async def commands():
+        assert order[:2] == ["status", "agent"]
+        if False:
+            yield
+
+    asyncio.run(live.serve(commands(), write, normal=normal, settings={"model": "demo", "allow_global_input": False}))
+    assert order[:2] == ["status", "agent"]
