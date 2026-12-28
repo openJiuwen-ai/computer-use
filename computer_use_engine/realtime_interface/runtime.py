@@ -10,9 +10,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import chain
 
-from computer_use import ActionImpact
+from computer_use import ActionImpact, Frame
 
-from .desktop import Desktop, Observation
+from .desktop import Desktop, Observation, Screenshot
 from .protocol import lines, parse
 
 MENU_SETTLE_MS = 330
@@ -69,6 +69,8 @@ class Runtime:
         interval: float | None = 0.18,
         prefer_diff: bool = False,
         allow_image_fallback: bool = False,
+        activate_controls: bool = False,
+        thumbnail_size: tuple[int, int] | None = None,
         action_gap: float = 0.05,
         max_side: int = 1600,
         history: int = 2048,
@@ -84,6 +86,12 @@ class Runtime:
             raise ValueError("Expected a finite nonnegative action gap in seconds")
         if not all(isinstance(n, int) and n > 0 for n in (max_side, history, frame_history)):
             raise ValueError("Expected positive image and history limits")
+        if thumbnail_size is not None and (
+            len(thumbnail_size) != 2 or not all(type(n) is int and n > 0 for n in thumbnail_size)
+        ):
+            raise ValueError("Expected a positive thumbnail width and height")
+        self._thumbnail_size = thumbnail_size
+        self._activate_controls = activate_controls
         # A patch is only meaningful when the caller sees every observation.
         if prefer_diff and interval is not None:
             raise ValueError("SDK diffs require on-demand observation (interval=None)")
@@ -97,6 +105,7 @@ class Runtime:
         self._state = threading.Condition()
         self._batch = threading.Lock()
         self._input = threading.Lock()
+        self._capture = threading.Lock()
         self._closed = False
         self._desktop: Desktop | None = None
         self._thread = None
@@ -118,6 +127,7 @@ class Runtime:
             self._desktop = Desktop(
                 self._mode, self._max_side, app=self._app, title=self._title, prefer_diff=self._prefer_diff,
                 allow_image_fallback=self._allow_image_fallback, on_demand=self._interval is None,
+                thumbnail_size=self._thumbnail_size, activate_controls=self._activate_controls,
             )
             self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
             try:
@@ -190,7 +200,8 @@ class Runtime:
                 began = time.perf_counter_ns()
             seq += 1
             try:
-                frame = self._desktop.sample(self._owner, seq, floor)
+                with self._capture:
+                    frame = self._desktop.sample(self._owner, seq, floor)
                 error = None
             except Exception as exc:  # noqa: BLE001 - publish failures to observers instead of losing the worker
                 frame = None
@@ -225,6 +236,19 @@ class Runtime:
                 self._wait(
                     lambda epoch=epoch: self._closed or epoch != self._epoch, timeout=max(0, remaining)
                 )
+
+    @property
+    def scope(self) -> str:
+        """The requested device scope, fixed for this runtime."""
+        return "window" if self._app else "desktop"
+
+    def latest_image(self) -> Frame | Screenshot:
+        """Read only pixels after the last dispatch. This does not publish a decision frame."""
+        with self._input, self._capture:
+            with self._state:
+                self._active()
+                floor = self._floor
+            return self._desktop.latest_image(floor)
 
     def observe(self, *, after: Observation | Receipt | None = None, timeout: float | None = None) -> Observation:
         """Return a published sample, waiting for one begun after the specified frame or receipt."""
@@ -327,6 +351,16 @@ class Runtime:
                 activation = getattr(error, "activation", None)
                 if activation:
                     feedback["activation"] = activation
+            if feedback.get("method") == "Element.activate":
+                # A preference cannot prove how the original element was activated.
+                invoked = {
+                    effect.mechanism
+                    for attempt in getattr(impact, "attempts", ())
+                    if attempt.actual
+                    for effect in attempt.actual.effects
+                    if effect.stage == "input" and effect.state == "invoked"
+                }
+                feedback["semantic"] = "AXPress" in invoked if invoked else None
             with self._state:
                 finished = time.perf_counter_ns()
                 if dispatch is not None:

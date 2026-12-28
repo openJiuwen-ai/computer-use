@@ -44,6 +44,10 @@ def step(desktop, generate_commands):
 
 指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。使用该窗口同一次 `App.read(view="both")` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。仅此模式可用 `focus_window` 重新聚焦。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
 
+调用 `latest_image()` 可以在两次决策间单独检查界面变化。桌面模式返回主屏原始帧及确认时间，指定窗口模式返回该窗口的截图。采样不读取前台无障碍树，不推进观察历史，也不替换动作绑定。可选参数 `thumbnail_size=(384, 216)` 在压缩 JPEG 前生成固定尺寸的 RGB 缩略图，保存在 `Screenshot.thumbnail_rgb`。
+
+`observation.window_refs` 只包含本次观察公开的窗口编号。`observation.window_bounds` 提供原窗口在屏幕上的 `(x, y, 宽, 高)`，无可靠数据时为 `None`。`observation.resolve_label("文本")` 在本次树中按名称、描述或值精确定位唯一控件，歧义时报告错误。
+
 ## 动作协议
 
 | 指令 | 含义 |
@@ -57,10 +61,14 @@ def step(desktop, generate_commands):
 | `key enter`、`key ctrl+a`、`key cmd+a` | 向当前系统键盘焦点发送单键或组合键，修饰键按当前平台选择 |
 | `type 北京站`、`type "第一行\n第二行"` | 输入普通文本或 JSON 字符串。含换行、制表符、直引号、双空格、双连字符或连续三点时用 SDK 粘贴 |
 | `paste "文本"` | 显式使用 SDK 剪贴板输入 |
+| `replace 42 "新值"` | 用原绑定控件的全文替换能力输入单行文本，保留首尾空格 |
+| `select "原文"` | 支持该能力的 macOS 驱动在当前聚焦编辑器中选中唯一匹配的原文。完整值必须在决策观察中可见且仍未改变。重复、截断或无法确认时不改用按键重试 |
 | `open "应用名"` | 通过 SDK 请求该应用的前台窗口。用后续观察确认实际效果 |
 | `list_apps`、`list_windows` | 可加查询词。`receipt.feedback["result"]` 返回当前目录 |
 | `open window=3` | 使用当前观察中的窗口编号，在读连接上置前 |
 | `open "@window:3"` | 使用本次目录查询返回的窗口引用，在写连接上置前。两套编号独立 |
+
+`Runtime(activate_controls=True)` 允许 macOS 桌面模式按控件类型选择激活方式。按钮、链接和静态文字优先使用全局鼠标，原生驱动确认同窗口遮挡时可选用原控件的 AXPress。下拉菜单等优先使用原生激活。每次只派发一种操作，显式鼠标命令仍走鼠标路径。
 
 指针命令可显式使用 `click_xy`、`double_xy`、`right_click_xy`、`scroll_xy`。坐标保持交付图片的像素尺度。滚动量也可写成 `pages=0.5`。文本需要保留首尾空格或包含双引号时建议用 JSON 字符串。
 

@@ -1292,15 +1292,62 @@ class Element:
     @synchronous
     def click(self, options=None, *, observe=True):
         """Click this element. Set observe=False only when verifying the outcome separately."""
+        return self._click(parameters.click(options), observe)
+
+    @synchronous
+    def activate(self, *, observe=True, pointer_first=False):
+        """Activate the original element once, without requiring a physical pointer event.
+
+        In macOS foreground mode a compatible driver prefers a directly offered AXPress.
+        With pointer_first=True, prefer a mouse click and reserve AXPress for same-window
+        coverage. Older drivers use the pointer. Verify the outcome separately for observe=False.
+        """
+        from computer_use.interaction.global_input import foreground_enabled
+
+        if pointer_first is not True and pointer_first is not False:
+            raise local_failure("pointer_first must be a boolean")
+        options = parameters.click(None)
+        capability = "nativePointerFirstActivationV1" if pointer_first else "nativeForegroundElementActivationV1"
+        if foreground_enabled(self._controller) and capability in self._controller.transport.capabilities:
+            options["preferPress"] = not pointer_first
+        return self._click(options, observe)
+
+    def _click(self, options, observe):
         if observe is not True and observe is not False:
             raise local_failure("observe must be a boolean")
-        request = ActOnElement(self._owner, self._snapshot, "click", parameters.click(options), observe=observe)
+        request = ActOnElement(self._owner, self._snapshot, "click", options, observe=observe)
         return operation(lambda: self._controller.run(request))
 
     @synchronous
     def scroll(self, direction, *, pages=1):
         parameters.scroll(direction, pages)
         return self._act("scroll", dict(direction=direction, pages=pages))
+
+    @synchronous
+    def select_text(self, text, *, expected_value, observe=True):
+        """Select one exact literal in this element's unchanged full value.
+
+        The bound macOS text control must support a numeric AX range. This
+        operation neither sends keys nor inserts text. Its confirmation is
+        separate from the optional post-action observation.
+        """
+        if observe is not True and observe is not False:
+            raise local_failure("observe must be a boolean")
+        if not isinstance(text, str) or not text or not isinstance(expected_value, str):
+            raise local_failure("select_text requires a nonempty literal and the full expected text value")
+        try:
+            expected_value.encode("utf-16-le")
+        except UnicodeEncodeError as error:
+            raise local_failure("select_text requires a Unicode value") from error
+        offset = expected_value.find(text)
+        if offset < 0 or offset != expected_value.rfind(text):
+            raise local_failure("select_text requires one exact occurrence in the expected value")
+        if "nativeTextSelectionV1" not in self._controller.transport.capabilities:
+            raise local_failure("This driver cannot select literal text.", "unsupported_operation", "select_text")
+        request = ActOnElement(
+            self._owner, self._snapshot, "selectText", {"text": text, "expectedValue": expected_value}, observe=observe
+        )
+        return operation(lambda: self._controller.run(request))
 
     @synchronous
     def type_text(self, text, *, replace=False):

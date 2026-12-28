@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.facts.model import QUERY, CollectedFacts, FactProfile
-from computer_use.native.queries import reading_write_result
+from computer_use.native.queries import reading_foreground_tree, reading_write_result
 from computer_use.pipeline import Contract, Pass
 from computer_use.session.operations import current_operation_budget
 
@@ -23,7 +23,8 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
     def reusable(plan: FactProfile, target) -> tree_cache.CacheKey | None:
         """Identify a cache candidate using directory evidence or a window subscription."""
         request = plan.scope.request
-        if not tree_cache.enabled() or reading_write_result.get():
+        # A scroll can change the viewport without a new AX generation.
+        if not tree_cache.enabled() or reading_write_result.get() or reading_foreground_tree.get():
             return None
         if request.children_page is not None or request.relation_page is not None or request.strict_window:
             return None

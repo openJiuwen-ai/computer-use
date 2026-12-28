@@ -104,6 +104,20 @@ def test_a_window_walk_is_replayed_within_the_same_generation():
     assert reused.reply == "capture-1"
 
 
+def test_foreground_viewport_is_resampled_without_an_app_generation_change():
+    from computer_use.native.queries import foreground_tree
+
+    calls = []
+    reader = counting_reader(calls)
+    with foreground_tree():
+        first = run_collect(profile(), reader)
+        after_scroll = run_collect(profile(), reader)
+
+    assert first.reply == "capture-1"
+    assert after_scroll.reply == "capture-2"
+    assert tree_cache.stats()["entries"] == 0
+
+
 def test_another_node_inside_the_same_generation_is_collected_again():
     calls = []
     run_collect(profile("node"), counting_reader(calls))
