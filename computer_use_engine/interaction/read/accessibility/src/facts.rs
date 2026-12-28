@@ -979,7 +979,13 @@ pub(crate) fn normalize_admitted<E>(
     normalize_query(query).map_err(map_error)
 }
 
-pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
+pub(super) fn normalize_query(mut query: query::Query) -> Result<FactSnapshot> {
+    normalize_retaining(&mut query)
+}
+
+// Move the admitted rows into the snapshot. The window cache can keep the
+// remaining provider evidence without copying the graph on every full read.
+pub(super) fn normalize_retaining(query: &mut query::Query) -> Result<FactSnapshot> {
     let rows = array(required(&query.facts, "nodes")?)?;
     let backend = required(&query.facts, "platform")?.as_str()
         .ok_or(FactsError::Invalid("expected platform"))?;
@@ -994,7 +1000,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     let mut paths = HashMap::new();
     for row in rows {
         let token = required(row, "node")?.as_str().ok_or(FactsError::Invalid("expected node identity"))?;
-        let mut builder = Builder::new(token, row, &query, capture)?;
+        let mut builder = Builder::new(token, row, query, capture)?;
         builder.mobile = mobile.as_ref();
         builder.paths = std::mem::take(&mut paths);
         if backend == "macos" {
@@ -1137,7 +1143,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
         set(&mut metadata, "issue_alternatives", Value::Map(issue_alternatives));
     }
     let facts = index::build(&observation, observed)?;
-    Ok(FactSnapshot { observation, facts, metadata, query: query.facts })
+    Ok(FactSnapshot { observation, facts, metadata, query: std::mem::replace(&mut query.facts, Value::Null) })
 }
 
 #[cfg(test)]

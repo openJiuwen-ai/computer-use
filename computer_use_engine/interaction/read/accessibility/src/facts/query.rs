@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 use super::{array, integer, map, required, set, text, truthy, FactsError, Result, Value};
 use crate::wire_value::{WireProperty, WireValues};
 
+mod refresh;
+
+#[derive(Clone)]
 pub(crate) struct Query {
     pub(crate) facts: Value,
     pub(crate) has_semantic_urls: bool,

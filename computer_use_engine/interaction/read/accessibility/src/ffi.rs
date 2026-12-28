@@ -331,10 +331,14 @@ impl NativeReadFrame {
         )).collect())
     }
 
-    #[pyo3(signature = (scope_kind, features, semantic_body=None))]
+    fn capture_window(&mut self, py: Python<'_>, features: Vec<String>) -> PyResult<NativeReadCapture> {
+        self.capture(py, Some("window".to_owned()), features, None, true)
+    }
+
+    #[pyo3(signature = (scope_kind, features, semantic_body=None, retain=false))]
     fn capture(
         &mut self, py: Python<'_>, scope_kind: Option<String>, features: Vec<String>,
-        semantic_body: Option<&Bound<'_, PyBytes>>,
+        semantic_body: Option<&Bound<'_, PyBytes>>, retain: bool,
     ) -> PyResult<NativeReadCapture> {
         self.initialize(py)?;
         let mut query = self.query.take().expect("initialized read query");
@@ -361,8 +365,10 @@ impl NativeReadFrame {
                     }
                 }
             }
-            let capture = ReadCapture::from_query(query, semantic, scope_kind, features).map_err(capture_error)?;
-            Ok(NativeReadCapture { capture, last: Default::default() })
+            let keep = retain && semantic.is_none() && body.is_none() && !query.has_semantic_urls;
+            let capture = ReadCapture::from_query(&mut query, semantic, scope_kind, features).map_err(capture_error)?;
+            let evidence = keep.then(|| Arc::new(query));
+            Ok(NativeReadCapture { capture, evidence, last: Default::default() })
         })
     }
 }
@@ -468,6 +474,7 @@ fn open_read_envelope(
 #[derive(Clone)]
 pub(super) struct NativeReadCapture {
     pub(super) capture: Arc<ReadCapture>,
+    evidence: Option<Arc<Query>>,
     // Keep only one completed presentation. Neither NumberedReadCapture
     // nor delivery history is reachable from the pure Rust result.
     last: Arc<std::sync::Mutex<Option<CompletedView>>>,
@@ -506,6 +513,18 @@ impl CompletedView {
 
 #[pymethods]
 impl NativeReadCapture {
+    fn refresh_leaf(&self, py: Python<'_>, sample: &Self, node: &str, fields: Vec<String>) -> Option<Self> {
+        let before = self.evidence.as_ref()?;
+        let after = sample.evidence.as_ref()?;
+        py.detach(|| {
+            let mut query = before.refresh_leaf(
+                &self.capture.snapshot.query, after, &sample.capture.snapshot.query, node, &fields,
+            )?;
+            let capture = self.capture.refresh(&mut query).ok()?;
+            Some(Self { capture, evidence: Some(Arc::new(query)), last: Default::default() })
+        })
+    }
+
     #[getter]
     fn session(&self) -> &str { self.capture.part().session }
 
