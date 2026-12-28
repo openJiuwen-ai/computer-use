@@ -125,7 +125,7 @@ def exercise(stack, directory):
         assert other_log.read_text(encoding="utf-8").splitlines() == ["seed|False"]
         if step == 6:
             assert second.stem in tree and "Tree: full" in tree
-            handle = re.search(r"(?m)^Window (W\d+):", tree)[1]
+            handle = re.match(r"Window (W\d+)[:,]", tree)[1]
             return reply(f"open {handle}")
         if step == 7:
             return reply(f'open "{first.stem}"')
