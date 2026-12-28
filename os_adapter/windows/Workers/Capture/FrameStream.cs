@@ -118,7 +118,12 @@ namespace ComputerUse.Windows
                         string line;
                         long mark;
                         while ((line = Console.In.ReadLine()) != null && long.TryParse(line, out mark))
-                            Interlocked.Exchange(ref requested, mark);
+                        {
+                            // Only this thread posts checkpoints. A retry from a slower
+                            // reader must not replace a newer request awaiting capture.
+                            if (mark > Interlocked.Read(ref requested))
+                                Interlocked.Exchange(ref requested, mark);
+                        }
                     }
                     catch (System.IO.IOException) { } // Parent pipe closed.
                     finally { Interlocked.Exchange(ref stopped, 1); }
@@ -131,7 +136,7 @@ namespace ComputerUse.Windows
                 var pixels = new byte[stride * height];
                 ulong seq = 0;
                 long last = 0;
-                var interval = Stopwatch.Frequency / fps;
+                var interval = Stopwatch.Frequency / Math.Max(1, fps);
                 using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), format, 2, size))
                 using (var session = pool.CreateCaptureSession(item))
                 {
@@ -172,7 +177,7 @@ namespace ComputerUse.Windows
                         using (var probe = needProbe
                             ? Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), format, 1, size) : null)
                         using (var pulse = probe == null ? null : probe.CreateCaptureSession(item))
-                        using (var frame = pulse == null ? current : Sample(probe, pulse))
+                        using (var frame = pulse == null ? current : Sample(probe, pulse, mark))
                         {
                             if (frame == null)
                             {
@@ -282,14 +287,19 @@ namespace ComputerUse.Windows
             return pending;
         }
 
-        static Direct3D11CaptureFrame Sample(Direct3D11CaptureFramePool pool, GraphicsCaptureSession session)
+        static Direct3D11CaptureFrame Sample(
+            Direct3D11CaptureFramePool pool, GraphicsCaptureSession session, long checkpoint)
         {
             StartFrames(session);
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < 120)
             {
                 var frame = pool.TryGetNextFrame();
-                if (frame != null) return frame;
+                if (frame != null)
+                {
+                    if (frame.SystemRelativeTime.Ticks * 100 >= checkpoint) return frame;
+                    frame.Dispose();
+                }
                 Thread.Sleep(2);
             }
             return null;

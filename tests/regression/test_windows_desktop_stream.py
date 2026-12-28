@@ -2,18 +2,34 @@
 
 """Read-only WGC check against the built Windows driver and the SDK's real clock."""
 
+import json
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
 from computer_use import Computer
+from computer_use.frames.ring import new_ring_name
 
 BUILD = Path(__file__).resolve().parents[2] / "os_adapter/windows/.build"
 
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop capture"),
+    pytest.mark.skipif(not (BUILD / "computer-use-capture.exe").is_file(), reason="build the Windows driver first"),
+]
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop capture")
-@pytest.mark.skipif(not (BUILD / "computer-use-capture.exe").is_file(), reason="build the Windows driver first")
+
+def test_capture_worker_handles_zero_fps_on_its_private_pipe():
+    # Public watches reject invalid rates. The worker historically clamps a
+    # zero rate to 1 FPS and exits cleanly when its parent closes the pipe.
+    params = {"name": new_ring_name(), "kind": "desktop", "fps": 0, "slots": 3}
+    subprocess.run(
+        [BUILD / "computer-use-capture.exe", "--frame-stream"],
+        input=json.dumps(params) + "\n", text=True, capture_output=True, timeout=5, check=True,
+    )
+
+
 def test_wgc_checkpoint_can_request_a_sample_between_scheduled_frames():
     # At 1 FPS the next regular sample will miss the deadline. Even on a
     # static display an explicit request should get new compositor evidence.

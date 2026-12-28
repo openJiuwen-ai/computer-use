@@ -137,6 +137,8 @@ class FrameStream:
         started = time.monotonic()
         deadline = started + max(0.0, timeout)
         confirm = self._confirm if confirmed_after is not None else None
+        confirm_at = started + 0.025
+        retry = False
         while True:
             with self._lock:
                 self._check()
@@ -161,11 +163,15 @@ class FrameStream:
                     return self._frame(slot, started_ns)
             now = time.monotonic()
             remaining = deadline - now
-            if confirm is not None and now - started >= 0.025 and remaining > 0.04:
-                # Static windows may stop emitting idle samples. Request one
-                # observation, but only an actual ring confirmation satisfies it.
-                confirm(confirmed_after, deadline)
-                confirm = None
+            if confirm is not None and now >= confirm_at and remaining > 0.04:
+                # Always check the ring first. An idle producer can request
+                # one retry within this wait, using the original checkpoint.
+                delay = confirm(confirmed_after, deadline)
+                if retry or delay is None:
+                    confirm = None
+                else:
+                    confirm_at = time.monotonic() + delay
+                    retry = True
                 continue
             if remaining <= 0:
                 return None

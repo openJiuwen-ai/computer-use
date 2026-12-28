@@ -249,7 +249,8 @@ class _Subscription:
 
         return executor_for_controller(self.controller).run(resize)
 
-    def confirm(self, checkpoint, deadline):
+    def confirm(self, checkpoint, deadline) -> float | None:
+        """Request a sample and return the delay before an optional second attempt."""
         from computer_use.client.computer import executor_for_controller
 
         async def refresh():
@@ -264,8 +265,15 @@ class _Subscription:
         try:
             executor_for_controller(self.controller).run(refresh)
         except ComputerUseError as error:
-            if error.code not in ("unsupported_operation", "observation_unavailable", "timeout"):
+            if error.code == "unsupported_operation":
+                return None
+            if error.code not in ("observation_unavailable", "timeout"):
                 raise
+        # The Windows V1 desktop worker acknowledges the command before its
+        # 120 ms WGC sample completes. Other producers retain a single request.
+        if self.timed and not self.shared:
+            return 0.120
+        return None
 
     async def release(self, token):
         params = {"action": "stop"}
