@@ -184,9 +184,16 @@ def test_desktop_window_root_checks_subscription_in_one_input_epoch(port, root_l
     with tree_cache.desktop_observation(epoch) as initial:
         first = collect(port, visible)
         assert not initial.verified
+        assert initial.sampled_at is not None
+        assert tree_cache.desktop_candidate(epoch)
+        assert not tree_cache.desktop_candidate(object())
+    with tree_cache.desktop_observation(epoch) as live:
+        tree_cache.record_batch(None, first)
+        assert live.sampled_at is not None and not live.verified
     with tree_cache.desktop_observation(epoch) as sample:
         assert collect(port, visible).reply is first.reply
         assert sample.verified
+        assert sample.sampled_at is None
         port.wait_for_change.assert_awaited_once_with("lease", ROOT, "subscription:1", 0, 100)
         # An element detail or a non-foreground read is not a window sample.
         detail = replace(scope, request=replace(request, scope_kind=None))
@@ -198,10 +205,14 @@ def test_desktop_window_root_checks_subscription_in_one_input_epoch(port, root_l
         changed = collect(port, visible)
         assert changed.reply is not first.reply
         assert not invalidated.verified
+        assert invalidated.sampled_at is not None
+        collect(port, visible)
+        assert invalidated.sampled_at is None
         port.wait_for_change.return_value = {"reason": "timeout", "events": []}
     with tree_cache.desktop_observation(object()):
         assert collect(port, visible).reply is not changed.reply
         assert tree_cache.stats()["entries"] == 1
+        assert not tree_cache.desktop_candidate(epoch)
     if root_lease:
         assert collect(port, visible).reply is not collect(port, visible).reply
 

@@ -105,6 +105,32 @@ namespace ComputerUse.Windows
             }
         }
 
+        static void UnchangedRows()
+        {
+            var frames = new NativeObservationFrames();
+            var row = Wire.Obj("id", "root", "payload", new string('x', 180000) + "变🟢");
+            string previous = null;
+            for (int i = 1; i <= 3; i++)
+            {
+                var graph = Wire.Obj("session", "s", "roots", new[] { "root" },
+                    "nodes", new object[] { i == 1 ? (object)row : 0 }, "timestamp", i);
+                var publication = frames.Accept(graph, i, i, i - 1);
+                var envelope = Wire.Obj("id", i, "result", graph);
+                var expected = Wire.Json(envelope);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var actual = publication.Reply(envelope);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                if (i > 1)
+                {
+                    if (allocated >= expected.Length * 2)
+                        throw new Exception("An unchanged frame rebuilt a complete UTF-16 observation.");
+                    actual = Restore(actual, previous, i - 1);
+                }
+                if (actual != expected) throw new Exception("A reused byte span changed the public frame.");
+                previous = actual;
+            }
+        }
+
         static void MaterializedRows()
         {
             var frames = new NativeObservationFrames();
@@ -139,6 +165,7 @@ namespace ComputerUse.Windows
             if (!values.SequenceEqual(new object[] { 1, 1.5, true, false, null, "ok" }))
                 throw new Exception("Portable frame decoding must preserve JSON scalar types.");
             WholeWindow();
+            UnchangedRows();
             MaterializedRows();
             Query(0);
             Query(9007199254740991L);

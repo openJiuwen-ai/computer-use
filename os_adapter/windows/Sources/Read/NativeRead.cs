@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 
 namespace ComputerUse.Windows
@@ -496,11 +497,13 @@ namespace ComputerUse.Windows
                              new NativeObservationValue(value.GetType().FullName, Convert.ToInt64(value),
                                                         NativeObservationGraph.Pair("enum_name", value.ToString())));
             else if (value is System.Windows.Rect)
-                RecordNative(node.Id, name, Geometry(NativeReadText.Bounds((System.Windows.Rect)value), "UIA.Rect"));
+            {
+                var bounds = NativeReadText.Bounds((System.Windows.Rect)value);
+                RecordNative(node.Id, name, Geometry(bounds, "UIA.Rect"));
+                return bounds;
+            }
             if (controlType != null)
                 return controlType.ProgrammaticName;
-            if (value is System.Windows.Rect)
-                return NativeReadText.Bounds((System.Windows.Rect)value);
             if (value is double)
                 return NativeReadValues.Number((double)value);
             if (value is Enum)
@@ -704,7 +707,8 @@ namespace ComputerUse.Windows
             }
         }
 
-        Dictionary<string, object> Edge(NativeNodeRecord node, string property, int limit, string cursor = null)
+        Dictionary<string, object> Edge(NativeNodeRecord node, string property, int limit, string cursor = null,
+                                        Task<UiaElement> initial = null)
         {
             TraceMember("relation", node.Id, property);
             double membershipStart = Wire.Now;
@@ -759,7 +763,7 @@ namespace ComputerUse.Windows
                 }
                 else if (property == "RawViewChildren")
                 {
-                    var children = cache.Children(node.Element, node.HadChildren);
+                    var children = cache.Children(node.Element, node.HadChildren, initial);
                     var collected = NativeReadChildCollection.Collect(
                         children.Items, children.FiniteSnapshot,
                         child =>
@@ -978,7 +982,8 @@ namespace ComputerUse.Windows
             // with a cursor; total counts retained members, not logical items.
             if (state == "complete" || targets.Count > 0)
                 return PageEdge(node, property, targets.ToArray(), page == null ? 0 : page.Offset, limit,
-                                state == "complete", detail, Stamp(membershipStart), nativeStatus: nativeStatus,
+                                state == "complete", detail, targets.Count > limit ? Stamp(membershipStart) : null,
+                                nativeStatus: nativeStatus,
                                 memberIssues: memberFailures.ToArray());
             var result = Wire.Obj("source", node.Id, "property", property, "targets", targets.Take(limit).ToArray(),
                                   "certainty", targets.Count == 0 ? "unknown" : "confirmed", "state", state, "detail",
@@ -995,7 +1000,7 @@ namespace ComputerUse.Windows
                                             Dictionary<string, object> nativeStatus = null,
                                             object[] memberIssues = null)
         {
-            var shown = targets.Skip(offset).Take(limit).ToArray();
+            var shown = offset == 0 && targets.Length <= limit ? targets : targets.Skip(offset).Take(limit).ToArray();
             bool weakShown = false;
             foreach (string id in shown)
             {
@@ -1339,7 +1344,8 @@ namespace ComputerUse.Windows
             Func<object, string> encode = Wire.Json;
             if (foreground)
                 encode = new NativeObservationGraph.RowEncoder().Encode;
-            Action<NodeRead, string[]> readEdges = (row, names) =>
+            bool probeLeaves = foreground && ordinaryRelations.FirstOrDefault() == "RawViewChildren";
+            Action<NodeRead, string[], Task<UiaElement>> readEdges = (row, names, initial) =>
             {
                 foreach (string property in names)
                 {
@@ -1365,10 +1371,11 @@ namespace ComputerUse.Windows
                                  page == null && property == "RawViewChildren"
                                      ? traversal.ChildPageLimit(nodes.Count, edgeBudget)
                                      : Math.Min(page == null ? 128 : (int)Wire.Num(page, "limit", 1, 1999, true), edgeBudget),
-                                 page == null ? null : page["cursor"] as string);
+                                 page == null ? null : page["cursor"] as string, initial);
+                        initial = null;
                     }
 
-                    var children = Wire.Array(edge["targets"]).Cast<string>().ToArray();
+                    var children = edge["targets"] as string[] ?? Wire.Array(edge["targets"]).Cast<string>().ToArray();
                     edgeBudget -= children.Length;
                     edges.Add(edge);
                     wireBytes += Encoding.UTF8.GetByteCount(encode(edge));
@@ -1413,7 +1420,7 @@ namespace ComputerUse.Windows
                             row.TextTimedOut = names.Any(f => row.Statuses.ContainsKey(f) &&
                                                               Equals(Wire.Object(row.Statuses[f])["state"], "timeout"));
                             if (relations && !row.TextTimedOut)
-                                readEdges(row, textRelations);
+                                readEdges(row, textRelations, null);
                         }
 
                     if (row.TextTimedOut)
@@ -1520,13 +1527,25 @@ namespace ComputerUse.Windows
                 var values = new Dictionary<string, object>();
                 var statuses = new Dictionary<string, object>();
                 var rowRead = new NodeRead { Node = node, Depth = item.Item2, Values = values, Statuses = statuses };
-                ReadFields(rowRead, ordinaryFields, textBudget);
+                var initial = probeLeaves && node != root && !node.HadChildren && edgeBudget > 0
+                                  ? cache.ProbeLeaf(node.Element, rootProbe) : null;
                 bool hasTextRange;
-                var actions = Actions(node.Element, out hasTextRange);
-                rowRead.Result = Wire.Obj("node", node.Id, "requestedFields", fields, "values", values, "fieldStatus",
-                                          statuses, "actions", actions);
-                nodes.Add(rowRead.Result);
-                readEdges(rowRead, ordinaryRelations);
+                try
+                {
+                    ReadFields(rowRead, ordinaryFields, textBudget);
+                    var actions = Actions(node.Element, out hasTextRange);
+                    rowRead.Result = Wire.Obj("node", node.Id, "requestedFields", fields, "values", values, "fieldStatus",
+                                              statuses, "actions", actions);
+                    nodes.Add(rowRead.Result);
+                    readEdges(rowRead, ordinaryRelations, initial);
+                }
+                finally
+                {
+                    // Do not leave work on this apartment after cancellation or
+                    // a field failure. The child route owns provider errors.
+                    if (initial != null && !initial.IsCompleted)
+                        Task.WaitAny(initial);
+                }
                 if (foreground && textRelations.Length == 0 &&
                     !NativeReadPrefetch.ForegroundText(values, hasTextRange, node.HadChildren))
                     rowRead.Result["requestedFields"] = ordinaryFields;

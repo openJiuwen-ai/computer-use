@@ -40,6 +40,21 @@ namespace ComputerUse.Windows
             thread.Start();
         }
 
+        // Reuse the worker's MTA. Only the COM call runs here, never the
+        // request's cache, store, traversal or error handling.
+        internal Task<UiaElement> FirstChild(UiaElement element)
+        {
+            if (blocked)
+                return null;
+            var completion = new TaskCompletionSource<UiaElement>();
+            work.Add(() =>
+            {
+                try { completion.SetResult(UiaClient.FirstChild(element)); }
+                catch (Exception error) { completion.SetException(error); }
+            });
+            return completion.Task;
+        }
+
         internal sealed class Root
         {
             internal UiaElement Element;

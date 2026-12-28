@@ -511,10 +511,9 @@ namespace ComputerUse.Windows
             }
         }
 
-        // One slot per field in this collection. Compare the current raw
-        // facts before constructing a typed property and its read metadata.
-        // Objects, annotations, ranges, arrays and provider values still go
-        // through their own encoders and resource admission every time.
+        // Two recent samples cover alternating controls in the same collection.
+        // Only equal raw facts, including ordered field data, annotations and
+        // status, share a record. Native references still require admission.
         sealed class Projection
         {
             sealed class Slot
@@ -522,14 +521,34 @@ namespace ComputerUse.Windows
                 internal bool Present;
                 internal object Payload, Status;
                 internal Dictionary<string, object> Record;
+                internal Slot Alternate;
             }
 
+            Slot actionsSlot;
             readonly Dictionary<string, Slot> fields = new Dictionary<string, Slot>();
             readonly Dictionary<string, Slot> relations = new Dictionary<string, Slot>();
 
             static bool Same(object a, object b, bool edge = false)
             {
                 if (a == null || a is string || a is int || a is bool) return Equals(a, b);
+                var typed = a as NativeObservationValue;
+                if (typed != null)
+                {
+                    if (!(typed.Data is int || typed.Data is string || typed.Data is bool)) return false;
+                    var prior = b as NativeObservationValue;
+                    return prior != null && typed.Type == prior.Type && typed.Api == prior.Api &&
+                        Same(typed.Data, prior.Data) && Same(typed.Metadata, prior.Metadata);
+                }
+                if (a is object[] || a.GetType() == typeof(List<object>))
+                {
+                    if (b == null || a.GetType() != b.GetType()) return false;
+                    var left = (IList<object>)a;
+                    var previous = (IList<object>)b;
+                    if (left.Count != previous.Count) return false;
+                    for (int i = 0; i < left.Count; i++)
+                        if (!Same(left[i], previous[i])) return false;
+                    return true;
+                }
                 var x = a as Dictionary<string, object>;
                 var y = b as Dictionary<string, object>;
                 if (x == null || y == null || x.Count != y.Count) return false;
@@ -548,12 +567,34 @@ namespace ComputerUse.Windows
                                   Func<object, NativeObservationReference> opaque)
             {
                 Slot slot;
-                if (fields.TryGetValue(name, out slot) && present == slot.Present &&
-                    Same(payload, slot.Payload) && Same(status, slot.Status))
-                    return slot.Record;
+                fields.TryGetValue(name, out slot);
+                for (var candidate = slot; candidate != null; candidate = candidate.Alternate)
+                    if (present == candidate.Present && Same(payload, candidate.Payload) && Same(status, candidate.Status))
+                        return candidate.Record;
+                if (slot != null) slot.Alternate = null;
                 var record = Property(name, payload, present, status, opaque: opaque);
-                fields[name] = new Slot { Present = present, Payload = payload, Status = status, Record = record };
+                fields[name] = new Slot {
+                    Present = present, Payload = payload, Status = status, Record = record, Alternate = slot
+                };
                 return record;
+            }
+
+            internal object Actions(Dictionary<string, object> actions, Func<object, NativeObservationReference> opaque)
+            {
+                for (var slot = actionsSlot; slot != null; slot = slot.Alternate)
+                    if (Same(actions, slot.Payload)) return slot.Record;
+                var catalogue = Property("actions", actions["items"], true, null, "toolkit", opaque);
+                catalogue["read"] = Read(
+                    "IUIAutomation.GetSupportedPatterns", Equals(actions["state"], "complete"),
+                    actions.Where(p => p.Key != "items" && p.Key != "nativeStatus").Select(p => Pair(p.Key, p.Value)),
+                    Equals(actions["state"], "complete")
+                        ? null
+                        : new[] { Issue(Convert.ToString(actions["state"]),
+                                        actions.ContainsKey("detail") ? actions["detail"] as string : null, actions,
+                                        opaque: opaque) });
+                if (actionsSlot != null) actionsSlot.Alternate = null;
+                actionsSlot = new Slot { Payload = actions, Record = catalogue, Alternate = actionsSlot };
+                return catalogue;
             }
 
             internal object Edge(Dictionary<string, object> edge, Func<object, NativeObservationReference> opaque)
@@ -770,7 +811,7 @@ namespace ComputerUse.Windows
             readonly Dictionary<string, object> graph;
             readonly string[] nodes;
             readonly bool shallow;
-            readonly Func<string, int, string> compact;
+            readonly Func<string, string, string> compact;
 
             internal Publication(Dictionary<string, object> graph, string[] nodes, bool shallow)
             {
@@ -782,7 +823,7 @@ namespace ComputerUse.Windows
             internal Dictionary<string, object> Graph { get { return graph; } }
             internal string[] Fragments { get { return shallow ? nodes : null; } }
 
-            internal Publication(Dictionary<string, object> graph, string[] nodes, Func<string, int, string> compact)
+            internal Publication(Dictionary<string, object> graph, string[] nodes, Func<string, string, string> compact)
                 : this(graph, nodes, true)
             {
                 this.compact = compact;
@@ -805,9 +846,13 @@ namespace ComputerUse.Windows
                 int length = shell.Length - 2 + nodes.Sum(node => node.Length) + Math.Max(0, nodes.Length - 1);
                 if (length > Wire.MaxJsonLength)
                     return Wire.Json(response);
+                if (compact != null && length <= WireBudget)
+                {
+                    var delta = compact(shell.Substring(0, start) + "\"nodes\":[", "]" + shell.Substring(end));
+                    if (delta != null) return delta;
+                }
                 var line = new StringBuilder(length);
                 line.Append(shell, 0, start).Append("\"nodes\":[");
-                int first = line.Length;
                 for (int i = 0; i < nodes.Length; i++)
                 {
                     if (i != 0)
@@ -815,7 +860,7 @@ namespace ComputerUse.Windows
                     line.Append(nodes[i]);
                 }
                 line.Append(']').Append(shell, end, shell.Length - end);
-                return compact == null ? line.ToString() : compact(line.ToString(), first);
+                return line.ToString();
             }
         }
 
@@ -1067,17 +1112,7 @@ namespace ComputerUse.Windows
                     properties.Add(projection.Field(field, payload, has, status, opaque));
                 }
 
-                var actions = Wire.Object(row["actions"]);
-                var catalogue = Property("actions", actions["items"], true, null, "toolkit", opaque);
-                catalogue["read"] = Read(
-                    "IUIAutomation.GetSupportedPatterns", Equals(actions["state"], "complete"),
-                    actions.Where(p => p.Key != "items" && p.Key != "nativeStatus").Select(p => Pair(p.Key, p.Value)),
-                    Equals(actions["state"], "complete")
-                        ? null
-                        : new[] { Issue(Convert.ToString(actions["state"]),
-                                        actions.ContainsKey("detail") ? actions["detail"] as string : null, actions,
-                                        opaque: opaque) });
-                properties.Add(catalogue);
+                properties.Add(projection.Actions(Wire.Object(row["actions"]), opaque));
                 declarations[id]["properties"] = properties;
                 declarations[id]["read"] =
                     Read("IUIAutomation.RawView", statuses.Count == 0,

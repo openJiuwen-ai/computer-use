@@ -16,11 +16,17 @@ namespace ComputerUse.Windows
             }
             catch (InvalidOperationException error)
             {
-                check();
-                if (failed != null)
-                    failed(error);
-                return current();
+                return Recover(error, current, failed, check);
             }
+        }
+
+        internal static object Recover(InvalidOperationException error, Func<object> current,
+                                       Action<Exception> failed, Action check)
+        {
+            check();
+            if (failed != null)
+                failed(error);
+            return current();
         }
     }
 }

@@ -11,6 +11,7 @@ Without either source, a read always collects new facts.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -97,21 +98,25 @@ def forced_generation() -> bool:
 
 @dataclass
 class DesktopObservation:
-    """Only one verified, unchanged window can use a concurrently captured frame."""
+    """Evidence for pairing one window's UIA facts with a desktop frame."""
 
     epoch: object
     verified: bool = False
     collected: bool = False
+    sampled_at: float | None = None
+    on_sample: Callable[[DesktopObservation], None] | None = None
 
 
 @contextmanager
-def desktop_observation(epoch):
+def desktop_observation(epoch, on_sample=None):
     """Keep on-demand desktop facts local to one uninterrupted input epoch."""
-    observation = DesktopObservation(epoch) if epoch is not None else None
+    observation = DesktopObservation(epoch, on_sample=on_sample) if epoch is not None else None
     token = _DESKTOP.set(observation)
     try:
         yield observation
     finally:
+        if observation is not None:
+            observation.on_sample = None
         _DESKTOP.reset(token)
 
 
@@ -237,6 +242,18 @@ def _candidate(key):
         for entry in [name for name, (expiry, _) in _entries.items() if expiry <= now or _obsolete(name)]:
             _entries.pop(entry, None)
         return _entries.get(key)
+
+
+def desktop_candidate(epoch) -> bool:
+    """Hint for speculative encoding only. A real lookup must still verify the entry."""
+    if epoch is None or not enabled():
+        return False
+    with _lock:
+        for key, (expiry, _) in _entries.items():
+            current = isinstance(key, CacheKey) and key.desktop is epoch and not _obsolete(key)
+            if current and probe_timeout(expiry, _WALK_RESERVE_MS + _MAX_PROBE_MS):
+                return True
+    return False
 
 
 def _hit(retained, plan):
@@ -404,8 +421,19 @@ def track_window():
 def record_batch(key, facts, *, reused=False):
     observation = _DESKTOP.get()
     if observation is not None:
-        observation.verified = reused and not observation.collected and key.desktop is observation.epoch
+        current = isinstance(key, CacheKey) and key.desktop is observation.epoch
+        observation.verified = reused and current and not observation.collected
+        # Even with retention disabled a live whole-window reply is a
+        # sampling boundary. It cannot authorize a later cache hit.
+        if key is None and not reused:
+            current = facts.profile.scope.request.scope_kind == "window" and facts.profile.options.get("visible_only")
+        # The full provider reply is now available. Numbering and rendering
+        # run later and do not sample the UI again. Another batch invalidates
+        # this boundary, as does a retained reply from an earlier read.
+        observation.sampled_at = time.time() if current and not reused and not observation.collected else None
         observation.collected = True
+        if observation.sampled_at is not None and observation.on_sample is not None:
+            observation.on_sample(observation)
     batches = _tracked.get()
     if batches is not None and len(batches) < 2:
         batches.append((key, facts.reply))

@@ -43,6 +43,7 @@ namespace ComputerUse.Windows
             GraphFragments();
             RowEncoding();
             CurrentProjections();
+            AlternatingProjections();
             ParentBoundary();
             PrefetchRetry();
             OwnershipPath();
@@ -242,6 +243,46 @@ namespace ComputerUse.Windows
             foreach (int i in new[] { 0, 2, 3, 4, 5, 7 })
                 if (Wire.Json(data["b"][i]) == Wire.Json(data["c"][i]))
                     throw new Exception("A changed value, annotation, issue or relation reused old evidence: " + i);
+        }
+
+        static void AlternatingProjections()
+        {
+            var rows = new List<object>();
+            var expected = new List<object>();
+            var names = new[] { "role", "link" };
+            for (int i = 0; i < 6; i++)
+            {
+                string name = i == 1 ? "b" : "a";
+                var role = new NativeObservationValue("UIA.ControlType", i == 1 ? 50020 : 50000,
+                    NativeObservationGraph.Pair("enum_name", i == 3 ? "other" : name));
+                if (i == 4) role.Api = "other";
+                var target = new NativeObservationReference("target" + i);
+                var action = Wire.Obj("name", name, "description", i == 5 ? "changed" : name);
+                var actions = Wire.Obj("state", "complete", "items", new List<object> { action }, "total", 1);
+                rows.Add(Wire.Obj("node", "n" + i, "requestedFields", names, "fieldStatus", Wire.Obj(),
+                    "values", Wire.Obj("role", role, "link", target), "actions", actions));
+                expected.Add(NativeObservationGraph.Property("role", role, true));
+            }
+            var result = NativeObservationGraph.Encode("session", "window",
+                Wire.Obj("id", "read", "startedAt", 1, "completedAt", 2), new[] { "n0" },
+                rows, new object[0], new string[0], new string[0], new string[0]);
+            var observed = new Dictionary<string, object[]>();
+            foreach (var row in Wire.Array(result.Graph["nodes"]))
+            {
+                var node = Wire.Object(row);
+                if (node["properties"] != null) observed[(string)node["id"]] = Wire.Array(node["properties"]);
+            }
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var props = observed["n" + i];
+                if (Wire.Json(props[0]) != Wire.Json(expected[i]) || !Wire.Json(props[1]).Contains("target" + i))
+                    throw new Exception("Typed projection changed an annotation or a resource reference.");
+                if (Wire.Json(props[2]).Contains("changed") != (i == 5))
+                    throw new Exception("An action must preserve its current description.");
+            }
+            if (!ReferenceEquals(observed["n0"][0], observed["n2"][0]) ||
+                !ReferenceEquals(observed["n0"][2], observed["n2"][2]))
+                throw new Exception("Repeated roles and actions in alternating controls rebuilt their evidence.");
         }
 
         static void RepeatEvidence()

@@ -65,12 +65,17 @@ def check_image(parts, state, color):
         assert matched > 100, "Missing current form indicator in the delivered screenshot"
 
 
-def exercise(stack, directory):
+def compile_fixture(exe):
+    """Build a uniquely named disposable application for a desktop test."""
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     source = Path(__file__).parent / "fixtures/AsyncDesktop.cs"
+    subprocess.run([compiler, "/nologo", "/target:winexe", f"/out:{exe}", source], check=True)
+
+
+def exercise(stack, directory):
     prefix = "Probe" + uuid4().hex[:8]
     first, second = (directory / f"{prefix}{suffix}.exe" for suffix in ("One", "Two"))
-    subprocess.run([compiler, "/nologo", "/target:winexe", f"/out:{first}", source], check=True)
+    compile_fixture(first)
     shutil.copyfile(first, second)
     other, other_log = start(stack, second, "minimize")
     editor, log = start(stack, first, "activate")

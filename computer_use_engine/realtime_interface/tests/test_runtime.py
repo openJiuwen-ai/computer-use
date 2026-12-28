@@ -413,15 +413,93 @@ def captured(text, role="button", native=12, *, screenshot=None, member=True):
 
 
 class HybridTests(unittest.TestCase):
+    def test_windows_rebuilt_tree_encodes_once_without_a_cache_candidate(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            reader.app.return_value.read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            latest = camera.watch.return_value.latest
+            latest.reset_mock()
+            rt.observe(after=first, timeout=2)
+            self.assertEqual(latest.call_count, 1)
+
+    def test_windows_post_input_recheck_keeps_latest_bindings_for_identical_text(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            newest = captured("A", native=25)
+            read = reader.app.return_value.read
+            updated = threading.Event()
+
+            def sample(**_kwargs):
+                if read.call_count == 3:
+                    updated.set()
+                    return newest
+                return captured("A")
+
+            read.side_effect = sample
+            first = rt.observe(timeout=2)
+            receipt = rt.execute("key enter", frame=first)
+            camera.watch.return_value.latest.side_effect = lambda **_: pixels(3 if updated.is_set() else 2)
+            second = rt.observe(after=receipt, timeout=2)
+            self.assertEqual(read.call_count, 3)
+            self.assertIs(second._capture, newest)  # pylint: disable=protected-access
+            self.assertEqual(second.image.frame.frame_id, "3")
+
+    def test_windows_encodes_during_render_only_after_live_uia_reply(self):
+        from computer_use.interaction.read.acquisition.facts import tree_cache
+
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            live = threading.Event()
+            encoded = threading.Event()
+            reader.app.return_value.read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            camera.watch.return_value.latest.reset_mock()
+
+            def read(**_kwargs):
+                live.set()
+                scope = SimpleNamespace(request=SimpleNamespace(scope_kind="window"))
+                profile = SimpleNamespace(scope=scope, options={"visible_only": True})
+                tree_cache.record_batch(None, SimpleNamespace(profile=profile, reply=None))
+                self.assertTrue(encoded.wait(1))
+                return captured("A")
+
+            def frame(**_kwargs):
+                self.assertTrue(live.is_set())
+                image = pixels(7)
+                encoded.set()
+                return image
+
+            reader.app.return_value.read.side_effect = read
+            camera.watch.return_value.latest.side_effect = frame
+            second = rt.observe(after=first, timeout=2)
+            self.assertEqual(second.image.frame.frame_id, "7")
+            self.assertEqual(camera.watch.return_value.latest.call_count, 1)
+
+            def another_batch(**kwargs):
+                result = read(**kwargs)
+                tree_cache.record_batch(None, SimpleNamespace(profile=SimpleNamespace(
+                    scope=SimpleNamespace(request=SimpleNamespace(scope_kind="element"))
+                )))
+                return result
+
+            # A later acquisition makes that early frame insufficient,
+            # even if both renderings have the same text.
+            encoded.clear()
+            reader.app.return_value.read.side_effect = another_batch
+            latest = camera.watch.return_value.latest
+            latest.side_effect = lambda **kw: pixels(8) if encoded.is_set() else frame(**kw)
+            self.assertEqual(rt.observe(after=second, timeout=2).image.frame.frame_id, "8")
+
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
     def test_windows_discards_speculative_image_after_same_text_full_walk(self):
         with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
             # A provider can move controls without changing the printable text.
             reader.app.return_value.read.return_value = captured("A")
             first = rt.observe(timeout=2)
-            camera.watch.return_value.latest.side_effect = [pixels(10), pixels(11)]
+            older = [pixels(10)]
+            camera.watch.return_value.latest.side_effect = lambda **_: older.pop() if older else pixels(11)
             second = rt.observe(after=first, timeout=2)
             self.assertEqual(second.image.frame.frame_id, "11")
 
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
     def test_windows_reconfirms_same_text_after_a_foreground_change(self):
         from computer_use.interaction.read.acquisition.facts import tree_cache
 
@@ -449,6 +527,7 @@ class HybridTests(unittest.TestCase):
                     self.assertEqual(second.image.frame.frame_id, "11")
                     self.assertIsNot(epochs[-1], epochs[-2])
 
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
     def test_windows_overlaps_an_idle_pair_and_reconfirms_a_changed_tree(self):
         with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
             read = reader.app.return_value.read
