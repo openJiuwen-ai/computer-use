@@ -24,6 +24,25 @@ import ApplicationServices
         return .init(element: element, id: BackgroundEvents.nativeWindowID(element))
     }
 
+    static func presented(_ window: CGWindowID, in rows: [[String: Any]]) -> Bool {
+        guard WindowServerInfo.onScreenWindows(query: { _, _ in rows })?.contains(window) == true else {
+            return false
+        }
+        return !coveredByAnotherApplication(window, in: rows)
+    }
+
+    /// Focus and an on-screen WindowServer entry can both survive behind
+    /// another process. Only ordinary overlapping windows above the target
+    /// contradict presentation. Do not promote a document over its own panel.
+    static func coveredByAnotherApplication(_ window: CGWindowID, in rows: [[String: Any]]) -> Bool {
+        let order = NativeWindowOrder.regularWindows(in: rows.filter {
+            ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
+        })
+        guard let index = order.firstIndex(where: { $0.id == window }) else { return false }
+        let target = order[index]
+        return order[..<index].contains { $0.pid != target.pid && $0.frame.intersects(target.frame) }
+    }
+
     func restore(_ application: NSRunningApplication, check: () throws -> Void,
                  onPreparation: (String) -> Void) throws -> Bool {
         if matches(Self.focused(application.processIdentifier)) { return false }
@@ -77,7 +96,10 @@ extension NativeFixedInputWindow {
         func confirmed() -> Bool {
             guard target.isForeground, !application.isHidden,
                   original.matches(.focused(application.processIdentifier)) else { return false }
-            if let id = original.id { return WindowServerInfo.onScreenWindows()?.contains(id) == true }
+            if let id = original.id {
+                guard let rows = NativeUserWindowOrder.rows() else { return false }
+                return NativeForegroundWindow.presented(id, in: rows)
+            }
             return AXAccess.read(window, kAXMinimizedAttribute).value as? Bool == false
         }
         try check()

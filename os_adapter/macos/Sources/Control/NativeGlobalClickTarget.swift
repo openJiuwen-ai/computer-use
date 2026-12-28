@@ -407,7 +407,8 @@ import ApplicationServices
         if !keyboard, !regularWindow, hit == .target { return at }
         var recovery: ForegroundActivation.Recovery?
         defer { recovery?.stop() }
-        if !target.isForeground {
+        let activating = !target.isForeground
+        if activating {
             if regularWindow { recovery = .watchingPrevious(for: application) }
             _ = try await ForegroundActivation.request(target, check: check, onCleanupUnknown: onCleanupUnknown,
                                                        stage: .preparation)
@@ -419,12 +420,20 @@ import ApplicationServices
             // An exposed document can still spend the first mouse-down selecting itself.
             // Only a positively identified sibling warrants preparing the document's key state.
             let focused = regularWindow ? NativeForegroundWindow.focused(application.processIdentifier)?.id : nil
-            if hit != .target || (focused != nil && focused != window), let original = originalWindow(window) {
+            // A process switch can move the menu bar and AX focus without
+            // bringing its document forward. Check order only on activation,
+            // never on the steady-state foreground read path.
+            let covered = activating && regularWindow && keyboard && hit == .target
+                && NativeUserWindowOrder.rows().map {
+                    NativeForegroundWindow.coveredByAnotherApplication(window, in: $0)
+                } == true
+            if hit != .target || covered || (focused != nil && focused != window),
+               let original = originalWindow(window) {
                 try NativeForegroundWindow(element: original, id: window).restoreIfMinimized(
                     check: check, onPreparation: { _ in record(.restore) })
                 let siblingIsKey = focused != nil && focused != window
                 let select = siblingIsKey && AXAccess.read(original, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
-                if hit != .target || select {
+                if hit != .target || covered || select {
                     try check()
                     NativeInputActivity.$stage.withValue(.preparation) {
                         _ = AXMessaging.performAction(original, kAXRaiseAction as CFString, window: window, timeout: 0.15) {
