@@ -135,7 +135,9 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 With the macOS parent driver, a host can set `COMPUTER_USE_MACOS_PASSIVE_WINDOW` to `pid:windowNumber` before driver launch. Only that exact window is excluded from desktop captures, window listings and occlusion checks. The host must keep this panel click-through and non-key during operation and restart the driver if the identity changes. Actual input routing is unchanged.
 
-On macOS the Frostwing paper plane shows click, drag and scroll feedback. During global pointer input, the renderer can temporarily hide the system cursor once it has drawn the marker. Moving the mouse or trackpad restores the cursor immediately. Only a new global action after at least one second without user movement can hide it again. The cursor stays visible if motion monitoring or background hiding is unavailable. Set `COMPUTER_USE_POINTER=0` to disable both visual feedback and temporary hiding.
+Glacial Wing marks clicks, drags and scrolling. The arrow body spans about 17 logical points. Extra drawing space protects the artwork at window edges. The arrow can turn inward near screen edges without shifting the click target.
+
+On macOS, only one global input connection can display the arrow at a time. Moving the mouse or trackpad, ending the task or losing the ability to hide the system cursor retires the arrow. A new global input can take over after a second without user movement. Windows keeps the visible system cursor with action feedback and only draws the Glacial Wing arrow when the system cursor is hidden. Set `COMPUTER_USE_POINTER=0` to turn off pointer feedback.
 
 ### openJiuwen CUA floating panel
 
