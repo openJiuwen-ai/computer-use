@@ -292,7 +292,7 @@ test("release returns to the idle input and can resume the same task without sho
 });
 
 test("release shows unfinished task status without rendering a reply above the editor", () => {
-  const { PanelTask, releaseTask, setTask, ui, popup } = panel(false);
+  const { PanelTask, releaseTask, inputHint, setTask, ui, popup } = panel(false);
   for (const outcome of ["stopped", "blocked", "partial", "unverified", "error"]) {
     const task = new PanelTask("1", { kind: "text", text: "打开日历并保存" });
     setTask(task);
@@ -303,7 +303,8 @@ test("release shows unfinished task status without rendering a reply above the e
     assert.match(releaseTask(), new RegExp(task.phase));
     assert.doesNotMatch(releaseTask(), /final reply|interim|查看回复|复制回复/);
     ui.folded = true;
-    assert.match(releaseTask(), new RegExp(task.phase));
+    assert.equal(releaseTask(), "");
+    assert.match(inputHint(), new RegExp(task.phase));
     ui.folded = false;
     ui.menu = "commands";
     assert.ok(popup().includes(task.phase));
@@ -405,7 +406,7 @@ test("release shows only the escaped clarification until the user resumes", () =
     assert.match(releaseTask(), /选择 &lt;哪个&gt; 文件？/);
     assert.doesNotMatch(releaseTask(), /internal|interim|<哪个>/);
     ui.folded = true;
-    assert.match(releaseTask(), /需要补充/);
+    assert.equal(releaseTask(), "");
     ui.folded = false;
     task.receive({ type: "resumed" });
     assert.doesNotMatch(releaseTask(), /选择|哪个/);

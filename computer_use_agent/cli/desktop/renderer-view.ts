@@ -66,7 +66,7 @@ const closeButton = button(
   bridge.windows ? "winClose" : "windowClose",
 );
 const withClose = (content: string) => (bridge.windows ? content + closeButton : closeButton + content);
-const expandButton = icon("fold", "expand", "展开悬浮窗");
+const expandButton = icon("fold", "down", "展开悬浮窗");
 const heading = withClose(
   `<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`,
 );
@@ -123,7 +123,12 @@ function inputControls() {
   return micButton() + (running() ? stopButton() : submitButton());
 }
 function inputHint() {
-  if (!dev) return running() || voiceState.active || voiceState.preparing || voiceState.downloading ? "" : "输入任务…";
+  if (!dev) {
+    if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
+    const task = visibleTask();
+    if (ui.folded && task && !task.running && task.warning) return `${task.phase}，输入任务…`;
+    return "输入任务…";
+  }
   if (voiceState.downloading) return "正在下载听写模型，可输入文字…";
   if (voiceState.preparing) return voiceState.preparationText || "正在准备本机语音…";
   if (running()) return "输入下一条任务…";
@@ -264,21 +269,11 @@ function releaseTask() {
     return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
   }
   if (task?.outcome === "needs_input") {
-    if (ui.folded) {
-      return (
-        button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看追问", "miniExpand") +
-        (voiceState.active ? micButton() : "")
-      );
-    }
+    if (ui.folded) return "";
     return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
   }
   if (!task?.warning) return "";
-  if (ui.folded) {
-    return (
-      button("fold", `<span class="ellipsis">${task.phase}</span>`, "展开查看未完成状态", "miniExpand") +
-      (voiceState.active ? micButton() : "")
-    );
-  }
+  if (ui.folded) return "";
   const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
   return `<div class="task">${said}<div class="issue" role="status"><span>${escapeText(task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div></div>`;
 }
