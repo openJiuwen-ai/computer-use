@@ -115,9 +115,6 @@ namespace ComputerUse.Windows
                 int stride = checked(width * 4);
                 int slotBytes = checked(SlotMeta + stride * height);
                 long bytes = HeaderSize + (long)slotBytes * slots;
-                file = screenCopy ? MemoryMappedFile.CreateNew(name, bytes) : MemoryMappedFile.CreateOrOpen(name, bytes);
-                view = file.CreateViewAccessor(0, bytes);
-                WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                 int stopped = 0;
                 long requested = 0;
                 var waiter = new Thread(() =>
@@ -141,7 +138,12 @@ namespace ComputerUse.Windows
                 waiter.Start();
 
                 if (screenCopy)
+                {
+                    file = MemoryMappedFile.CreateNew(name, bytes);
+                    view = file.CreateViewAccessor(0, bytes);
+                    WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                     return CopyDesktop(view, monitor, area, fps, slots, slotBytes, ref stopped, ref requested);
+                }
                 var format = DirectXPixelFormat.B8G8R8A8UIntNormalized;
                 byte[] previous = null;
                 var pixels = new byte[stride * height];
@@ -152,6 +154,11 @@ namespace ComputerUse.Windows
                 using (var session = pool.CreateCaptureSession(item))
                 {
                     StartFrames(session);
+                    // A blocked WGC startup can outlive termination of this process.
+                    // Leave the subscription name free for the replacement producer.
+                    file = MemoryMappedFile.CreateOrOpen(name, bytes);
+                    view = file.CreateViewAccessor(0, bytes);
+                    WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                     var warmup = Stopwatch.StartNew();
                     long next = Stopwatch.GetTimestamp();
                     bool ready = false;
