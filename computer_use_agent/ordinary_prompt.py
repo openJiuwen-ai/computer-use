@@ -148,10 +148,19 @@ def mixed_answer(source):
     return source.startswith('"') and not re.fullmatch(r'"(?:[^"\\\r\n]|\\.)*"?[。！？!?.]?', source)
 
 
-def command_repair(error, *, panel, repeated, source):
+def command_repair(error, *, panel, repeated, source, pointer=None):
     """A correction for the next request only. Never quote a rejected command."""
     ending = "DONE" if panel else "done"
-    if source.startswith("<"):
+    if pointer:
+        op, number = pointer
+        if number is None:
+            detail = "当前视图未确认该控件编号。请核对控件树，编号用方括号或空格。"
+        else:
+            detail = f"当前控件树有编号 {number}。若要操作这个控件，写 {op} {number}。"
+        detail += f"若按截图坐标操作，写全 {op}(x,y)。"
+    elif "close@wN" in error:
+        detail = "关闭窗口用 close@w3，替换为实际窗口号。点击关闭按钮用 click 加控件编号。"
+    elif source.startswith("<"):
         detail = "直接写短命令，不要输出工具调用标签或参数包装。"
     elif source.startswith('"') or re.search(r"\(\s*\d+\s*\)", source):
         detail = "不要附上回答或进度。根据最新界面核对目标，单个控件编号用方括号或空格，圆括号只写坐标 (x,y)。"

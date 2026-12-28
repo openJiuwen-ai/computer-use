@@ -14,6 +14,7 @@ from uuid import uuid4
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
 from computer_use.diagnostics import local_failure
 from computer_use.interaction.read.views.notices import notice_batch, notice_image
+from computer_use.protocol.validation import capture_key_normalization
 from computer_use.session.events import listen_to_input_checks
 from computer_use.session.results import display_read_results
 from computer_use.short_commands import Command, CommandSession, Parser, steps
@@ -286,6 +287,15 @@ class Decision:
                         self.trace.record(
                             "format_recovered", number=self.number, name=command.op, reason="text_control"
                         )
+                    if fix := parser.normalization:
+                        self.trace.record(
+                            "command_normalized",
+                            number=self.number,
+                            name=command.op,
+                            source=fix.source,
+                            normalized=fix.normalized,
+                            reason=fix.reason,
+                        )
                     self.trace.record("command_ready", number=self.number, name=command.op, end=command.end)
                 # Capture the parser's offset now. Generation can be several
                 # commands ahead by the time the consumer learns of a failure.
@@ -400,7 +410,10 @@ class Decision:
 
         loop = asyncio.get_running_loop()
 
+        key_changes = None
+
         def execute(session):
+            nonlocal key_changes
             index = session.index + 1
 
             def report(state, detail=""):
@@ -414,6 +427,9 @@ class Decision:
             with listen_to_input_checks(report, self._before_input):
                 if not automatic and self._stop.is_set():
                     return session.failure(step.op, local_failure("Skipped after an earlier failed check."))
+                if step.op == "key" and self.trace and self.trace.log:
+                    with capture_key_normalization() as key_changes:
+                        return session.execute(step)
                 return session.execute(step)
 
         started = time.monotonic()
@@ -435,6 +451,17 @@ class Decision:
             raise
         finally:
             self.mark("sdk_end", step.op)
+            for source, normalized, changes in key_changes or ():
+                self.trace.record(
+                    "command_normalized",
+                    number=self.number,
+                    callId=key,
+                    name=step.op,
+                    source=source,
+                    normalized=normalized,
+                    reason="key_spelling",
+                    changes=changes,
+                )
             if self.trace and len(self.blocks) > block_start:
                 self.trace.record(
                     "observation", number=self.number, callId=key, name=step.op, blocks=self.blocks[block_start:]

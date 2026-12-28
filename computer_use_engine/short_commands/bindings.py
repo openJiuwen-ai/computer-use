@@ -366,19 +366,19 @@ class PublishedNumbers:
             hint = f"Use open{prefix}{ref} or open {ref}." if ref in self.ids else "Read the controls first."
             raise local_failure(f"[{ref}] denotes a control. {hint}", "stale_target", "catalogue")
 
-    def _target_kind(self, ref):
+    def target_kind(self, ref):
         if ref not in self.ids:
             return None
         return "window" if self.kind == "ref" and ref not in self.controls else self.kind
 
     def discard_window(self, ref):
         """A closed window cannot fall back to the current app. Preserve other number spaces."""
-        if self._target_kind(ref) == "window":
+        if self.target_kind(ref) == "window":
             self.ids.discard(ref)
 
     def resolve(self, command):
         ref = command.target.value
-        kind = self._target_kind(ref)
+        kind = self.target_kind(ref)
         if kind is None:
             source = "catalogue" if self.kind in ("app", "window") else "request"
             raise local_failure(f"Number {ref} was not in the latest view. Use a displayed ID.", "stale_target", source)

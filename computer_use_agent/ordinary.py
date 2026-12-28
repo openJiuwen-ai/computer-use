@@ -129,6 +129,18 @@ def _feedback_message(content, task=None):
     return UserMessage(content=json.dumps(content, ensure_ascii=False, default=str))
 
 
+def _pointer_hint(decision):
+    """Only suggest numbers from the SDK view still available to the next request."""
+    if not (pointer := decision.parser.ambiguous_pointer):
+        return None
+    op, number = pointer
+    if decision.agent.view and (session := decision.worker.session):
+        published = getattr(session.executor, "has_published_control", None)
+        if callable(published) and published(number) is True:
+            return op, number
+    return op, None
+
+
 def _feedback(
     decision, hint=None, *, task=None, syntax_errors=0, folded=0, clicks=0, evidence=None, notices=(), navigation=None
 ):
@@ -177,6 +189,7 @@ def _feedback(
                 panel=decision.agent.panel,
                 repeated=syntax_errors > 1,
                 source=source,
+                pointer=_pointer_hint(decision),
             )
     return _feedback_message(content, task)
 

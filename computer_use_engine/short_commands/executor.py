@@ -175,6 +175,10 @@ class CommandExecutor:
         self._values[index] = text
         return DataRef(index)
 
+    def has_published_control(self, number: int) -> bool:
+        """Check the latest displayed number space without resolving or interacting with a target."""
+        return self._numbers.target_kind(number) == "ref"
+
     def abort_stream(self):
         """End an interrupted stream without replaying or undoing any delivered input."""
         self._stream = None
@@ -425,7 +429,10 @@ class CommandExecutor:
             return _sleep(command.value)
         if op == "open" and target.kind in ("app", "window"):
             return self._open_scope(self._scope(target))
-        if op == "close" and target.kind in ("app", "window"):
+        if op == "close":
+            # An arbitrary point or element is not evidence of a window close affordance.
+            if not target or target.kind not in ("app", "window"):
+                raise local_failure("Use close@wN for a window or click[ID] for a control.")
             return self._close(target)
         scope = self._scope(command.scope)
         if op == "read" and target is None:
@@ -486,7 +493,7 @@ class CommandExecutor:
             result = self._select_option(binding, command.value, previous_click)
         elif op in ("open", "check", "uncheck", "select") and binding.element is not None:
             result = self._stateful(op, binding.element)
-        elif op in ("click", "double", "right", "open", "close"):
+        elif op in ("click", "double", "right", "open"):
             result = self._click(op, binding)
             if op == "click" and binding.element is not None:
                 self._last_click = binding.element, time.monotonic()

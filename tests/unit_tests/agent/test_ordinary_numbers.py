@@ -113,6 +113,45 @@ def test_ordinary_stream_resolves_numbers_in_the_last_displayed_view(retry):
 
 
 @pytest.mark.usefixtures("native_read")
+@pytest.mark.parametrize("op", ["click", "double", "right"])
+def test_single_pointer_argument_only_suggests_a_current_control_and_never_dispatches_it(op):
+    computer = _desktop()
+    outputs = ["apps", "open 5", f"key{{Tab}}|{op}(147)|click 147", "apps|click(147)", "click(5)", "done"]
+    requests = []
+
+    async def stream(*, messages, **kwargs):
+        requests.append(messages)
+        for char in outputs[len(requests) - 1]:
+            yield SimpleNamespace(content=char)
+
+    async def run():
+        async with DeepCommandAgent(
+            SimpleNamespace(stream=stream),
+            config=AgentConfig(max_iterations=len(outputs)),
+            executor=CommandExecutor(computer),
+        ) as agent:
+            await Session(agent, Mock()).run("检查输入框")
+
+    asyncio.run(run())
+    app = computer.app.return_value
+    app.press_key.assert_called_once_with("Tab", window=None)
+    app.element.assert_not_called()
+    app.click.assert_not_called()
+    assert app.read.call_count == 2
+    assert requests[3][-2].content == "key{Tab}"
+    feedback = json.loads(requests[3][-1].content[0]["text"])
+    assert "不要重放" in feedback["remaining"]
+    assert f"{op} 147" in feedback["repair"] and f"{op}(x,y)" in feedback["repair"]
+    assert f"{op}(147)" not in str(requests[3])
+    # The app directory supersedes the control tree, even if an ID still exists in either catalogue.
+    for messages, number in zip(requests[4:], (147, 5), strict=True):
+        body = messages[-1].content
+        info = json.loads(body[0]["text"] if isinstance(body, list) else body)
+        assert "未确认" in info["repair"] and "click(x,y)" in info["repair"]
+        assert str(number) not in info["repair"]
+
+
+@pytest.mark.usefixtures("native_read")
 def test_window_controls_identified_by_captured_subrole_not_order_or_caption():
     from compat_read_fixtures import children, scalar
 

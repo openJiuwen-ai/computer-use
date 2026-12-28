@@ -36,14 +36,24 @@ class Command:
     end: str = "|"
 
 
+@dataclass(frozen=True, slots=True)
+class _Normalization:
+    source: str
+    normalized: str
+    reason: str
+
+
 _STRING = r'"(?:[^"\\]|\\.)*"'
 _SCOPE = re.compile(rf"@(?:w([0-9]+)|([0-9]+)|({_STRING}))")
 _NUMBER = re.compile(r"\s+([0-9]+)")
 _CONTROL = re.compile(rf"\[\s*({_STRING}|[0-9]+)?\s*]")
 _POINT = re.compile(r"\(\s*(?:([0-9]+)\s*,\s*([0-9]+))?\s*\)")
 _POINTER = {"click", "double", "right"}
+_SINGLE_AXIS = re.compile(r"(click|double|right)[ \t]*\([ \t]*([0-9]+)[ \t]*\)")
+_SCROLL = re.compile(r"(?ai:(up|down|left|right))(?:\s+([0-9]+(?:\.[0-9]+)?|\.[0-9]+))?")
 _CHOICE = {"check", "uncheck", "select"}
-_NUMBER_TARGETS = _CHOICE | {"open", "click", "read", "fill", "scroll"}
+_SINGLE_LINE_NUMBERS = _CHOICE | _POINTER | {"scroll"}
+_NUMBER_TARGETS = _SINGLE_LINE_NUMBERS | {"open", "read", "fill"}
 _TEXT = {"fill", "type", "paste"}
 _TEXT_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n", "\t": r"\t"})
 _CLOSERS = {"[": "]", "(": ")", "{": "}", "<": ">"}
@@ -103,7 +113,7 @@ def _prefix(source: str, end: str) -> tuple[Command, str]:
         raise ValueError("Expected a desktop action")
     op = verb[0]
     if op in _NUMBER_TARGETS and (number := _NUMBER.match(source, verb.end())):
-        if (op in _CHOICE or op == "scroll") and len(source.splitlines()) != 1:
+        if op in _SINGLE_LINE_NUMBERS and len(source.splitlines()) != 1:
             raise ValueError("Keep the action and its arguments on one line.")
         if op == "scroll" and not source.startswith((" ", "\t"), number.end()):
             raise ValueError("Use scroll <control ID> <direction> [pages] on one line.")
@@ -147,21 +157,37 @@ def _arguments(command: Command, rest: str) -> Command:
         destination, tail = _target(rest)
         if destination and not tail:
             return replace(command, value=destination)
-    if op == "key" and (key := re.fullmatch(r"\{([^{}]+)}", rest)) and key[1].strip():
-        return replace(command, value=key[1].strip())
+    if op == "key":
+        braced = rest.startswith("{") and rest.endswith("}")
+        inside = rest[1:-1].strip() if braced and len(rest.splitlines()) == 1 else rest
+        if inside.startswith('"'):
+            # Decode exactly one string. Do not reparse its contents as command source.
+            value = _name(inside).strip(" \t")
+        elif braced:
+            value = inside
+        else:
+            raise ValueError("Expected a key in braces.")
+        if not value or re.search(r'[{}"|\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]', value):
+            raise ValueError("Expected one key combination.")
+        return replace(command, value=value)
     if op == "select" and target and rest:
         return replace(command, value=_name(rest))
     if op in _TEXT and (target or op != "fill"):
         data = re.fullmatch(r"\$([1-9][0-9]*)", rest)
         return replace(command, value=DataRef(int(data[1])) if data else _string(rest))
-    if op == "scroll" and (scroll := re.fullmatch(r"(up|down|left|right)(?:\s+([0-9]+(?:\.[0-9]+)?))?", rest)):
+    if op == "scroll" and len(rest.splitlines()) == 1 and (scroll := _SCROLL.fullmatch(rest)):
         pages = float(scroll[2] or 1)
         if math.isfinite(pages) and pages > 0:
-            return replace(command, value=(scroll[1], pages))
+            return replace(command, value=(scroll[1].lower(), pages))
     if op == "read" and target and (save := re.fullmatch(r">\s*\$([1-9][0-9]*)", rest)):
         return replace(command, save=int(save[1]))
-    if op == "wait" and not target and re.fullmatch(r"[0-9]+", rest):
-        return replace(command, value=int(rest))
+    if op == "wait" and not target:
+        if rest.startswith('"'):
+            return replace(command, target=Target("name", _name(rest)))
+        if re.fullmatch(r"[0-9]+", rest):
+            return replace(command, value=int(rest))
+    if op == "close" and (not target or target.kind not in ("app", "window")):
+        raise ValueError("Use close@wN for a window or click[ID] for a control.")
     if not rest:
         if op in _POINTER | _CHOICE | {"open", "close", "wait"} and target:
             return command
@@ -174,15 +200,35 @@ def _arguments(command: Command, rest: str) -> Command:
     raise ValueError(f"Invalid arguments or unknown desktop action: {op}")
 
 
-def _parse(source: str, end: str) -> Command:
+def _standard_argument(command: Command, rest: str) -> tuple[str, str] | None:
+    """Only render accepted aliases for history and diagnostics. Never reparse the rendering."""
+    if command.op == "key" and '"' in rest:
+        return "{" + command.value + "}", "quoted_key"
+    if command.op == "wait" and rest.startswith('"'):
+        return "[" + rest + "]", "quoted_wait"
+    if command.op == "scroll":
+        standard = re.sub(r"(?<=\s)\.", "0.", rest.lower())
+        if standard != rest:
+            return standard, "scroll_spelling"
+    return None
+
+
+def _parse(source: str, end: str) -> tuple[Command, _Normalization | None]:
     command, rest = _prefix(source, end)
+    start = len(source) - len(rest)
     if count := re.search(r"\*([1-9][0-9]*)$", rest):
         if command.op not in _POINTER | {"key", "scroll", "drag"}:
             raise ValueError(f"Repetition not supported for {command.op}")
         command = replace(command, repeat=int(count[1]))
         repeat_start = count.start()
         rest = rest[:repeat_start].rstrip()
-    return _arguments(command, rest)
+    command = _arguments(command, rest)
+    if alias := _standard_argument(command, rest):
+        standard, reason = alias
+        stop = start + len(rest)
+        normalized = source[:start] + standard + source[stop:]
+        return command, _Normalization(source, normalized, reason)
+    return command, None
 
 
 def _repair_text(source: str, end: str) -> Command:
@@ -256,6 +302,7 @@ class Parser:
     def __init__(self):
         self._buffer = []
         self._wrapped: list[str] = []
+        self._wrapped_history: tuple[int, int, Parser] | None = None
         self._closing = ""
         self._quoted = False
         self._escaped = False
@@ -264,23 +311,29 @@ class Parser:
         self._sealed = False
         self._position = 0
         self.prefix_end = 0
+        self.ambiguous_pointer: tuple[str, int] | None = None
+        self.normalization: _Normalization | None = None
         self.recovered: str | None = None
         self.repaired_text: Command | None = None
         self._literal_controls = False
-        self._control_offsets: list[int] = []
+        self._edits: list[tuple[int, int, str]] = []
 
     def history_text(self, source: str) -> str:
-        """Escape only literal controls within a prefix already cut at its original wire offset."""
-        if not self._control_offsets:
+        """Apply accepted spellings only after clipping history at its original wire offset."""
+        if self._wrapped_history:
+            start, end, parser = self._wrapped_history
+            return parser.history_text(source.lstrip()[start:end])
+        if not self._edits:
             return source
         offset = len(source) - len(source.lstrip())
-        chars = list(source)
-        for position in self._control_offsets:
-            index = offset + position
-            if index >= len(chars):
+        pieces, cursor = [], 0
+        for start, end, replacement in self._edits:
+            if offset + end > len(source):
                 break
-            chars[index] = chars[index].translate(_TEXT_ESCAPES)
-        return "".join(chars)
+            stop = offset + start
+            pieces.extend((source[cursor:stop], replacement))
+            cursor = offset + end
+        return "".join((*pieces, source[cursor:]))
 
     def _explained(self, source: str) -> Command:
         """Accept one final action at clean EOF, never a suffix of an active stream."""
@@ -296,20 +349,36 @@ class Parser:
             raise ValueError("Found multiple action lines. Separate actions with |.")
         return self._recover_action(line)
 
+    def _buffered_line(self, line: str):
+        """Keep wire offsets and spelling fixes with each action while validating a wrapper."""
+        parser = Parser()
+        commands = []
+        try:
+            for stream in (parser.feed(line), parser.finish()):
+                for command in stream:
+                    commands.append((command, parser.normalization, parser.prefix_end))
+        except ValueError:
+            self.ambiguous_pointer = parser.ambiguous_pointer
+            raise
+        if parser.repaired_text is not None:
+            raise ValueError("Escape text controls in wrapped commands.")
+        return parser, commands
+
     def _recover_action(self, line: str) -> Command:
         # Never recurse into a second wrapper, an explanation or a quoted answer.
         if not line or not line[0].islower() or len(line.splitlines()) != 1:
             raise ValueError("Expected a single desktop action.")
-        parser = Parser()
-        commands = [*parser.feed(line), *parser.finish()]
-        if len(commands) == 1 and parser.repaired_text is None:
-            command = commands[0]
+        parser, commands = self._buffered_line(line)
+        if len(commands) == 1:
+            command, fix, _ = commands[0]
             if command.end == "observe" and command.repeat == 1 and command.op != "type_end":
-                self.recovered = line
+                self.normalization = fix
+                self.recovered = parser.history_text(line)
                 return command
         raise ValueError("Send one action without explanation. Send done or an answer alone.")
 
     def _commit(self, end: str) -> Iterator[Command]:
+        self.normalization = None
         if self._stream:
             stream, self._stream = self._stream, None
             if not stream.closed:
@@ -317,7 +386,8 @@ class Parser:
             yield from stream.flush()
             command = replace(stream.command, op="type_end", end=end)
         else:
-            source = "".join(self._buffer).strip()
+            raw = "".join(self._buffer)
+            source = raw.strip()
             self._buffer.clear()
             if self._quoted or self._closing:
                 raise ValueError("Expected a closing quote or bracket")
@@ -340,8 +410,14 @@ class Parser:
                     command = Command("answer", value=_string(source), end="finish")
             elif source == "read" and end == "observe":
                 command = Command("observe", end=end)
+            elif single := _SINGLE_AXIS.fullmatch(source):
+                self.ambiguous_pointer = single[1], int(single[2])
+                raise ValueError(f"Use {single[1]} [ID] for a control or {single[1]}(x,y) for a point.")
             else:
-                command = _parse(source, end)
+                command, self.normalization = _parse(source, end)
+                if self.normalization:
+                    stop = self._position - (end == "|") - (len(raw) - len(raw.rstrip()))
+                    self._edits.append((stop - len(source), stop, self.normalization.normalized))
         self._started = True
         if end == "|":
             self.prefix_end = self._position - 1
@@ -360,7 +436,7 @@ class Parser:
                 if self._escaped:
                     raise ValueError("Invalid escape before a literal line break or tab")
                 self._literal_controls = True
-                self._control_offsets.append(self._position - 1)
+                self._edits.append((self._position - 1, self._position, char.translate(_TEXT_ESCAPES)))
             if self._escaped:
                 self._escaped = False
             elif char == "\\":
@@ -370,7 +446,7 @@ class Parser:
         elif self._closing:
             if char == self._closing:
                 self._closing = ""
-            elif self._closing == "]" and char == '"':
+            elif self._closing in ("]", "}") and char == '"':
                 self._quoted = True
         elif char in "?!":
             raise ValueError(
@@ -388,6 +464,7 @@ class Parser:
         elif char in _CLOSERS:
             self._closing = _CLOSERS[char]
         elif char == "~":
+            self.normalization = None
             self._stream = _StreamText("".join(self._buffer).strip())
             self._buffer.clear()
             return
@@ -422,20 +499,22 @@ class Parser:
                 if source.startswith("<"):
                     yield self._recover_action(unwrap_action(source))
                 else:
-                    yield from _parse_wrapped(source)
+                    yield from self._parse_wrapped(source)
                 return
             yield from self._commit("observe")
 
-
-def _parse_wrapped(source: str) -> list[Command]:
-    """Validate the whole Markdown response before releasing even its first action."""
-    body = re.fullmatch(r"```(?:text|plaintext)?[ \t]*\r?\n([^\r\n]+)\r?\n```", source) or re.fullmatch(
-        r"`([^`\r\n]+)`", source
-    )
-    if not body or body[1].lstrip().startswith(("`", "<")):
-        raise ValueError("Expected a single line of desktop commands without additional text.")
-    parser = Parser()
-    commands = [*parser.feed(body[1]), *parser.finish()]
-    if parser.repaired_text is not None:
-        raise ValueError("Escape text controls in wrapped commands.")
-    return commands
+    def _parse_wrapped(self, source: str) -> Iterator[Command]:
+        """Validate the whole Markdown response before releasing even its first action."""
+        body = re.fullmatch(r"```(?:text|plaintext)?[ \t]*\r?\n([^\r\n]+)\r?\n```", source) or re.fullmatch(
+            r"`([^`\r\n]+)`", source
+        )
+        if not body or body[1].lstrip().startswith(("`", "<")):
+            raise ValueError("Expected a single line of desktop commands without additional text.")
+        parser, commands = self._buffered_line(body[1])
+        # Cut failures at the outer wire offset, then unwrap only the attempted prefix.
+        offset = body.start(1) + len(body[1]) - len(body[1].lstrip())
+        self._wrapped_history = offset, body.end(1), parser
+        for command, fix, end in commands:
+            self.normalization = fix
+            self.prefix_end = offset + end
+            yield command

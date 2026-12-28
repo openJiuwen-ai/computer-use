@@ -842,6 +842,32 @@ def test_bare_choices_keep_selection_and_toggle_state_checks(sdk):
     assert control.click.call_args_list == [call(observe=False)] * 2
 
 
+@pytest.mark.parametrize("target", [Target("ref", 5), Target("point", (5, 6))])
+def test_close_cannot_fall_through_to_a_click(sdk, target):
+    runner, computer, app, control = sdk
+    with pytest.raises(ComputerUseError, match="close@w"):
+        runner.execute(Command("close", target))
+    control.click.assert_not_called()
+    app.click.assert_not_called()
+    app.close_window.assert_not_called()
+    computer.click.assert_not_called()
+
+
+def test_pointer_aliases_require_published_controls_and_retain_button_and_count(sdk):
+    runner, computer, app, control = sdk
+    app.read.return_value = _control_view(0, 17)
+    task = CommandSession(runner)
+    rows = list(task.run(["read|double 0|right 1", "7|double 18|click 0"]))
+    assert [row["op"] for row in rows if row["ok"]] == ["read", "double", "right"]
+    assert rows[-1]["code"] == "stale_target"
+    assert [c.args[0] for c in app.element.call_args_list] == [0, 17]
+    assert control.click.call_args_list == [
+        call(ClickOption(count=2), observe=False),
+        call(ClickOption(button="right"), observe=False),
+    ]
+    computer.click.assert_not_called()
+
+
 def test_bare_scroll_and_choices_require_published_controls_and_stop_at_catalogues(sdk):
     runner, computer, app, control = sdk
     task = CommandSession(runner)
@@ -855,7 +881,15 @@ def test_bare_scroll_and_choices_require_published_controls_and_stop_at_catalogu
     computer.list_windows.return_value = SimpleNamespace(windows=[SimpleNamespace(app_id=17, window_ref=17)])
     for catalogue in ("apps", "windows"):
         assert _one_receipt(task, catalogue)["ok"]
-        for command in ("scroll 17 down 2", "check 17", "uncheck 17", "select 17", 'select 17 "标签"'):
+        for command in (
+            "scroll 17 down 2",
+            "check 17",
+            "uncheck 17",
+            "select 17",
+            'select 17 "标签"',
+            "double 17",
+            "right 17",
+        ):
             error = _one_receipt(task, command + "|click[0]")
             assert error["op"] == command.split()[0] and error["target"] == "catalogue" and error["effect"] == "none"
     assert control.scroll.call_count == 2

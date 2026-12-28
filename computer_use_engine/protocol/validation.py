@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .primitives import nonempty
 
@@ -84,19 +86,56 @@ _PUNCTUATION = "-=[]\\;',./`"
 
 
 _MACOS_KEYS = (*_NAMED_KEYS, "ForwardDelete")
-_MACOS_MODIFIERS = {"cmd": "super", "command": "super", "control": "ctrl", "option": "alt"}
+_MACOS_MODIFIERS = {"cmd": "super", "command": "super", "control": "ctrl", "option": "alt", "opt": "alt"}
 _MACOS_ALIASES = {**_CANONICAL_KEY_NAMES, "forwarddelete": "ForwardDelete", "空格": "space"}
+_MACOS_KEY_SPELLINGS = {
+    "page up": "Page_Up",
+    "page down": "Page_Down",
+    "forward delete": "ForwardDelete",
+    **{f"arrow {direction.lower()}": direction for direction in ("Left", "Right", "Up", "Down")},
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "semicolon": ";",
+    "quote": "'",
+    "backquote": "`",
+}
 
 _WINDOWS_KEYS = (*_NAMED_KEYS, "Insert", "Apps", *[f"F{i}" for i in range(13, 25)])
 _WINDOWS_ALIASES = {
     **_CANONICAL_KEY_NAMES,
     **{name.lower(): name for name in _WINDOWS_KEYS},
-    "enter": "Return", "esc": "Escape", "del": "Delete", "ins": "Insert", "spacebar": "space",
-    "pgup": "Page_Up", "page up": "Page_Up", "pgdn": "Page_Down", "page down": "Page_Down",
-    "contextmenu": "Apps", **{f"arrow{d.lower()}": d for d in ("Up", "Down", "Left", "Right")},
-    "win": "super", "windows": "super", "control": "ctrl",
+    "enter": "Return",
+    "esc": "Escape",
+    "del": "Delete",
+    "ins": "Insert",
+    "spacebar": "space",
+    "pgup": "Page_Up",
+    "page up": "Page_Up",
+    "pgdn": "Page_Down",
+    "page down": "Page_Down",
+    "contextmenu": "Apps",
+    **{f"arrow{d.lower()}": d for d in ("Up", "Down", "Left", "Right")},
+    "win": "super",
+    "windows": "super",
+    "control": "ctrl",
 }
 _WINDOWS_MODIFIERS = ("super", "ctrl", "alt", "shift")
+_key_normalizations = ContextVar("computer_use_key_normalizations", default=None)
+
+
+@contextmanager
+def capture_key_normalization():
+    """Collect (spelling, encoded key, repair reasons) for this execution scope."""
+    records = []
+    token = _key_normalizations.set(records)
+    try:
+        yield records
+    finally:
+        _key_normalizations.reset(token)
 
 
 def _windows_chord(value):
@@ -120,22 +159,40 @@ def _windows_chord(value):
     return modifiers, key
 
 
+def _macos_chord(value):
+    # Only smooth horizontal spacing. Preserve empty components so a missing
+    # key or an extra separator cannot turn into another valid shortcut.
+    tokens = [re.sub(r"[ \t]+", " ", part.strip(" \t")) for part in value.split("+")]
+    changes = []
+    if "+".join(tokens) != value:
+        changes.append("spacing")
+    if tokens[-2:] == ["", ""]:
+        parts, name = tokens[:-2], "+"
+    else:
+        *parts, name = tokens
+    modifiers = [part.lower() for part in parts]
+    if "opt" in modifiers or name.lower() in _MACOS_KEY_SPELLINGS:
+        changes.append("alias")
+    # Letter case names the physical key. Only an explicit Shift changes the modifiers.
+    if re.fullmatch("[A-Z]", name):
+        name = name.lower()
+        changes.append("uppercase")
+    parts = [_MACOS_MODIFIERS.get(modifier, modifier) for modifier in modifiers]
+    return parts, _MACOS_KEY_SPELLINGS.get(name.lower(), name), changes
+
+
 def normalize_key(value, *, macos=False, windows=False):
     nonempty(value, "key")
-    if windows:
+    changes = None
+    if macos:
+        parts, name, changes = _macos_chord(value)
+        names, aliases = _MACOS_KEYS, _MACOS_ALIASES
+    elif windows:
         parts, name = _windows_chord(value)
-    elif macos and value == "+":
-        parts, name = [], "+"
-    elif macos and value.endswith("++"):
-        parts, name = value[:-2].split("+"), "+"
+        names, aliases = _WINDOWS_KEYS, _CANONICAL_KEY_NAMES
     else:
         *parts, name = value.split("+")
-    if macos:
-        parts = [_MACOS_MODIFIERS.get(modifier, modifier) for modifier in map(str.lower, parts)]
-        names, aliases = _MACOS_KEYS, _MACOS_ALIASES
-    else:
-        names = _WINDOWS_KEYS if windows else _NAMED_KEYS
-        aliases = _CANONICAL_KEY_NAMES
+        names, aliases = _NAMED_KEYS, _CANONICAL_KEY_NAMES
     key = aliases.get(name.lower(), name)
     if (
         not (
@@ -151,9 +208,13 @@ def normalize_key(value, *, macos=False, windows=False):
         or len(set(parts)) != len(parts)
         or any(p not in ("super", "ctrl", "alt", "shift") for p in parts)
     ):
+        letters = "a–z or A–Z" if macos else "a–z"
         raise ValueError(
-            f"unsupported key or modifiers: {value}. Keys: a–z, 0–9, punctuation {_PUNCTUATION}"
+            f"unsupported key or modifiers: {value}. Keys: {letters}, 0–9, punctuation {_PUNCTUATION}"
             f", {', '.join(names)}; modifiers: super, ctrl, alt, shift (joined with +)"
         )
     # Keep the wire chord unambiguous for native modifier and route checks.
-    return "+".join((*parts, "literal-plus" if key == "+" else key))
+    result = "+".join((*parts, "literal-plus" if key == "+" else key))
+    if changes and (records := _key_normalizations.get()) is not None:
+        records.append((value, result, changes))
+    return result

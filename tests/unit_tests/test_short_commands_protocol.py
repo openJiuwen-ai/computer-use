@@ -157,6 +157,53 @@ def test_bare_numbers_preserve_the_observation_binding_across_deltas():
         assert parse(source[:split], source[split:]) == expected
 
 
+@pytest.mark.parametrize(
+    "source,standard",
+    [
+        ('key{"cmd+s"}|key"cmd+a"', "key{cmd+s}|key{cmd+a}"),
+        ("key{　cmd+s　}|key{\xa0Enter\xa0}", "key{cmd+s}|key{Enter}"),
+        (
+            "scroll 7 down　2|scroll[1] down\xa02|scroll(1,2) up\u202f.5",
+            "scroll 7 down 2|scroll[1] down 2|scroll(1,2) up 0.5",
+        ),
+        (r'key@w5[7]{ "Cmd\u002bn" }*2|key[]"?"', "key@w5[7]{Cmd+n}*2|key[]{?}"),
+        (r'wait@w3"甲|乙\"]"|wait 500', r'wait@w3["甲|乙\"]"]|wait 500'),
+        ("scroll 17 Down .5*2|scroll[3] RIGHT|scroll up .25", "scroll 17 down 0.5*2|scroll[3] right|scroll up 0.25"),
+    ],
+)
+def test_argument_aliases_produce_the_same_command_at_every_split(source, standard):
+    expected = parse(standard)
+    assert parse(*source) == expected
+    for split in range(len(source) + 1):
+        assert parse(source[:split], source[split:]) == expected
+
+
+def test_double_and_right_keep_number_semantics_until_execution():
+    assert parse(*"double 0|right 12*2") == [
+        Command("double", Target("number", 0)),
+        Command("right", Target("number", 12), repeat=2, end="observe"),
+    ]
+
+
+@pytest.mark.parametrize("op", ["click", "double", "right"])
+def test_single_axis_point_is_only_a_hint_and_does_not_dispatch(op):
+    parser = Parser()
+    assert list(parser.feed(f"key{{Enter}}|{op}( 123 )")) == [Command("key", value="Enter")]
+    with pytest.raises(ValueError, match="control") as error:
+        list(parser.finish())
+    assert "123" not in str(error.value)
+    assert parser.ambiguous_pointer == (op, 123)
+
+
+@pytest.mark.parametrize("raw", ["`click(174)`", "接下来打开菜单。\nclick(174)"])
+def test_wrapping_preserves_an_ambiguous_pointer_for_feedback_only(raw):
+    parser = Parser()
+    assert list(parser.feed(raw)) == []
+    with pytest.raises(ValueError, match="control"):
+        list(parser.finish())
+    assert parser.ambiguous_pointer == ("click", 174)
+
+
 def test_numeric_app_window_and_control_references_stay_distinct():
     app = Target("app", 5)
     assert parse("open@5|read@5|open@w5|click@5[5]|open[5]|open 5") == [
@@ -433,6 +480,9 @@ def test_wait_and_escaped_control_name():
         "select 3 $1",
         'type 5 "内容"',
         "close 5",
+        "close[1]",
+        "close(1,2)",
+        "close@w3[]",
         "key{Tab}*0",
         "scroll down 0",
         "scroll 17",
@@ -446,6 +496,23 @@ def test_wait_and_escaped_control_name():
         "drag(1,2)",
         "open<>",
         "key{}",
+        'key{""}',
+        'key{"cmd+s" "cmd+n"}',
+        'key"cmd+s" "cmd+n"',
+        'key{"cmd+s|click[1]"}',
+        r'key"cmd+s\u007d|click[1]"',
+        'key"cmd+a" extra',
+        r'key"Cmd+\nS"',
+        'wait" "',
+        'wait"完成" read',
+        'wait[1]"完成"',
+        "double 5,6",
+        "right 5 6",
+        "double\n5|click 3",
+        "right 3\n*2",
+        "scroll Down .0",
+        "scroll[1] Down .",
+        "scroll Up -.5",
         "read[1]>$0",
         'fill[1]~"未授权"',
         'type["x"]"a"junk',

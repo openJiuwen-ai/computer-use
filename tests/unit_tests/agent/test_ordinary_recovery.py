@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from computer_use.protocol.validation import normalize_key
 from computer_use.session.results import displayed_read
 
 from computer_use_agent import AgentConfig
@@ -16,10 +17,18 @@ from computer_use_agent.cli.panel_trace import Trace
 from computer_use_agent.ordinary import DeepCommandAgent
 
 
-def run(outputs, *, panel=False, buffered=False):
+def run(outputs, *, panel=False, buffered=False, validate_keys=False):
     model_inputs, records = [], []
     device = Mock()
     device.execute.return_value = {"status": "dispatched", "target": "一项"}
+    if validate_keys:
+
+        def execute(step):
+            if step.op == "key":
+                normalize_key(step.value, macos=True)
+            return device.execute.return_value
+
+        device.execute.side_effect = execute
     device.observe.side_effect = displayed_read(
         lambda: SimpleNamespace(text=f"当前画面{device.observe.call_count}", screenshot=None)
     )
@@ -137,6 +146,59 @@ def test_completion_needs_a_standalone_output_and_prompt_uses_the_right_dialect(
     assert finish in feedback(inputs[1])["repair"]
     assert "任务完成。" not in str(inputs[1])
     device.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(("buffered", "tail"), [(False, "|错误后缀"), (False, ""), (True, "")])
+def test_argument_recovery_keeps_raw_trace_and_only_normalized_attempts_in_history(buffered, tail):
+    raw = '  key{"cmd+s"}|fill[4]"行1\n行2"|wait"甲|乙"|scroll 4 Down .5*2|key"cmd+n"' + tail
+    inputs, device, records = run([raw, "done"], buffered=buffered)
+    assert [item.args[0].op for item in device.execute.call_args_list] == [
+        "key",
+        "fill",
+        "wait",
+        "scroll",
+        "scroll",
+        "key",
+    ]
+    assert inputs[1][-2].content.strip() == r'key{cmd+s}|fill[4]"行1\n行2"|wait["甲|乙"]|scroll 4 down 0.5*2|key{cmd+n}'
+    assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
+    assert [(r["source"], r["normalized"], r["reason"]) for k, r in records if k == "command_normalized"] == [
+        ('key{"cmd+s"}', "key{cmd+s}", "quoted_key"),
+        ('wait"甲|乙"', 'wait["甲|乙"]', "quoted_wait"),
+        ("scroll 4 Down .5*2", "scroll 4 down 0.5*2", "scroll_spelling"),
+        ('key"cmd+n"', "key{cmd+n}", "quoted_key"),
+    ]
+
+
+def test_buffered_invalid_tail_does_not_commit_repaired_commands():
+    inputs, device, _ = run(['key{"cmd+s"}|错误后缀', "done"], buffered=True)
+    device.execute.assert_not_called()
+    assert "cmd+s" not in str(inputs[1])
+
+
+@pytest.mark.parametrize("raw", ['key"cmd+s"|type~"正文"', '\x60key"cmd+s"|key{Enter}\x60'])
+def test_normalization_is_attached_only_to_the_repaired_action(raw):
+    _, _, records = run([raw, "done"])
+    assert [(r["name"], r["normalized"]) for k, r in records if k == "command_normalized"] == [("key", "key{cmd+s}")]
+
+
+@pytest.mark.parametrize("wrap", ["`{}`", "  ```text\n   {}\n```"])
+def test_wrapped_history_excludes_unattempted_actions_after_a_failed_key(wrap):
+    raw = wrap.format('key"cmd+s"|key{Cmd+Cmd+S}|key"cmd+n"')
+    inputs, device, _ = run([raw, "done"], validate_keys=True)
+    assert [item.args[0].value for item in device.execute.call_args_list] == ["cmd+s", "Cmd+Cmd+S"]
+    assert inputs[1][-2].content == "key{cmd+s}|key{Cmd+Cmd+S}"
+    assert "cmd+n" not in str(inputs[1])
+
+
+def test_sdk_normalization_is_linked_to_actual_key_call_only():
+    _, _, records = run(["key{Tab}|key{Opt + S}|key{Cmd+Cmd+S}", "done"], validate_keys=True)
+    fixes = [r for k, r in records if k == "command_normalized"]
+    assert len(fixes) == 1
+    fix = fixes[0]
+    assert (fix["source"], fix["normalized"], fix["reason"]) == ("Opt + S", "alt+s", "key_spelling")
+    assert fix["changes"] == ["spacing", "alias", "uppercase"]
+    assert fix["callId"] == [r["callId"] for k, r in records if k == "call" and r["name"] == "key"][1]
 
 
 def test_invalid_suffix_retains_only_the_real_prefix_and_its_receipts():
