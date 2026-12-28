@@ -233,6 +233,7 @@ with app.watch(window=window_ref, fps=10, require_exact=True) as stream:
 ```
 
 - `latest()` 取最新帧。`wait_changed()` 等待画面变化，超时返回 `None`。跳过中间帧时，`dirty` 可能覆盖全图。
+- macOS 的共享桌面流（含区域裁剪）在 `latest()` 开始时检查最近确认。若早于 125 毫秒或一个采集周期中较长的时间，SDK 请求同一来源补采。未在预算内取得合格画面时报错。检查指定输入之后的画面请显式传入检查点。
 - 操作返回后立即记录 `mark = stream.checkpoint()`，再调用 `stream.latest(confirmed_after=mark, timeout=0.3)`。静止画面也能获得新确认。超时抛出 `ComputerUseError`，操作效果仍需核对画面或控件状态。
 - `render()` 按尺寸和字节上限输出 JPEG 或 PNG，同帧同规格可复用编码结果。用 `point = image.source_point((x, y))` 将输出图上的点映射回原帧，再用 `first.screen_point(*point)` 转为采集时的屏幕坐标。
 - `app.read(view="image")` 和 `app.read(view="both")` 优先复用窗口身份、几何和时间均符合要求的帧，否则按原窗口截图。没有现成帧流时，频繁读图才尝试自动订阅，空闲后释放。设置 `COMPUTER_USE_LIVE_OBSERVATION=0` 可关闭自动订阅。

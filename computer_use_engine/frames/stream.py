@@ -72,13 +72,16 @@ class Frame:
 class FrameStream:
     """Each subscription has its own cursor, including when sharing a producer."""
 
-    def __init__(self, ring, stop, *, renderer=None, validate=None, renew=None, confirm=None, monotonic=True):
+    def __init__(
+        self, ring, stop, *, renderer=None, validate=None, renew=None, confirm=None, monotonic=True, max_age_ns=None,
+    ):
         self._ring = ring
         self._stop = stop
         self._renderer = renderer
         self._validate = validate
         self._renew = renew
         self._confirm = confirm
+        self._max_age_ns = max_age_ns
         self._monotonic = monotonic
         self._lock = RLock()
         self._closed = False
@@ -134,6 +137,11 @@ class FrameStream:
             raise local_failure("timeout must be finite")
         # Native marks may use QPC on Python versions whose event loop uses GetTickCount64.
         started_ns = frame_clock_ns()
+        # Quiet displays can stop delivering frames before the final repaint.
+        # Pin the cutoff once, so a slow sample need not chase a moving deadline.
+        # wait_changed retains its content-version semantics.
+        if after is None and self._max_age_ns is not None:
+            confirmed_after = max(1, confirmed_after or 0, started_ns - self._max_age_ns)
         started = time.monotonic()
         deadline = started + max(0.0, timeout)
         confirm = self._confirm if confirmed_after is not None else None
