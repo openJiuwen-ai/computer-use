@@ -45,6 +45,19 @@ def navigation_hint(panel):
     )
 
 
+def navigation_review(panel, count):
+    warning = "两个窗口的回读内容反复相同。逐项核对任务和历史回读，停止来回切换。"
+    gap = "只继续处理有具体缺口的事项，勿重放可能已生效的操作。"
+    if count >= 6:
+        gap = "已多次复核。不要再次打开这两个相同界面。若无获取新证据的方法，立即说明哪些项未确认。"
+    end = (
+        "全部满足用 DONE，无法确认用 UNVERIFIED。"
+        if panel
+        else ("证据齐全单独输出 done 或用双引号回答。无法确认用双引号说明已完成项和具体缺口。")
+    )
+    return warning + gap + end
+
+
 def repeat_check(panel):
     uncertain = "结果不明用 UNVERIFIED。" if panel else "最终仍无证据，用双引号报告哪些已完成、哪些不能确认。"
     return (
@@ -52,6 +65,18 @@ def repeat_check(panel):
         "核对第一次操作的结果。未收到结果并不代表操作失败，不要用再次提交来验证。"
         "先做其他未完成的独立事项。若已核查过且没有新证据，立即说明缺口，无需再查相同页面。"
         "仅在有证据表明本次不会造成重复效果或用户明确要求重复时，才重新发出动作。" + uncertain
+    )
+
+
+def requested_revisits(task):
+    """Repeated observation may itself be the task. Ignore quoted material and duplicate prevention."""
+    return bool(
+        re.search(
+            r"轮询|监[测控视]|直到|每隔|定时|往返|来回|(?:反复|重复|持续|多次)(?:查看|读取|切换|打开|核对|检查|观察|刷新)"
+            r"|\b(?:monitor\w*|poll\w*|until|repeatedly|repeat (?:the )?(?:check|read|switch)\w*)\b",
+            _QUOTED.sub("…", task),
+            re.IGNORECASE,
+        )
     )
 
 

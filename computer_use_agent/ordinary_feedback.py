@@ -204,25 +204,6 @@ def _signature(view):
     return hash((text, view[-1]["image_url"]["url"]))
 
 
-_CURRENT_WINDOW = re.compile(r"^Window (\d+): .*\bcurrent\b.*$", re.MULTILINE)
-_OTHER_WINDOW = re.compile(r"^(?:Window |Interface source )\d+:", re.MULTILINE)
-_ROW_NUMBER = re.compile(r"^([ \t]*)\d+ (?=[a-zA-Z\[])", re.MULTILINE)
-
-
-def _navigation_signature(view):
-    """An advisory comparison, never authority to rebind or suppress an input."""
-    if _control_view(view):
-        text = view[0]["text"]
-        current = _CURRENT_WINDOW.search(text)
-        if current:
-            app = next((s for s in text.splitlines() if s.startswith("App: ")), "")
-            start = current.end()
-            body = _OTHER_WINDOW.split(text[start:], 1)[0]
-            if _ROW_NUMBER.search(body):
-                return hash((app, current[1], _ROW_NUMBER.sub(r"\1", body)))
-    return _signature(view)
-
-
 def _focused_date(actions, view):
     if len(actions) != 1 or actions[0].op != "click" or not _control_view(view):
         return None
@@ -609,12 +590,12 @@ class ActionProgress:
             )
         return None
 
-    def check(self, decision, view):
+    def check(self, decision, view, window):
         rows = decision.desktop_receipts
         # A read, menu and failed click may alternate indefinitely while the
         # same few screens keep returning. This signal only guides the model.
         if view and not decision.syntax_only:
-            screen = _navigation_signature(view)
+            screen = window.signature() if window else _signature(view)
             self.revisits = self.revisits + 1 if screen in self._views else 0
             self._views.append(screen)
             # Use a document only for a navigation hint. It cannot establish

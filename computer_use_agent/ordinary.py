@@ -20,6 +20,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage, SystemMessage, User
 from .activity import DesktopPause, build_idle_probe
 from .connection import turn_updates
 from .ordinary_feedback import ActionProgress, batch_extras, latest_view, observed_evidence
+from .ordinary_navigation import Navigation, current_window
 from .ordinary_prompt import (
     ANSWER_REPAIR,
     PROGRESS_HINT,
@@ -33,6 +34,7 @@ from .ordinary_prompt import (
     mixed_answer,
     multiple_clauses,
     navigation_hint,
+    navigation_review,
     quoted_input,
     repeat_check,
 )
@@ -127,8 +129,14 @@ def _feedback_message(content, task=None):
     return UserMessage(content=json.dumps(content, ensure_ascii=False, default=str))
 
 
-def _feedback(decision, hint=None, *, task=None, syntax_errors=0, folded=0, clicks=0, evidence=None, notices=()):
+def _feedback(
+    decision, hint=None, *, task=None, syntax_errors=0, folded=0, clicks=0, evidence=None, notices=(), navigation=None
+):
     content = {}
+    if navigation and navigation.elsewhere:
+        content["observed_elsewhere"] = navigation.elsewhere
+    if navigation and navigation.reviewing:
+        content["navigation_cycle"] = navigation.count
     if decision.error:
         if task is not None:
             content["receipts"] = decision.receipts
@@ -505,6 +513,7 @@ class CommandTurn:
         self.mixed_reply = False
         self.transient = False
         self.review_at = None
+        self.navigation = None
         self.scroll_cycle = False
         self.skipped = False
         self.choosing_window = False
@@ -526,6 +535,8 @@ class CommandTurn:
         current = _task_text(self.query if host.clarification else self.reminder, self.updates)
         self.task_text = self.reminder if host.clarification else current
         self.multi_goal = host.facts.multi_goal or multiple_clauses(current)
+        if self.multi_goal:
+            self.navigation = Navigation(self.task_text)
 
     def _messages(self):
         host = self.host
@@ -556,7 +567,8 @@ class CommandTurn:
             and not self.progress.scroll.explicit
             and not long_dropdown(view_text)
         )
-        reviewing = self.iteration == self.review_at or self.repeat
+        cycle = self.navigation and self.navigation.reviewing
+        reviewing = self.iteration == self.review_at or self.repeat or cycle
         scroll_warning = self.progress.scroll.period and not self.progress.scroll.explicit
         needs_guidance = self.choosing_window or stalled or scroll_warning
         failed = self.progress.failures.count >= 2
@@ -579,6 +591,8 @@ class CommandTurn:
                 instruction = repeat_check(host.panel)
             elif self.iteration == self.review_at:
                 instruction = completion_check(host.panel)
+            elif cycle:
+                instruction = navigation_review(host.panel, self.navigation.count)
             elif failed:
                 instruction = (
                     "重复输入未派发。下一步必须换操作。优先核对焦点，改用键盘导航或其他可见控件。"
@@ -667,6 +681,7 @@ class CommandTurn:
         if decision.end == "finish" or decision.control is not None:
             done = decision.control is None or (decision.end is None and decision.control == "DONE")
             can_review = self.review_at is None and self.iteration + 1 < host.config.max_iterations
+            cycle = self.navigation and self.navigation.reviewing
             reason = None
             if done and (self.scroll_cycle or self.multi_goal):
                 reason = "scroll_cycle" if self.scroll_cycle else "multiple_clauses"
@@ -674,11 +689,15 @@ class CommandTurn:
                 # A retry that dropped a rejected action can look like a valid final answer.
                 if self.mixed_reply:
                     reason = "mixed_reply"
-                elif any(row.get("status") in ("dispatched", "verified") for row in host.progress):
+                elif cycle or any(row.get("status") in ("dispatched", "verified") for row in host.progress):
                     if describes_next_step(decision.control):
                         reason = "progress_reply"
                     elif self.multi_goal and claims_completion(decision.control):
                         reason = "completion_claim"
+            if cycle and (done or reason == "completion_claim"):
+                # The current reply already answers a goal review. An actual next step
+                # still resets the cycle and preserves the later completion check.
+                reason = None
             if can_review and not decision.error and reason:
                 self.review_at = self.iteration + 1
                 if host.trace:
@@ -702,8 +721,11 @@ class CommandTurn:
             )
         # A deferred input can have a committed memo prefix. Keep its receipt
         # without treating the prefix as a new viewport or resetting the loop.
+        window = current_window(view)
+        if self.navigation:
+            self.navigation.record(decision, window, view, evidence)
         if not deferred:
-            self.warning = self.progress.check(decision, view)
+            self.warning = self.progress.check(decision, view, window)
             self.warning = self.progress.repeated_edit(decision, view) or self.warning
         failures = self.progress.failures
         if hint := failures.record(decision, view, self.turns, evidence, previous):
@@ -716,6 +738,14 @@ class CommandTurn:
             if failures.skipped >= 3:
                 return "UNVERIFIED" if host.panel else "同一输入多次未派发，已停止重复尝试。任务尚未完成。"
         self.scroll_cycle |= bool(self.progress.scroll.period)
+        if self.navigation and self.navigation.reviewing:
+            if host.trace and self.navigation.count == 4:
+                host.trace.record("completion_review", reason="navigation_cycle")
+            if self.navigation.exhausted:
+                if host.trace:
+                    host.trace.record("navigation_stopped", reads=self.navigation.count)
+                return "UNVERIFIED" if host.panel else "已停止在相同窗口间反复核对，任务结果仍未确认。"
+            self.navigation.fold(self.turns)
         self.progress.fold_click(self.turns, decision, view, evidence)
         clicks = self.progress.click_count
         folded = 0
@@ -729,6 +759,7 @@ class CommandTurn:
         self.latest = _feedback(
             decision,
             self.warning,
+            navigation=self.navigation,
             task=self.reminder,
             syntax_errors=self.syntax_errors,
             folded=folded,
