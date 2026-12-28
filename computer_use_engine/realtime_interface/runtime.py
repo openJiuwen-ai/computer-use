@@ -15,6 +15,8 @@ from computer_use import ActionImpact
 from .desktop import Desktop, Observation
 from .protocol import lines, parse
 
+MENU_SETTLE_MS = 330
+
 
 @dataclass(frozen=True, slots=True)
 class Receipt:
@@ -29,6 +31,7 @@ class Receipt:
     effect: str | None = None
     impact: ActionImpact | None = field(default=None, repr=False)
     action_receipt: object | None = field(default=None, repr=False)
+    feedback: dict = field(default_factory=dict, repr=False)
     _owner: object = field(default=None, repr=False)
 
     def belongs_to(self, owner: object) -> bool:
@@ -37,7 +40,7 @@ class Receipt:
     @property
     def ok(self) -> bool:
         """Whether the SDK accepted the operation. Task success needs separate evidence."""
-        return self.status in {"verified", "dispatched", "requested"}
+        return self.status in {"verified", "dispatched", "requested", "read"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +64,10 @@ class Runtime:
         self,
         mode: str = "hybrid",
         *,
-        interval: float = 0.18,
+        app: str | None = None,
+        title: str | None = None,
+        interval: float | None = 0.18,
+        prefer_diff: bool = False,
         action_gap: float = 0.05,
         max_side: int = 1600,
         history: int = 2048,
@@ -69,12 +75,20 @@ class Runtime:
     ):
         if mode not in {"ax", "image", "hybrid"}:
             raise ValueError("Expected ax, image or hybrid")
-        if not math.isfinite(interval) or interval <= 0:
+        if bool(app) != bool(title) or (app and mode != "hybrid"):
+            raise ValueError("Window scope requires an app, an exact title and hybrid mode")
+        if interval is not None and (not math.isfinite(interval) or interval <= 0):
             raise ValueError("Expected a finite positive sample interval in seconds")
         if not math.isfinite(action_gap) or action_gap < 0:
             raise ValueError("Expected a finite nonnegative action gap in seconds")
         if not all(isinstance(n, int) and n > 0 for n in (max_side, history, frame_history)):
             raise ValueError("Expected positive image and history limits")
+        # A patch is only meaningful when the caller sees every observation.
+        if prefer_diff and interval is not None:
+            raise ValueError("SDK diffs require on-demand observation (interval=None)")
+        self._prefer_diff = prefer_diff
+        self._app, self._title = app, title
+        self._requested = False
         self._mode, self._max_side = mode, max_side
         self._interval, self._gap = interval, action_gap
         self._owner = object()
@@ -96,7 +110,9 @@ class Runtime:
         with self._state:
             if self._closed or self._thread:
                 raise RuntimeError("Runtime instances are single-use")
-            self._desktop = Desktop(self._mode, self._max_side)
+            self._desktop = Desktop(
+                self._mode, self._max_side, app=self._app, title=self._title, prefer_diff=self._prefer_diff
+            )
             self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
             try:
                 self._thread.start()
@@ -148,6 +164,11 @@ class Runtime:
             with self._state:
                 if self._closed:
                     return
+                if self._interval is None:
+                    self._state.wait_for(lambda: self._closed or self._requested)
+                    if self._closed:
+                        return
+                    self._requested = False
                 floor = self._floor
                 began = time.monotonic_ns()
             seq += 1
@@ -163,6 +184,7 @@ class Runtime:
                 if began < self._barrier_ns:
                     # The input crossed this sample. It cannot be the post-input observation.
                     self._record("crossed", seq, started_ns=began, detail=error or "")
+                    self._requested = True
                     continue
                 self._error = error
                 if frame is None:
@@ -179,6 +201,8 @@ class Runtime:
                         confirmed_at=pixels.confirmed_at if pixels else None,
                     )
                 self._state.notify_all()
+                if self._interval is None:
+                    continue
                 remaining = self._interval - (time.monotonic_ns() - began) / 1e9
                 self._state.wait_for(
                     lambda began=began: self._closed or began < self._barrier_ns, timeout=max(0, remaining)
@@ -195,6 +219,10 @@ class Runtime:
                 floor = max(self._barrier_ns, after.finished_ns if after else 0)
                 return self._closed or self._error or (self._frames and self._frames[-1].started_ns >= floor)
 
+            if self._interval is None and (self._error or not ready()):
+                self._error = None
+                self._requested = True
+                self._state.notify_all()
             if not self._state.wait_for(ready, timeout):
                 raise TimeoutError("No matching desktop observation yet")
             self._active()
@@ -202,10 +230,10 @@ class Runtime:
                 raise RuntimeError(self._error)
             return self._frames[-1]
 
-    def execute(self, line: str, *, frame: Observation) -> Receipt:
+    def execute(self, line: str, *, frame: Observation, cancel: threading.Event | None = None) -> Receipt:
         """Execute exactly one command relative to the frame supplied to the decision maker."""
         with self._batch:
-            return self._execute(line, frame)
+            return self._execute(line, frame, cancel)
 
     def execute_stream(self, chunks: Iterable[str], *, frame: Observation) -> tuple[Receipt, ...]:
         """Take text deltas. The first complete line acquires the writer until batch completion."""
@@ -229,7 +257,7 @@ class Runtime:
                     break
         return tuple(results)
 
-    def _execute(self, line: str, frame: Observation) -> Receipt:
+    def _execute(self, line: str, frame: Observation, cancel=None) -> Receipt:
         with self._input:
             with self._state:
                 self._active()
@@ -237,21 +265,37 @@ class Runtime:
                     raise ValueError("Decision frame belongs to another runtime")
                 started = self._record("request", frame.id, request=line).at_ns
             dispatch = None
+            feedback = {}
             effect = code = impact = action_receipt = None
             try:
                 command = parse(line)
-                with self._state:
-                    self._state.wait_for(lambda: self._closed, timeout=max(0, self._ready - time.monotonic()))
-                    self._active()
-                with self._desktop.prepare(command, frame) as send:
+                lookup = command.op in {"list_apps", "list_windows"}
+                if not lookup:
+                    with self._state:
+                        self._state.wait_for(lambda: self._closed, timeout=max(0, self._ready - time.monotonic()))
+                        self._active()
+                with self._desktop.prepare(command, frame) as (send, feedback):
                     with self._state:
                         self._active()
-                        dispatch = self._record("dispatch", frame.id, request=line).at_ns
+                        if cancel is not None and cancel.is_set():
+                            raise RuntimeError("Input cancelled before dispatch")
+                        if not lookup:
+                            dispatch = self._record("dispatch", frame.id, request=line).at_ns
                     result = send()
-                    if command.op == "open":
+                    if lookup:
+                        status, detail = "read", ""
+                        feedback["result"] = result
+                    elif isinstance(result, dict):
+                        status = result.pop("status")
+                        detail = result.get("method", "")
+                        feedback.update(result)
+                    elif command.op == "open" and command.window is None:
                         status, detail = "requested", str(result.preparation or "Foreground read returned")
                     else:
                         status, detail, impact = result.status, result.detail, result.impact
+                        feedback["observation"] = getattr(result, "observation_status", None)
+                        if reason := getattr(result, "observation_error", None):
+                            feedback["observation_error"] = str(reason)
             except Exception as error:  # noqa: BLE001 - a failed SDK call may have already sent input
                 status = "error"
                 code = getattr(error, "code", type(error).__name__)
@@ -259,10 +303,21 @@ class Runtime:
                 effect = getattr(error, "effect", "unknown" if dispatch else "none")
                 impact = getattr(error, "impact", None)
                 action_receipt = getattr(error, "action_receipt", None)
+                if activation := getattr(error, "activation", None):
+                    feedback["activation"] = activation
             with self._state:
                 finished = time.monotonic_ns()
                 if dispatch is not None:
-                    self._ready = time.monotonic() + self._gap
+                    # Top up only the time until the next input. Observations need not wait.
+                    gap = self._gap
+                    if (
+                        command.op == "click"
+                        and not command.button
+                        and feedback.get("role") == "menu_item"
+                        and status in {"verified", "dispatched"}
+                    ):
+                        gap = max(gap, MENU_SETTLE_MS / 1000)
+                    self._ready = time.monotonic() + gap
                     self._floor = time.time()
                 receipt = Receipt(
                     line,
@@ -276,6 +331,7 @@ class Runtime:
                     effect=effect,
                     impact=impact,
                     action_receipt=action_receipt,
+                    feedback=feedback,
                     _owner=self._owner,
                 )
                 self._record("receipt", frame.id, request=line, receipt=receipt)

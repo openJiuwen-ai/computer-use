@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import unittest
@@ -154,23 +155,15 @@ class DesktopTests(unittest.TestCase):
                 self.assertIn("outside", results[-1].detail)
                 self.assertIsNone(results[-1].dispatch_ns)
 
-    def test_hybrid_survives_one_unavailable_channel(self):
-        with rig() as (rt, writer, reader, _):
-            reader.list_apps.side_effect = RuntimeError("AX unavailable")
-            with rt:
-                obs = rt.observe(timeout=2)
-                self.assertIn("AX unavailable", obs.issues[0])
-                self.assertFalse(rt.execute("click 0", frame=obs).ok)
-                self.assertTrue(rt.execute("click 0 0", frame=obs).ok)
-                writer.click.assert_called_once()
-        with rig() as (rt, _, reader, camera):
-            camera.watch.side_effect = RuntimeError("No stream")
-            with rt:
-                obs = rt.observe(timeout=2)
-                self.assertIn("No stream", obs.issues[0])
-                self.assertIsNone(obs.image)
-                self.assertTrue(rt.execute("click 0", frame=obs).ok)
-                reader.click.assert_called_once()
+    def test_hybrid_reports_missing_channel_instead_of_delivering_a_partial_frame(self):
+        for channel in ("AX", "image"):
+            with self.subTest(channel=channel), rig() as (rt, writer, reader, camera):
+                op = reader.list_apps if channel == "AX" else camera.watch
+                op.side_effect = RuntimeError(channel + " unavailable")
+                with rt, self.assertRaisesRegex(RuntimeError, channel + " unavailable"):
+                    rt.observe(timeout=2)
+                self.assertEqual(rt.frames_since(), ())
+                writer.click.assert_not_called()
 
     def test_confirmation_advances_on_unchanged_pixels(self):
         camera = connection()
@@ -238,7 +231,8 @@ class RuntimeTests(unittest.TestCase):
             results = rt.execute_batch(['open "Example App"', 'type "keep spaces  "', "key tab"], frame=frame)
             self.assertEqual([r.status for r in results], ["requested", "dispatched", "dispatched"])
             writer.app.assert_called_once_with("Example App")
-            writer.type_text.assert_called_once_with("keep spaces  ")
+            writer.paste.assert_called_once_with("keep spaces  ")
+            self.assertEqual(results[1].feedback["text_channel"], "paste")
             with self.assertRaises(TypeError):
                 rt.execute_batch("key a", frame=frame)
             self.assertEqual(rt.execute_stream([], frame=frame), ())
@@ -372,3 +366,204 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(rt.events_since(events[-2].seq), (events[-1],))
         with self.assertRaises(RuntimeError):
             rt.execute("key b", frame=frame)
+
+
+def captured(text, role="button", native=12, *, screenshot=None, member=True):
+    windows = [{"ref": 3, "native_window": 12, "current": True, "title": "Draft"}]
+    meta = {"application": "A", "windows": windows, "input_state": "member" if member else "other"}
+
+    def details(*, element=None, length):
+        if element is None:
+            data = "Captured interface metadata: " + json.dumps(meta)
+        else:
+            source = json.dumps({"scope": ["app", 7, native]})
+            box = json.dumps({"space": "macos:screen", "x": -7, "y": 11, "width": 2, "height": 2})
+            data = f'Details\nSource: {source}\n\t"role": "{role}"\n\t"geometry.bounds": {box}\n'
+        return SimpleNamespace(text=data, next=None)
+
+    return SimpleNamespace(text=text, read_details=details, screenshot=screenshot)
+
+
+class HybridTests(unittest.TestCase):
+    def test_demand_pair_rechecks_ax_and_discards_crossed_tree(self):
+        with rig(interval=None) as (rt, writer, reader, _):
+            read = reader.app.return_value.read
+            read.side_effect = [captured("A"), captured("A"), captured("B")]
+            with rt:
+                first = rt.observe(timeout=2)
+                self.assertEqual(first.state()["tree"], "A")
+                receipt = rt.execute("key enter", frame=first)
+                self.assertEqual(read.call_count, 1)
+                second = rt.observe(after=receipt, timeout=2)
+                self.assertEqual(read.call_count, 3)
+                self.assertEqual(second.state()["tree"], "B")
+                self.assertIsNotNone(second.image)
+                self.assertGreaterEqual(second.started_ns, receipt.finished_ns)
+                self.assertEqual(writer.press_key.call_count, 1)
+
+    def test_axpress_binds_original_checkbox_and_inline_menu_only(self):
+        for role, native, semantic in (
+            ("check_box", 12, True),
+            ("menu_item", 12, True),
+            ("menu_item", 25, False),
+            ("button", 12, False),
+        ):
+            with self.subTest(role=role, native=native), rig(interval=None) as (rt, writer, reader, _):
+                app = reader.app.return_value
+                app.read.return_value = captured("1 control", role, native)
+                element = app.element.return_value
+                element.perform_action.return_value = SENT
+                with rt:
+                    frame = rt.observe(timeout=2)
+                    result = rt.execute("click 1", frame=frame)
+                    self.assertTrue(result.ok, result)
+                    self.assertEqual(result.feedback["image_xy"], [2, 1])
+                    if semantic:
+                        element.perform_action.assert_called_once_with("AXPress")
+                        reader.click.assert_not_called()
+                    else:
+                        element.perform_action.assert_not_called()
+                        reader.click.assert_called_once()
+                    mouse = rt.execute("click 1 left", frame=frame)
+                    self.assertTrue(mouse.ok)
+                    self.assertEqual(element.perform_action.call_count, int(semantic))
+                    self.assertIs(reader.click.call_args.kwargs["target"], element)
+                    writer.click.assert_not_called()
+
+    def test_failed_press_is_not_a_pointer_retry(self):
+        with rig(interval=None) as (rt, _, reader, _):
+            app = reader.app.return_value
+            app.read.return_value = captured("1 checkbox", "check_box")
+            app.element.return_value.perform_action.side_effect = RuntimeError("uncertain")
+            with rt:
+                r = rt.execute("click 1", frame=rt.observe(timeout=2))
+                self.assertEqual((r.effect, r.status), ("unknown", "error"))
+                reader.click.assert_not_called()
+
+    def test_namespaces_have_distinct_connections(self):
+        with rig(interval=None) as (rt, writer, reader, _):
+            app = SimpleNamespace(
+                display_name="A", id=72, is_running=True, aliases=(), identifier="A.id", visible_window_count=1
+            )
+            writer.list_apps.return_value = [app]
+            writer.list_windows.return_value = SimpleNamespace(
+                windows=[SimpleNamespace(app_id=72, window_ref=3, title="Elsewhere")], stop_reasons=()
+            )
+            writer.show_window.return_value = SimpleNamespace(status="dispatched", observation_status="available")
+            reader.app.return_value.read.return_value = captured('Window 3: "Draft"; window=3\nTree: full\n1 button')
+            reader.show_window.return_value = SENT
+            with rt:
+                frame = rt.observe(timeout=2)
+                unknown = rt.execute('open "@window:3"', frame=frame)
+                self.assertEqual((unknown.code, unknown.effect), ("unknown_reference", "none"))
+                self.assertTrue(rt.execute("open window=3", frame=frame).ok)
+                reader.show_window.assert_called_once_with(window=3)
+                writer.show_window.assert_not_called()
+                rows = rt.execute("list_windows", frame=frame)
+                self.assertIsNone(rows.dispatch_ns)
+                self.assertEqual(rows.feedback["result"][0]["windows"][0]["title"], "Elsewhere")
+                self.assertTrue(rt.execute('open "@window:3"', frame=frame).ok)
+                writer.show_window.assert_called_once_with(window=3)
+
+    def test_scoped_window_uses_one_capture_and_directed_keyboard(self):
+        writer, reader = connection(), connection()
+        window = SimpleNamespace(title="Draft", app_id=7, window_ref=3, app_is_foreground=True)
+        reader.list_windows.return_value.windows = (window,)
+        buffer = BytesIO()
+        Image.new("RGB", (80, 60)).save(buffer, "PNG")
+        app = reader.app.return_value
+        app.read.return_value = captured("Other title\nTree: full\n1 button", screenshot=buffer.getvalue())
+        app.press_key.return_value = SENT
+        with (
+            patch(MODULE + ".desktop.Computer", side_effect=[writer, reader]),
+            Runtime(app="A", title="Draft", max_side=40, interval=None, action_gap=0) as rt,
+        ):
+            obs = rt.observe(timeout=2)
+            self.assertNotIn("Other title", obs.text)
+            self.assertTrue(rt.execute("key command+comma", frame=obs).ok)
+            app.press_key.assert_called_once_with("cmd+,", window=3)
+            writer.press_key.assert_not_called()
+            self.assertTrue(rt.execute("double_xy 10 10", frame=obs).ok)
+            app.point.return_value.at.assert_called_once_with((20, 20))
+            self.assertIs(reader.click.call_args.kwargs["target"], app.point.return_value.at.return_value)
+            app.read.assert_called_once_with(window=3, view="both", full=True, visual="never")
+            self.assertFalse(rt.execute("open B", frame=obs).ok)
+            self.assertFalse(rt.execute("list_windows", frame=obs).ok)
+
+    def test_cancel_before_send(self):
+        with rig(interval=None) as (rt, writer, _, _), rt:
+            cancel = threading.Event()
+            cancel.set()
+            result = rt.execute("key enter", frame=rt.observe(timeout=2), cancel=cancel)
+            self.assertEqual((result.status, result.dispatch_ns, result.effect), ("error", None, "none"))
+            writer.press_key.assert_not_called()
+
+    def test_argument_normalization(self):
+        self.assertEqual(parse('open {"app":"Editor"}'), parse('open "Editor"'))
+        self.assertEqual(parse("open “Editor”").alternate, "Editor")
+        self.assertEqual(parse("key command + grave").text, "cmd+\x60")
+        self.assertEqual(parse("scroll 2 down pages=0.5").pages, 0.5)
+        self.assertEqual(parse("scroll target=2 direction=up").ref, 2)
+        for raw in [
+            'open {"app":"A","app":"B"}',
+            'open {"name":"@window:2"}',
+            "open window=-2",
+            "click_xy 1",
+            "click 1 left left",
+        ]:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse(raw)
+
+    def test_optional_selection_requires_same_source_and_utf16_value(self):
+        from computer_use.realtime_interface.evidence import selection
+
+        def details(node):
+            lines = [
+                "Source: " + json.dumps({"session": 1, "node": node}),
+                '\t"role": "text_area"',
+                '\t"states.focused": true',
+                '\t"control_value.value": ' + json.dumps("👋X\nA"),
+                '\t"text.unit": "utf16_code_unit"',
+                '\t"text.selections": [{"start":2,"end":5}]',
+            ]
+            return SimpleNamespace(text="\n".join(lines), next=None)
+
+        app = MagicMock()
+        cap = MagicMock(text="3 text area (reports focus)")
+        cap.read_details.return_value = details(42)
+        now = app.element.return_value.read.return_value
+        now.text = "Element 3: text area"
+        now.read_details.return_value = details(42)
+        self.assertEqual(selection(cap, app), {"编号": 3, "选区[行,列]，终点不含": [[1, 2], [2, 2]]})
+        now.read_details.return_value = details(43)
+        self.assertIsNone(selection(cap, app))
+
+    def test_sdk_unavailable_caption_is_not_a_tree(self):
+        with rig(interval=None) as (rt, _, reader, _):
+            reader.app.return_value.read.return_value = captured("Window 1\nTree: unavailable")
+            with rt, self.assertRaisesRegex(RuntimeError, "Missing AX tree"):
+                rt.observe(timeout=2)
+            self.assertFalse(rt.frames_since())
+
+    def test_open_running_app_by_alias_selects_only_exact_window(self):
+        with rig(interval=None) as (rt, writer, _, _):
+            app = SimpleNamespace(
+                display_name="Alpha", id=9, identifier="a", aliases=["Editor"], is_running=True, visible_window_count=1
+            )
+            writer.list_apps.return_value = [app]
+            writer.list_windows.return_value = SimpleNamespace(
+                windows=[SimpleNamespace(app_id=9, window_ref=12)], stop_reasons=()
+            )
+            writer.show_window.return_value = SimpleNamespace(status="verified", observation_status="available")
+            with rt:
+                result = rt.execute('open "Editor"', frame=rt.observe(timeout=2))
+                self.assertTrue(result.ok, result)
+                writer.show_window.assert_called_once_with(window=12)
+                writer.app.assert_not_called()
+
+    def test_read_only_diffs_are_never_based_on_unpublished_background_samples(self):
+        with self.assertRaisesRegex(ValueError, "on-demand"):
+            Runtime(prefer_diff=True)
+        with rig(interval=None, prefer_diff=True) as (rt, _, reader, _), rt:
+            rt.observe(timeout=2)
+            reader.app.return_value.read.assert_called_once_with(view="tree", full=False, visual="never")

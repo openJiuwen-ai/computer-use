@@ -20,6 +20,9 @@ class Action:
     end: tuple[int, int] | None = None
     direction: str = ""
     pages: float = 1.0
+    button: str = ""
+    window: int | None = None
+    alternate: str | None = None
 
 
 def _numbers(words: list[str]) -> list[int]:
@@ -28,27 +31,80 @@ def _numbers(words: list[str]) -> list[int]:
     return [int(w) for w in words]
 
 
+def _unique(pairs):
+    data = dict(pairs)
+    if len(pairs) != len(data):
+        raise ValueError("Duplicate application name")
+    return data
+
+
+def _open(arg):
+    """A catalogue reference and a window in the AX observation are different namespaces."""
+    if match := re.fullmatch(r'(?:(?:app[ \t]+)?("(?:[^"\\]|\\.)+")[ \t]+)?window=([0-9]+)', arg):
+        return Action("open", text=json.loads(match[1]) if match[1] else "", window=int(match[2]))
+    if arg.startswith("window="):
+        raise ValueError("Expected open window=N from this observation")
+    if arg.startswith("{"):
+        obj = json.loads(arg, object_pairs_hook=_unique)
+        name = obj.get("app", obj.get("name"))
+        if (
+            len(obj) != 1
+            or not isinstance(name, str)
+            or not name.strip()
+            or not name.isprintable()
+            or name.strip().startswith(("@", "window=", "{"))
+        ):
+            raise ValueError("Expected a single application name")
+        return Action("open", text=name.strip())
+    if arg.startswith('app "'):
+        arg = arg[4:]
+    text = json.loads(arg) if arg.startswith('"') else arg
+    if not text.strip():
+        raise ValueError("Expected an application name")
+    alt = None
+    if match := re.fullmatch(r"“([\w-]+(?: [\w-]+)*)”|app[ \t]+(.+)", arg):
+        alt = match[1] or match[2]
+    return Action("open", text=text.strip(), alternate=alt)
+
+
 def parse(line: str) -> Action:
     """Parse one complete command. Embedded newlines must be JSON escaped."""
     if "\n" in line or "\r" in line:
         raise ValueError("One command per line. Escape literal line breaks in a JSON string")
     parts = line.split(maxsplit=1)
+    if parts and parts[0] in {"list_apps", "list_windows"}:
+        query = parts[1].removeprefix("query=") if len(parts) == 2 else ""
+        return Action(parts[0], text=json.loads(query) if query.startswith('"') else query)
+    if parts == ["focus_window"]:
+        return Action("focus_window")
     if len(parts) != 2:
         raise ValueError("Expected a command and its arguments")
     name, arg = parts[0].lower(), parts[1]
-    if name in {"type", "paste", "open"}:
+    if name == "open":
+        return _open(arg.strip())
+    if name in {"type", "paste"}:
         text = json.loads(arg) if arg.lstrip().startswith('"') else arg
         if not isinstance(text, str) or not text:
             raise ValueError(f"Expected {name} followed by text or a JSON string")
         return Action(name, text=text)
     if name == "key":
-        return Action(name, text=re.sub(r"\s*\+\s*", "+", arg.strip()))
+        key = re.sub(r"\s*\+\s*", "+", arg.strip()).lower()
+        modifiers, sep, last = key.rpartition("+")
+        prefix = "+".join(
+            {"command": "cmd", "option": "alt", "control": "ctrl"}.get(k, k) for k in modifiers.split("+")
+        )
+        return Action(name, text=prefix + sep + {"return": "enter", "grave": "\x60", "comma": ","}.get(last, last))
     op = name.removesuffix("_xy")
     if op not in {"click", "double", "right_click", "scroll", "drag"}:
         raise ValueError(f"Unknown device command {name!r}")
     words = arg.split()
+    button = ""
+    if op == "click" and words[-1] in ("left", "right"):
+        button = words.pop()
     direction, pages = "", 1.0
     if op == "scroll":
+        if match := re.fullmatch(r"target(?:=|[ \t]+)([0-9]+)[ \t]+direction(?:=|[ \t]+)(up|down|left|right)", arg):
+            words = list(match.groups())
         if words[-1] not in DIRECTIONS:
             pages = float(words.pop().removeprefix("pages="))
             if not math.isfinite(pages) or pages <= 0:
@@ -64,9 +120,9 @@ def parse(line: str) -> Action:
             raise ValueError("Expected drag x1 y1 x2 y2 in image pixels")
         return Action(op, xy=(values[0], values[1]), end=(values[2], values[3]))
     if len(values) == 1 and name == op:
-        return Action(op, ref=values[0], direction=direction, pages=pages)
+        return Action(op, ref=values[0], direction=direction, pages=pages, button=button)
     if len(values) == 2:
-        return Action(op, xy=(values[0], values[1]), direction=direction, pages=pages)
+        return Action(op, xy=(values[0], values[1]), direction=direction, pages=pages, button=button)
     raise ValueError(f"Expected {name} with an AX reference or two image pixels")
 
 
