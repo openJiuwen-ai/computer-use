@@ -285,3 +285,22 @@ def test_replay_error_reconciles_closed_window(monkeypatch):
         asyncio.run(reader.run(ui, "tree", False, None))
     assert raised.value is error
     source.reconcile_close.assert_awaited_once_with(runtime, None, instance.directory, error)
+
+
+def test_application_replay_rejects_write_during_probe(monkeypatch):
+    from computer_use.interaction.read.acquisition.facts import tree_cache
+
+    monkeypatch.setenv("COMPUTER_USE_TREE_FRESHNESS", "1")
+    state, instance = controller(), app()
+    stamp = {"token": "inc:1", "incarnation": "inc", "session": "S1", "application": "test"}
+    repeat.note(state, instance, "tree", observation(FIRST), generation=stamp)
+
+    async def wait(controller, sampled):
+        tree_cache.forget_target(SimpleNamespace(session="writer", instance="other"))
+        return freshness.Freshness(False, "timeout", token="inc:1")
+
+    probe = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(freshness, "await_changes", probe)
+    for _ in range(2):
+        assert asyncio.run(repeat.replay(state, instance, "tree", full=False)) is None
+    probe.assert_awaited_once()

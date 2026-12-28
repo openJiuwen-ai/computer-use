@@ -21,9 +21,12 @@ from __future__ import annotations
 import os
 import re
 import time
+from copy import deepcopy
 
 from computer_use.diagnostics import diagnostic
+from computer_use.errors import ComputerUseError
 from computer_use.identity import WeakIdentityMap
+from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.delivery import patch
 
 _TTL_S = 30.0
@@ -34,7 +37,7 @@ _MAX_KEYS = 8
 # byte for byte.
 _CAPTURE_INTERVAL = re.compile(r"historical capture \(\d+\.\d+–\d+\.\d+ native ns\)")
 # expiry, digest, rendered text, and the app generation this text was collected at.
-_LAST: dict[tuple, tuple[float, str, str, dict | None]] = {}
+_LAST: dict[tuple, tuple[float, str, str, dict | None, object]] = {}
 # How many reads in a row were answered without collecting; a real read clears it.
 _REPLAYS: dict[tuple, int] = {}
 _MAX_REPLAYS = 3
@@ -127,6 +130,9 @@ def note(controller, instance, view: str, observation, *, full: bool = False, ge
     retained = _LAST.get(key)
     if retained is not None and retained[1] == current:
         _collapsed += 1
+        # Refresh the proof after a real read without extending the text lifetime.
+        _LAST[key] = (*retained[:3], generation, tree_cache.window_epoch())
+        _REPLAYS[key] = 0
         diagnostic({"kind": "observation_delivery_gate", "result": "unchanged", "view": view})
         _SUMMARY.set(observation, unchanged_summary(text))
         if patch.enabled():
@@ -171,7 +177,7 @@ def _remember(key: tuple, now: float, current: str, text: str, generation: dict 
         oldest = min(_LAST, key=lambda entry: _LAST[entry][0])
         _LAST.pop(oldest, None)
         _REPLAYS.pop(oldest, None)
-    _LAST[key] = (now + _TTL_S, current, text, generation)
+    _LAST[key] = (now + _TTL_S, current, text, generation, tree_cache.window_epoch())
     _REPLAYS[key] = 0
 
 
@@ -179,13 +185,53 @@ def _key(controller, instance, view: str) -> tuple:
     return (getattr(controller.transport, "session", None), getattr(instance, "selector", None), view)
 
 
-async def replay(controller, instance, view: str, *, full: bool, menu_path=None, related=None):
-    """Answer a read that follows an unchanged screen without asking the driver anything.
+def window_generation(directory):
+    """A window subscription covers neither a second window nor directory changes."""
+    evidence = tree_cache.window_evidence()
+    if not evidence or not directory or directory.get("appChange"):
+        return None
+    surfaces = directory.get("surfaces", ())
+    if len(surfaces) != 1 or directory.get("stopReasons") or not directory.get("rootDiscoveryComplete"):
+        return None
+    target = evidence["target"]
+    row = surfaces[0]
+    identity = tuple(row.get(k) for k in ("instance", "window", "surface", "node"))
+    if directory.get("session") != target.session or not directory.get("application"):
+        return None
+    if identity != (target.instance, target.root_window, target.surface, target.node):
+        return None
+    return dict(evidence, inventory=deepcopy(_inventory(directory)))
 
-    The retained text was collected at a known app generation. Waiting that generation for one
-    bounded interval is enough evidence to keep it: no notification means no new element lines.
-    A real read always clears the replay count, so a screen that changes without posting AX
-    notifications can be served at most ``_MAX_REPLAYS`` times before it is collected again.
+
+def _inventory(directory):
+    return {k: v for k, v in directory.items() if k != "observed"}
+
+
+async def _verify(controller, stamp, directory):
+    from computer_use.interaction.read.views import freshness
+
+    if "target" not in stamp:
+        return await freshness.await_changes(controller, stamp) if directory is None else None
+    if directory is None or stamp.get("inventory") != _inventory(directory):
+        return None
+    if "nativeReadEvents" not in controller.transport.capabilities or not tree_cache.current_window(stamp):
+        return None
+    try:
+        verdict = await freshness.await_changes(controller, stamp, delay_ms=1)
+    except ComputerUseError as error:
+        if not tree_cache.recoverable_probe_error(error):
+            raise
+        return None
+    if verdict.events or verdict.token or not tree_cache.current_window(stamp):
+        return None
+    return verdict
+
+
+async def replay(controller, instance, view: str, *, full: bool, menu_path=None, related=None, directory=None):
+    """Verify application evidence before discovery or window evidence after discovery.
+
+    Replays skip tree collection. A real read refreshes the proof, and the
+    replay count bounds reuse even when providers fail to notify.
     """
     global _replayed
     from computer_use.interaction.read.views import freshness  # pylint: disable=import-outside-toplevel
@@ -199,10 +245,12 @@ async def replay(controller, instance, view: str, *, full: bool, menu_path=None,
     entry = _LAST.get(key)
     if entry is None or entry[0] <= time.monotonic() or not isinstance(entry[3], dict):
         return None
-    if _REPLAYS.get(key, 0) >= _MAX_REPLAYS:
+    if entry[4] is not tree_cache.window_epoch() or _REPLAYS.get(key, 0) >= _MAX_REPLAYS:
         return None
-    verdict = await freshness.await_changes(controller, entry[3])
-    if verdict.changed or verdict.reason != "timeout":
+    verdict = await _verify(controller, entry[3], directory)
+    if verdict is None or _LAST.get(key) is not entry or entry[0] <= time.monotonic():
+        return None
+    if entry[4] is not tree_cache.window_epoch() or verdict.changed or verdict.reason != "timeout":
         diagnostic({
             "kind": "observation_replay", "result": "collect", "reason": verdict.reason,
             "events": verdict.events, "elapsedMs": verdict.elapsed_ms,
@@ -214,4 +262,4 @@ async def replay(controller, instance, view: str, *, full: bool, menu_path=None,
         "kind": "observation_replay", "result": "unchanged", "view": view,
         "token": verdict.token, "elapsedMs": verdict.elapsed_ms, "replays": _REPLAYS[key],
     })
-    return freshness.UnchangedObservation(unchanged_summary(entry[2]), verdict.token)
+    return freshness.UnchangedObservation(unchanged_summary(entry[2]), verdict.token or entry[3].get("token"))

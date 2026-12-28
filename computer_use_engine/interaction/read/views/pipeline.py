@@ -34,6 +34,7 @@ from computer_use.session.events import sdk_delivers_observation
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget
 
+from . import freshness
 from .application_view import application_content, read_unselected
 from .collection import observation_members
 from .menus import InterfaceMenuPipeline
@@ -174,7 +175,20 @@ class InterfaceReadPipeline:
                 with foreground_tree() if visible else nullcontext():
                     directory, _ = await resolve(controller, ui, view)
                 first = source.launch_receipt(first)
-            with foreground_tree() if visible else nullcontext():
+            track = (
+                allow_replay and not visible and view == "tree" and menu_path is None and related is None
+                and preparation is None and first is None and not directory.get("appChange")
+                and tree_cache.enabled() and delivery_gate.enabled() and freshness.enabled()
+                and "nativeReadEvents" in getattr(controller.transport, "capabilities", ())
+            )
+            if track and not full and not tree_cache.forced_generation():
+                replayed = await delivery_gate.replay(controller, instance, view, full=False, directory=directory)
+                if replayed is not None:
+                    return replayed
+            with (
+                foreground_tree() if visible else nullcontext(),
+                tree_cache.track_window() if track else nullcontext(),
+            ):
                 return await self.collect_resolved(
                     ui, view, full, menu_path, directory, first, preparation, related, on_observation,
                     on_related=on_related, explicit_read=explicit_read, explicit_window=explicit_window,
@@ -286,6 +300,8 @@ class InterfaceReadPipeline:
         # tree here would duplicate that work and advance an unseen baseline.
         if not sdk_delivers_observation() or request.explicit_window or data.get("partial"):
             return observation
+        if generation is None and request.view == "tree":
+            generation = delivery_gate.window_generation(data.get("directory"))
         return delivery_gate.note(
             self.controller, instance, request.view, observation, full=request.full, generation=generation,
         )

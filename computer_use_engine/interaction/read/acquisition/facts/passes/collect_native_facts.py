@@ -21,21 +21,35 @@ if TYPE_CHECKING:
 
 def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitable[CollectedFacts]]:
     def reusable(plan: FactProfile, target) -> tree_cache.CacheKey | None:
-        """Return the cache key for a whole-window collection of an unchanged app generation."""
-        generation = tree_cache.generation()
-        if not tree_cache.enabled() or generation is None:
-            return None
+        """Identify a cache candidate using directory evidence or a window subscription."""
         request = plan.scope.request
-        if reading_write_result.get():
+        if not tree_cache.enabled() or reading_write_result.get():
             return None
         if request.children_page is not None or request.relation_page is not None or request.strict_window:
             return None
         if target.instance is None or target.surface is None or target.node is None:
             return None
+        stamp = tree_cache.generation()
+        epoch = tree_cache.window_epoch()
+        if epoch is None:
+            return None
+        if stamp is None:
+            if "nativeReadEvents" not in reader.port.capabilities or request.scope_kind != "window":
+                return None
+            if request.read.target.node is not None or request.settle_result_rows or request.text_page:
+                return None
+            stamp = {"session": target.session}
+        elif (
+            not all(stamp.get(k) for k in ("session", "token", "incarnation"))
+            or stamp["session"] != getattr(target, "session", stamp["session"])
+        ):
+            return None
         return tree_cache.CacheKey(
-            session=generation.get("session"),
-            token=generation.get("token"),
-            incarnation=generation.get("incarnation"),
+            session=stamp["session"],
+            token=stamp.get("token"),
+            incarnation=stamp.get("incarnation"),
+            write_epoch=epoch,
+            application=stamp.get("application"),
             instance=target.instance,
             root_window=target.root_window,
             surface=target.surface,
@@ -78,10 +92,12 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
         key = None if options is not plan.options else reusable(plan, target)
         # A re-read whose earlier capture was explicitly invalidated must not replay the batch
         # that evidence has already contradicted, yet what it collects now replaces it.
-        if key is not None and not tree_cache.forced_generation():
-            retained = tree_cache.lookup(key, plan)
+        if key is not None:
+            retained = await tree_cache.lookup_verified(key, plan, reader.port, timeout_ms)
             if retained is not None:
-                return retained
+                return tree_cache.record_batch(key, retained)
+            if key.token is None:
+                timeout_ms = min(read.remaining(), query_remaining()) if query_remaining else read.remaining()
         reply = await reader.port.nodes(
             read.token,
             target,
@@ -97,7 +113,7 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
         # its missing nodes would otherwise persist for the rest of the generation.
         if key is not None and tree_cache.retainable(facts):
             tree_cache.store(key, facts)
-        return facts
+        return tree_cache.record_batch(key, facts)
 
     return collect
 
