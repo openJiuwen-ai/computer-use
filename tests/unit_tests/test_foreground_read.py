@@ -1,10 +1,82 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """The small profile belongs only to foreground whole-window collection."""
 
+import asyncio
 from types import SimpleNamespace
 
+from computer_use.interaction.read.views import pipeline
+from computer_use.interaction.read.views.source import WindowSource
 from computer_use.native import queries
 from computer_use.native.query.read_profile import read_fields
+
+
+def test_windows_explicit_foreground_read_negotiates_profile_before_collection(monkeypatch):
+    async def resolve(*args, **kwargs):
+        return {"platform": "windows"}, None
+
+    async def collect(*args, **kwargs):
+        return queries.reading_foreground_tree.get()
+
+    transport = SimpleNamespace(platform="windows", capabilities={"nativeForegroundUiaV1"})
+    controller = SimpleNamespace(input_mode="foreground", transport=transport)
+    ui = SimpleNamespace(_instance=object())
+    reader = pipeline.InterfaceReadPipeline(controller)
+    monkeypatch.setattr(pipeline, "resolve", resolve)
+    monkeypatch.setattr(pipeline, "observation_source", lambda platform: WindowSource)
+    monkeypatch.setattr(pipeline, "sdk_delivers_observation", lambda: False)
+    monkeypatch.setattr(reader, "collect_resolved", collect)
+
+    def sample(view="tree", *, explicit=True, window=False, menu=None):
+        return asyncio.run(reader.run(ui, view, True, menu, explicit_read=explicit, explicit_window=window))
+
+    assert sample() and sample("both", window=True)
+    assert not sample("image") and not sample(explicit=False) and not sample(menu=["File"])
+    controller.input_mode = "default"
+    assert not sample() and not sample("both", window=True) and not sample(explicit=False)
+    controller.input_mode = "foreground"
+    transport.capabilities.clear()
+    assert not sample()
+
+
+def test_foreground_uia_tree_keeps_bindings_and_state_without_full_provider_enrichment():
+    request = SimpleNamespace(
+        strict_window=False, fields=None, scope_kind="window", children_page=None, relation_page=None,
+        max_nodes=2000, text_page=False,
+    )
+    supported = {
+        "nativeForegroundUiaV1", "nativeStrictWindowRead", "nativeUiaReadV2", "nativeUiaTextContext",
+        "nativeObservationScopes", "nativeUiaTextLines", "nativeWindowContent",
+    }
+
+    def profile(features=supported):
+        options = {}
+        return read_fields(request, "windows", features, options), options
+
+    ordinary = profile()
+    full_only = {"Text.LineRanges", "Text.ObjectRanges", "UIA.Collection", "SupportedPatterns"}
+    assert full_only <= set(ordinary[0])
+    assert "visible_only" not in ordinary[1]
+    assert ordinary == profile(supported - {"nativeForegroundUiaV1"})
+    with queries.foreground_tree():
+        fields, options = profile()
+        assert options == {"visible_only": True, "strict_window": True, "focused_fields": ["Text.CaretRange"]}
+        assert {
+            "ControlType", "Name", "AutomationId", "Value.Value", "BoundingRectangle", "IsOffscreen",
+            "SelectionItem.IsSelected", "Toggle.ToggleState", "ExpandCollapse.ExpandCollapseState",
+            "IsEnabled", "HasKeyboardFocus", "IsPassword", "Text.DocumentRange", "Text.Selection",
+            "Text.CaretRange", "UIA.ReferenceScope", "UIA.ReferenceScopeEvidence", "Win32.WindowContentScope",
+        } <= set(fields)
+        assert not full_only & set(fields)
+        assert profile(supported - {"nativeForegroundUiaV1"}) == ordinary
+        for name, value in (
+            ("fields", ["Name"]), ("text_page", True), ("children_page", {"limit": 1}),
+            ("relation_page", {"limit": 1}), ("scope_kind", "element"),
+        ):
+            previous = getattr(request, name)
+            setattr(request, name, value)
+            assert "visible_only" not in profile()[1]
+            setattr(request, name, previous)
+    assert profile() == ordinary
 
 
 def test_foreground_tree_preserves_text_state_geometry_and_scope():

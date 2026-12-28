@@ -15,6 +15,7 @@ from computer_use.session.image_coordinates import ImageCoordinates
 
 from .layout import FLAG_ENDED, FLAG_GEOMETRY
 from .metadata import ImageMetadata
+from .ring import frame_clock_ns
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ class FrameStream:
             self._check()
             if not self._monotonic:
                 raise local_failure("driver cannot confirm post-action frames", "unsupported_operation")
-            return time.monotonic_ns()
+            return frame_clock_ns()
 
     def latest(self, timeout=1.0, *, confirmed_after=None):
         """Return the latest frame, optionally confirmed after a checkpoint (even if unchanged)."""
@@ -131,10 +132,13 @@ class FrameStream:
     def _wait(self, timeout, *, after=None, confirmed_after=None):
         if not math.isfinite(timeout):
             raise local_failure("timeout must be finite")
-        started_ns = time.monotonic_ns()
-        started = started_ns / 1_000_000_000
+        # Native marks may use QPC on Python versions whose event loop uses GetTickCount64.
+        started_ns = frame_clock_ns()
+        started = time.monotonic()
         deadline = started + max(0.0, timeout)
         confirm = self._confirm if confirmed_after is not None else None
+        confirm_at = started + 0.025
+        retry = False
         while True:
             with self._lock:
                 self._check()
@@ -159,11 +163,15 @@ class FrameStream:
                     return self._frame(slot, started_ns)
             now = time.monotonic()
             remaining = deadline - now
-            if confirm is not None and now - started >= 0.025 and remaining > 0.04:
-                # Static windows may stop emitting idle samples. Request one
-                # observation, but only an actual ring confirmation satisfies it.
-                confirm(confirmed_after, deadline)
-                confirm = None
+            if confirm is not None and now >= confirm_at and remaining > 0.04:
+                # Always check the ring first. An idle producer can request
+                # one retry within this wait, using the original checkpoint.
+                delay = confirm(confirmed_after, deadline)
+                if retry or delay is None:
+                    confirm = None
+                else:
+                    confirm_at = time.monotonic() + delay
+                    retry = True
                 continue
             if remaining <= 0:
                 return None

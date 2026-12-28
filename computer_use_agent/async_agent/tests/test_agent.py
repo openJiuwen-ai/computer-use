@@ -2,20 +2,23 @@
 
 import asyncio
 import gzip
+import io
 import json
+import os
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from computer_use import Frame
 from fixtures_async import Screen, response, stream
 
-from computer_use_agent.async_agent import AsyncAgent
+from computer_use_agent.async_agent import AsyncAgent, __main__
 from computer_use_agent.async_agent.common import PROVIDERS, digest, pack
 from computer_use_agent.async_agent.history import SUMMARY
 from computer_use_agent.async_agent.progress import PROOF
@@ -42,6 +45,19 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 AsyncAgent(**kw)
+
+    def test_windows_redirected_answer_preserves_unicode(self):
+        with (
+            io.TextIOWrapper(io.BytesIO(), encoding="gbk") as output,
+            patch("sys.stdout", output),
+            patch("sys.platform", "win32"),
+            patch("sys.argv", ["async_agent", "--desktop", "--task", "read"]),
+            patch.dict(os.environ),
+            patch.object(AsyncAgent, "run", AsyncMock(return_value={"answer": "完成 ✅"})),
+        ):
+            os.environ.pop("PYTHONIOENCODING", None)
+            __main__.main()
+            self.assertEqual(output.buffer.getvalue().decode().strip(), "完成 ✅")
 
     async def test_model_wire_history_and_archive(self):
         replies = ["fact choose West\nclick 2", "think：check", "done West", "done confirmed"]
@@ -100,44 +116,78 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(agent.history.messages)
                 self.assertFalse(agent.journal.cut)
 
-    async def test_real_runtime_consumes_hybrid_and_binds_one_control(self):
-        clients = [MagicMock() for _ in range(3)]
+    def windows_clients(self):
+        clients = [MagicMock() for _ in range(2)]
         for client in clients:
             client.__enter__.return_value = client
-        writer, reader, camera = clients
+        writer, reader = clients
         reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
         reader.list_windows.return_value.windows = [SimpleNamespace(app_is_foreground=True, app_id=2)]
-        capture = reader.app.return_value.read.return_value
-        capture.text = "Window 1\nTree: full\n2 button West"
-        capture.read_details.return_value = SimpleNamespace(text='Details\nSource: {}\n\t"role": "button"', next=None)
-        reader.click.return_value = SimpleNamespace(
+        sent = SimpleNamespace(
             status="dispatched", detail="", impact=None, observation_status="available"
         )
+        writer.press_key.return_value = writer.click.return_value = reader.click.return_value = sent
 
         def latest(**_):
             now = time.time()
             return Frame("1", now, now, True, "desktop", 0, 0, 8, 4, (0, 0), (2, 2), (), bytes(128))
 
-        camera.watch.return_value.latest.side_effect = latest
+        writer.watch.return_value.latest.side_effect = latest
+        self.enterContext(patch("sys.platform", "win32"))
+        self.enterContext(patch(
+            "computer_use.realtime_interface.desktop.Computer", side_effect=[*clients, AssertionError("cold writer")]
+        ))
+        return clients
+
+    async def test_windows_on_demand_capture_warms_writer_and_keeps_separate_element_bindings(self):
+        writer, reader = self.windows_clients()
+        capture = reader.app.return_value.read.return_value
+        capture.text = "Window 1\nTree: full\n2 button West"
+        capture.read_details.return_value = SimpleNamespace(text='Details\nSource: {}\n\t"role": "button"', next=None)
         cmds = iter(["fact choose\nclick 2\nkey enter", "done ok"])
-        writer.press_key.return_value = reader.click.return_value
+        views = []
 
         def answer(req):
             content = pack(json.loads(req.content)["messages"][-1])
-            self.assertIn("button West", content)
+            views.append(content)
             self.assertIn("data:image/jpeg", content)
             return stream(next(cmds))
 
         self.mock(answer)
-        with patch("computer_use.realtime_interface.desktop.Computer", side_effect=clients):
-            result = await AsyncAgent(scope="desktop", api_key="offline").run("choose")
+        result = await AsyncAgent(scope="desktop", api_key="offline").run("choose")
         self.assertEqual((result["answer"], result["issued"]), ("ok", 2))
+        self.assertIn("button West", views[0])
+        self.assertIn("Tree: unchanged", views[1])
+        self.assertNotIn("button West", views[1])
         reader.click.assert_called_once()
         self.assertFalse(reader.app.return_value.read.call_args.kwargs["full"])
         self.assertIs(reader.click.call_args.kwargs["target"], reader.app.return_value.element.return_value)
         writer.press_key.assert_called_once_with("enter")
-        for client in clients:
+        writer.watch.assert_called_once_with(fps=30)
+        writer.watch.return_value.close.assert_called_once()
+        for client in (writer, reader):
             client.__exit__.assert_called_once()
+
+    async def test_windows_prompt_and_rejected_command_do_not_count_as_input(self):
+        screen = Screen()
+        issue = screen.execute
+        calls = []
+
+        def rejected(*args, **kwargs):
+            receipt = issue(*args, **kwargs)
+            return replace(receipt, status="error", effect="none", detail="not delivered")
+
+        def answer(req):
+            calls.append(json.loads(req.content))
+            return stream("key ctrl+a" if len(calls) == 1 else "done ok")
+
+        screen.execute = rejected
+        self.mock(answer, screen)
+        with patch("sys.platform", "win32"):
+            result = await AsyncAgent(scope="desktop", api_key="offline").run("select")
+        self.assertEqual(result["issued"], 0)
+        self.assertIn("ctrl+a", calls[0]["messages"][0]["content"])
+        self.assertIn("not delivered", pack(calls[1]["messages"][-1]))
 
     async def test_stop_after_dispatch_retains_receipt_and_does_not_send_tail(self):
         screen = Screen()
@@ -200,6 +250,30 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         agent = AsyncAgent(scope="desktop", api_key="offline")
         with self.assertRaisesRegex(RuntimeError, "Incomplete Hybrid"):
             await agent.run("task")
+
+    async def test_windows_image_fallback_and_recovered_tree_reach_model(self):
+        writer, reader = self.windows_clients()
+        reader.app.return_value.read.side_effect = (
+            SimpleNamespace(text="Window 1\nTree: unavailable"),
+            SimpleNamespace(text="Window 1\nTree: full\n7 button Back"),
+        )
+
+        views = []
+
+        def answer(request):
+            parts = json.loads(request.content)["messages"][-1]["content"]
+            self.assertEqual(sum(p["type"] == "image_url" for p in parts), 1)
+            views.append(json.loads(parts[-1]["text"])["界面"])
+            return stream("click_xy 3 2" if len(views) == 1 else "done ok")
+
+        self.mock(answer)
+        result = await AsyncAgent(scope="desktop", api_key="offline").run("choose")
+        self.assertEqual((views[0]["accessibility"], views[0]["tree"]), ("unavailable", ""))
+        self.assertIn("7 button Back", views[1]["tree"])
+        self.assertNotIn("accessibility", views[1])
+        self.assertEqual(result["issued"], 1)
+        self.assertEqual(writer.click.call_args.kwargs["at"], (1.5, 1))
+        reader.click.assert_not_called()
 
     async def test_invalid_batch_reports_actual_input_and_unsent_tail(self):
         bodies = []

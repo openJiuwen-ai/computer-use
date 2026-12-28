@@ -29,6 +29,12 @@ from .layout import (
 )
 
 
+def frame_clock_ns():
+    # WGC uses QPC. On Windows before Python 3.13 monotonic_ns used
+    # GetTickCount64, with a different origin and ~16 ms granularity.
+    return time.perf_counter_ns() if sys.platform == "win32" else time.monotonic_ns()
+
+
 class _Content:
     """Keep one immutable copy while a reader or delivered frame owns this version."""
 
@@ -263,7 +269,7 @@ class FrameRing:
         dirty = dirty_regions(previous, pixels, header["width"], header["height"], header["stride"])
         now = time.time_ns() if captured_ns is None else captured_ns
         if confirmed_monotonic_ns is None:
-            confirmed_monotonic_ns = time.monotonic_ns() if captured_ns is None else 0
+            confirmed_monotonic_ns = frame_clock_ns() if captured_ns is None else 0
         if not dirty and header["latest"]:
             struct.pack_into("<Q", self._mapping, 40, 0)
             struct.pack_into("<q", self._mapping, 48, now)

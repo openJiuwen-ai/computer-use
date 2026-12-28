@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import io
+import os
 import sys
 import threading
 from pathlib import Path
@@ -91,6 +93,10 @@ async def conversation(agent):
 
 
 def main():
+    # Windows pipes can inherit a legacy code page even with a Unicode console.
+    windows_pipe = sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper) and not sys.stdout.isatty()
+    if windows_pipe and not os.environ.get("PYTHONIOENCODING"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--desktop", action="store_true", help="允许全桌面前台操作及跨应用切换")

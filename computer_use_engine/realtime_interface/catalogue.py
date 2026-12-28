@@ -188,6 +188,16 @@ class Catalogue:
         try:
             result = self._open_target(info, window, binding)
         except Exception as exc:
+            # A failed foreground switch must stop a batch before the next key.
+            # Keep effects from the earlier reopen or activation attempt.
+            prep = binding.get("preparation", {})
+            changed = (
+                binding.get("reopen") == "dispatched"
+                or prep.get("activation", "notRequested") != "notRequested"
+                or prep.get("raiseStatus") in ("requested", "unknown")
+            )
+            if changed and getattr(exc, "effect", "none") == "none":
+                exc.effect = "possible"
             exc.activation = binding
             raise
         result["activation"] = binding
@@ -223,13 +233,6 @@ class Catalogue:
         try:
             observation = app.read(view="tree", visual="never")
         except Exception as exc:
-            if binding.get("reopen") == "dispatched":
-                return {
-                    "status": "dispatched",
-                    "observation": "unavailable",
-                    "observation_error": str(exc),
-                    "method": "App.reopen",
-                }
             if info or getattr(exc, "code", None) != "element_not_found":
                 raise
             raise ToolError(
@@ -245,7 +248,9 @@ class Catalogue:
                 for key in ("activation", "raiseStatus", "foreground", "redraw")
                 if key in preparation
             }
-        if (info and (info.visible_window_count or 0) > 1) or binding.get("preparation", {}).get("foreground") is False:
+        foreground = binding.get("preparation", {}).get("foreground")
+        ambiguous = foreground is None and info and (info.visible_window_count or 0) > 1
+        if foreground is False or ambiguous:
             # The input connection has just selected the application's current
             # document. Show that exact window, never the first catalogue entry.
             windows = directory(observation).get("windows", ())
@@ -262,8 +267,13 @@ class Catalogue:
                     "observation": shown.observation_status,
                     "method": binding["method"],
                 }
+            if foreground is False:
+                raise ToolError(
+                    "The application did not come to the foreground. Use an exact window from list_windows.",
+                    code="input_unavailable",
+                )
         return {
-            "status": "dispatched",
+            "status": "verified" if foreground is True else "dispatched",
             "observation": "available",
             "method": "App.read",
             **({} if info else {"selector": selector}),

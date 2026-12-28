@@ -1220,6 +1220,13 @@ namespace ComputerUse.Windows
         sealed class ForegroundProbe : PointerProbe, INativeForegroundWindow
         {
             internal bool Prepared, Lost;
+            internal bool AlreadyActive;
+            public void Show(Dictionary<string, object> target, Request r)
+            {
+                Require(Equals(target["surface"], "selected") && !Prepared, "Wrong or repeated window activation");
+                Prepared = true;
+                if (!AlreadyActive) r.Effect = true;
+            }
             public void Prepare(Dictionary<string, object> target, bool focus, bool text, Request r, List<string> effects)
             {
                 Prepared = true;
@@ -1303,6 +1310,50 @@ namespace ComputerUse.Windows
                 if (kind == "drag") Require(probe.First.X == 50 && probe.Last.X == 150, "Wrong physical drag endpoints");
                 if (kind == "replace") Require(keys.Sent.Count == 2 && keys.Sent[1][0].Code == 8, "Expected select-all and Backspace");
             }
+        }
+
+        static void CheckShowWindow(bool active, bool lost)
+        {
+            var input = new ForegroundProbe { AlreadyActive = active, Lost = lost };
+            var execution = new NativeExecution(null, pointer: new NativePointer(input));
+            var desktop = Wire.Obj("session", "session", "global", true);
+            var window = Wire.Obj("session", "session", "instance", "app", "rootWindow", "root",
+                                  "surface", "selected", "capture", null, "node", null);
+            var intent = Wire.Obj("kind", "showWindow", "parameters", Wire.Obj("window", window));
+            Require(execution.Capabilities.Contains("nativeGlobalInput:showWindow"), "No foreground window intent");
+            execution.Validate(intent, desktop);
+            Require(!input.Prepared, "Validation cannot activate the selected window");
+            var command = Wire.Obj("target", desktop, "kind", "global_input", "primitiveId", "global", "foreground", false);
+            if (active)
+            {
+                window["session"] = "other";
+                try { execution.Validate(intent, desktop); throw new Exception("Accepted another session's window"); }
+                catch (Failure error) { Require(error.Code == "stale_target", "Wrong stale window failure"); }
+                window["session"] = "session";
+                try
+                {
+                    execution.Execute(new NativeWriteOperation(desktop, intent), command,
+                                      new Request(CancellationToken.None, 5000, false));
+                    throw new Exception("Window activation requires global input permission");
+                }
+                catch (Failure error) { Require(error.Code == "permission_required", "Wrong permission failure"); }
+                var cancelled = Wire.Object(execution.Execute(new NativeWriteOperation(desktop, intent), command,
+                    new Request(new CancellationToken(true), 5000, true)));
+                Require(!input.Prepared && Equals(cancelled["errorCode"], "cancelled") &&
+                        Equals(cancelled["dispatch"], "notDispatched"), "Cancellation must not activate a window");
+            }
+            var op = new NativeWriteOperation(desktop, intent);
+            var result = Wire.Object(execution.Execute(op, command, new Request(CancellationToken.None, 5000, true)));
+            Require(input.Prepared && input.Sends.Count == 0 && input.Messages.Count == 0,
+                    "Window activation must leave pointer and controls alone");
+            Require(Equals(result["confirmation"], lost ? "unavailable" : "confirmed") &&
+                    Equals(result["dispatch"], active ? "notDispatched" : lost ? "unknown" : "dispatched") &&
+                    Equals(result["errorCode"], lost ? "input_unavailable" : null),
+                    "Window activation must distinguish an existing foreground, a confirmed switch and a lost target");
+            var effect = Wire.Object(Wire.Array(Wire.Object(result["impact"])["effects"]).Single());
+            Require(Equals(effect["transport"], "activation") &&
+                    Equals(effect["state"], active ? "notInvoked" : lost ? "possible" : "invoked"),
+                    "The foreground result must retain activation evidence");
         }
 
         static void CheckGlobalWindowClick(int accepted, string expected)
@@ -1828,6 +1879,9 @@ namespace ComputerUse.Windows
             CheckCapturedClickOptions();
             foreach (string kind in new[] { "scroll", "drag", "focus", "replace", "insert", "key" }) CheckForeground(kind);
             CheckForeground("replace", true);
+            CheckShowWindow(true, false);
+            CheckShowWindow(false, false);
+            CheckShowWindow(false, true);
             CheckGlobalWindowClick(3, "dispatched");
             CheckGlobalWindowClick(2, "partial");
             CheckPrimaryClick("ControlType.CheckBox", new[] { "Toggle.Toggle", "Invoke.Invoke", NativeClickAction.LegacyDefault },

@@ -44,7 +44,9 @@ def point_locator(target):
 def uses_global_primitive(port, request):
     """Choose the native transport while the caller's destination is still intact."""
     kind = request.intent.kind
-    if kind == "showWindow" and (port.platform != "macos" or "nativeGlobalInput:showWindow" not in port.capabilities):
+    if kind == "showWindow" and (
+        "nativeGlobalInputIntentsV1" not in port.capabilities or "nativeGlobalInput:showWindow" not in port.capabilities
+    ):
         raise local_failure(
             "This driver cannot show a window separately. For an intended foreground click, "
             "use computer.click(target=app.point((x, y), window=ref)).",

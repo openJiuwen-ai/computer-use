@@ -115,11 +115,15 @@ class InterfaceReadPipeline:
         controller, instance = self.controller, ui._instance
         # Follow-up observations must not steal focus back from a newly opened window.
         foreground_read = explicit_read and foreground_enabled(controller)
-        visible = (
-            foreground_enabled(controller) and menu_path is None
-            and await connected_platform(controller) == "macos"
-            and "nativeForegroundTreeV1" in controller.transport.capabilities
-        )
+        visible = False
+        if foreground_enabled(controller) and menu_path is None:
+            platform = await connected_platform(controller)
+            features = controller.transport.capabilities
+            visible = (
+                platform == "macos" and "nativeForegroundTreeV1" in features
+                or platform == "windows" and foreground_read and view in ("tree", "both")
+                and "nativeForegroundUiaV1" in features
+            )
         changes = getattr(related, "changes", None)
         response = getattr(changes, "response", None)
         allow_replay = sdk_delivers_observation() and not foreground_read and not explicit_window

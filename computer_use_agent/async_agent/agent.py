@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -63,6 +64,8 @@ class AsyncAgent:
         self._provider = PROVIDERS[provider]
         self._scope = scope
         self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
+        if scope == "desktop" and sys.platform == "win32":
+            self._device["allow_image_fallback"] = True
         self._cancelled = threading.Event()
         self._api_key = api_key
         self._log_dir = Path(log_dir) if log_dir is not None else None

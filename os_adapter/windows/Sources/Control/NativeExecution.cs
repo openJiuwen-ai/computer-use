@@ -28,9 +28,11 @@ namespace ComputerUse.Windows
                                                                         : new string[0])
                     .Concat(pointer != null && pointer.SupportsDesktop ? new[] { "nativeDesktopInput" } : new string[0])
                     .Concat(new[] { "nativeGlobalInputIntentsV1" })
+                    .Concat(SupportsShowWindow ? new[] { "nativeGlobalInput:showWindow" } : new string[0])
                     .Concat(SupportsGlobalPointer && pointer.ForegroundWindow != null && desktopKeyboard != null
                             ? new[] { "nativeForegroundInputV1" } : new string[0])
-                    .Concat(desktopKeyboard != null || SupportsGlobalPointer ? new[] { "nativeGlobalInput" } : new string[0])
+                    .Concat(desktopKeyboard != null || SupportsGlobalPointer || SupportsShowWindow
+                            ? new[] { "nativeGlobalInput" } : new string[0])
                     .Concat(desktopKeyboard == null ? new string[0] : new[] { "nativeGlobalInput:key" })
                     .Concat(desktopKeyboard != null && desktopKeyboard.SupportsText ? new[] { "nativeGlobalInput:insert" } : new string[0])
                     .Concat(desktopKeyboard != null && desktopKeyboard.SupportsPaste ? new[] { "nativeGlobalInput:paste" } : new string[0])
@@ -59,6 +61,10 @@ namespace ComputerUse.Windows
         bool SupportsGlobalPointer
         {
             get { return pointer != null && pointer.SupportsGlobal; }
+        }
+        bool SupportsShowWindow
+        {
+            get { return pointer != null && pointer.ForegroundWindow != null; }
         }
 
         internal object LocatePoint(Dictionary<string, object> target, object pixel, Request r)
@@ -98,9 +104,9 @@ namespace ComputerUse.Windows
             if (NativeBinding.IsGlobal(target))
             {
                 string kind = (string)intent["kind"];
-                if (kind != "click" && Wire.Object(intent["parameters"]).ContainsKey("windowPoint"))
+                if (NativeForegroundInput.Handles(intent))
                 {
-                    if (!SupportsGlobalPointer || pointer.ForegroundWindow == null || desktopKeyboard == null)
+                    if (!SupportsShowWindow || kind != "showWindow" && (!SupportsGlobalPointer || desktopKeyboard == null))
                         throw new Failure("unsupported_operation", "foreground input is unavailable");
                     new NativeForegroundInput(intent, target, desktopKeyboard, heldDrag != null);
                 }
@@ -546,7 +552,7 @@ namespace ComputerUse.Windows
                 if (kind != "global_input" || !Equals(command["primitiveId"], "global") || (bool)command["foreground"])
                     throw new Failure("invalid_request", "global input has no object contract or foreground preparation");
                 string intent = (string)operation.Intent["kind"];
-                if (intent != "click" && Wire.Object(operation.Intent["parameters"]).ContainsKey("windowPoint"))
+                if (NativeForegroundInput.Handles(operation.Intent))
                 {
                     var input = new NativeForegroundInput(operation.Intent, target, desktopKeyboard, heldDrag != null);
                     return input.Execute(operation, pointer, provider, r,

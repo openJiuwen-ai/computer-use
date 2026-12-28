@@ -1,10 +1,20 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Private identity facts for correlating window catalogue entries across local SDK sessions."""
+"""Private native facts about exact window catalogue entries."""
 
 from computer_use.identity import WeakIdentityMap
 
 _native_windows = WeakIdentityMap()
+_foreground_windows = WeakIdentityMap()
+
+
+def retain_foreground_window(choice):
+    """Mark only the record for the foreground HWND in this catalogue snapshot."""
+    _foreground_windows.set(choice, True)
+
+
+def is_foreground_window(choice) -> bool:
+    return _foreground_windows.has(choice)
 
 
 def retain_window_identity(choice, native):
