@@ -10,7 +10,7 @@ internal static class DesktopLauncher
     {
         var root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "resources");
         var start = new ProcessStartInfo(Path.Combine(root, "python", "python.exe"),
-                                         "-I -m computer_use_agent.cli.live --async-agent");
+                                         "-I -B -m computer_use_agent.cli.live --async-agent");
         start.WorkingDirectory = root;
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
