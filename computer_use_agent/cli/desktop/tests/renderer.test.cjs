@@ -17,7 +17,8 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, developerStrip, developerTask, timingShares, permissionItems, audioStatus, issueView, popup, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, environment, developerStrip, developerTask, timingShares, permissionItems, " +
+      "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -172,6 +173,53 @@ test("use label when available and preserve legacy model names", () => {
   configure({ models, modelId: "b" });
   assert.equal(modelName(settings.current), "b-1");
 });
+
+test("model controls show names without mode labels and keep both choices selectable", () => {
+  const models = [
+    { id: "a", mode: "normal", model: "a-1", label: "Alpha" },
+    { id: "b", mode: "realtime", model: "b-1" },
+  ];
+  for (const dev of [true, false]) {
+    const { configure, settings, environment, ui, popup } = panel(dev);
+    ui.menu = "model";
+    for (const model of models) {
+      configure({ models, modelId: model.id });
+      assert.equal(settings.current.mode, model.mode);
+      assert.doesNotMatch(environment() + popup(), /普通模式|实时模式/);
+      assert.ok(environment().includes(model.label || model.model));
+      assert.match(popup(), /data-act="model-0".*Alpha.*data-act="model-1".*b-1/s);
+    }
+  }
+});
+
+test("the model menu distinguishes duplicate labels without revealing mode badges", () => {
+  const models = [
+    { id: "m1", label: "同名", mode: "normal" },
+    { id: "m2", label: "同名", mode: "realtime" },
+    { id: "m3", label: "独立", mode: "normal" },
+  ];
+  for (const dev of [true, false]) {
+    const { configure, ui, popup } = panel(dev);
+    configure({ models, modelId: "m2" });
+    ui.menu = "model";
+    const menu = popup();
+    assert.match(menu, /aria-label="同名 · m1"/);
+    assert.match(menu, /aria-label="同名 · m2"/);
+    assert.match(menu, /aria-label="独立"/);
+    assert.doesNotMatch(menu, /普通模式|实时模式|m3/);
+  }
+});
+
+test("unnamed legacy models have distinct fallback names without mode labels", () => {
+  const { configure, settings, modelName, ui, popup } = panel();
+  configure({ type: "status" });
+  ui.menu = "model";
+  assert.doesNotMatch(popup(), /普通模式|实时模式|切换模式/);
+  const names = settings.models.map(modelName);
+  assert.equal(new Set(names).size, 2);
+  assert.ok(names.every((name) => name && name !== "—" && popup().includes(name)));
+});
+
 test("show cumulative token usage only if every response provides it", () => {
   const { PanelTask } = panel();
   const task = new PanelTask("1", { kind: "text" });

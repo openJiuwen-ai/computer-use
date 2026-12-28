@@ -117,6 +117,9 @@ function launch() {
   ipcMain.on("copy-text", (_event, text) => {
     if (typeof text === "string") clipboard.writeText(text);
   });
+  ipcMain.on("move-panel", (_event, x, y) => {
+    if (!wayland && Number.isInteger(x) && Number.isInteger(y)) win.setPosition(x, y);
+  });
   ipcMain.on("resize-panel", (_event, w, h) => {
     if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return;
     const previous = win.getBounds();
