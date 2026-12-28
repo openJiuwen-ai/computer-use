@@ -84,46 +84,36 @@ def test_terminal_information_and_clarification_stay_direct(task, action, answer
     assert result == answer and len(requests) == 2 and not checks
 
 
-def test_first_done_keeps_the_paired_view_and_resumes_only_the_missing_goal():
-    task = "导出报表，关闭桌面提醒"
+@pytest.mark.parametrize(
+    ("task", "end"),
+    [
+        ("新建一个空白文件，保持为空。然后保存到桌面，并保持打开", "done"),
+        ("保存并关闭文档", "DONE"),
+        ("Save the file and exit", "done"),
+        ("检查和平路的文件", "DONE"),
+    ],
+)
+def test_first_finish_ends_without_extra_model_request_or_replaying_input(task, end):
     requests, device, result, checks = _run(
-        task,
-        ["click 4", "done", "click 8", "uncheck[2]", "done"],
-        ["导出成功，8 偏好设置", "2 [x] 桌面提醒", "2 [ ] 桌面提醒"],
+        task, ["click 4", end, "click 4", end], ["已保存", "重复保存"], panel=end == "DONE"
     )
-    assert len(requests) == 5
-    assert [call.args[0].target.value for call in device.execute.call_args_list] == [4, 8, 2]
-    assert device.observe.call_count == 3 and "取消勾选" in result
-    assert [event["round"] for event in checks] == [2]
-    review = requests[2]
-    assert [m.content for m in review if m.role == "assistant"] == ["click 4"]
-    assert review[0].content == requests[1][0].content
-    previous = requests[1][-1].content
-    assert review[-1].content[:-1] == previous
-    assert json.loads(previous[0]["text"])["task"] == task
-    assert previous[1]["text"] == "导出成功，8 偏好设置" and previous[2]["type"] == "image_url"
-    hint = review[-1].content[-1]["text"]
-    assert "逐项" in hint and "遗漏" in hint and "done" in hint
-    assert "未要求" in hint and "收尾" in hint
-    assert hint not in str(requests[3:]) and "导出成功" not in str(requests[3:])
-
-
-@pytest.mark.parametrize(("task", "end"), [("保存并关闭文档", "DONE"), ("Save the file and exit", "done")])
-def test_concurrent_goals_can_already_be_satisfied_by_one_action(task, end):
-    requests, device, _, checks = _run(task, ["click 4", end, end], ["文档已保存并关闭"], panel=end == "DONE")
-    assert len(requests) == 3 and len(checks) == 1
-    assert end in requests[-1][-1].content[-1]["text"]
-    device.observe.assert_called_once()
+    assert len(requests) == 2 and not checks
+    assert result == ("DONE" if end == "DONE" else "点击已派发，效果未确认。")
     device.execute.assert_called_once()
+    device.observe.assert_called_once()
+    previous = requests[1][-1].content
+    assert json.loads(previous[0]["text"])["task"] == task
+    assert previous[1]["text"] == "已保存" and previous[2]["type"] == "image_url"
+    assert "逐项核对" in requests[1][0].content
 
 
-def test_scroll_cycle_keeps_review_relevant_after_a_different_action():
-    requests, device, result, checks = _run(
+def test_scroll_cycle_guides_recovery_without_reopening_a_later_finish():
+    requests, device, _, checks = _run(
         "核对配置",
-        ["scroll[6] down", "scroll[6] up"] * 2 + ["click 3", "done", '"未找到目标"'],
+        ["scroll[6] down", "scroll[6] up"] * 2 + ["click 3", "done", '"多余回复"'],
         ["底部", "顶部", "底部", "顶部", "已退出"],
     )
-    assert len(requests) == 7 and result == "未找到目标" and len(checks) == 1
+    assert len(requests) == 6 and not checks
     assert "no_progress" in requests[4][-1].content[0]["text"]
     assert "no_progress" not in requests[5][-1].content[0]["text"]
     assert device.execute.call_count == device.observe.call_count == 5
@@ -156,14 +146,14 @@ def test_review_respects_iteration_limit_and_never_upgrades_a_dispatch():
     assert result == "点击已派发，效果未确认。"
 
 
-def test_independent_goals_have_a_window_route_before_any_loop_or_finish():
-    requests, _, _, _ = _run("导出报表，关闭桌面提醒", ["read", '"受阻"'], ["报表"])
-    prompt = requests[1][0].content
-    assert "windows" in prompt and "open@w" in prompt and "独立" in prompt
-    assert "重复提交" in prompt and "已关闭" not in prompt
-    assert "报表" not in prompt and "桌面提醒" not in prompt
-    single, _, _, _ = _run("导出报表", ["read", '"受阻"'], ["报表"])
-    assert "独立" not in single[1][0].content
+def test_task_separators_do_not_change_guidance(monkeypatch):
+    monkeypatch.setattr("computer_use_agent.ordinary._clock_hint", lambda: "")
+    prompts = []
+    for task in ("查看报表", "查看报表，查看报表", "查看报表并查看报表", "查看报表和报表"):
+        requests, _, _, _ = _run(task, ["read", '"受阻"'], ["报表"])
+        prompts.append(requests[1][0].content)
+    assert len(set(prompts)) == 1
+    assert "open@w" in prompts[0] and "逐项核对" in prompts[0]
 
 
 def test_a_transient_notice_survives_a_window_change_as_data_only():
@@ -171,7 +161,7 @@ def test_a_transient_notice_survives_a_window_change_as_data_only():
 
     notice = "App notice (AX event, observed after input) 报表已导出"
     view = CONTROL_HEADER + "7 window\n8 button 提交\n" + notice
-    requests, _, _, _ = _run("导出报表，关闭桌面提醒", ["click 8", "click 7", "done", "done"], [view, "设置"])
+    requests, _, _, _ = _run("导出报表，关闭桌面提醒", ["click 8", "click 7", "done"], [view, "设置"])
     assert str(requests[1]).count("报表已导出") == 1
     for request in requests[2:]:
         row = json.loads(request[3].content)
@@ -187,7 +177,7 @@ def test_a_requested_already_off_switch_is_kept_when_checking_another_window():
     from computer_use_agent.ordinary_display import CONTROL_HEADER
 
     before = CONTROL_HEADER + "9 window\n10 [ ] check box 桌面提醒\n11 [x] check box 其他设置"
-    requests, _, _, _ = _run("关闭桌面提醒并核对导出结果", ["read", "read", "done", "done"], [before, "导出结果"])
+    requests, _, _, _ = _run("核对桌面提醒", ["read", "read", "done"], [before, "导出结果"])
     history = json.loads(requests[-1][3].content)
     assert history["observed_toggle"] == {"label": "桌面提醒", "checked": False}
     assert json.loads(requests[1][-1].content[0]["text"])["observed_toggle"] == history["observed_toggle"]
@@ -204,7 +194,7 @@ def test_revisiting_two_documents_with_fresh_control_ids_points_to_the_remaining
 
     views = [document(ref, name) for ref, name in enumerate("甲乙甲乙甲丙", 10)]
     commands = ["read", "click 11", "click 12", "click 13", "click 14", "click 15"]
-    requests, _, _, _ = _run("对比资料，写入文档", commands + ["done", "done"], views)
+    requests, _, _, _ = _run("对比资料，写入文档", commands + ["done"], views)
     assert "反复" not in str(requests[3][-1].content)
     assert "反复" in requests[5][-1].content[-1]["text"]
     assert "open@" in requests[5][-1].content[-1]["text"]
@@ -214,7 +204,7 @@ def test_revisiting_two_documents_with_fresh_control_ids_points_to_the_remaining
 def test_repeated_navigation_feedback_survives_alternating_reads_and_clears_on_new_evidence():
     screens = ["首页", "侧栏", "首页", "侧栏", "首页", "偏好"]
     actions = ["click 7", "read", "click 8", "read", "click 9", "click 10"]
-    requests, device, _, _ = _run("导出报表并检查设置", actions + ["done", "done"], screens)
+    requests, device, _, _ = _run("导出报表并检查设置", actions + ["done"], screens)
     assert "反复查看" not in str(requests[4][-1].content)
     assert "反复查看" in requests[5][-1].content[-1]["text"]
     assert "windows" in requests[5][-1].content[-1]["text"]
@@ -236,7 +226,7 @@ def test_check_state_history_uses_observed_value_for_the_same_control_only(after
 
     first = CONTROL_HEADER + "42 [x] check box 桌面提醒"
     views = [first, CONTROL_HEADER + after, "新窗口"]
-    requests, _, _, _ = _run("关闭桌面提醒并导出", ["click 3", "uncheck[42]", "click 9", "done", "done"], views)
+    requests, _, _, _ = _run("关闭桌面提醒并导出", ["click 3", "uncheck[42]", "click 9", "done"], views)
     prior = json.loads(requests[-1][5].content)
     assert prior["receipts"] == [{"op": "uncheck", "status": "dispatched", "target": "Element 42"}]
     if expected is None:
@@ -329,16 +319,13 @@ def test_a_different_decision_after_review_does_not_authorize_replay_later():
 
 
 @pytest.mark.parametrize("claim", ["两项任务均已完成。", "已全部完成。", "Both tasks are complete."])
-def test_explicit_all_done_claim_cannot_skip_a_missing_switch_after_a_dialog_closed(claim):
-    requests, device, _, checks = _run(
-        "导出列表并关闭通知",
-        ["click 5", "click 7", json.dumps(claim), "click 8", "uncheck[9]", "done"],
-        ["导出成功，7 button 关闭", "8 button 偏好设置", "9 [x] check box 通知", "9 [ ] check box 通知"],
+def test_explicit_final_answer_does_not_infer_missing_goals_from_separators(claim):
+    requests, device, result, checks = _run(
+        "导出列表并关闭通知", ["click 5", json.dumps(claim), '"多余回复"'], ["导出成功，通知已关闭"]
     )
-    assert len(checks) == 1 and checks[0]["round"] == 3
-    assert [call.args[0].target.value for call in device.execute.call_args_list] == [5, 7, 8, 9]
-    assert "开关" in str(requests[3][-1].content) and claim not in str(requests[3])
-    assert device.observe.call_count == 4
+    assert len(requests) == 2 and not checks and result == claim
+    device.execute.assert_called_once()
+    device.observe.assert_called_once()
 
 
 @pytest.mark.parametrize(

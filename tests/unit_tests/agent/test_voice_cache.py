@@ -42,8 +42,8 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch, de
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
     desktop = Mock()
     monkeypatch.setattr("computer_use_agent.ordinary.Computer", desktop)
-    replies = [answer('"已完成"')] if dev else [answer("DONE"), answer("DONE")]
-    server = model_server([answer('click["must_not_run"]'), *replies])
+    reply = answer('"已完成"' if dev else "DONE")
+    server = model_server([answer('click["must_not_run"]'), reply])
     model = server.model()
     monkeypatch.setattr(live, "build", lambda *a, **k: (model, AgentConfig(workspace=str(tmp_path))))
     settings = {
@@ -67,11 +67,7 @@ def test_warmup_matches_real_wire_prefix(model_server, tmp_path, monkeypatch, de
             assert not panel.unconfirmed
 
     asyncio.run(run())
-    warm, real, *review = server.requests
-    assert len(review) == (0 if dev else 1)
-    if review:
-        assert review[0]["messages"][0] == real["messages"][0]
-        assert "逐项核对" in str(review[0]["messages"][-1])
+    warm, real = server.requests
     assert not warm.get("tools") and not real.get("tools")
     fixed = warm["messages"][0]["content"]
     assert fixed[0]["cache_control"] == {"type": "ephemeral"}

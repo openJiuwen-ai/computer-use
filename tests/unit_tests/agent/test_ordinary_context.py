@@ -82,7 +82,7 @@ def test_only_the_latest_paired_view_survives_while_commands_and_errors_remain()
 def test_latest_feedback_tracks_each_task_even_without_an_image_or_a_valid_command():
     queries = ['打开“归档”后核对备注 | "A"\n不要删除', "将视图切换到紧凑模式"]
     calls = []
-    replies = iter(["click[", "done", "done", "read", "done"])
+    replies = iter(["click[", "done", "read", "done"])
 
     async def stream(messages, **kwargs):
         calls.append(deepcopy(messages))
@@ -95,9 +95,8 @@ def test_latest_feedback_tracks_each_task_even_without_an_image_or_a_valid_comma
                 await session.run(query)
 
     asyncio.run(run())
-    assert len(calls) == 5
-    assert calls[2][-1].content[0]["text"] == calls[1][-1].content
-    for query, request in zip(queries, (calls[1], calls[4]), strict=True):
+    assert len(calls) == 4
+    for query, request in zip(queries, (calls[1], calls[3]), strict=True):
         assert json.loads(request[-1].content)["task"] == query
         assert query not in request[0].content
     assert json.loads(calls[1][-1].content)["error"]

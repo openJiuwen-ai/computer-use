@@ -118,7 +118,7 @@ def test_session_log_follows_the_actual_stale_target_and_observations(monkeypatc
 
 
 def test_trace_distinguishes_streamed_prefix_auto_observation_and_finish(monkeypatch, tmp_path):
-    replies = iter(["read", "click[6]|click[7]", "done", "done"])
+    replies = iter(["read", "click[6]|click[7]", "done"])
     views = iter(["6 button 设置\n7 button 预览", "预览已打开"])
     calls = []
 
@@ -138,14 +138,12 @@ def test_trace_distinguishes_streamed_prefix_auto_observation_and_finish(monkeyp
     asyncio.run(run())
     (path,) = tmp_path.rglob("events.jsonl")
     rows = entries(path)
-    ends = ["observe", "observe", "finish", "finish"]
+    ends = ["observe", "observe", "finish"]
     assert [r["data"]["end"] for r in rows if r["kind"] == "command_ready"] == ["observe", "|", *ends[1:]]
     assert [r["data"]["round"] for r in rows if r["kind"] == "observation"] == [1, 2]
     assert [r["data"]["end"] for r in rows if r["kind"] == "round_end"] == ends
-    (review,) = [r["data"] for r in rows if r["kind"] == "completion_review"]
-    assert review["round"] == 3 and review["reason"] == "multiple_clauses"
-    assert len(calls) == 4 and "预览已打开" in str(calls[-1][-1])
-    assert calls[-1][-1].content[:-1] == calls[-2][-1].content
+    assert not any(r["kind"] == "completion_review" for r in rows)
+    assert len(calls) == 3 and "预览已打开" in str(calls[-1][-1])
     assert [call.args[0].target.value for call in device.execute.call_args_list] == [6, 7]
     assert device.observe.call_count == 2
 

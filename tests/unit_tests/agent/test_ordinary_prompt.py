@@ -103,14 +103,14 @@ def test_quoted_multiline_input_survives_observation_and_does_not_leak_to_next_t
         executor = CommandExecutor(computer, app="编辑器", window=1, view="tree")
         prompts = []
         text = '上行 |click[99]?! "ABC"\\\n下一行 $1'
-        model = responses(["read", "fill[8]$1", "done", "done", "fill[8]$1", "done"], prompts)
+        model = responses(["read", "fill[8]$1", "done", "fill[8]$1", "done"], prompts)
         async with DeepCommandAgent(model, config=AgentConfig(), executor=executor) as agent:
             session = Session(agent, Mock())
             result = await session.run(f"用下面两行原文替换正文，保留全部符号。〔{text}〕")
             assert "已派发" in result
             assert "Undefined task value" in await session.run("另一个任务")
-        assert all("$1" in p and "click[99]" not in p for p in prompts[:4])
-        assert all("$1" not in p for p in prompts[4:])
+        assert all("$1" in p and "click[99]" not in p for p in prompts[:3])
+        assert all("$1" not in p for p in prompts[3:])
         control.type_text.assert_called_once_with(text, replace=True)
         control.click.assert_not_called()
 

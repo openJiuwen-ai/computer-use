@@ -97,7 +97,7 @@ class Navigation:
 
     def __init__(self, task):
         self._terms = _terms(task)
-        self._explicit = requested_revisits(task)
+        self.explicit = requested_revisits(task)
         self._recent = {}
         self._current = None
         self._reads = deque(maxlen=10)
@@ -126,7 +126,7 @@ class Navigation:
             return
         self._switch(window)
         row = _single_read(decision) if window and window.app else None
-        if self._explicit or evidence or not row:
+        if self.explicit or evidence or not row:
             self._reads.clear()
             return
 

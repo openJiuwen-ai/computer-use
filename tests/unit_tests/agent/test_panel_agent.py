@@ -281,7 +281,7 @@ print('edits', edits, 'final', end.read_text().text)
 
 
 def test_release_only_requests_commands_and_exposes_clarification(model_server, tmp_path, monkeypatch):
-    server = model_server([answer("ASK 要打开哪个文件？"), answer("wait 1"), answer("DONE"), answer("DONE")])
+    server = model_server([answer("ASK 要打开哪个文件？"), answer("wait 1"), answer("DONE")])
     config = AgentConfig(workspace=str(tmp_path))
     monkeypatch.setattr(live, "build", lambda *_args, **_kwargs: (server.model(), config))
     desktop = Mock()
@@ -313,10 +313,10 @@ def test_release_only_requests_commands_and_exposes_clarification(model_server, 
 
     asyncio.run(run())
     requests = server.requests
-    assert len(requests) == 4 and all(not r.get("tools") for r in requests)
+    assert len(requests) == 3 and all(not r.get("tools") for r in requests)
     desktop.read.assert_called_once()
     feedback = str(requests[-1]["messages"][-1]["content"])
-    assert "逐项核对" in feedback and "逐项核对" not in str(requests[-2]["messages"][-1]["content"])
+    assert "逐项核对" not in feedback and "逐项核对" in str(requests[-1]["messages"][0]["content"])
     assert "等待后的界面" in feedback and "task" in feedback and "改成计算六乘七" in feedback
     for request in requests:
         system = str([m["content"] for m in request["messages"] if m["role"] == "system"])

@@ -24,7 +24,6 @@ from .ordinary_navigation import Navigation, current_window
 from .ordinary_prompt import (
     ANSWER_REPAIR,
     PROGRESS_HINT,
-    claims_completion,
     command_hints,
     command_repair,
     completion_check,
@@ -32,7 +31,6 @@ from .ordinary_prompt import (
     fixed_prompt,
     long_dropdown,
     mixed_answer,
-    multiple_clauses,
     navigation_hint,
     navigation_review,
     quoted_input,
@@ -228,7 +226,6 @@ class _TaskFacts:
     saved: dict = field(default_factory=dict)
     effects: list = field(default_factory=list)
     literal: object = None
-    multi_goal: bool = False
 
     def record(self, decision, evidence):
         self.saved.update(decision.saved_text)
@@ -355,7 +352,6 @@ class DeepCommandAgent:
 
     async def _pause_task(self, turn):
         self.clarification = turn.task_text
-        self.facts.multi_goal = turn.multi_goal
         self.progress.clear()
         self.interrupted.clear()
         self.view = ()
@@ -506,7 +502,6 @@ class CommandTurn:
         self.earlier_reads = ()
         self.reminder = self.query
         self.task_text = self.query
-        self.multi_goal = False
         if host.progress or host.clarification:
             previous = host.facts.feedback()
             if host.clarification:
@@ -527,7 +522,6 @@ class CommandTurn:
         self.transient = False
         self.review_at = None
         self.navigation = None
-        self.scroll_cycle = False
         self.skipped = False
         self.choosing_window = False
         self.repeat = None
@@ -544,12 +538,8 @@ class CommandTurn:
             host.facts.literal = await host.worker.call(lambda session: session.executor.bind_text(text))
             if self.query.count(text) == 1:
                 self.reminder = self.query.replace(text, f"${host.facts.literal.index}", 1)
-        # Count the user's clauses, not the separator before our follow-up label.
-        current = _task_text(self.query if host.clarification else self.reminder, self.updates)
-        self.task_text = self.reminder if host.clarification else current
-        self.multi_goal = host.facts.multi_goal or multiple_clauses(current)
-        if self.multi_goal:
-            self.navigation = Navigation(self.task_text)
+        self.task_text = self.reminder if host.clarification else _task_text(self.reminder, self.updates)
+        self.navigation = Navigation(self.task_text)
 
     def _messages(self):
         host = self.host
@@ -561,7 +551,6 @@ class CommandTurn:
             image=image,
             literal=host.facts.literal,
             view_text=view_text,
-            multi_goal=self.multi_goal,
         )
         if self.warning:
             hints += PROGRESS_HINT
@@ -575,12 +564,12 @@ class CommandTurn:
             text = messages[index].content
             messages[index] = UserMessage(content=[{"type": "text", "text": text}, *self.earlier_reads, *host.view])
         stalled = (
-            self.multi_goal
-            and (self.progress.revisits >= 3 or self.progress.revisiting_documents)
+            (self.progress.revisits >= 3 or self.progress.revisiting_documents)
+            and not self.navigation.explicit
             and not self.progress.scroll.explicit
             and not long_dropdown(view_text)
         )
-        cycle = self.navigation and self.navigation.reviewing
+        cycle = self.navigation.reviewing
         reviewing = self.iteration == self.review_at or self.repeat or cycle
         scroll_warning = self.progress.scroll.period and not self.progress.scroll.explicit
         needs_guidance = self.choosing_window or stalled or scroll_warning
@@ -666,7 +655,7 @@ class CommandTurn:
         refresh_failed = last and last["op"] == "observe" and not last["ok"]
         view = () if refresh_failed else latest_view(decision.blocks)
         previous = host.view
-        evidence = observed_evidence(decision, previous, view, self.task_text if self.multi_goal else "")
+        evidence = observed_evidence(decision, previous, view, self.task_text)
         self.earlier_reads, notices, unseen = batch_extras(decision, view)
         if notices:
             evidence["observed_notices"] = notices
@@ -692,26 +681,22 @@ class CommandTurn:
         if deferred and not decision.receipts:
             return None
         if decision.end == "finish" or decision.control is not None:
-            done = decision.control is None or (decision.end is None and decision.control == "DONE")
-            can_review = self.review_at is None and self.iteration + 1 < host.config.max_iterations
-            cycle = self.navigation and self.navigation.reviewing
+            # Only a text reply can be a dropped action or a plan. An explicit
+            # finish is final even if an earlier action needed recovery.
+            text_reply = decision.end == "finish" and decision.control is not None
+            if not text_reply or host.panel or decision.error:
+                return host.outcome(decision)
+            if self.review_at is not None or self.iteration + 1 >= host.config.max_iterations:
+                return host.outcome(decision)
             reason = None
-            if done and (self.scroll_cycle or self.multi_goal):
-                reason = "scroll_cycle" if self.scroll_cycle else "multiple_clauses"
-            elif decision.end == "finish" and not done and not host.panel:
-                # A retry that dropped a rejected action can look like a valid final answer.
-                if self.mixed_reply:
-                    reason = "mixed_reply"
-                elif cycle or any(row.get("status") in ("dispatched", "verified") for row in host.progress):
-                    if describes_next_step(decision.control):
-                        reason = "progress_reply"
-                    elif self.multi_goal and claims_completion(decision.control):
-                        reason = "completion_claim"
-            if cycle and (done or reason == "completion_claim"):
-                # The current reply already answers a goal review. An actual next step
-                # still resets the cycle and preserves the later completion check.
-                reason = None
-            if can_review and not decision.error and reason:
+            if self.mixed_reply:
+                reason = "mixed_reply"
+            elif describes_next_step(decision.control) and (
+                self.navigation.reviewing
+                or any(row.get("status") in ("dispatched", "verified") for row in host.progress)
+            ):
+                reason = "progress_reply"
+            if reason:
                 self.review_at = self.iteration + 1
                 if host.trace:
                     host.trace.record("completion_review", reason=reason)
@@ -726,17 +711,12 @@ class CommandTurn:
         self.transient = decision.syntax_only and not decision.receipts
         if not self.transient:
             self.choosing_window = bool(
-                (self.multi_goal or self.progress.scroll.period and not self.progress.scroll.explicit)
-                and view
-                and decision.receipts
-                and decision.receipts[-1]["op"] == "windows"
-                and decision.receipts[-1]["ok"]
+                view and decision.receipts and decision.receipts[-1]["op"] == "windows" and decision.receipts[-1]["ok"]
             )
         # A deferred input can have a committed memo prefix. Keep its receipt
         # without treating the prefix as a new viewport or resetting the loop.
         window = current_window(view)
-        if self.navigation:
-            self.navigation.record(decision, window, view, evidence)
+        self.navigation.record(decision, window, view, evidence)
         if not deferred:
             self.warning = self.progress.check(decision, view, window)
             self.warning = self.progress.repeated_edit(decision, view) or self.warning
@@ -750,8 +730,7 @@ class CommandTurn:
                 host.trace.record("failure_deferred", attempts=failures.count, effect="none")
             if failures.skipped >= 3:
                 return "UNVERIFIED" if host.panel else "同一输入多次未派发，已停止重复尝试。任务尚未完成。"
-        self.scroll_cycle |= bool(self.progress.scroll.period)
-        if self.navigation and self.navigation.reviewing:
+        if self.navigation.reviewing:
             if host.trace and self.navigation.count == 4:
                 host.trace.record("completion_review", reason="navigation_cycle")
             if self.navigation.exhausted:

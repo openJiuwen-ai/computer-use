@@ -36,7 +36,7 @@ def _run(followup, *, completed=False, reset=False, compact=False):
     executor = CommandExecutor(device, app="编辑器", window=1, view="tree")
     pause = "ASK 继续收集吗？" if compact else '"已记下一项，继续收集吗？"'
     first = '"已完成"' if completed else pause
-    replies = [f'memo"{_NOTE}"', first, "fill[8]$1", "DONE" if compact else '"处理完毕"', "DONE"]
+    replies = [f'memo"{_NOTE}"', first, "fill[8]$1", "DONE" if compact else '"处理完毕"']
     calls = []
 
     async def work():
@@ -53,9 +53,9 @@ def _run(followup, *, completed=False, reset=False, compact=False):
 
 
 @pytest.mark.parametrize("compact", [True, False])
-def test_continue_restores_goal_hints_and_memo_without_old_observations(compact):
+def test_continue_restores_task_and_memo_without_old_observations(compact):
     calls, field = _run("继续，第二项优先", compact=compact)
-    assert "把可独立" in calls[2][0].content and "$1" in calls[2][0].content
+    assert "逐项核对" in calls[2][0].content and "$1" in calls[2][0].content
     assert _NOTE in str(calls[2]) and _NOTE not in calls[2][0].content
     assert "旧界面详情" not in str(calls[2])
     assert _REQUEST in str(calls[3][-1].content) and "第二项优先" in str(calls[3][-1].content)
@@ -94,7 +94,7 @@ def test_resume_after_overwrite_discards_old_note_and_confirmation_does_not_crea
         {"status": "verified"},
     ]
     calls = []
-    replies = [f'memo"{_NOTE}"|read[6]>$1', "ASK 继续吗？", "fill[7]$1", "DONE", "DONE"]
+    replies = [f'memo"{_NOTE}"|read[6]>$1', "ASK 继续吗？", "fill[7]$1", "DONE"]
 
     async def run():
         async with _agent(executor, calls, replies) as agent:

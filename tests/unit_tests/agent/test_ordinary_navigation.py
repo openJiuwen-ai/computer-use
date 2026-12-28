@@ -90,7 +90,7 @@ def test_readback_data_survives_switch_without_old_ids_other_windows_or_stale_va
 
 @pytest.mark.parametrize(("panel", "finish"), [(False, "done"), (True, "DONE")])
 def test_two_read_only_passes_review_both_views_without_extra_observation_or_second_review(panel, finish):
-    calls, events, _, device = _run(_PAIR * 2 + [finish, finish], [_EDITOR, _LIST] * 2, panel=panel)
+    calls, events, _, device = _run(_PAIR * 2 + [finish], [_EDITOR, _LIST] * 2, panel=panel)
     assert len(calls) == 5 and device.execute.call_count == 4 and not device.observe.called
     assert [(data["reason"], data["round"]) for kind, data in events if kind == "completion_review"] == [
         ("navigation_cycle", 4)
@@ -102,17 +102,19 @@ def test_two_read_only_passes_review_both_views_without_extra_observation_or_sec
     assert [m.content for m in calls[-1] if m.role == "assistant"] == _PAIR
 
 
-def test_real_work_after_review_preserves_the_later_finish_check_and_all_writes():
-    calls, events, _, device = _run(_PAIR * 3 + ['paste"已核对"', "done", "done"], [_EDITOR, _LIST] * 3 + [_EDITOR])
-    assert [e["reason"] for k, e in events if k == "completion_review"] == ["navigation_cycle", "multiple_clauses"]
+def test_real_work_after_navigation_review_keeps_writes_and_accepts_first_finish():
+    calls, events, _, device = _run(_PAIR * 3 + ['paste"已核对"', "done"], [_EDITOR, _LIST] * 3 + [_EDITOR])
+    assert [e["reason"] for k, e in events if k == "completion_review"] == ["navigation_cycle"]
+    assert len(calls) == 8
     assert [call.args[0].op for call in device.execute.call_args_list] == ["open"] * 6 + ["paste"]
     assert "来回" in calls[6][-1].content[-1]["text"]
     assert "navigation_cycle" not in str(_feedback(calls[7]))
     assert any(m.content == 'paste"已核对"' for m in calls[-1])
 
 
-def test_unanswered_repeated_review_is_bounded_and_does_not_claim_success():
-    calls, events, result, device = _run(_PAIR * 7 + ['"结束"'], [_EDITOR, _LIST] * 7)
+@pytest.mark.parametrize("task", [_TASK, "核对采样报告"])
+def test_unanswered_repeated_review_is_bounded_and_does_not_claim_success(task):
+    calls, events, result, device = _run(_PAIR * 7 + ['"结束"'], [_EDITOR, _LIST] * 7, task=task)
     assert len(calls) == device.execute.call_count == 10
     assert "未确认" in result and "已完成" not in result
     assert any(kind == "navigation_stopped" for kind, _ in events)
@@ -158,9 +160,9 @@ def test_progress_reply_after_repeated_reads_still_requires_a_final_answer():
     assert len(calls) == 6 and result == "有一项需要核实"
 
 
-def test_other_window_evidence_survives_next_edit_and_finish_review_only_in_current_feedback():
+def test_other_window_evidence_survives_next_edit_only_in_current_feedback():
     frames = [_EDITOR, _LIST, _LIST.replace("Value: 3", "Value: 4")]
-    requests, _, _, _ = _run(_PAIR + ["click 835", "done", "done"], frames)
+    requests, _, _, _ = _run(_PAIR + ["click 835", "done"], frames, task="核对采样报告")
     for request in requests[2:]:
         assert "合计三份" in str(_feedback(request)["observed_elsewhere"])
         assert "合计三份" not in str(request[:-1])
@@ -168,7 +170,7 @@ def test_other_window_evidence_survives_next_edit_and_finish_review_only_in_curr
 
 def test_preventing_duplicates_and_quoted_text_do_not_request_repeated_checks():
     query = "核对采样报告，填写“持续监测”，不要重复创建"
-    calls, events, _, _ = _run(_PAIR * 2 + ["done", "done"], [_EDITOR, _LIST] * 2, task=query)
+    calls, events, _, _ = _run(_PAIR * 2 + ["done"], [_EDITOR, _LIST] * 2, task=query)
     assert len(calls) == 5
     assert [e["reason"] for k, e in events if k == "completion_review"] == ["navigation_cycle"]
 
@@ -180,7 +182,7 @@ def test_single_scoped_windows_compare_published_id_and_title_without_leaking_th
             f"Tree: full\n{30 + n} static text Value: 采样报告第{n}份"
         )
 
-    commands = ["read@w1", "read@w2"] * 2 + ["done", "done"]
+    commands = ["read@w1", "read@w2"] * 2 + ["done"]
     views = [single(1, "同名窗口"), single(2, "同名窗口")] * 2
     calls, _, _, _ = _run(commands, views)
     assert len(calls) == 5

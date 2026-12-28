@@ -62,7 +62,7 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
     app.element.side_effect = controls
     requests = []
     clicks = []
-    replies = iter(["read", "click 1", "click[1]", "done", "done"])
+    replies = iter(["read", "click 1", "click[1]", "done"])
     task = "导出文件并检查权限"
 
     async def stream(messages, **kwargs):
@@ -84,9 +84,7 @@ def test_semantic_receipts_use_the_pre_action_control_even_when_next_screen_reus
             return await Session(agent, Mock()).run(task)
 
     assert "已派发" in asyncio.run(run())
-    assert len(requests) == 5 and app.read.call_count == 3
-    assert requests[4][-1].content[:-1] == requests[3][-1].content
-    assert requests[4][-3].content == requests[3][-3].content
+    assert len(requests) == 4 and app.read.call_count == 3
     assert all(not control.read.called for control in controls)
     immediate, last_click = clicks
     assert immediate["label"] == expected
