@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Developer-only adapter for existing public replies and tool receipts."""
+"""Developer-only adapter for model replies and tool receipts."""
 
 import json
 from time import perf_counter
@@ -27,6 +27,8 @@ class Trace:
         self.round = 0
         self.log = None
         self.task = 0
+        # Other trace consumers (including replay and evaluation) never opt in.
+        self.reasoning_filter = None
 
     def reset(self, task=0):
         self.origin = perf_counter()
@@ -79,8 +81,10 @@ class Trace:
         if pair:
             self.emit("tool_start", "", key=key, name=pair[1], number=pair[0])
 
-    def response(self, number, text, calls, **usage):
+    def response(self, number, text, calls, *, reasoning=None, partial=False, **usage):
         self.round = number
+        if self.reasoning_filter and isinstance(reasoning, str) and reasoning.strip():
+            self.emit("reasoning", self.reasoning_filter(reasoning), number=number, partial=partial)
         self.emit("output", text if isinstance(text, str) else "", **usage)
         for call in calls:
             key = getattr(call, "call_id", None) or getattr(call, "id", None) or uuid4().hex
@@ -112,6 +116,8 @@ def ordinary_trace(send):
                 trace.round + 1,
                 getattr(reply, "content", ""),
                 getattr(reply, "tool_calls", ()) or (),
+                reasoning=getattr(reply, "reasoning_content", None),
+                partial=getattr(reply, "finish_reason", None) in ("length", "content_filter"),
                 **({"tokens": tokens} if isinstance(tokens, int) else {}),
             )
 

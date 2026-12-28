@@ -41,7 +41,11 @@ def test_session_log_follows_the_actual_stale_target_and_observations(monkeypatc
     async def stream(*, messages, **kwargs):
         calls.append(tuple(messages))
         reply = ["read", "click[340]", '"结束"' if dev else "BLOCKED"][len(calls) - 1]
-        yield SimpleNamespace(content=reply, reasoning_content="hidden-analysis", usage_metadata={"total_tokens": 17})
+        if len(calls) == 1:
+            yield SimpleNamespace(content=None, reasoning_content="click[99] test-pri")
+            yield SimpleNamespace(content="", reasoning_content="vate-key\n")
+        reason = {1: "首轮", 2: "  ", 3: "本轮 client-secret"}[len(calls)]
+        yield SimpleNamespace(content=reply, reasoning_content=reason, usage_metadata={"total_tokens": 17})
 
     device = setup_panel(monkeypatch, tmp_path, stream)
     frames = iter(["339 button 预定会议 test-private-key", "351 button 新目标"])
@@ -75,20 +79,26 @@ def test_session_log_follows_the_actual_stale_target_and_observations(monkeypatc
     assert "339 button" in str(calls[1]) and "stale_target" in str(calls[2])
     assert "351 button" in str(calls[2]) and "339 button" not in str(calls[2])
     assert "339 button" not in str(events) and "351 button" not in str(events)
+    assert "click[99]" not in str(calls)
+    thoughts = [e for e in events if e.get("kind") == "reasoning"]
+    assert "click[99]" not in str([e for e in events if e.get("kind") != "reasoning"])
     if not dev:
+        assert not thoughts
         assert "tracePath" not in events[0] and not list(tmp_path.rglob("events.jsonl"))
         return
+    expected = [(1, "click[99] [REDACTED]\n首轮", False), (3, "本轮 [REDACTED]", False)]
+    assert [(e["round"], e["text"], e["partial"]) for e in thoughts] == expected
     path = Path(events[0]["tracePath"])
     assert path.is_file() and path.parent.parent == tmp_path / "panel"
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
     body = path.read_text(encoding="utf-8")
-    assert all(
-        s not in body
-        for s in ("hidden-analysis", "test-private-key", "client-secret", base64.b64encode(pixels).decode())
-    )
+    assert all(s not in body for s in ("test-private-key", "client-secret", base64.b64encode(pixels).decode()))
     assert list(path.parent.iterdir()) == [path]
     rows = entries(path)
+    reasons = [r["data"] for r in rows if r["kind"] == "reasoning"]
+    assert [(e["round"], e["value"], e["partial"]) for e in reasons] == expected
+    assert "click[99]" not in str([r for r in rows if r["kind"] != "reasoning"])
     assert rows[0]["data"]["conversation"] == events[0]["conversation"]
     assert rows[0]["data"]["allow_global_input"] is False
     observations = [r["data"] for r in rows if r["kind"] == "observation"]
@@ -147,7 +157,7 @@ def test_stopped_call_is_recorded_before_starting_the_next_task(monkeypatch, tmp
     async def stream(**kw):
         attempts.append(1)
         if len(attempts) == 1:
-            yield SimpleNamespace(content="click[6]|")
+            yield SimpleNamespace(content="click[6]|", reasoning_content="第一项")
             started.set()
             await asyncio.Future()
         yield SimpleNamespace(content='"完成"')
@@ -175,7 +185,57 @@ def test_stopped_call_is_recorded_before_starting_the_next_task(monkeypatch, tmp
         (3, "returned"),
     ]
     assert [(r["data"]["task"], r["data"]["round"]) for r in rows if r["kind"] == "model_start"] == [(1, 1), (3, 1)]
+    (reason,) = [r["data"] for r in rows if r["kind"] == "reasoning"]
+    assert (reason["task"], reason["round"], reason["value"], reason["partial"]) == (1, 1, "第一项", True)
     device.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_partial_reasoning_is_separate_from_commands_on_stream_failure(monkeypatch, tmp_path, disconnect):
+    events = []
+
+    async def stream(**kwargs):
+        if any(event.get("kind") == "reasoning" for event in events):
+            yield SimpleNamespace(content='"未执行"')
+            return
+        yield SimpleNamespace(content="", reasoning_content="click[91]")
+        if disconnect:
+            raise ConnectionError("transport failed")
+        yield SimpleNamespace(content="", finish_reason="length")
+
+    device = setup_panel(monkeypatch, tmp_path, stream)
+
+    async def run():
+        async with live._ordinary(SETTINGS, events.append, dev=True) as panel:
+            panel.submit("读取")
+            await asyncio.wait_for(panel.worker, 5)
+
+    asyncio.run(run())
+    (path,) = tmp_path.rglob("events.jsonl")
+    rows = entries(path)
+    (reason,) = [r["data"] for r in rows if r["kind"] == "reasoning"]
+    assert (reason["round"], reason["value"], reason["partial"]) == (1, "click[91]", True)
+    assert "click[91]" not in str([r for r in rows if r["kind"] != "reasoning"])
+    device.execute.assert_not_called()
+
+
+def test_external_panel_reply_only_traces_provider_reasoning_after_dev_opt_in():
+    from computer_use_agent.cli.panel_trace import ordinary_trace
+
+    events = []
+    trace, rail = ordinary_trace(events.append)
+    trace.log = Mock()
+    reply = SimpleNamespace(content="回答", reasoning_content="返回摘要", finish_reason="stop")
+    ctx = SimpleNamespace(inputs=SimpleNamespace(response=reply))
+    asyncio.run(rail.after_model_call(ctx))
+    assert "返回摘要" not in str(events) and "返回摘要" not in str(trace.log.record.call_args_list)
+    trace.reasoning_filter = str.strip
+    asyncio.run(rail.after_model_call(ctx))
+    assert [(e["round"], e["kind"], e["text"]) for e in events] == [
+        (1, "output", "回答"),
+        (2, "reasoning", "返回摘要"),
+        (2, "output", "回答"),
+    ]
 
 
 def test_new_session_rotates_the_file_and_exhaustion_is_visible(monkeypatch, tmp_path):
@@ -217,7 +277,7 @@ def test_log_failure_does_not_fail_the_task(monkeypatch, tmp_path, failure):
     from computer_use_agent.cli import panel_log
 
     async def stream(**kwargs):
-        yield SimpleNamespace(content='"可继续"')
+        yield SimpleNamespace(content='"可继续"', reasoning_content="核对 test-private-key")
 
     device = setup_panel(monkeypatch, tmp_path, stream)
     if failure == "open":
@@ -238,6 +298,7 @@ def test_log_failure_does_not_fail_the_task(monkeypatch, tmp_path, failure):
 
     asyncio.run(run())
     assert any(e["type"] == "status" and e.get("text") == "可继续" for e in events)
+    assert [e["text"] for e in events if e.get("kind") == "reasoning"] == ["核对 [REDACTED]"]
     assert "private diagnostic detail" not in str(events)
     device.execute.assert_not_called()
     if failure != "open":
@@ -247,7 +308,9 @@ def test_log_failure_does_not_fail_the_task(monkeypatch, tmp_path, failure):
 def test_trace_matches_transport_after_feedback_without_extra_calls(model_server, monkeypatch, tmp_path):
     from .conftest import answer
 
-    server = model_server([answer("read"), answer("click[9,8]"), answer('"不继续"')])
+    server = model_server(
+        [dict(answer("read"), reasoning_content="模型返回摘要"), answer("click[9,8]"), answer('"不继续"')]
+    )
     device = setup_panel(monkeypatch, tmp_path, None)
     model = server.model()
     monkeypatch.setattr(live, "build", lambda *a, **kw: (model, AgentConfig()))
@@ -267,6 +330,8 @@ def test_trace_matches_transport_after_feedback_without_extra_calls(model_server
     (path,) = tmp_path.rglob("events.jsonl")
     rows = entries(path)
     snapshots = [r["data"]["messages"] for r in rows if r["kind"] == "model_input"]
+    assert [r["data"]["value"] for r in rows if r["kind"] == "reasoning"] == ["模型返回摘要"]
+    assert "模型返回摘要" not in str(server.requests)
     assert len(snapshots) == len(server.requests) == 3
     by_id = {}
     for messages, request in zip(snapshots, server.requests, strict=True):

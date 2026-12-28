@@ -28,7 +28,7 @@ def _parts(blocks):
 class PanelLog:
     """One writer per conversation. A failed diagnostic must never change the task or its receipts."""
 
-    def __init__(self, settings, notify):
+    def __init__(self, secrets, notify):
         self.fields = {}
         self._notify = notify
         self._loop = asyncio.get_running_loop()
@@ -37,7 +37,6 @@ class PanelLog:
         self._writer = None
         try:
             root = Path(os.getenv("COMPUTER_USE_LOG_DIR") or Path.home() / ".computer-use/logs")
-            secrets = (settings.get("api_key"), (settings.get("model_client_config") or {}).get("api_key"))
             self._journal = Journal(root.absolute() / "panel", secrets=secrets)
             self.fields["tracePath"] = str(self._journal.directory / "events.jsonl")
             self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="panel-log")

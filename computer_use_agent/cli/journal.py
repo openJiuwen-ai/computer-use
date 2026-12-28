@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Conversation records with screenshots stored separately from JSONL."""
@@ -9,6 +8,12 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
+
+
+def redact(text, secrets):
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 class Journal:
@@ -23,9 +28,7 @@ class Journal:
         (self.directory / "events.jsonl").chmod(0o600)
 
     def redact(self, text):
-        for secret in self._secrets:
-            text = text.replace(secret, "[REDACTED]")
-        return text
+        return redact(text, self._secrets)
 
     def snapshot(self, value):
         if isinstance(value, str):

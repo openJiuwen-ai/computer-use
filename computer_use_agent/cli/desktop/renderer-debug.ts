@@ -1,9 +1,16 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+function reasoningLabel(partial: boolean) {
+  return partial ? "模型思考（已中断）" : "模型思考";
+}
 function roundText(round?: Round) {
   if (!round) return "";
+  const { reasoning } = round;
   return [
     round.summary,
+    reasoning && reasoningLabel(reasoning.partial),
+    reasoning?.text,
+    reasoning && round.output && "Agent 输出",
     round.output,
     ...Array.from(round.calls.values()).flatMap((call) => [call.id, call.name, call.args, call.result]),
   ]
@@ -18,10 +25,21 @@ function roundView(task?: PanelTask) {
     <span class="which">第 ${index + 1} / ${task.rounds.length} 轮</span>
     ${button("later", symbolPath("right", 13), "下一轮", "", index === task.rounds.length - 1)}${gap}
     <span class="mono muted">${round.at.toFixed(2)}s</span>${divider}<span class="muted">${round.calls.size} 次调用</span></div>`;
-  const section = (title: string, body: string, style = "") =>
-    `<div class="origin">${title}</div><pre class="orig ${style}">${escapeText(body)}</pre>`;
+  const section = (title: string, body: string | undefined, style = "") =>
+    `<div class="origin">${title}</div>` +
+    (body === undefined ? "" : `<pre class="orig ${style}">${escapeText(body)}</pre>`);
   let body = "";
   if (round.summary) body += section("推理摘要原文", round.summary, "agent");
+  if (round.reasoning) {
+    const { text, partial, expanded } = round.reasoning;
+    const label = reasoningLabel(partial);
+    const title = button(
+      "reasoning",
+      symbolPath(expanded ? "down" : "right", 12) + label,
+      (expanded ? "收起" : "展开") + label,
+    );
+    body += section(title, expanded ? text : undefined, "agent");
+  }
   if (round.output) body += section("Agent 输出", round.output, "agent");
   for (const [index, call] of Array.from(round.calls.values()).entries()) {
     if (index) body += '<div class="splitter"></div>';
@@ -174,7 +192,7 @@ function sessionView(task?: PanelTask) {
     pair("结束状态", task?.phase || "—") +
     (settings.tracePath ? pair("本机轨迹", settings.tracePath, "mono") : "") +
     (settings.traceError ? pair("记录异常", settings.traceError, "warn") : "") +
-    (settings.tracePath ? note("轨迹可能包含任务内容和界面文字，分享前请检查。") : "")
+    (settings.tracePath ? note("轨迹可能包含任务内容、界面文字和模型思考，分享前请检查。") : "")
   );
 }
 function debugView() {
@@ -206,7 +224,8 @@ function debugView() {
   }
   const metric = (name: string, value: string, unit = "") =>
     `<span>${name} <strong class="mono">${value}</strong> ${unit}</span>`;
-  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? "复制本轮轨迹" : "复制当前调试信息")}</div>
+  const copyRound = task?.selected?.reasoning ? "复制本轮轨迹（含模型思考）" : "复制本轮轨迹";
+  return `<aside class="debug"><div class="tabs row">${tabs}${gap}${icon("copyLog", "copy", ui.tab === 0 ? copyRound : "复制当前调试信息")}</div>
     <div id="details">${content}<div class="metrics">${metric("工具", valueOfMetric(task?.count), "次")}${divider}
       ${metric("纠偏", valueOfMetric(task?.corrections), "次")}${divider}${metric("Token", valueOfMetric(task?.tokens))}${divider}
       ${metric("耗时", "<span data-duration>—</span>")}</div></div></aside>`;

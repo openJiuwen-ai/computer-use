@@ -198,6 +198,7 @@ class Decision:
         self.tokens = None
         self.usage = {}
         self.trace = agent.trace
+        self._reasoning = [] if getattr(self.trace, "reasoning_filter", None) else None
         self.number = self.trace.round + 1 if self.trace else 0
         self._trace_task = self.trace.task if self.trace else None
         self._origin = self.trace.origin if self.trace else None
@@ -250,6 +251,13 @@ class Decision:
     def mark(self, phase, op=None, **extra):
         self.agent.emit("short_command", {"phase": phase, "at_ns": time.monotonic_ns(), "op": op, **extra})
 
+    def _trace_response(self, *, partial):
+        usage = {"tokens": self.tokens} if self.tokens is not None else {}
+        if self._reasoning:
+            # Join before redaction so a credential split across deltas cannot leak.
+            usage.update(reasoning="".join(self._reasoning), partial=partial)
+        self.trace.response(self.number, "".join(self.output), (), **usage)
+
     async def _read(self, messages):
         self.mark("generation_start")
         if self.trace:
@@ -291,6 +299,10 @@ class Decision:
             stream = self.agent.model.stream(messages=messages, tools=[])
             async with aclosing(stream) as chunks:
                 async for chunk in chunks:
+                    if self._reasoning is not None:
+                        piece = getattr(chunk, "reasoning_content", None)
+                        if isinstance(piece, str) and piece:
+                            self._reasoning.append(piece)
                     # A usage-only final chunk can follow the actual stop marker.
                     reason = getattr(chunk, "finish_reason", None)
                     if reason and (reason != "null" or finish_reason is None):
@@ -323,10 +335,10 @@ class Decision:
                     if not control_line:
                         await ready(parser.feed(delta))
             self.mark("generation_end")
+            partial = finish_reason not in (None, "stop", "end_turn", "stop_sequence")
             if self.trace:
-                usage = {"tokens": self.tokens} if self.tokens is not None else {}
-                self.trace.response(self.number, "".join(self.output), (), **usage)
-            if finish_reason not in (None, "stop", "end_turn", "stop_sequence"):
+                self._trace_response(partial=partial)
+            if partial:
                 raise _CommandError("Model output was interrupted. Check prior receipts before continuing.")
             text = "".join(self.output).strip()
             waiting = self.agent.speech and text == "WAIT"
@@ -562,7 +574,7 @@ class Decision:
                 self._closed = True
                 self._producer = None
             if self.trace and self.trace.round < self.number:
-                self.trace.response(self.number, "".join(self.output), ())
+                self._trace_response(partial=True)
             if self.trace:
                 self.trace.record(
                     "round_end",

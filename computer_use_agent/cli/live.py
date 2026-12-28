@@ -177,6 +177,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         extra["compact_panel"] = not dev
     trace = None
     if dev and not getattr(config, "browser", False):
+        from .journal import redact
         from .panel_trace import Trace, ordinary_trace
 
         def forward(event):
@@ -192,6 +193,9 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             # Local commands already trace model deltas and SDK steps individually.
             trace = Trace(forward)
             extra["trace"] = trace
+        keys = settings.get("api_key"), (settings.get("model_client_config") or {}).get("api_key")
+        secrets = tuple(key for key in keys if isinstance(key, str) and key)
+        trace.reasoning_filter = partial(redact, secrets=secrets)
     async with create_cli_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
@@ -218,7 +222,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         if trace and config is not None and config.mcp is None:
             from .panel_log import PanelLog
 
-            trace.log = PanelLog(settings, send)
+            trace.log = PanelLog(secrets, send)
             session.trace_fields = trace.log.fields
             trace.record(
                 "session",

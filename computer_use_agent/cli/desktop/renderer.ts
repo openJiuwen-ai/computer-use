@@ -179,6 +179,11 @@ function act(action: string) {
     case "debug":
       ui.debug = !ui.debug;
       break;
+    case "reasoning": {
+      const reasoning = visibleTask()?.selected?.reasoning;
+      if (reasoning) reasoning.expanded = !reasoning.expanded;
+      break;
+    }
     case "earlier":
     case "later": {
       if (!activeTask?.selected) break;
