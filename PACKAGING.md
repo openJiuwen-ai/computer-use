@@ -54,3 +54,33 @@ python3 scripts/macos_signing.py --team-id "${APPLE_TEAM_ID:?}" dist/macos-relea
 
 发布任务只在该命令成功后上传已验文件。首次发布和更换签名团队时，另在一台测试 Mac 上安装 wheel，
 授予辅助功能和录屏权限，并以一次窗口元素读取和一次截图验证实际使用效果。
+
+## 桌面助手安装包
+
+两端从本次构建的本机 wheel 安装 `[desktop]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包都直接使用 `openjiuwen-cua --async-agent`，带 Python、驱动、语音解码库及界面运行时。无需终端、Node、编译器或预装的 Python。首次听写另行下载并校验 SenseVoice 模型。密钥在界面中输入，不在包内预置。
+
+在干净工作区按上面的步骤准备 wheel，使用 Python 3.12、Pillow、uv、Node.js 22.12+ 和 npm 运行构建。Electron 的平台归档与 [package.json](computer_use_agent/cli/desktop/package.json) 中的版本对应。运行脚本时使用完整 wheel 文件路径。同名输出已存在会退出。
+
+### macOS 14 及以上
+
+使用 Xcode、Developer ID Application 证书及干净的、可重定位的 python-build-standalone CPython 3.12。各架构单独准备对应的 Python 和 SDK wheel。SwiftPM 按构建解释器架构生成 SDK 驱动，组装时再次核对架构。用已签名且完成发布校验的驱动制品。
+
+```bash
+export CUA_MACOS_SIGN_IDENTITY="<Developer ID Application fingerprint>"
+python scripts/desktop_macos.py --arch arm64 --python "$ARM_PYTHON" \
+  --wheel "$ARM_WHEEL" --electron electron-v44.7.0-darwin-arm64.zip --output dist
+python scripts/desktop_macos.py --arch x86_64 --python "$INTEL_PYTHON" \
+  --wheel "$INTEL_WHEEL" --electron electron-v44.7.0-darwin-x64.zip --output dist
+```
+
+脚本签名并验证应用和磁盘映像，不自动上传。公开分发按授权用 `xcrun notarytool submit` 提交签名的 DMG，获 Apple 接受后运行 `xcrun stapler staple` 和 `xcrun stapler validate`。挂载最终 DMG，将应用拖入 Applications，再检查签名、Gatekeeper 和实际启动。初次使用按面板引导为 Jiuwen CUA 开启辅助功能与屏幕录制。语音另需麦克风授权。
+
+### Windows x64
+
+在 Windows 10 1903 或更新的交互桌面上构建，准备 .NET Framework 4 的 x64 C# 编译器和 Inno Setup 6.4+。使用 Python 官方的 3.12.10 嵌入包。可用 `--iscc` 指定 Inno 编译器。
+
+```powershell
+python scripts/desktop_windows.py --wheel $Wheel --python python-3.12.10-embed-amd64.zip --electron electron-v44.7.0-win32-x64.zip --output dist
+```
+
+EXE 采用按用户安装，提供快捷方式和卸载入口。脚本本身不提供 Authenticode 签名。验证安装目录中的程序能在普通交互桌面上运行，核对前台输入、截图与 UIA 观察、语音和停止。可另跑[实际窗口测试](computer_use_agent/async_agent/README.md#windows-实机验收)。发布时记录签名状态和最终文件 SHA-256。

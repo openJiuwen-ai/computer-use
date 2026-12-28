@@ -139,6 +139,12 @@ macOS 上的霜青纸飞机光标会显示点击、拖动和滚动反馈。执�
 
 ### openJiuwen CUA 悬浮窗
 
+macOS 和 Windows 的 [桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。选 DeepSeek Flash 或百炼 Qwen4 35B A3B，输入本次启动使用的 API Key 即可。执行中可以补充，Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
+
+源码使用 `--extra desktop` 安装精简依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。完整 `live` 安装会保留已配置的传统入口，也可传入 `--legacy`。无旧配置时默认进入桌面助手。
+
+#### 传统 Agent 与原生实时模式
+
 macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持在本机听写普通话和中英混说。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 
 ```zsh

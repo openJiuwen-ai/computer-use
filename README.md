@@ -139,6 +139,12 @@ On macOS the Frostwing paper plane shows click, drag and scroll feedback. During
 
 ### openJiuwen CUA floating panel
 
+The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose DeepSeek Flash or Qwen4 35B A3B on Bailian and enter a key for the current session. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
+
+For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. The full `live` installation preserves existing legacy configurations and accepts `--legacy`. Without a legacy configuration it defaults to Async Agent.
+
+#### Traditional Agent and native realtime mode
+
 macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device dictation for Mandarin and mixed Chinese-English speech in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 
 ```zsh
