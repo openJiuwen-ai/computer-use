@@ -14,29 +14,55 @@ ROOT = Path(__file__).resolve().parents[2]
 RENDER_PROBE = """
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using ComputerUse.Windows;
 
 static class RenderProbe
 {
+    static void Render(string path, float scale, Point orientation, bool arrow, double elapsed)
+    {
+        int center = (int)Math.Ceiling(AgentPointerArtwork.Bounds.Right * scale);
+        using (var image = new Bitmap(center * 2, center * 2, PixelFormat.Format32bppPArgb))
+        using (var graphics = Graphics.FromImage(image))
+        {
+            graphics.TranslateTransform(center, center);
+            graphics.ScaleTransform(scale, scale);
+            AgentPointerArtwork.Draw(graphics, orientation, arrow, elapsed, 1, false, false);
+            image.Save(path, ImageFormat.Png);
+        }
+    }
+
     static void Main(string[] args)
     {
+        var screen = new Rectangle(0, 0, 800, 600);
+        var screens = new[] { screen };
+        var corner = new Point(799, 599);
+        var state = new AgentPointerVisualState();
+        bool hidden = state.Arrow(1, true, corner, corner);
+        bool shown = state.Arrow(1, false, corner, corner);
+        if (!hidden || shown || state.Arrow(1, true, corner, corner) ||
+            state.Arrow(2, true, Point.Empty, corner) || state.Arrow(2, true, corner, corner) ||
+            !state.Arrow(3, true, corner, corner))
+            throw new Exception("User handoff or system cursor visibility failed");
+
         for (int i = 1; i < args.Length; i++)
         {
-            int dpiPercent = Int32.Parse(args[i]);
-            float scale = dpiPercent / 100f;
-            int size = (int)Math.Ceiling(AgentPointerAssets.Size.Width * scale) + 1;
-            using (var image = new Bitmap(size, size, PixelFormat.Format32bppPArgb))
-            using (var graphics = Graphics.FromImage(image))
-            {
-                graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                graphics.ScaleTransform(scale, scale);
-                AgentPointerAssets.Draw(graphics);
-                image.Save(Path.Combine(args[0], dpiPercent + ".png"), ImageFormat.Png);
-            }
+            int percent = Int32.Parse(args[i]);
+            float scale = percent / 100f * (float)AgentPointerAssets.DisplayScale;
+            var normal = AgentPointerArtwork.Orientation(Point.Empty, scale, screens);
+            var inward = AgentPointerArtwork.Orientation(corner, scale, screens);
+            var both = new[] { screen, new Rectangle(800, 0, 800, 600) };
+            if (normal != new Point(1, 1) || inward != new Point(-1, -1) ||
+                AgentPointerArtwork.Orientation(new Point(799, 300), scale, both) != normal ||
+                AgentPointerArtwork.Orientation(new Point(799, 300), scale, screens) != new Point(-1, 1) ||
+                AgentPointerArtwork.Orientation(new Point(400, 599), scale, screens) != new Point(1, -1))
+                throw new Exception("Unexpected screen-edge orientation");
+            var path = Path.Combine(args[0], percent.ToString());
+            Render(path + ".png", scale, normal, hidden, 1);
+            Render(path + "-corner.png", scale, inward, hidden, 1);
+            Render(path + "-ring.png", scale, normal, shown, .1);
+            Render(path + "-idle.png", scale, normal, shown, 1);
         }
     }
 }
@@ -44,7 +70,7 @@ static class RenderProbe
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows GDI+")
-def test_virtual_pointer_diagonal_has_continuous_coverage(tmp_path):
+def test_virtual_pointer_rendering_and_system_cursor_handoff(tmp_path):
     compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not compiler.is_file():
         pytest.skip("requires the Windows backend C# compiler")
@@ -69,21 +95,39 @@ def test_virtual_pointer_diagonal_has_continuous_coverage(tmp_path):
         )
         assert result.returncode == 0, result.stdout + result.stderr
 
-    # Measure the dark outline across the SVG's straight upper edge, away from the rounded ends.
     for percent in scales:
-        dpi_scale = percent / 100
-        canvas_pixels = math.ceil(50.4 * dpi_scale) + 1
-        scale = dpi_scale * 0.7
-        with Image.open(tmp_path / f"{percent}.png") as pointer:
-            assert pointer.size == (canvas_pixels, canvas_pixels)
-            background = Image.new("RGBA", pointer.size, "white")
-            background.alpha_composite(pointer.convert("RGBA"))
-        luminance = background.convert("L")
-        coverage = []
-        for x in range(math.ceil(31 * scale), math.floor(41 * scale) + 1):
-            edge_y = 27.0375 * scale + (x + 0.5 - 29.6025 * scale) * (36.375 - 27.0375) / (42.9225 - 29.6025)
-            coverage.append(
-                sum(max(0, 220 - luminance.getpixel((x, y))) for y in range(round(edge_y) - 3, round(edge_y) + 4))
-            )
-        assert min(coverage) >= 15, (percent, coverage)
-        assert max(abs(a - b) for a, b in pairwise(coverage)) < 110, (percent, coverage)
+        scale = percent / 100 * 1.17
+        with Image.open(tmp_path / f"{percent}-idle.png") as idle:
+            assert idle.getbbox() is None
+        with Image.open(tmp_path / f"{percent}-ring.png") as ring:
+            center = ring.width // 2
+            assert ring.getpixel((center, center))[3] == 0
+            red, green, blue, alpha = max((ring.getpixel((x, center)) for x in range(center)), key=lambda rgba: rgba[3])
+            assert blue > green > red and alpha >= 60
+            left, top, right, bottom = ring.getbbox()
+            assert max(abs(left + right - 2 * center), abs(top + bottom - 2 * center)) <= 2
+            assert 10 * scale <= right - left <= 15 * scale
+        for suffix in ("", "-corner"):
+            with Image.open(tmp_path / f"{percent}{suffix}.png") as image:
+                assert image.width == image.height == center * 2
+                if suffix:
+                    image = image.transpose(Image.Transpose.ROTATE_180)
+                # The tip stays at the click coordinate. The entire body fits
+                # on screen even when the hotspot is the last physical pixel.
+                left, top, right, bottom = image.getchannel("A").point(lambda a: 255 if a > 100 else 0).getbbox()
+                assert max(abs(left - center), abs(top - center)) <= 2
+                assert 14 * scale <= right - center <= 18 * scale
+                assert 14 * scale <= bottom - center <= 18 * scale
+                assert not image.crop((0, 0, center - 2, center - 2)).getbbox()
+                # Check continuity of the SVG's dark diagonal rim, excluding its rounded tips.
+                background = Image.new("RGB", image.size, "white")
+                background.paste(image, mask=image.getchannel("A"))
+                luminance = background.convert("L")
+                coverage = []
+                for x in range(math.ceil(3 * scale), math.floor(10 * scale) + 1):
+                    edge = round(center + 0.296 * scale + (x - 0.295 * scale) * 6.304 / 14.465)
+                    coverage.append(
+                        sum(max(0, 220 - luminance.getpixel((center + x, y))) for y in range(edge - 3, edge + 4))
+                    )
+                assert min(coverage) >= 15, (percent, coverage)
+                assert max(abs(a - b) for a, b in pairwise(coverage)) < 110, (percent, coverage)

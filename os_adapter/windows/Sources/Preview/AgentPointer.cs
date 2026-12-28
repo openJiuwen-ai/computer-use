@@ -4,9 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -21,7 +21,6 @@ namespace ComputerUse.Windows
         readonly Dictionary<string, Window> windows = new Dictionary<string, Window>();
         readonly Dictionary<string, Location> nodes = new Dictionary<string, Location>();
         readonly Queue<string> nodeOrder = new Queue<string>();
-        readonly Dictionary<string, PointF> history = new Dictionary<string, PointF>();
         sealed class Location
         {
             internal Window Window;
@@ -173,11 +172,7 @@ namespace ComputerUse.Windows
                     while (nodes.Count > 8192)
                         nodes.Remove(nodeOrder.Dequeue());
                 }
-
-                ObserveWindow(window);
             }
-            else if (method == "capture" && Equals(result["kind"], "capture"))
-                ObserveWindow(Selected(Wire.Object(result["binding"])));
             else if (method == "inspect" && Equals(result["kind"], "inputContext") && active && original != null && original["node"] == null && !selectionAimed)
             {
                 var binding = Wire.Object(result["binding"]);
@@ -213,49 +208,23 @@ namespace ComputerUse.Windows
             }
         }
 
-        void ObserveWindow(Window window)
-        {
-            if (window == null)
-                return;
-            lock (gate)
-            {
-                // Read another visible window without moving the last target.
-                if (offset.HasValue && (target == null || Visible(target)))
-                    return;
-                if (target != null && Visible(target))
-                    return;
-                PointF point;
-                if (!history.TryGetValue(window.Scope, out point))
-                {
-                    Rectangle frame;
-                    try
-                    {
-                        frame = Native.Bounds(window.Handle);
-                    }
-                    catch
-                    {
-                        return;
-                    }
-
-                    point = new PointF(frame.Width / 2f, frame.Height / 2f);
-                }
-
-                SetTarget(window, point);
-            }
-        }
-
         void SetTarget(Window window, PointF? point)
         {
             target = window;
             offset = point;
             version++;
-            if (window != null && point.HasValue)
-            {
-                if (history.Count >= 4096 && !history.ContainsKey(window.Scope))
-                    history.Remove(history.Keys.First());
-                history[window.Scope] = point.Value;
-            }
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct CursorInfo
+        {
+            internal int Size, Flags;
+            internal IntPtr Cursor;
+            internal Point Position;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetCursorInfo(ref CursorInfo info);
 
         void Aim(Window window, PointF? point, bool press, int count, bool drag = false)
         {
@@ -265,12 +234,11 @@ namespace ComputerUse.Windows
                     return;
                 SetTarget(window, point);
                 dragging = drag;
-                if (press && point.HasValue)
-                {
-                    pulse++;
-                    pulseCount = count;
-                    pulseAt = Now;
-                }
+                // Feedback belongs to this target only. A new destination must
+                // never inherit the previous click's ripple.
+                pulse++;
+                pulseCount = press ? count : 0;
+                pulseAt = point.HasValue && (press || drag || intent == "scroll") ? Now : 0;
             }
         }
 
@@ -289,6 +257,10 @@ namespace ComputerUse.Windows
                 beganAt = Now;
                 activity++;
                 lastNotice = 0;
+                // A read-only connection never invents a location. Directed
+                // operations cannot inherit an earlier physical arrow either.
+                if (binding["surface"] != null)
+                    SetTarget(null, null);
             }
 
             if (binding["capture"] != null)
@@ -376,6 +348,7 @@ namespace ComputerUse.Windows
                 original = null;
                 if (!success)
                 {
+                    SetTarget(null, null);
                     pulseAt = 0;
                     pulse++;
                 }
@@ -513,7 +486,7 @@ namespace ComputerUse.Windows
                                 bool same = initialized && ((current == null && next == null) || current != null && next != null && current.Scope == next.Scope);
                                 from = same ? Interpolate(from, goal, reduced ? 1 : AgentPointerVisualState.Ease(Fraction(now, movedAt, moveDuration))) : nextOffset.Value;
                                 goal = nextOffset.Value;
-                                moveDuration = same ? AgentPointerVisualState.MoveDuration(from, goal, drag) : 0;
+                                moveDuration = same && (drag || press == 0) ? AgentPointerVisualState.MoveDuration(from, goal, drag) : 0;
                                 movedAt = now;
                                 if (!same)
                                     appearedAt = now;
@@ -535,50 +508,47 @@ namespace ComputerUse.Windows
                         }
 
                         double opacity = clock.Opacity(now); // Reads/capture/visibility never restart this clock.
-                        if (!nextOffset.HasValue || Volatile.Read(ref captureDepth) > 0 || current != null && !Visible(current))
+                        if (!nextOffset.HasValue || !busy && now - end > AgentPointerAssets.IdleDelay ||
+                            Volatile.Read(ref captureDepth) > 0 || current != null && !Visible(current))
                         {
                             window.Hide();
                             return;
                         }
 
-                        var local = Interpolate(from, goal, reduced ? 1 : AgentPointerVisualState.Ease(Fraction(now, movedAt, moveDuration)));
-                        Rectangle frame = current == null ? SystemInformation.VirtualScreen : Native.Bounds(current.Handle);
-                        var point = current == null ? local : new PointF(frame.X + local.X, frame.Y + local.Y);
-                        if (!frame.Contains(Point.Round(point)))
+                        // Directed input leaves the user's cursor alone. For
+                        // physical input only fill in for a hidden OS cursor.
+                        var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
+                        bool hidden = current == null && GetCursorInfo(ref cursor) && cursor.Flags == 0;
+                        bool arrow = clock.Arrow(revision, hidden, cursor.Position, goal);
+                        double elapsed = pressedAt > 0 ? now - pressedAt : double.PositiveInfinity;
+                        bool ring = AgentPointerArtwork.Ripple(elapsed, count, reduced);
+                        if (!arrow && !ring)
                         {
                             window.Hide();
                             return;
                         }
-
-                        float scale = DesktopDecorationWindow.Scale(point);
+                        var tip = current == null ? goal : PointF.Add(goal, (Size)Native.Bounds(current.Handle).Location);
+                        if (arrow)
+                        {
+                            var t = reduced ? 1 : AgentPointerVisualState.Ease(Fraction(now, movedAt, moveDuration));
+                            tip = Interpolate(from, goal, t);
+                        }
+                        // Only physical desktop edges constrain the artwork.
+                        // Window bounds describe the target, not a clip region.
+                        float scale = DesktopDecorationWindow.Scale(tip) * (float)AgentPointerAssets.DisplayScale;
+                        var direction = arrow ? AgentPointerArtwork.Orientation(tip, scale,
+                            Screen.AllScreens.Select(screen => screen.Bounds).ToArray()) : new Point(1, 1);
                         var bounds = AgentPointerArtwork.Bounds;
-                        var position = new Point((int)Math.Floor(point.X + bounds.Left * scale), (int)Math.Floor(point.Y + bounds.Top * scale));
-                        int width = (int)Math.Ceiling(point.X + bounds.Right * scale - position.X), height = (int)Math.Ceiling(point.Y + bounds.Bottom * scale - position.Y);
+                        var position = new Point((int)Math.Floor(tip.X + bounds.Left * scale),
+                                                 (int)Math.Floor(tip.Y + bounds.Top * scale));
+                        int width = (int)Math.Ceiling(tip.X + bounds.Right * scale - position.X);
+                        int height = (int)Math.Ceiling(tip.Y + bounds.Bottom * scale - position.Y);
                         using (var image = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
                         using (var graphics = Graphics.FromImage(image))
                         {
-                            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            graphics.SetClip(new Rectangle(frame.X - position.X, frame.Y - position.Y, frame.Width, frame.Height));
-                            graphics.TranslateTransform(point.X - position.X, point.Y - position.Y);
+                            graphics.TranslateTransform(tip.X - position.X, tip.Y - position.Y);
                             graphics.ScaleTransform(scale, scale);
-                            double elapsed = now - pressedAt;
-                            if (!reduced && pressedAt > 0 && elapsed < AgentPointerAssets.RippleDuration)
-                            {
-                                double f = elapsed / AgentPointerAssets.RippleDuration, radius = AgentPointerAssets.RippleFromRadius + (AgentPointerAssets.RippleToRadius - AgentPointerAssets.RippleFromRadius) * f;
-                                using (var pen = new Pen(Color.FromArgb((int)(255 * AgentPointerAssets.RippleFromOpacity * (1 - f)), AgentPointerAssets.RippleColor), (float)AgentPointerAssets.RippleWidth))
-                                    graphics.DrawEllipse(pen, (float)-radius, (float)-radius, (float)(radius * 2), (float)(radius * 2));
-                            }
-
-                            double pressDuration = count == 2 ? AgentPointerAssets.PressDoubleDuration : AgentPointerAssets.PressDuration;
-                            float bodyScale = (float)(drag ? AgentPointerAssets.DragScale : reduced ? 1 : AgentPointerVisualState.Press(pressedAt > 0 ? elapsed / pressDuration : 1, count));
-                            graphics.ScaleTransform(bodyScale, bodyScale);
-                            graphics.TranslateTransform(-AgentPointerAssets.Hotspot.X, -AgentPointerAssets.Hotspot.Y);
-                            AgentPointerAssets.Draw(graphics);
-                            if (reduced && pressedAt > 0 && elapsed < AgentPointerAssets.ReducedMotionFlash)
-                                using (var path = AgentPointerAssets.Path())
-                                using (var brush = new SolidBrush(Color.FromArgb(90, AgentPointerAssets.ReducedMotionPressedColor)))
-                                    graphics.FillPath(brush, path);
+                            AgentPointerArtwork.Draw(graphics, direction, arrow, elapsed, count, reduced, drag);
                             window.Present(image, position, (byte)Math.Round(255 * opacity * (reduced ? 1 : Fraction(now, appearedAt, AgentPointerAssets.Appear))), current == null ? IntPtr.Zero : current.Handle);
                         }
                     }

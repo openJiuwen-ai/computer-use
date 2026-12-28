@@ -12,16 +12,81 @@ namespace ComputerUse.Windows
     {
         const int GradientResolution = 4;
 
-        internal static RectangleF Bounds
+        // Mirror the body around its tip, without changing the point sent to
+        // the application or moving the footprint when the arrow flips.
+        internal static readonly RectangleF Bounds = Canvas();
+        static readonly SizeF reach = Reach();
+
+        static RectangleF Canvas()
         {
-            get
+            var size = AgentPointerAssets.Size;
+            var tip = AgentPointerAssets.Hotspot;
+            float r = (float)(AgentPointerAssets.RippleToRadius + AgentPointerAssets.RippleWidth / 2);
+            float x = Math.Max(r, Math.Max(tip.X, size.Width - tip.X)) + 1;
+            float y = Math.Max(r, Math.Max(tip.Y, size.Height - tip.Y)) + 1;
+            return new RectangleF(-x, -y, 2 * x, 2 * y);
+        }
+
+        static SizeF Reach()
+        {
+            using (var shape = AgentPointerAssets.Path())
             {
-                float radius = (float)(AgentPointerAssets.RippleToRadius + AgentPointerAssets.RippleWidth / 2);
-                var artwork = new RectangleF(-AgentPointerAssets.Hotspot.X, -AgentPointerAssets.Hotspot.Y, AgentPointerAssets.Size.Width, AgentPointerAssets.Size.Height);
-                var bounds = RectangleF.Union(artwork, new RectangleF(-radius, -radius, radius * 2, radius * 2));
-                bounds.Inflate(1, 1); // Leave room for fractional-pixel antialiasing.
-                return bounds;
+                var edge = shape.GetBounds();
+                var tip = AgentPointerAssets.Hotspot;
+                return new SizeF(edge.Right - tip.X + 1, edge.Bottom - tip.Y + 1);
             }
+        }
+
+        internal static Point Orientation(PointF tip, float scale, Rectangle[] screens)
+        {
+            int right = (int)Math.Ceiling(tip.X + reach.Width * scale);
+            int below = (int)Math.Ceiling(tip.Y + reach.Height * scale);
+            int x = -1, y = -1;
+            foreach (var screen in screens)
+            {
+                if (screen.Contains(right, (int)Math.Floor(tip.Y))) x = 1;
+                if (screen.Contains((int)Math.Floor(tip.X), below)) y = 1;
+            }
+            return new Point(x, y);
+        }
+
+        internal static bool Ripple(double elapsed, int count, bool reduced)
+        {
+            if (reduced) return elapsed < AgentPointerAssets.ReducedMotionFlash;
+            double delay = count == 2 ? AgentPointerAssets.PressDoubleDuration / 2 : 0;
+            return elapsed < AgentPointerAssets.RippleDuration + delay;
+        }
+
+        static void Ring(Graphics graphics, double elapsed, bool reduced)
+        {
+            if (elapsed < 0 || !Ripple(elapsed, 1, reduced)) return;
+            double f = reduced ? 0 : elapsed / AgentPointerAssets.RippleDuration;
+            double radius = reduced ? AgentPointerAssets.FeedbackRingRadius : AgentPointerAssets.RippleFromRadius +
+                (AgentPointerAssets.RippleToRadius - AgentPointerAssets.RippleFromRadius) * f;
+            int alpha = (int)(255 * AgentPointerAssets.RippleFromOpacity * (1 - f));
+            using (var pen = new Pen(Color.FromArgb(alpha, AgentPointerAssets.RippleColor), (float)AgentPointerAssets.RippleWidth))
+                graphics.DrawEllipse(pen, (float)-radius, (float)-radius, (float)(radius * 2), (float)(radius * 2));
+        }
+
+        internal static void Draw(Graphics graphics, Point direction, bool arrow, double elapsed,
+                                  int count, bool reduced, bool drag)
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Ring(graphics, elapsed, reduced);
+            if (count == 2 && !reduced)
+                Ring(graphics, elapsed - AgentPointerAssets.PressDoubleDuration / 2, false);
+            if (!arrow) return;
+            double duration = count == 2 ? AgentPointerAssets.PressDoubleDuration : AgentPointerAssets.PressDuration;
+            float bodyScale = (float)(drag ? AgentPointerAssets.DragScale : reduced || count == 0 ? 1 :
+                AgentPointerVisualState.Press(elapsed / duration, count));
+            graphics.ScaleTransform(direction.X * bodyScale, direction.Y * bodyScale);
+            graphics.TranslateTransform(-AgentPointerAssets.Hotspot.X, -AgentPointerAssets.Hotspot.Y);
+            AgentPointerAssets.Draw(graphics);
+            if (reduced && elapsed < AgentPointerAssets.ReducedMotionFlash)
+                using (var path = AgentPointerAssets.Path())
+                using (var brush = new SolidBrush(Color.FromArgb(90, AgentPointerAssets.ReducedMotionPressedColor)))
+                    graphics.FillPath(brush, path);
         }
 
         internal static Bitmap Gradient(SizeF size, bool radial, double[] points, double[] offsets, Color[] colors)
@@ -78,6 +143,15 @@ namespace ComputerUse.Windows
     internal sealed class AgentPointerVisualState
     {
         bool active;
+        long retired = -1;
+        internal bool Arrow(long revision, bool hidden, Point cursor, PointF tip)
+        {
+            // Never replace a system cursor. Hand back immediately on physical
+            // movement or cursor reappearance, until the next agent position.
+            if (!hidden || Point.Round(tip) != cursor) retired = revision;
+            return revision != retired;
+        }
+
         double idleSince, opacity = 1, opacityFrom = 1, opacityTo = 1, opacityAt, opacityDuration;
         internal void Show(double now)
         {
