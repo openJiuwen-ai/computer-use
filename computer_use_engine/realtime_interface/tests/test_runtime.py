@@ -434,10 +434,13 @@ class HybridTests(unittest.TestCase):
                     return newest
                 return captured("A")
 
+            def current_frame(**_kwargs):
+                return pixels(3 if updated.is_set() else 2)
+
             read.side_effect = sample
             first = rt.observe(timeout=2)
             receipt = rt.execute("key enter", frame=first)
-            camera.watch.return_value.latest.side_effect = lambda **_: pixels(3 if updated.is_set() else 2)
+            camera.watch.return_value.latest.side_effect = current_frame
             second = rt.observe(after=receipt, timeout=2)
             self.assertEqual(read.call_count, 3)
             self.assertIs(second._capture, newest)  # pylint: disable=protected-access
@@ -480,12 +483,14 @@ class HybridTests(unittest.TestCase):
                 )))
                 return result
 
+            def batch_frame(**kwargs):
+                return pixels(8) if encoded.is_set() else frame(**kwargs)
+
             # A later acquisition makes that early frame insufficient,
             # even if both renderings have the same text.
             encoded.clear()
             reader.app.return_value.read.side_effect = another_batch
-            latest = camera.watch.return_value.latest
-            latest.side_effect = lambda **kw: pixels(8) if encoded.is_set() else frame(**kw)
+            camera.watch.return_value.latest.side_effect = batch_frame
             self.assertEqual(rt.observe(after=second, timeout=2).image.frame.frame_id, "8")
 
     @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
@@ -495,7 +500,11 @@ class HybridTests(unittest.TestCase):
             reader.app.return_value.read.return_value = captured("A")
             first = rt.observe(timeout=2)
             older = [pixels(10)]
-            camera.watch.return_value.latest.side_effect = lambda **_: older.pop() if older else pixels(11)
+
+            def next_frame(**_kwargs):
+                return older.pop() if older else pixels(11)
+
+            camera.watch.return_value.latest.side_effect = next_frame
             second = rt.observe(after=first, timeout=2)
             self.assertEqual(second.image.frame.frame_id, "11")
 
@@ -522,7 +531,11 @@ class HybridTests(unittest.TestCase):
                 with self.subTest(name=name):
                     setattr(window, name, value)
                     frames = iter((pixels(10), None))
-                    camera.watch.return_value.latest.side_effect = lambda it=frames, **_: next(it) or pixels(11)
+
+                    def next_frame(it=frames, **_kwargs):
+                        return next(it) or pixels(11)
+
+                    camera.watch.return_value.latest.side_effect = next_frame
                     second = rt.observe(after=second, timeout=2)
                     self.assertEqual(second.image.frame.frame_id, "11")
                     self.assertIsNot(epochs[-1], epochs[-2])
