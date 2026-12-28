@@ -122,11 +122,33 @@ function inputControls() {
     );
   return micButton() + (running() ? stopButton() : submitButton());
 }
+function foldedMiniStatus(task: PanelTask) {
+  if (!ui.folded || task.running) return "";
+  if (task.outcome === "needs_input") return task.phase;
+  if (task.warning && (voiceState.active || voiceState.preparing || voiceState.downloading)) return task.phase;
+  return "";
+}
+
+function foldedMiniStatusView(task: PanelTask) {
+  const text = foldedMiniStatus(task);
+  if (!text) return "";
+  return `<span class="miniStatus ellipsis" role="status" title="${escapeText(text)}">${escapeText(text)}</span>`;
+}
+
 function inputHint() {
   if (!dev) {
     if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
     const task = visibleTask();
-    if (ui.folded && task && !task.running && task.warning) return `${task.phase}，输入任务…`;
+    if (
+      ui.folded &&
+      task &&
+      !task.running &&
+      task.warning &&
+      task.outcome !== "needs_input" &&
+      !foldedMiniStatus(task)
+    ) {
+      return `${task.phase}，输入任务…`;
+    }
     return "输入任务…";
   }
   if (voiceState.downloading) return "正在下载听写模型，可输入文字…";
@@ -269,11 +291,11 @@ function releaseTask() {
     return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
   }
   if (task?.outcome === "needs_input") {
-    if (ui.folded) return "";
+    if (ui.folded) return foldedMiniStatusView(task);
     return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
   }
   if (!task?.warning) return "";
-  if (ui.folded) return "";
+  if (ui.folded) return foldedMiniStatusView(task);
   const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
   return `<div class="task">${said}<div class="issue" role="status"><span>${escapeText(task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div></div>`;
 }
