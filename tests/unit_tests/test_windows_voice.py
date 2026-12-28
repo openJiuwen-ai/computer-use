@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import struct
 import subprocess
 import sys
 import tomllib
@@ -181,6 +182,83 @@ def test_late_onset_cannot_start_a_task():
     assert events == [{"type": "expired"}]
 
 
+@pytest.fixture
+def listening_worker(monkeypatch):
+    from computer_use_agent.cli import windows_voice as voice
+
+    pytest.importorskip("numpy")
+    vad = Mock()
+    monkeypatch.setitem(sys.modules, "webrtcvad", SimpleNamespace(Vad=lambda mode: vad))
+    device = SimpleNamespace(samplerate=16000, channels=1, close=Mock())
+    monkeypatch.setattr(voice, "open_microphone", lambda callback: device)
+    monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
+    events = []
+    worker = voice.Worker(events.append)
+    worker.recognizer = object()
+    worker.command({"action": "listen", "capture": "test"})
+    worker.step()
+
+    def feed(level, count, *, speech=True):
+        block = struct.pack("<hh", level, -level) * 160
+        vad.is_speech.return_value = speech
+        for _ in range(count):
+            worker.capture_block("test", block, vad.is_speech.call_count * 0.02)
+            worker.step()
+        return block
+
+    return worker, events, feed
+
+
+def test_distant_speech_does_not_start_dictation_or_extend_follow_up(listening_worker):
+    worker, events, feed = listening_worker
+    worker.voice.deadline = 0.5
+    feed(120, 50)
+    assert [event["type"] for event in events] == ["ready", "expired"]
+    assert not worker.voice.decoder.audio
+
+
+def test_quiet_room_requires_minus_36_dbfs_to_start_dictation(listening_worker):
+    _, events, feed = listening_worker
+    feed(412, 12)  # -38 dBFS
+    assert [event["type"] for event in events] == ["ready"]
+    feed(654, 3)  # -34 dBFS
+    assert [event["type"] for event in events].count("activity") == 1
+
+
+def test_room_noise_raises_onset_only_and_soft_syllables_survive(listening_worker):
+    worker, events, feed = listening_worker
+    feed(300, 50, speech=False)
+    feed(654, 10)
+    assert [event["type"] for event in events] == ["ready"]
+    lead = feed(180, 3)
+    near = feed(1800, 3)
+    assert [event["type"] for event in events].count("activity") == 1
+    tail = feed(100, 60)
+    assert not any(event["type"] == "pause" or event.get("final") for event in events)
+    assert b"".join(worker.voice.decoder.audio).endswith(lead * 3 + near * 3 + tail * 60)
+    feed(0, 55, speech=False)
+    assert sum(bool(event.get("final")) for event in events) == 1
+
+
+def test_isolated_peak_does_not_start_speech_or_raise_the_quiet_room_threshold(listening_worker):
+    _, events, feed = listening_worker
+    feed(0, 20, speech=False)
+    feed(12000, 1)
+    feed(100, 10)
+    assert [event["type"] for event in events] == ["ready"]
+    feed(654, 3)
+    assert any(event["type"] == "activity" for event in events)
+
+
+def test_short_stressed_vowel_keeps_first_word_before_a_softer_frame(listening_worker):
+    worker, events, feed = listening_worker
+    lead = feed(120, 4)
+    vowel = feed(620, 2)
+    soft = feed(220, 1)
+    assert any(event["type"] == "activity" for event in events)
+    assert worker.voice.decoder.audio == [lead * 4 + vowel * 2 + soft]
+
+
 def test_worker_closes_on_mute_and_drops_old_audio(monkeypatch):
     from computer_use_agent.cli import windows_voice as voice
 
@@ -201,7 +279,7 @@ def test_worker_closes_on_mute_and_drops_old_audio(monkeypatch):
 
     monkeypatch.setattr(voice, "open_microphone", open_device)
     monkeypatch.setattr(voice, "load_recognizer", object)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio: True)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: True)
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)
@@ -289,7 +367,7 @@ def test_speaker_change_finishes_each_utterance_once_on_the_same_audio_clock(mon
 
     device = SimpleNamespace(channels=1, samplerate=16000, close=Mock())
     monkeypatch.setattr(voice, "open_microphone", lambda callback: device)
-    monkeypatch.setattr(voice, "detector", lambda rate: any)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: any(audio))
     events = []
     worker = voice.Worker(events.append)
     asr = Mock()
@@ -401,7 +479,7 @@ def test_worker_drains_queued_audio_before_reopen(monkeypatch):
 
     monkeypatch.setattr(voice, "load_recognizer", object)
     monkeypatch.setattr(voice, "open_microphone", open_mock)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda data: True)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: True)
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)

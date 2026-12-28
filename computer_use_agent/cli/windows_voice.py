@@ -36,6 +36,11 @@ class Dictation:
         self.onset = None
         self.voiced = 0
 
+    @property
+    def check_level(self) -> bool:
+        # Two strong frames reject a single spike. The third VAD frame can already be softer.
+        return not self.frames and self.voiced < 2
+
     def accept(self, audio: bytes, speech: bool, at: float):
         if self.expired:
             return
@@ -134,19 +139,37 @@ class Dictation:
 
 
 def detector(rate):
+    """Require speech above the room floor to start a phrase. Keep soft continuations."""
     import numpy as np
     import webrtcvad
 
     vad = webrtcvad.Vad(2)
-    if rate in (8000, 16000, 32000, 48000):
-        return lambda audio: vad.is_speech(audio, rate)
-    # The shared decoder separately resamples the continuous phrase for ASR.
-    source = np.arange(round(rate * FRAME_MS / 1000))
-    target = np.arange(320) * (rate / 16000)
+    vad_rate = rate if rate in (8000, 16000, 32000, 48000) else 16000
+    if vad_rate != rate:
+        # The shared decoder separately resamples the continuous phrase for ASR.
+        source = np.arange(round(rate * FRAME_MS / 1000))
+        target = np.arange(320) * (rate / vad_rate)
 
-    def detect(audio):
-        samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
-        return vad.is_speech(samples.astype(np.int16).tobytes(), 16000)
+    background = deque(maxlen=1000 // FRAME_MS)
+    minimum = 10 ** (-36 / 20)  # -36 dBFS, measured on each 20 ms frame without DC offset.
+
+    def detect(audio, *, check_level):
+        if vad_rate != rate:
+            samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
+            audio = samples.astype(np.int16).tobytes()
+        speech = vad.is_speech(audio, vad_rate)
+        if not check_level:
+            return speech
+
+        level = float(np.std(np.frombuffer(audio, dtype=np.int16))) / 32768
+        if not speech:
+            background.append(level)
+            return False
+        if len(background) < 200 // FRAME_MS:
+            return level >= minimum
+        # The lower fifth ignores brief spikes. Cap the adjustment for noisy rooms.
+        floor = sorted(background)[len(background) // 5]
+        return level >= max(minimum, min(0.03, floor * 2.5))
 
     return detect
 
@@ -331,7 +354,8 @@ class Worker:
 
                     samples = np.frombuffer(msg, dtype=np.int16).reshape(-1, 2)
                     msg = samples.mean(axis=1).astype(np.int16).tobytes()
-                self.voice.accept(msg, self.detect(msg), at)
+                speech = self.detect(msg, check_level=self.voice.check_level)
+                self.voice.accept(msg, speech, at)
             elif msg["action"] == "finish":
                 self.voice.finish()
             elif msg["action"] == "deadline" and not self.voice.frames:
