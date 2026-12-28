@@ -13,7 +13,18 @@ def answer(text):
 
 
 async def say(panel, text, key="u"):
-    await panel.receive({"type": "speech", "text": text, "utterance": key, "id": str(panel.revision)})
+    await panel.receive(
+        {
+            "type": "speech",
+            "text": text,
+            "utterance": key,
+            "id": str(panel.revision),
+            "capture": "a",
+            "seq": 1,
+            "version": 1,
+            "event": "final",
+        }
+    )
 
 
 async def until(condition):
@@ -160,7 +171,9 @@ def test_stop_rejects_late_output_and_pending_utterances():
             except asyncio.CancelledError:
                 yield SimpleNamespace(type="llm_output", payload={"content": "迟到的旧结果"})
 
-        panel = Session(SimpleNamespace(stream=stream), lambda text, busy: updates.append(text), report=reports.append)
+        panel = Session(
+            SimpleNamespace(stream=stream), lambda text, busy, step=False: updates.append(text), report=reports.append
+        )
         panel.submit("旧任务")
         await started.wait()
         original = panel.revision

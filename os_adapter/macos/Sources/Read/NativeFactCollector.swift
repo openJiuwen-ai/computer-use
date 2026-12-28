@@ -34,6 +34,7 @@ import ApplicationServices
     private let clock: @Sendable () -> TimeInterval
     private let nativeResources = AXNativeValueResources()
     private var fieldBaseline: NativeFieldRefresh.Baseline?
+    let visibleIndex = VisibleBranchIndex()
     private struct Acquisition {
         let catalogue: AXFactEncoding.AttributeCatalogue?
         let unavailable: [String: [String: Any]]
@@ -118,7 +119,7 @@ import ApplicationServices
         }
     }
 
-    private func register(
+    func register(
         _ element: AXUIElement, app: NSRunningApplication, scope: String, parent: Target? = nil,
         diagnosticBudget: (() throws -> Bool)? = nil, observationDeadline: TimeInterval? = nil,
         identityEvidence: AXRead<ElementIdentity.Facts>? = nil, inputWindowWitness: ApplicationElements.InputWindowWitness? = nil

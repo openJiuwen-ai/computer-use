@@ -57,7 +57,7 @@ import CoreGraphics
 
     static func surfaces(_ raw: [[String: Any]]) -> [Surface] {
         raw.compactMap { item in
-            guard !AgentPointer.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
+            guard !NativeDesktopDecoration.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
                 let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                 let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                 let rect = item[kCGWindowBounds as String] as? [String: Any],
@@ -73,7 +73,7 @@ import CoreGraphics
 
     private static func visibleWindows(_ raw: [[String: Any]], geometry: DesktopGeometry? = nil) -> [[String: Any]] {
         raw.filter { item in
-            guard !AgentPointer.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
+            guard !NativeDesktopDecoration.isDecoration(item), (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
                 let rawRect = item[kCGWindowBounds as String] as? [String: Any],
                 let rect = CGRect(dictionaryRepresentation: rawRect as CFDictionary), rect.width > 0, rect.height > 0
             else { return false }
@@ -193,7 +193,7 @@ import CoreGraphics
     }
 
     static func capturePixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
-        guard CaptureServiceChannel.isAvailable else { return try await localPixels(geometry) }
+        guard CaptureServiceChannel.isAvailable else { return try await localPixels(geometry, host: NativeDesktopDecoration.hostWindow) }
         let value = try await requestDesktopPixels(["maxDimension": geometry.maxDimension, "displays": geometry.captureLayout])
         guard let ids = value["captured"] as? [CGDirectDisplayID], let errors = value["failures"] as? [[String: Any]],
               ids.isEmpty || value["png"] is String else { throw DriverError("invalid desktop capture response") }
@@ -210,11 +210,15 @@ import CoreGraphics
     /// A desktop read has no input or sharing transaction to replay. Once its connection is lost,
     /// the new service checks the same display layout and permission again under the original cutoff.
     static func requestDesktopPixels(
-        _ params: [String: Any],
+        _ params: [String: Any], host: NativeDesktopDecoration.PassiveWindow? = NativeDesktopDecoration.hostWindow,
         send: @MainActor ([String: Any]) async throws -> [String: Any] = {
             try await CaptureServiceChannel.shared.call("desktop.pixels", $0)
         }
     ) async throws -> [String: Any] {
+        // The capture service outlives individual clients. Bind the overlay
+        // to this read and its reconnect, never to the launching client.
+        var params = params
+        params["passiveWindow"] = host.map { "\($0.owner):\($0.number)" }
         do { return try await send(params) }
         catch is CaptureConnectionLost {
             try RequestDiagnostics.checkObservationBudget()
@@ -222,10 +226,28 @@ import CoreGraphics
         }
     }
 
-    static func localPixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
+    /// Both single shots and live desktop/region streams see the pixels
+    /// underneath the same click-through decorations. Leave other windows alone.
+    static func displayFilter(
+        _ display: SCDisplay, in content: SCShareableContent, host: NativeDesktopDecoration.PassiveWindow?
+    ) -> SCContentFilter {
+        let decorations = content.windows.filter { window in
+            NativeDesktopDecoration.isDecoration(
+                id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title, host: host)
+        }
+        return SCContentFilter(display: display, excludingWindows: decorations)
+    }
+
+    static func localPixels(
+        _ geometry: DesktopGeometry, host: NativeDesktopDecoration.PassiveWindow? = NativeDesktopDecoration.hostWindow,
+        catalogue: @MainActor (Bool, Bool) async throws -> SCShareableContent = ScreenCaptureReply.catalogue
+    ) async throws -> DesktopPixels {
         var captured: Set<CGDirectDisplayID>, failures: [CGDirectDisplayID: String]
         try RequestDiagnostics.checkObservationBudget()
-        let content = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true)
+        let visibility = NativeDecorationCapture()
+        defer { visibility.finish() }
+        // An existing panel can be ordered back in between enumeration and capture.
+        let content = try await catalogue(false, false)
         try RequestDiagnostics.checkObservationBudget()
         guard
             let canvas = CGContext(
@@ -244,14 +266,7 @@ import CoreGraphics
             configuration.height = max(1, Int(ceil(rect.height)))
             configuration.showsCursor = false
             configuration.scalesToFit = true
-            // Only our click-through decoration is absent from both
-            // pixels and hit-test catalogues. Real occlusion, popups
-            // and interactive preview retain their existing policy.
-            let decorations = content.windows.filter { window in
-                AgentPointer.isDecoration(
-                    id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
-            }
-            let filter = SCContentFilter(display: native, excludingWindows: decorations)
+            let filter = displayFilter(native, in: content, host: host)
             if #available(macOS 14.2, *) { filter.includeMenuBar = true }
             try RequestDiagnostics.checkObservationBudget()
             let image = try await ScreenCaptureReply.image(
@@ -279,8 +294,6 @@ import CoreGraphics
     }
 
     func read(maxDimension: Int = 4096, retainedCaptures: Set<String> = [], retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]) async throws -> [String: Any] {
-        AgentPointer.beginDesktopCapture()
-        defer { AgentPointer.endDesktopCapture() }
         try RequestDiagnostics.checkObservationBudget()
         try BackgroundTarget.validateDesktop()
         let geometry = try Self.geometry(maxDimension: maxDimension)

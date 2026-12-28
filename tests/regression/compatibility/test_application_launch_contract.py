@@ -385,3 +385,26 @@ def test_expired_installation_does_not_trap_future_lookup_or_rebind_old_handle(m
         dispatch.assert_awaited_once()
 
     asyncio.run(verify())
+
+
+def test_foreground_startup_returns_the_window_and_receipt_before_collecting_the_tree(monkeypatch):
+    native = port()
+    native.capabilities.add("nativeForegroundTreeV1")
+    controller = session_controller(native)
+    controller.input_mode = "foreground"
+    app = App(controller, {"selector": PATH}, _internal=True)
+    choices = directory(window("one"))
+    controller.reader.directory.applications = AsyncMock(
+        return_value=applications(INSTALLATION, path=PATH, platform="macos"),
+    )
+    controller.reader._startup_directory = AsyncMock(return_value=(RUNNING, choices))
+    dispatch = AsyncMock(return_value={"dispatch": "dispatched", "detail": "Started.", "application": RUNNING})
+    monkeypatch.setattr(WritePipeline, "run_in_call", dispatch)
+    native.nodes = AsyncMock(side_effect=AssertionError("window contents requested before foreground preparation"))
+    result, receipt = asyncio.run(resolve(controller, app, "tree", lookup_installed=True))
+    assert result is choices and receipt["detail"] == "Started."
+    assert controller.state(app).running.application == RUNNING["id"]
+    assert app._instance.anchor.root.root_window == "one"
+    dispatch.assert_awaited_once()
+    assert dispatch.await_args.args[0].activate_on_launch
+    native.nodes.assert_not_awaited()

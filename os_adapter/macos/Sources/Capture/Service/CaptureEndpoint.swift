@@ -146,6 +146,9 @@ import Security
         let process = Process()
         process.executableURL = executable
         process.arguments = ["--capture-service"]
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: NativeDesktopDecoration.hostWindowKey)
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

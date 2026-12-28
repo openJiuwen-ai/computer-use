@@ -5,6 +5,7 @@
 
 import json
 import math
+import re
 from dataclasses import dataclass
 
 from .action_context import decode_action_context
@@ -325,7 +326,8 @@ unit_contracts = {
 held_drag_intents = ("drag_begin", "drag_move", "drag_end")
 _intent = obj(dict(
     kind=enum("read", "reopen", "showWindow", *intent_kinds, *held_drag_intents),
-    parameters=unknown(), globalInput=boolean().optional(),
+    parameters=unknown(), globalInput=boolean().optional(), activateOnLaunch=boolean().optional(),
+    preferSpotlight=boolean().optional(),
 ))
 _begin = obj(
     dict(
@@ -358,6 +360,7 @@ _capture_request = obj(
         visualTextConfidence=boolean().optional(),
         pixelSource=boolean().optional(),
         confirmRetainedWindow=boolean().optional(),
+        windowFrame=string().optional(),
     )
 )
 
@@ -370,6 +373,10 @@ def decode_capture_request(value):
     window = result["kind"] == "window"
     if any((target[key] is not None) != window for key in ("instance", "rootWindow", "surface")):
         raise ValueError("protocol: capture kind and target scope disagree")
+    if "windowFrame" in result:
+        eligible = window and not result.get("visualText") and result["maxDimension"] <= 2048
+        if not eligible or not re.fullmatch(r"cua[0-9a-f]{16}", result["windowFrame"]):
+            raise ValueError("protocol: invalid local window frame request")
     if result.get("confirmRetainedWindow") and not window:
         raise ValueError("protocol: retained-window confirmation requires a window capture")
     if result.get("pixelSource") and not window:
@@ -381,6 +388,10 @@ def decode_begin(value):
     """Bind the original payload once, before observing or preparing a route."""
     result = _begin.parse(value)
     intent, mode = result["intent"], result["mode"]
+    if "activateOnLaunch" in intent and (intent["kind"] != "launch" or intent["activateOnLaunch"] is not True):
+        raise ValueError("protocol: activation on launch requires an explicit launch intent")
+    if "preferSpotlight" in intent and (not intent.get("activateOnLaunch") or not intent["preferSpotlight"]):
+        raise ValueError("protocol: Spotlight requires an explicit foreground launch")
     if "activityScope" in result and (mode != "write" or "global" in result["target"]):
         raise ValueError("protocol: application activity requires a directed write")
     if "global" in result["target"]:
@@ -521,7 +532,7 @@ _inspect_queries = {
             "kind": enum("applications"), "path": identity.optional(), "installation": identity.optional(),
             "includeEnded": boolean().optional(), "windowTitle": identity.optional(),
             "windowSummary": boolean().optional(), "launchSelector": identity.optional(),
-            "runningHint": identity.optional(),
+            "runningHint": identity.optional(), "runningOnly": boolean().optional(),
         }
     ),
     "windowCatalogue": obj(
@@ -540,7 +551,7 @@ _inspect_queries = {
             application=identity,
             includeAccessibility=boolean().optional(),
             settleVisualInput=boolean().optional(),
-            profile=enum("visual", "response").optional(),
+            profile=enum("visual", "response", "foreground").optional(),
             responseWindow=identity.optional(),
             rootWindow=identity.optional(),
         )
@@ -574,6 +585,9 @@ _inspect_queries = {
             textContent=boolean().optional(),
             focusedElement=boolean().optional(),
             preserveWindowReadRefresh=boolean().optional(),
+            visibleOnly=boolean().optional(),
+            viewportFeedback=boolean().optional(),
+            viewportLookup=boolean().optional(),
             settleResultRowsMs=number(integer=True, min=1, max=1850).optional(),
             shareAttributeCatalogues=enum(True).optional(),
             observationBase=number(integer=True, min=0, max=(1 << 53) - 1).optional(),
@@ -624,6 +638,8 @@ def decode_inspect_query(value):
             raise ValueError("protocol: ended lifetimes require a full application query")
     if "windowTitle" in result and any(key in result for key in ("path", "installation", "includeEnded")):
         raise ValueError("protocol: window caption and application scope queries cannot be combined")
+    if "runningOnly" in result and (result["runningOnly"] is not True or len(result) != 2):
+        raise ValueError("protocol: running-only discovery cannot select installations or include other scopes")
     if "runningHint" in result and (len(result) != 2 or result["runningHint"].startswith("/")):
         raise ValueError("protocol: running application discovery requires a single non-path selector")
     if "launchSelector" in result and len(result) != 2:
@@ -1084,7 +1100,7 @@ def _decode_app_wait(value):
     return result
 
 
-def decode_execution_result(method, value, *, retain_observation=False):
+def decode_execution_result(method, value, *, retain_observation=False, window_frame=None):
     if method == "dragState":
         return decode_drag_state(value)
     if method == "inspect" and isinstance(value, dict) and value.get("kind") == "appChanges":
@@ -1167,7 +1183,9 @@ def decode_execution_result(method, value, *, retain_observation=False):
         ):
             raise ValueError("protocol: window capture requires a window binding, not an element or old image")
         result["observed"] = decode_stamp(result["observed"])
-        result["image"] = decode_capture(result["image"], "window", bound["surface"], result["observed"])
+        result["image"] = decode_capture(
+            result["image"], "window", bound["surface"], result["observed"], window_frame=window_frame,
+        )
         a, b, c, d, _, _ = result["coordinates"]["toNative"]
         determinant = a * d - b * c
         if not math.isfinite(determinant) or determinant == 0:

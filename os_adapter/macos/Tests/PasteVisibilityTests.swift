@@ -805,8 +805,8 @@ final class PasteVisibilityTests: XCTestCase {
              kCGWindowName as String: title]
         }
         let original = row(7615, 10779)
-        let marker = row(7632, 10807, title: AgentPointer.windowTitle)
-        let otherMarker = row(7642, 10817, title: AgentPointer.windowTitle)
+        let marker = row(7632, 10807, title: NativeDesktopDecoration.windowTitle)
+        let otherMarker = row(7642, 10817, title: NativeDesktopDecoration.windowTitle)
         let preview = row(7633, 10807)
         func covered(_ rows: [[String: Any]]) -> Bool {
             PasteVisibilityCapture.hasOpaqueCover(rows, window: 7615, owner: 10779, frame: frame) { candidate in
@@ -816,7 +816,7 @@ final class PasteVisibilityTests: XCTestCase {
         XCTAssertFalse(covered([marker, original]))
         XCTAssertFalse(covered([marker, otherMarker, original]))
         XCTAssertTrue(covered([marker, preview, original]), "a real panel in the same process still covers")
-        XCTAssertTrue(covered([row(7001, 10817, title: AgentPointer.windowTitle), original]),
+        XCTAssertTrue(covered([row(7001, 10817, title: NativeDesktopDecoration.windowTitle), original]),
                       "a title alone cannot exempt a window")
     }
 

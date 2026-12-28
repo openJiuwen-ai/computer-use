@@ -35,11 +35,11 @@ import Foundation
     /// A precise wait can shorten the extra time a user's input is exposed to
     /// a borrowed window, but never the original minimum interval.
     static func settleDelivery(
-        prompt: Bool = false, since release: DispatchTime? = nil, fallbackQueue: DispatchQueue = .main,
+        prompt: Bool = false, minimumMs: Int = 30, since release: DispatchTime? = nil, fallbackQueue: DispatchQueue = .main,
         waitPrecisely: @MainActor (Int) async throws -> Void = { try await wait($0) }
     ) async {
         let now = DispatchTime.now()
-        let deadline = (release ?? now) + .milliseconds(30)
+        let deadline = (release ?? now) + .milliseconds(minimumMs)
         guard now < deadline else { return }
         if prompt {
             let remaining = deadline.uptimeNanoseconds - now.uptimeNanoseconds

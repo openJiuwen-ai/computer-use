@@ -87,6 +87,7 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
 
         await send("session.created")
         config = await receive("session.update")
+        assert "output tool calls only" in config["session"]["instructions"]
         tools = {spec["function"]["name"] for spec in config["session"]["tools"]}
         assert tools == {"computer_use", "computer_use_reset", "inspect_region", "finish_task", "update_intent"}
         await send("session.updated")

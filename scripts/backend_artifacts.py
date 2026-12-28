@@ -66,6 +66,7 @@ def fingerprint(root, target):
             root / "computer_use_engine/json.py",
             root / "computer_use_engine/interaction/read/presentation/formatting.py",
         ))
+    if system == "windows":
         directories.append(root / "os_adapter/assets/agent-pointer")
 
     def source_name(name):
@@ -80,7 +81,9 @@ def fingerprint(root, target):
                 if source_name(name) and name not in GENERATED and path.is_file():
                     files.append(path)
     inputs = {
-        path.relative_to(root).as_posix(): sha256(path.read_bytes().replace(b"\r\n", b"\n"))
+        path.relative_to(root).as_posix(): sha256(
+            path.read_bytes() if path.suffix == ".png" else path.read_bytes().replace(b"\r\n", b"\n")
+        )
         for path in sorted(set(files))
     }
     return sha256(canonical({"format": FORMAT, "target": target, "protocol": protocol_version(root), "inputs": inputs}))
@@ -93,15 +96,13 @@ def artifact_name(root, target):
 MAC_BUNDLE = "os_adapter/macos/.build/Jiuwen CUA.app"
 MAC_DRIVER = f"{MAC_BUNDLE}/Contents/MacOS/computer-use-driver"
 MAC_INFO = f"{MAC_BUNDLE}/Contents/Info.plist"
-WINDOWS_REQUIRED = {
-    f"os_adapter/windows/.build/{name}"
-    for name in (
-        "computer-use-driver.exe",
-        "computer-use-capture.exe",
-        "computer-use-child-session.exe",
-        "Interop.NativeUIA.dll",
-    )
-}
+_WINDOWS_BINARIES = (
+    "computer-use-driver.exe",
+    "computer-use-capture.exe",
+    "computer-use-child-session.exe",
+    "Interop.NativeUIA.dll",
+)
+WINDOWS_REQUIRED = {f"os_adapter/windows/.build/{name}" for name in _WINDOWS_BINARIES}
 
 
 def payload_allowed(name, target):

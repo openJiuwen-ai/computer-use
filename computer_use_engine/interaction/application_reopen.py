@@ -3,14 +3,17 @@
 """One background lifecycle request on the retained application and its bounded read suffix."""
 
 import asyncio
+from contextlib import nullcontext
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
+from computer_use.interaction.global_input import foreground_enabled
 from computer_use.interaction.query.instances.scope import connected_platform, resolve, validate_session
 from computer_use.interaction.write.impact import actual_impact
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import ApplicationBinding, Intent
+from computer_use.native.queries import foreground_tree, reading_foreground_tree
 from computer_use.session.events import action_completed, observations_before_write
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget
@@ -37,7 +40,9 @@ async def observe_reopened(controller, ui):
     """Give the retained process time to publish its window inside the original call."""
     directory, _ = await resolve(controller, ui, "tree", allow_startup=False)
     budget = current_operation_budget()
-    for delay in (0.08, 0.16, 0.32, 0.64):
+    # Split the initial wait while retaining the same total recovery allowance.
+    first = (0.012, 0.024, 0.044) if reading_foreground_tree.get() else (0.08,)
+    for delay in (*first, 0.16, 0.32, 0.64):
         # A complete list of window roots is still a point-in-time observation.
         # In particular, partial menu content does not settle a dispatched reopen.
         if has_working_window(directory):
@@ -52,7 +57,16 @@ async def observe_reopened(controller, ui):
 
 async def reopen_application(controller, ui, collect):
     validate_session(controller, ui)
-    windows = await connected_platform(controller) == "windows"
+    platform = await connected_platform(controller)
+    visible = (
+        platform == "macos" and foreground_enabled(controller)
+        and "nativeForegroundTreeV1" in controller.transport.capabilities
+    )
+    with foreground_tree() if visible else nullcontext():
+        return await _reopen(controller, ui, collect, windows=platform == "windows")
+
+
+async def _reopen(controller, ui, collect, *, windows):
     running = controller.state(ui).running
     if windows and running is not None:
         # Hidden windows disappear from EnumWindows. A retained application

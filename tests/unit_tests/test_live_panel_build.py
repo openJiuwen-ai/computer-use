@@ -72,7 +72,7 @@ def test_signed_bundle_is_cached_by_source_and_target(mac, monkeypatch):
     assert plist["LSUIElement"] and "麦克风" in plist["NSMicrophoneUsageDescription"]
     assert "本机" in plist["NSMicrophoneUsageDescription"]
     assert "实时模式" in plist["NSMicrophoneUsageDescription"] and "原始语音" in plist["NSMicrophoneUsageDescription"]
-    assert "本机" in plist["NSSpeechRecognitionUsageDescription"]
+    assert "NSSpeechRecognitionUsageDescription" not in plist
     assert calls[0][:5] == ["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library"]
     assert {Path(str(arg)).name for arg in calls[0] if str(arg).endswith(".swift")} == {"Main.swift", "Mic.swift"}
     assert calls[1][:4] == ["/usr/bin/codesign", "--force", "--sign", "-"]
@@ -132,7 +132,8 @@ def test_platform_and_missing_sources_fail_before_compiling(mac, monkeypatch):
 def test_panel_entry_and_sources_are_in_packaging_metadata():
     root = Path(__file__).resolve().parents[2]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["scripts"]["jiuwen-cua"] == "computer_use_agent.cli.live:main"
+    assert not {"jiuwen-cua", "jiuwen-cua-voice"}.intersection(project["project"]["scripts"])
+    assert project["project"]["scripts"]["openjiuwen-cua"] == "computer_use_agent.cli.live:main"
     assert project["project"]["scripts"]["computer-use-realtime"] == "computer_use_agent.cli.realtime:cli"
     entries = project["tool"]["setuptools"]["package-data"]["computer_use_agent.cli"]
     assert {"config.example.yaml", "panel/*.swift", "panel/JiuwenCUA.png"}.issubset(entries)

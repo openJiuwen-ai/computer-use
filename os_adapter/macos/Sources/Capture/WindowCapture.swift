@@ -13,6 +13,12 @@ import ApplicationServices
         self.observation = observation
     }
 
+    static func requiresLocalPreflight(picker: Bool, live: Bool, delegated: Bool) -> Bool {
+        // The media service preflights every window.pixels request before
+        // touching its owned stream, including a reused one.
+        !picker && !(live && delegated)
+    }
+
     static func pixelDimensions(_ size: CGSize, maxDimension: Int?) -> (width: Int, height: Int) {
         let scale = maxDimension.map { min(1, CGFloat($0) / max(size.width, size.height)) } ?? 1
         func pixels(_ points: CGFloat) -> Int {
@@ -104,7 +110,7 @@ import ApplicationServices
     func captureWindow(
         _ app: NSRunningApplication, target: AXUIElement? = nil, nativeTarget: WindowMapping? = nil,
         maxDimension: Int? = nil, declaredWindowID: CGWindowID? = nil, maximumAttempts: Int? = nil,
-        preparedWindow: MediaWindow? = nil,
+        preparedWindow: MediaWindow? = nil, windowFrame: String? = nil,
         validateWindowScope: @MainActor () throws -> Void,
         validateDelivery: @MainActor (WindowMapping, @MainActor () throws -> Void) throws -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
@@ -117,7 +123,9 @@ import ApplicationServices
         defer { queryTiming?.finish(outcome: outcome) }
         try RequestDiagnostics.checkObservationBudget()
         let pickerOnly = sharing?.pickerOnly == true
-        if !pickerOnly {
+        if Self.requiresLocalPreflight(
+            picker: pickerOnly, live: windowFrame != nil, delegated: CaptureServiceChannel.isAvailable
+        ) {
             let metric = RequestDiagnostics.metrics?.start(.capturePermissionPreflight)
             defer { metric?.end() }
             guard CGPreflightScreenCaptureAccess() else {
@@ -172,6 +180,7 @@ import ApplicationServices
                 defer { metric?.end() }
                 try observation.validateObservation(queryTiming: queryTiming)
             }
+            var current: [String: Any]?
             if let retainedWindow {
                 guard let info = WindowServerInfo.window(retainedWindow) else {
                     throw DriverError("the original screenshot window is no longer confirmed", code: .observationIncomplete)
@@ -180,6 +189,7 @@ import ApplicationServices
                     throw ObservationChanged("the original screenshot window changed owner")
                 }
                 if checkDeclaration { try sharing?.validateCaptureStream(for: retainedWindow) }
+                if windowFrame != nil { current = info }
                 if checkDeclaration, retainedWindow == declaredWindowID, let retainedTarget, !app.isHidden {
                     let onScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue
                         ?? WindowServerInfo.onScreenWindows()?.contains(retainedWindow)
@@ -193,9 +203,12 @@ import ApplicationServices
                         readMinimized: { AXAccess.read(retainedTarget, kAXMinimizedAttribute) })
                 }
             }
-            if checkDeclaration, let attemptTarget { try observation.validateCaptureGeometry(attemptTarget) }
+            if checkDeclaration, let attemptTarget {
+                try observation.validateCaptureGeometry(attemptTarget, current: current)
+            }
         }
         var firstCatalogue = preparedWindow
+        var liveName = windowFrame
         let result = try await WindowCaptureRetry.run(
             maximumAttempts: maximumAttempts ?? (RequestDiagnostics.deadline == nil ? 4 : Int.max),
             check: RequestDiagnostics.checkObservationBudget,
@@ -206,6 +219,8 @@ import ApplicationServices
             },
             permits: { WindowCaptureRetry.permits($0, originalWindowKnown: retainedWindow != nil) },
             onRetry: { error, attempt in
+                // A stream-specific mismatch must not loop on the same live evidence.
+                liveName = nil
                 RequestDiagnostics.metrics?.count(.observationRetry)
                 diagnose(["kind": "window_capture_retry", "attempt": attempt,
                           "window": retainedWindow as Any? ?? NSNull(), "reason": String(describing: error)])
@@ -217,13 +232,17 @@ import ApplicationServices
                     app, sharing: sharing, retainedWindow: retainedWindow, nativeTarget: attemptTarget,
                     maxDimension: maxDimension, queryTiming: queryTiming)
             } else {
-                try await self.checkDrawableGeometry(app, window: retainedWindow)
+                // The live catalogue was matched to the current owner and
+                // drawable bounds at acquisition. No new catalogue is needed.
+                if liveName == nil || firstCatalogue?.liveInterval == nil {
+                    try await self.checkDrawableGeometry(app, window: retainedWindow)
+                }
                 let deadline = retainedWindow == nil ? nil : WindowCaptureRetry.catalogueDeadline
                 result = try await WindowCaptureRetry.selecting(until: deadline) { selected in
                     defer { firstCatalogue = nil }
                     return try await self.captureWindowOnce(
                         app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
-                        preparedWindow: firstCatalogue,
+                        preparedWindow: firstCatalogue, windowFrame: liveName,
                         maxDimension: maxDimension, queryTiming: queryTiming, selected: { id in
                             retainedWindow = id
                             selected()
@@ -233,6 +252,7 @@ import ApplicationServices
             try validateDelivery(result.window, { try validateOriginalScope(checkDeclaration: true) })
             return result
         }
+        if result.image.windowFrame != nil { sharing?.didValidateFrame(result.window.id) }
         outcome = "ok"
         if pickerOnly {
             diagnose(["kind": "window_picker_capture", "phase": "deliveryValidated",
@@ -291,12 +311,22 @@ import ApplicationServices
 
     private func captureWindowOnce(
         _ app: NSRunningApplication, target: AXUIElement?, nativeTarget: WindowMapping?, retainedWindow: CGWindowID?,
-        preparedWindow: MediaWindow?, maxDimension: Int?, queryTiming: NativeWindowQueryTiming?, selected: (CGWindowID) -> Void
+        preparedWindow: MediaWindow?, windowFrame: String?, maxDimension: Int?,
+        queryTiming: NativeWindowQueryTiming?, selected: (CGWindowID) -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkObservationBudget()
-        let interval = CaptureInterval()
+        let interval = preparedWindow?.liveInterval ?? CaptureInterval()
+        let requestedAt = mach_absolute_time()
         var windows: [MediaWindow]
-        if let preparedWindow, preparedWindow.windowID == retainedWindow,
+        if windowFrame != nil, let preparedWindow, preparedWindow.liveInterval != nil,
+            preparedWindow.windowID == retainedWindow, preparedWindow.frame == nativeTarget?.frame
+        {
+            windows = [preparedWindow]
+        } else if windowFrame != nil, let retainedWindow, sharing?.startedWindowIDs.contains(retainedWindow) == true,
+            let current = MediaWindow.current(retainedWindow, owner: app.processIdentifier)
+        {
+            windows = [current]
+        } else if let preparedWindow, preparedWindow.windowID == retainedWindow,
             nativeTarget?.id == preparedWindow.windowID, nativeTarget?.frame == preparedWindow.frame
         {
             windows = [preparedWindow]
@@ -398,6 +428,17 @@ import ApplicationServices
             try observation.prepareForPixels(nativeTarget: nativeTarget, queryTiming: queryTiming)
         }
         try RequestDiagnostics.checkObservationBudget()
+        let frameName = onScreen ? windowFrame : nil
+        if let frameName, let sharing,
+           window.native != nil || sharing.hasLiveStream(mapping.id) || !CaptureServiceChannel.shared.hasWindowService() {
+            let pixels = try await sharing.windowPixels(mapping, source: window.native, after: requestedAt)
+            if try Self.transfer(pixels.image, mapping: mapping, sharing: sharing, name: frameName) {
+                return try finishWindowImage(
+                    png: "", mapping: mapping, interval: interval, windowState: windowState,
+                    pixelSource: pixels.pixelSource(mapping), windowFrame: frameName)
+            }
+            return try finishWindowImage(pixels, mapping: mapping, interval: interval, windowState: windowState)
+        }
         if let native = window.native {
             let image = try await Self.readPixels(native, mapping: mapping, sharing: sharing)
             return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
@@ -405,14 +446,35 @@ import ApplicationServices
         var fields = MediaWindowMapping.encode(mapping)
         fields["catalogue"] = window.catalogue
         fields["claim"] = sharing?.claimForRemotePixels()
+        if let frameName {
+            fields["windowFrame"] = frameName
+            fields["requestedAt"] = requestedAt
+            fields["repaint"] = sharing?.repaintThreshold(mapping.id)
+        }
         let result = try await CaptureServiceChannel.shared.call("window.pixels", fields)
-        guard let png = result["png"] as? String else { throw DriverError("capture service returned no window image") }
         let source = (result["pixelSource"] as? [String: Any])?.compactMapValues { value -> (any Sendable)? in
             if let text = value as? String { return text }
             return value as? Int
         }
+        if let frameName, result["windowFrame"] as? String == frameName {
+            return try finishWindowImage(
+                png: "", mapping: mapping, interval: interval, windowState: windowState,
+                pixelSource: source, windowFrame: frameName)
+        }
+        guard let png = result["png"] as? String else { throw DriverError("capture service returned no window image") }
         return try finishWindowImage(
             png: png, mapping: mapping, interval: interval, windowState: windowState, pixelSource: source)
+    }
+
+    static func transfer(_ image: CGImage, mapping: WindowMapping, sharing: WindowSharing, name: String) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        guard image.width == mapping.width, image.height == mapping.height else {
+            throw DriverError("unexpected window screenshot dimensions")
+        }
+        if sharing.transfer.publish(image, name: name) { return true }
+        // The one-shot PNG fallback must preserve the original visibility error.
+        try requireVisiblePixels(image)
+        return false
     }
 
     static func readPixels(_ window: SCWindow, mapping: WindowMapping, sharing: WindowSharing?) async throws -> WindowPixels {
@@ -492,13 +554,13 @@ import ApplicationServices
 
     private func finishWindowImage(
         png: String, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState,
-        pixelSource: CapturedImage.PixelSource?
+        pixelSource: CapturedImage.PixelSource? = nil, windowFrame: String? = nil
     ) throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkCancellation()
         try observation.validate(mapping)
         return (
             CapturedImage(png: png, width: mapping.width, height: mapping.height, interval: interval,
-                          windowState: windowState, pixelSource: pixelSource),
+                          windowState: windowState, pixelSource: pixelSource, windowFrame: windowFrame),
             mapping
         )
     }

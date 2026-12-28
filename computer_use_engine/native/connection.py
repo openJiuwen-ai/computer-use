@@ -20,6 +20,7 @@ from pathlib import Path
 
 from computer_use.diagnostics import SDK_VERSION, diagnostic, local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.frames.ring import FrameRing
 from computer_use.native import driver_exec
 from computer_use.interaction.read.accessibility.frame import NativeReadFrame
 from computer_use.native.preview import get_preview_handler, read_previews
@@ -928,6 +929,8 @@ class Connection:
             startedAt=_now(),
             lostReply=lost_reply_effects(method, params),
             decodeResponse=decode_response,
+            windowFrame=(params["windowFrame"], FrameRing.read_window)
+            if method == "capture" and "windowFrame" in params else None,
         )
 
         def timeout():
@@ -1124,7 +1127,10 @@ class Connection:
                         raise ValueError("protocol: native read did not return an observation frame")
                     result.native.initialize()
                 else:
-                    result = decode_execution_result(pending["method"], response["result"], retain_observation=True)
+                    result = decode_execution_result(
+                        pending["method"], response["result"], retain_observation=True,
+                        window_frame=pending.get("windowFrame"),
+                    )
                 protocol_decoded = _now()
                 desktop_capture = (
                     pending["method"] == "capture" and result is not None and result.get("kind") == "desktopCapture"

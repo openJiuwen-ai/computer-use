@@ -18,6 +18,10 @@ from computer_use.protocol.primitives import is_exact_type
 class PNG(bytearray):
     """Image bytes with identity; a registered observer can track bytes()."""
 
+    def __init__(self, *args, window_frame=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._window_frame = window_frame
+
     def __bytes__(self):
         value = memoryview(self).tobytes()
         copied = getattr(self, "_bytes_copied", None)
@@ -187,6 +191,30 @@ def _valid_scanlines(chunks, rows, expected):
                 extra = inflater.decompress(tail, 1)
                 return filters_valid and not extra and inflater.eof
     return False
+
+
+def rgba_png(width: int, height: int, pixels: bytes) -> PNG:
+    """Wrap local, tightly packed straight RGBA without a second image codec."""
+    stride = width * 4
+    if len(pixels) != stride * height or min(width, height) <= 0 or max(width, height) > 4096:
+        raise ValueError("protocol: invalid local frame dimensions")
+    rows = bytearray((stride + 1) * height)
+    data = memoryview(pixels)
+    for y in range(height):
+        start = y * (stride + 1) + 1  # Zero filter byte, followed by unmodified RGBA.
+        rows[start:start + stride] = data[y * stride:(y + 1) * stride]
+    png = PNG(_SIGNATURE, window_frame=True)
+
+    def chunk(tag, payload):
+        png.extend(struct.pack(">I", len(payload)))
+        png.extend(tag)
+        png.extend(payload)
+        png.extend(struct.pack(">I", zlib.crc32(payload, zlib.crc32(tag))))
+
+    chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    chunk(b"IDAT", zlib.compress(rows, 0))
+    chunk(b"IEND", b"")
+    return png
 
 
 def png_size(png) -> dict[str, int]:

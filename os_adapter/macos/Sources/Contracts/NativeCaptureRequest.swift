@@ -15,6 +15,7 @@ struct NativeCaptureRequest {
     let visualTextConfidence: Bool
     let pixelSource: Bool
     let confirmRetainedWindow: Bool
+    let windowFrame: String?
 
     init(_ raw: Any?) throws {
         var keys: Set<String> = ["operation", "target", "kind", "maxDimension"]
@@ -23,6 +24,7 @@ struct NativeCaptureRequest {
         if (raw as? [String: Any])?["visualTextConfidence"] != nil { keys.insert("visualTextConfidence") }
         if (raw as? [String: Any])?["pixelSource"] != nil { keys.insert("pixelSource") }
         if (raw as? [String: Any])?["confirmRetainedWindow"] != nil { keys.insert("confirmRetainedWindow") }
+        if (raw as? [String: Any])?["windowFrame"] != nil { keys.insert("windowFrame") }
         let p = try object(raw, keys: keys)
         if let value = p["visualText"] {
             visualText = try boolean(value, label: "visualText")
@@ -73,5 +75,10 @@ struct NativeCaptureRequest {
             throw DriverError("capture maxDimension must be an integer in 1...4096", code: .invalidRequest)
         }
         maxDimension = Int(dimension)
+        windowFrame = try p["windowFrame"].map { try string($0, label: "windowFrame") }
+        if let windowFrame {
+            guard !visualText, kind == .window, maxDimension <= 2048, WindowFrameTransfer.valid(windowFrame)
+            else { throw DriverError("invalid local frame request", code: .invalidRequest) }
+        }
     }
 }

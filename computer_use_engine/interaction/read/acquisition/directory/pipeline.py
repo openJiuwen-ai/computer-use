@@ -79,6 +79,8 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                     raise local_failure("Focused process lookup is unavailable", "unsupported_operation")
                 elif query["kind"] == "applications":
                     query = dict(query)
+                    if "nativeRunningApplicationsV1" not in port.connection.capabilities:
+                        query.pop("runningOnly", None)
                     if "nativeApplicationLifetime" not in port.connection.capabilities:
                         query.pop("includeEnded", None)
                     if "nativeApplicationWindowSummary" not in port.connection.capabilities:

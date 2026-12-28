@@ -38,6 +38,7 @@ class ComputerUseAgent(DeepAgent):
         realtime: Session | None = None,
         provider_managed_history: bool = False,
         include_desktop_tools: bool = True,
+        output_instructions: str = "",
         on_event=None,
         tool_adapter=None,
         stderr=None,
@@ -81,11 +82,15 @@ class ComputerUseAgent(DeepAgent):
         desktop_tools = self.toolkit.tools if include_desktop_tools else []
         if tool_adapter is not None:
             desktop_tools = [tool_adapter(tool) for tool in desktop_tools]
-        desktop_prompt = self.toolkit.system_prompt if include_desktop_tools else "Use only the authorized host tools."
+        self.desktop_prompt = (
+            self.toolkit.system_prompt if include_desktop_tools else "Use only the authorized host tools."
+        )
+        if output_instructions:
+            self.desktop_prompt += "\n" + output_instructions
         options = {
             "card": card,
             "tools": [*desktop_tools, *(kwargs.pop("tools", None) or [])],
-            "system_prompt": desktop_prompt,
+            "system_prompt": self.desktop_prompt,
             "rails": [context, ComputerUseRail(self.toolkit, images=self.request_images), *(rails or [])],
             "workspace": config.workspace or str(Path.home() / ".computer-use" / "agent" / "workspace"),
             "max_iterations": config.max_iterations,

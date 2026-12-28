@@ -45,6 +45,56 @@ import ApplicationServices
         return CFEqual(hit, element) ? .target : .otherControl
     }
 
+    /// A web hit can be the static text inside a button, or the previous
+    /// renderer answer while the current move propagates. Recheck before
+    /// each unheld event, including button-down. Do not gate raw coordinates,
+    /// container clicks or an unknown AX hit on support for this query.
+    private static let controls: Set<String> = [
+        kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, "AXLink"
+    ]
+    private lazy var checkControl: Bool = {
+        guard window != nil, let element, let role = AXAccess.read(element, kAXRoleAttribute).value as? String
+        else { return false }
+        return Self.controls.contains(role)
+    }()
+    private var offset: CGPoint?
+
+    private func receiver(at point: CGPoint, target: AXUIElement) -> Exposure {
+        guard var node = NativeInputWindowQuery.pointHit(at: point).element else { return .unresolved }
+        for _ in 0..<4 {
+            if node == target { return .target }
+            guard let role = AXAccess.read(node, kAXRoleAttribute).value as? String else { break }
+            if Self.controls.contains(role) { return .otherControl }
+            guard [kAXStaticTextRole, kAXImageRole, kAXGroupRole].contains(role),
+                let parent = AXAccess.element(node, kAXParentAttribute) else { break }
+            node = parent
+        }
+        return .unresolved
+    }
+
+    func clickPoint() throws -> CGPoint {
+        guard checkControl, let element else { return try exposedPoint() }
+        let center = try point()
+        let at = offset.map { CGPoint(x: center.x + $0.x, y: center.y + $0.y) } ?? center
+        let status = exposure(at: at)
+        if status == .target {
+            let current = receiver(at: at, target: element)
+            if current == .target || (current == .unresolved && offset == nil) { return at }
+        }
+        guard let frame = AXAccess.frame(element) else {
+            throw DriverError(Exposure.otherControl.failure, code: .inputUnavailable)
+        }
+        for (dx, dy) in [(0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8), (0.5, 0.5)] {
+            let candidate = CGPoint(x: frame.minX + frame.width * dx, y: frame.minY + frame.height * dy)
+            guard exposure(at: candidate) == .target, receiver(at: candidate, target: element) == .target
+            else { continue }
+            offset = CGPoint(x: candidate.x - center.x, y: candidate.y - center.y)
+            return candidate
+        }
+        let failure = status == .target ? Exposure.otherControl : status
+        throw DriverError(failure.failure, code: .inputUnavailable)
+    }
+
     func exposedPoint() throws -> CGPoint {
         let at = try point()
         let hit = exposure(at: at)
@@ -74,7 +124,7 @@ import ApplicationServices
     }
 
     func checkReceiver(requireFocus: Bool = true) throws {
-        guard BackgroundTarget(application).isForeground else {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
             throw DriverError("the application lost the foreground before keyboard delivery", code: .inputUnavailable)
         }
         guard windowExposure() == .target else {

@@ -348,7 +348,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
 
     static func hasOpaqueCover(
         _ rows: [[String: Any]], window: CGWindowID, owner: pid_t, frame: CGRect,
-        isDecoration: @MainActor ([String: Any]) -> Bool = AgentPointer.isDecoration
+        isDecoration: @MainActor ([String: Any]) -> Bool = NativeDesktopDecoration.isDecoration
     ) -> Bool {
         func bounds(_ row: [String: Any]) -> CGRect? {
             guard let raw = row[kCGWindowBounds as String] as? [String: Any] else { return nil }

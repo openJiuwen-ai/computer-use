@@ -31,6 +31,7 @@ from computer_use.interaction.read.numbering.observation.pipeline import Numbere
 from computer_use.interaction.read.passes.parse_read_request import stage as parse_read_request
 from computer_use.interaction.read.passes.plan_read_components import stage as plan_read_components
 from computer_use.interaction.read.passes.reject_windowless_image import stage as reject_windowless_image
+from computer_use.interaction.read.passes.retain_prepared_window import stage as retain_prepared_window
 from computer_use.interaction.read.passes.select_read_components import stage as select_read_components
 from computer_use.pipeline import Contract, Pipeline, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from computer_use.interaction.read.acquisition.model import AcquiredObservation
     from computer_use.interaction.read.app import NativeAppReader
     from computer_use.interaction.read.app_read.model import ReadRequest
-    from computer_use.interaction.read.model import AppObservation, MenuAppObservation
+    from computer_use.interaction.read.model import AppObservation, MenuAppObservation, PreparedWindow
     from computer_use.interaction.read.numbering.observation.model import RenderedObservation
     from computer_use.pipeline.core import Control, Step
 
@@ -111,7 +112,7 @@ class WindowObservationPipeline(Pipeline["ApplicationSelection", "AppObservation
         )
 
 
-class _ReadCallBody(Node["ReadCall", "AppObservation | MenuAppObservation"]):
+class _ReadCallBody(Node["ReadCall", "AppObservation | MenuAppObservation | PreparedWindow"]):
     """Prepare the application scope and run its selected observation branch.
 
     Resolve the application or startup request, then collect either menu sources or the
@@ -169,6 +170,7 @@ class _ReadCallBody(Node["ReadCall", "AppObservation | MenuAppObservation"]):
             selector=select_read_components(),
             branches={
                 ReadComponentKind.MENU: MenuReadBranch(),
+                ReadComponentKind.PREPARED_WINDOW: retain_prepared_window(),
                 ReadComponentKind.IMAGE_UNAVAILABLE: reject_windowless_image(),
                 ReadComponentKind.WINDOW: Sequence(
                     name="WindowReadPipeline",
@@ -179,14 +181,14 @@ class _ReadCallBody(Node["ReadCall", "AppObservation | MenuAppObservation"]):
         self.body = Sequence(name="ReadRequestPipeline", steps=[AppReadPreparationPipeline(services), selection])
         super().__init__("ReadCallBody", self.body.contract)
 
-    async def _arun(self, call: ReadCall, control: Control) -> AppObservation | MenuAppObservation:
+    async def _arun(self, call: ReadCall, control: Control) -> AppObservation | MenuAppObservation | PreparedWindow:
         return await self.body.arun(call, scope_control(self.services.port, call.remaining, control))
 
-    def _run(self, value: ReadCall, control: Control) -> AppObservation | MenuAppObservation:
+    def _run(self, value: ReadCall, control: Control) -> AppObservation | MenuAppObservation | PreparedWindow:
         raise TypeError("App reads require arun()")
 
 
-class ApplicationObservationPipeline(Node["ReadRequest", "AppObservation | MenuAppObservation"]):
+class ApplicationObservationPipeline(Node["ReadRequest", "AppObservation | MenuAppObservation | PreparedWindow"]):
     """Run an application read under one call deadline.
 
     Parse the request and enter a call scope before preparing and observing the application.
@@ -217,7 +219,9 @@ class ApplicationObservationPipeline(Node["ReadRequest", "AppObservation | MenuA
         )
         super().__init__("AppRead", self.body.contract)
 
-    async def _arun(self, request: ReadRequest, control: Control) -> AppObservation | MenuAppObservation:
+    async def _arun(
+        self, request: ReadRequest, control: Control
+    ) -> AppObservation | MenuAppObservation | PreparedWindow:
         receipt = _StartupReceipt()
         try:
             observation = await self.body.arun(ReadInvocation(request, receipt), control)
@@ -234,5 +238,5 @@ class ApplicationObservationPipeline(Node["ReadRequest", "AppObservation | MenuA
                     raise annotated from error
             raise
 
-    def _run(self, value: ReadRequest, control: Control) -> AppObservation | MenuAppObservation:
+    def _run(self, value: ReadRequest, control: Control) -> AppObservation | MenuAppObservation | PreparedWindow:
         raise TypeError("App reads require arun()")

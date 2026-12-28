@@ -17,12 +17,17 @@ import ApplicationServices
             ?? NativePrimitiveContract(
                 id: UUID().uuidString, node: nil, within: [], actuator: nil, receiver: nil, basis: [], unit: unit)
         access.contracts.replacePrimitiveContracts(op.token, [contract])
+        var offer = unit.declaration(id: contract.id, supported: true, readiness: NativeReadiness())
+        if op.request.activateOnLaunch {
+            let keyboard = op.request.preferSpotlight && NativeInputAuthorization.globalInputAllowed
+            offer["globalInput"] = keyboard ? "yes" : "no"
+            offer["preparationImpact"] = [
+                "keyboard": keyboard ? "yes" : "no", "activation": "yes", "mouse": "no", "clipboard": "no"
+            ]
+        }
         return [
             "kind": "launch", "binding": item.wire, "observed": UUID().uuidString, "targetLabel": item.name,
-            "primitives": [
-                unit.declaration(
-                    id: contract.id, supported: true, readiness: NativeReadiness())
-            ]
+            "primitives": [offer]
         ]
     }
 }

@@ -87,9 +87,9 @@ def tree(item, title, references=None, *, issues=()):
     )
 
 
-def pixels(state, item, *, capture=None):
+def pixels(state, item, *, capture=None, color="white"):
     buffer = BytesIO()
-    with Image.new("RGB", (20, 10), "white") as image:
+    with Image.new("RGB", (20, 10), color) as image:
         image.save(buffer, format="PNG")
     target = replace(member_target(state, item), node=None, capture=capture or "capture:" + item["window"])
     png = decode_capture(
@@ -263,6 +263,24 @@ def test_related_read_accounts_for_parent_bound_sheet_by_its_own_window(monkeypa
     for ref in snapshot.refs:
         assert state.refs[ref]["binding"].root_window == "A"
         assert state.refs[ref]["window_identity"] == WindowIdentity.of(sheet)
+
+
+def test_unchanged_window_still_delivers_current_pixels_with_the_tree():
+    item = window("A")
+    current = directory(item, focused="A")
+    current["appChange"] = {
+        "session": current["session"], "application": current["application"], "incarnation": "app", "token": "app:1",
+    }
+    controller, app, state = setup(current)
+    pipeline = InterfaceReadPipeline(controller)
+    content = parent_result(state, item, current, current)
+    for capture, color in (("initial", (255, 255, 255)), ("updated", (0, 0, 0))):
+        image = pixels(state, item, capture=capture, color=color)
+        controller.reader.read = AsyncMock(return_value=replace(content, image=image))
+        observed = asyncio.run(pipeline.collect_resolved(app, "both", False, None, current, None, None, None))
+        assert "Parent content" in observed.text
+        with Image.open(BytesIO(observed.screenshot)) as delivered:
+            assert delivered.getpixel((10, 5))[:3] == color
 
 
 def test_explicit_tree_view_keeps_contract_but_still_collects_late_sheet(monkeypatch):
@@ -736,6 +754,7 @@ def test_output_limit_acknowledges_only_observation_components_actually_emitted(
     assert coverage()["delivered"] == (() if failed_component == "tree" else ("tree",))
     assert not any(block["type"] == "image" for block in result["content"])
     assert ("Parent content" in original) == (failed_component == "image")
+
 
 @pytest.mark.parametrize("root_available,tree_success", [(True, True), (False, False), (True, False)])
 def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(

@@ -8,6 +8,8 @@ import sys
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 _UPSTREAM = "https://raw.githubusercontent.com/unicode-org/unicodetools/2f97de762e1b69149a7bc389a7fa19488dcf7af6"
@@ -30,6 +32,21 @@ _INPUTS = {
 _CODEPOINT_COUNT = 0x110000
 
 
+def _download_input(upstream_path):
+    """Retry short upstream outages on cold builds, without changing the pinned source."""
+    delays = iter((1, 2))
+    while True:
+        try:
+            with urlopen(f"{_UPSTREAM}/{upstream_path}", timeout=30) as source:
+                return source.read()
+        except HTTPError as error:
+            delay = next(delays, None)
+            if delay is None or error.code not in (502, 503, 504):
+                raise
+            error.close()
+            sleep(delay)
+
+
 def _read_input(name):
     upstream_path, digest = _INPUTS[name]
     cache = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").expanduser() / "computer-use-ucd"
@@ -37,8 +54,7 @@ def _read_input(name):
     if path.is_file():
         data = path.read_bytes()
     else:
-        with urlopen(f"{_UPSTREAM}/{upstream_path}", timeout=30) as source:
-            data = source.read()
+        data = _download_input(upstream_path)
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"Unexpected SHA-256 for Unicode build input {name}.")
     if not path.is_file():

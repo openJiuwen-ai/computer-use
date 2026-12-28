@@ -255,7 +255,7 @@ final class MicrophonePCM {
         recording = nil
         guard let session, let capture = session.capture else { return }
         capture.stop()
-        guard session.onReady == nil else { return }
+        // A tap can already contain audio while its first main-queue notification is pending.
         do {
             try capture.pcm.finish()
             while recording == nil, let (data, level) = try capture.pcm.pop() { session.onChunk(data, level) }

@@ -22,4 +22,4 @@ Follow the platform guide for editable installation, rebuilds, and updates.
 
 ## Optional openJiuwen CUA floating panel
 
-See [launch commands and platform support](../README.md#openjiuwen-cua-floating-panel). The wheel includes the TypeScript sources, npm lockfile and macOS adapter sources. The first `jiuwen-cua` launch uses Node.js 22.12+ and npm to install the local Electron runtime and build the UI in the user cache. macOS also requires Xcode command line tools. Add `--dev` for the developer view. The CLI and SDK run independently of the front end.
+See [launch commands and platform support](../README.md#openjiuwen-cua-floating-panel). The wheel includes the TypeScript sources, npm lockfile and macOS adapter sources. The first `openjiuwen-cua` launch uses Node.js 22.12+ and npm to install the local Electron runtime and build the UI in the user cache. macOS also requires Xcode command line tools. Add `--dev` for the developer view. The CLI and SDK run independently of the front end.

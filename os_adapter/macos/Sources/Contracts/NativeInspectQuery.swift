@@ -6,7 +6,8 @@ import Foundation
 /// platform field support and live scope checks stay in the selected collector.
 enum NativeInspectQuery {
     /// Window facts for pixels are distinct from provider/content discovery.
-    enum SurfaceProfile: Equatable { case accessibility, visual }
+    enum SurfaceProfile: Equatable { case accessibility, visual, foreground }
+    enum Viewport { case explicit, feedback, lookup }
     struct ChildrenPage {
         let cursor: String?
         let limit: Int
@@ -129,7 +130,7 @@ enum NativeInspectQuery {
 
     enum ApplicationScope {
         case all(includeEnded: Bool, windowSummary: Bool = false)
-        case path(String), installation(String), preferringRunning(String)
+        case path(String), installation(String), preferringRunning(String), runningOnly
     }
     case applications(ApplicationScope)
     case windowCatalogue(appName: String)
@@ -143,7 +144,7 @@ enum NativeInspectQuery {
         fields: [String], maxNodes: Int, maxDepth: Int, childrenPage: ChildrenPage?, relationPage: RelationPage?,
         advertisedFields: [String], followRelations: [String], textContent: Bool, actionDetail: NativeActionDetail,
         focusedElement: Bool, shareAttributeCatalogues: Bool, preserveWindowReadRefresh: Bool,
-        settleResultRowsMs: Int?, observationBase: Int?)
+        settleResultRowsMs: Int?, observationBase: Int?, viewport: Viewport? = nil)
     case relation(property: String, cursor: String?, limit: Int)
     case capturedText(ref: String, offset: Int, length: Int)
 
@@ -169,6 +170,12 @@ enum NativeInspectQuery {
                     throw DriverError("application path must be absolute", code: .invalidRequest)
                 }
                 self = .applications(.path(path))
+            } else if keys.contains("runningOnly") {
+                let p = try object(raw, keys: ["kind", "runningOnly"])
+                guard try boolean(p["runningOnly"], label: "runningOnly") else {
+                    throw DriverError("runningOnly must be true when requested", code: .invalidRequest)
+                }
+                self = .applications(.runningOnly)
             } else if keys.contains("runningHint") {
                 let p = try object(raw, keys: ["kind", "runningHint"])
                 let hint = try string(p["runningHint"], label: "runningHint")
@@ -211,11 +218,11 @@ enum NativeInspectQuery {
             if response { keys.insert("responseWindow") }
             let p = try object(raw, keys: keys)
             let profile = hasProfile ? try string(p["profile"], label: "profile") : nil
-            if let profile, profile != "visual" && profile != "response" {
+            if let profile, !["visual", "response", "foreground"].contains(profile) {
                 throw DriverError("unsupported surface profile", code: .invalidRequest)
             }
             self = .surfaces(application: try string(p["application"], label: "application"),
-                profile: profile == "visual" ? .visual : .accessibility,
+                profile: profile == "visual" ? .visual : (profile == "foreground" ? .foreground : .accessibility),
                 responseWindow: response ? try string(p["responseWindow"], label: "responseWindow") : nil)
         case "roots":
             let content = (raw as? [String: Any])?.keys.contains("applicationContent") == true
@@ -278,6 +285,9 @@ enum NativeInspectQuery {
             let hasPreserveRefresh = (raw as? [String: Any])?.keys.contains("preserveWindowReadRefresh") == true
             let hasResultRowBudget = (raw as? [String: Any])?.keys.contains("settleResultRowsMs") == true
             var keys: Set<String> = ["kind", "fields", "maxNodes", "maxDepth"]
+            if (raw as? [String: Any])?["visibleOnly"] != nil { keys.insert("visibleOnly") }
+            if (raw as? [String: Any])?["viewportFeedback"] != nil { keys.insert("viewportFeedback") }
+            if (raw as? [String: Any])?["viewportLookup"] != nil { keys.insert("viewportLookup") }
             if hasPage { keys.insert("childrenPage") }
             if hasAdvertised { keys.insert("advertisedFields") }
             if hasRelationPage { keys.insert("relationPage") }
@@ -316,6 +326,17 @@ enum NativeInspectQuery {
                 else { throw DriverError("unsupported action detail profile", code: .invalidRequest) }
                 actionDetail = selected
             } else { actionDetail = .full }
+            let feedback = try p["viewportFeedback"].map { try boolean($0, label: "viewportFeedback") } ?? false
+            let lookup = try p["viewportLookup"].map { try boolean($0, label: "viewportLookup") } ?? false
+            let visible = try p["visibleOnly"].map { try boolean($0, label: "visibleOnly") } ?? false
+            let window = try p["focusedElement"].map { try boolean($0, label: "focusedElement") } ?? false
+            if (feedback || lookup) && !visible || (feedback && lookup) {
+                throw DriverError("select one visible window profile", code: .invalidRequest)
+            }
+            if visible && (!window || hasPage || hasRelationPage || hasFollow || hasText || hasAdvertised
+                || actionDetail != .none) {
+                throw DriverError("visibleOnly requires a window tree without detail queries", code: .invalidRequest)
+            }
             self = .nodes(
                 fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: page, relationPage: relationPage,
                 advertisedFields: advertised,
@@ -323,7 +344,7 @@ enum NativeInspectQuery {
                     ? try Self.names(p["followRelations"], label: "followRelations", min: 1, max: 16) : [],
                 textContent: hasText ? try boolean(p["textContent"], label: "textContent") : false,
                 actionDetail: actionDetail,
-                focusedElement: hasFocus ? try boolean(p["focusedElement"], label: "focusedElement") : false,
+                focusedElement: window,
                 shareAttributeCatalogues: sharesCatalogues,
                 preserveWindowReadRefresh: hasPreserveRefresh
                     ? try boolean(p["preserveWindowReadRefresh"], label: "preserveWindowReadRefresh") : false,
@@ -332,7 +353,7 @@ enum NativeInspectQuery {
                 },
                 observationBase: try p["observationBase"].map {
                     try Self.integer($0, label: "observationBase", range: 0...9_007_199_254_740_991)
-                })
+                }, viewport: visible ? (lookup ? .lookup : feedback ? .feedback : .explicit) : nil)
         case "relation":
             let p = try object(raw, keys: ["kind", "property", "cursor", "limit"])
             self = .relation(

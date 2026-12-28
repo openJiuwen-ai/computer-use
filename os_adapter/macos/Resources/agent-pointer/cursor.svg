@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="50.4" height="50.4" viewBox="0 0 50.4 50.4" fill="none">
+  <title>霜青 · 柔光纸飞机</title>
+  <desc>Porcelain and turquoise folded paper in a soft cyan halo. Hotspot (18.9, 17.85) at the nose, measured from the upper left.</desc>
+  <defs>
+    <path id="halo-shape" d="M 49.7 25.2 C 49.7 38.731 38.731 49.7 25.2 49.7 C 11.669 49.7 0.7 38.731 0.7 25.2 C 0.7 11.669 11.669 0.7 25.2 0.7 C 38.731 0.7 49.7 11.669 49.7 25.2 Z"/>
+    <radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="25.2" cy="25.2" r="24.5">
+      <stop offset="0" stop-color="#78FFF2" stop-opacity="0.4992"/>
+      <stop offset="0.24" stop-color="#38EADD" stop-opacity="0.4128"/>
+      <stop offset="0.39" stop-color="#38EADD" stop-opacity="0.3072"/>
+      <stop offset="0.54" stop-color="#1ABED0" stop-opacity="0.2112"/>
+      <stop offset="0.66" stop-color="#0BA7C0" stop-opacity="0.168"/>
+      <stop offset="0.73" stop-color="#149DBE" stop-opacity="0.1536"/>
+      <stop offset="0.8" stop-color="#149DBE" stop-opacity="0.095"/>
+      <stop offset="0.89" stop-color="#198AB9" stop-opacity="0.0307"/>
+      <stop offset="0.97" stop-color="#198AB9" stop-opacity="0.0029"/>
+      <stop offset="1" stop-color="#198AB9" stop-opacity="0"/>
+    </radialGradient>
+    <path id="shape" d="M 19.268 18.219
+      L 33.786 24.081
+      C 33.964 24.152 33.964 24.223 33.785 24.293
+      L 27.294 26.84
+      C 27.029 26.944 26.839 27.127 26.725 27.388
+      L 24.295 32.932
+      C 24.216 33.112 24.146 33.108 24.085 32.922 Z"/>
+    <clipPath id="inside"><use href="#shape"/></clipPath>
+    <linearGradient id="lake" gradientUnits="userSpaceOnUse" x1="27.692" y1="25.404" x2="23.77" y2="30.002">
+      <stop offset="0" stop-color="#075870"/>
+      <stop offset="0.125" stop-color="#1DADBA"/>
+      <stop offset="0.7" stop-color="#56D2D1"/>
+      <stop offset="1" stop-color="#9AF2E1"/>
+    </linearGradient>
+    <linearGradient id="silk" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="24.03" y2="32.981">
+      <stop offset="0" stop-color="#F1FFFE" stop-opacity="0.55"/>
+      <stop offset="0.46" stop-color="#50D2E3" stop-opacity="0"/>
+      <stop offset="0.83" stop-color="#1795BB" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#0B6898" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="edge-lit" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="24.177" y2="33.202">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="0.42" stop-color="#F3FFFF" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#B5F7F9" stop-opacity="0.54"/>
+    </linearGradient>
+    <linearGradient id="porcelain" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="33.684" y2="25.22">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.44" stop-color="#E8FEFE"/>
+      <stop offset="1" stop-color="#A3EEE8"/>
+    </linearGradient>
+    <linearGradient id="reverse" gradientUnits="userSpaceOnUse" x1="26.896" y1="26.996" x2="34.053" y2="24.188">
+      <stop offset="0" stop-color="#0A4058"/>
+      <stop offset="1" stop-color="#2797A8"/>
+    </linearGradient>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="27.007" y2="31.853">
+      <stop offset="0" stop-color="#0E293A"/>
+      <stop offset="0.63" stop-color="#215266"/>
+      <stop offset="1" stop-color="#114F69"/>
+    </linearGradient>
+    <linearGradient id="crease" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="27.692" y2="25.404">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="0.38" stop-color="#FFFFFF" stop-opacity="0.76"/>
+      <stop offset="1" stop-color="#DCFFFF" stop-opacity="1"/>
+    </linearGradient>
+    <filter id="shadow" x="-40%" y="-30%" width="180%" height="175%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="0.689" stdDeviation="0.689" flood-color="#0C2A3D" flood-opacity="0.19"/>
+    </filter>
+  </defs>
+  <use href="#halo-shape" fill="url(#halo)"/>
+  <use href="#shape" fill="#F8FFFF" stroke="#F8FFFF" stroke-width="1.277" stroke-opacity=".94" stroke-linejoin="round" filter="url(#shadow)"/>
+  <use id="body" href="#shape" fill="url(#lake)"/>
+  <g clip-path="url(#inside)">
+    <use href="#shape" fill="url(#silk)"/>
+    <path d="M 19.268 18.219 L 34.053 24.188 L 26.896 26.996 L 27.692 25.404 Z" fill="url(#reverse)"/>
+    <path d="M 19.268 18.219 L 34.053 24.188 L 27.692 25.404 Z" fill="url(#porcelain)"/>
+    <path d="M 19.268 18.219 L 27.692 25.404" stroke="url(#crease)" stroke-width="0.16" stroke-linecap="round"/>
+    <path d="M 27.692 25.404 L 34.053 24.188" stroke="#F7FFFF" stroke-opacity=".8" stroke-width="0.168"/>
+    <path d="M 19.268 18.219 L 24.177 33.202" stroke="url(#edge-lit)" stroke-width="0.849"/>
+  </g>
+  <use href="#shape" stroke="url(#ink)" stroke-width="0.546" stroke-linejoin="round"/>
+</svg>

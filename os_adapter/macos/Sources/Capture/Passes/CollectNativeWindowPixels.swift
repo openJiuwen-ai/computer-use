@@ -14,7 +14,8 @@ import ApplicationServices
             binding: binding, maxDimension: request.maxDimension, retainedCaptures: request.retainedCaptures,
             visualText: request.visualText, visualTextConfidence: request.visualTextConfidence,
             pixelSource: request.pixelSource,
-            confirmRetainedWindow: request.confirmRetainedWindow, catalogue: catalogue, checkDelivery: checkDelivery)
+            confirmRetainedWindow: request.confirmRetainedWindow, catalogue: catalogue,
+            windowFrame: request.windowFrame, checkDelivery: checkDelivery)
         return NativeCapturedWindow(binding: binding, result: result)
     }
 }

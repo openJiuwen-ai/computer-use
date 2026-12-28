@@ -45,6 +45,29 @@ final class CapturedWindowDocumentTests: XCTestCase {
         lazy var screen = WindowCapture(observation: identity)
     }
 
+    func testFinalGeometryUsesExactOnscreenOwnerCheckOnlyWithinTheSameValidation() async throws {
+        let fixture = Fixture()
+        let mapping = fixture.mapping
+        var current = try XCTUnwrap(fixture.row)
+        try fixture.identity.validateCaptureGeometry(mapping, current: current)
+        XCTAssertEqual(fixture.windowReads, 0)
+        current[kCGWindowBounds as String] = mapping.frame.offsetBy(dx: 9, dy: 0).dictionaryRepresentation
+        XCTAssertThrowsError(try fixture.identity.validateCaptureGeometry(mapping, current: current)) {
+            XCTAssertTrue($0 is WindowCapturePending)
+        }
+        current[kCGWindowOwnerPID as String] = mapping.pid + 1
+        XCTAssertThrowsError(try fixture.identity.validateCaptureGeometry(mapping, current: current)) {
+            XCTAssertTrue($0 is ObservationChanged)
+        }
+        current[kCGWindowNumber as String] = mapping.id + 1
+        try fixture.identity.validateCaptureGeometry(mapping, current: current)
+        current[kCGWindowNumber as String] = mapping.id
+        current[kCGWindowIsOnscreen as String] = false
+        try fixture.identity.validateCaptureGeometry(mapping, current: current)
+        try fixture.identity.validateCaptureGeometry(mapping)
+        XCTAssertEqual(fixture.windowReads, 3)
+    }
+
     func testCapturedClickUsesOperationGuardBetweenTranslationAndReadiness() async throws {
         enum Stop: Error { case cancelled }
         let cases: [(String, [String: Any])] = [

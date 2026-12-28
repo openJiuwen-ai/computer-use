@@ -85,7 +85,7 @@ _PUNCTUATION = "-=[]\\;',./`"
 
 
 _MACOS_KEYS = (*_NAMED_KEYS, "ForwardDelete")
-_MACOS_ALIASES = {**_CANONICAL_KEY_NAMES, "forwarddelete": "ForwardDelete"}
+_MACOS_ALIASES = {**_CANONICAL_KEY_NAMES, "forwarddelete": "ForwardDelete", "空格": "space"}
 
 _WINDOWS_KEYS = (*_NAMED_KEYS, "Insert", "Apps", *[f"F{i}" for i in range(13, 25)])
 _WINDOWS_ALIASES = {

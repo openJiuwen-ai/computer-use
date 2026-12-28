@@ -140,6 +140,14 @@ where
             return Ok(Field::Unknown);
         }
         let value = field(node, "values")?.get(property);
+        // The visible profile probes every name field. It omits only absent
+        // and unsupported answers. A reported error above remains unknown.
+        if value.is_none()
+            && matches!(property, "AXTitle" | "AXDescription" | "AXIdentifier")
+            && node.get("actions").is_some_and(crate::facts::foreground_window)
+        {
+            return Ok(Field::Absent);
+        }
         let typed = if matches!(property, "AXFocused" | "AXModal") {
             value
                 .and_then(Value::as_bool)
@@ -161,12 +169,15 @@ where
         property: &'static str,
         read_missing: bool,
     ) -> std::result::Result<Vec<&'a str>, Error<E>> {
-        self.node(token)?;
+        let node = self.node(token)?;
         let key = (token, property);
         if let Some(complete) = self.completed_edges.get(&key) {
             return Ok(complete.clone());
         }
         let Some(&relation) = self.edges.get(&key) else {
+            if property == "AXTitleUIElement" && node.get("actions").is_some_and(crate::facts::foreground_window) {
+                return Ok(Vec::new());
+            }
             if read_missing {
                 self.checkpoint()?;
                 return Err(Error::Unavailable);
@@ -477,14 +488,16 @@ pub(crate) fn resolve<'a, E>(
     for edge in rows(facts, "relations")? {
         edges.insert((string(edge, "source")?, string(edge, "property")?), edge);
     }
+    let visible = nodes
+        .get(root)
+        .and_then(|row| row.get("actions"))
+        .is_some_and(crate::facts::foreground_window);
     Query {
         root,
         nodes,
         edges,
         completed_edges: HashMap::new(),
-        follow_content: capabilities
-            .iter()
-            .any(|name| name == "nativeFollowRelations"),
+        follow_content: !visible && capabilities.iter().any(|name| name == "nativeFollowRelations"),
         native_relation_pages: capabilities
             .iter()
             .any(|name| name == "nativeRelationPages"),
@@ -516,6 +529,29 @@ mod tests {
             metadata: Value::Null,
             query: decode_json(query.as_bytes()).unwrap(),
         }
+    }
+
+    #[test]
+    fn foreground_name_absence_is_implicit_only_when_queried_and_no_error_is_reported() {
+        let nodes = r#"
+            {"node":"root","values":{"AXRole":"AXWindow"},"fieldStatus":{}},
+            {"node":"first","values":{"AXRole":"AXButton"},"fieldStatus":{},
+             "actions":{"state":"not_read","detail":"foregroundVisibleV1","items":[]}},
+            {"node":"second","values":{"AXRole":"AXButton","AXTitle":"Confirm"},"fieldStatus":{}}
+        "#;
+        let relations = r#"
+            {"source":"root","property":"AXChildren","state":"complete","certainty":"confirmed","targets":["first","second"]},
+            {"source":"first","property":"AXChildren","state":"complete","certainty":"confirmed","targets":[]},
+            {"source":"second","property":"AXChildren","state":"complete","certainty":"confirmed","targets":[]}
+        "#;
+        let path = [Condition { role: Some("button"), name: Some("Confirm"), ..Condition::default() }];
+        let find = |input: &str| {
+            let snapshot = capture(input, relations);
+            resolve(&snapshot, TARGET, &path, &[], || Ok::<_, ()>(())).map(str::to_owned)
+        };
+        assert_eq!(find(nodes).unwrap(), "second");
+        assert!(find(&nodes.replace("foregroundVisibleV1", "other")).is_err());
+        assert!(find(&nodes.replace(r#""fieldStatus":{}"#, r#""fieldStatus":{"AXTitle":{"state":"error"}}"#)).is_err());
     }
 
     #[test]

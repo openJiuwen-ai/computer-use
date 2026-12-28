@@ -314,15 +314,17 @@ class ComputerUseRail(AgentRail):
         # Enforce the hard text cap and mark any producer gaps if an external
         # compressor dropped an earlier baseline; no-op below MAX_TOOL_CHARS.
         changed |= trim_tool_text(messages)
-        changed |= publish_state(messages, self._state)
         updates = turn_updates.get()
-        if updates:
-            # Preserve the original tool replies and append the input only at a complete model boundary.
-            messages.append(UserMessage(content="用户补充（先核对已有操作，再继续）：\n" + "\n".join(updates)))
-        if changed or updates:
+        if updates is not None and updates.held:
+            await updates.wait_ready()
+        latest = updates.take() if updates is not None else ""
+        if latest:
+            self._state.set_task(latest)
+        changed |= publish_state(messages, self._state)
+        if latest:
+            messages.append(UserMessage(content=latest))
+        if changed or latest:
             ctx.context.set_messages(messages)
-            if updates:
-                updates.clear()
         self._check_tree_baselines(messages)
         self._model_calls += 1
         # One short line per model call: the only way to tell a run that is

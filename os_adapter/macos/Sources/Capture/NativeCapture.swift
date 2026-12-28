@@ -104,6 +104,7 @@ import ApplicationServices
         binding: [String: Any], maxDimension: Int, retainedCaptures: Set<String>? = nil,
         visualText: Bool = false, visualTextConfidence: Bool = false, pixelSource: Bool = false,
         confirmRetainedWindow: Bool = false, catalogue: WindowCataloguePreparation? = nil,
+        windowFrame: String? = nil,
         checkDelivery: @MainActor () throws -> Void
     ) async throws -> [String: Any] {
         let instance = try string(binding["instance"], label: "instance")
@@ -130,7 +131,9 @@ import ApplicationServices
                 id: native.mapping.id, pid: native.process.pid, frame: frame,
                 title: info[kCGWindowName as String] as? String, width: Int(frame.width.rounded(.up)),
                 height: Int(frame.height.rounded(.up)))
-            if let earlier, earlier.matchesCurrentWindow(info, owner: native.process.pid, frame: frame) {
+            if let earlier, (earlier.liveInterval == nil || windowFrame != nil),
+                earlier.matchesCurrentWindow(info, owner: native.process.pid, frame: frame)
+            {
                 prepared = earlier
             }
             if catalogue != nil, RequestDiagnostics.metrics != nil {
@@ -153,6 +156,7 @@ import ApplicationServices
         let captured = try await screen.captureWindow(
             native?.application ?? selected.owner, target: selected.element, nativeTarget: mapping,
             maxDimension: maxDimension, declaredWindowID: declaredWindowID, preparedWindow: prepared,
+            windowFrame: windowFrame,
             validateWindowScope: validateWindowScope,
             validateDelivery: { window, validateOriginalWindow in
                 // Validate the exact window and operation while the sharing
@@ -186,7 +190,7 @@ import ApplicationServices
         }
         let frame = captured.window.frame
         var result: [String: Any] = [
-            "kind": "capture", "binding": binding, "observed": interval.observation(),
+            "kind": "capture", "binding": binding, "observed": (prepared?.liveInterval ?? interval).observation(),
             "image": image,
             "coordinates": [
                 "space": "window-pixels", "origin": "top-left", "nativeSpace": "screen-points",

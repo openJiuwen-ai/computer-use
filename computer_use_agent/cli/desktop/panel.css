@@ -736,9 +736,15 @@ button.windowClose {
   padding: 0 8px;
   white-space: nowrap;
 }
-.commands button:hover {
+.commands button:not(:disabled):hover {
   background: #006bc9;
   color: #fff;
+}
+.commands button:disabled {
+  opacity: 0.7;
+}
+.commands button:disabled .shortcut {
+  opacity: 1;
 }
 .commands hr {
   margin: 4px;
@@ -804,11 +810,9 @@ button.mic:not(.live):hover,
   font-size: 14px;
   color: var(--ink);
   caret-color: var(--accent-ink);
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
   scrollbar-width: thin;
-}
-.release textarea::placeholder {
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 textarea::placeholder {
   color: #536176;
@@ -831,8 +835,8 @@ textarea::placeholder {
 }
 .round[data-act="mic"] {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
 }
 /* Keep the click target at least as large as the original 35px button. */
 .round[data-act="mic"]::after {
@@ -842,11 +846,21 @@ textarea::placeholder {
   border-radius: 50%;
 }
 .round.listening {
+  width: auto;
+  min-width: 34px;
+  padding: 0 8px;
+  gap: 4px;
+  border-radius: 17px;
+  color: var(--accent-ink);
   background: #0088ff19;
   box-shadow: inset 0 0 0 1px #0088ff18;
 }
+.round.listening .i {
+  stroke: var(--accent);
+}
 .round.listening:hover {
   background: #0088ff2b;
+  color: var(--accent-ink);
 }
 .listening.speaking .wave b {
   animation-duration: 0.42s;
@@ -855,6 +869,14 @@ textarea::placeholder {
   background: #fff0f0d9;
   box-shadow: inset 0 0 0 1px #a8121814;
   color: var(--red);
+}
+.round.stop.labeled {
+  width: auto;
+  padding: 0 10px;
+  border-radius: 17px;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 650;
 }
 .developer button.stop:hover,
 .round.stop:hover {
@@ -939,7 +961,6 @@ textarea::placeholder {
 }
 .release .pop.commands {
   width: 215px;
-  top: 35px;
 }
 .release .pop.commands .shortcut {
   max-width: 104px;
@@ -947,8 +968,14 @@ textarea::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.release .pop {
-  top: 36px;
+.commands .issue .icon {
+  flex: none;
+  width: 27px;
+  justify-content: center;
+}
+.release .clarification {
+  color: var(--ink);
+  padding: 6px 4px 0 8px;
 }
 .release .pop.left {
   left: auto;
@@ -1080,6 +1107,71 @@ textarea,
 textarea {
   user-select: text;
 }
+/* Windows command bar uses a dark capsule with a visible mic and labeled stop. */
+.windows .release.panel,
+.windows .release .pop,
+.windows .toast {
+  --glass: rgb(39 39 39 / 94%);
+  --field: rgb(255 255 255 / 8%);
+  --menu: rgb(45 45 45 / 97%);
+  --edge: rgb(255 255 255 / 12%);
+  --ink: #f3f3f3;
+  --muted: #c6c6c6;
+  --quiet: #b5b5b5;
+  --line: rgb(255 255 255 / 12%);
+  --hover: rgb(255 255 255 / 8%);
+  --accent-ink: #8ec8ff;
+  --amber: #ffc47a;
+  color-scheme: dark;
+  font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+}
+.windows .release.panel {
+  border-radius: 28px;
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 10%),
+    0 10px 28px rgb(0 0 0 / 28%);
+}
+.windows .release .head .title,
+.windows .release textarea {
+  color: var(--ink);
+}
+.windows .release textarea::placeholder,
+.windows .release .muted {
+  color: #a3a3a3;
+}
+.windows .release button:hover {
+  color: #fff;
+}
+.windows .release .winClose {
+  color: #d0d0d0;
+}
+.windows .release .field {
+  background: var(--field);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%);
+}
+.windows .release .round.listening {
+  color: #d6ebff;
+  background: rgb(0 136 255 / 22%);
+}
+.windows .release .round.stop {
+  background: rgb(255 255 255 / 92%);
+  color: #1a1a1a;
+  box-shadow: none;
+}
+.windows .release .round.stop:hover {
+  background: #fff;
+  color: #1a1a1a;
+}
+.windows .release .round.stop .i {
+  color: #1a1a1a;
+}
+html.windows[data-material="solid"] .release.panel,
+html.windows[data-material="solid"] .release .pop,
+html.windows[data-material="solid"] .toast {
+  --glass: #202020;
+  --field: #2b2b2b;
+  --menu: #242424;
+}
 #miniClose,
 #miniExpand,
 .mini #task,
@@ -1179,4 +1271,11 @@ textarea {
 }
 .timingLegend > span:last-child::before {
   background: #078577;
+}
+.timingRow.speechPoint,
+.timingRow.speechPoint svg {
+  color: var(--accent-ink);
+}
+.log .last {
+  overflow-wrap: anywhere;
 }

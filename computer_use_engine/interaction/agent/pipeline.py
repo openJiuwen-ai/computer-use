@@ -95,6 +95,7 @@ if TYPE_CHECKING:
 
     from computer_use.interaction.agent.requests import InterfaceRequest
     from computer_use.interaction.controller import SessionController
+    from computer_use.interaction.query.pipeline import QueryPipeline
     from computer_use.interaction.records import ElementSnapshot, UIHandle
     from computer_use.pipeline.core import Control, Step
     from computer_use.protocol.records import Record
@@ -122,7 +123,7 @@ class AgentInterfacePipeline:
         self,
         controller: SessionController,
         write: Step[ExecuteAction, ActionResult],
-        lookup: Step[FindElement, ElementSnapshot],
+        lookup: QueryPipeline,
     ) -> None:
         self.controller = controller
         self.write = write
@@ -210,7 +211,7 @@ class AgentInterfacePipeline:
             return exact
 
         try:
-            applications = await directory.applications()
+            applications = await directory.applications(running_only=True)
             if applications["session"] != exact["session"]:
                 return exact
             # macOS collects running instances before applying the budget to the installed scan.
@@ -706,6 +707,7 @@ class AgentInterfacePipeline:
 
             cached = await resolve_observed(
                 self.controller, instance, owners, path, lookup_remaining, current_lookup_continuation(instance),
+                expand=self.lookup.expand_viewport if foreground_enabled(self.controller) else None,
             )
             if cached is not None:
                 self.validate_snapshot(ui, cached)

@@ -91,8 +91,16 @@ import ApplicationServices
         try validateCaptureGeometry(mapping)
     }
 
-    func validateCaptureGeometry(_ mapping: WindowGeometry.WindowMapping) throws {
-        guard try captureBasis(mapping).frame == mapping.frame else {
+    func validateCaptureGeometry(
+        _ mapping: WindowGeometry.WindowMapping, current: [String: Any]? = nil
+    ) throws {
+        // The owner check just sampled this onscreen window. Offscreen
+        // declarations can perform further AX calls and require a new row.
+        let exact = (current?[kCGWindowNumber as String] as? NSNumber)?.uint32Value == mapping.id
+            && (current?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+        let basis = try currentMapping(
+            mapping, requireVisible: requiresVisibleWindowForCapture, current: exact ? current : nil)
+        guard basis.frame == mapping.frame else {
             throw WindowCapturePending(description: "the original window changed geometry during screenshot capture")
         }
     }
@@ -134,11 +142,11 @@ import ApplicationServices
     }
 
     private func currentMapping(
-        _ mapping: WindowGeometry.WindowMapping, requireVisible: Bool = false
+        _ mapping: WindowGeometry.WindowMapping, requireVisible: Bool = false, current: [String: Any]? = nil
     ) throws -> WindowGeometry.WindowMapping {
         let metric = RequestDiagnostics.metrics?.start(.windowValidation)
         defer { metric?.end() }
-        guard let window = windowInfo(mapping.id),
+        guard let window = current ?? windowInfo(mapping.id),
             let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid == mapping.pid
         else { throw ObservationChanged("window disappeared or owner changed") }
         if requireVisible {

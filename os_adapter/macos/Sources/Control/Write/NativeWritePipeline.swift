@@ -40,14 +40,14 @@ import ApplicationServices
                                 resolvePresentation: access.scopes.fixedInputWindow, onEffect: access.recordEffect)
                         }
                         catch { receipt.recordFailure(error) }
-                        AgentPointer.current?.recordOutcome(success: receipt.succeeded)
+                        NativePointerActivity.current?.recordOutcome(success: receipt.succeeded)
                         receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
                         return receipt.wire
                     }
                     if kind == "app_drag" {
                         do { try await NativeAppDragUnit.run(op, target: decoded.target, receipt: receipt, access: access) }
                         catch { receipt.recordFailure(error) }
-                        AgentPointer.current?.recordOutcome(success: receipt.succeeded)
+                        NativePointerActivity.current?.recordOutcome(success: receipt.succeeded)
                         receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
                         return receipt.wire
                     }
@@ -115,7 +115,7 @@ import ApplicationServices
                         await owner.finishCommandWindowOrder(keepForKey: kind == "prepare_receiver" && receipt.succeeded,
                                                             deadline: op.deadline, receipt: receipt)
                     }
-                    AgentPointer.current?.recordOutcome(success: receipt.succeeded)
+                    NativePointerActivity.current?.recordOutcome(success: receipt.succeeded)
                     NativeForegroundResponsibility.current?.report(to: activity)
                     receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
                     return receipt.wire

@@ -5,6 +5,26 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class WindowServerDescriptionTests: XCTestCase {
+    func testReadingOneWindowSamplesOnlyItsCurrentDescriptionAndPreservesConflicts() {
+        let number = kCGWindowNumber as String, owner = kCGWindowOwnerPID as String
+        var calls = [CGWindowListOption]()
+        func sample(_ rows: [[String: Any]]?) -> Int? {
+            let result = WindowServerInfo.window(51, describe: { requested in
+                XCTAssertEqual(requested, 51)
+                return rows
+            }) { options, _ in
+                calls.append(options)
+                return [[number: 51, owner: 97]]
+            }
+            return result?[owner] as? Int
+        }
+        XCTAssertEqual(sample([[number: 99], [number: 51, owner: 22]]), 22)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(sample([[number: 99]]), 97)
+        XCTAssertEqual(sample(nil), 97)
+        XCTAssertEqual(calls, [.optionIncludingWindow, .optionIncludingWindow])
+    }
+
     func testKnownWindowCanBeDescribedWithoutEnumeratingTheDesktop() {
         let id: CGWindowID = 51
         let number = kCGWindowNumber as String, owner = kCGWindowOwnerPID as String

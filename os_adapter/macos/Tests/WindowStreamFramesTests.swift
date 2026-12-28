@@ -145,6 +145,23 @@ import XCTest
         ]))
     }
 
+    func testWindowFrameIdleConfirmationPreservesOriginalPixelSource() async throws {
+        let frames = WindowStreamFrames(), exact = try geometry(), pixels = try makePixels()
+        frames.record(status: .complete, displayedAt: 100, geometry: .observed(exact), pixels: pixels)
+        let first = try await frames.windowPixels(after: 100, mapping: mapping, check: {}).pixelSource(mapping)
+        frames.record(status: .idle, displayedAt: 150, geometry: .observed(exact))
+        let next = try await frames.windowPixels(after: 150, mapping: mapping, check: {}).pixelSource(mapping)
+        XCTAssertEqual(first["kind"] as? String, "stream")
+        XCTAssertNotNil(first["frameId"] as? String)
+        XCTAssertEqual(first["frameId"] as? String, next["frameId"] as? String)
+        XCTAssertEqual(first["capturedNs"] as? String, next["capturedNs"] as? String)
+        XCTAssertEqual(next["capturedMonotonicNs"] as? String, String(FrameStreamProducer.nanoseconds(100)))
+        XCTAssertEqual(next["confirmedMonotonicNs"] as? String, String(FrameStreamProducer.nanoseconds(150)))
+        frames.record(status: .complete, displayedAt: 200, geometry: .observed(exact), pixels: pixels)
+        let newer = try await frames.windowPixels(after: 200, mapping: mapping, check: {}).pixelSource(mapping)
+        XCTAssertNotEqual(first["frameId"] as? String, newer["frameId"] as? String)
+    }
+
     func testFreshFrameOrGeometryCertifiedIdleUsesTheExactPixelBuffer() async throws {
         let frames = WindowStreamFrames(), exact = try geometry(), pixels = try makePixels()
         frames.record(status: .started, displayedAt: 10, geometry: .observed(exact), pixels: pixels)

@@ -30,7 +30,12 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
     """Drive the installed window through the normal Agent, tool, cancellation and session paths."""
     fixture = runpy.run_path(str(Path(__file__).parents[1] / "unit_tests/agent/conftest.py"))
     server = fixture["ModelServer"](
-        [fixture["tool_call"]("print(42)"), fixture["answer"]("四十二"), fixture["answer"]("延迟回执")]
+        [
+            fixture["tool_call"]("print(42)"),
+            fixture["answer"]("四十二" if dev else "DONE"),
+            fixture["answer"]("要打开哪个文件？" if dev else "ASK 要打开哪个文件？"),
+            fixture["answer"]("延迟回执"),
+        ]
     )
     report = tmp_path / "window.json"
     command, build = live.desktop_command, live.build
@@ -61,7 +66,7 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
         result = json.loads(report.read_text(encoding="utf-8"))
         assert "error" not in result, result.get("error")
         assert result.get("stop") and result.get("newSession"), result
-        assert len(server.requests) == 3
+        assert len(server.requests) == 4
         if result["transparent"]:
             for suffix in (".png", "-folded.png"):
                 with Image.open(str(report) + suffix) as snapshot:

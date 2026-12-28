@@ -244,6 +244,41 @@ def test_incomplete_or_ambiguous_observation_uses_original_live_lookup(options):
     assert len(fixture.calls) == 1
 
 
+@pytest.mark.parametrize("mode, fresh, partial, expected", [
+    ("foreground", False, True, True), ("foreground", True, True, False),
+    ("foreground", False, False, False), ("default", False, True, False),
+])
+def test_only_incomplete_observed_foreground_names_request_an_expanded_viewport(mode, fresh, partial, expected):
+    fixture = LookupFixture()
+    fixture.controller.input_mode = mode
+    _, number = fixture.observe(partial=partial, duplicate=not partial)
+    binding = fixture.find(number)["binding"]
+    expand = fixture.controller.interfaces.lookup.expand_viewport = AsyncMock(return_value=binding)
+    assert fixture.find("Save", fresh=fresh)["binding"] == binding
+    assert bool(expand.await_count) == expected
+    assert bool(fixture.calls) != expected
+
+
+@pytest.mark.parametrize("result", ["different_binding", "ambiguous_target", "element_not_found", "unavailable"])
+def test_expanded_name_cannot_replace_a_numbered_binding_or_prove_absence(result):
+    fixture = LookupFixture()
+    fixture.controller.input_mode = "foreground"
+    _, number = fixture.observe(partial=True)
+    old = fixture.find(number)
+    changed = replace(old["binding"], node="new-node")
+    expand = fixture.controller.interfaces.lookup.expand_viewport = AsyncMock(return_value=None)
+    if result == "different_binding":
+        expand.return_value = changed
+    elif result != "unavailable":
+        expand.side_effect = local_failure("name no longer unique", result)
+    fixture.live["a"] = dict(old, binding=changed)
+
+    assert fixture.find("Save")["binding"] == changed
+    expand.assert_awaited_once()
+    assert len(fixture.calls) == 1
+    assert fixture.find(number)["binding"] == old["binding"]
+
+
 @pytest.mark.parametrize("options", [{"optional_error": True}, {"actions_unread": True}])
 def test_unrelated_optional_field_failure_does_not_prevent_name_reuse(options):
     fixture = LookupFixture()

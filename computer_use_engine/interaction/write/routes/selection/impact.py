@@ -6,7 +6,7 @@
 from collections.abc import Sequence
 
 from computer_use.interaction.write.routes.selection.model import SelectionRequest
-from computer_use.native.contracts import Binding, Knowledge, UnitCommand
+from computer_use.native.contracts import ApplicationBinding, Binding, Knowledge, UnitCommand
 
 
 def requires_global_input(command: UnitCommand) -> bool:
@@ -34,6 +34,9 @@ def background_routes_only(request: SelectionRequest) -> bool:
 
 def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool:
     policy = request.policy
+    launch = request.facts.platform == "macos" and request.intent.kind == "launch" and request.intent.activate_on_launch
+    if launch and isinstance(command.target, ApplicationBinding) and command.primitive.unit == "launch_application":
+        return requires_global_input(command) and (policy is None or not policy.allow_global_input)
     directed = background_routes_only(request)
     # macOS qualifies legacy raw events at dispatch. A Windows object
     # operation needs the delivery scope declared before entering the unit.

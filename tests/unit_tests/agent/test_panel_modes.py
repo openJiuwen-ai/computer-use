@@ -101,7 +101,7 @@ def test_ordinary_voice_followup_reaches_same_conversation_once_without_control_
 
         async def stream(self, message):
             requests.append(message)
-            yield SimpleNamespace(type="answer", payload={"content": "任务结果"})
+            yield SimpleNamespace(type="answer", payload={"content": "DONE"})
 
     @asynccontextmanager
     async def create(model, **kwargs):
@@ -124,7 +124,7 @@ def test_ordinary_voice_followup_reaches_same_conversation_once_without_control_
 
     async def wait_for_answer(count):
         async with asyncio.timeout(2):
-            while len([e for e in events if e.get("busy") is False and e.get("text") == "任务结果"]) < count:
+            while sum(e.get("busy") is False and e.get("text") == "" for e in events) < count:
                 await asyncio.sleep(0)
 
     async def commands():
@@ -134,7 +134,17 @@ def test_ordinary_voice_followup_reaches_same_conversation_once_without_control_
         yield frame(type="text", text="打开表单", generation=token)
         await wait_for_answer(1)
         task = events[-1]["id"]
-        followup = frame(type="speech", text="先别提交", id=task, utterance="phrase", generation=token)
+        followup = frame(
+            type="speech",
+            text="先别提交",
+            id=task,
+            utterance="phrase",
+            generation=token,
+            capture="a",
+            seq=1,
+            version=1,
+            event="final",
+        )
         yield followup
         yield followup
         yield frame(action="end_listening", id=task, generation=token)
@@ -164,7 +174,7 @@ def test_new_session_replaces_ordinary_agent_and_conversation_only_after_ack(mon
 
         async def stream(self, message):
             requests.append((self, message))
-            yield SimpleNamespace(type="answer", payload={"content": "完成"})
+            yield SimpleNamespace(type="answer", payload={"content": "DONE"})
 
     @asynccontextmanager
     async def create(*args, **kwargs):
@@ -179,7 +189,7 @@ def test_new_session_replaces_ordinary_agent_and_conversation_only_after_ack(mon
 
     async def wait_for_answer(count):
         async with asyncio.timeout(2):
-            while sum(e.get("text") == "完成" for e in events) < count:
+            while sum(e.get("busy") is False and e.get("text") == "" for e in events) < count:
                 await asyncio.sleep(0)
 
     async def commands():

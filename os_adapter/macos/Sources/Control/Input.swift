@@ -425,6 +425,9 @@ import Carbon
         }
         let layout = delivery.processRecipient?.layoutText
         let source = try source(), ascii = layout == nil ? asciiKeys() : [:]
+        // Spotlight queries are recorded as preparation but use the same
+        // explicitly authorized HID stream as direct desktop text.
+        let fastText = delivery.isGlobal && NativeInputAuthorization.globalInputRequested && applicationPID == nil
         var postedPrefix = ""
         var releasedContent = false
         let nextPath: (@MainActor () async throws -> NativeSavePanelPathContinuation.Proof?)?
@@ -451,12 +454,14 @@ import Carbon
                     var ignored: CFTypeRef?
                     _ = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &ignored)
                 } else {
-                    try await Task.sleep(for: .milliseconds(10))
+                    // Preserve one checked down/up pair per scalar. A global HID
+                    // stream has no directed receiver hand-off between letters.
+                    try await waitForScalarRelease(fastText: fastText)
                 }
                 try release()
                 releasedContent = true
             }
-            try await sendTextPairs(text, sendComposed: { value, notBefore in
+            try await sendTextPairs(text, separation: fastText ? 0 : 0.010, sendComposed: { value, notBefore in
                 guard preserveCharacters, layout == nil, let first = value.unicodeScalars.first,
                     let pair = try atomicTextEvents(value, source: source, key: ascii[String(first)])
                 else { return false }
@@ -481,18 +486,19 @@ import Carbon
     /// Keep a composed character in one pair when the literal route supports it.
     /// Only decline before posting. A failed down or release must propagate.
     static func sendTextPairs(
-        _ text: String, sendComposed: (String, TimeInterval?) async throws -> Bool = { _, _ in false },
+        _ text: String, separation: TimeInterval = 0.010,
+        sendComposed: (String, TimeInterval?) async throws -> Bool = { _, _ in false },
         sendPair: (Unicode.Scalar, TimeInterval?) async throws -> Void
     ) async throws {
         var notBefore: TimeInterval?
         for character in text {
             if acceptsCharacterPair(character), try await sendComposed(String(character), notBefore) {
-                notBefore = ProcessInfo.processInfo.systemUptime + 0.010
+                notBefore = ProcessInfo.processInfo.systemUptime + separation
                 continue
             }
             for scalar in character.unicodeScalars {
                 try await sendPair(scalar, notBefore)
-                notBefore = ProcessInfo.processInfo.systemUptime + 0.010
+                notBefore = ProcessInfo.processInfo.systemUptime + separation
             }
         }
     }
@@ -665,6 +671,25 @@ import Carbon
         return (down, up)
     }
 
+    static func promptGlobalDelivery(_ delivery: NativeKeyboardDelivery, text: Bool, preparing: Bool) -> Bool {
+        // A paste handoff must keep the shared clipboard alive through its
+        // original drain. Direct chords and text own no such resource.
+        (text || !preparing) && delivery.isGlobal && NativeInputAuthorization.globalInputRequested
+    }
+
+    static func waitForScalarRelease(
+        fastText: Bool, sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws {
+        if fastText {
+            // HID preserves the down/up ordering. Let cancellation run, then
+            // validate the live receiver again before every subsequent down.
+            await Task.yield()
+            try Task.checkCancellation()
+        } else {
+            try await sleep(.milliseconds(10))
+        }
+    }
+
     private static func withPreparedRoute(
         source: CGEventSource, delivery: NativeKeyboardDelivery, validate: @escaping @MainActor () async throws -> Void,
         onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
@@ -686,13 +711,17 @@ import Carbon
             throw DriverError("keyboard recipient is no longer identifiable", code: .staleTarget)
         }
         var activeDelivery = delivery
+        let direct = promptGlobalDelivery(delivery, text: typingText, preparing: beforeFirstKeyDown != nil)
         let prompt = delivery.promptDrain(
             typingText: typingText, borrowingWindow: NativeForegroundRestorationScope.current?.borrowingLocalWindow == true)
         let pair = PairedInput<CGEvent>(
             source: source,
             post: { activeDelivery.post($0, checking: {}) },
             canRelease: { activeDelivery.canRelease(expectedProcess: process) },
-            skipped: onCleanupUnknown, settle: { await NativeDirectedInputDelay.settleDelivery(prompt: prompt) })
+            skipped: onCleanupUnknown, settle: {
+                await NativeDirectedInputDelay.settleDelivery(
+                    prompt: prompt || direct, minimumMs: direct ? 8 : 30)
+            })
         func checkOriginalEndpoint() throws {
             guard recipient.map({ NativeProcessIdentity.read($0.pid) == process }) ?? true else {
                 throw DriverError("keyboard receiving process changed", code: .staleTarget)

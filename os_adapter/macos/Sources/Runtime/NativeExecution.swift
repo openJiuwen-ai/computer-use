@@ -12,7 +12,7 @@ import ApplicationServices
     let preview = WindowPreviewStream()
     let drags = NativeDragSession()
     var current: NativeOperation?
-    var pointerActivity: AgentPointer.Activity?
+    var pointerActivity: NativePointerActivity.Operation?
     var retained = [String: NativeOperation]()
     var order = [String]()
     var contracts = [String: [NativePrimitiveContract]]()
@@ -145,16 +145,17 @@ import ApplicationServices
                 return true
             }
         }
-        let activity = mode == "write" && !op.request.isApplicationLifecycle ? state.pointer.begin() : nil
+        let activity = mode == "write" && !op.request.isApplicationLifecycle
+            ? state.pointer.begin(op.request.kind, parameters: op.request.parameters, global: op.request.globalInput) : nil
         pointerActivity = activity
         let use = op.activityUse
         op.onClose = { [weak self] success in
-            activity?.finish(success: success)
             if let use { SyntheticFocusCoordinator.shared.finish(use) }
             // A normal per-method finish (including a screenshot read) does
             // not end the gesture. Capture revocation does not revoke direct
             // global input; operation expiry/cancellation still releases it.
             self?.drags.operationClosed(success: success, reason: op.stopReason)
+            activity?.finish(success: success)
         }
         current = op
         retained[op.token] = op
@@ -176,7 +177,7 @@ import ApplicationServices
             try await NativeInputAuthorization.$globalInputRequested.withValue(
                 token != nil && token == current?.token && current?.request.globalInput == true
             ) {
-              try await AgentPointer.$current.withValue(activity) {
+              try await NativePointerActivity.$current.withValue(activity) {
                 do {
                     return try await DriverPipeline.perform(
                         method, raw, timeoutMs: timeoutMs, operation: self.operation, resource: self.resourceAccess,

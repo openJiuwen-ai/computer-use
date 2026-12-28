@@ -46,7 +46,7 @@ def build_mac_os(root=None, *, configuration="release", parent_process=False):
     from .pointer import generate_pointer_assets
 
     root = Path(root) if root else repository_root()
-    generate_pointer_assets(root=root)
+    generate_pointer_assets(root=root, target="macos")
     native = root / "os_adapter/macos"
     run("swift", ["build", "-c", configuration], native)
     binary = Path(run("swift", ["build", "-c", configuration, "--show-bin-path"], native, True)) / "computer-use-driver"
@@ -58,6 +58,7 @@ def build_mac_os(root=None, *, configuration="release", parent_process=False):
             staged = Path(temporary) / executable.name
             shutil.copy2(binary, staged)
             staged.replace(executable)
+        shutil.copytree(native / "Resources/agent-pointer", executable.parent / "agent-pointer", dirs_exist_ok=True)
     else:
         executable = _bundle_macos_driver(root, binary)
     report(executable)
@@ -106,6 +107,7 @@ def _write_macos_bundle(bundle, native, binary):
     resources = bundle / "Contents/Resources"
     resources.mkdir(parents=True, exist_ok=True)
     shutil.copy2(native / "Resources/AppIcon.icns", resources)
+    shutil.copytree(native / "Resources/agent-pointer", resources / "agent-pointer")
     (bundle / "Contents/Info.plist").write_text(
         """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -329,7 +331,7 @@ def build_native(root=None, *, protocol_version=NATIVE_PROTOCOL_VERSION):
             return executable
     if sys.platform == "darwin":
         if macos_parent_driver_enabled(root):
-            return build_mac_os(root, configuration="debug", parent_process=True)
+            return build_mac_os(root, configuration="release", parent_process=True)
         return build_mac_os(root)
     if sys.platform == "linux":
         if (root / LINUX_RUNTIME / "__main__.py").is_file():
@@ -354,7 +356,7 @@ def build_windows(root=None):
     sources = sorted((native / "Sources").rglob("*.cs"))
     if not sources:
         raise RuntimeError("Windows backend sources are missing. Build and reinstall the wheel from a source checkout.")
-    generate_pointer_assets(root=native.parents[1])
+    generate_pointer_assets(root=native.parents[1], target="windows")
     output = native / ".build/computer-use-driver.exe"
     output.parent.mkdir(parents=True, exist_ok=True)
     # Import the installed Windows UIA COM type library at build time. Live

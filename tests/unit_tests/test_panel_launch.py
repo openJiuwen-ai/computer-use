@@ -45,7 +45,7 @@ initial = json.loads(input())
 if initial['type'] == 'status':
     print(json.dumps({'type':'text','text':'hello'}), flush=True)
     assert json.loads(input())['busy']
-    assert json.loads(input())['text'] == 'received'
+    assert json.loads(input())['text'] == sys.argv[2]
 else:
     assert initial['type'] == 'config'
 sys.exit(int(sys.argv[1]))
@@ -53,7 +53,7 @@ sys.exit(int(sys.argv[1]))
 
     def command(**kw):
         assert kw == {"dev": dev, "realtime": realtime}
-        return [sys.executable, str(script), str(int(launch_failed))]
+        return [sys.executable, str(script), str(int(launch_failed)), "received" if dev else ""]
 
     monkeypatch.setattr(live, "desktop_command", command)
     original = Mock()
@@ -61,7 +61,7 @@ sys.exit(int(sys.argv[1]))
 
     async def stream(inputs):
         assert inputs["query"] == "hello"
-        yield SimpleNamespace(type="answer", payload={"output": "received"})
+        yield SimpleNamespace(type="answer", payload={"output": "received" if dev else "DONE"})
 
     agent.stream = stream
 

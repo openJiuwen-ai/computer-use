@@ -45,15 +45,21 @@ function tick() {
   const steps = activeTask.timings;
   if (axis && activeTask.running && steps.some((step) => step.end === undefined && !step.interrupted)) {
     // Only extrapolate open bars. Completed spans and their offsets use the host clock exclusively.
-    const ms = Number(axis.dataset.axis) + (performance.now() - activeTask.lastTimingAt);
+    const origin = Number(axis.dataset.origin);
+    const ms = Math.max(
+      Number(axis.dataset.axis),
+      activeTask.lastTimingMs + performance.now() - activeTask.lastTimingAt,
+    );
     axis.textContent = durationLabel(ms);
     const shares = timingShares(steps, ms);
     rootPanel.querySelector("[data-model-share]")!.textContent = shares.model;
     rootPanel.querySelector("[data-tool-share]")!.textContent = shares.tool;
     rootPanel.querySelector("[data-model-time]")!.textContent = shares.modelTime;
     rootPanel.querySelector("[data-tool-time]")!.textContent = shares.toolTime;
-    rootPanel.querySelectorAll(".timings svg").forEach((bar, i) => {
-      bar.setAttribute("viewBox", `0 0 ${ms} 10`);
+    rootPanel.querySelectorAll(".timings svg").forEach((bar) => {
+      bar.setAttribute("viewBox", `${origin} 0 ${ms - origin} 10`);
+      if (!bar.hasAttribute("data-step")) return;
+      const i = Number(bar.getAttribute("data-step"));
       if (steps[i].end === undefined && !steps[i].interrupted) {
         bar.firstElementChild!.setAttribute("width", String(ms - steps[i].start));
       }
@@ -61,7 +67,7 @@ function tick() {
   }
 }
 function fitWindow() {
-  const width = dev ? 424 : ui.folded ? 246 : 300;
+  const width = dev ? 424 : ui.folded ? 246 : bridge.windows ? 380 : 300;
   rootPanel.style.width = width + "px";
   if (!element("editor").hidden) {
     editor.style.height = "21px";
@@ -70,7 +76,7 @@ function fitWindow() {
   let height = Math.round(rootPanel.getBoundingClientRect().height);
   const pop = document.querySelector<HTMLElement>(".pop");
   if (pop) {
-    if (running()) pop.style.top = height + "px";
+    if (!dev || running()) pop.style.top = height + "px";
     height = Math.max(height, pop.offsetTop + pop.offsetHeight + 9);
   }
   const size = width + "x" + height;
@@ -82,7 +88,7 @@ function render() {
   headerBar.hidden = ui.folded;
   update(headerBar, heading);
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), ui.folded ? "" : issueView());
+  update(element("issue"), dev && !ui.folded ? issueView() : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
   update(element("miniClose"), mini ? closeButton : "");
@@ -91,7 +97,7 @@ function render() {
     element("task"),
     dev ? (ui.folded ? `<div class="row strip">${developerStrip()}</div>` : developerTask()) : releaseTask(),
   );
-  const hideInput = mini && !running() && (!!visibleTask() || !!permissionSummary().missing.length);
+  const hideInput = mini && visibleTask()?.outcome === "needs_input";
   element("editor").hidden = dev ? ui.folded : hideInput;
   element("editor").className = dev ? "compose" : "field";
   editor.placeholder = inputHint();
@@ -110,8 +116,9 @@ function checkPermissions(guide = false) {
 }
 function selectModel(model?: ModelChoice) {
   if (settings.switching) return;
-  if (running() || voiceState.active) {
-    tell(bridge.voice ? "请先结束任务并关麦" : "请先结束任务");
+  const restriction = sessionRestriction();
+  if (restriction) {
+    if (dev) tell(restriction);
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -163,7 +170,7 @@ function act(action: string) {
       break;
     case "copyLog":
       if (ui.tab === 0) copyText(roundText(visibleTask()?.selected));
-      else if (ui.tab === 4) copyText(visibleTask()?.timings.map((step) => timingDetails(step).title).join("\n") || "");
+      else if (ui.tab === 4) copyText(timingText(visibleTask()));
       else copyText(element("details").innerText);
       break;
     case "dismiss":
@@ -220,16 +227,18 @@ function acknowledge(message: PanelEvent) {
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
     settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
-    tell("已开启新会话");
+    if (dev) tell("已开启新会话");
   }
 }
 let countdown = 0;
 function voiceUpdate(event: PanelEvent) {
-  if (!bridge.voice) return;
+  if (!voiceEnabled()) return;
   voiceState.active = event.active === true;
+  voiceState.preparing = event.preparing === true;
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
+  voiceState.preparationText = asText(event.preparationText);
   window.clearInterval(countdown);
   if (dev && voiceState.remaining > 1) {
     // Countdown is presentation only. The host alone closes the microphone.
@@ -239,7 +248,6 @@ function voiceUpdate(event: PanelEvent) {
       render();
     }, 1000);
   }
-  // Release never stores dictation in the editor, its draft cache or the render tree.
   if (dev) {
     const text = asText(event.text);
     voiceState.transcript = voiceState.active ? text : "";
@@ -251,6 +259,10 @@ function receive(message: PanelEvent) {
   switch (message.type) {
     case "fold":
       return act("fold");
+    case "voice_model":
+      voiceState.downloading = message.downloading === true;
+      if (message.error) settings.notice = asText(message.error);
+      break;
     case "voice":
       voiceUpdate(message);
       break;
@@ -314,6 +326,8 @@ editor.addEventListener("input", () => {
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;
+// A clarification can grow downward without moving the editor or its microphone.
+if (!dev) element("editor").after(element("task"));
 if (bridge.windows) {
   document.documentElement.classList.add("windows");
   element("content").append(element("miniClose"));

@@ -83,13 +83,12 @@ def fingerprint(root, target):
             "computer_use_engine/interaction/read/presentation/formatting.py",
         )
         inputs.extend(root / name for name in shared_inputs)
-        inputs.extend(
-            p
-            for p in (root / "os_adapter/assets/agent-pointer").rglob("*")
-            if p.is_file() and p.suffix in (".svg", ".json")
-        )
+        artwork = native / "Resources/agent-pointer" if system == "macos" else root / "os_adapter/assets/agent-pointer"
+        inputs.extend(p for p in artwork.rglob("*") if p.is_file() and p.suffix in (".svg", ".json", ".png"))
     hashes = {
-        path.relative_to(root).as_posix(): digest(path.read_bytes().replace(b"\r\n", b"\n"))
+        path.relative_to(root).as_posix(): digest(
+            path.read_bytes() if path.suffix == ".png" else path.read_bytes().replace(b"\r\n", b"\n")
+        )
         for path in inputs
         if path.name not in ("AgentPointerAssets.swift", "AgentPointerAssets.cs")
     }

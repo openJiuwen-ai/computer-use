@@ -10,6 +10,33 @@ import AppKit
     private let frames: FrameStreamHost
     private let preview: PreviewCaptureService
     private let paste: PasteCaptureService
+    /// An exact, single-use preflight for this peer's open joint read.
+    /// A different window, process, geometry or expired preparation must
+    /// check permission and wait for its own frame.
+    struct LivePreparation {
+        let key: String
+        let owner: NativeProcessIdentity
+        let id: CGWindowID
+        let frame: CGRect
+        var requestedAt = mach_absolute_time()
+        let opened = ProcessInfo.processInfo.systemUptime
+
+        static func frameStart(live: UInt64?, pixels: UInt64, repaint: UInt64?) -> UInt64 {
+            // Never use a frame before this observation. Require up to two
+            // 60 Hz refresh intervals after input, without waiting past the ordinary
+            // pixel request when the AX reply arrived earlier.
+            max(live ?? pixels, min(pixels, repaint ?? 0))
+        }
+
+        func matches(
+            _ mapping: WindowGeometry.WindowMapping, key: String?, current: NativeProcessIdentity?,
+            now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        ) -> Bool {
+            self.key == key && owner == current && mapping.pid == owner.pid && mapping.id == id
+                && mapping.frame == frame && now >= opened && now - opened <= 0.100
+        }
+    }
+    private var livePreparation: LivePreparation?
     private var catalogue: (key: String, owner: NativeProcessIdentity, windows: [SCWindow])?
     private var shutdown: Task<Bool, Never>?
 
@@ -47,7 +74,16 @@ import AppKit
         if method.hasPrefix("preview.") { return try await preview.call(method, params) }
         if method.hasPrefix("paste.") { return try await paste.call(method, params) }
         try sharing.checkAvailable()
-        guard CGPreflightScreenCaptureAccess() else {
+        let requested = mach_absolute_time()
+        let preparation = livePreparation
+        livePreparation = nil
+        let liveStart: UInt64?
+        if method == "window.pixels", params["windowFrame"] != nil, let preparation,
+            let mapping = try? MediaWindowMapping.decode(params), sharing.hasLiveStream(mapping.id),
+            preparation.matches(mapping, key: params["catalogue"] as? String, current: NativeProcessIdentity.read(mapping.pid)) {
+            liveStart = preparation.requestedAt
+        } else { liveStart = nil }
+        guard liveStart != nil || CGPreflightScreenCaptureAccess() else {
             throw DriverError("screen recording permission denied", code: .desktopUnavailable, captureAccessUnavailable: true)
         }
         switch method {
@@ -55,22 +91,46 @@ import AppKit
             guard let pid = params["pid"] as? pid_t, let owner = NativeProcessIdentity.read(pid) else {
                 throw ObservationChanged("capture window owner exited")
             }
+            let key = UUID().uuidString
+            if let id = params["streaming"] as? CGWindowID, sharing.hasLiveStream(id),
+                let window = MediaWindow.current(id, owner: pid) {
+                catalogue = nil
+                livePreparation = LivePreparation(key: key, owner: owner, id: id, frame: window.frame, requestedAt: requested)
+                return ["catalogue": key, "windows": [window.fields], "streaming": true]
+            }
             let windows = try await MediaWindow.localWindows(pid: pid)
             try RequestDiagnostics.checkCancellation()
             guard shutdown == nil, NativeProcessIdentity.read(pid) == owner else { throw ObservationChanged("capture owner changed") }
-            let key = UUID().uuidString
             catalogue = (key, owner, windows)
             return ["catalogue": key, "windows": windows.map { MediaWindow($0, catalogue: key).fields }]
         case "window.pixels":
             let mapping = try MediaWindowMapping.decode(params)
-            guard let catalogue, catalogue.key == params["catalogue"] as? String, catalogue.owner.pid == mapping.pid,
+            let frameName = params["windowFrame"] as? String
+            let source: SCWindow?
+            if frameName != nil, sharing.startedWindowIDs.contains(mapping.id),
+                let key = params["catalogue"] as? String, key.isEmpty || key == preparation?.key {
+                source = nil
+            } else if let catalogue, catalogue.key == params["catalogue"] as? String, catalogue.owner.pid == mapping.pid,
                   catalogue.owner == NativeProcessIdentity.read(mapping.pid),
                   let window = catalogue.windows.first(where: { $0.windowID == mapping.id }),
-                  window.frame == mapping.frame, mapping.width <= Int(ceil(mapping.frame.width)),
-                  mapping.height <= Int(ceil(mapping.frame.height))
-            else { throw WindowCapturePending(description: "original window capture catalogue expired") }
+                  window.frame == mapping.frame {
+                source = window
+            } else { throw WindowCapturePending(description: "original window capture catalogue expired") }
+            guard CGFloat(mapping.width) <= ceil(mapping.frame.width), CGFloat(mapping.height) <= ceil(mapping.frame.height)
+            else { throw DriverError("invalid window dimensions", code: .invalidRequest) }
             self.catalogue = nil
             return try await sharing.stageRemoteCapture(params["claim"] as? String) {
+                if let frameName, WindowFrameTransfer.valid(frameName), let requestedAt = params["requestedAt"] as? UInt64,
+                    max(mapping.width, mapping.height) <= 2048 {
+                    let start = LivePreparation.frameStart(
+                        live: liveStart, pixels: requestedAt, repaint: params["repaint"] as? UInt64)
+                    let pixels = try await self.sharing.windowPixels(mapping, source: source, after: start)
+                    if try WindowCapture.transfer(pixels.image, mapping: mapping, sharing: self.sharing, name: frameName) {
+                        return ["windowFrame": frameName, "pixelSource": pixels.pixelSource(mapping)]
+                    }
+                    return ["png": try pixels.encodePNG(), "pixelSource": pixels.pixelSource(mapping)]
+                }
+                guard let window = source else { throw DriverError("missing window source", code: .invalidRequest) }
                 let pixels = try await WindowCapture.readPixels(window, mapping: mapping, sharing: self.sharing)
                 guard pixels.image.width == mapping.width, pixels.image.height == mapping.height else {
                     throw DriverError("unexpected window screenshot dimensions")
@@ -88,7 +148,8 @@ import AppKit
             guard NSArray(array: geometry.captureLayout).isEqual(to: displays) else {
                 throw ObservationChanged("desktop layout changed before capture")
             }
-            return try await DesktopCapture.localPixels(geometry).fields
+            let overlay = (params["passiveWindow"] as? String).flatMap(NativeDesktopDecoration.PassiveWindow.init)
+            return try await DesktopCapture.localPixels(geometry, host: overlay).fields
         default:
             throw DriverError("unknown media request", code: .invalidRequest)
         }

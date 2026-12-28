@@ -325,3 +325,17 @@ def test_sdk_window_replay_resolves_before_waiting(port, monkeypatch):
     port.nodes.assert_awaited_once()
     port.wait_for_change.assert_awaited_once()
     repeat._LAST.clear()
+
+
+def test_discard_only_invalidates_the_requested_surface(port):
+    other = replace(ROOT, surface="second")
+    second = capture()
+    second.capture.surface = other.surface
+    port.nodes.side_effect = [capture(), second, capture()]
+    first = collect(port)
+    sibling = collect(port, plan(other))
+
+    assert tree_cache.discard(ROOT.instance, session=ROOT.session, surface=ROOT.surface) == 1
+    assert collect(port, plan(other)).reply is sibling.reply
+    assert collect(port).reply is not first.reply
+    assert port.nodes.await_count == 3

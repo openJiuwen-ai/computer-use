@@ -1,6 +1,6 @@
 # 异步桌面 Agent
 
-`computer_use_agent.async_agent` 是一个独立入口，使用本仓的 `computer_use` SDK 和 DeepSeek Chat Completions。保留现有 `computer-use-agent`、`jiuwen-cua` 的行为和配置。当前面向 macOS，AX 定位使用 SDK 返回的 `macos:screen` 坐标。
+`computer_use_agent.async_agent` 是一个独立入口，使用本仓的 `computer_use` SDK 和 DeepSeek Chat Completions。保留现有 `computer-use-agent`、`openjiuwen-cua` 的行为和配置。当前面向 macOS，AX 定位使用 SDK 返回的 `macos:screen` 坐标。
 
 ## 运行
 

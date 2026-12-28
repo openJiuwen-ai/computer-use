@@ -164,7 +164,7 @@ import ApplicationServices
             case .catalogue(let windows) = try collectWindows(
                 app, nativeWindows: nativeWindows, contentRoot: contentRoot, purpose: purpose,
                 projection: profile == .visual ? .visualCatalogue : .catalogue,
-                reportIssue: reportIssue, modalHints: modalHints, response: response)
+                reportIssue: reportIssue, modalHints: modalHints, foreground: profile == .foreground, response: response)
         else { preconditionFailure("catalogue adapter received a boundary projection") }
         return windows
     }
@@ -226,7 +226,7 @@ import ApplicationServices
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose, projection: Projection, reportIssue: ((WindowIssue) -> Void)? = nil,
         parentQuery: String? = nil, required: [AXUIElement] = [], modalHints: [ModalHint] = [],
-        discoverRequired: Bool = false, expandMissingRequired: Bool = true,
+        discoverRequired: Bool = false, expandMissingRequired: Bool = true, foreground: Bool = false,
         response: NativeResponseEvidence.Request? = nil
     ) throws -> Collection {
         // A fixed input binding never selects by display text. Identity
@@ -315,7 +315,7 @@ import ApplicationServices
         let capture: NativeWindowDeclarationCapture? =
             purpose != .observation ? process.map { NativeWindowDeclarationCapture(root: root, process: $0) } : nil
         defer { capture?.close() }
-        var pairFreshDeclaration = false
+        var pairFreshDeclaration = foreground && purpose == .observation
         var currentFocus: AXUIElement?
         let sources: NativeWindowCandidateQuery.Sources<AXUIElement> = try NativeWindowCandidateQuery.collect(
             purpose: purpose,
@@ -358,6 +358,10 @@ import ApplicationServices
                 // A visual catalogue has no control recipient to resolve. The
                 // helper may walk AXFocusedUIElement and its content ancestry.
                 if projection == .visualCatalogue { return nil }
+                // The foreground collector follows this exact focus to the app
+                // below, including intermediate sheets and popovers. A failed
+                // packet still needs the independent window helper.
+                if foreground && purpose == .observation && currentFocus != nil { return nil }
                 let observer: NativeWindowsReadObserver?
                 if let capture {
                     observer = { pid, root, read in capture.record(pid: pid, root: root, read: read) }
@@ -390,7 +394,7 @@ import ApplicationServices
         let focusDeadline = ProcessInfo.processInfo.systemUptime + 0.1
         // The exact AX application already terminates its own surface path.
         // Its parent can neither identify nor own a window within this app.
-        while let node = focus, !CFEqual(node, root), focusPath.count < 32,
+        while let node = focus, !CFEqual(node, root), focusPath.count < (foreground ? 96 : 32),
             ProcessInfo.processInfo.systemUptime < focusDeadline, !focusPath.contains(where: { CFEqual($0, node) })
         {
             try RequestDiagnostics.checkCancellation()
@@ -1081,7 +1085,10 @@ import ApplicationServices
                 { inputFrontiers.append((element, parent.known && parent.parent == nil)) }
                 continue
             }
-            // Discovery reads still expand every window. Input validation may
+            // Foreground observation collects nested UI (including inline popovers) in
+            // the viewport pass. Keep declared windows, focus ancestors, AXSheets,
+            // direct attachments and native surfaces here without walking the body twice.
+            // Input validation may
             // exclude only contents proven outside its interaction range;
             // AXWindows, focus ancestors, AXSheets and immediate surface
             // children are always live. In particular, this keeps global
@@ -1091,7 +1098,7 @@ import ApplicationServices
             // sample. Re-read it before excluding any descendant content.
             let first = row?.count == otherRootFields.count
                 ? row?[kAXParentAttribute]?.value.map { unsafeDowncast($0, to: AXUIElement.self) } : nil
-            let scan = try exploreScope(of: element, firstParent: first)
+            let scan: SurfaceScan = try foreground ? .direct : exploreScope(of: element, firstParent: first)
             for child in try nestedSurfaces(element, scan) {
                 owners.append((child, element))
                 candidates.append(child)

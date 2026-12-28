@@ -27,7 +27,8 @@ class ToolDispatch:
         stopped = interruption.get()
         if stopped is not None and stopped.is_set():
             raise asyncio.CancelledError
-        if turn_updates.get():
+        updates = turn_updates.get()
+        if updates is not None and updates.blocked:
             return "用户已补充要求，本次调用未派发。请结合已有结果和新要求继续。"
         return self._host_check() if self._host_check else ""
 
@@ -50,6 +51,9 @@ class ToolDispatch:
 
     async def run(self, execute, name, inputs):
         try:
+            updates = turn_updates.get()
+            if updates is not None and updates.held:
+                await updates.wait_ready()
             reason = self._rejection()
             if reason:
                 result = not_dispatched(reason)

@@ -9,12 +9,15 @@ import ApplicationServices
         Any]
     {
         let initial = resolved.initial
+        // Read admission has no desktop lease or suspension. Resolution just
+        // validated this binding, and each observation checks its own live scope.
+        if mode == "read" { return initial }
         if resolved.globalInput || resolved.runningApplication || resolved.heldDragCleanup { return initial }
         if let popup = resolved.presentedPopupPress {
             try popup.requireCurrent(initial)
             return initial
         }
-        if mode == "write", !resolved.visual, !resolved.installation, !resolved.discovery,
+        if !resolved.visual, !resolved.installation, !resolved.discovery,
             try access.scopes.confirmsResourceRoot(initial)
         {
             return initial
@@ -26,10 +29,7 @@ import ApplicationServices
                 : resolved.visual
                     ? try access.scopes.inputBinding(initial).wire
                     : resolved.windowScope
-                        ? (mode == "read"
-                            ? try access.scopes.readScope(initial).wire : try access.scopes.inputScope(initial).wire)
-                        : mode == "read"
-                            ? try access.scopes.observationTarget(initial).wire : try access.scopes.target(initial).scope.wire
-
+                        ? try access.scopes.inputScope(initial).wire
+                        : try access.scopes.target(initial).scope.wire
     }
 }

@@ -1,12 +1,66 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import hashlib
 import runpy
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock, call
+from urllib.error import HTTPError
+
+import pytest
+
+_GENERATOR = Path(__file__).resolve().parents[2] / "computer_use_engine/interaction/read/accessibility/build_unicode.py"
+
+
+@pytest.fixture
+def unicode_input(tmp_path, monkeypatch):
+    fetch, pause = Mock(), Mock()
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path))
+    monkeypatch.setattr("urllib.request.urlopen", fetch)
+    monkeypatch.setattr("time.sleep", pause)
+    generator = runpy.run_path(str(_GENERATOR))
+    generator["_INPUTS"]["LICENSE"] = ("LICENSE", hashlib.sha256(b"verified").hexdigest())
+    return generator["unicode_notice"], fetch, pause
+
+
+def test_unicode_download_recovers_from_busy_origin_and_reuses_verified_cache(unicode_input):
+    read, fetch, pause = unicode_input
+    busy = HTTPError("https://example.invalid/data", 503, "Backend.max_conn reached", {}, None)
+    fetch.side_effect = [busy, BytesIO(b"verified")]
+    assert read() == "verified"
+    assert read() == "verified"
+    assert busy.closed
+    assert fetch.call_count == 2
+    assert fetch.call_args_list[0] == fetch.call_args_list[1]
+    pause.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("status,attempts", [(404, 1), (503, 3)])
+def test_unicode_download_preserves_http_errors_and_bounds_retries(unicode_input, status, attempts):
+    read, fetch, pause = unicode_input
+    errors = [HTTPError("https://example.invalid/data", status, "HTTP failure", {}, None) for _ in range(attempts)]
+    fetch.side_effect = errors
+    with pytest.raises(HTTPError) as caught:
+        read()
+    assert caught.value is errors[-1]
+    caught.value.close()
+    assert fetch.call_count == attempts
+    expected = [call(1), call(2)] if attempts == 3 else []
+    assert pause.call_args_list == expected
+
+
+def test_unicode_download_does_not_retry_or_cache_a_checksum_mismatch(unicode_input):
+    read, fetch, pause = unicode_input
+    fetch.side_effect = [BytesIO(b"corrupt"), BytesIO(b"verified")]
+    with pytest.raises(ValueError, match="Unexpected SHA-256"):
+        read()
+    pause.assert_not_called()
+    assert read() == "verified"
+    assert fetch.call_count == 2
 
 
 def test_unicode_build_tables_preserve_python_and_regex_classification():
-    root = Path(__file__).resolve().parents[2]
-    generator = runpy.run_path(str(root / "computer_use_engine/interaction/read/accessibility/build_unicode.py"))
+    generator = runpy.run_path(str(_GENERATOR))
     python_data = """0000;<control>;Cc;0;BN
 0020;SPACE;Zs;0;WS
 0030;DIGIT ZERO;Nd;0;EN

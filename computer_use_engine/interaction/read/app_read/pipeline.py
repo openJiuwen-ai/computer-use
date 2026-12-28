@@ -279,7 +279,11 @@ class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
             try:
                 try:
                     receipt = await pipeline.run_in_call(
-                        Intent("launch"),
+                        Intent(
+                            "launch",
+                            activate_on_launch=value.applications.get("platform") == "macos"
+                            and value.request.foreground_launch,
+                        ),
                         ApplicationBinding(session, installation),
                         value.call.remaining,
                         _control=control,

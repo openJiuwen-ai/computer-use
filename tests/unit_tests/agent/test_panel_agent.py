@@ -92,7 +92,7 @@ def test_interruption_waits_for_cleanup_and_suppresses_late_output():
                 closed.set()
 
         updates = []
-        panel = live.Session(SimpleNamespace(stream=stream), lambda text, busy: updates.append((text, busy)))
+        panel = live.Session(SimpleNamespace(stream=stream), lambda text, busy, step=False: updates.append((text, busy)))
         panel.submit("旧")
         await started.wait()
         panel.submit("中间")
@@ -103,6 +103,36 @@ def test_interruption_waits_for_cleanup_and_suppresses_late_output():
         assert log == ["旧", "清理", "新"]
         assert ("完成", False) in updates
         assert all("过期" not in text for text, _ in updates)
+
+    asyncio.run(run())
+
+
+def test_panel_marks_the_current_step_apart_from_streamed_text():
+    async def run():
+        updates = []
+        started = asyncio.Event()
+
+        async def stream(_request):
+            started.set()
+            yield SimpleNamespace(type="llm_output", payload={"content": "正在保存文件"})
+            await asyncio.Future()
+
+        panel = live.Session(
+            SimpleNamespace(stream=stream),
+            lambda text, busy, step=False: updates.append((text, busy, step)),
+        )
+        panel.submit("保存")
+        await started.wait()
+        async with asyncio.timeout(2):
+            while ("正在保存文件", True, False) not in updates:
+                await asyncio.sleep(0)
+        panel.event("tool_call", {"arguments": {"title": "查看当前桌面应用"}})
+        panel.event("tool_result", {"result": {}})
+        await panel.close()
+        assert ("正在处理…", True, True) in updates
+        assert ("正在保存文件", True, False) in updates
+        assert ("查看当前桌面应用", True, True) in updates
+        assert ("正在核对操作结果…", True, True) in updates
 
     asyncio.run(run())
 
@@ -199,7 +229,8 @@ def test_live_entries_start_one_general_agent_without_demo(monkeypatch, text):
 
     result = asyncio.run(live.launch(SimpleNamespace(text=text), {"model_timeout": 42}))
 
-    factory.assert_called_once_with(model, config=config, completion_timeout=42)
+    extra = {"output_instructions": live._COMMANDS} if text is None else {}
+    factory.assert_called_once_with(model, config=config, completion_timeout=42, **extra)
     if text is None:
         panel.assert_called_once()
         panel.return_value.__aenter__.assert_awaited_once()
@@ -244,3 +275,39 @@ print('edits', edits, 'final', end.read_text().text)
     assert len(server.requests) == 2
     results = [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "tool"]
     assert len(results) == 1 and expected + " final 15:30" in results[0]
+
+
+def test_release_only_requests_commands_and_exposes_clarification(model_server, tmp_path, monkeypatch):
+    server = model_server([answer("ASK 要打开哪个文件？"), tool_call("print(42)"), answer("DONE")])
+    config = AgentConfig(workspace=str(tmp_path))
+    monkeypatch.setattr(live, "build", lambda *_args, **_kwargs: (server.model(), config))
+    events = []
+
+    async def run():
+        async with live._ordinary({}, events.append) as session:
+            session.submit("打开文件")
+            await session.worker
+            assert events[-1]["text"] == "要打开哪个文件？"
+            assert events[-1]["outcome"] == "needs_input"
+            await session.receive(
+                {
+                    "type": "speech",
+                    "id": "1",
+                    "utterance": "u",
+                    "text": "改成计算六乘七",
+                    "capture": "a",
+                    "seq": 1,
+                    "version": 1,
+                    "event": "final",
+                }
+            )
+            await session.worker
+            assert not events[-1]["busy"] and not events[-1]["text"]
+            assert not any("ASK " in e.get("text", "") or "DONE" in e.get("text", "") for e in events)
+
+    asyncio.run(run())
+    requests = [r for r in server.requests if r.get("tools")]
+    assert len(requests) == 3
+    for request in requests:
+        system = str([m["content"] for m in request["messages"] if m["role"] == "system"])
+        assert "ASK " in system and "DONE" in system and "computer_use" in system

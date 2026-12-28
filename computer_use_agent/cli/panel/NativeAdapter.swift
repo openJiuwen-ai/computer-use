@@ -2,7 +2,6 @@
 
 import AppKit
 import AVFoundation
-import Speech
 
 /// Launch Services owns the microphone grants. Only the Electron main process speaks to this helper.
 @main @MainActor final class NativeAdapter {
@@ -95,8 +94,7 @@ import Speech
     }
 
     private func permissions() {
-        send(["type": "permissions", "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              "speech": SFSpeechRecognizer.authorizationStatus() == .authorized])
+        send(["type": "permissions", "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized])
     }
 
     private func receive(_ frame: [String: Any]) {
@@ -116,14 +114,13 @@ import Speech
                 }
                 self?.send(event)
             }
+        case "decoded": speech.decoded(frame)
         case "listen":
             if let key = frame["capture"] as? String {
                 speech.start(key, realtime: frame["realtime"] as? Bool == true, activeTask: frame["activeTask"] as? Bool == true)
             }
-        case "deadline": speech.followUp()
-        case "resume": speech.resume()
-        case "mute": speech.stop()
-        case "finish": speech.finish()
+        case let action?:
+            if let key = frame["capture"] as? String { speech.control(action, capture: key) }
         default: break
         }
     }

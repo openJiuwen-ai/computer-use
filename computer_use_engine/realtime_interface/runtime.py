@@ -1,0 +1,285 @@
+"""One background sampler and one ordered writer for a shared desktop."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from itertools import chain
+
+from computer_use import ActionImpact
+
+from .desktop import Desktop, Observation
+from .protocol import lines, parse
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    request: str
+    frame_id: int
+    started_ns: int
+    dispatch_ns: int | None
+    finished_ns: int
+    status: str
+    detail: str
+    code: str | None = None
+    effect: str | None = None
+    impact: ActionImpact | None = field(default=None, repr=False)
+    action_receipt: object | None = field(default=None, repr=False)
+    _owner: object = field(default=None, repr=False)
+
+    def belongs_to(self, owner: object) -> bool:
+        return self._owner is owner
+
+    @property
+    def ok(self) -> bool:
+        """Whether the SDK accepted the operation. Task success needs separate evidence."""
+        return self.status in {"verified", "dispatched", "requested"}
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    seq: int
+    at_ns: int
+    kind: str
+    frame_id: int | None
+    request: str = ""
+    detail: str = ""
+    receipt: Receipt | None = None
+    started_ns: int | None = None
+    image_id: str | None = None
+    confirmed_at: float | None = None
+
+
+class Runtime:
+    """Use as a context manager. Share one instance and pass the decision frame explicitly."""
+
+    def __init__(
+        self,
+        mode: str = "hybrid",
+        *,
+        interval: float = 0.18,
+        action_gap: float = 0.05,
+        max_side: int = 1600,
+        history: int = 2048,
+        frame_history: int = 8,
+    ):
+        if mode not in {"ax", "image", "hybrid"}:
+            raise ValueError("Expected ax, image or hybrid")
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("Expected a finite positive sample interval in seconds")
+        if not math.isfinite(action_gap) or action_gap < 0:
+            raise ValueError("Expected a finite nonnegative action gap in seconds")
+        if not all(isinstance(n, int) and n > 0 for n in (max_side, history, frame_history)):
+            raise ValueError("Expected positive image and history limits")
+        self._mode, self._max_side = mode, max_side
+        self._interval, self._gap = interval, action_gap
+        self._owner = object()
+        self._state = threading.Condition()
+        self._batch = threading.Lock()
+        self._input = threading.Lock()
+        self._closed = False
+        self._desktop: Desktop | None = None
+        self._thread = None
+        self._events = deque(maxlen=history)
+        self._cursor = 0
+        self._frames = deque(maxlen=frame_history)
+        self._error = None
+        self._barrier_ns = 0
+        self._floor = 0.0
+        self._ready = 0.0
+
+    def __enter__(self):
+        with self._state:
+            if self._closed or self._thread:
+                raise RuntimeError("Runtime instances are single-use")
+            self._desktop = Desktop(self._mode, self._max_side)
+            self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
+            try:
+                self._thread.start()
+            except BaseException:
+                self._closed = True
+                self._desktop.close()
+                raise
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        """Wake observers and finish any in-flight SDK call. Never wait for a network iterator."""
+        with self._state:
+            if self._closed:
+                return
+            self._closed = True
+            self._state.notify_all()
+        if self._thread:
+            self._thread.join()
+            with self._input:
+                self._desktop.close()
+
+    def _active(self):
+        if self._closed or not self._thread:
+            raise RuntimeError("Runtime is not active. Use 'with Runtime(...) as runtime'")
+
+    def _record(self, kind, frame_id, **fields):
+        with self._state:
+            self._cursor += 1
+            event = Event(self._cursor, time.monotonic_ns(), kind, frame_id, **fields)
+            self._events.append(event)
+            return event
+
+    def events_since(self, cursor: int = 0) -> tuple[Event, ...]:
+        """Return retained events newer than cursor. A sequence gap indicates eviction."""
+        with self._state:
+            return tuple(event for event in self._events if event.seq > cursor)
+
+    def frames_since(self, frame_id: int = 0) -> tuple[Observation, ...]:
+        """Nonblocking access to recent samples, including intermediate feedback during inference."""
+        with self._state:
+            return tuple(frame for frame in self._frames if frame.id > frame_id)
+
+    def _sample(self):
+        seq = 0
+        while True:
+            with self._state:
+                if self._closed:
+                    return
+                floor = self._floor
+                began = time.monotonic_ns()
+            seq += 1
+            try:
+                frame = self._desktop.sample(self._owner, seq, floor)
+                error = None
+            except Exception as exc:  # noqa: BLE001 - publish failures to observers instead of losing the worker
+                frame = None
+                error = f"{type(exc).__name__}: {exc}"
+            with self._state:
+                if self._closed:
+                    return
+                if began < self._barrier_ns:
+                    # The input crossed this sample. It cannot be the post-input observation.
+                    self._record("crossed", seq, started_ns=began, detail=error or "")
+                    continue
+                self._error = error
+                if frame is None:
+                    self._record("capture_error", seq, started_ns=began, detail=error)
+                else:
+                    self._frames.append(frame)
+                    pixels = frame.image.frame if frame.image else None
+                    self._record(
+                        "observation",
+                        seq,
+                        started_ns=began,
+                        detail="\n".join(frame.issues),
+                        image_id=pixels.frame_id if pixels else None,
+                        confirmed_at=pixels.confirmed_at if pixels else None,
+                    )
+                self._state.notify_all()
+                remaining = self._interval - (time.monotonic_ns() - began) / 1e9
+                self._state.wait_for(
+                    lambda began=began: self._closed or began < self._barrier_ns, timeout=max(0, remaining)
+                )
+
+    def observe(self, *, after: Observation | Receipt | None = None, timeout: float | None = None) -> Observation:
+        """Return a published sample, waiting for one begun after the specified frame or receipt."""
+        if after is not None and not after.belongs_to(self._owner):
+            raise ValueError("Observation or receipt belongs to another runtime")
+        with self._state:
+            self._active()
+
+            def ready():
+                floor = max(self._barrier_ns, after.finished_ns if after else 0)
+                return self._closed or self._error or (self._frames and self._frames[-1].started_ns >= floor)
+
+            if not self._state.wait_for(ready, timeout):
+                raise TimeoutError("No matching desktop observation yet")
+            self._active()
+            if self._error:
+                raise RuntimeError(self._error)
+            return self._frames[-1]
+
+    def execute(self, line: str, *, frame: Observation) -> Receipt:
+        """Execute exactly one command relative to the frame supplied to the decision maker."""
+        with self._batch:
+            return self._execute(line, frame)
+
+    def execute_stream(self, chunks: Iterable[str], *, frame: Observation) -> tuple[Receipt, ...]:
+        """Take text deltas. The first complete line acquires the writer until batch completion."""
+        return self.execute_batch(lines(chunks), frame=frame)
+
+    def execute_batch(self, commands: Iterable[str], *, frame: Observation) -> tuple[Receipt, ...]:
+        """Consume complete commands in order. Return control on the first tool failure."""
+        if isinstance(commands, str):
+            raise TypeError("Pass an iterable of command lines or use execute_stream for text")
+        source = iter(commands)
+        try:
+            first = next(source)
+        except StopIteration:
+            return ()
+        results = []
+        with self._batch:
+            for line in chain((first,), source):
+                receipt = self._execute(line, frame)
+                results.append(receipt)
+                if not receipt.ok:
+                    break
+        return tuple(results)
+
+    def _execute(self, line: str, frame: Observation) -> Receipt:
+        with self._input:
+            with self._state:
+                self._active()
+                if not frame.belongs_to(self._owner):
+                    raise ValueError("Decision frame belongs to another runtime")
+                started = self._record("request", frame.id, request=line).at_ns
+            dispatch = None
+            effect = code = impact = action_receipt = None
+            try:
+                command = parse(line)
+                with self._state:
+                    self._state.wait_for(lambda: self._closed, timeout=max(0, self._ready - time.monotonic()))
+                    self._active()
+                with self._desktop.prepare(command, frame) as send:
+                    with self._state:
+                        self._active()
+                        dispatch = self._record("dispatch", frame.id, request=line).at_ns
+                    result = send()
+                    if command.op == "open":
+                        status, detail = "requested", str(result.preparation or "Foreground read returned")
+                    else:
+                        status, detail, impact = result.status, result.detail, result.impact
+            except Exception as error:  # noqa: BLE001 - a failed SDK call may have already sent input
+                status = "error"
+                code = getattr(error, "code", type(error).__name__)
+                detail = str(error) or type(error).__name__
+                effect = getattr(error, "effect", "unknown" if dispatch else "none")
+                impact = getattr(error, "impact", None)
+                action_receipt = getattr(error, "action_receipt", None)
+            with self._state:
+                finished = time.monotonic_ns()
+                if dispatch is not None:
+                    self._ready = time.monotonic() + self._gap
+                    self._floor = time.time()
+                receipt = Receipt(
+                    line,
+                    frame.id,
+                    started,
+                    dispatch,
+                    finished,
+                    status,
+                    detail,
+                    code=code,
+                    effect=effect,
+                    impact=impact,
+                    action_receipt=action_receipt,
+                    _owner=self._owner,
+                )
+                self._record("receipt", frame.id, request=line, receipt=receipt)
+                self._barrier_ns = finished
+                self._error = None
+                self._state.notify_all()
+                return receipt

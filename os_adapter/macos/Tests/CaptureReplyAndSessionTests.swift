@@ -63,6 +63,21 @@ final class CaptureReplyAndSessionTests: XCTestCase {
         XCTAssertEqual(b.stops, 1)
     }
 
+    @MainActor func testDesktopOverlayIsPerRequestAndSurvivesReconnect() async throws {
+        let panel = try XCTUnwrap(NativeDesktopDecoration.PassiveWindow("523:77"))
+        var sent = [String?]()
+        _ = try await DesktopCapture.requestDesktopPixels([:], host: panel) { params in
+            sent.append(params["passiveWindow"] as? String)
+            if sent.count == 1 { throw CaptureConnectionLost() }
+            return [:]
+        }
+        _ = try await DesktopCapture.requestDesktopPixels([:], host: nil) { params in
+            sent.append(params["passiveWindow"] as? String)
+            return [:]
+        }
+        XCTAssertEqual(sent, ["523:77", "523:77", nil])
+    }
+
     @MainActor func testDesktopPixelsReconnectOnceUnderOriginalBudgetAndHonorRefusal() async throws {
         var calls = 0
         let result = try await DesktopCapture.requestDesktopPixels(["layout": 23]) { params in

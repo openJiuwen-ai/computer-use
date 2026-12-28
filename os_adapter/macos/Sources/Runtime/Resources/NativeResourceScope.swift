@@ -118,7 +118,7 @@ import ApplicationServices
                 (try? access.scopes.observationSurface(binding)) != nil
             {
                 op.windowCatalogue = WindowCataloguePreparation(process: native.process, window: native.mapping.id) {
-                    try await MediaWindow.windows(of: native.application)
+                    try await MediaWindow.windows(of: native.application, streaming: native.mapping.id)
                 }
             }
             var result: [String: Any] = ["operation": op.token, "target": binding, "remainingMs": replyRemaining]

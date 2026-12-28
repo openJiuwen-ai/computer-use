@@ -36,7 +36,7 @@ import AppKit
                         // LaunchServices targets a bundle URL. Prove which running
                         // process that URL addresses before sending the request.
                         let matches = workspace.runningApplications.filter {
-                            !$0.isTerminated && $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == url
+                            $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == url && !$0.isTerminated
                         }
                         guard matches.count == 1, matches[0].isEqual(app) else {
                             throw DriverError("the original running application is not the unique reopen target", code: .ambiguousTarget)

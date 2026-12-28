@@ -20,11 +20,13 @@ struct PickerCaptureStartup { let enabled: Bool; let windows: [CGWindowID] }
     func begin(_ windows: [CGWindowID]) {}
 }
 @MainActor final class NativeDesktopState {
-    final class Pointer { func shutdown() {} }
     let sharing: WindowSharing
-    let pointer = Pointer()
+    let pointer: NativePointerActivity
     var effectPossible = false
-    init(sharing: WindowSharing) { self.sharing = sharing }
+    init(sharing: WindowSharing, pointer: NativePointerActivity) {
+        self.sharing = sharing
+        self.pointer = pointer
+    }
     func configureInputAuthorization(globalInputAllowed: Bool) {}
     func beginRequest() {}
 }
