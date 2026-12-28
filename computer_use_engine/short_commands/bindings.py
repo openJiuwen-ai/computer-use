@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from math import isfinite
@@ -16,6 +16,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.application_reopen import has_working_window
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayTree
+from computer_use.interaction.read.presentation.headers import InterfaceHeader
 from computer_use.session.observation import observation_document, observation_presentation
 from computer_use.session.observation_data import observation_data
 
@@ -45,6 +46,12 @@ def element_binding(element):
     # The short-command adapter needs the native binding to match a snapshot.
     # Keep that SDK-internal dependency here, off the public Target API.
     return element.target._binding  # pylint: disable=protected-access
+
+
+def element_platform(element):
+    """Select keyboard semantics from the bound session, not the host driving it."""
+    controller = getattr(element, "_controller", None)
+    return getattr(getattr(controller, "transport", None), "platform", None)
 
 
 @dataclass
@@ -258,6 +265,37 @@ def desktop_app_row(part):
     return None
 
 
+def tree_windows(observation):
+    """Return one delivered app's window addresses, never parent links, supplements or body mentions."""
+    header = None
+    headings = set()
+    for part in _parts(observation):
+        if not isinstance(part, DisplayText):
+            continue
+        if part.kind == "interface_header":
+            if header is not None or not isinstance(part.values[0], InterfaceHeader):
+                return None, ()
+            header = part.values[0]
+        elif part.kind == "member_heading":
+            member = part.values[0]
+            headings.add((member.ref, member.native_window))
+    if header is None or header.directory.get("strictWindow"):
+        return None, ()
+    counts = Counter(item.ref for item in header.windows)
+    # A single expanded window is identified inline. Multiple bodies have separate headings.
+    single = len(header.scoped) == 1
+    members = []
+    for item in header.windows:
+        if item.content_kind != "window" or item.content_host is not None or counts[item.ref] != 1:
+            continue
+        if not item.in_scope and (item.expanded or item.source_target is not None):
+            continue
+        if item.expanded and not single and (item.ref, item.native_window) not in headings:
+            continue
+        members.append(item)
+    return header, members
+
+
 class PublishedNumbers:
     """The current unqualified address space and the app names attached to explicit IDs."""
 
@@ -277,13 +315,23 @@ class PublishedNumbers:
         self._view = None
         self.kind, self.ids = "window", set(refs)
 
-    def tree(self, observation):
+    def tree(self, observation, owner=None):
         controls = set()
         for part in _parts(observation):
             if isinstance(part, DisplayTree):
                 controls.update(map(int, part.prepared.refs))
         self.controls = controls
-        self.kind, self.ids = "ref", self.controls
+        # A subtree has no window catalogue. An explicit app handle can be
+        # delivered even when the app currently has no eligible windows.
+        header, members = tree_windows(observation) if owner is not None else (None, ())
+        if header is not None and header.application_ref is not None:
+            app = header.application_ref
+            if owner.app_id not in (None, app) or isinstance(owner.name, int) and owner.name != app:
+                members = ()
+            else:
+                self.apps[app] = header.application
+        unexpanded = {item.ref for item in members if item.in_scope and not item.expanded}
+        self.kind, self.ids = "ref", controls | unexpanded if unexpanded else controls
         self._view = observation if self.controls else None
 
     def label(self, element):
@@ -318,14 +366,25 @@ class PublishedNumbers:
             hint = f"Use open{prefix}{ref} or open {ref}." if ref in self.ids else "Read the controls first."
             raise local_failure(f"[{ref}] denotes a control. {hint}", "stale_target", "catalogue")
 
+    def _target_kind(self, ref):
+        if ref not in self.ids:
+            return None
+        return "window" if self.kind == "ref" and ref not in self.controls else self.kind
+
+    def discard_window(self, ref):
+        """A closed window cannot fall back to the current app. Preserve other number spaces."""
+        if self._target_kind(ref) == "window":
+            self.ids.discard(ref)
+
     def resolve(self, command):
         ref = command.target.value
-        if ref not in self.ids:
+        kind = self._target_kind(ref)
+        if kind is None:
             source = "catalogue" if self.kind in ("app", "window") else "request"
             raise local_failure(f"Number {ref} was not in the latest view. Use a displayed ID.", "stale_target", source)
-        target = Target(self.kind, ref)
-        if self.kind != "ref":
-            if command.op not in ("open", "read") or command.save is not None:
+        target = Target(kind, ref)
+        if kind != "ref":
+            if command.op not in ("open", "read") or command.save is not None or command.scope is not None:
                 raise local_failure(
                     f"This operation needs a control. Use open {ref} first.", "unsupported_operation", "catalogue"
                 )

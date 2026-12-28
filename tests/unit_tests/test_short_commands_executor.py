@@ -5,6 +5,7 @@
 import asyncio
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -14,9 +15,15 @@ from computer_use import App, ClickOption, Computer, ComputerUseError, Element
 from computer_use.client.execution import execution_scope
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.interaction.read.presentation.headers import InterfaceHeader, MemberHeading, interface_header
 from computer_use.native.contracts import Binding
 from computer_use.session.interfaces import WindowIdentity
-from computer_use.session.observation import CapturedTextDocument, LazyObservation
+from computer_use.session.observation import (
+    CapturedTextDocument,
+    LazyObservation,
+    bind_observation_presentation,
+    observation_document,
+)
 from computer_use.session.observation_data import retain_observation_data
 from computer_use.session.operations import cancellation_scope
 from computer_use.session.results import display_read_results
@@ -581,7 +588,261 @@ def _control_view(*numbers):
     return LazyObservation(DisplayDocument((tree,)))
 
 
-def test_bare_scroll_resolves_published_controls_only_and_stops_at_catalogues(sdk):
+def _member(number):
+    return MemberHeading(number, "文档", str(number), False, False, False, None, "none", False, True, False)
+
+
+def _mixed_view(*others, refs=(162,)):
+    current = replace(_member(3), current=True, expanded=True)
+    header = InterfaceHeader("编辑器", "application", None, 3, 3, "member", (current, *others), (), {}, 0)
+    tree = DisplayTree(SimpleNamespace(refs=tuple(map(str, refs))))
+    parts = (DisplayText("interface_header", (header,)), DisplayText("member_heading", (current,)), tree)
+    return LazyObservation(DisplayDocument(parts))
+
+
+@pytest.mark.parametrize("op", ["open", "read"])
+def test_mixed_tree_uses_published_window_and_preserves_keyboard_scope(sdk, op):
+    runner, _, app, control = sdk
+    view = _mixed_view(_member(1))
+    heading = interface_header(observation_document(view).parts[0].values[0])
+    assert 'Window 1: "文档" (not expanded); window=1' in heading
+    app.read.side_effect = [view, _control_view(7), _control_view(7)]
+    task = CommandSession(runner)
+    rows = list(task.run([f"read|{op} ", "1|click 7|key{Tab}"]))
+    assert [row["op"] for row in rows if row["ok"]] == ["read", op, "click", "key", "observe"]
+    assert app.read.call_args_list[-2] == call(view="tree", window=1)
+    app.element.assert_called_once_with(7, window=1)
+    control.click.assert_called_once_with(observe=False)
+    app.press_key.assert_called_once_with("Tab", window=1 if op == "open" else 3)
+    assert not _one_receipt(task, "open 1")["ok"]
+
+
+@pytest.mark.parametrize("op", ["open", "read"])
+def test_mixed_tree_same_number_prioritizes_control_and_explicit_window_stays_available(sdk, op):
+    runner, _, app, control = sdk
+    app.read.return_value = _mixed_view(_member(0), refs=(0,))
+    task = CommandSession(runner)
+    rows = list(task.run([f"read|{op} 0|{op}@w0"]))
+    assert all(row["ok"] for row in rows)
+    app.element.assert_called_once_with(0, window=3)
+    assert (control.click if op == "open" else control.read).called
+    app.read.assert_called_with(view="tree", window=0)
+
+
+def test_mixed_tree_grouped_windows_use_ids_even_when_untitled_or_same_name(sdk):
+    runner, _, app, _ = sdk
+    view = _mixed_view(replace(_member(0), title=""), _member(15), _member(28))
+    assert "Windows in read scope, not expanded (3)" in interface_header(observation_document(view).parts[0].values[0])
+    app.read.return_value = view
+    rows = list(CommandSession(runner).run(["read|read 0|open 28"]))
+    assert all(row["ok"] for row in rows)
+    assert app.read.call_args_list[-2:] == [call(view="tree", window=0), call(view="tree", window=28)]
+
+
+def test_mixed_tree_same_number_lookup_failure_never_retries_the_window(sdk):
+    runner, _, app, _ = sdk
+    app.read.return_value = _mixed_view(_member(0), refs=(0,))
+    app.element.side_effect = failure("stale_target")
+    task = CommandSession(runner)
+    assert _one_receipt(task, "read")["ok"]
+    app.read.reset_mock()
+    error = _one_receipt(task, "open 0|key{Enter}")
+    assert error["code"] == "stale_target"
+    app.element.assert_called_once_with(0, window=3)
+    app.read.assert_not_called()
+    app.press_key.assert_not_called()
+
+
+def test_mixed_tree_window_fallback_never_joins_unrelated_or_restricted_owners(sdk):
+    runner, _, app, _ = sdk
+    first, *parts = observation_document(_mixed_view(_member(4))).parts
+    header = first.values[0]
+    strict = replace(header, directory={"strictWindow": True})
+    other = replace(header, application="其他", application_ref=19, windows=(_member(6),))
+    for headers in ((strict,), (header, other)):
+        titles = [DisplayText("interface_header", (h,)) for h in headers]
+        app.read.return_value = LazyObservation(DisplayDocument((*titles, *parts)))
+        task = CommandSession(runner)
+        assert _one_receipt(task, "read")["ok"]
+        app.read.reset_mock()
+        for number in (4, 6):
+            assert _one_receipt(task, f"open {number}")["code"] == "stale_target"
+        assert _one_receipt(task, "read@0")["code"] == "stale_target"
+        app.read.assert_not_called()
+
+
+@pytest.mark.parametrize("op", ["open", "read"])
+def test_published_app_number_in_a_tree_needs_no_separate_app_catalogue(sdk, op):
+    runner, computer, app, control = sdk
+    app.read.return_value = _mixed_view(_member(1), refs=(0,))
+    rows = list(CommandSession(runner).run([f"read|{op}@0|click 0|key{{Tab}}"]))
+    assert [row["op"] for row in rows if row["ok"]] == ["read", op, "click", "key", "observe"]
+    app.press_key.assert_called_once_with("Tab", window=None if op == "open" else 3)
+    computer.list_apps.assert_not_called()
+    assert call(0) in computer.app.call_args_list
+    assert call(view="tree", window=None) in app.read.call_args_list
+    app.element.assert_called_once_with(0, window=None)
+    control.click.assert_called_once_with(observe=False)
+
+
+def test_owner_mismatch_does_not_publish_an_explicit_application(sdk):
+    runner, computer, app, _ = sdk
+    computer.list_apps.return_value = [SimpleNamespace(id=5, display_name="编辑器")]
+    app.read.return_value = _mixed_view(_member(1))
+    rows = list(CommandSession(runner).run(["apps|read@5|read@0"]))
+    assert [row["ok"] for row in rows] == [True, True, False]
+    assert rows[-1]["code"] == "stale_target"
+    assert call(0) not in computer.app.call_args_list
+
+
+@pytest.mark.parametrize("members", [(), (replace(_member(7), content_kind="menu"),)])
+def test_delivered_application_handle_is_independent_of_window_members(sdk, members):
+    runner, computer, app, _ = sdk
+    header = InterfaceHeader("编辑器", "application", None, None, None, "unknown", members, (), {}, 0)
+    assert "computer.app(0)" in interface_header(header)
+    app.read.return_value = LazyObservation(DisplayDocument((DisplayText("interface_header", (header,)),)))
+    first, explicit, error = CommandSession(runner).run(["read|read@0|read 0"])
+    assert first["ok"] and explicit["ok"] and error["code"] == "stale_target"
+    assert call(0) in computer.app.call_args_list
+
+
+@pytest.mark.parametrize("command", ["check 5", "uncheck 5", "select 5", 'select 5 "中号"'])
+def test_choice_cannot_reinterpret_a_window_number_as_a_control(sdk, command):
+    runner, _, app, control = sdk
+    app.read.return_value = _mixed_view(_member(5))
+    initial, error = CommandSession(runner).run(["read|" + command + "|key{Enter}"])
+    assert initial["ok"] and error["effect"] == "none" and error["target"] == "catalogue"
+    app.element.assert_not_called()
+    control.click.assert_not_called()
+    app.press_key.assert_not_called()
+
+
+def test_mixed_tree_window_number_requires_the_delivered_application_owner(sdk):
+    runner, computer, app, _ = sdk
+    computer.list_apps.return_value = [SimpleNamespace(id=5, display_name="编辑器")]
+    app.read.return_value = _mixed_view(_member(1))  # This header belongs to application 0.
+    first, second, error = CommandSession(runner).run(["apps|read@5|open 1|key{Tab}"])
+    assert first["ok"] and second["ok"] and error["code"] == "stale_target"
+    assert call(view="tree", window=1) not in app.read.call_args_list
+    app.press_key.assert_not_called()
+
+
+def test_mixed_tree_uses_only_unique_real_windows_in_the_delivered_presentation(sdk):
+    runner, _, app, _ = sdk
+    view = _mixed_view(
+        _member(1),
+        _member(2),
+        replace(_member(2), native_window="other"),
+        replace(_member(4), content_kind="menu"),
+        replace(_member(5), content_kind="unknown"),
+        replace(_member(6), content_host=3),
+        replace(_member(7), in_scope=False),
+        replace(_member(8), expanded=True),
+    )
+    source = _mixed_view(_member(9))
+    parts = observation_document(view).parts
+    projection = SimpleNamespace(parts=parts, text=interface_header(parts[0].values[0]) + "\nWindow 10; window=10")
+    bind_observation_presentation(source, projection, None)
+    app.read.return_value = source
+    task = CommandSession(runner)
+    assert _one_receipt(task, "read")["ok"]
+    app.read.reset_mock()
+    for number in range(2, 11):
+        row = _one_receipt(task, f"open {number}|key{{Tab}}")
+        assert row["code"] == "stale_target" and row["effect"] == "none"
+    for command in ("click 1", "scroll 1 down", 'fill 1 "x"', "read 1>$1"):
+        assert not _one_receipt(task, f"{command}|key{{Tab}}")["ok"]
+    app.read.assert_not_called()
+    app.element.assert_not_called()
+    app.press_key.assert_not_called()
+    assert _one_receipt(task, "open 1")["ok"]
+    app.read.assert_called_once_with(view="tree", window=1)
+
+
+def test_mixed_tree_saved_read_preserves_window_but_subtree_and_reset_forget_it(sdk):
+    runner, _, app, control = sdk
+    app.read.return_value = _mixed_view(_member(1))
+    control.read_text.return_value = SimpleNamespace(text="正文", total=2, next=None)
+    control.read.return_value = _control_view(5)
+    task = CommandSession(runner)
+    rows = list(task.run(["read|read 162>$1|read 1|read 162|open 1|key{Enter}"]))
+    assert [row["op"] for row in rows if row["ok"]] == ["read"] * 4
+    assert rows[-1]["code"] == "stale_target"
+    app.press_key.assert_not_called()
+    assert _one_receipt(task, "read")["ok"]
+    task.reset()
+    assert not _one_receipt(task, "open 1")["ok"]
+
+
+def test_mixed_tree_window_read_failure_stops_without_fallback_or_keyboard_rebinding(sdk):
+    runner, _, app, _ = sdk
+    app.read.side_effect = [_mixed_view(_member(1)), failure("window_not_found"), _control_view(7)]
+    task = CommandSession(runner)
+    first, error = task.run(["read|open 1|key{Enter}"])
+    assert first["ok"] and error["code"] == "window_not_found"
+    app.read.assert_called_with(view="tree", window=1)
+    app.element.assert_not_called()
+    app.press_key.assert_not_called()
+    assert all(row["ok"] for row in task.run(["key{Tab}"]))
+    app.press_key.assert_called_once_with("Tab", window=3)
+
+
+@pytest.mark.parametrize("op", ["open", "read"])
+def test_closed_mixed_window_number_never_falls_back_to_keyboard_app(sdk, op):
+    _, computer, original, _ = sdk
+    other = Mock(spec=App)
+    computer.app.side_effect = {"A": original, "B": other}.__getitem__
+    other.read.return_value = _mixed_view(_member(1), _member(8))
+    closed = action()
+    closed.window_lifecycle = "closed"
+    other.close_window.return_value = closed
+    task = CommandSession(CommandExecutor(computer, app="A", view="tree"))
+    original.read.reset_mock()
+    rows = list(task.run([f'read@"B"|close@w1|{op} 1|key{{Tab}}']))
+    assert [row["op"] for row in rows if row["ok"]] == ["read", "close"]
+    assert rows[-1]["code"] == "stale_target" and rows[-1]["effect"] == "none"
+    other.close_window.assert_called_once_with(1)
+    other.read.assert_called_once_with(view="tree", window=None)
+    original.read.assert_not_called()
+    original.press_key.assert_not_called()
+    assert _one_receipt(task, "read 8")["ok"]
+    other.read.assert_called_with(view="tree", window=8)
+
+
+@pytest.mark.parametrize("catalogue", [False, True])
+def test_closing_window_keeps_same_number_control_and_app(sdk, catalogue):
+    runner, computer, app, control = sdk
+    app.read.return_value = _mixed_view(_member(1), refs=(1,))
+    computer.list_apps.return_value = [SimpleNamespace(id=1, display_name="编辑器")]
+    closed = action()
+    closed.window_lifecycle = "closed"
+    app.close_window.return_value = closed
+    source = "read|apps|close@w1|read 1" if catalogue else "read|close@w1|read 1"
+    rows = list(CommandSession(runner).run([source]))
+    assert all(row["ok"] for row in rows)
+    if catalogue:
+        computer.app.assert_called_with(1)
+    else:
+        control.read.assert_called_once_with()
+
+
+def test_bare_choices_keep_selection_and_toggle_state_checks(sdk):
+    runner, _, app, control = sdk
+    app.read.return_value = _control_view(0, 5, 7)
+    control.state_in.side_effect = [
+        SimpleNamespace(selected=True),
+        SimpleNamespace(toggle="off"),
+        SimpleNamespace(toggle="on"),
+        SimpleNamespace(toggle="on"),
+    ]
+    rows = list(CommandSession(runner).run(['read|select 0|check 5|uncheck 7|check["备用"]']))
+    assert [row["status"] for row in rows[1:]] == ["verified", "dispatched", "dispatched", "verified", "observed"]
+    assert [c.args[0] for c in app.element.call_args_list] == [0, 5, 7, "备用"]
+    assert app.element.call_args.kwargs["fresh"]
+    assert control.click.call_args_list == [call(observe=False)] * 2
+
+
+def test_bare_scroll_and_choices_require_published_controls_and_stop_at_catalogues(sdk):
     runner, computer, app, control = sdk
     task = CommandSession(runner)
     app.read.return_value = _control_view(0, 17)
@@ -594,8 +855,9 @@ def test_bare_scroll_resolves_published_controls_only_and_stops_at_catalogues(sd
     computer.list_windows.return_value = SimpleNamespace(windows=[SimpleNamespace(app_id=17, window_ref=17)])
     for catalogue in ("apps", "windows"):
         assert _one_receipt(task, catalogue)["ok"]
-        error = _one_receipt(task, "scroll 17 down 2|click[0]")
-        assert error["op"] == "scroll" and error["target"] == "catalogue" and error["effect"] == "none"
+        for command in ("scroll 17 down 2", "check 17", "uncheck 17", "select 17", 'select 17 "标签"'):
+            error = _one_receipt(task, command + "|click[0]")
+            assert error["op"] == command.split()[0] and error["target"] == "catalogue" and error["effect"] == "none"
     assert control.scroll.call_count == 2
     control.click.assert_not_called()
     app.scroll.assert_not_called()

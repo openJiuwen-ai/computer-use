@@ -29,6 +29,7 @@ from .bindings import (
 from .dates import date_for_editor
 from .options import OptionList
 from .protocol import Command, DataRef, Target
+from .replacement import editor_selection, replacement_shortcut
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,8 @@ def _after_action(error, receipt):
     error.effect = "partial"
     if error.action_receipt is None:
         error.action_receipt = receipt
+    elif receipt.get("op") == "key":
+        error.action_receipt = {**error.action_receipt, "selection": receipt}
 
 
 def _observed(target):
@@ -216,7 +219,7 @@ class CommandExecutor:
                 self._foreground = foreground
                 self._numbers.desktop(observation, windows)
             else:
-                self._numbers.tree(observation)
+                self._numbers.tree(observation, scope)
             self._visible = scope
         return observation
 
@@ -446,6 +449,7 @@ class CommandExecutor:
         result = scope.app.close_window(scope.window)
         if result.window_lifecycle == "closed":
             self._windows.pop(scope.window, None)
+            self._numbers.discard_window(scope.window)
             if self._current and self._current.window == scope.window:
                 self._current = None
             if self._visible and self._visible.window == scope.window:
@@ -554,13 +558,42 @@ class CommandExecutor:
                 kwargs["at"] = binding.point
         if op == "key":
             return self._receipt(receiver.press_key(value, **kwargs))
+        multiline = any(char in value for char in "\r\n\t\u2028\u2029")
+        if op == "fill" and multiline and (shortcut := replacement_shortcut(receiver, value)):
+            return self._replace_by_paste(receiver, value, shortcut)
         if binding.element is not None and op in ("fill", "type"):
             date_text = date_for_editor(receiver, value)
             if date_text is not None or op == "fill":
                 return self._receipt(receiver.type_text(date_text if date_text is not None else value, replace=True))
-        if op == "paste" or any(char in value for char in "\r\n\t\u2028\u2029"):
+        if op == "paste" or multiline:
             return self._receipt(receiver.paste(value, **kwargs))
         return self._receipt(receiver.type_text(value, **kwargs))
+
+    def _replace_by_paste(self, element, value, shortcut):
+        original, selected = editor_selection(element)
+        if selected:
+            return self._receipt(element.paste(value))
+        selection = {"op": "key", **self._receipt(element.press_key(shortcut))}
+        try:
+            current, selected = editor_selection(element)
+            if current != original or not selected:
+                raise local_failure(
+                    "Cannot confirm selection of the original text. No paste sent.", "input_unavailable"
+                )
+            result = self._receipt(element.paste(value))
+        except ComputerUseError as error:
+            _after_action(error, selection)
+            raise
+        except asyncio.CancelledError as error:
+            if getattr(error, "input_failure", None) is None:
+                error.input_failure = local_failure("Replacement interrupted after select all.", "cancelled")
+            _after_action(error.input_failure, selection)
+            raise
+        except RuntimeError as error:
+            failure = local_failure(str(error), "execution_failed")
+            _after_action(failure, selection)
+            raise failure from error
+        return {**result, "selection": selection}
 
     def _option_tree(self, scope):
         with display_read_results(lambda _result: None):

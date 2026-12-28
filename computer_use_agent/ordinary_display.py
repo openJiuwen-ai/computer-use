@@ -6,11 +6,12 @@ import re
 
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayTree
+from computer_use.interaction.read.presentation.formatting import json_string
 from computer_use.session.observation import observation_document, observation_presentation
 from computer_use.session.results import read_value_text
-from computer_use.short_commands.bindings import control_hints, desktop_app_row
+from computer_use.short_commands.bindings import control_hints, desktop_app_row, tree_windows
 
-CONTROL_HEADER = "控件树（裸编号指控件，也可写 [编号]）\n"
+CONTROL_HEADER = "控件树（裸编号优先指控件，也可写 [编号]）\n"
 _CATALOGUE_IDS = "裸编号仅用于 open 编号 或 read 编号"
 _APPLICATIONS = f"应用列表（{_CATALOGUE_IDS}，也可写 @编号）"
 _WINDOW_BUTTONS = {"close": "关闭", "minimize": "最小化", "zoom": "缩放", "fullscreen": "全屏"}
@@ -43,13 +44,33 @@ def observation_parts(value):
     return getattr(document, "parts", ())
 
 
+def _window_lines(value, body):
+    header, members = tree_windows(value)
+    if len(members) < 2:
+        return
+    windows = sorted(members, key=lambda item: (not item.current, not item.expanded, not item.in_scope))
+    labels = []
+    for item in windows[:4]:
+        label = f"@w{item.ref}"
+        if len(item.title) <= 32:
+            title = json_string(item.title)
+            if len(title.splitlines()) == 1 and (title in body or item.title in body):
+                label += " " + title
+        labels.append(label)
+    app = header.application_ref
+    owner = f"应用 @{app}，" if app is not None and f"computer.app({app})" in body else ""
+    yield owner + "窗口 " + "、".join(labels)
+    first, other = (item.ref for item in windows[:2])
+    yield f"切换 open@w{other}，查看 read@w{other}，对照 read@w{first}|read@w{other}"
+
+
 def observation_text(value):
     """Keep the SDK's rendered text paired with its image, including any host projection."""
     body = str(value.text)
     for part in observation_parts(value):
         if isinstance(part, DisplayTree) and part.prepared.refs:
             hints = control_hints(value, body)
-            lines = []
+            lines = list(_window_lines(value, body))
             if hints.window_buttons:
                 buttons = "、".join(
                     f"{ref} {_WINDOW_BUTTONS[role]}" for ref, role in sorted(hints.window_buttons.items())

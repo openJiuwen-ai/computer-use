@@ -12,7 +12,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from computer_use_agent.cli import live, panel_trace
+from computer_use_agent import AgentConfig
+from computer_use_agent.cli import live
 
 
 @pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="Finder launcher uses zsh")
@@ -70,8 +71,8 @@ sys.exit(int(sys.argv[1]))
 
     # Keep the private pipe test independent of the optional model stack.
     monkeypatch.setitem(sys.modules, "computer_use_agent.ordinary", SimpleNamespace(create_cli_agent=create))
-    monkeypatch.setattr(panel_trace, "ordinary_trace", lambda send: (panel_trace.Trace(send), Mock()))
-    monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, None))
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(live, "build", lambda *args, **kwargs: (None, AgentConfig()))
     args = Namespace(text=None, realtime_config=None, dev=dev)
     run = asyncio.wait_for(live._serve_media(dev=dev) if realtime else live.launch(args, {}), timeout=4)
     if launch_failed:

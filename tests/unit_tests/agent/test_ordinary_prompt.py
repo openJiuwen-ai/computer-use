@@ -35,7 +35,7 @@ def test_panel_and_text_use_separate_endings():
 def test_fixed_prompt_preserves_command_syntax_without_scripting_a_workflow():
     for compact in (False, True):
         prompt = DeepCommandAgent(None, config=AgentConfig(), compact_panel=compact).desktop_prompt
-        assert 'select[3]"完整选项文本"' in prompt
+        assert 'select 3 "完整选项文本"' in prompt and "check 4" in prompt and "uncheck 7" in prompt
         assert "不猜" in prompt and "坐标" in prompt
         assert all(tip not in prompt for tip in ("下拉箭头", "日期", "失焦", "提交前", "提交后", "wait 500"))
 
@@ -235,6 +235,8 @@ def test_number_guide_and_whole_task_ending_are_in_the_model_prefix():
         for sample in ("open 5", "click 6", "read 9", 'fill 5 "新内容"', "scroll 2 down 2", "@5", "@w3", "[6]"):
             assert sample in prompt
         assert "整个任务" in prompt and "中间步骤" in prompt
+        assert "应用列表" in prompt and "仅在应用列表" in prompt
+        assert "未展开" in prompt and "同号优先控件" in prompt and "read@w3" in prompt
         assert "自动反馈" in prompt and "key{Right}" in prompt
         assert "?" not in prompt and "!" not in prompt
 

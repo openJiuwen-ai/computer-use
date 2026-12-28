@@ -33,6 +33,85 @@ def test_only_the_pipe_commits_an_action_before_normal_eof():
     assert not list(parser.finish())
 
 
+@pytest.mark.parametrize("broken", ["type“正文”", "type 正文", "fill 标题", "paste '正文'", "memo 未完成"])
+def test_invalid_write_is_not_a_narrative_before_an_independent_action(broken):
+    source = broken + "\nkey{Enter}"
+    for split in range(len(source) + 1):
+        with pytest.raises(ValueError):
+            parse(source[:split], source[split:])
+
+
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        ("fill[128]", Command("fill", Target("ref", 128))),
+        ("fill 8 ", Command("fill", Target("number", 8))),
+        ('type@w3["标题"]', Command("type", Target("name", "标题"), scope=Target("window", 3))),
+        ("paste", Command("paste")),
+    ],
+)
+def test_repair_literal_text_controls_only_at_the_original_commit_boundary(prefix, expected):
+    text = '表头\r\n一\t二\nclick[9]|键?!\\n"🙂\r'
+    source = prefix + '"表头\r\n一\t二\nclick[9]|键?!' + r"\\n\"\ud83d\ude42" + '\r"'
+    command = Command(expected.op, expected.target, text, scope=expected.scope)
+    for split in range(len(source) + 1):
+        parser = Parser()
+        assert not list(parser.feed(source[:split]))
+        assert not list(parser.feed(source[split:]))
+        assert list(parser.feed("|click")) == [command]
+        assert parser.prefix_end == len(source)
+        assert not list(parser.feed(" 5"))
+        assert list(parser.finish()) == [Command("click", Target("number", 5), end="observe")]
+    assert parse(*source)[0].value == text
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'type"文\n本"\nclick[3]',
+        'paste"文\n本"\nclick[3]',
+        'paste"A\u2028B"\nkey{Enter}',
+        'type "bad" "two"\nkey{Enter}',
+        'type"a\x00b"\nkey{Enter}',
+        'fill"缺少目标"\nkey{Enter}',
+        'type"文\n本"\nkey{Enter}',
+        'paste"文\n本"\nopen 2',
+        'type"文\n本"\nfill[3]"文字"',
+        'paste"文\n本"\n说明。\nkey{Enter}',
+        'type"文\n本\nkey{Enter}',
+        '说明。\npaste"文\n本"\nopen 3',
+        '说明。\ntype"文\n本"\nclick 3|click 1',
+        '`paste"甲\t乙"`',
+        '<target>paste"甲\t乙"</target>',
+        '说明。\nfill[3]"文\n本"',
+        'fill[3]\n"文\n本"',
+        'fill[3]"文\n本" "第二段"',
+        'fill[3]"文\n本"click[3]',
+        'fill[3]"未闭合\nclick[3]',
+        'fill[3]"尾部反斜杠\\\n文本"',
+        'fill[3]"尾部反斜杠\\\r文本"',
+        'fill[3]"错误\\q\n文本"',
+        'fill[3]"错误\x00\n文本"',
+        'fill[3]"错误\\ud800\n文本"',
+        'fill["字\n段"]"文\n本"',
+        'fill[3]"文\n本"解释|click[3]',
+        'select[3]"文\n本"',
+        'memo"文\n本"',
+        'open"文\n本"',
+        '"文\n本"',
+        'type~"\n首行"',
+    ],
+)
+def test_literal_controls_do_not_turn_invalid_or_mixed_text_into_actions(source):
+    emitted = []
+    parser = Parser()
+    with pytest.raises(ValueError):
+        for delta in source:
+            emitted.extend(parser.feed(delta))
+        emitted.extend(parser.finish())
+    assert not emitted
+
+
 def test_bound_targets_and_saved_values_are_distinct():
     window = Target("window", 3)
     field = Target("name", "订单号")
@@ -160,6 +239,21 @@ def test_a_quoted_option_is_a_single_selection_even_if_split_across_deltas():
         Command("select", Target("name", "频率"), '每周|A"B', scope=Target("window", 4)),
         Command("select", Target("ref", 10)),
         Command("select", Target("same"), "每天重复", end="observe"),
+    ]
+    assert parse(*source) == expected
+    for split in range(len(source) + 1):
+        assert parse(source[:split], source[split:]) == expected
+
+
+def test_bare_selection_waits_for_optional_label_and_preserves_mixed_controls():
+    source = r'fill 2 "甲"|select 13 "A|B\"C"|check 5|uncheck 7|select 0|check["备用"]'
+    expected = [
+        Command("fill", Target("number", 2), "甲"),
+        Command("select", Target("number", 13), 'A|B"C'),
+        Command("check", Target("number", 5)),
+        Command("uncheck", Target("number", 7)),
+        Command("select", Target("number", 0)),
+        Command("check", Target("name", "备用"), end="observe"),
     ]
     assert parse(*source) == expected
     for split in range(len(source) + 1):
@@ -327,7 +421,16 @@ def test_wait_and_escaped_control_name():
         "click 5*0",
         "open@-5",
         "open@5,6",
-        "check 5",
+        "check 5,6",
+        "check5",
+        "uncheck 7*2",
+        'check 5 "开"',
+        "check\n5|click 2",
+        "select 3 4",
+        'select 3\n"标签"',
+        'select 3 ""',
+        'select 3 "甲" check 4',
+        "select 3 $1",
         'type 5 "内容"',
         "close 5",
         "key{Tab}*0",
@@ -388,10 +491,12 @@ def test_bad_stream_cannot_leak_buffered_text_on_later_deltas():
     "source",
     [
         '点击"详情"标签。\nclick[312]',
+        'I will type "notes" in the editor.\nclick[312]',
         "Next I will open the file.\r\n  open 5  \r\n",
         '在这里填写。\nfill[8]"A|B?!~"',
         "现在向下滚动。\nscroll[179] down 3",
         "现在向下滚动。\nscroll 179 down 3",
+        '选择完整标签。\nselect 3 "甲|乙"',
         "查看最新的结果。\nread",
         "我先查看页面。\n接着再判断。\n\nclick(519,420)",
     ],
@@ -427,6 +532,11 @@ def test_explanation_and_one_action_wait_for_clean_eof_regardless_of_chunks(sour
         "scroll 17 down\nclick 3",
         "说明。\nscroll 17 down 2|click 3",
         "click 3\nscroll 17 down 2",
+        '先执行 select 3 "甲"。\ncheck 4',
+        "先执行 check 4。\nuncheck 7",
+        "先执行 uncheck 7。\nclick 9",
+        "check 4\nuncheck 7",
+        '说明。\nselect 3 "标签"|check 4',
         "先看看。\nscroll up\nclick[3]",
         "不需要执行。\nclick[3]",
         "先运行 click[2]。\nclick[3]",

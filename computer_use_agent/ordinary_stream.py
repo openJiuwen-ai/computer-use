@@ -235,16 +235,17 @@ class Decision:
     @property
     def history_output(self):
         """Keep the raw model output in the trace, only accepted command text in context."""
-        if self.syntax_only:
+        if self.syntax_only or (self.error and not self.receipts):
             return ""
-        if self.failure_deferred:
-            return "".join(self.output).lstrip()[: self._attempted_end or 0].rstrip()
         stopped_early = self.error or self.repeat_review or self.scroll_skipped
-        if stopped_early and self._attempted_end is not None:
-            return "".join(self.output).lstrip()[: self._attempted_end].rstrip()
-        if self._invalid_tail:
-            return "".join(self.output).lstrip()[: self.parser.prefix_end].rstrip()
-        return self.parser.recovered or "".join(self.output)
+        output = "".join(self.output)
+        if self.failure_deferred or (stopped_early and self._attempted_end is not None):
+            output = output.lstrip()[: self._attempted_end or 0].rstrip()
+        elif self._invalid_tail:
+            output = output.lstrip()[: self.parser.prefix_end].rstrip()
+        elif self.parser.recovered:
+            return self.parser.recovered
+        return self.parser.history_text(output)
 
     def mark(self, phase, op=None, **extra):
         self.agent.emit("short_command", {"phase": phase, "at_ns": time.monotonic_ns(), "op": op, **extra})
@@ -273,6 +274,10 @@ class Decision:
                 if self.trace:
                     if parser.recovered:
                         self.trace.record("format_recovered", number=self.number, name=command.op)
+                    elif parser.repaired_text is command:
+                        self.trace.record(
+                            "format_recovered", number=self.number, name=command.op, reason="text_control"
+                        )
                     self.trace.record("command_ready", number=self.number, name=command.op, end=command.end)
                 # Capture the parser's offset now. Generation can be several
                 # commands ahead by the time the consumer learns of a failure.

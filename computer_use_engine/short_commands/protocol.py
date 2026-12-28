@@ -43,15 +43,18 @@ _CONTROL = re.compile(rf"\[\s*({_STRING}|[0-9]+)?\s*]")
 _POINT = re.compile(r"\(\s*(?:([0-9]+)\s*,\s*([0-9]+))?\s*\)")
 _POINTER = {"click", "double", "right"}
 _CHOICE = {"check", "uncheck", "select"}
+_NUMBER_TARGETS = _CHOICE | {"open", "click", "read", "fill", "scroll"}
 _TEXT = {"fill", "type", "paste"}
+_TEXT_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n", "\t": r"\t"})
 _CLOSERS = {"[": "]", "(": ")", "{": "}", "<": ">"}
 # Only plain narrative can precede a recoverable action. Never search through
 # quoted examples, other directives, code, or a possible command fragment.
 _AMBIGUOUS_INTRO = re.compile(
     r'[`|~@\[\]{}()<>$;=\\?？]|^["\']|^\s*(?:ASK|WAIT|BLOCKED|UNVERIFIED)\b'
+    r"|^(?:fill|type|paste|memo)(?![a-z])"
     r"|\b(?:done|example|not|never|instead|avoid|cancel|skip|don[’\']t)\b"
     r"|示例|举例|例如|比如|不(?:要|应|能|可|会|需|执行|点击)|禁止|请勿|取消执行|无需执行|仅供|忽略以下"
-    r"|(?<![a-z])(?:click|open|read|fill|scroll|wait)\s*[0-9]",
+    rf"|(?<![a-z])(?:{'|'.join(sorted(_NUMBER_TARGETS))}|wait)\s*[0-9]",
     re.IGNORECASE,
 )
 
@@ -99,8 +102,10 @@ def _prefix(source: str, end: str) -> tuple[Command, str]:
     if not verb:
         raise ValueError("Expected a desktop action")
     op = verb[0]
-    if op in {"open", "click", "read", "fill", "scroll"} and (number := _NUMBER.match(source, verb.end())):
-        if op == "scroll" and (not source.startswith((" ", "\t"), number.end()) or len(source.splitlines()) != 1):
+    if op in _NUMBER_TARGETS and (number := _NUMBER.match(source, verb.end())):
+        if (op in _CHOICE or op == "scroll") and len(source.splitlines()) != 1:
+            raise ValueError("Keep the action and its arguments on one line.")
+        if op == "scroll" and not source.startswith((" ", "\t"), number.end()):
             raise ValueError("Use scroll <control ID> <direction> [pages] on one line.")
         # Only the executor knows which catalogue or control tree the caller last saw.
         return Command(op, Target("number", int(number[1])), end=end), _remainder(number)
@@ -180,6 +185,16 @@ def _parse(source: str, end: str) -> Command:
     return _arguments(command, rest)
 
 
+def _repair_text(source: str, end: str) -> Command:
+    """Only the final quoted text argument can contain literal line breaks or tabs."""
+    command, rest = _prefix(source, end)
+    prefix = source[: len(source) - len(rest)]
+    if command.op not in _TEXT or not rest.startswith('"') or re.search(r"[\r\n]", prefix):
+        raise ValueError("Expected one quoted text argument. Escape line breaks and tabs.")
+    # Strict JSON decoding still checks the closing quote, extra arguments, escapes and Unicode.
+    return _arguments(command, rest.translate(_TEXT_ESCAPES))
+
+
 class _StreamText:
     """Decode a JSON string without ever releasing half an escape or surrogate pair."""
 
@@ -250,6 +265,22 @@ class Parser:
         self._position = 0
         self.prefix_end = 0
         self.recovered: str | None = None
+        self.repaired_text: Command | None = None
+        self._literal_controls = False
+        self._control_offsets: list[int] = []
+
+    def history_text(self, source: str) -> str:
+        """Escape only literal controls within a prefix already cut at its original wire offset."""
+        if not self._control_offsets:
+            return source
+        offset = len(source) - len(source.lstrip())
+        chars = list(source)
+        for position in self._control_offsets:
+            index = offset + position
+            if index >= len(chars):
+                break
+            chars[index] = chars[index].translate(_TEXT_ESCAPES)
+        return "".join(chars)
 
     def _explained(self, source: str) -> Command:
         """Accept one final action at clean EOF, never a suffix of an active stream."""
@@ -271,7 +302,7 @@ class Parser:
             raise ValueError("Expected a single desktop action.")
         parser = Parser()
         commands = [*parser.feed(line), *parser.finish()]
-        if len(commands) == 1:
+        if len(commands) == 1 and parser.repaired_text is None:
             command = commands[0]
             if command.end == "observe" and command.repeat == 1 and command.op != "type_end":
                 self.recovered = line
@@ -293,7 +324,12 @@ class Parser:
             if not source:
                 raise ValueError("Expected an action. Separate actions with | and omit any trailing |.")
             multiline = "\n" in source or "\r" in source
-            if not self._started and end == "observe" and multiline:
+            if self._literal_controls:
+                # A broken quoted command is never an explanation for an unrelated last line.
+                command = _repair_text(source, end)
+                self.repaired_text = command
+                self._literal_controls = False
+            elif not self._started and end == "observe" and multiline:
                 command = self._explained(source)
             elif source == "done" or source.startswith('"'):
                 if self._started or end == "|":
@@ -320,6 +356,11 @@ class Parser:
             self._stream.take(char)
             return
         if self._quoted:
+            if char in "\r\n\t":
+                if self._escaped:
+                    raise ValueError("Invalid escape before a literal line break or tab")
+                self._literal_controls = True
+                self._control_offsets.append(self._position - 1)
             if self._escaped:
                 self._escaped = False
             elif char == "\\":
@@ -394,4 +435,7 @@ def _parse_wrapped(source: str) -> list[Command]:
     if not body or body[1].lstrip().startswith(("`", "<")):
         raise ValueError("Expected a single line of desktop commands without additional text.")
     parser = Parser()
-    return [*parser.feed(body[1]), *parser.finish()]
+    commands = [*parser.feed(body[1]), *parser.finish()]
+    if parser.repaired_text is not None:
+        raise ValueError("Escape text controls in wrapped commands.")
+    return commands

@@ -55,6 +55,21 @@ def feedback(messages):
     return json.loads(body[0]["text"] if isinstance(body, list) else body)
 
 
+@pytest.mark.parametrize("line_break", ["\n", r"\n"])
+def test_terminal_lf_fill_keeps_only_the_committed_prefix_after_generation_is_interrupted(line_break):
+    raw = f'fill[3]"短稿{line_break}" | key{{Cmd'
+    inputs, device, records = run([SimpleNamespace(content=raw, finish_reason="length"), "done"])
+    device.execute.assert_called_once()
+    step = device.execute.call_args.args[0]
+    assert (step.op, step.value, step.end) == ("fill", "短稿\n", "|")
+    assert inputs[1][-2].content == r'fill[3]"短稿\n"'
+    result = feedback(inputs[1])
+    assert "interrupted" in result["error"]
+    assert [row["op"] for row in result["receipts"] if not row.get("automatic")] == ["fill"]
+    assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
+    assert sum(k == "format_recovered" for k, _ in records) == (line_break == "\n")
+
+
 @pytest.mark.parametrize(
     "invalid",
     ['"已读取第一项，接下来返回列表。"\n\nclick(2630)', '"第一项"|click(2630)', "click(2630)"],
@@ -133,6 +148,27 @@ def test_invalid_suffix_retains_only_the_real_prefix_and_its_receipts():
     assert "repair" not in str(inputs[2]) and "dispatched" in str(inputs[2])
 
 
+@pytest.mark.parametrize("buffered", [False, True])
+def test_literal_text_recovery_tracks_each_repair_without_losing_normal_actions(buffered):
+    raw = 'click 4|fill[8]"行1\n行2\n"|key{Tab}|paste"甲\t乙"|click 9'
+    inputs, device, records = run([raw, "done"], buffered=buffered)
+    assert [item.args[0].op for item in device.execute.call_args_list] == ["click", "fill", "key", "paste", "click"]
+    assert inputs[1][-2].content == raw.replace("\n", "\\n").replace("\t", "\\t")
+    assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
+    repairs = [r for k, r in records if k == "format_recovered"]
+    assert [(r["name"], r["reason"]) for r in repairs] == [("fill", "text_control"), ("paste", "text_control")]
+    assert [r["op"] for r in feedback(inputs[1])["receipts"]] == ["click", "fill", "key", "paste", "click"]
+
+
+def test_literal_text_recovery_keeps_only_dispatched_prefix_before_invalid_tail():
+    raw = '  click[7]|fill[8]"行1\n行2"|click[9]|错误后缀'
+    inputs, device, records = run([raw, "done"])
+    assert [item.args[0].op for item in device.execute.call_args_list] == ["click", "fill", "click"]
+    assert inputs[1][-2].content == r'click[7]|fill[8]"行1\n行2"|click[9]'
+    assert [r["name"] for k, r in records if k == "format_recovered"] == ["fill"]
+    assert "不要重放" in feedback(inputs[1])["remaining"]
+
+
 def test_tagged_tool_output_requests_raw_short_commands_without_executing_inner_text():
     raw = '<tool_call name="click">click[17]</tool_call>'
     inputs, device, _ = run([raw, "click 23", "done"])
@@ -144,22 +180,34 @@ def test_tagged_tool_output_requests_raw_short_commands_without_executing_inner_
 
 
 @pytest.mark.parametrize("reason", ["length", "content_filter"])
-def test_truncated_explanations_never_trigger_recovery(reason):
-    raw = SimpleNamespace(content="选择导出。\nclick[7]", finish_reason=reason)
+@pytest.mark.parametrize("source", ["选择导出。\nclick[7]", 'fill[3]"第一行\n第二行"'])
+def test_truncated_output_never_triggers_recovery(reason, source):
+    raw = SimpleNamespace(content=source, finish_reason=reason)
     inputs, device, records = run([raw, "done"])
     assert "interrupted" in feedback(inputs[1])["error"]
     assert all(k != "format_recovered" for k, _ in records)
     device.execute.assert_not_called()
 
 
-def test_sdk_failure_is_not_overwritten_by_an_already_parsed_invalid_suffix():
+@pytest.mark.parametrize("buffered,tail", [(False, ""), (True, ""), (True, "|key{Cmd")])
+def test_uncommitted_text_is_absent_from_history_after_interruption(buffered, tail):
+    raw = 'fill[3]"前文\n后文"' + tail
+    inputs, device, records = run([SimpleNamespace(content=raw, finish_reason="length"), "done"], buffered=buffered)
+    assert "interrupted" in feedback(inputs[1])["error"]
+    assert "前文" not in str(inputs[1])
+    assert [r["value"] for k, r in records if k == "output"] == [raw, "done"]
+    device.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("prefix", ["click[8]", 'fill[3]"第一行\n第二行"'])
+def test_sdk_failure_is_not_overwritten_by_an_already_parsed_invalid_suffix(prefix):
     device = Mock()
     device.execute.side_effect = ValueError("窗口已关闭")
     inputs = []
 
     async def stream(messages, **kwargs):
         inputs.append(messages)
-        yield SimpleNamespace(content="click[8]|invalid[5]" if len(inputs) == 1 else "done")
+        yield SimpleNamespace(content=prefix + "|invalid[5]" if len(inputs) == 1 else "done")
 
     async def interact():
         async with DeepCommandAgent(SimpleNamespace(stream=stream), config=AgentConfig(), executor=device) as agent:
@@ -168,7 +216,7 @@ def test_sdk_failure_is_not_overwritten_by_an_already_parsed_invalid_suffix():
     asyncio.run(interact())
     info = feedback(inputs[-1])
     assert info["error"] == "窗口已关闭" and "repair" not in info
-    assert inputs[-1][-2].content == "click[8]"
+    assert inputs[-1][-2].content == prefix.replace("\n", "\\n")
 
 
 def test_detail_is_specific_and_format_escalation_resets_on_an_accepted_action():

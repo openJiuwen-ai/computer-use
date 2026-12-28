@@ -2,11 +2,18 @@
 
 """The ordinary agent labels only SDK-published references in the delivered view."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 from computer_use.identity import FrozenRecord
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.interaction.read.presentation.headers import (
+    InterfaceHeader,
+    MemberHeading,
+    interface_header,
+    member_heading,
+)
 from computer_use.session.observation import CapturedTextDocument, bind_observation_presentation, lazy_observation
 
 from computer_use_agent.ordinary_stream import _display
@@ -49,10 +56,73 @@ def test_controls_label_only_the_delivered_tree_and_keep_its_text_and_png_paired
     bind_observation_presentation(observation, SimpleNamespace(parts=(tree,), text=body), b"png")
     label, image = _blocks(observation)
     header, delivered = label["text"].split("\n", 1)
-    assert "控件" in header and "[编号]" in header
+    assert header == "控件树（裸编号优先指控件，也可写 [编号]）"
     assert delivered == body == observation.text
     assert image == {"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}
     assert tree.prepared.refs == ("147",)
+
+
+def test_mixed_tree_pairs_projected_window_titles_with_real_commands_despite_number_collisions():
+    current = MemberHeading(0, "计划", "a", True, True, True, None, "none", False, True, True)
+    other = MemberHeading(7, "记录", "b", False, False, False, 42, "known", False, True, False)
+    blank = replace(other, ref=15, native_window="c", title="")
+    menu = replace(other, ref=20, content_kind="menu")
+    popup = replace(other, ref=21, content_kind="popup")
+    unknown = replace(other, ref=22, content_kind="unknown")
+    hosted = replace(other, ref=23, content_host=7)
+    members = (other, blank, current, menu, popup, unknown, hosted)
+    header = InterfaceHeader("编辑器", "application", None, 0, 0, "member", members, (), {}, 0)
+    tree = DisplayTree(SimpleNamespace(refs=("0", "7", "41")))
+    parts = (DisplayText("interface_header", (header,)), DisplayText("member_heading", (current,)), tree)
+    body = (
+        interface_header(header)
+        + "\n"
+        + member_heading(current)
+        + "\n0 window 计划\n7 button 新建\n41 Value: window=44"
+    )
+    original = replace(header, application_ref=99, windows=(current, replace(other, ref=83, title="旧标题")))
+    source = lazy_observation(DisplayDocument((DisplayText("interface_header", (original,)), tree)))
+    bind_observation_presentation(source, SimpleNamespace(parts=parts, text=body), b"png")
+    label, image = _blocks(source)
+    guide = label["text"].removesuffix(body)
+    assert all(item in guide for item in ("应用 @0", '@w0 "计划"', '@w7 "记录"', '@w15 ""'))
+    assert all(item in guide for item in ("切换 open@w7", "查看 read@w7", "read@w0|read@w7"))
+    assert all(f"@w{ref}" not in guide for ref in (20, 21, 22, 23, 41, 42, 44, 83))
+    assert "@99" not in guide and "旧标题" not in guide
+    assert label["text"].endswith(body)
+    assert image == {"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}
+
+
+def test_mixed_tree_guides_explicit_window_access_even_outside_the_read_scope():
+    current = MemberHeading(3, "文档", "a", True, True, True, None, "none", False, True, True)
+    other = MemberHeading(7, "文档", "b", False, False, False, None, "none", False, False, False)
+    header = InterfaceHeader("编辑器", "window", 3, 3, 3, "member", (current, other), (), {}, 0)
+    for ref in ("7", "25"):
+        parts = (DisplayText("interface_header", (header,)), DisplayTree(SimpleNamespace(refs=(ref,))))
+        body = interface_header(header) + f"\n{ref} button 新建"
+        view = lazy_observation(SimpleNamespace(parts=parts, text=body))
+        (label,) = _blocks(view)
+        guide = label["text"].removesuffix(body)
+        assert '@w3 "文档"' in guide and '@w7 "文档"' in guide
+        assert "open@w7" in guide and "read@w3|read@w7" in guide
+        assert label["text"].endswith(body)
+
+
+def test_mixed_tree_does_not_advertise_strict_or_unpublished_sources():
+    current = MemberHeading(1, "可见", "a", True, True, True, None, "none", False, True, True)
+    other = MemberHeading(2, "不可用", "b", False, False, False, None, "none", False, True, False)
+    tree = DisplayTree(SimpleNamespace(refs=("1",)))
+    header = InterfaceHeader("编辑器", "window", 1, 1, 1, "member", (current, other), (), {}, 0)
+    for excluded in (
+        replace(header, directory={"strictWindow": True}),
+        replace(header, windows=(current, replace(other, in_scope=False, expanded=True))),
+        replace(header, windows=(current, replace(other, expanded=True))),
+        replace(header, windows=(current, other, replace(other, native_window="dup"))),
+    ):
+        parts = (DisplayText("interface_header", (excluded,)), tree)
+        body = interface_header(excluded) + "\n1 button 打开"
+        (label,) = _blocks(lazy_observation(SimpleNamespace(parts=parts, text=body)))
+        assert "@w" not in label["text"].removesuffix(body)
 
 
 def test_desktop_distinguishes_application_and_window_references():

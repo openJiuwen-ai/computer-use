@@ -14,6 +14,7 @@ from computer_use.session.results import displayed_read
 from computer_use_agent import AgentConfig
 from computer_use_agent.cli.panel_session import Session
 from computer_use_agent.ordinary import DeepCommandAgent
+from computer_use_agent.ordinary_display import CONTROL_HEADER
 
 
 def _run(actions, views, targets=None, *, executed=None):
@@ -112,7 +113,7 @@ def test_text_only_fallback_ignores_temporary_source_numbers_without_rewriting_v
     views = [
         (
             (
-                f'控件树（裸编号指控件，也可写 [编号]）\nInterface source {ref}: "" (not expanded); window={ref} (unclassified)'
+                f'{CONTROL_HEADER}Interface source {ref}: "" (not expanded); window={ref} (unclassified)'
                 "\n148 文本栏 Value: 不变"
             ),
             str(ref).encode(),
@@ -136,7 +137,7 @@ def test_protected_values_do_not_get_quoted_in_feedback():
 
 def test_popup_reopening_with_new_ids_does_not_hide_the_same_wrong_coordinate_result():
     actions = ["click(340, 350)", "click[153]", "click(340,350)", "click 153", "click 337"]
-    original = "控件树（裸编号指控件，也可写 [编号]）\n152 时长 2小时 | 153 展开"
+    original = CONTROL_HEADER + "152 时长 2小时 | 153 展开"
     states = [original, original + "\n329 1小时", original, original + "\n337 1小时", "时长 1小时"]
     calls = _run(actions, [(state, f"frame{i}".encode()) for i, state in enumerate(states)])
     assert not _hint(calls[0]) and not _hint(calls[1])
@@ -280,7 +281,7 @@ def test_no_progress_guidance_is_in_the_system_message_only_until_the_view_chang
 def _scroll_views(positions):
     return [
         (
-            f"控件树（裸编号指控件，也可写 [编号]）\nWindow 2\n12 scroll bar Value: {position}\n13 Value: 第 {position} 行",
+            f"{CONTROL_HEADER}Window 2\n12 scroll bar Value: {position}\n13 Value: 第 {position} 行",
             f"frame-{index}".encode(),
         )
         for index, position in enumerate(positions)

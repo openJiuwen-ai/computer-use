@@ -83,10 +83,11 @@ def opened():
     }
 
 
-def test_select_uses_the_only_exact_option_below_the_target(sdk):
+@pytest.mark.parametrize("selection", ['select[1]"每天"', 'read|select 1 "每天"'])
+def test_select_uses_the_only_exact_option_below_the_target(sdk, selection):
     task, app, controls = sdk
     app.read.return_value = tree(opened())
-    receipt, observed = task.run(['select[1]"每天"'])
+    *_, receipt, observed = task.run([selection])
     assert observed["ok"] and receipt["target"] == 4 and receipt["status"] == "dispatched"
     assert receipt["label"] == "每天"
     controls[1].click.assert_not_called()

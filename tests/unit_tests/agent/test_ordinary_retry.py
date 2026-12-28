@@ -105,7 +105,7 @@ def test_long_list_recommends_selection_by_exact_label_before_manual_navigation(
     options = "".join(f"\n    {i} Description: 项目{i}" for i in range(11, 22))
     text = f"  5 menu button 类型\n   10 list{options}"
     hint = command_hints("填写表单", [], view_text=text)
-    assert "select[" in hint and hint.index("select[") < hint.index("key{PageUp}")
+    assert hint.index('select 3 "完整选项文本"') < hint.index("key{PageUp}")
 
 
 def test_deferred_failure_recommends_a_keyboard_alternative_after_the_latest_view():
