@@ -173,7 +173,7 @@ namespace ComputerUse.Windows
                         nodes.Remove(nodeOrder.Dequeue());
                 }
             }
-            else if (method == "inspect" && Equals(result["kind"], "inputContext") && active && original != null && original["node"] == null && !selectionAimed)
+            else if (method == "inspect" && Equals(result["kind"], "inputContext") && active && original != null && !NativeBinding.IsGlobal(original) && original["node"] == null && !selectionAimed)
             {
                 var binding = Wire.Object(result["binding"]);
                 Location location;
@@ -257,8 +257,11 @@ namespace ComputerUse.Windows
                 beganAt = Now;
                 activity++;
                 lastNotice = 0;
-                // A read-only connection never invents a location. Directed
-                // operations cannot inherit an earlier physical arrow either.
+                // Global bindings contain only session and global. Their
+                // position is supplied by Notice, never by a UIA window.
+                if (NativeBinding.IsGlobal(binding))
+                    return;
+                // Directed operations cannot inherit a physical arrow.
                 if (binding["surface"] != null)
                     SetTarget(null, null);
             }
@@ -306,8 +309,9 @@ namespace ComputerUse.Windows
                     return;
                 lastNotice = sequence;
                 var point = new PointF(Convert.ToSingle(notice["x"]), Convert.ToSingle(notice["y"]));
-                var window = Selected(binding);
-                if (binding["surface"] != null && window == null)
+                bool global = NativeBinding.IsGlobal(binding);
+                var window = global ? null : Selected(binding);
+                if (!global && binding["surface"] != null && window == null)
                 {
                     SetTarget(null, null);
                     return;
