@@ -199,7 +199,7 @@ import CoreGraphics
                                 "nativeAXAttributeQueries", "nativeActionIntents", "nativeWindowScope",
                                 "nativeWindowCloseBinding", "nativeWindowCloseRecovery",
                                 "nativeKeyboardIntents", "nativeApplicationCommand", "nativeTextInput",
-                                "nativeActuators", "nativeTextReplacement",
+                                "nativeActuators", "nativeTextReplacement", "nativeTextSelectionV1",
                                 "nativeSelectedText", "nativeEditorPreparation", "nativePointer",
                                 "nativeElementPointer", "nativeElementScroll", "nativeScrollAnchor",
                                 "nativeScrollAncestorAnchor", "nativeSelectionBasis",

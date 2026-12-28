@@ -10,6 +10,7 @@ enum NativeInputUnit: Equatable {
     case selection(NativeSelectionContract)
     case textValue(NativeElementControl.TextValueContract)
     case selectedText(NativeSelectedTextUnit.Contract)
+    case literalSelection
     case documentText(NativeDocumentTextEdit.Contract)
     case receiverContext(NativeReceiverPreparation.Contract)
     case cellSelection(NativeCellSelectionPreparation.Contract)
@@ -44,7 +45,7 @@ enum NativeInputUnit: Equatable {
             if let description { action["description"] = description }
             wire["action"] = action
         case .textValue(let contract): wire["unit"] = contract.unit
-        case .documentText: wire["unit"] = "native_text_edit"
+        case .documentText, .literalSelection: wire["unit"] = "native_text_edit"
         case .selectedText(let contract):
             wire["unit"] = "native_text_edit"
             if contract.webKitRange == nil || contract.webKitRange?.markedField != nil { wire["channel"] = "editor" }
@@ -77,6 +78,7 @@ enum NativeInputUnit: Equatable {
     private var preparationImpact: [String: String] {
         var value = ["mouse": "no", "keyboard": "no", "activation": "no", "clipboard": "no"]
         switch self {
+        case .literalSelection: break
         case .textValue, .documentText, .selection, .cellSelection, .scroll, .launch, .applicationCommand, .presentedMenuKey: break
         case .selectedText(let contract):
             if contract.webKitRange == nil, contract.chromiumRange == nil { value["activation"] = "yes" }

@@ -343,6 +343,12 @@ print(last.status)
 Read `last.observation` when a decision depends on the UI. A matching `app.read()` also supplies the pending observation.
 A later failure leaves earlier inputs in place. Check the original target before retrying. See [multi-step scripts](docs/mcp.en.md).
 
+On macOS, `field.select_text(literal, expected_value=observed_full_value)` selects one unique occurrence
+in a control that supports numeric AX selections. Whitespace is significant. The driver checks the current
+value and reads back the UTF-16 range on the same element. It sends no keys and inserts no text.
+Use `observe=False` to skip the separate post-action observation while retaining this range check.
+If the effect is uncertain, inspect the control again. Check the receiver before sending global input.
+
 Use `control.state_in(observation)` to inspect a captured checkbox without another query.
 When the app supplies a unique completion message, `status.read(until_text=expected, timeout_ms=1800)`
 checks the same control and returns the last observation. If the app replaces its message

@@ -56,8 +56,8 @@ class Cleanup(str, Enum):
 
 INTENTS = frozenset(
     (
-        "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag", "launch",
-        "closeWindow", "reopen", "showWindow", "drag_begin", "drag_move", "drag_end",
+        "click", "focus", "selectText", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
+        "launch", "closeWindow", "reopen", "showWindow", "drag_begin", "drag_move", "drag_end",
     )
 )
 

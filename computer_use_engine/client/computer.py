@@ -1303,6 +1303,32 @@ class Element:
         return self._act("scroll", dict(direction=direction, pages=pages))
 
     @synchronous
+    def select_text(self, text, *, expected_value, observe=True):
+        """Select one exact literal in this element's unchanged full value.
+
+        The bound macOS text control must support a numeric AX range. This
+        operation neither sends keys nor inserts text. Its confirmation is
+        separate from the optional post-action observation.
+        """
+        if observe is not True and observe is not False:
+            raise local_failure("observe must be a boolean")
+        if not isinstance(text, str) or not text or not isinstance(expected_value, str):
+            raise local_failure("select_text requires a nonempty literal and the full expected text value")
+        try:
+            expected_value.encode("utf-16-le")
+        except UnicodeEncodeError as error:
+            raise local_failure("select_text requires a Unicode value") from error
+        offset = expected_value.find(text)
+        if offset < 0 or offset != expected_value.rfind(text):
+            raise local_failure("select_text requires one exact occurrence in the expected value")
+        if "nativeTextSelectionV1" not in self._controller.transport.capabilities:
+            raise local_failure("This driver cannot select literal text.", "unsupported_operation", "select_text")
+        request = ActOnElement(
+            self._owner, self._snapshot, "selectText", {"text": text, "expectedValue": expected_value}, observe=observe
+        )
+        return operation(lambda: self._controller.run(request))
+
+    @synchronous
     def type_text(self, text, *, replace=False):
         text = _text(text, controller=self._controller)
         # pylint: disable-next=unidiomatic-typecheck

@@ -47,6 +47,8 @@ def deliveries(intent: Intent, target: OperationTarget) -> tuple[str, ...]:
         return ("pointer_sequence",)
     if intent.kind == "scroll":
         return ("native_scroll", "pointer_sequence")
+    if intent.kind == "selectText":
+        return ("native_text_edit",)
     if intent.kind == "insert":
         return ("native_text_edit", "key_sequence")
     if intent.kind == "replace":
