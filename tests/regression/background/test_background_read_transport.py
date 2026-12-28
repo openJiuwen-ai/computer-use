@@ -108,6 +108,31 @@ def test_window_visibility_begin_result_reaches_read_lease(requested, prepared):
     asyncio.run(run())
 
 
+def test_foreground_uia_tree_uses_only_its_negotiated_window_options(native_read):
+    async def run():
+        connection = ReplyConnection({"result": _observation("windows")}, platform="windows")
+        connection._hello["capabilities"] += ("nativeStrictWindowRead", "nativeUiaReadV2")
+        port = ConnectionPort(connection, HostPolicy())
+        port._operations["operation"] = (connection.session_identity, None)
+        target = Binding("session", None, None, "surface", node="root")
+
+        async def sample():
+            await port.nodes(
+                "operation", target, ["ControlType", "Name"], 20, 10, 30000, scope_kind="window",
+                strict_window=True, visible_only=True,
+            )
+
+        with pytest.raises(ValueError, match="foreground tree"):
+            await sample()
+        connection._hello["capabilities"] += ("nativeForegroundUiaV1",)
+        await sample()
+        query = connection.sent[0]["params"]["query"]
+        assert query["strictWindow"] is query["visibleOnly"] is True
+        assert not {"viewportFeedback", "focusedElement", "actionDetail"} & query.keys()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("feedback", [True, False])
 def test_only_automatic_foreground_feedback_can_limit_unfocused_outlines(native_read, feedback):
     async def run():

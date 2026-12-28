@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -14,12 +15,20 @@ from threading import Lock
 
 from computer_use import App, ClickOption, Computer, ComputerUseError, Frame
 from computer_use import Observation as Capture
+from computer_use.interaction.read.delivery import repeat
 from computer_use.session.results import display_read_results
+from computer_use.session.window_catalogue import is_foreground_window
 from PIL import Image
 
 from . import evidence
 from .catalogue import Catalogue
 from .protocol import Action
+
+_MISSING = re.compile(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", re.MULTILINE)
+
+
+class _MissingTree(ValueError):
+    """No actionable tree. An opted-in desktop can still supply its own pixels."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,10 +64,24 @@ class Observation:
     _windows: tuple[int, ...] = ()
     _native: object | None = field(default=None, repr=False)
     _member: bool = False
+    _platform: str | None = None
 
-    def state(self) -> dict:
-        """A copy of only this observation's public AX, image grid and text position."""
-        return json.loads(self._state)
+    def state(self, *, after: Observation | None = None) -> dict:
+        """Optionally compare with the last observation retained by this consumer."""
+        state = json.loads(self._state)
+        if (
+            after is not None and after._owner is self._owner and after.id < self.id
+            and self._app is not None and self._app is after._app
+            and self._native == after._native and self._windows == after._windows
+            and "Tree: full" in state.get("tree", "")
+        ):
+            old, new = after.state().get("tree", ""), state["tree"]
+            if "Tree: full" not in old:
+                return state
+            mode, body = repeat.from_baseline(old, new, age=(self.finished_ns - after.finished_ns) / 1e9)
+            if mode != "patch" or _patch_preserves_structure(old, new):
+                state["tree"] = body
+        return state
 
     def belongs_to(self, owner: object) -> bool:
         return self._owner is owner
@@ -98,9 +121,35 @@ class Observation:
         if point:
             feedback["image_xy"] = point
         inline = role == "menu_item" and self._native is not None and details.get("window") == self._native
-        if implicit_click and (role in {"checkbox", "check_box"} or inline):
+        space = (details.get("geometry.bounds") or {}).get("space")
+        mac = self._platform == "macos" or (not self._platform and space == "macos:screen")
+        if mac and implicit_click and (role in {"checkbox", "check_box"} or inline):
             feedback["semantic"] = True
         return feedback
+
+
+def _patch_preserves_structure(old, new):
+    # The SDK patch is keyed by reference. It cannot describe a move, a
+    # repeated reference, or changes to a directory, focus note or grid row.
+    def structure(tree):
+        rows, refs = [], set()
+        for line in tree.splitlines():
+            match = re.match(r"^(\s*)(\d+)\s+", line)
+            if not match:
+                rows.append((None, line))
+            elif match[2] in refs:
+                return None, None
+            else:
+                refs.add(match[2])
+                rows.append((match[2], match[1]))
+        return rows, refs
+
+    before, old_refs = structure(old)
+    after, new_refs = structure(new)
+    if before is None or after is None:
+        return False
+    common = old_refs & new_refs | {None}
+    return [row for row in before if row[0] in common] == [row for row in after if row[0] in common]
 
 
 class Screen:
@@ -127,6 +176,14 @@ class Screen:
             self.start()
             frame = self.stream.latest(timeout=2)
             deadline = time.monotonic() + 0.1
+            if frame.confirmed_at < floor and frame.confirmed_monotonic_ns is not None:
+                # Wait in the ring without copying stale pixels. A quiet producer
+                # can request a real sample while retaining its capture session.
+                try:
+                    frame = self.stream.latest(confirmed_after=self.stream.checkpoint(), timeout=0.25)
+                except ComputerUseError as exc:
+                    if exc.code != "observation_unavailable":
+                        raise
             while frame.confirmed_at < floor and time.monotonic() < deadline:
                 time.sleep(0.008)
                 frame = self.stream.latest(timeout=2)
@@ -174,7 +231,11 @@ def _compact(text: str) -> str:
 class Desktop:
     """Applications, windows and element numbers belong to the session that supplied them."""
 
-    def __init__(self, mode: str, max_side: int, *, app=None, title=None, prefer_diff=False):
+    def __init__(
+        self, mode: str, max_side: int, *, app=None, title=None, prefer_diff=False,
+        allow_image_fallback=False, on_demand=False,
+    ):
+        self._image_fallback = allow_image_fallback and not app and mode == "hybrid"
         self._full = not prefer_diff
         self._scope = None
         self._name = app
@@ -199,7 +260,13 @@ class Desktop:
                     raise ValueError(f"Expected one exact window, found {len(matches)}")
                 self._scope = matches[0]
                 self.ax.show_window(window=self._scope.window_ref)
-            self.screen = Screen(connect(), max_side) if not app and mode != "ax" else None
+            self.screen = None
+            if not app and mode != "ax":
+                # On demand the desktop stream can warm the Windows input driver
+                # during the first UIA read. Continuous sampling retains a separate
+                # connection so a refresh never queues behind a long input.
+                share = sys.platform == "win32" and on_demand and mode == "hybrid"
+                self.screen = Screen(self.writer if share else connect(), max_side)
             self._encoder = (
                 stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame"))
                 if self.screen
@@ -227,26 +294,40 @@ class Desktop:
                 if error.code not in {"element_not_found", "ambiguous_target", "stale_target"}:
                     raise
                 continue
-            for window in windows:
-                if window.app_is_foreground:
-                    self._front = name
-                    return self.ax.app(window.app_id)
+            candidates_for_app = [w for w in windows if w.app_is_foreground]
+            if candidates_for_app:
+                self._front = name
+                active = next((w for w in candidates_for_app if is_foreground_window(w)), None)
+                ref = active.window_ref if active and len(candidates_for_app) > 1 else None
+                return self.ax.app(candidates_for_app[0].app_id), ref
         caption = self.ax.read(view="image", visual="never").text
         found = re.search(r'^Foreground: ("(?:[^"\\]|\\.)*"); computer\.app\((\d+)\)$', caption, re.MULTILINE)
         if not found:
-            raise RuntimeError("No foreground window identified by the SDK")
+            raise _MissingTree("No foreground window identified by the SDK")
         self._front = json.loads(found[1])
-        return self.ax.app(int(found[2]))
+        return self.ax.app(int(found[2])), None
 
     def _foreground_tree(self):
         with self._lock, display_read_results(lambda _: None):
-            app = self._foreground()
-            capture = app.read(view="tree", full=self._full, visual="never")
-            if not capture.text.strip():
-                raise ValueError("Missing foreground AX tree")
+            app, ref = self._foreground()
+            scope = {"window": ref} if ref is not None else {}
+            capture = app.read(view="tree", full=self._full, visual="never", **scope)
+            if not capture.text.strip() or _MISSING.search(capture.text):
+                raise _MissingTree("Missing AX tree in SDK observation")
             return app, capture, time.time()
 
     def _read_ax(self, issues):
+        try:
+            return self._read_foreground(issues)
+        except (_MissingTree, ComputerUseError) as exc:
+            if not self._image_fallback or isinstance(exc, ComputerUseError) and (
+                exc.effect != "none" or exc.code not in {"observation_unavailable", "observation_incomplete", "stale_target"}
+            ):
+                raise
+            issues.append(str(exc))
+            return None, None, time.time()
+
+    def _read_foreground(self, issues):
         try:
             return self._foreground_tree()
         except ComputerUseError as exc:
@@ -276,7 +357,7 @@ class Desktop:
             app, capture, ended = self._read_ax(issues)
         finally:
             opening.result()
-        changed = capture.text != self._paired_text
+        changed = capture is None or capture.text != self._paired_text
         new_input = floor > self._last_input
         barrier = max(floor, ended) if changed or new_input else self._paired_floor
         if new_input and not changed:
@@ -285,17 +366,17 @@ class Desktop:
                 next_app, other, checked = self._read_ax(issues)
             finally:
                 image = pending.result()
-            if other.text != capture.text:
+            if other is None or other.text != capture.text:
                 app, capture, barrier = next_app, other, max(floor, checked)
                 if image.frame.confirmed_at < barrier:
                     image = self.screen.read(barrier)
         else:
             image = self.screen.read(barrier)
-        self._paired_text, self._paired_floor, self._last_input = capture.text, barrier, floor
+        self._paired_text, self._paired_floor, self._last_input = capture.text if capture else None, barrier, floor
         return app, capture, image
 
     def sample(self, owner: object, seq: int, floor: float) -> Observation:
-        started = time.monotonic_ns()
+        started = time.perf_counter_ns()
         issues = []
         app = capture = image = None
         if self._scope:
@@ -316,12 +397,10 @@ class Desktop:
             app, capture, _ = self._read_ax(issues)
         else:
             image = self.screen.read(floor)
-        if capture and (
-            not capture.text.strip()
-            or re.search(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", capture.text, re.MULTILINE)
-        ):
+        if self._scope and (not capture.text.strip() or _MISSING.search(capture.text)):
             raise ValueError("Missing AX tree in SDK observation")
-        meta = evidence.directory(capture, scoped=bool(self._scope)) if self._mode == "hybrid" else {}
+        with display_read_results(lambda _: None):
+            meta = evidence.directory(capture) if capture and self._mode == "hybrid" else {}
         current = evidence.current_window(meta)
         tree = capture.text if capture else ""
         if self._scope:
@@ -331,6 +410,8 @@ class Desktop:
             "title": current.get("title", ""),
             "tree": tree,
         }
+        if capture is None and self._image_fallback:
+            state.update(app="", accessibility="unavailable")
         if capture and not self._scope and "reports focus" in tree:
             with self._lock, display_read_results(lambda _: None):
                 hint = evidence.selection(capture, app)
@@ -342,13 +423,15 @@ class Desktop:
                 "width": image.width,
                 "height": image.height,
                 "area": "selected window" if self._scope else "primary display",
-                "accessibility": "same window read" if self._scope else "foreground app, sampled concurrently",
+                "accessibility": "same window read" if self._scope else (
+                    "foreground app, sampled concurrently" if capture else "unavailable"
+                ),
             }
             text = f"Image {image.width}x{image.height} px (0,0 top left)\n" + text
         return Observation(
             seq,
             started,
-            time.monotonic_ns(),
+            time.perf_counter_ns(),
             text.rstrip("\n"),
             image,
             tuple(issues),
@@ -359,6 +442,7 @@ class Desktop:
             evidence.published_windows(tree, meta.get("windows", [])),
             current.get("native_window") if current.get("current") else None,
             meta.get("input_state") == "member",
+            meta.get("platform"),
         )
 
     @contextmanager

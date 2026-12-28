@@ -1,16 +1,13 @@
-"""Read optional evidence only from public SDK captures, retaining original references."""
+"""Read optional evidence from frozen SDK captures, retaining original references."""
 
 import json
 import math
 import re
 
-# SDK contextual grids can attach row and column annotations to the same
-# element. Neither number is an element reference.
-GRID_PREFIX = r"(?:Row \d+(?: \(column unknown\))?: )?(?:Column \d+: |\(column unknown\) )?"
-_LABEL_REF = re.compile(
-    r"(?:^[ \t]*| \| )" + GRID_PREFIX + r"(?:[^\W\d_][\w -]*: )?(\d+) (?=\S)",
-    re.MULTILINE,
-)
+from computer_use.interaction.read.presentation.content import DisplayText
+from computer_use.interaction.read.presentation.headers import InterfaceHeader
+from computer_use.session.observation import observation_document
+
 _FIELD = re.compile(r'^\t"([\w.]+)": (.+)$', re.MULTILINE)
 _WINDOW_HEADER = re.compile(r"^(?:Window|[\w -]+ source) ([0-9]+):.*; window=\1(?: |$)", re.MULTILINE)
 _DIRECTORY = re.compile(r"Windows in read scope, not expanded \(([0-9]+)\)")
@@ -18,13 +15,8 @@ _MEMBER = re.compile(r'^\twindow=([0-9]+) ("(?:[^"\\]|\\.)*")(?: \([^\n]*\))?$')
 _METADATA = "Captured interface metadata: "
 _QUOTED = r'"(?:[^"\\\n]|\\.)*"'
 _SINGLE = re.compile(
-    rf"Window (\d+)(?:: ({_QUOTED}))?, App: ({_QUOTED}); "
+    rf"Window (\d+)(?:: ({_QUOTED}))?, App: ({_QUOTED})(?: \(window scope\))?; "
     r"computer\.app\((\d+)\)\.read\(window=\1\)\."
-)
-_TREE_GUIDE = re.compile(
-    r"(?:Reported AX focus in window (\d+) at capture: element \d+\.\n)?"
-    r"(?:Foreground view\. Content scoped to the viewport\. Action discovery skipped\.\n)?"
-    r"(?:Index is 0-based\.(?: Row/Column are 1-based\.)?\n)?"
 )
 
 
@@ -53,47 +45,25 @@ def metadata(observation):
     return json.loads(line)
 
 
-def desktop_metadata(observation):
-    """Project public AX fields from a full, single-window read.
-
-    Unscoped read_details can render the entire retained interface, even for a
-    short page of metadata. The SDK omits a single title when the root's name
-    already carries it. Accept only that explicit header and its bound root.
-    No field is carried across observations. Ambiguity uses the full directory.
-    """
-    text = observation.text
-    header, sep, body = text.partition("\nTree: full\n")
-    if header and sep and body.startswith("AX: collected; Image: not requested.\n"):
-        first, *notes = header.splitlines()
-        match = _SINGLE.fullmatch(first)
-        if match and all(line.startswith("Directory partial: ") for line in notes):
-            # These SDK guide lines precede the root on focused or gridded
-            # pages. Never scan ahead through an unrecognized directory.
-            guide = _TREE_GUIDE.match(body, body.index("\n") + 1)
-            if guide[1] is not None and guide[1] != match[1]:
-                return metadata(observation)
-            ref = _LABEL_REF.match(body, guide.end())
-            if ref:
-                try:
-                    root = fields(observation, int(ref[1]))
-                    name = json.loads(match[2]) if match[2] else root.get("name")
-                    if root.get("role") == "window" and root.get("window") is not None and isinstance(name, str):
-                        return {
-                            "application": json.loads(match[3]),
-                            "application_ref": int(match[4]),
-                            "input_state": "member",
-                            "windows": [
-                                {
-                                    "current": True,
-                                    "ref": int(match[1]),
-                                    "native_window": root["window"],
-                                    "title": name,
-                                }
-                            ],
-                        }
-                except (ValueError, LookupError, TypeError):  # Incomplete retained details need the full path.
-                    pass
-    return metadata(observation)
+def _directory(header: InterfaceHeader):
+    # Project only the fields used by this interface. Serializing the entire
+    # captured diagnostic document to obtain the first page can cost seconds.
+    return {
+        "application": header.application,
+        "platform": header.directory.get("platform"),
+        "input_state": header.input_state,
+        "windows": [
+            {
+                "ref": row.ref,
+                "native_window": row.native_window,
+                "title": row.title,
+                "in_scope": row.in_scope,
+                "expanded": row.expanded,
+                "current": row.current,
+            }
+            for row in header.windows
+        ],
+    }
 
 
 def fields(observation, ref):
@@ -121,6 +91,12 @@ def published_windows(text, windows):
     """
     found = {int(n) for n in _WINDOW_HEADER.findall(text)}
     by_id = {w["ref"]: w for w in windows if "ref" in w}
+    first = _SINGLE.fullmatch(text.partition("\n")[0])
+    if first:
+        ref = int(first[1])
+        item = by_id.get(ref)
+        if item and item.get("in_scope") and (not first[2] or json.loads(first[2]) == item.get("title")):
+            found.add(ref)
     remaining = 0
     for line in text.split("\n"):
         if line.startswith(("Tree:", "AX: ")):
@@ -148,9 +124,17 @@ def published_windows(text, windows):
     return tuple(idx for idx in by_id if idx in found)
 
 
-def directory(capture, *, scoped=False):
+def directory(capture):
+    document = observation_document(capture)
+    if document is not None:
+        for part in getattr(document, "parts", ()):
+            if isinstance(part, DisplayText) and part.kind == "interface_header":
+                header = part.values[0]
+                if isinstance(header, InterfaceHeader):
+                    return _directory(header)
+        return {}
     try:
-        return metadata(capture) if scoped else desktop_metadata(capture)
+        return metadata(capture)
     except (ValueError, LookupError, AttributeError, TypeError):
         # A directory is optional. Never infer a binding from an unrelated read.
         return {}
@@ -241,7 +225,7 @@ def selection(capture, app):
 
 def image_point(attributes, image):
     box = attributes.get("geometry.bounds") or {}
-    if box.get("space") != "macos:screen" or box.get("valid") is False:
+    if box.get("space") not in ("macos:screen", "windows:screen") or box.get("valid") is False:
         return None
     rect = [box.get(k) for k in ("x", "y", "width", "height")]
     if not all(isinstance(n, (float, int)) and math.isfinite(n) for n in rect):

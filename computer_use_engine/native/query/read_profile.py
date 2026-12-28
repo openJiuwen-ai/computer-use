@@ -22,6 +22,19 @@ MACOS_MENU_SHORTCUT_FIELDS = (
     "AXMenuItemCmdGlyph",
 )
 
+# Keep the observed identity, geometry, window boundary and control state.
+# Embedded objects, line layout, virtualized items and cross-tree discovery
+# belong to the full read, not every frame of a foreground window.
+_UIA_FOREGROUND_FIELDS = (
+    "ControlType", "Name", "LocalizedControlType", "AutomationId", "HelpText",
+    "NativeWindowHandle", "BoundingRectangle", "IsOffscreen", "IsEnabled", "HasKeyboardFocus",
+    "IsKeyboardFocusable", "IsPassword", "SelectionItem.IsSelected", "Toggle.ToggleState",
+    "ExpandCollapse.ExpandCollapseState", "Window.IsModal", "Value.Value", "Value.IsReadOnly",
+    "RangeValue.Value", "GridItem.Row", "GridItem.Column", "AccessKey", "AcceleratorKey",
+    "Text.DocumentRange", "Text.Selection", "Text.CaretRange",
+    "UIA.ReferenceScope", "UIA.ReferenceScopeEvidence", "Win32.WindowContentScope",
+)
+
 
 # Element text pages retain the binding and captured text. Skip only known
 # presentation fields. Identity (including row/column ranges), selection,
@@ -46,9 +59,9 @@ def _uia_fields(fields, features, options):
     ):
         if capability not in features:
             omitted.update(keys)
-    if "nativeUiaTextLines" in features:
+    if "nativeUiaTextLines" in features and "Text.LineRanges" in fields:
         options["primary_fields"] = ["Text.LineRanges"]
-    if "nativeUiaTextContext" in features:
+    if "nativeUiaTextContext" in features and "Text.CaretRange" in fields:
         options["focused_fields"] = ["Text.CaretRange"]
     return [name for name in fields if name not in omitted]
 
@@ -68,11 +81,15 @@ def _ax_fields(fields, request, features, options):
 
 
 def _foreground_window_query(request, platform, features):
-    if platform != "macos" or not reading_foreground_tree.get() or request.scope_kind != "window":
+    if not reading_foreground_tree.get() or request.scope_kind != "window":
         return False
     if request.children_page is not None or request.relation_page is not None or request.text_page:
         return False
-    return {"nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile"} <= set(features)
+    if platform == "windows":
+        return "nativeForegroundUiaV1" in features
+    return platform == "macos" and {
+        "nativeForegroundTreeV1", "nativeFocusedReadV1", "nativeQueryActionProfile",
+    } <= set(features)
 
 
 def read_fields(request, platform, features, options):
@@ -93,6 +110,9 @@ def read_fields(request, platform, features, options):
         return request.fields
 
     if _foreground_window_query(request, platform, features):
+        if platform == "windows":
+            options["visible_only"] = True
+            return _uia_fields(_UIA_FOREGROUND_FIELDS, features, options)
         options.update(visible_only=True, focused_element=True, action_detail="none")
         return [
             "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXURL", "AXDocument",

@@ -78,13 +78,15 @@ def test_macos_old_driver_cannot_flatten_a_window_click_into_a_desktop_click(mon
         port.execute_global.assert_not_awaited()
 
 
-def test_window_foreground_request_preserves_exact_window_without_a_click(monkeypatch):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_window_foreground_request_preserves_exact_window_without_a_click(monkeypatch, platform):
     from computer_use.session.interfaces import WindowIdentity
     from computer_use.session.windows import WindowEntry
 
     scope = GlobalTarget("show-window")
     with Computer() as computer:
         port = macos_driver(monkeypatch, computer, scope, window_click=True)
+        port.connection._hello["platform"] = platform
         identity = WindowIdentity("root", "surface", "instance")
         entry = WindowEntry(scope.session, "app", "Editor", identity, {})
         windows = computer._controller.interfaces.windows

@@ -68,6 +68,7 @@ class Runtime:
         title: str | None = None,
         interval: float | None = 0.18,
         prefer_diff: bool = False,
+        allow_image_fallback: bool = False,
         action_gap: float = 0.05,
         max_side: int = 1600,
         history: int = 2048,
@@ -87,6 +88,7 @@ class Runtime:
         if prefer_diff and interval is not None:
             raise ValueError("SDK diffs require on-demand observation (interval=None)")
         self._prefer_diff = prefer_diff
+        self._allow_image_fallback = allow_image_fallback
         self._app, self._title = app, title
         self._requested = False
         self._mode, self._max_side = mode, max_side
@@ -102,7 +104,10 @@ class Runtime:
         self._cursor = 0
         self._frames = deque(maxlen=frame_history)
         self._error = None
-        self._barrier_ns = 0
+        # Timestamps measure latency. Receipt order determines freshness even
+        # when the clock returns the same tick for two samples.
+        self._epoch = 0
+        self._published_epoch = -1
         self._floor = 0.0
         self._ready = 0.0
 
@@ -111,7 +116,8 @@ class Runtime:
             if self._closed or self._thread:
                 raise RuntimeError("Runtime instances are single-use")
             self._desktop = Desktop(
-                self._mode, self._max_side, app=self._app, title=self._title, prefer_diff=self._prefer_diff
+                self._mode, self._max_side, app=self._app, title=self._title, prefer_diff=self._prefer_diff,
+                allow_image_fallback=self._allow_image_fallback, on_demand=self._interval is None,
             )
             self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
             try:
@@ -141,10 +147,21 @@ class Runtime:
         if self._closed or not self._thread:
             raise RuntimeError("Runtime is not active. Use 'with Runtime(...) as runtime'")
 
+    def _wait(self, ready, timeout):
+        # On Windows before Python 3.13 Condition.wait_for uses a coarse clock.
+        # A notification from the other lane must not shorten this deadline.
+        deadline = None if timeout is None else time.perf_counter() + timeout
+        while not ready():
+            remaining = None if deadline is None else deadline - time.perf_counter()
+            if remaining is not None and remaining <= 0:
+                return False
+            self._state.wait(remaining)
+        return True
+
     def _record(self, kind, frame_id, **fields):
         with self._state:
             self._cursor += 1
-            event = Event(self._cursor, time.monotonic_ns(), kind, frame_id, **fields)
+            event = Event(self._cursor, time.perf_counter_ns(), kind, frame_id, **fields)
             self._events.append(event)
             return event
 
@@ -169,8 +186,8 @@ class Runtime:
                     if self._closed:
                         return
                     self._requested = False
-                floor = self._floor
-                began = time.monotonic_ns()
+                floor, epoch = self._floor, self._epoch
+                began = time.perf_counter_ns()
             seq += 1
             try:
                 frame = self._desktop.sample(self._owner, seq, floor)
@@ -181,7 +198,7 @@ class Runtime:
             with self._state:
                 if self._closed:
                     return
-                if began < self._barrier_ns:
+                if epoch != self._epoch:
                     # The input crossed this sample. It cannot be the post-input observation.
                     self._record("crossed", seq, started_ns=began, detail=error or "")
                     self._requested = True
@@ -190,6 +207,7 @@ class Runtime:
                 if frame is None:
                     self._record("capture_error", seq, started_ns=began, detail=error)
                 else:
+                    self._published_epoch = epoch
                     self._frames.append(frame)
                     pixels = frame.image.frame if frame.image else None
                     self._record(
@@ -203,9 +221,9 @@ class Runtime:
                 self._state.notify_all()
                 if self._interval is None:
                     continue
-                remaining = self._interval - (time.monotonic_ns() - began) / 1e9
-                self._state.wait_for(
-                    lambda began=began: self._closed or began < self._barrier_ns, timeout=max(0, remaining)
+                remaining = self._interval - (time.perf_counter_ns() - began) / 1e9
+                self._wait(
+                    lambda epoch=epoch: self._closed or epoch != self._epoch, timeout=max(0, remaining)
                 )
 
     def observe(self, *, after: Observation | Receipt | None = None, timeout: float | None = None) -> Observation:
@@ -216,14 +234,16 @@ class Runtime:
             self._active()
 
             def ready():
-                floor = max(self._barrier_ns, after.finished_ns if after else 0)
-                return self._closed or self._error or (self._frames and self._frames[-1].started_ns >= floor)
+                return self._closed or self._error or (
+                    self._published_epoch == self._epoch
+                    and (not isinstance(after, Observation) or self._frames[-1].id > after.id)
+                )
 
             if self._interval is None and (self._error or not ready()):
                 self._error = None
                 self._requested = True
                 self._state.notify_all()
-            if not self._state.wait_for(ready, timeout):
+            if not self._wait(ready, timeout):
                 raise TimeoutError("No matching desktop observation yet")
             self._active()
             if self._error:
@@ -272,7 +292,7 @@ class Runtime:
                 lookup = command.op in {"list_apps", "list_windows"}
                 if not lookup:
                     with self._state:
-                        self._state.wait_for(lambda: self._closed, timeout=max(0, self._ready - time.monotonic()))
+                        self._wait(lambda: self._closed, self._ready - time.perf_counter())
                         self._active()
                 with self._desktop.prepare(command, frame) as (send, feedback):
                     with self._state:
@@ -308,14 +328,14 @@ class Runtime:
                 if activation:
                     feedback["activation"] = activation
             with self._state:
-                finished = time.monotonic_ns()
+                finished = time.perf_counter_ns()
                 if dispatch is not None:
                     # Top up only the time until the next input. Observations need not wait.
                     gap = self._gap
                     menu_click = command.op == "click" and not command.button and feedback.get("role") == "menu_item"
                     if menu_click and status in {"verified", "dispatched"}:
                         gap = max(gap, MENU_SETTLE_MS / 1000)
-                    self._ready = time.monotonic() + gap
+                    self._ready = time.perf_counter() + gap
                     self._floor = time.time()
                 receipt = Receipt(
                     line,
@@ -333,7 +353,7 @@ class Runtime:
                     _owner=self._owner,
                 )
                 self._record("receipt", frame.id, request=line, receipt=receipt)
-                self._barrier_ns = finished
+                self._epoch += 1
                 self._error = None
                 self._state.notify_all()
                 return receipt

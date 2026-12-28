@@ -127,6 +127,9 @@ class _Subscription:
         self.spec = spec
         self.fps = fps
         self.shared = shared
+        self.timed = shared or (
+            spec["kind"] == "desktop" and "nativeDesktopFrameQpcV1" in controller.transport.capabilities
+        )
         self.subscription = None
         self.validity = None
         self.incarnation = None
@@ -179,6 +182,9 @@ class _Subscription:
                 name = reply["name"].lstrip("/")
                 if macos:
                     validity = _grant(transport, reply)
+            elif self.timed:
+                # The desktop-only V1 producer uses the original ring name for a refresh.
+                self.subscription = token
             ring = _attach(transport, name)
             renderer = None
             if self.shared:
@@ -342,7 +348,10 @@ async def watch(
         first, existing = next(iter(active.items()))
         if existing.spec == spec and existing.fps == fps:
             ring = _attach(transport, first.ring_name)
-            stream = FrameStream(ring, lambda: existing.stop(stream), validate=existing.validate, monotonic=False)
+            stream = FrameStream(
+                ring, lambda: existing.stop(stream), validate=existing.validate,
+                confirm=existing.confirm if existing.timed else None, monotonic=existing.timed,
+            )
             active[stream] = existing
             existing.automatic = False
             return stream
@@ -355,7 +364,7 @@ async def watch(
         stream = FrameStream(
             ring, lambda: lease.stop(stream), renderer=renderer, validate=lease.validate,
             renew=lease.renew if shared and spec["native"] else None,
-            confirm=lease.confirm if shared else None, monotonic=shared,
+            confirm=lease.confirm if lease.timed else None, monotonic=lease.timed,
         )
     except Exception:
         ring.close()

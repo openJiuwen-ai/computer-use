@@ -159,7 +159,10 @@ def tree_document(
         (target.session, target.instance, target.root_window, target.surface, target.node)
     )
     if not details and reading_foreground_tree.get():
-        note = "Foreground view. Content scoped to the viewport. Action discovery skipped."
+        if controller.transport.platform == "windows":
+            note = "Foreground view. Compact UIA tree. Offscreen branches and detailed text layout may be omitted."
+        else:
+            note = "Foreground view. Content scoped to the viewport. Action discovery skipped."
         document = DisplayDocument.join((note, document))
     if snapshot.capture.web_body_unobserved():
         document = DisplayDocument.join(("No web area in AX. Check the window image for page content.", document))

@@ -16,6 +16,7 @@ namespace ComputerUse.Windows
                                                       "nativeOperations",
                                                       "nativeDirectory",
                                                       "nativeWindowCatalogue",
+                                                      "nativeForegroundWindowCatalogueV1",
                                                       "nativeWindowTitleSelection",
                                                       "nativeStrictWindowRead",
                                                       "nativeReadMetadataPoolV1",
@@ -29,6 +30,7 @@ namespace ComputerUse.Windows
                                                       "nativeAdvertisedFields",
                                                       "nativeFollowRelations",
                                                       "nativeUiaReadV2",
+                                                      "nativeForegroundUiaV1",
                                                       "nativeUiaTextContext",
                                                       "nativeUiaTextLines",
                                                       "nativeWindowContent",
@@ -43,7 +45,7 @@ namespace ComputerUse.Windows
                     .Concat(reader is INativeReadEventBackend ? new[] { "nativeReadEvents" } : new string[0])
                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
-                    .Concat(new[] { "nativeFrameStreamV1" })
+                    .Concat(new[] { "nativeFrameStreamV1", "nativeDesktopFrameQpcV1" })
                     .Concat(launch == null ? new string[0] : new[] { "nativeLaunch", "nativeWindowsApplicationLookup",
                                                                       "nativeBackgroundApplicationReopen" })
                     .ToArray();

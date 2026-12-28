@@ -39,8 +39,10 @@ namespace ComputerUse.Windows
             switch (kind)
             {
             case "windowCatalogue":
-                Wire.Keys(query, "kind,appName");
+                Wire.Keys(query, "kind,appName", "includeForegroundWindow");
                 Wire.Str(query, "appName");
+                if (query.ContainsKey("includeForegroundWindow"))
+                    Wire.Bool(query, "includeForegroundWindow");
                 break;
             case "applications":
                 Wire.Keys(query, "kind", "windowTitle,launchSelector,installation,windowSummary");
@@ -67,11 +69,13 @@ namespace ComputerUse.Windows
                 break;
             case "nodes":
                 Wire.Keys(query, "kind,fields,maxNodes,maxDepth",
-                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,poolReadMetadata,poolProperties,observationBase");
+                          "childrenPage,relationPage,advertisedFields,followRelations,focusedFields,primaryFields,strictWindow,visibleOnly,poolReadMetadata,poolProperties,observationBase");
                 if (query.ContainsKey("observationBase"))
                     Wire.Num(query, "observationBase", 0, 9007199254740991L, true);
                 if (query.ContainsKey("strictWindow"))
                     Wire.Bool(query, "strictWindow");
+                if (query.ContainsKey("visibleOnly"))
+                    Wire.Bool(query, "visibleOnly");
                 if (query.ContainsKey("poolReadMetadata"))
                     Wire.Bool(query, "poolReadMetadata");
                 if (query.ContainsKey("poolProperties"))

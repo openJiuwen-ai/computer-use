@@ -539,6 +539,7 @@ _inspect_queries = {
         {
             "kind": enum("windowCatalogue"),
             "appName": identity,
+            "includeForegroundWindow": boolean().optional(),
             "focusedProcess": number(integer=True, min=1, max=2147483647).optional(),
         }
     ),

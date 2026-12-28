@@ -948,7 +948,8 @@ class ConnectionPort:
             ):
                 query["preserveWindowReadRefresh"] = True
         if request.visible_only:
-            if self.platform != "macos" or "nativeForegroundTreeV1" not in self.capabilities:
+            capability = {"macos": "nativeForegroundTreeV1", "windows": "nativeForegroundUiaV1"}.get(self.platform)
+            if capability not in self.capabilities:
                 raise ValueError("Driver cannot collect a visible foreground tree")
             query["visibleOnly"] = True
             if request.viewport_lookup:

@@ -1,8 +1,8 @@
 # 实时桌面接口
 
-提供一个由多个调用方共享的电脑操作运行时。当前面向 macOS 全局前台和指定窗口模式，使用本仓的 `computer_use` SDK。只依赖基础 SDK 和随包安装的 Pillow。上层决定模型、提示词、历史、何时思考、何时调用和何时结束。
+提供一个由多个调用方共享的电脑操作运行时。支持 Windows 和 macOS 桌面前台操作，macOS 还可指定窗口。使用本仓的 `computer_use` SDK 和随包安装的 Pillow。上层决定模型、提示词、历史、何时思考、何时调用和何时结束。
 
-在仓库根目录按 [SDK 说明](../../README_CN.md) 安装当前工作树，准备驱动并授权辅助功能、屏幕录制。实时接口随 SDK 一同安装，使用子模块 `computer_use.realtime_interface`。
+在仓库根目录按 [SDK 说明](../../README_CN.md) 安装当前工作树并准备驱动。Windows 需要已解锁的交互桌面，macOS 需要辅助功能和屏幕录制权限。实时接口随 SDK 一同安装，使用子模块 `computer_use.realtime_interface`。
 
 ## 读取与执行
 
@@ -38,7 +38,9 @@ def step(desktop, generate_commands):
 
 ## 按需观察与窗口范围
 
-[异步 Agent](../../computer_use_agent/async_agent/README.md) 使用同一个同步接口，设置 `interval=None, prefer_diff=True, action_gap=0.02`。原生截图流保持打开，调用 `observe` 时才采样 AX 和选择画面。同步接口默认返回整树。Agent 保留完整历史，在按需读取时允许 SDK 按上一观察返回 AX 变化。连续采样的调用者可能错过中间帧，仍用整树。同一批输入结束后读一次反馈。需要独立新样本时传 `after=上次观察`，不带参数可复用覆盖最近回执的样本。`observation.state()` 返回本次的应用、标题、原始树和图像尺寸，主屏模式还会尝试提供已核对的插入点或选区。位置使用从 1 开始的行与字符列，只有同一元素、焦点、值和 UTF-16 边界都可确认时才提供。
+[异步 Agent](../../computer_use_agent/async_agent/README.md) 设置 `interval=None, prefer_diff=True, action_gap=0.02`。原生截图流保持打开，调用 `observe` 时才采样前台树并选择画面。同一批输入结束后读一次反馈。需要独立新样本时传 `after=上次观察`，不带参数可复用覆盖最近回执的样本。
+
+`observation.state()` 返回本次应用、标题、原始树和图像尺寸。主屏模式还会尝试提供核对过的插入点或选区，位置从第 1 行、第 1 列开始。`observation.state(after=上次实际交付的观察)` 可返回相同窗口的未变化摘要或差异。Agent 以模型实际看到的观察为基准。换窗口或压缩历史后重新交付当前树。保留的原始观察和元素引用不受展示变化影响。
 
 指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。使用该窗口同一次 `App.read(view="both")` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。仅此模式可用 `focus_window` 重新聚焦。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
 
@@ -46,13 +48,13 @@ def step(desktop, generate_commands):
 
 | 指令 | 含义 |
 | --- | --- |
-| `click 42` | 在原观察中解析编号。桌面上的复选框或同窗口菜单项调用一次 AXPress，显式鼠标点击用 `click 42 left` |
+| `click 42` | 在原观察中解析编号。Windows 使用绑定控件的鼠标点击。macOS 桌面上的复选框或同窗口菜单项调用一次 AXPress，显式鼠标点击用 `click 42 left` |
 | `click 530 280` | 点击交付 JPEG 中的像素，左上角为原点 |
 | `double 42`、`right_click 530 280` | 双击、右击，两种寻址均可 |
 | `scroll 42 down 0.5`、`scroll 530 280 left` | 在指定目标滚动，默认一页，方向为 up、down、left、right |
 | `scroll down 3` | 在截图中心向下滚动三页，需要截图 |
 | `drag 30 40 90 80` | 两个端点均为当前截图像素 |
-| `key enter`、`key cmd+a` | 向当前系统键盘焦点发送单键或组合键 |
+| `key enter`、`key ctrl+a`、`key cmd+a` | 向当前系统键盘焦点发送单键或组合键，修饰键按当前平台选择 |
 | `type 北京站`、`type "第一行\n第二行"` | 输入普通文本或 JSON 字符串。含换行、制表符、直引号、双空格、双连字符或连续三点时用 SDK 粘贴 |
 | `paste "文本"` | 显式使用 SDK 剪贴板输入 |
 | `open "应用名"` | 通过 SDK 请求该应用的前台窗口。用后续观察确认实际效果 |
@@ -64,14 +66,15 @@ def step(desktop, generate_commands):
 
 ## 观察与时间线
 
-- `Runtime("ax")` 通过 SDK 的窗口目录识别前台应用，读取完整可见树，省略固定的 SDK 引导文字。保留原始编号、层级、焦点及诊断。编号先在原观察内核对，再在原应用会话中以 SDK 的绑定元素执行。前台模式下 SDK 可置前所选窗口。
+- `Runtime("ax")` 通过 SDK 的窗口目录识别前台应用。Windows 根据活动窗口句柄区分同一应用的多个窗口，读取精简 UIA 树，可能省略离屏分支、重复容器文本和详细排版。编号先在原观察内核对，再在原应用会话中以 SDK 的绑定元素执行。前台模式下 SDK 可置前所选窗口。
 - `Runtime("image")` 只读取主显示器的实时截图。默认原生帧流 30 FPS，JPEG 长边上限 `max_side=1600`，不放大小图。相同原生帧复用编码。坐标通过原帧的尺寸、原点和缩放换算。
-- `Runtime("hybrid")` 为默认模式。AX 或输入发生变化时，画面必须在本次树读取后得到确认。输入之后首次读到的树没变化时，并行复读 AX 和选择截图。如果树已变更，重新检查画面时间。任一通道缺失时 `observe` 报错，事件中可查 `capture_error`，不会交付单通道观察。两个来源的采样有时间差，无法保证界面已稳定。
+- `Runtime("hybrid")` 为默认模式。树或输入发生变化时，画面必须在本次树读取后得到确认。输入之后首次读到的树没变化时，并行复读前台树和选择截图。如果树已变更，重新检查画面时间。默认任一通道缺失时 `observe` 报错。两个来源的采样有时间差，无法保证界面已稳定。
+- Windows 桌面 Agent 显式启用 `allow_image_fallback=True`。前台树缺失或读取暂时不可用时，观察中保留截图和 `issues`，`state()["accessibility"]` 为 `"unavailable"`，此时只能使用截图像素定位。缺少截图、权限错误或存在未确定的准备效果时仍会报错。
 - 后台采样目标间隔 `interval=0.18` 秒。默认相邻设备请求在上一条回执后至少间隔 `action_gap=0.05` 秒，可设为零。普通菜单项点击后只给下一次输入补足 330 毫秒。连续采样时输入回执会唤醒采样线程，批内下一条动作无需等待完整的新观察。AX 读取和引用点击共用同一 SDK 会话，访问该会话时会互斥。
 - `observe()` 返回覆盖最近回执的最新样本，必要时等待。`after=frame` 或 `after=receipt` 要求采样开始于指定对象完成之后。跨越回执的旧采样标记为 `crossed`，重新采样。截图还会核对原生确认时间，落后时先等新确认，再尝试重建帧流一次。确认可以来自未变化的像素，不能推断应用已经完成业务操作。
 - `frames_since(frame.id)` 无阻塞返回期间保留的观察，默认 `frame_history=8`。即使缓存淘汰，调用者手中的原观察依然可在同一实例中使用。
 - `events_since(cursor)` 按序返回新事件，下一次传入上次最后一项的 `seq`。默认 `history=2048`，超出后淘汰最旧事件。事件包括采样、跨越回执的采样、采样失败、请求、调用 SDK、收到回执。按 `frame_id` 可关联原决策。日志只保存在内存，包含原始输入。长期归档由宿主消费事件和帧并自行管理。
-- `started_ns`、`dispatch_ns`、`finished_ns`、`at_ns` 是单调时钟纳秒。`dispatch_ns` 表示准备完成后进入 SDK 输入调用的时间，解析或定位失败时为空。原生帧的 `captured_at`、`confirmed_at` 使用 Unix 秒，不能直接与单调时钟相减。
+- `started_ns`、`dispatch_ns`、`finished_ns`、`at_ns` 均用 `time.perf_counter_ns()`，与 Agent 日志同源。`dispatch_ns` 表示准备完成后进入 SDK 输入调用的时间，解析或定位失败时为空。原生帧的 `captured_at`、`confirmed_at` 使用 Unix 秒，不能直接与单调时钟相减。Windows 桌面流支持用 `checkpoint()` 请求新的真实采样，即使像素未变也可更新确认时间。
 - `Receipt.ok` 表示该请求获得正常回执。`read` 是目录查询。`feedback` 可含本次图像位置、语义点击、粘贴通道、窗口来源和 SDK 观察状态。`dispatched` 仅表示派发，`verified` 遵循 SDK 验证范围，`requested` 表示应用前台读取请求已返回。出错时检查 `request`、`code`、`detail`、`effect`、`impact` 和可能存在的 `action_receipt`。对部分生效或状态未知的输入，应结合新观察判断。
 
 ## 本地测试

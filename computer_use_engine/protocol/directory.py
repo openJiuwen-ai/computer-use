@@ -57,6 +57,7 @@ _schemas = {
                         "selector": identity,
                         "window": surface_schema,
                         "appIsForeground": boolean().nullable(),
+                        "windowIsForeground": boolean().nullable().optional(),
                         "nativeIdentity": obj(
                             {
                                 "pid": number(integer=True, min=1, max=2**31 - 1),
