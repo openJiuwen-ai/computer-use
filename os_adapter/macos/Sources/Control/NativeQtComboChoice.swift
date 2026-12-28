@@ -86,9 +86,10 @@ struct NativeQtComboChoice {
 
     @MainActor static func query(
         element: AXUIElement, role: String?, observedWindow: AXUIElement?, ancestors: [AXUIElement], pid: pid_t,
-        capturedPoint: CapturedPoint? = nil
+        capturedPoint: CapturedPoint? = nil, allowCell: Bool = false
     ) throws -> Self? {
-        guard role == kAXStaticTextRole, let parent = AXAccess.element(element, kAXParentAttribute)
+        guard role == kAXStaticTextRole || (allowCell && role == kAXCellRole),
+              let parent = AXAccess.element(element, kAXParentAttribute)
         else { return nil }
         let row: AXUIElement?
         let list: AXUIElement

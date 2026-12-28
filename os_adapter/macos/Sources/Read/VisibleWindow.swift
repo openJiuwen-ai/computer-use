@@ -107,17 +107,38 @@ enum VisibleWindow {
         let parent: Int?
         let scope: Scope
         let inLargeOutline: Bool
+        let inWeb: Bool
         let web: VisibleWebArea?
         var raw: CFArray?
         var status: AXError = .failure
 
         init(_ element: AXUIElement, parent: Int?, scope: Scope, inLargeOutline: Bool = false,
-             web: VisibleWebArea? = nil) {
+             web: VisibleWebArea? = nil, inWeb: Bool = false) {
+            self.inWeb = inWeb
             self.inLargeOutline = inLargeOutline
             self.web = web?.packets[element] == nil ? nil : web
             self.element = element
             self.parent = parent
             self.scope = scope
+        }
+
+        // The viewport's empty AXValue can be a real text control backed by a
+        // parameterized range. Query only that visible native proxy. Web nodes
+        // may come from either the accelerated packet path or ordinary AXChildren.
+        @MainActor func rangeText(
+            role: String, value: AnyObject, subrole: AnyObject, api: AXTextContentReader.API = .init(),
+            withinBudget: () throws -> Bool
+        ) throws -> [[String: Any]] {
+            guard !inWeb, value as? String == "",
+                  [kAXIncrementorRole, kAXStaticTextRole, kAXMenuButtonRole, kAXPopUpButtonRole,
+                   kAXComboBoxRole, kAXTextFieldRole].contains(role)
+            else { return [] }
+            var values: [String: Any] = [kAXValueAttribute: ""]
+            values[kAXSubroleAttribute] = subrole as? String
+            var failures = [String: Any]()
+            failures[kAXSubroleAttribute] = AXFactEncoding.scalar(subrole).failure
+            return try AXTextContentReader.read(element, values: values, failures: failures,
+                                                api: api, withinBudget: withinBudget)
         }
 
         func sample(_ keys: CFArray, until deadline: TimeInterval) {
@@ -300,6 +321,7 @@ extension NativeFactCollector {
                     let index = nodes.count
                     targets.append(target)
                     children.append([])
+                    var emptyValue: AnyObject?
                     var captured = [String: NativeObservationEncoding.CapturedValue]()
                     var reads = [String: NativeCollectedObservation.AttributeRead]()
                     var requested = [String]()
@@ -324,6 +346,7 @@ extension NativeFactCollector {
                             continue
                         }
                         if CFGetTypeID(value) == CFStringGetTypeID(), let text = value as? String {
+                            if text.isEmpty && name == kAXValueAttribute { emptyValue = value }
                             bytes += text.utf8.count
                             if text.utf16.count > 16384 || bytes > 8 * 1024 * 1024 { return nil }
                         }
@@ -348,8 +371,31 @@ extension NativeFactCollector {
                             ]) { old, _ in old })
                         }
                     }
+                    var text = [[String: Any]]()
+                    if let emptyValue, viewport != .lookup, let frame, !frame.isEmpty, slot.scope.intersects(frame) {
+                        var configured = false
+                        defer { if configured { AXMessaging.configure(slot.element) } }
+                        text = try slot.rangeText(role: role, value: emptyValue, subrole: values[subrole]) {
+                            try RequestDiagnostics.checkCancellation()
+                            let left = deadline - ProcessInfo.processInfo.systemUptime
+                            guard left >= 0.001,
+                                  AXMessaging.configure(slot.element, timeout: Float(min(0.045, left))) == .success
+                            else { return false }
+                            configured = true
+                            return true
+                        }
+                        // An implicit subrole omission is not proof that text is
+                        // unprotected. Preserve the actual provider response.
+                        if !text.isEmpty, reads[kAXSubroleAttribute] == nil,
+                           let failure = AXFactEncoding.scalar(values[subrole]).failure {
+                            requested.append(kAXSubroleAttribute)
+                            missing[kAXSubroleAttribute] = failure
+                            reads[kAXSubroleAttribute] = .batch(subrole)
+                        }
+                    }
                     nodes.append(.init(
                         id: id, requested: requested, values: [:], statuses: missing, actions: actions,
+                        extra: text.map { .raw($0) },
                         read: .batch(fields: packet.fields, status: 0, queried: true), nativeReads: reads, nativeValues: captured))
                     let inherited = slot.scope.childScope(role: role, frame: frame)
                     var web = slot.web
@@ -392,7 +438,8 @@ extension NativeFactCollector {
                     for child in descendants.prefix(count) where seen.insert(child).inserted {
                         guard seen.count <= 25000 else { return nil }
                         next.append(.init(child, parent: index, scope: inherited,
-                                          inLargeOutline: role == kAXOutlineRole && count >= 8, web: web))
+                                          inLargeOutline: role == kAXOutlineRole && count >= 8, web: web,
+                                          inWeb: slot.inWeb || role == "AXWebArea"))
                     }
                 }
             }

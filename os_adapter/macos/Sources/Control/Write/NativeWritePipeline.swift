@@ -86,7 +86,8 @@ import ApplicationServices
                                         }) {
                                             if !foreground {
                                                 switch resolved.contract.unit {
-                                                case .presentedMenuKey, .menuAction, .documentText, .windowPointKey: break
+                                                case .presentedMenuKey, .menuAction, .documentText, .windowPointKey,
+                                                     .literalSelection: break
                                                 case .keyboard where op.preparationConfirmed(id), .pointer where op.preparationConfirmed(id):
                                                     break // This selected receiver already owns its window preparation.
                                                 default:

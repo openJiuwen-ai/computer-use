@@ -149,7 +149,27 @@ import ApplicationServices
         let window = AXAccess.element(element, kAXWindowAttribute) ?? surface?.element
         let id = window.flatMap(BackgroundEvents.nativeWindowID) ?? surface?.native?.mapping.id
         return .init(application: app, window: id, windowElement: window, element: element,
-                     point: { try Self.elementCenter(element) })
+                     resolveChoice: { [applications] in
+                         // A list row and its single cell can both be exposed as targets.
+                         // The pointer stays on the originally observed target. Only its
+                         // exact cell may receive that point, in its own verified popup.
+                         let isRow = AXAccess.read(element, kAXRoleAttribute).value as? String == kAXRowRole
+                         var cell = element
+                         if isRow {
+                             guard let cells = AXAccess.elements(element, kAXChildrenAttribute, limit: 2),
+                                   cells.count == 1 else { return nil }
+                             cell = cells[0]
+                         }
+                         let role = AXAccess.read(cell, kAXRoleAttribute).value as? String
+                         guard role == kAXStaticTextRole || role == kAXCellRole else { return nil }
+                         let read = try applications.readRoot(node)
+                         guard let proof = try NativeQtComboChoice.query(
+                             element: cell, role: role, observedWindow: read.observedInteractionSurface,
+                             ancestors: isRow ? read.ancestors + [element] : read.ancestors,
+                             pid: app.processIdentifier, allowCell: true),
+                             !isRow || proof.row.map({ CFEqual($0, element) }) == true else { return nil }
+                         return proof
+                     }, point: { try Self.elementCenter(element) })
     }
 
     func observationSurface(_ binding: [String: Any]) throws -> NativeDirectory.Surface {

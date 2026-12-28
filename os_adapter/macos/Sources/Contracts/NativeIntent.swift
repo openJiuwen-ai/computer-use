@@ -46,7 +46,7 @@ struct NativeIntent {
             (mode == "read" && kind == "read")
                 || (mode == "write"
                     && (globalInput || [
-                        "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
+                        "click", "focus", "selectText", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
                         "launch", "reopen", "drag_begin", "drag_move", "drag_end"
                     ].contains(kind))),
             kind != "showWindow" || globalInput && Set(parameters.keys) == ["window"],
