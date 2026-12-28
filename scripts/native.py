@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -48,8 +49,10 @@ def build_mac_os(root=None, *, configuration="release", parent_process=False):
     root = Path(root) if root else repository_root()
     generate_pointer_assets(root=root, target="macos")
     native = root / "os_adapter/macos"
-    run("swift", ["build", "-c", configuration], native)
-    binary = Path(run("swift", ["build", "-c", configuration, "--show-bin-path"], native, True)) / "computer-use-driver"
+    # SwiftPM may default to arm64 even when the packaging Python runs under Rosetta.
+    build = ["build", "-c", configuration, "--arch", platform.machine()]
+    run("swift", build, native)
+    binary = Path(run("swift", [*build, "--show-bin-path"], native, True)) / "computer-use-driver"
     if parent_process:
         executable = root / MACOS_PARENT_DRIVER
         executable.parent.mkdir(parents=True, exist_ok=True)
