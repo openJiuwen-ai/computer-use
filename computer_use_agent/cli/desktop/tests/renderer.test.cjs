@@ -5,21 +5,27 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-function panel(dev = true, voice = false, windows = false) {
+function panel(dev = true, voice = false, windows = false, globals = {}) {
+  let platform = "Linux x86_64";
+  if (windows) platform = "Win32";
+  else if (voice) platform = "MacIntel";
   const context = vm.createContext({
     window: { panel: { dev, voice, windows } },
-    navigator: { platform: windows ? "Win32" : "MacIntel" },
+    navigator: { platform },
+    URL,
     performance,
     editor: { value: "" },
+    ...globals,
   });
-  for (const file of ["renderer-state", "renderer-view", "renderer-debug"]) {
+  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
       "inputControls: () => Object.values(inputControls()).join(''), " +
       "deferText, editor, voiceState, heading, environment, formattedReply, footer, developerStrip, developerTask, timingShares, permissionItems, " +
-      "audioStatus, issueView, popup, activityLabel, setTask: t=>activeTask=t})",
+      "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
+      "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -33,6 +39,26 @@ test("activity export does not require switching sessions or enabling full recor
   assert.doesNotMatch(popup(),/toggleDiagnostics/);
   assert.match(popup(),/导出本会话 ZIP/);
   assert.match(popup(),/模型原始输出/);
+});
+
+test("desktop assistant keeps diagnostics reachable alongside native menus in both views", () => {
+  for (const windows of [false, true]) {
+    for (const dev of [false, true]) {
+      const { configure, environment, popup, ui } = panel(dev, true, windows);
+      configure({ type: "status", asyncAgent: true, manageModels: true, configured: true });
+      ui.menu = "commands";
+      assert.deepEqual(actions(popup()), dev ? [] : ["new", "settings", "diagnostics", "fold", "close"]);
+      if (!dev) {
+        ui.menu = "settings";
+        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "about"]);
+      }
+      if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
+      ui.menu = "diagnostics";
+      assert.match(popup(), /导出本会话 ZIP/);
+      ui.menu = "model";
+      assert.match(popup(), /管理模型/);
+    }
+  }
 });
 
 test("live timing shares follow the active call and freeze when it ends", () => {
@@ -104,6 +130,42 @@ test("missing boundaries never become completed durations", () => {
   assert.doesNotMatch(debugView(), /进行中/);
 });
 
+test("macOS counts only the two desktop grants in the guide, even with the microphone denied", () => {
+  for (const dev of [false, true]) {
+    const { settings, ui, popup, environment } = panel(dev, true);
+    settings.permissions = { accessibility: true, input: true, screenCapture: true, microphone: false };
+    ui.menu = "perms";
+    const html = popup();
+    assert.match(html, /辅助功能.*已授权.*屏幕录制.*已授权.*打开授权引导/s);
+    assert.doesNotMatch(html, /键鼠输入|麦克风|语音权限/);
+    assert.match(environment(), /权限 2\/2/);
+    ui.menu = "commands";
+    assert.doesNotMatch(popup(), /需授权/);
+  }
+});
+
+test("macOS reports limited event posting under Accessibility without counting it twice", () => {
+  const { settings, ui, popup, environment } = panel(true, true);
+  ui.menu = "perms";
+  settings.permissions = { accessibility: true, input: false, screenCapture: true };
+  assert.match(popup(), /辅助功能.*无法模拟点击和按键/s);
+  assert.match(environment(), /辅助功能受限/);
+  settings.permissions.accessibility = false;
+  assert.match(environment(), /缺少辅助功能/);
+  assert.doesNotMatch(environment(), /等 2 项/);
+  settings.permissions = { accessibility: true, screenCapture: true };
+  assert.match(environment(), /权限未知/);
+});
+
+test("Linux continues to show input availability separately from accessibility", () => {
+  const { settings, ui, popup, environment } = panel();
+  settings.permissions = { ready: true, accessibility: true, input: false, screenCapture: true };
+  ui.menu = "perms";
+  assert.match(popup(), /键鼠输入.*未授权/s);
+  assert.match(environment(), /缺少键鼠输入/);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
 test("Windows offers both microphone modes without macOS permissions", () => {
   const ui = panel(false, true, true);
   ui.configure({ mode: "normal" });
@@ -117,18 +179,80 @@ test("Windows offers both microphone modes without macOS permissions", () => {
   assert.match(ui.inputControls(), /开启麦克风/);
 });
 
-test("close follows other controls only on Windows in both views", () => {
+function actions(html) {
+  return Array.from(html.matchAll(/data-act="([^"]+)"/g), (match) => match[1]);
+}
+
+test("macOS release puts New Session immediately before More and keeps only three menu commands", () => {
+  const { heading, ui, popup } = panel(false, true);
+  assert.deepEqual(actions(heading), ["close", "new", "commands"]);
+  assert.match(heading, /data-act="new"[^>]*aria-label="新会话"/);
+  ui.menu = "commands";
+  assert.deepEqual(actions(popup()), ["fold", "model", "perms"]);
+  assert.doesNotMatch(popup(), /新会话|语音与隐私/);
+});
+
+test("macOS developer header exposes New Session and Fold directly, keeping the three contextual menus", () => {
+  const { heading, environment, developerTask, PanelTask, setTask, ui, popup } = panel(true, true);
+  assert.match(heading, />DEV</);
+  assert.deepEqual(actions(heading), ["close", "new", "fold"]);
+  assert.match(heading, /data-act="fold"[^>]*aria-label="收为状态条"/);
+  assert.deepEqual(actions(environment()), ["model", "perms"]);
+  const task = new PanelTask("1", { kind: "text", text: "打开日历" });
+  setTask(task);
+  task.receive({ type: "done", outcome: "completed", text: "已打开" });
+  assert.deepEqual(actions(developerTask()), ["result"]);
+  for (const menu of ["commands", "prefs"]) {
+    ui.menu = menu;
+    assert.equal(popup(), "");
+  }
+});
+
+test("macOS and Windows developer status strips omit Close and keep task controls", () => {
+  for (const windows of [false, true]) {
+    const { developerStrip, PanelTask, setTask, ui } = panel(true, true, windows);
+    ui.folded = true;
+    assert.deepEqual(actions(developerStrip()), ["mic", "fold"]);
+    setTask(new PanelTask("1", { kind: "text", text: "打开日历" }));
+    assert.deepEqual(actions(developerStrip()), ["mic", "stop", "fold"]);
+    assert.match(developerStrip(), /data-clock/);
+  }
+});
+
+test("Windows puts New Session in the header and keeps Close on the right", () => {
   for (const dev of [false, true]) {
-    for (const [voice, windows] of [
-      [true, false],
-      [false, false],
-      [false, true],
-    ]) {
-      const { heading, developerStrip } = panel(dev, voice, windows);
-      const actions = (html) => Array.from(html.matchAll(/data-act="([^"]+)"/g), (m) => m[1]);
-      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
-      if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
+    for (const voice of [false, true]) {
+      const { heading } = panel(dev, voice, true);
+      assert.deepEqual(actions(heading), ["new", dev ? "fold" : "commands", "close"]);
     }
+  }
+});
+
+test("Windows removes privacy settings and only offers More in the release view", () => {
+  for (const dev of [false, true]) {
+    const { ui, popup } = panel(dev, true, true);
+    ui.menu = "commands";
+    assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms"]);
+    ui.menu = "prefs";
+    assert.equal(popup(), "");
+  }
+});
+
+test("Windows permissions keep desktop readiness and microphone guidance", () => {
+  const { settings, ui, popup } = panel(false, true, true);
+  settings.permissions = { ready: true, desktopState: "active" };
+  ui.menu = "perms";
+  assert.match(popup(), /桌面.*就绪.*桌面状态.*active.*Windows 麦克风隐私设置/s);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
+test("Linux retains More, privacy and a left-side Close in both views", () => {
+  for (const dev of [false, true]) {
+    const { heading, developerStrip, ui, popup } = panel(dev);
+    assert.deepEqual(actions(heading), ["close", "commands"]);
+    if (dev) assert.equal(actions(developerStrip())[0], "close");
+    ui.menu = "commands";
+    assert.match(popup(), /data-act="new".*data-act="prefs"/s);
   }
 });
 
@@ -184,6 +308,198 @@ test("use label when available and preserve legacy model names", () => {
   assert.equal(modelName(settings.current), "A");
   configure({ models, modelId: "b" });
   assert.equal(modelName(settings.current), "b-1");
+});
+
+test("a first-run panel offers a model form instead of placeholder models", () => {
+  for (const dev of [true, false]) {
+    const { configure, settings, ui, popup } = panel(dev, true, true);
+    configure({ configured: false, manageModels: true, models: [], modelId: "" });
+    assert.equal(settings.models.length, 0);
+    assert.equal(settings.current.id, "");
+    ui.menu = "model";
+    assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
+    configure({ configured: true, models: [{ id: "basic", mode: "normal", model: "vision" }] });
+    assert.deepEqual(actions(popup()), ["back", "model-0"]);
+  }
+});
+
+test("the model editor has unique controls across panel modes", () => {
+  const page = readFileSync(path.join(__dirname, "../index.html"), "utf8");
+  const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("the desktop assistant uses a single setup path for the selected catalog", () => {
+  const { configure, ui, popup } = panel(false, true, true);
+  const models = [{ id: "demo", mode: "normal", model: "example" }];
+  const event = { asyncAgent: true, manageModels: true, configured: true, models, modelId: "demo" };
+  ui.menu = "model";
+  configure(event);
+  assert.deepEqual(actions(popup()), ["back", "model-0", "addModel", "manageModels"]);
+  configure({ ...event, configured: false, models: [], modelId: "" });
+  assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
+});
+
+function modelControls() {
+  const controls = new Map();
+  return function element(id) {
+    if (!controls.has(id)) controls.set(id, {
+      value: "", options: [], selectedOptions: [],
+      addEventListener(type, listener) { this[type] = listener; },
+    });
+    return controls.get(id);
+  };
+}
+
+test("only the chat-only desktop host constrains the editor protocol", () => {
+  const element = modelControls();
+  const protocol = element("protocol");
+  protocol.options = ["chat_completions", "responses", "realtime"].map(value => ({ value }));
+  const { configure, modelAction } = panel(false, true, true, { element, document: { getElementById: element } });
+  for (const chatOnly of [true, false]) {
+    configure({ asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, chatOnly });
+    modelAction("addModel");
+    assert.equal(protocol.disabled, chatOnly);
+    assert.equal(protocol.value, "chat_completions");
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
+    assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
+  }
+});
+
+test("model management keeps active, default and editable choices independent", () => {
+  const { configure, modelListView } = panel();
+  const models = [
+    { id: "a", label: "<Work>", model: "vision", mode: "normal", protocol: "chat_completions", editable: true },
+    { id: "b", label: "语音", model: "voice", mode: "realtime", protocol: "realtime", editable: true },
+  ];
+  configure({ models, modelId: "a", defaultModel: "b", manageModels: true });
+  const html = modelListView();
+  assert.match(html, /&lt;Work&gt;/);
+  assert.doesNotMatch(html, /<Work>/);
+  assert.deepEqual(actions(html), ["edit-0", "default-0", "edit-1", "delete-1"]);
+  assert.doesNotMatch(html, /请在配置文件中编辑/);
+  assert.match(html, /当前.*默认/s);
+  assert.match(modelListView("b"), /data-act="confirmDelete-1"/);
+  assert.doesNotMatch(modelListView("b"), /桌面助手和完整模式/);
+  configure({ models, modelId: "b", defaultModel: "b", manageModels: true });
+  assert.match(modelListView("a"), /桌面助手和完整模式.*密钥/);
+});
+
+test("the saved key hint follows the actual endpoint, provider and clear checkbox", () => {
+  const element = modelControls();
+  const { configure, modelAction, bindModelForm } = panel(false, true, false, {
+    element, document: { getElementById: element, querySelectorAll: () => [] }, fitWindow() {},
+  });
+  bindModelForm();
+  const key = element("apiKey");
+  const url = element("baseUrl");
+  const original = "https://gateway.example/v1";
+  const edit = fields => {
+    const choice = { id: "saved", editable: true, hasKey: true, model: "demo", baseUrl: original, ...fields };
+    configure({ manageModels: true, models: [choice], modelId: choice.id });
+    modelAction("manageModels");
+    modelAction("edit-0");
+  };
+  const input = target => element("modelForm").input({ target });
+  edit({});
+  assert.match(key.placeholder, /留空沿用/);
+  url.value = original + "/other";
+  input(url);
+  assert.match(key.placeholder, /新密钥.*清除/);
+  element("clearKey").checked = true;
+  input(element("clearKey"));
+  assert.match(key.placeholder, /保存后清除/);
+  url.value = original;
+  input(url);
+  assert.match(key.placeholder, /留空沿用/);
+  edit({ hasKey: false });
+  input(url);
+  assert.match(key.placeholder, /无需认证/);
+
+  edit({ protocol: "realtime", provider: "openai", baseUrl: "" });
+  const provider = element("provider");
+  provider.value = "dashscope";
+  provider.change({ target: provider });
+  assert.equal(url.value, "");
+  assert.match(key.placeholder, /新密钥.*清除/);
+  const workspace = element("workspaceId");
+  edit({
+    protocol: "realtime", provider: "dashscope", workspaceId: "team",
+    baseUrl: "wss://team.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+  });
+  workspace.value = "other";
+  input(workspace);
+  assert.match(key.placeholder, /新密钥.*清除/);
+  workspace.value = "team";
+  input(workspace);
+  assert.match(key.placeholder, /留空沿用/);
+});
+
+test("editing a URL requires a replacement key or explicit key removal", () => {
+  const { modelEntryError } = panel();
+  const original = { id: "saved", baseUrl: "https://gateway.example/v1", hasKey: true };
+  const fields = { model: "demo", baseUrl: original.baseUrl, apiKey: "", clearKey: false };
+  assert.equal(modelEntryError(fields, original), "");
+  fields.baseUrl = "https://another.example/v1";
+  assert.match(modelEntryError(fields, original), /API Key/);
+  assert.equal(modelEntryError({ ...fields, apiKey: "new-key" }, original), "");
+  assert.equal(modelEntryError({ ...fields, clearKey: true }, original), "");
+  assert.equal(modelEntryError(fields), "");
+  assert.match(modelEntryError({ ...fields, baseUrl: "not a URL" }), /地址/);
+  assert.match(modelEntryError({ ...fields, model: "" }), /模型/);
+});
+
+test("Realtime accepts WebSockets, including local services, and derives the workspace URL for Bailian", () => {
+  const { modelEntryError } = panel();
+  const fields = { model: "voice", protocol: "realtime", provider: "openai" };
+  assert.equal(modelEntryError({ ...fields, baseUrl: "wss://gateway.example/v1/realtime" }), "");
+  assert.equal(modelEntryError({ ...fields, baseUrl: "ws://127.0.0.1:8123/realtime" }), "");
+  assert.match(modelEntryError({ ...fields, baseUrl: "ws://gateway.example" }), /wss:/);
+  assert.match(modelEntryError({ ...fields, baseUrl: "https://gateway.example" }), /wss:/);
+  const { workspaceEndpoint } = panel();
+  assert.equal(workspaceEndpoint("team", "cn-beijing"), "wss://team.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime");
+  assert.equal(workspaceEndpoint("", "cn-beijing"), "");
+  assert.equal(workspaceEndpoint("other.example/path", "cn-beijing"), "");
+  const implicit = { ...fields, baseUrl: "", hasKey: true };
+  assert.equal(modelEntryError(implicit, implicit), "");
+  assert.match(modelEntryError({ ...implicit, provider: "dashscope" }, implicit), /API Key/);
+});
+
+test("editing custom, preset and Realtime models retains the appropriate provider", () => {
+  const { modelProvider } = panel();
+  assert.equal(modelProvider({ provider: "OpenAI", baseUrl: "http://localhost:8888/v1" }), "custom");
+  assert.equal(modelProvider({ provider: "OpenAI", baseUrl: "https://api.deepseek.com/beta" }), "deepseek");
+  assert.equal(modelProvider({ provider: "openai", protocol: "realtime", baseUrl: "ws://localhost" }), "openai");
+});
+
+test("first-run form ignores late probes and retains the password only for the current draft", () => {
+  const element = modelControls();
+  const sent = [];
+  const { configure, modelAction, modelResult } = panel(false, true, true, {
+    crypto: require("node:crypto"),
+    element,
+    document: { getElementById: element },
+    window: { panel: { windows: true, send: event => sent.push(event) } },
+  });
+  const empty = { manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
+  configure(empty);
+  modelAction("addModel");
+  assert.equal(element("modelStatus").textContent, "");
+  element("baseUrl").value = "https://example.org/v1";
+  element("modelName").value = "demo";
+  element("modelLabel").value = "演示";
+  element("apiKey").value = "temporary";
+  modelAction("testModel");
+  assert.equal(sent[0].action, "test_model");
+  assert.equal(sent[0].label, "演示");
+  modelResult({ request: "old", success: true, text: "stale" });
+  assert.match(element("modelStatus").textContent, /正在测试/);
+  modelResult({ request: sent[0].request, success: true, text: "已连接" });
+  assert.equal(element("modelStatus").textContent, "已连接");
+  assert.equal(element("apiKey").value, "temporary");
+  modelAction("saveModel");
+  assert.equal(sent[1].action, "save_model");
+  assert.equal(sent[1].apiKey, "temporary");
 });
 
 test("model controls show names without mode labels and keep both choices selectable", () => {
@@ -532,13 +848,13 @@ test("release puts device and configuration errors in More alongside permission 
   }
 });
 
-test("release explains unavailable session actions in the menu only while blocked", () => {
-  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true);
-  ui.menu = "commands";
+test("Windows release explains session restrictions in the model menu while blocked", () => {
+  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true, true);
+  ui.menu = "model";
   const task = new PanelTask("1", { kind: "voice" });
   setTask(task);
   voiceState.active = true;
-  assert.match(popup(), /data-act="new"[^>]*disabled[^]*请先停止并关麦/);
+  assert.match(popup(), /请先停止并关麦/);
   task.receive({ type: "done", outcome: "completed" });
   assert.match(popup(), /请先关麦/);
   voiceState.active = false;
@@ -621,7 +937,7 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   const ui = panel(false, true);
   ui.configure({
     type: "status", asyncAgent: true, configured: true, modelId: "deepseek",
-    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal", ready: true}],
+    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal"}],
   });
   const task = new ui.PanelTask("1", { kind: "text", text: "开始" });
   ui.setTask(task);
@@ -688,4 +1004,27 @@ test("phase changes and waiting for input reuse the same live activity markup", 
   task.receive({ type: "stopping" });
   assert.equal(p.activityLabel(task), "正在停止");
   assert.equal(p.releaseTask(), row);
+});
+
+test("a queued task resumes after stopping without a terminal status between turns", () => {
+  for (const event of [
+    { type: "status", busy: true, phase: "observing", step: true },
+    { type: "resumed" }, { type: "replanning" }, { type: "speech", accepted: true },
+  ]) {
+    const p = panel(false, true);
+    p.configure({ type: "status", asyncAgent: true, configured: true });
+    const task = new p.PanelTask("1", { kind: "text", text: "start" });
+    p.setTask(task);
+    task.receive({ type: "stopping" });
+    task.receive({ type: "status", busy: true, outcome: "stopped", phase: "observing" });
+    task.receive({ type: "answer_delta", text: "old" });
+    assert.equal(task.partial, "");
+    assert.equal(p.activityLabel(task), "正在停止");
+    task.receive(event);
+    assert.equal(task.stopping, false);
+    assert.notEqual(p.activityLabel(task), "正在停止");
+    task.receive({ type: "answer_delta", text: "new" });
+    assert.equal(task.partial, "new");
+    assert.equal(p.activityLabel(task), "生成回复中");
+  }
 });

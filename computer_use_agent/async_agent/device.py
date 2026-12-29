@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,15 @@ from .commands import decode
 from .targets import scroll_step
 from .wait import settle
 from .windows import Windows
+
+
+def _failure_evidence(value):
+    """Snapshot optional SDK diagnostics without stringifying private exceptions."""
+    try:
+        encoded = json.dumps(value, default=lambda item: type(item).__name__, allow_nan=False, ensure_ascii=False)
+        return json.loads(encoded.encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        return type(value).__name__
 
 
 def _input_evidence(impact, op):
@@ -133,8 +143,9 @@ class Device:
                 t.event("receipt_error", call=call, frame=frame.seq, op=command["op"], failure=failure_details(exc))
         if not receipt.ok:
             data.update(code=receipt.code, reason=receipt.detail, effect=receipt.effect or "unknown")
-            if getattr(receipt, "failure", None):
-                t.event("sdk_error", call=call, frame=frame.seq, op=command["op"], failure=receipt.failure)
+            failure = getattr(receipt, "failure", None)
+            if failure is not None:
+                t.event("sdk_error", call=call, frame=frame.seq, op=command["op"], failure=_failure_evidence(failure))
             if receipt.dispatch_ns is not None and receipt.effect == "none":
                 t.event("rejected", frame=frame.seq, call=call, request=raw, command=command, code=receipt.code)
         if self.windows and data.get("result") and command["op"] == "list_windows":

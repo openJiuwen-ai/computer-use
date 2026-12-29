@@ -15,7 +15,6 @@ from contextlib import (
     redirect_stdout,
     suppress,
 )
-from copy import deepcopy
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
@@ -24,7 +23,8 @@ from uuid import UUID, uuid4
 
 from computer_use_native_tools.console import report
 
-from computer_use_agent.cli.config import build, load, read
+from computer_use_agent.cli import config as cli_config
+from computer_use_agent.cli.config import MissingModel, build, load, read
 from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
@@ -180,10 +180,10 @@ async def _panel_channel(*, realtime=False, dev=False, async_agent=False):
         # StreamWriter buffers in the event loop. The command stream stays independent of large replies.
         async with AsyncExitStack() as resources:
             if overlay:
-                # Windows Electron can write a blank CRLF before announcing its native handle.
+                # Windows Electron can write a blank CRLF before the first protocol frame.
                 async with asyncio.timeout(20):
                     first = await child.stdout.readline()
-                    while first in (b"\r\n", b"\n"):
+                    while first and not first.strip():
                         first = await child.stdout.readline()
                 if not first:
                     raise RuntimeError("悬浮窗在返回窗口编号前退出。")
@@ -207,9 +207,16 @@ def _from_realtime(settings):
 
 @asynccontextmanager
 async def _ordinary(settings, send, *, dev=False, command_only=True):
+    from openjiuwen.core.common.exception.errors import BaseError
+
     from computer_use_agent import create_agent
 
-    model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
+    try:
+        model, config = build(settings, workspace=Path.home() / ".computer-use" / "agent" / "workspace")
+    except (BaseError, ValueError, TypeError):
+        if not command_only:
+            raise
+        raise SelectionError("无法初始化模型，请检查服务地址、模型名、协议和 API Key。") from None
     extra = {}
     if command_only:
         extra["output_instructions"] = _SPEECH if dev else _COMMANDS
@@ -335,22 +342,51 @@ def _permission_command(write, event, current):
     return asyncio.create_task(_report_permissions(write, request, event["action"] == "open_permission_guide"))
 
 
-async def _switch(key, active, open_model, write):
-    if active.busy:
+async def _switch(key, active, open_model, write, *, store=None, edit=None):
+    if active and active.busy:
         return None, "请等待当前任务和语音处理结束。"
     generation = uuid4().hex
     async with AsyncExitStack() as stack:
         try:
-            ready = await open_model(stack, key, partial(_send, write, generation))
+            draft = await asyncio.to_thread(store.preview, edit) if edit is not None else None
+            ready = await open_model(stack, key, partial(_send, write, generation), draft=draft)
             if getattr(ready, "config_error", None):
                 return None, ready.config_error
+            if edit is not None:
+                # Keep the old conversation and file intact until the replacement can open.
+                key = await asyncio.to_thread(store.save, edit)
         except SelectionError as error:
             return None, str(error)
         except ImportError:
             return None, "缺少模型或桌面依赖，请检查 agent 和 realtime 组件。"
         except Exception:  # noqa: BLE001 - configuration errors can contain provider secrets
             return None, "无法加载普通模式，请检查 Agent 模型配置。"
-        return (ready, generation, stack.pop_all()), ""
+        return (key, ready, generation, stack.pop_all()), ""
+
+
+async def _model_action(store, event, selected, active, send):
+    """Probing and catalogue edits leave the current generation and its conversation intact."""
+    action, key = event["action"], event.get("modelId")
+    result = {"type": "model_result", "request": event.get("request")}
+    try:
+        if active and active.busy:
+            raise SelectionError("请等待当前任务和语音处理结束。")
+        if action == "test_model":
+            from .model_probe import test_connection
+
+            text = await test_connection(await asyncio.to_thread(store.preview, event), desktop=store.desktop)
+        else:
+            if action == "delete_model":
+                await asyncio.to_thread(store.delete, key, selected)
+                text = "已删除模型。"
+            else:
+                await asyncio.to_thread(store.set_default, key)
+                text = "已设为默认模型，下次启动时生效。"
+            result.update(store.panel(selected))
+    except SelectionError as error:
+        send(dict(result, success=False, text=str(error)))
+    else:
+        send(dict(result, success=True, text=text))
 
 
 async def _media_command(active, event, restricted):
@@ -371,13 +407,12 @@ def _selection(event, selected, modes, catalog):
     return key
 
 
-def _ordinary_startup_fields(catalog, selected, settings):
-    fields = catalog.panel(selected) if catalog else {}
-    value = catalog.ordinary(selected) if catalog else settings
+def _ordinary_startup_fields(source, selected, value):
+    fields = source.panel(selected) if source else {}
     if value:
         if not value.get("mcp"):
             fields["globalInput"] = value.get("allow_global_input", True)
-        if not catalog and value.get("model"):
+        if not source and value.get("model"):
             fields["model"] = value["model"]
     return fields
 
@@ -394,23 +429,32 @@ async def serve(
     dev=False,
     settings=None,
     ready=None,
+    store=None,
 ):
     """One command reader. Only a successful selection replaces the current Session or Stream."""
+    if store:
+        catalog = store.catalog
     if catalog:
         modes = {key: catalog.mode(key) for key in catalog.entries}
         selected = catalog.select(selected)
+    elif store:
+        modes, selected = {"": "normal"}, ""
     else:
         modes = {"normal": "normal", "realtime": "realtime"}
         selected = "normal" if normal else "realtime"
 
     active = None
     ordinary_settings = None
+    common = store.common if store else catalog.common if catalog else {}
 
-    async def open_model(stack, key, send, *, diagnostics=False, draft=None):
+    async def open_model(stack, key, send, *, draft=None, diagnostics=False):
         nonlocal ordinary_settings
-        if draft is not None:
-            return await stack.enter_async_context(draft.open(send, key))
-        if modes.get(key) == "normal":
+        realtime = draft.get("protocol") == "realtime" if draft else modes.get(key) == "realtime"
+        if not realtime:
+            if store:
+                value = draft or await asyncio.to_thread(catalog.ordinary, key)
+                options = {"diagnostics": diagnostics} if store.desktop else {}
+                return await stack.enter_async_context(normal(send, value=value, **options))
             if normal is None:
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
                 if key != selected or ordinary_settings is None:
@@ -418,27 +462,27 @@ async def serve(
                 return await stack.enter_async_context(
                     _ordinary(ordinary_settings, send, **({"dev": True} if dev else {}))
                 )
-            if diagnostics:
-                return await stack.enter_async_context(normal(send, key, diagnostics=True))
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
 
-        if key == selected and active is not None:
+        if draft is None and key == selected and active is not None:
             # The previous turn has closed its socket. Keep the validated endpoint, never its media or callbacks.
             bridge = Stream(send, profile=active.profile)
         else:
-            entry = catalog.realtime(key) if catalog else None
+            if draft:
+                entry = {k: v for k, v in draft.items() if k != "protocol"}
+            else:
+                entry = await asyncio.to_thread(catalog.realtime, key) if catalog else None
             bridge = Stream.prepare(send, realtime_config, entry=entry)
         bridge.dev = dev
-        bridge.allow_global_input = bool(
-            catalog and catalog.common.get("allow_global_input") is True and not restricted
-        )
+        bridge.allow_global_input = common.get("allow_global_input") is True and not restricted
         stack.push_async_callback(bridge.close)
         return bridge
 
     def panel_fields():
-        fields = catalog.panel(selected) if catalog else {}
+        source = store or catalog
+        fields = source.panel(selected) if source else {}
         if dev and getattr(active, "conversation", None):
             fields["conversation"] = active.conversation
         if mode == "normal":
@@ -447,7 +491,7 @@ async def serve(
                 fields["globalInput"] = config.allow_global_input
             if not catalog and getattr(active, "model_name", None):
                 fields["model"] = active.model_name
-        else:
+        elif active:
             fields["globalInput"] = active.allow_global_input
         return fields
 
@@ -457,26 +501,29 @@ async def serve(
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
-        if mode == "normal":
-            # The window is already visible. Enable typing and dictation before the Agent import finishes.
-            send(
-                {
-                    "type": "status",
-                    "busy": False,
-                    "text": "请输入或听写指令",
-                    **_ordinary_startup_fields(catalog, selected, settings),
-                }
-            )
-            if ready is not None:
-                # Import stays off the event loop. A missing optional Agent is reported when the session starts.
-                try:
-                    await ready
-                except ImportError:
-                    pass
-        active = await open_model(stack, selected, send)
+        startup_error = ""
+        try:
+            if store and not catalog:
+                raise SelectionError("请先配置模型。")
+            initial = None
+            if mode == "normal":
+                # Resolve credentials once, then enable typing while the Agent finishes importing.
+                initial = await asyncio.to_thread(catalog.ordinary, selected) if catalog else settings
+                fields = _ordinary_startup_fields(store or catalog, selected, initial)
+                send(dict(fields, type="status", busy=False, text="请输入或听写指令"))
+                if ready is not None:
+                    with suppress(ImportError):
+                        await ready
+            active = await open_model(stack, selected, send, draft=initial if store else None)
+        except SelectionError as error:
+            if not store:
+                raise
+            startup_error = str(error)
+        configured = active is not None and (mode == "normal" or not active.config_error)
         fields = panel_fields()
-        configured = fields.get("configured", True) if mode == "normal" else not active.config_error
-        if mode != "normal":
+        if startup_error:
+            send(dict(fields, type="status", mode=mode, busy=False, configured=configured, configError=startup_error))
+        elif mode != "normal":
             send(
                 {
                     "type": "config",
@@ -492,44 +539,42 @@ async def serve(
                 continue
             if event.get("generation") != generation:
                 continue
-            if event.get("action") in ("export_diagnostics", "open_diagnostics") and fields.get("asyncAgent"):
-                await active.diagnostic_action(event["action"])
+            action = event.get("action")
+            if action in ("export_diagnostics", "open_diagnostics") and active and fields.get("asyncAgent"):
+                await active.diagnostic_action(action)
                 continue
-            if event.get("action") in ("switch_model", "switch_mode", "new_session", "configure_model"):
+            if store and action in ("test_model", "delete_model", "default_model"):
+                await _model_action(store, event, selected, active, send)
+                if catalog is not store.catalog:
+                    catalog = store.catalog
+                    modes = {key: catalog.mode(key) for key in catalog.entries}
+                    fields = panel_fields()
+                continue
+            edit = event if store and action == "save_model" else None
+            if edit or action in ("switch_model", "switch_mode", "new_session"):
                 # Always acknowledge the request so the panel can leave its pending state on failure.
                 key = _selection(event, selected, modes, catalog)
                 fresh = event["action"] == "new_session"
-                draft = None
-                if event["action"] == "configure_model" and not active.busy and hasattr(catalog, "configure"):
-                    try:
-                        draft = deepcopy(catalog)
-                        key = draft.configure(event)
-                    except SelectionError as exc:
-                        send({"type": "mode", "success": False, "request": event.get("request"), "text": str(exc)})
-                        continue
-                if key is None:
+                if edit:
+                    ready, reason = await _switch(None, active, open_model, write, store=store, edit=edit)
+                elif key is None:
                     ready, reason = None, "请选择列表中的其他模型。"
                 elif fresh and not configured:
-                    ready, reason = None, getattr(active, "config_error", None) or "请先配置模型。"
+                    ready, reason = None, startup_error or active.config_error
                 else:
                     record = fresh and fields.get("asyncAgent") and event.get("diagnostics") is True
-                    opener = partial(open_model, diagnostics=record, draft=draft)
+                    opener = partial(open_model, diagnostics=record)
                     ready, reason = await _switch(key, active, opener, write)
                 if ready:
-                    if draft is not None:
-                        catalog, normal = draft, draft.open
                     previous = stack
-                    active, generation, stack = ready
+                    key, active, generation, stack = ready
+                    if edit:
+                        catalog = store.catalog
+                        modes = {name: catalog.mode(name) for name in catalog.entries}
                     await previous.aclose()
                     selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
                     fields = panel_fields()
-                    configured = fields.get("configured", True)
-                    if not fresh and fields.get("asyncAgent"):
-                        try:
-                            catalog.remember(key, configured=event["action"] == "configure_model")
-                        except SelectionError as error:
-                            fields["saveWarning"] = str(error)
                 if fresh:
                     send(
                         {
@@ -551,11 +596,11 @@ async def serve(
                         "configured": configured,
                         "restricted": restricted,
                         "text": reason or _scope_hint(active, mode, restricted),
-                        **(active.configuration if mode == "realtime" else {}),
+                        **(active.configuration if mode == "realtime" and active else {}),
                         **fields,
                     }
                 )
-            elif mode == "normal":
+            elif mode == "normal" and configured:
                 await _normal_command(active, event)
             elif configured:
                 await _media_command(active, event, restricted)
@@ -596,6 +641,7 @@ def _scope_hint(active, mode, restricted):
 async def launch(args, settings):
     catalog = getattr(args, "catalog", None)
     selected = getattr(args, "model_id", None)
+    store = getattr(args, "store", None)
     realtime = bool(catalog and catalog.mode(selected) == "realtime")
 
     extra = {"dev": True} if getattr(args, "dev", False) and args.text is None else {}
@@ -604,14 +650,15 @@ async def launch(args, settings):
 
         models = AsyncModels()
         async with _panel_channel(async_agent=True, **extra) as (reader, write):
-            await serve(reader, write, catalog=models, normal=models.open, **extra)
+            await serve(reader, write, store=models, normal=models.open, **extra)
         return None
 
-    def normal(send, key=None):
+    def normal(send, key=None, *, value=None):
         options = {"command_only": False} if args.text is not None else extra
-        if not catalog:
-            return _ordinary(settings, send, **options)
-        value = catalog.ordinary(key)
+        if value is None:
+            if not catalog:
+                return _ordinary(settings, send, **options)
+            value = catalog.ordinary(key)
         value.setdefault("continuous_observation", True)
         return _ordinary(_from_realtime(value) if realtime else value, send, **options)
 
@@ -634,6 +681,7 @@ async def launch(args, settings):
             selected=selected,
             settings=settings,
             ready=preload,
+            store=store,
             **extra,
         )
     return None
@@ -686,6 +734,25 @@ def _select_model(args):
     return catalog
 
 
+def _desktop_store(args, settings):
+    from .model_store import ModelStore
+
+    path = args.config or cli_config.config_path()
+    profile = None
+    if not args.catalog and not args.config:
+        # A separate realtime profile joins the editable list only on the first explicit save.
+        legacy = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG") or path.with_name("realtime.json")
+        if args.realtime or (settings and Path(legacy).is_file()):
+            from .realtime_config import ProfileError, load_profile
+
+            try:
+                profile = load_profile(args.realtime_config)
+            except ProfileError as error:
+                if args.realtime:
+                    raise SelectionError(str(error)) from None
+    return ModelStore(path, args.catalog, settings=settings, realtime=profile)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="openJiuwen CUA · 文字和本机听写操作桌面。指令和任务观察将发送给模型。",
@@ -733,19 +800,30 @@ def main(argv=None):
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
         args.catalog = None if args.async_agent else _select_model(args)
-        if args.realtime and not args.catalog and not args.voice:
+        if args.catalog and not (traditional or args.legacy or args.catalog.common):
+            # Saving the first desktop model should keep the next plain launch in the same mode.
+            args.async_agent = (
+                args.catalog.protocol(args.model_id) == "chat_completions" and cli_config.desktop_by_default()
+            )
+        separate = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
+        standalone_realtime = args.realtime and separate and not args.catalog
+        if standalone_realtime and not args.voice:
             return _realtime_panel(args.realtime_config, **({"dev": True} if args.dev else {}))
+        desktop = args.text is None and not args.voice
         settings = None
-        if not args.catalog and not args.async_agent:
+        if not args.async_agent and not args.catalog and not (desktop and args.realtime):
             try:
                 settings = settings_for(args)
-            except ValueError:
-                # Never broaden a legacy desktop permission or send a custom endpoint's credentials elsewhere.
-                if traditional or args.legacy:
+            except MissingModel:
+                if not desktop:
                     raise
-                if read() or os.getenv("QWEN_BASE_URL"):
-                    raise
-                args.async_agent = True
+                # Only an unconfigured desktop can default to the full-input AsyncAgent.
+                args.async_agent = not (traditional or args.legacy or read() or os.getenv("QWEN_BASE_URL"))
+        if desktop and not args.async_agent:
+            args.store = _desktop_store(args, settings)
+            if args.realtime and not args.catalog:
+                args.catalog = args.store.catalog
+                args.model_id = args.catalog.select(mode="realtime")
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
         # The optional voice console is itself the terminal, so its prompts must stay visible.

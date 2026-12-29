@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 const paths = {
+  plus: "M12 4v16M4 12h16",
   tick: "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20M7.5 12l3 3 6-6",
   new: "M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6 M10 14l1-4 8-8 3 3-8 8z",
   close: "M5 5l14 14M19 5L5 19",
@@ -66,11 +67,15 @@ const closeButton = button(
   "关闭悬浮窗并停止任务",
   bridge.windows ? "winClose" : "windowClose",
 );
-const withClose = (content: string) => (bridge.windows ? content + closeButton : closeButton + content);
 const expandButton = icon("fold", "down", "展开悬浮窗");
-const heading = withClose(
-  `<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${icon("commands", "more", "更多操作")}`,
-);
+const macOS = navigator.platform.startsWith("Mac");
+const macOrWindows = macOS || bridge.windows;
+const headerAction = macOrWindows && dev ? icon("fold", "fold", "收为状态条") : icon("commands", "more", "更多操作");
+const headerActions = macOrWindows
+  ? `<div class="headActions">${icon("new", "new", "新会话")}${headerAction}${bridge.windows ? closeButton : ""}</div>`
+  : headerAction;
+const heading = `${bridge.windows ? "" : closeButton}
+  <div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${headerActions}`;
 
 function micButton() {
   if (!voiceEnabled()) return "";
@@ -167,32 +172,36 @@ function inputHint() {
   return "输入任务，或点麦克风说话…";
 }
 
-function permissionItems(): [string, string][] {
-  if (!voiceEnabled() || bridge.windows) {
-    const desktop: [string, string][] = [
-      ["辅助功能", "accessibility"],
-      ["屏幕采集", "screenCapture"],
-      ["键鼠输入", "input"],
+function permissionItems(): { name: string; granted: unknown; limitation?: string }[] {
+  const { accessibility, screenCapture, input } = settings.permissions;
+  if (macOS) {
+    // macOS checks event posting separately but manages it under Accessibility.
+    return [
+      {
+        name: "辅助功能",
+        granted: accessibility === true ? input : accessibility,
+        limitation: accessibility === true && input === false ? "无法模拟点击和按键" : undefined,
+      },
+      { name: "屏幕录制", granted: screenCapture },
     ];
-    return desktop.filter(([, key]) => key in settings.permissions);
   }
   return [
-    ["辅助功能", "accessibility"],
-    ["屏幕录制", "screenCapture"],
-    ["键鼠输入", "input"],
-    ["麦克风", "microphone"],
-  ];
+    { name: "辅助功能", granted: accessibility },
+    { name: "屏幕采集", granted: screenCapture },
+    { name: "键鼠输入", granted: input },
+  ].filter(({ granted }) => granted !== undefined);
 }
 function permissionSummary() {
   const items = permissionItems();
   if (!items.length && typeof settings.permissions.ready === "boolean") {
     return { label: settings.permissions.ready ? "桌面就绪" : "桌面未就绪", missing: [], unknown: false };
   }
-  const granted = items.filter(([, key]) => settings.permissions[key] === true).length;
-  const missing = items.filter(([, key]) => settings.permissions[key] === false).map(([name]) => name.split("（")[0]);
+  const granted = items.filter((item) => item.granted === true).length;
+  const missing = items.filter((item) => item.granted === false);
   const unknown = !items.length || granted + missing.length < items.length;
   const label = missing.length
-    ? "缺少" + missing[0] + (missing.length > 1 ? `等 ${missing.length} 项` : "")
+    ? (missing[0].limitation ? `${missing[0].name}受限` : `缺少${missing[0].name}`) +
+      (missing.length > 1 ? `等 ${missing.length} 项` : "")
     : unknown
       ? "权限未知"
       : `权限 ${granted}/${items.length}`;
@@ -216,7 +225,10 @@ function environment() {
     "查看本机权限",
     missing.length ? "warn" : "",
   );
-  return `<div class="row env">${trigger}${gap}${permissions}</div>`;
+  const diagnostics = settings.asyncAgent && macOrWindows
+    ? button("diagnostics", "运行日志" + down, "运行日志")
+    : "";
+  return `<div class="row env">${trigger}${gap}${diagnostics}${permissions}</div>`;
 }
 
 function issueView() {
@@ -284,11 +296,12 @@ function developerStrip() {
       ? `${task.count} 次工具调用`
       : task.progress || (voiceEnabled() ? audioStatus() : "正在处理")
     : task?.question || "点击展开，输入指令";
-  return withClose(`<div class="grow"><div class="row">
+  const content = `<div class="grow"><div class="row">
       <span class="status ${task?.warning ? "warn" : "accent-ink"}">${task?.running ? spinner : ""}${phase}</span>
       <span class="ellipsis">${escapeText(modelName(settings.current))}</span>${task ? '<span class="mono muted" data-clock></span>' : ""}</div>
       <div class="desc ellipsis">${escapeText(description)}</div></div>
-      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`);
+      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
+  return macOrWindows ? content : closeButton + content;
 }
 const panelClose = icon("close", "close", "关闭悬浮窗并停止任务");
 
@@ -312,7 +325,7 @@ function footer() {
       <path fill="#008eaf" d="M862 845l153-48-164 88Z"/>
     </svg><span>openJiuwen <b>CUA</b></span></div>` + gap +
     button("model", '<span class="ellipsis">' + escapeText(name) + "</span>" + symbolPath("down", 13),
-      modelName(model), "choose", !!sessionRestriction() || !!ui.setup) + divider +
+      modelName(model), "choose", !!sessionRestriction()) + divider +
     icon("commands", "more", "更多操作") + panelClose;
 }
 
@@ -372,22 +385,23 @@ function sessionRestriction() {
 }
 
 function popup() {
+  const mod = macOS ? "⌘" : "Ctrl+";
   const item = (action: string, key: SymbolName, title: string, hint = "", disabled = false) =>
     button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title, "", disabled);
-  const option = (action: string, label: string, hint = "", selected = false) =>
+  const option = (action: string, label: string, hint = "", selected = false, disabled = false) =>
     button(
       action,
       `${escapeText(label)}${gap}${hint ? `<small>${hint}</small>` : ""}${selected ? symbolPath("check", 14) : ""}`,
       label,
       selected ? "option on" : "option",
+      disabled,
     );
   let title = "",
     body = "";
-  const mod = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+";
   switch (ui.menu) {
     case "commands": {
-      const restriction = dev ? "" : sessionRestriction();
       if (livePanel()) {
+        const restriction = sessionRestriction();
         return '<div class="pop commands" role="group" aria-label="更多操作">' +
           item("new", "new", "新建会话", mod + "N", !!restriction) +
           item("settings", "model", "设置", "›") +
@@ -395,15 +409,21 @@ function popup() {
           item("fold", "fold", "收起浮窗") + "<hr>" +
           item("close", "close", running() ? "停止并退出" : "退出") + "</div>";
       }
+      if (macOrWindows && dev) return "";
+      const restriction = dev || macOrWindows ? "" : sessionRestriction();
+      const newSession = macOrWindows ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
+      const prefs = macOrWindows ? "" : item("prefs", "shield", "隐私说明…", "Ctrl+,");
       const extra = dev
         ? ""
         : item("model", "model", "模型", modelName(settings.current)) +
           item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "");
+      const diagnostics = settings.asyncAgent
+        ? item("diagnostics", "term", "运行日志")
+        : "";
       return `<div class="pop commands" role="group" aria-label="更多操作">
         ${dev ? "" : issueView()}
-        ${item("new", "new", "新会话", restriction || mod + "N", !!restriction)}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
-        ${extra}
-        ${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
+        ${newSession}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
+        ${extra}${diagnostics}${prefs}</div>`;
     }
     case "settings":
       title = "设置";
@@ -440,20 +460,24 @@ function popup() {
         .map((m, j) => {
           const name = names[j];
           const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
-          return option("model-" + j, label, "", settings.current.id === m.id);
+          const hint = settings.defaultModel === m.id ? "默认" : "";
+          return option("model-" + j, label, hint, settings.current.id === m.id);
         })
         .join("");
-      if (settings.asyncAgent) body += item("setup", "model", "模型与 API Key…", "", !!sessionRestriction());
+      if (settings.manageModels) {
+        const disabled = !!sessionRestriction() || !!settings.switching;
+        body += "<hr>" + option("addModel", "添加模型", symbolPath("plus", 15), false, disabled) +
+          option("manageModels", "管理模型", symbolPath("model", 15), false, disabled);
+      }
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     }
     case "perms":
       title = "本机权限";
-      for (const [key, name] of permissionItems()) {
-        const granted = settings.permissions[name];
+      for (const { name, granted, limitation } of permissionItems()) {
         body += pair(
-          key,
-          granted === true ? "已授权" : granted === false ? "未授权" : "未知",
+          name,
+          limitation ?? (granted === true ? "已授权" : granted === false ? "未授权" : "未知"),
           granted === true ? "accent-ink" : granted === false ? "warn" : "",
         );
       }
@@ -462,30 +486,17 @@ function popup() {
       if (settings.permissions.desktopState) body += pair("桌面状态", asText(settings.permissions.desktopState));
       if (!body) body = note("暂无权限检查结果");
       if (settings.permissions.error) body += note(asText(settings.permissions.error));
-      body += "<hr>" + (voiceEnabled() ? note("只输入文字时，无需语音权限。") : "");
+      body += "<hr>";
+      if (voiceEnabled() && bridge.windows) body += note("只输入文字时，无需语音权限。");
       body += option("refresh", settings.checking ? "检查中…" : "重新检查权限", symbolPath("reset", 14));
       if (voiceEnabled() && bridge.windows) body += note("开麦时检查设备。请在 Windows 麦克风隐私设置中允许桌面应用访问。");
-      else if (voiceEnabled()) body += option("guide", "打开授权引导", symbolPath("right", 14));
+      else if (macOS) body += option("guide", "打开授权引导", symbolPath("right", 14));
       break;
     case "prefs":
-      title = voiceEnabled() ? "语音与隐私" : "隐私说明";
+      if (macOrWindows && !livePanel()) return "";
+      title = "隐私说明";
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
-      if (voiceEnabled()) {
-        body += note(
-          (isRealtime() || settings.asyncAgent
-            ? "停顿约 1.2 秒自动发送。"
-            : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
-            "任务进行中可继续补充，结束后再听 5 秒。",
-        );
-        body += note(
-          isRealtime()
-            ? "检测到人声后上传原始语音。附近的人声也可能被发送。"
-            : "普通话和中英混说在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
-        );
-        if (!isRealtime() || bridge.windows)
-          body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
-      }
-      body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务" + (voiceEnabled() ? "并关麦。" : "。"));
+      body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。");
       break;
     case "result":
       title = "本次结果";

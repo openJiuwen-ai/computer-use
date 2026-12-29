@@ -19,7 +19,8 @@ from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS, 
 
 from . import config
 from .desktop_activity import Activity, DesktopInput, activity_root
-from .models import ModelCatalog, SelectionError
+from .model_store import ModelStore
+from .models import SelectionError
 from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED
 
@@ -115,93 +116,45 @@ def _export_conversation(folder, *, activity=False):
     return target
 
 
-class AsyncModels(ModelCatalog):
-    """Keep credentials on the Python side of the panel connection."""
+class AsyncModels(ModelStore):
+    """Bind the desktop model editor to AsyncAgent's Chat Completions providers."""
 
     def __init__(self):
-        labels = {"deepseek": "DeepSeek", "bailian": "百炼"}
-        entries = {
-            name: {"model": spec.model, "label": f"{labels.get(name, name)} · {spec.model}"}
-            for name, spec in PROVIDERS.items()
-        }
-        entries["custom"] = {"model": "", "label": "自定义 · OpenAI 兼容"}
-        self._custom = {}
-        self._keys = {name: os.getenv(spec.key_env, "").strip() for name, spec in PROVIDERS.items()}
-        try:
-            saved = config.desktop_settings()
-        except (OSError, ValueError, TypeError, ImportError):
-            saved = {}
-        saved = saved if isinstance(saved, dict) else {}
-        limit = saved.get("compact_wait_tokens", DEFAULT_COMPACT_WAIT_TOKENS)
+        super().__init__(config.config_path(), None, desktop=True)
+        limit = self._preferences.get("compact_wait_tokens", DEFAULT_COMPACT_WAIT_TOKENS)
         if not valid_wait_tokens(limit):
             warnings.warn(
                 "Ignoring invalid async_agent.compact_wait_tokens, expected a positive integer.", stacklevel=2
             )
             limit = DEFAULT_COMPACT_WAIT_TOKENS
         self.compact_wait_tokens = limit
-        connections = saved.get("models")
-        if isinstance(connections, dict):
-            for name, item in connections.items():
-                if name not in entries or not isinstance(item, dict):
-                    continue
-                try:
-                    self._configure(entries, name, item.get("api_key", ""), item.get("api_base"), item.get("model"))
-                except SelectionError:
-                    continue
-        selected = saved.get("default_model")
-        if not isinstance(selected, str) or selected not in entries or not self._ready(selected):
-            selected = next((name for name in entries if self._ready(name)), "deepseek")
-        super().__init__(entries, selected, {})
 
-    def _ready(self, name):
-        return bool(self._custom if name == "custom" else self._keys[name])
-
-    def panel(self, selected):
-        fields = super().panel(selected)
-        for item in fields["models"]:
-            item["ready"] = self._ready(item["id"])
-        return dict(fields, asyncAgent=True, configured=self._ready(selected), globalInput=True)
-
-    def configure(self, event):
-        provider, key = event.get("modelId"), event.get("apiKey")
-        return self._configure(self.entries, provider, key, event.get("baseUrl"), event.get("model"))
-
-    def _configure(self, entries, provider, key, base_url, model):
-        if not isinstance(provider, str) or provider not in entries:
-            raise SelectionError("请选择已有的桌面模型。")
-        missing = provider != "custom" and not key
-        if not isinstance(key, str) or missing or len(key) > 4096:
-            raise SelectionError("请输入有效的 API Key。")
-        if not key.isascii() or not key.isprintable() or " " in key:
-            raise SelectionError("请输入有效的 API Key。")
-        if provider == "custom":
-            try:
-                spec = resolve_provider(provider, base_url=base_url, model=model)
-            except ValueError as exc:
-                raise SelectionError(str(exc)) from exc
-            self._custom.update(base_url=spec.endpoint, model=spec.model)
-            entries[provider].update(model=spec.model, label=f"自定义 · {spec.model}")
-        self._keys[provider] = key
-        return provider
-
-    def remember(self, name, *, configured):
-        # A switch must not copy a credential supplied by the environment.
-        connection = None
-        if configured:
-            connection = {"api_key": self._keys[name]}
-            if name == "custom":
-                connection.update(api_base=self._custom["base_url"], model=self._custom["model"])
+    @staticmethod
+    def connection(value):
+        client = value.get("model_client_config") or {}
+        if not isinstance(client, dict):
+            raise SelectionError("请检查模型客户端配置。")
+        base = value.get("api_base", client.get("api_base"))
         try:
-            config.save_desktop_model(name, connection)
-        except (OSError, ValueError, TypeError, ImportError) as error:
-            raise SelectionError("当前连接仅本次有效。无法保存模型，请检查本机配置文件及写入权限。") from error
+            spec = resolve_provider("custom", base_url=base, model=value.get("model"))
+        except ValueError as error:
+            raise SelectionError(str(error)) from None
+        key = "" if client.get("auth_mode") == "none" else value.get("api_key", client.get("api_key", ""))
+        printable_ascii = isinstance(key, str) and key.isascii() and key.isprintable()
+        if not printable_ascii or " " in key:
+            raise SelectionError("请检查 API Key。")
+        # A preset can read its own environment variable. Keep explicitly keyless connections anonymous.
+        for preset in PROVIDERS.values():
+            if key and spec.endpoint == preset.endpoint and spec.model == preset.model:
+                return preset, key
+        return spec, key
 
     @asynccontextmanager
-    async def open(self, send, key, *, diagnostics=False):
-        connection = self._custom if key == "custom" else {}
+    async def open(self, send, *, value, diagnostics=False):
+        spec, key = self.connection(value)
+        options = {"base_url": spec.endpoint, "model": spec.model} if spec.name == "custom" else {}
         session = AsyncSession(
-            send, key, self._keys.get(key), diagnostics=diagnostics,
-            compact_wait_tokens=self.compact_wait_tokens, **connection,
+            send, spec.name, key, diagnostics=diagnostics, compact_wait_tokens=self.compact_wait_tokens, **options
         )
         try:
             yield session

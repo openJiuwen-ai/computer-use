@@ -115,6 +115,12 @@ def test_panel_switches_models_within_and_across_protocols(panel):
         "mode": "normal",
         "model": "ordinary",
         "protocol": "chat_completions",
+        "baseUrl": "",
+        "provider": "openai",
+        "region": "",
+        "workspaceId": "",
+        "hasKey": True,
+        "editable": True,
     }
     assert {name: item["mode"] for name, item in catalog.items()} == {
         "work": "normal",

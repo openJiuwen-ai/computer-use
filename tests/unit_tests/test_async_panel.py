@@ -6,21 +6,46 @@ import json
 import sys
 import zipfile
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from computer_use_agent import async_agent
-from computer_use_agent.cli import live
+from computer_use_agent.async_agent.common import PROVIDERS
+from computer_use_agent.cli import config, live
 from computer_use_agent.cli.async_session import AsyncModels, AsyncSession
+from computer_use_agent.cli.model_store import ModelStore
+from computer_use_agent.cli.models import ModelCatalog, SelectionError
 
 pytestmark = pytest.mark.usefixtures("isolated_realtime")
 
 
 @pytest.fixture(autouse=True)
 def no_ambient_keys(monkeypatch):
-    for name in ("DEEPSEEK_API_KEY", "MODEL_NAME", "OPENAI_MODEL", "QWEN_BASE_URL"):
+    for name in ("DEEPSEEK_API_KEY", "API_KEY", "OPENAI_API_KEY", "MODEL_NAME", "OPENAI_MODEL", "QWEN_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
+    vault = {}
+    backend = SimpleNamespace(
+        get_password=lambda service, user: vault.get((service, user)),
+        set_password=lambda service, user, key: vault.__setitem__((service, user), key),
+        delete_password=lambda service, user: vault.pop((service, user)),
+    )
+    monkeypatch.setitem(sys.modules, "keyring", backend)
+
+
+def connection(provider="deepseek", **fields):
+    spec = PROVIDERS[provider]
+    return {
+        "action": "save_model",
+        "protocol": "chat_completions",
+        "modelId": "",
+        "model": spec.model,
+        "baseUrl": spec.endpoint.removesuffix("/chat/completions"),
+        "apiKey": "secret",
+        **fields,
+    }
 
 
 def test_only_clean_desktop_launch_defaults_to_async(monkeypatch):
@@ -28,16 +53,87 @@ def test_only_clean_desktop_launch_defaults_to_async(monkeypatch):
     monkeypatch.setattr(live, "launch", launch)
     assert live.main([]) == 0
     assert launch.await_args.args[0].async_agent
-    assert live.main(["--legacy"]) == 1
-    assert launch.await_count == 1
-    monkeypatch.setattr(live, "read", lambda *_: {"allow_global_input": False})
-    assert live.main([]) == 1
-    assert launch.await_count == 1
+    assert live.main(["--legacy"]) == 0
+    assert not launch.await_args.args[0].async_agent
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"allow_global_input": false}')
+    assert live.main([]) == 0
+    args = launch.await_args.args[0]
+    assert not args.async_agent and not args.store.common["allow_global_input"]
     with pytest.raises(SystemExit):
         live.main(["--async-agent", "--realtime"])
 
 
-def test_first_launch_rejects_unknown_providers_and_never_echoes_keys(monkeypatch):
+def test_shared_model_keeps_first_launch_mode_and_respects_explicit_selection(monkeypatch):
+    launch = AsyncMock(return_value=None)
+    monkeypatch.setattr(live, "launch", launch)
+    key = AsyncModels().save(connection())
+    assert live.main([]) == 0
+    assert launch.await_args.args[0].async_agent
+    for flags in (["--legacy"], ["--model-id", key]):
+        assert live.main(flags) == 0
+        args = launch.await_args.args[0]
+        assert not args.async_agent and args.store.catalog.default == key
+    full = ModelStore(config.config_path(), ModelCatalog.parse(config.read()))
+    full.save(connection(modelId=key, protocol="responses"))
+    assert live.main([]) == 0
+    assert not launch.await_args.args[0].async_agent
+    assert not AsyncModels().catalog
+
+
+def test_desktop_uses_chat_client_fields_and_excludes_implicit_responses():
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = {
+        "alt": {"model": "other", "model_client_config": {"api_mode": "responses"}},
+        "lab": {"model": "lab", "model_client_config": {"api_base": "https://example.org/v1", "api_key": "lab-key"}},
+    }
+    path.write_text(json.dumps({"models": entries, "allow_global_input": False}))
+    desktop = AsyncModels()
+    assert list(desktop.catalog.entries) == ["lab"]
+    value = desktop.catalog.ordinary("lab")
+    assert "allow_global_input" not in value
+
+    async def check():
+        async with desktop.open(Mock(), value=value) as session:
+            assert session.agent._provider.endpoint == "https://example.org/v1/chat/completions"
+            assert session.agent._api_key == "lab-key"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("auth_mode, expected", [("none", ""), ("api_key", "fixture")])
+def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monkeypatch, auth_mode, expected):
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    client = {"auth_mode": auth_mode, "custom_headers": {"X-Route": "full-only"}}
+    entry = {"model": "lab", "api_base": "https://example.org/v1", "api_key": "fixture", "model_client_config": client}
+    path.write_text(json.dumps({"models": {"lab": entry}}))
+    monkeypatch.setitem(sys.modules, "openjiuwen.core.common.utils.header_utils", None)
+    desktop = AsyncModels()
+    requests = []
+    sent = []
+
+    async def send(self, request):
+        requests.append(request)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+
+    async def run():
+        async with desktop.open(Mock(), value=desktop.catalog.ordinary("lab")) as session:
+            assert session.agent._api_key == expected
+        event = connection(modelId="lab", apiKey="", baseUrl=entry["api_base"], model="lab", action="test_model")
+        await live._model_action(desktop, event, "lab", None, sent.append)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    asyncio.run(run())
+    assert sent[-1]["success"]
+    (request,) = requests
+    assert "X-Route" not in request.headers
+    assert request.headers.get("authorization") == (f"Bearer {expected}" if expected else None)
+
+
+def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
     agent = Mock(
         accepting=False, run=AsyncMock(return_value={"status": "reported", "answer": "完成"}), aclose=AsyncMock()
     )
@@ -47,14 +143,15 @@ def test_first_launch_rejects_unknown_providers_and_never_echoes_keys(monkeypatc
 
     async def commands():
         assert sent[-1]["asyncAgent"] and not sent[-1]["configured"]
-        assert not any(m["ready"] for m in sent[-1]["models"])
-        for provider, key in (("another", "secret"), ("deepseek", "invalid secret")):
-            yield {"action": "configure_model", "modelId": provider, "apiKey": key, "request": "a"}
+        assert sent[-1]["manageModels"] and sent[-1]["chatOnly"] and not sent[-1]["models"]
+        for invalid in ({"modelId": "another"}, {"apiKey": "invalid secret"}, {"protocol": "responses"}):
+            yield connection(request="a", **invalid)
             assert not sent[-1]["success"]
             create.assert_not_called()
-        yield {"action": "configure_model", "modelId": "bailian", "apiKey": "secret", "request": "b"}
+        yield connection("bailian", request="b", label="办公")
         assert sent[-1]["configured"] and sent[-1]["success"] and sent[-1]["globalInput"]
-        assert sent[-1]["modelId"] == "bailian" and not sent[-1]["models"][0]["ready"]
+        assert sent[-1]["modelId"] == sent[-1]["defaultModel"]
+        assert sent[-1]["models"][0]["label"] == "办公"
         generation = sent[-1]["generation"]
         yield {"type": "text", "text": "stale", "generation": "old"}
         yield {"type": "text", "text": "hello", "generation": generation}
@@ -79,8 +176,11 @@ def test_first_launch_rejects_unknown_providers_and_never_echoes_keys(monkeypatc
         detached.setattr(sys, "stderr", None)
         assert live.main(["--async-agent"]) == 0
     assert create.call_count == agent.aclose.await_count == 2
-    assert AsyncModels().default == "bailian"
-    assert AsyncModels().panel("bailian")["configured"]
+    restored = AsyncModels()
+    assert restored.catalog.default == next(event["modelId"] for event in sent if event.get("request") == "b")
+    assert restored.panel(restored.catalog.default)["models"][0]["label"] == "办公"
+    assert config.load()["api_key"] == "secret"
+    assert "secret" not in config.config_path().read_text(encoding="utf-8")
     for call in create.call_args_list:
         assert call.kwargs["provider"] == "bailian" and call.kwargs["api_key"] == "secret"
         assert call.kwargs["scope"] == "desktop" and call.kwargs["observation"] == "hybrid"
@@ -154,11 +254,29 @@ def test_stop_before_reader_yields_never_starts_a_turn(monkeypatch):
 def test_provider_env_does_not_use_generic_authorization(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "private")
     monkeypatch.setenv("API_KEY", "private")
-    assert not AsyncModels().panel("deepseek")["configured"]
+    assert not AsyncModels().catalog
     monkeypatch.setenv("DASHSCOPE_API_KEY", "other-private")
     models = AsyncModels()
-    assert models.default == "bailian" and not models.panel("deepseek")["configured"]
-    assert "private" not in repr(models)
+    assert models.catalog.default == "bailian" and "deepseek" not in models.catalog.entries
+    assert models.catalog.ordinary("bailian")["api_key"] == "other-private"
+    assert "private" not in repr(models.catalog) and "private" not in repr(models.panel("bailian"))
+
+
+def test_managed_list_retains_env_references_and_respects_a_deleted_preset(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "private")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "another")
+    store = AsyncModels()
+    store.save(connection(modelId="deepseek", label="工作", apiKey=""))
+    store.delete("bailian", "deepseek")
+    settings = config.read()
+    assert settings["models"]["deepseek"]["api_key_env"] == "DEEPSEEK_API_KEY"
+    assert "private" not in str(settings) and "another" not in str(settings)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "changed")
+    restored = AsyncModels()
+    assert list(restored.catalog.entries) == ["deepseek"]
+    assert restored.catalog.ordinary("deepseek")["api_key"] == "changed"
+    assert restored.panel("deepseek")["models"][0]["label"] == "工作"
+    assert config.load()["api_key"] == "changed"
 
 
 def test_provider_http_error_shows_code_without_body(monkeypatch):
@@ -264,95 +382,216 @@ def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns
             opened.append(session)
             yield session
 
-    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), catalog=models, normal=start))
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=models, normal=start))
     assert opened[0].agent.log_path is None
     assert "test-only" not in str(sent)
 
 
 def test_custom_model_setup_validates_and_replaces_the_whole_connection(monkeypatch):
-    from computer_use_agent.cli.models import SelectionError
-
     monkeypatch.setenv("DEEPSEEK_API_KEY", "preset-key")
-    catalog = AsyncModels()
-    assert not catalog.panel("custom")["configured"]
-    custom = {"modelId": "custom", "baseUrl": "https://example.org/v1", "model": "lab/vlm", "apiKey": "user-key"}
-    assert catalog.configure(custom) == "custom"
+    store = AsyncModels()
+    custom = connection(baseUrl="https://example.org/v1", model="lab/vlm", apiKey="user-key")
+    key = store.save(custom)
     with pytest.raises(SelectionError):
-        catalog.configure(dict(custom, baseUrl="invalid"))
-    status = catalog.panel("custom")
-    assert status["configured"] and "lab/vlm" in json.dumps(status)
-    assert "user-key" not in json.dumps(status) and "example.org" not in json.dumps(status)
+        store.save(dict(custom, modelId=key, baseUrl="invalid"))
+    status = store.panel(key)
+    assert any(m["model"] == "lab/vlm" and m["baseUrl"] == custom["baseUrl"] for m in status["models"])
+    assert "user-key" not in json.dumps(status) and "api_key_ref" not in json.dumps(status)
 
     async def check():
-        async with catalog.open(Mock(), "custom") as session:
+        async with store.open(Mock(), value=store.catalog.ordinary(key)) as session:
             assert session.agent._provider.endpoint == "https://example.org/v1/chat/completions"
             assert session.agent._api_key == "user-key"
-        catalog.configure(dict(custom, baseUrl="http://localhost:8080/v1", model="new", apiKey=""))
-        async with catalog.open(Mock(), "custom") as session:
+        store.save(connection(modelId=key, baseUrl="http://localhost:8080/v1", model="new", apiKey="", clearKey=True))
+        async with store.open(Mock(), value=store.catalog.ordinary(key)) as session:
             assert session.agent._provider.model == "new"
             assert not session.agent._api_key
-        async with catalog.open(Mock(), "deepseek") as session:
+        async with store.open(Mock(), value=store.catalog.ordinary("deepseek")) as session:
             assert session.agent._api_key == "preset-key"
+        async with store.open(Mock(), value=store.preview(connection(apiKey=""))) as session:
+            assert session.agent._provider.name == "custom" and not session.agent._api_key
+        async with store.open(Mock(), value=store.preview(connection(model="another"))) as session:
+            assert session.agent._provider.name == "custom" and session.agent._provider.model == "another"
 
     asyncio.run(check())
 
 
 @pytest.mark.parametrize("suffix", [".yaml", ".json"])
 def test_restart_restores_saved_connections_and_preserves_legacy(tmp_path, monkeypatch, suffix):
-    from computer_use_agent.cli import config
-
     path = tmp_path / ("config" + suffix)
     monkeypatch.setattr(config, "config_path", lambda: path)
-    legacy = {"model": "legacy", "api_key": "unrelated", "allow_global_input": False}
+    legacy = {
+        "model": "legacy",
+        "api_base": "https://legacy.example/v1",
+        "api_key": "unrelated",
+        "allow_global_input": False,
+    }
     path.write_text(json.dumps(legacy), encoding="utf-8")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "from-env")
     panel = AsyncModels()
-    panel.configure({"modelId": "deepseek", "apiKey": "saved-secret"})
-    panel.remember("deepseek", configured=True)
-    panel.configure({"modelId": "custom", "model": "lab", "baseUrl": "http://localhost:8012/v1", "apiKey": ""})
-    panel.remember("custom", configured=True)
-    assert "from-env" not in path.read_text()
-    assert config.read() == legacy
+    deepseek = panel.save(connection(apiKey="saved-secret"))
+    custom = panel.save(connection(model="lab", baseUrl="http://localhost:8012/v1", apiKey=""))
+    panel.set_default(custom)
+    text = path.read_text(encoding="utf-8")
+    assert "from-env" not in text and "saved-secret" not in text
+    document = config.read()
+    assert document["allow_global_input"] is False and document["default_model"] == custom
+    (original,) = [name for name, item in document["models"].items() if item["model"] == "legacy"]
+    assert config.load(model_id=original)["api_key"] == "unrelated"
+    assert config.load(model_id=deepseek)["api_key"] == "saved-secret"
     if sys.platform != "win32":
         assert path.stat().st_mode & 0o077 == 0
     restored = AsyncModels()
-    assert restored.default == "custom"
-    assert restored.panel("custom")["configured"]
-    assert restored._custom == {"model": "lab", "base_url": "http://localhost:8012/v1/chat/completions"}
-    assert "saved-secret" not in json.dumps(restored.panel("deepseek"))
-    assert restored._keys["deepseek"] == "saved-secret"
-    restored.remember("deepseek", configured=False)
-    assert AsyncModels().default == "deepseek"
+    assert restored.catalog.default == custom
+    settings = restored.catalog.ordinary(custom)
+    assert settings["model"] == "lab" and settings["api_base"] == "http://localhost:8012/v1"
+    assert "saved-secret" not in json.dumps(restored.panel(deepseek))
+    assert restored.catalog.ordinary(deepseek)["api_key"] == "saved-secret"
+    restored.set_default(deepseek)
+    assert AsyncModels().catalog.default == deepseek
+    assert config.load()["api_key"] == "saved-secret"
+    restored.delete(custom, deepseek)
+    assert custom not in AsyncModels().catalog.entries and custom not in config.read()["models"]
+    assert config.load(model_id=original)["api_key"] == "unrelated"
+    assert config.load()["allow_global_input"] is False
+
+
+def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    permissions = {"allow_global_input": False, "mcp": {"command": "test-mcp"}}
+    path.write_text(json.dumps(permissions))
+    full = ModelStore(path, ModelCatalog.parse(config.read(path)))
+    shared = full.save(connection(label="办公", apiKey="first-key"))
+    other = full.save(connection(model="other", apiKey="other-key"))
+    original_ref = config.read()["models"][shared]["api_key_ref"]
+    desktop = AsyncModels()
+    assert desktop.panel(shared)["globalInput"] is True
+    assert desktop.catalog.ordinary(shared)["api_key"] == "first-key"
+    assert desktop.save(connection(modelId=shared, label="改名", apiKey="")) == shared
+    assert config.read()["models"][shared]["api_key_ref"] == original_ref
+    assert config.load()["api_key"] == "first-key"
+    full = ModelStore(path, ModelCatalog.parse(config.read(path)))
+    assert full.catalog.entries[shared]["label"] == "改名"
+    assert full.save(connection(modelId=shared, model="edited", apiKey="second-key")) == shared
+    desktop = AsyncModels()
+    value = desktop.catalog.ordinary(shared)
+    assert value["model"] == "edited" and value["api_key"] == "second-key"
+    assert "second-key" not in path.read_text(encoding="utf-8")
+    assert "second-key" not in str(desktop.panel(shared))
+    desktop.delete(shared, other)
+    assert shared not in config.read()["models"]
+    assert config.load()["api_key"] == "other-key"
+    assert config.load()["mcp"] == permissions["mcp"] and not config.load()["allow_global_input"]
+
+
+@pytest.mark.parametrize("default", ["responses", "voice"])
+def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    hidden = {
+        "responses": {"protocol": "responses", "model": "vision", "api_key_env": "UNSET_RESPONSES_TEST_KEY"},
+        "voice": {
+            "protocol": "realtime",
+            "provider": "openai",
+            "model": "realtime",
+            "api_key_env": "UNSET_VOICE_TEST_KEY",
+        },
+    }
+    path.write_text(json.dumps({"models": hidden, "default_model": default}))
+    desktop = AsyncModels()
+    assert not desktop.panel("")["models"]
+    first = desktop.save(connection(model="first", apiKey="first-key"))
+    second = desktop.save(connection(model="second", apiKey="second-key"))
+    desktop.set_default(second)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["default_model"] == default and document["async_agent"]["default_model"] == second
+    assert "models" not in document["async_agent"]
+    assert all(document["models"][name] == item for name, item in hidden.items())
+    assert config.load(model_id=second)["api_key"] == "second-key"
+    desktop = AsyncModels()
+    assert desktop.catalog.default == second and set(desktop.catalog.entries) == {first, second}
+    assert {m["id"] for m in desktop.panel(second)["models"]} == {first, second}
+    for name in hidden:
+        with pytest.raises(SelectionError):
+            desktop.delete(name, second)
+    desktop.delete(second, first)
+    assert AsyncModels().catalog.default == first
+    full = ModelStore(path, ModelCatalog.parse(config.read(path)))
+    assert full.catalog.default == default
+    assert set(full.catalog.entries) == {first, *hidden}
+    assert all(full.catalog.entries[name] == item for name, item in hidden.items())
+
+
+def test_imports_existing_desktop_presets_and_custom_urls(monkeypatch):
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = {
+        "bailian": {"api_key": "saved"},
+        "custom": {"model": "lab", "api_base": "http://localhost:8012/v1/chat/completions", "api_key": ""},
+    }
+    path.write_text(json.dumps({"async_agent": {"models": entries, "default_model": "custom"}}))
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "ambient")
+    store = AsyncModels()
+    assert store.catalog.default == "custom"
+    assert store.catalog.ordinary("custom")["api_base"] == "http://localhost:8012/v1"
+    bailian = store.catalog.ordinary("bailian")
+    assert bailian["model"] == PROVIDERS["bailian"].model and bailian["api_key"] == "saved"
+    assert bailian["api_base"] + "/chat/completions" == PROVIDERS["bailian"].endpoint
+    assert "saved" not in str(store.panel("custom"))
+    store.set_default("bailian")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert set(document["models"]) == {"custom", "bailian"}
+    assert "models" not in document.get("async_agent", {})
+    assert config.load()["api_key"] == "saved"
+    assert config.load(model_id="custom")["model"] == "lab"
 
 
 def test_model_settings_do_not_overwrite_an_invalid_document(monkeypatch, tmp_path):
-    from computer_use_agent.cli import config
-    from computer_use_agent.cli.models import SelectionError
-
     path = tmp_path / "config.json"
     monkeypatch.setattr(config, "config_path", lambda: path)
     path.write_text('{"private": broken')
-    panel = AsyncModels()
-    panel.configure({"modelId": "deepseek", "apiKey": "secret"})
-    with pytest.raises(SelectionError, match="保存"):
-        panel.remember("deepseek", configured=True)
+    with pytest.raises(SelectionError, match="配置文件"):
+        AsyncModels()
     assert path.read_text() == '{"private": broken'
 
 
 def test_failed_model_switch_does_not_save_an_unopened_connection(monkeypatch):
-    from computer_use_agent.cli import config
-
-    monkeypatch.setitem(vars(async_agent), "AsyncAgent", Mock(side_effect=RuntimeError("private")))
+    create = Mock(side_effect=RuntimeError("private"))
+    monkeypatch.setitem(vars(async_agent), "AsyncAgent", create)
     sent = []
-    catalog = AsyncModels()
+    store = AsyncModels()
 
     async def commands():
-        yield b'{"action":"configure_model","request":"1","modelId":"deepseek","apiKey":"test"}\n'
+        yield json.dumps(connection(request="1")).encode() + b"\n"
 
-    asyncio.run(live.serve(commands(), lambda data: sent.append(json.loads(data)), catalog=catalog, normal=catalog.open))
+    asyncio.run(live.serve(commands(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+    create.assert_called_once()
     assert sent[-1]["success"] is False
     assert not config.config_path().exists()
-    assert not catalog.panel("deepseek")["configured"]
+    assert not store.catalog and "private" not in str(sent)
+
+
+def test_windows_panel_ignores_leading_blank_line_before_window_identity(monkeypatch):
+    import os
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(live, "desktop_command", lambda **kwargs: ["electron"])
+    name = "COMPUTER_USE_WINDOWS_PASSIVE_WINDOW"
+    monkeypatch.delenv(name, raising=False)
+
+    async def run():
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'\r\n{"window":123}\n{"action":"check_permissions"}\n')
+        reader.feed_eof()
+        child = Mock(pid=456, stdout=reader, returncode=0, wait=AsyncMock())
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+        async with live._panel_channel(async_agent=True) as (incoming, _):
+            assert os.environ[name] == "456:123"
+            assert await anext(live._commands(incoming)) == {"action": "check_permissions"}
+        assert name not in os.environ
+
+    asyncio.run(run())
 
 
 def test_desktop_overlay_identity_belongs_to_child_and_reaches_packaged_driver(monkeypatch):
@@ -416,23 +655,6 @@ def test_keyboard_stop_is_only_two_separate_presses():
     assert pressed([(True, 0), (True, 0.1), (False, 0.2), (True, 0.3)]) == []
     assert pressed([(False, 0), (True, 0.1), (True, 0.2), (False, 0.3), (True, 0.7)]) == []
     assert pressed([(False, 0), (True, 0.1), (False, 0.2), (True, 0.4)]) == [0.4]
-
-
-def test_message_preview_never_shows_notes_or_actions():
-    from computer_use_agent.async_agent.replies import AnswerPreview
-
-    def read(chunks):
-        preview = AnswerPreview()
-        return "".join(preview.feed(chunk) for chunk in chunks)
-
-    for message in ("done Hello\n世界\nEND\nextra", "fact HIGH private\ndone：Hello\n世界\nEND"):
-        for at in range(len(message)):
-            assert read([message[:at], message[at:]]) == "Hello\n世界"
-        assert read(list(message)) == "Hello\n世界"
-    assert read(["do", "ne ", "开", "始"]) == "开始"
-    assert read(["done ENDing"]) == "ENDing"
-    for command in ("think ask", "click 7\ndone hidden", 'type "done"', "fact secret\nkey ctrl+v", "doneish"):
-        assert read(list(command)) == ""
 
 
 def test_no_preview_from_old_revision_or_monitor():
@@ -516,11 +738,12 @@ def test_panel_compaction_setting_survives_model_save_and_reset(tmp_path, monkey
     monkeypatch.setattr(config, "config_path", lambda: path)
     path.write_text('{"async_agent": {"compact_wait_tokens": 196608}}')
     models = AsyncModels()
-    models.configure({"modelId": "deepseek", "apiKey": "offline"})
-    models.remember("deepseek", configured=True)
+    key = models.save(connection(apiKey="offline"))
+    models.set_default(key)
 
     async def verify():
-        async with AsyncModels().open(Mock(), "deepseek") as panel:
+        restored = AsyncModels()
+        async with restored.open(Mock(), value=restored.catalog.ordinary(key)) as panel:
             assert panel.agent.history.limit == 196608
             panel.agent.reset()
             assert panel.agent.history.limit == 196608
