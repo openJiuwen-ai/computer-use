@@ -113,21 +113,24 @@ namespace ComputerUse.Windows
             for (int i = 1; i <= 3; i++)
             {
                 var graph = Wire.Obj("session", "s", "roots", new[] { "root" },
-                    "nodes", new object[] { i == 1 ? (object)row : 0 }, "timestamp", i);
-                var publication = frames.Accept(graph, i, i, i - 1);
+                    "nodes", new object[] { row }, "timestamp", i);
                 var envelope = Wire.Obj("id", i, "result", graph);
-                var expected = Wire.Json(envelope);
+                // Size the full public reply before replacing the row with a worker reference.
+                var fullReply = Wire.Json(envelope);
+                long fullUtf16Bytes = (long)fullReply.Length * sizeof(char);
+                if (i > 1) graph["nodes"] = new object[] { 0 };
+                var publication = frames.Accept(graph, i, i, i - 1);
+                if (Wire.Json(envelope) != fullReply)
+                    throw new Exception("The worker reference did not restore the complete graph.");
+
                 long before = GC.GetAllocatedBytesForCurrentThread();
-                var actual = publication.Reply(envelope);
+                var wireReply = publication.Reply(envelope);
                 long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-                if (i > 1)
-                {
-                    if (allocated >= expected.Length * 2)
-                        throw new Exception("An unchanged frame rebuilt a complete UTF-16 observation.");
-                    actual = Restore(actual, previous, i - 1);
-                }
-                if (actual != expected) throw new Exception("A reused byte span changed the public frame.");
-                previous = actual;
+                if (i > 1 && allocated >= fullUtf16Bytes)
+                    throw new Exception("An unchanged frame rebuilt a complete UTF-16 observation.");
+                var delivered = i == 1 ? wireReply : Restore(wireReply, previous, i - 1);
+                if (delivered != fullReply) throw new Exception("A reused byte span changed the public frame.");
+                previous = delivered;
             }
         }
 

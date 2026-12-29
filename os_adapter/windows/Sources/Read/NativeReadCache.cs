@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
 using System.Windows.Automation;
 using UIA = NativeUIA;
 
@@ -282,10 +281,21 @@ namespace ComputerUse.Windows
             return CanReuseParent(child, item.Body, peer, handle) ? item.Body : null;
         }
 
+        internal static int ControlTypeId(object role)
+        {
+            // Use the UIA decoder's registered types for raw IDs as well.
+            // Unsupported or unrecognized roles cannot prove a non-window.
+            if (role is int)
+                role = UiaClient.Value(role, AutomationElement.ControlTypeProperty.Id);
+            var type = role as ControlType;
+            return type == null ? 0 : type.Id;
+        }
+
         internal bool KnownNonWindow(UiaElement element)
         {
             var item = Member(element);
-            return item != null && item.Role != null && item.Role as ControlType != ControlType.Window;
+            int role = item == null ? 0 : ControlTypeId(item.Role);
+            return role != 0 && role != ControlType.Window.Id;
         }
 
         object CachedValue(UiaElement snapshot, int property, BatchMember item)
@@ -487,12 +497,7 @@ namespace ComputerUse.Windows
         {
             try
             {
-                object value = Get(element, AutomationElement.ControlTypeProperty.Id);
-                var type = value as ControlType;
-                if (type != null)
-                    return type.Id;
-                if (value is int)
-                    return (int)value;
+                return ControlTypeId(Get(element, AutomationElement.ControlTypeProperty.Id));
             }
             catch (Exception error)
             {
@@ -564,7 +569,7 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal Task<UiaElement> ProbeLeaf(UiaElement element, NativeRootProbe worker)
+        internal NativeRootProbe.Leaf ProbeLeaf(UiaElement element, NativeRootProbe worker, Request request, double until)
         {
             // Only a genuinely empty Raw View batch needs the live probe.
             // A projected list with zero retained children can still be nonempty.
@@ -574,10 +579,10 @@ namespace ComputerUse.Windows
                 !foregroundChildren.TryGetValue(Key(element), out cached) || cached.Array.Length != 0)
                 return null;
             check();
-            return worker.FirstChild(element);
+            return worker.FirstChild(element, request, until);
         }
 
-        internal NativeReadChildren Children(UiaElement element, bool preferSnapshot, Task<UiaElement> initial = null)
+        internal NativeReadChildren Children(UiaElement element, bool preferSnapshot, NativeRootProbe.Leaf initial = null)
         {
             NativeReadChildren cached;
             if (TryPrefetchedChildren(element, out cached))
@@ -608,7 +613,7 @@ namespace ComputerUse.Windows
                 {
                     check();
                     note("UIA children cache unavailable; bounded RawViewWalker used: " + error.Message);
-                }, preferSnapshot, initial);
+                }, preferSnapshot, initial == null ? null : (Func<UiaElement>)initial.Read);
             if (initial != null)
                 check();
             if (route.UseSnapshot)

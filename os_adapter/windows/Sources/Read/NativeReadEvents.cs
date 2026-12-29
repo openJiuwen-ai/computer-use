@@ -167,8 +167,9 @@ namespace ComputerUse.Windows
             return active == null ? null : active.Token;
         }
 
-        bool SameDesktop(IntPtr hwnd)
+        bool SameDesktop(NativeWindowRecord selected)
         {
+            IntPtr hwnd = selected.Native.Handle;
             Native.RECT current;
             if (!desktopInput.HasValue || desktopInput != NativeDesktopImpact.LastActivity)
                 return false;
@@ -234,9 +235,8 @@ namespace ComputerUse.Windows
         {
             double start = Wire.Now, end = Math.Min(request.Deadline, start + milliseconds);
             string reason = "unavailable";
-            var active = subscriptions.Current(selected);
-            if (milliseconds == 0 && !SameDesktop(selected.Native.Handle))
-                active = null;
+            var active = subscriptions.Current(selected,
+                milliseconds == 0 ? (Func<NativeWindowRecord, bool>)SameDesktop : null);
             if (active != null && active.Owns(after))
             {
                 reason = "timeout";

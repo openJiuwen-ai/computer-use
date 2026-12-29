@@ -107,6 +107,10 @@ namespace ComputerUse.Windows
                 {
                     subscription.Observe(first);
                     Require(SpinWait.SpinUntil(() => subscription.Current(first) == first, 2000), "listener not ready");
+                    int checks = 0;
+                    Func<NativeWindowRecord, bool> changed = window => { checks++; return false; };
+                    Require(subscription.Current(first, changed) == first && checks == 0,
+                            "a background poll requires no foreground desktop sample");
                     Require(subscription.Observe(first) == first, "stable window lost its event token");
                     Require(subscription.Observe(middle) == null && removing.WaitOne(2000), "failed to detach");
                     Require(subscription.Current(first) == null && subscription.Observe(last) == null,
@@ -115,6 +119,12 @@ namespace ComputerUse.Windows
                     Require(SpinWait.SpinUntil(() => subscription.Current(last) == last, 2000), "lost the new window");
                     Require(subscription.Observe(last, true) == null, "retained a narrower background subscription");
                     Require(SpinWait.SpinUntil(() => subscription.Current(last) == last, 2000), "lost foreground listener");
+                    Require(subscription.Current(first, changed) == null && checks == 0,
+                            "a stale poll borrowed the current window's desktop sample");
+                    Require(subscription.Current(last, changed) == null && checks == 1,
+                            "a foreground poll accepted changed or unavailable desktop evidence");
+                    Require(subscription.Current(last, window => window == last) == last,
+                            "a matching desktop sample lost the foreground listener");
                     Require(subscription.Observe(last, true) == last, "dropped a stable foreground listener");
                 }
                 Require(!blocked && seen.SequenceEqual(new[] { first, last, last }) && detached == 3,

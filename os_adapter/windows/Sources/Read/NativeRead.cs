@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Threading.Tasks;
 using System.Windows.Automation;
 
 namespace ComputerUse.Windows
@@ -403,7 +402,7 @@ namespace ComputerUse.Windows
                 // Window is a UIA role, not a top-level HWND contract. Resolve
                 // the nearest native host without using title or process name.
                 object role = Get(e, AutomationElement.ControlTypeProperty);
-                if (ReferenceEquals(role, AutomationElement.NotSupported) || role as ControlType != ControlType.Window)
+                if (NativeReadCache.ControlTypeId(role) != ControlType.Window.Id)
                     throw new NativeFieldUnavailable("unsupported", NonWindowDetail);
                 Check();
                 node.Window.Native.Validate();
@@ -708,7 +707,7 @@ namespace ComputerUse.Windows
         }
 
         Dictionary<string, object> Edge(NativeNodeRecord node, string property, int limit, string cursor = null,
-                                        Task<UiaElement> initial = null)
+                                        NativeRootProbe.Leaf initial = null)
         {
             TraceMember("relation", node.Id, property);
             double membershipStart = Wire.Now;
@@ -1345,7 +1344,7 @@ namespace ComputerUse.Windows
             if (foreground)
                 encode = new NativeObservationGraph.RowEncoder().Encode;
             bool probeLeaves = foreground && ordinaryRelations.FirstOrDefault() == "RawViewChildren";
-            Action<NodeRead, string[], Task<UiaElement>> readEdges = (row, names, initial) =>
+            Action<NodeRead, string[], NativeRootProbe.Leaf> readEdges = (row, names, initial) =>
             {
                 foreach (string property in names)
                 {
@@ -1527,10 +1526,9 @@ namespace ComputerUse.Windows
                 var values = new Dictionary<string, object>();
                 var statuses = new Dictionary<string, object>();
                 var rowRead = new NodeRead { Node = node, Depth = item.Item2, Values = values, Statuses = statuses };
-                var initial = probeLeaves && node != root && !node.HadChildren && edgeBudget > 0
-                                  ? cache.ProbeLeaf(node.Element, rootProbe) : null;
                 bool hasTextRange;
-                try
+                using (var initial = probeLeaves && node != root && !node.HadChildren && edgeBudget > 0
+                                         ? cache.ProbeLeaf(node.Element, rootProbe, request, until) : null)
                 {
                     ReadFields(rowRead, ordinaryFields, textBudget);
                     var actions = Actions(node.Element, out hasTextRange);
@@ -1538,13 +1536,6 @@ namespace ComputerUse.Windows
                                               statuses, "actions", actions);
                     nodes.Add(rowRead.Result);
                     readEdges(rowRead, ordinaryRelations, initial);
-                }
-                finally
-                {
-                    // Do not leave work on this apartment after cancellation or
-                    // a field failure. The child route owns provider errors.
-                    if (initial != null && !initial.IsCompleted)
-                        Task.WaitAny(initial);
                 }
                 if (foreground && textRelations.Length == 0 &&
                     !NativeReadPrefetch.ForegroundText(values, hasTextRange, node.HadChildren))

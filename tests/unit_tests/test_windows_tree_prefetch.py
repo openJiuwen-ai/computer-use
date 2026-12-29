@@ -151,19 +151,14 @@ static class Program
         Func<object> first = () => { live++; return "current"; };
         Func<object[]> batch = () => { batches++; return new object[0]; };
         Action<Exception> fail = error => failures++;
-        var probe = new System.Threading.Tasks.TaskCompletionSource<object>();
-        probe.SetResult(null);
-        var route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail, initial: probe.Task);
+        var route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail, initial: () => null);
         if (route.First != null || route.UseSnapshot || live != 0 || batches != 0)
             throw new Exception("The overlapping live probe already confirmed a leaf.");
-        probe = new System.Threading.Tasks.TaskCompletionSource<object>();
-        probe.SetResult("earlier");
-        route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail, initial: probe.Task);
+        route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail, initial: () => "earlier");
         if (!route.ConflictingEmptyCache || !Equals(route.First, "current") || live != 1 || batches != 1)
             throw new Exception("Never reuse the early result to resolve a conflicting child cache.");
-        probe = new System.Threading.Tasks.TaskCompletionSource<object>();
-        probe.SetException(new InvalidOperationException());
-        route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail, initial: probe.Task);
+        route = ComputerUse.Windows.NativeReadChildRoutes.Inspect(first, batch, fail, fail,
+            initial: () => { throw new InvalidOperationException(); });
         if (failures != 1 || !Equals(route.First, "current") || live != 2 || batches != 2)
             throw new Exception("A failed overlapping probe must retain the normal recovery route.");
         return 0;

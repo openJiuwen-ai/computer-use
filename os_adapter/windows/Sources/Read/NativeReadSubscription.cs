@@ -72,10 +72,18 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal T Current(NativeWindowRecord selected)
+        internal T Current(NativeWindowRecord selected, Func<NativeWindowRecord, bool> foregroundPoll = null)
         {
+            T active;
             lock (gate)
-                return !closed && requested == selected && Ready ? current : null;
+            {
+                if (closed || requested != selected || !Ready) return null;
+                active = current;
+                if (active == null || !completedForeground || foregroundPoll == null) return active;
+            }
+            // Only a foreground observation sampled the desktop. Keep native
+            // queries outside the registration thread's lock.
+            return foregroundPoll(selected) ? active : null;
         }
 
         void Run()
