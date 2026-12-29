@@ -9,8 +9,10 @@ def bounds(view):
     """Integer clicks mapping inside the reported AX box, inclusive on both ends."""
     box = getattr(view, "window_bounds", None)
     pic = view.image
-    if not box or len(box) < 4 or not pic or not pic.frame or pic.anchor is not None or not pic.source:
-        return
+    if not box or len(box) < 4 or not pic:
+        return None
+    if not pic.frame or pic.anchor is not None or not pic.source:
+        return None
     geometry = pic.frame
     low, high = [], []
     for i in range(2):
@@ -18,15 +20,15 @@ def bounds(view):
         origin, scale = geometry.origin[i], geometry.scale[i]
         size, source = (pic.width, pic.height)[i], pic.source[i]
         if not all(map(isfinite, (start, extent, origin, scale, size, source))):
-            return
+            return None
         if min(extent, scale, size, source) <= 0:
-            return
+            return None
         # Inverse of Screenshot.point followed by Frame.screen_point. A rounded
         # down left edge could send a click just outside a fractional boundary.
         a = (start - origin) * scale * size / source
         b = (start + extent - origin) * scale * size / source
         if not 0 <= a < b <= size or ceil(a) >= ceil(b):
-            return
+            return None
         low.append(ceil(a))
         high.append(ceil(b) - 1)
     return low + high
@@ -53,7 +55,8 @@ def evidence(current, previous, receipts):
     """Separate the prior dispatch geometry from what the current AX read shows."""
     hints = {}
     ui = current.view.state()
-    if box := bounds(current.view):
+    box = bounds(current.view)
+    if box:
         hints["当前AX窗口像素范围[左,上,右,下]"] = box
     focused = ui.get("文本位置", {}).get("编号")
     if focused is not None:
@@ -63,7 +66,8 @@ def evidence(current, previous, receipts):
     old = previous.view.state()
     if old.get("app") and ui.get("app") and any(old.get(k) != ui.get(k) for k in ("app", "title")):
         hints["应用或标题变化前"] = [old["app"], old.get("title", "")]
-    if box := bounds(previous.view):
+    box = bounds(previous.view)
+    if box:
         x1, y1, x2, y2 = box
         outside = []
         for r in receipts:

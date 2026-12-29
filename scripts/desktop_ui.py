@@ -11,14 +11,15 @@ def build_ui(home, cli, archive, work, platform):
     source = work / "desktop"
     shutil.copytree(cli / "desktop", source)
     npm = shutil.which("npm")
-    if not npm:
+    node = shutil.which("node")
+    if not npm or not node:
         raise FileNotFoundError("Building the desktop installer requires Node.js and npm.")
     subprocess.run(
         [npm, "ci", "--ignore-scripts", "--include=dev", "--no-audit", "--no-fund", "--prefer-offline"],
         cwd=source,
         check=True,
     )
-    subprocess.run(["node", "node_modules/typescript/bin/tsc"], cwd=source, check=True)
+    subprocess.run([node, "node_modules/typescript/bin/tsc"], cwd=source, check=True)
     ui = home / "ui"
     shutil.copytree(source / "dist", ui / "dist")
     for name in ("index.html", "package.json", "panel.css"):

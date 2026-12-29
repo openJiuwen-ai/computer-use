@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import io
+import logging
 import os
 import sys
 import threading
@@ -10,6 +11,8 @@ from pathlib import Path
 
 from .agent import AsyncAgent
 from .common import PROVIDERS, error
+
+logger = logging.getLogger(__name__)
 
 
 def write(text):
@@ -19,13 +22,11 @@ def write(text):
 
 def notify(kind, **data):
     if kind == "diagnostic_error":
-        sys.stderr.write(f"本轮诊断日志未能完整保存（{data['error']}）。\n")
-        sys.stderr.flush()
+        logger.warning("本轮诊断日志未能完整保存（%s）。", data["error"])
     elif kind == "accepted":
         write("已收到")
     elif kind == "observation_error" and data.get("code") == "missing_ax":
-        sys.stderr.write(data["reason"] + "\n")
-        sys.stderr.flush()
+        logger.warning("%s", data["reason"])
 
 
 def input_lines(loop, queue):

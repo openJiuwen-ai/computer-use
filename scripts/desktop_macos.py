@@ -115,13 +115,12 @@ def sign_app(app, work, identity):
     # Sign from the inside out. Keep the signed, separately assembled SDK driver intact.
     electron = home / "Electron.app"
     frameworks = electron / "Contents/Frameworks"
-    libraries = [
-        p
-        for p in home.rglob("*")
-        if not p.is_symlink()
-        and p.is_file()
-        and (p.suffix in (".dylib", ".so") or p.name in ("chrome_crashpad_handler", "ShipIt"))
-    ]
+    libraries = []
+    for path in home.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.suffix in (".dylib", ".so") or path.name in ("chrome_crashpad_handler", "ShipIt"):
+            libraries.append(path)
     libraries.append(home / "python/bin/python3.12")
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(sign, libraries))

@@ -1,8 +1,8 @@
 """One conversation. Only a completed near-limit compaction may replace a prefix."""
 
 import asyncio
+import itertools
 from bisect import bisect_left
-from itertools import count
 
 from .common import pack
 
@@ -48,7 +48,7 @@ class History:
     def __init__(self, limit=256 * 1024, *, files=None):
         self.limit = limit
         self.files = files
-        self.window_ids = count(1)
+        self.window_ids = itertools.count(1)
         self.memo = []
         self.messages = []  # completed (observation, public assistant response) pairs
         self.ends = []  # cumulative input usage through each pair

@@ -101,6 +101,10 @@ class Observation:
             raise ValueError("No AX tree in this observation")
         return evidence.resolve_label(self._capture, text)
 
+    def literal_target(self, text: str) -> tuple[int, str]:
+        """Resolve a unique selection in the text visible in this observation."""
+        return evidence.literal_target(self._capture, text)
+
     def state(self, *, after: Observation | None = None) -> dict:
         """Optionally compare with the last observation retained by this consumer."""
         state = json.loads(self._state)
@@ -169,10 +173,11 @@ class Observation:
         space = (details.get("geometry.bounds") or {}).get("space")
         mac = self._platform == "macos" or (not self._platform and space == "macos:screen")
         pressable = role in {"checkbox", "check_box"} or inline
-        if mac and implicit_click and pressable:
-            feedback["semantic"] = True
-        elif mac and implicit_click and activate_controls and role in _ACTIVATE:
-            feedback["pointer_first"] = role in _POINTER_FIRST
+        if mac and implicit_click:
+            if pressable:
+                feedback["semantic"] = True
+            elif activate_controls and role in _ACTIVATE:
+                feedback["pointer_first"] = role in _POINTER_FIRST
         return feedback
 
 
@@ -689,7 +694,7 @@ class Desktop:
             fn = writer.type_text if action.text in {"+", "*", "(", ")"} else writer.press_key
             return partial(fn, action.text, **scope)
         if op == "select":
-            ref, value = evidence.literal_target(frame._capture, action.text)
+            ref, value = frame.literal_target(action.text)
             element = frame.resolve_element(ref)
             feedback.update(binding="AX element", ref=ref)
             return partial(element.select_text, action.text, expected_value=value, observe=False)

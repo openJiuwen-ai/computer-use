@@ -18,14 +18,14 @@ _PARAM = re.compile(
 
 def tool_rows(block):
     """Read explicit calls only. Preserve literal text, including spaces and newlines."""
-    body = block[len(_OPEN) : -len(_CLOSE)].strip()
+    body = block.removeprefix(_OPEN).removesuffix(_CLOSE).strip()
     result = []
     while body:
         call = _INVOKE.match(body)
         if not call:
             raise ValueError("incomplete tool invocation")
         name, args = call.groups()
-        body = body[call.end() :].strip()
+        body = body.removeprefix(call[0]).strip()
         args = args.strip()
         if args and not args.startswith("<"):
             # A positional JSON value can have only the closing parameter tag.
@@ -44,7 +44,7 @@ def tool_rows(block):
             if literal == "false":
                 value = json.loads(value, object_pairs_hook=unique)
             fields.append((key, value))
-            args = args[param.end() :].strip()
+            args = args.removeprefix(param[0]).strip()
         result.append(unique(fields))
     if not result:
         raise ValueError("empty tool invocation")
@@ -78,7 +78,8 @@ _RESULT = re.compile(
 
 def _unwrap(block):
     """Wrappers are accepted only as a single complete payload, never in prose."""
-    if match := _TOOL.fullmatch(block):
+    match = _TOOL.fullmatch(block)
+    if match:
         return match[1]
     if block.startswith("<｜｜DSML｜｜ calls>") and block.endswith("</｜｜DSML｜｜ calls>"):
         try:
@@ -88,6 +89,7 @@ def _unwrap(block):
                 return pack(rows[0])
         except (ValueError, RecursionError):
             pass
+    return None
 
 
 def output_lines(output):
@@ -99,11 +101,13 @@ def output_lines(output):
         return []
     lines[0] = re.sub(r"^(fact|think|done)[:：]\s*(?=\S)", r"\1 ", lines[0])
     note = lines[:1] if lines[0].startswith("fact ") else []
-    body = lines[len(note) :]
+    body = lines[1:] if note else lines
     if not body or body[0].split()[0] in ("think", "done"):
         return lines
-    if "<tool_call>" in body[0] and (echo := _ECHO.fullmatch("\n".join(body))):
-        return note + [echo[1]]
+    if "<tool_call>" in body[0]:
+        echo = _ECHO.fullmatch("\n".join(body))
+        if echo:
+            return note + [echo[1]]
     if body[0] in ("```", "```text", "```plaintext") and body[-1] == "```":
         # Do not rescue a command prefix of an incomplete or mixed example.
         if len(body) > 2 and all(re.fullmatch(_COMMAND, s) for s in body[1:-1]):
@@ -121,7 +125,8 @@ def output_lines(output):
             # self-authored result as a device observation.
             body = body[:i]
             break
-    if match := re.fullmatch(f"({_CLOSED})[ \t]+END", body[-1]):
+    match = re.fullmatch(f"({_CLOSED})[ \t]+END", body[-1])
+    if match:
         body[-1] = match[1]
     return note + body
 

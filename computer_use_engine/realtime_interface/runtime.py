@@ -87,7 +87,8 @@ class Runtime:
         if not all(isinstance(n, int) and n > 0 for n in (max_side, history, frame_history)):
             raise ValueError("Expected positive image and history limits")
         if thumbnail_size is not None and (
-            len(thumbnail_size) != 2 or not all(type(n) is int and n > 0 for n in thumbnail_size)
+            len(thumbnail_size) != 2
+            or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in thumbnail_size)
         ):
             raise ValueError("Expected a positive thumbnail width and height")
         self._thumbnail_size = thumbnail_size
@@ -125,9 +126,15 @@ class Runtime:
             if self._closed or self._thread:
                 raise RuntimeError("Runtime instances are single-use")
             self._desktop = Desktop(
-                self._mode, self._max_side, app=self._app, title=self._title, prefer_diff=self._prefer_diff,
-                allow_image_fallback=self._allow_image_fallback, on_demand=self._interval is None,
-                thumbnail_size=self._thumbnail_size, activate_controls=self._activate_controls,
+                self._mode,
+                self._max_side,
+                app=self._app,
+                title=self._title,
+                prefer_diff=self._prefer_diff,
+                allow_image_fallback=self._allow_image_fallback,
+                on_demand=self._interval is None,
+                thumbnail_size=self._thumbnail_size,
+                activate_controls=self._activate_controls,
             )
             self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
             try:
@@ -233,9 +240,7 @@ class Runtime:
                 if self._interval is None:
                     continue
                 remaining = self._interval - (time.perf_counter_ns() - began) / 1e9
-                self._wait(
-                    lambda epoch=epoch: self._closed or epoch != self._epoch, timeout=max(0, remaining)
-                )
+                self._wait(lambda epoch=epoch: self._closed or epoch != self._epoch, timeout=max(0, remaining))
 
     @property
     def scope(self) -> str:
@@ -258,9 +263,13 @@ class Runtime:
             self._active()
 
             def ready():
-                return self._closed or self._error or (
-                    self._published_epoch == self._epoch
-                    and (not isinstance(after, Observation) or self._frames[-1].id > after.id)
+                return (
+                    self._closed
+                    or self._error
+                    or (
+                        self._published_epoch == self._epoch
+                        and (not isinstance(after, Observation) or self._frames[-1].id > after.id)
+                    )
                 )
 
             if self._interval is None and (self._error or not ready()):
@@ -353,13 +362,9 @@ class Runtime:
                     feedback["activation"] = activation
             if feedback.get("method") == "Element.activate":
                 # A preference cannot prove how the original element was activated.
-                invoked = {
-                    effect.mechanism
-                    for attempt in getattr(impact, "attempts", ())
-                    if attempt.actual
-                    for effect in attempt.actual.effects
-                    if effect.stage == "input" and effect.state == "invoked"
-                }
+                steps = (attempt.actual for attempt in getattr(impact, "attempts", ()) if attempt.actual)
+                effects = (effect for step in steps for effect in step.effects)
+                invoked = {e.mechanism for e in effects if e.stage == "input" and e.state == "invoked"}
                 feedback["semantic"] = "AXPress" in invoked if invoked else None
             with self._state:
                 finished = time.perf_counter_ns()

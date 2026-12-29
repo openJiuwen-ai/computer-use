@@ -28,6 +28,7 @@ def image_part(message):
     parts = message["content"]
     if isinstance(parts, list) and len(parts) >= 2 and parts[-2]["type"] == "image_url":
         return parts[-2]["image_url"]["url"]
+    return None
 
 
 def image_usage(messages):
@@ -67,6 +68,7 @@ class ScreenFiles:
         self.tasks = set()
         self.started = set()
         self.cleanups = set()
+        self.limit = None
 
     def begin(self, trace):
         active = self.enabled and trace.provider == self.provider
@@ -82,7 +84,8 @@ class ScreenFiles:
             timeout=10,
         )
         attempt["status"] = response.status_code
-        if length := response.request.headers.get("Content-Length"):
+        length = response.request.headers.get("Content-Length")
+        if length:
             attempt["request_bytes"] = int(length)
         response.raise_for_status()
         info = response.json()
@@ -93,12 +96,9 @@ class ScreenFiles:
         self.owned.add(fid)
         for key in ("bytes", "purpose", "created_at", "expires_at"):
             attempt[key] = info.get(key)
-        if (
-            info.get("purpose") != "user_data"
-            or info.get("bytes") != len(raw)
-            or info["expires_at"] - info["created_at"] != TTL
-            or info["expires_at"] <= time() + 60
-        ):
+        if info.get("purpose") != "user_data" or info.get("bytes") != len(raw):
+            raise ValueError("Unconfirmed screenshot metadata")
+        if info["expires_at"] - info["created_at"] != TTL or info["expires_at"] <= time() + 60:
             raise ValueError("Unconfirmed screenshot metadata")
         shot.file_id, shot.expires = fid, info["expires_at"]
         self._record(trace, shot)
@@ -191,7 +191,8 @@ class ScreenFiles:
 
     def retain(self, messages):
         """Release old inline images when their messages have been compressed."""
-        self.images = {url: self.images[url] for m in messages if (url := image_part(m)) in self.images}
+        urls = map(image_part, messages)
+        self.images = {url: self.images[url] for url in urls if url in self.images}
 
     async def finish(self):
         """Bound turn-end work before HTTP and archive close. Keep IDs for follow-ups."""

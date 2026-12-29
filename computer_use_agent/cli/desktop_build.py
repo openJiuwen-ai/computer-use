@@ -124,7 +124,8 @@ def desktop_command(*, dev=False, realtime=False):
     if realtime:
         command.append("--realtime")
     if sys.platform == "darwin":
-        command.extend(["--native", os.fspath(native or panel_executable().parents[2]), "--voice-python", sys.executable])
+        native_path = os.fspath(native or panel_executable().parents[2])
+        command.extend(["--native", native_path, "--voice-python", sys.executable])
     elif sys.platform == "win32":
         command.extend(["--native", sys.executable])
     return command

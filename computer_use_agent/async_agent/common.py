@@ -49,12 +49,8 @@ def resolve_provider(name=None, *, base_url=None, model=None):
         url = httpx.URL(base_url.strip().rstrip("/"))
     except httpx.InvalidURL:
         raise ValueError("模型服务地址无效。") from None
-    if (
-        url.scheme not in {"http", "https"}
-        or not url.host
-        or url.userinfo
-        or any(char in base_url.strip() for char in ("?", "#", "\\", " "))
-    ):
+    invalid_origin = url.scheme not in {"http", "https"} or not url.host or url.userinfo
+    if invalid_origin or any(char in base_url.strip() for char in ("?", "#", "\\", " ")):
         raise ValueError("请使用不含凭据、查询参数和片段的 HTTP(S) 地址。")
     endpoint = str(url)
     if not endpoint.endswith("/chat/completions"):

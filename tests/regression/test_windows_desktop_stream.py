@@ -82,8 +82,10 @@ def test_desktop_screen_copy_publishes_fresh_full_monitor_pixels_on_the_original
                 worker.stdin.write(f"{mark}\n")
                 worker.stdin.flush()
                 deadline = time.monotonic() + 0.85
-                while (slot := ring.latest(confirmed_after=mark)) is None and time.monotonic() < deadline:
+                slot = ring.latest(confirmed_after=mark)
+                while slot is None and time.monotonic() < deadline:
                     time.sleep(0.005)
+                    slot = ring.latest(confirmed_after=mark)
                 assert slot is not None
                 assert len(slot["pixels"]) == width * height * 4
                 assert mark <= slot["header"]["confirmed_monotonic_ns"] <= time.perf_counter_ns()

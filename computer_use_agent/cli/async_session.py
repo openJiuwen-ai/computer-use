@@ -125,14 +125,10 @@ class AsyncModels(ModelCatalog):
     def _configure(self, entries, provider, key, base_url, model):
         if not isinstance(provider, str) or provider not in entries:
             raise SelectionError("请选择已有的桌面模型。")
-        if (
-            not isinstance(key, str)
-            or (not key and provider != "custom")
-            or len(key) > 4096
-            or not key.isascii()
-            or not key.isprintable()
-            or " " in key
-        ):
+        missing = provider != "custom" and not key
+        if not isinstance(key, str) or missing or len(key) > 4096:
+            raise SelectionError("请输入有效的 API Key。")
+        if not key.isascii() or not key.isprintable() or " " in key:
             raise SelectionError("请输入有效的 API Key。")
         if provider == "custom":
             try:

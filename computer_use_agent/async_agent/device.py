@@ -57,7 +57,8 @@ class Device:
         # A real App.read report can describe a temporary gap. Do not
         # silently turn a failed macOS read with no report into image mode.
         image_only = unavailable and sys.platform == "win32"
-        if not view.image or not view.image.jpeg or (not state.get("tree", "").strip() and not image_only):
+        missing_tree = not state.get("tree", "").strip() and not image_only
+        if not view.image or not view.image.jpeg or missing_tree:
             self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
             raise RuntimeError("Incomplete Hybrid capture")
         if unavailable:
@@ -99,8 +100,9 @@ class Device:
         data = dict(receipt.feedback, call=call, frame=frame.seq, request=raw, command=command, status=receipt.status)
         if receipt.impact:
             actual = [attempt.actual for attempt in receipt.impact.attempts if attempt.actual]
+            effects = (e for step in actual for e in step.effects)
             data["input_transports"] = sorted(
-                {e.transport for step in actual for e in step.effects if e.stage == "input" and e.state == "invoked"}
+                {e.transport for e in effects if e.stage == "input" and e.state == "invoked"}
             )
             if command["op"] in {"type", "paste"}:
                 data["clipboard_restoration"] = [step.clipboard_restoration for step in actual]

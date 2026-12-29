@@ -12,7 +12,8 @@ _DETAIL = re.compile(r"Detailed observation: Window (\d+); window=\1")
 _MEMBER = re.compile(r'\twindow=(\d+) (".*)')
 _HEADING = re.compile(r"(Window|[\w -]+ source) (\d+):(.*); window=\2( .*)?")
 _FOCUS = re.compile(
-    r"(Reported AX focus in window |Reported input window: |Scope: Window |(?:Menu|Popup|Content) for window=)([0-9]+)(.*)"
+    r"(Reported AX focus in window |Reported input window: |Scope: Window |"
+    r"(?:Menu|Popup|Content) for window=)([0-9]+)(.*)"
 )
 
 
@@ -52,7 +53,8 @@ class Windows:
         refs = set(view.window_refs)
         lines = ui["tree"].split("\n")
         owner = ui.get("app", "")
-        if single := _SINGLE.fullmatch(lines[0]):
+        single = _SINGLE.fullmatch(lines[0])
+        if single:
             ref = int(single[1])
             if ref in refs and json.loads(single[3]) == owner:
                 lines[0] = f"Window {self.publish(owner, ref)}{single[2]}, App: {single[3]}"
@@ -60,13 +62,21 @@ class Windows:
         for i, line in enumerate(lines):
             if line.startswith(("Tree:", "AX:")):
                 directory = False
-            if directory and (m := _MEMBER.fullmatch(line)) and int(m[1]) in refs:
-                lines[i] = self.member.format(title=m[2], handle=self.publish(owner, int(m[1])))
-            elif directory and (m := _DETAIL.fullmatch(line)) and int(m[1]) in refs:
-                lines[i] = f"Detailed observation: Window {self.publish(owner, int(m[1]))}"
-            elif (m := _HEADING.fullmatch(line)) and int(m[2]) in refs:
+            if directory:
+                m = _MEMBER.fullmatch(line)
+                if m and int(m[1]) in refs:
+                    lines[i] = self.member.format(title=m[2], handle=self.publish(owner, int(m[1])))
+                    continue
+                m = _DETAIL.fullmatch(line)
+                if m and int(m[1]) in refs:
+                    lines[i] = f"Detailed observation: Window {self.publish(owner, int(m[1]))}"
+                    continue
+            m = _HEADING.fullmatch(line)
+            if m and int(m[2]) in refs:
                 lines[i] = f"{m[1]} {self.publish(owner, int(m[2]))}:{m[3]}{m[4] or ''}"
-            elif (m := _FOCUS.fullmatch(line)) and int(m[2]) in refs:
+                continue
+            m = _FOCUS.fullmatch(line)
+            if m and int(m[2]) in refs:
                 lines[i] = f"{m[1].removesuffix('window=')}{self.publish(owner, int(m[2]))}{m[3]}"
         return dict(ui, tree="\n".join(lines))
 

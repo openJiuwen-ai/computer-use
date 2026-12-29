@@ -122,7 +122,8 @@ def exercise(stack, directory):
         if step == 4:
             return reply(f"list_windows {prefix}")
         if step == 5:
-            windows = [w for app in receipts[-1]["result"] for w in app["windows"] if w["title"] == second.stem]
+            listed = (w for app in receipts[-1]["result"] for w in app["windows"])
+            windows = [w for w in listed if w["title"] == second.stem]
             assert len(windows) == 1
             handle = windows[0]["ref"]
             assert re.fullmatch(r"W\d+", handle)

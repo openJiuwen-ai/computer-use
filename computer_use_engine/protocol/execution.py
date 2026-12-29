@@ -168,7 +168,8 @@ context = obj(
     )
 )
 intent_kinds = (
-    "click", "focus", "selectText", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag", "launch"
+    "click", "focus", "selectText", "insert", "replace", "paste", "key",
+    "openMenu", "action", "scroll", "drag", "launch",
 )
 intents = enum(*intent_kinds)
 pending_conditions = ("receiver", "selection", "geometry", "foreground", "enabled")

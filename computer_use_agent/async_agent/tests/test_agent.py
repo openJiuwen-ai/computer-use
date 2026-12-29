@@ -19,7 +19,7 @@ from computer_use import Frame
 from fixtures_async import Screen, response, stream
 
 from computer_use_agent.async_agent import AsyncAgent, __main__
-from computer_use_agent.async_agent.common import PROVIDERS, digest, pack
+from computer_use_agent.async_agent.common import PROVIDERS, digest, pack, resolve_provider
 from computer_use_agent.async_agent.common import client as model_client
 from computer_use_agent.async_agent.history import SUMMARY
 from computer_use_agent.async_agent.progress import PROOF
@@ -88,39 +88,36 @@ class Entry(unittest.IsolatedAsyncioTestCase):
 
     async def test_custom_local_endpoint_does_not_inherit_keys(self):
         url = "http://127.0.0.1:8080/v1/chat/completions"
-        agent = AsyncAgent(scope="desktop", provider="custom", base_url=url, model="local-vl")
-        self.assertEqual(agent._provider.endpoint, url)
+        provider = resolve_provider("custom", base_url=url, model="local-vl")
+        self.assertEqual(provider.endpoint, url)
         with patch.dict(os.environ, {p.key_env: "preset-key" for p in PROVIDERS.values()}):
-            async with model_client(agent._provider) as http:
+            async with model_client(provider) as http:
                 self.assertNotIn("authorization", http.headers)
-            async with model_client(agent._provider, "my-key") as http:
+            async with model_client(provider, "my-key") as http:
                 self.assertEqual(http.headers["authorization"], "Bearer my-key")
-        await agent.aclose()
 
     def test_cli_uses_custom_key_only_with_a_custom_endpoint(self):
-        seen = []
-
-        async def capture(agent, task):
-            seen.append((agent._provider, agent._api_key))
-            await agent.aclose()
-
         argv = ["async_agent", "--desktop"]
         with (
             patch("sys.argv", argv),
             patch.dict(os.environ, CUA_CUSTOM_API_KEY="custom-only"),
-            patch.object(__main__, "run", capture),
+            patch.object(__main__, "run", AsyncMock()),
+            patch.object(__main__, "AsyncAgent", wraps=AsyncAgent) as create,
         ):
             __main__.main()
             argv.extend(["--base-url", "https://example.org/v1", "--model", "lab/vlm"])
             __main__.main()
-        self.assertEqual(seen[0], (PROVIDERS["deepseek"], None))
-        self.assertEqual(seen[1][0].model, "lab/vlm")
-        self.assertEqual(seen[1][1], "custom-only")
+        default, custom = (call.kwargs for call in create.call_args_list)
+        self.assertEqual(resolve_provider(default["provider"]), PROVIDERS["deepseek"])
+        self.assertIsNone(default["api_key"])
+        self.assertEqual(custom["model"], "lab/vlm")
+        self.assertEqual(custom["base_url"], "https://example.org/v1")
+        self.assertEqual(custom["api_key"], "custom-only")
 
     def test_cli_reports_an_unavailable_tree_separately_from_the_answer(self):
-        with patch("sys.stderr", io.StringIO()) as warnings, patch("sys.stdout", io.StringIO()) as answers:
+        with self.assertLogs(__main__.__name__, "WARNING") as warnings, patch("sys.stdout", io.StringIO()) as answers:
             __main__.notify("observation_error", code="missing_ax", reason="本次观察缺少无障碍树")
-            self.assertIn("缺少无障碍树", warnings.getvalue())
+            self.assertIn("缺少无障碍树", " ".join(warnings.output))
             self.assertFalse(answers.getvalue())
 
     def test_windows_redirected_answer_preserves_unicode(self):
@@ -297,21 +294,22 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pack(agent.history.messages).count("data:image/jpeg;base64,"), 2)
         self.assertFalse(deleted)
         await agent.aclose()
-        self.assertEqual(deleted, [uploads[0] + "/file-api-test"])
+        self.assertEqual(deleted, [f"{uploads[0]}/file-api-test"])
 
     async def test_action_vocabulary_matches_platform_and_scope(self):
+        views = []
+
+        def answer(request):
+            views.append(json.loads(request.content)["messages"])
+            return stream("key enter" if len(views) == 1 else "done ok")
+
         for platform, scope, selection, desktop in (
             ("win32", "desktop", False, True),
             ("darwin", "desktop", True, True),
             ("darwin", "window", False, False),
         ):
             with self.subTest(platform=platform, scope=scope), patch("sys.platform", platform):
-                views = []
-
-                def answer(request, views=views):
-                    views.append(json.loads(request.content)["messages"])
-                    return stream("key enter" if len(views) == 1 else "done ok")
-
+                views.clear()
                 screen = Screen()
                 screen.scope = scope
                 self.mock(answer, screen)

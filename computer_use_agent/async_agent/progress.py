@@ -138,6 +138,8 @@ class Progress:
             state["本轮"] = BRIEF + self.grammar
             self.fast += 1
         part["text"] = pack(state)
-        if self.fast >= 2 and self.task is None and (self.last is None or self.t.now() - self.last >= 3000):
+        if self.fast < 2 or self.task is not None:
+            return
+        if self.last is None or self.t.now() - self.last >= 3000:
             self.last = self.t.now()
             self.task = asyncio.create_task(self.check(view))

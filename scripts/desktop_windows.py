@@ -29,9 +29,12 @@ def runtime(home, archive, wheel):
     (target / "python312._pth").write_text("python312.zip\n.\npackages\n", encoding="ascii")
     site = target / "packages"
     binary = target / "python.exe"
+    uv = shutil.which("uv")
+    if not uv:
+        raise FileNotFoundError("Building the Windows installer requires uv.")
     subprocess.run(
         [
-            "uv",
+            uv,
             "pip",
             "install",
             "--python",

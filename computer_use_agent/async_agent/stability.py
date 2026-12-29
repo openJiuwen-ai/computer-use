@@ -72,9 +72,8 @@ class Stability:
         quiet = self.confirmed is not None and self.confirmed >= (self.motion or self.start) + QUIET
         if quiet and self.displaced and self.confirmed >= self.earliest:
             return "settled"
-        if not self.displaced and (
-            now - self.start >= UNCHANGED or (self.local and quiet and now - self.start >= HISTORY)
-        ):
+        local_quiet = self.local and quiet and now - self.start >= HISTORY
+        if not self.displaced and (now - self.start >= UNCHANGED or local_quiet):
             return "unknown"
         if now - self.start >= LIMIT:
             return "limit"

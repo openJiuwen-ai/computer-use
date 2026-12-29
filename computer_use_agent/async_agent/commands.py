@@ -61,12 +61,12 @@ def _structured(raw):
         raise ValueError("Missing tool argument")
     value, *extra = args
     if op in {"click", "double", "right_click", "scroll"}:
-        if type(value) not in (int, str) or (
-            extra and (len(extra) != 1 or extra[0] not in {"up", "down", "left", "right"})
-        ):
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError("Expected a single AX target")
+        if extra and (len(extra) != 1 or extra[0] not in {"up", "down", "left", "right"}):
             raise ValueError("Expected a single AX target")
         return " ".join([op, pack(value), *extra])
-    if extra or type(value) is not (int if op == "wait" else str):
+    if extra or isinstance(value, bool) or not isinstance(value, int if op == "wait" else str):
         raise ValueError(f"Unexpected {op} argument")
     return op + " " + (value if op == "key" else pack(value))
 
@@ -75,19 +75,21 @@ def decode(raw, port):
     """Return a public command record and its equivalent SDK line before target binding."""
     if raw.startswith(("{", "[")):
         raw = _structured(raw)
-    if wait := re.fullmatch(r"(?i:wait)(?:\s+(?:ms=)?([0-9]+))?", raw):
+    wait = re.fullmatch(r"(?i:wait)(?:\s+(?:ms=)?([0-9]+))?", raw)
+    if wait:
         return ({"op": "wait", "ms": int(wait[1])} if wait[1] else {"op": "wait", "until": "stable"}), raw
-    if handle := re.fullmatch(r"(?i:open)[ \t]+(W[0-9]+)", raw):
+    handle = re.fullmatch(r"(?i:open)[ \t]+(W[0-9]+)", raw)
+    if handle:
         return {"op": "open", "handle": handle[1]}, raw
     # A JSON string containing a whole document stays literal. Unwrap once only.
-    if wrapper := re.match(r'^(type|select)[ \t]+(?=\{\s*"text"\s*:)', raw):
-        arguments = json.loads(raw[wrapper.end() :], object_pairs_hook=unique)
+    wrapper = re.match(r'^(type|select)[ \t]+(?=\{\s*"text"\s*:)', raw)
+    if wrapper:
+        arguments = json.loads(raw.removeprefix(wrapper[0]), object_pairs_hook=unique)
         if set(arguments) != {"text"} or not isinstance(arguments["text"], str):
             raise ValueError("Expected a single text string or a quoted literal document")
         raw = wrapper[1] + " " + pack(arguments["text"])
-    if scroll := re.fullmatch(
-        r"scroll[ \t]+target(?:=|[ \t]+)([0-9]+)[ \t]+direction(?:=|[ \t]+)(up|down|left|right)", raw
-    ):
+    scroll = re.fullmatch(r"scroll[ \t]+target(?:=|[ \t]+)([0-9]+)[ \t]+direction(?:=|[ \t]+)(up|down|left|right)", raw)
+    if scroll:
         raw = f"scroll {scroll[1]} {scroll[2]}"
     if raw.startswith("key chord "):
         raw = "key " + raw[10:]
@@ -97,7 +99,8 @@ def decode(raw, port):
     # from the original decision frame is eligible for submission.
     label = None
     syntax = raw
-    if named := re.match(r'^(click|double|right_click|scroll)[ \t]+(?=")', raw):
+    named = re.match(r'^(click|double|right_click|scroll)[ \t]+(?=")', raw)
+    if named:
         label, end = json.JSONDecoder().raw_decode(raw, named.end())
         if not label or raw[end:] and not raw[end].isspace():
             raise ValueError("Expected a quoted AX label")

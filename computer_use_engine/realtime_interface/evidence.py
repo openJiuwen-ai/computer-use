@@ -221,9 +221,9 @@ def _focused_value(tree, ref, old):
         old.get("states.focused") is not True
         or old.get("role") not in ("text_area", "text_field")
         or old.get("control_value.value status")
-        or not isinstance(value, str)
-        or value.rstrip().endswith(("…", "...", "[truncated]"))
     ):
+        return None
+    if not isinstance(value, str) or value.rstrip().endswith(("…", "...", "[truncated]")):
         return None
     match = FOCUS.search(tree)
     if not match or match[1] != str(ref) or FOCUS.search(tree, match.end()):
@@ -245,7 +245,8 @@ def _focused_value(tree, ref, old):
         if not raw.startswith(value):
             return None
         end = len(value)
-    if re.fullmatch(r"(?:, Enabled: (?:\?|true|false))?(?: \| " + _GRID + r"\d+ \S.*)?", raw[end:]):
+    suffix = rf"(?:, Enabled: (?:\?|true|false))?(?: \| {_GRID}\d+ \S.*)?"
+    if re.fullmatch(suffix, raw[end:]):
         return value
     return None
 
@@ -257,7 +258,8 @@ def literal_target(capture, literal):
     ref = int(refs[0])
     _, old = details(capture, ref)
     value = _focused_value(capture.text, ref, old)
-    if value is None or not literal or value.find(literal) < 0 or value.find(literal) != value.rfind(literal):
+    index = value.find(literal) if value and literal else -1
+    if index < 0 or index != value.rfind(literal):
         raise ValueError("Expected one exact occurrence in the focused control's complete visible value")
     return ref, value
 
@@ -278,7 +280,8 @@ def position(text, span, *, literal=False):
         return {"插入点[行,列]": point(a)}
     hint = {"选区[行,列]，终点不含": [point(a), point(b)]}
     if literal:
-        hint["已选原文"] = encoded[2 * a : 2 * b].decode("utf-16-le")
+        start, end = 2 * a, 2 * b
+        hint["已选原文"] = encoded[start:end].decode("utf-16-le")
     return hint
 
 

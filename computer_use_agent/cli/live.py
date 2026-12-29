@@ -146,7 +146,8 @@ def _panel_identity(pid, line):
     frame = json.loads(line)
     window = frame.get("window") if isinstance(frame, dict) else None
     system = "MACOS" if sys.platform == "darwin" else "WINDOWS"
-    if type(window) is not int or not 0 < window < 2 ** (32 if system == "MACOS" else 64):
+    bits = 32 if system == "MACOS" else 64
+    if isinstance(window, bool) or not isinstance(window, int) or not 0 < window < 2**bits:
         raise RuntimeError("无法确认悬浮窗编号。")
     key = f"COMPUTER_USE_{system}_PASSIVE_WINDOW"
     old = os.environ.get(key)
@@ -727,7 +728,9 @@ def main(argv=None):
                 settings = settings_for(args)
             except ValueError:
                 # Never broaden a legacy desktop permission or send a custom endpoint's credentials elsewhere.
-                if traditional or args.legacy or read() or os.getenv("QWEN_BASE_URL"):
+                if traditional or args.legacy:
+                    raise
+                if read() or os.getenv("QWEN_BASE_URL"):
                     raise
                 args.async_agent = True
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
