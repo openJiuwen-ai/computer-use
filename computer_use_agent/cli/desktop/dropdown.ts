@@ -11,7 +11,7 @@ export interface Dropdown {
 }
 
 // Keep the panel's bounds stable even when a menu must open above its trigger.
-export function attachDropdown(panel: BrowserWindow, opaque: boolean, onBlur: () => void) {
+export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
   const mac = process.platform === "darwin";
   const owner = panel.webContents;
   let menu: BrowserWindow | undefined;
@@ -29,7 +29,6 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean, onBlur: ()
     setImmediate(() => {
       if (panel.isDestroyed() || panel.isFocused() || menu?.isFocused()) return;
       if (anchor && menu?.isVisible()) select("back");
-      onBlur();
     });
   }
 

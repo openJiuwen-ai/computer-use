@@ -41,6 +41,7 @@ import QuartzCore
     private var role: String?
     private var physical = false
     private let handoff = AgentPointerHandoff.shared
+    private let taskScoped = AgentPointer.taskScoped
     private var activeSince = 0.0
     private var lastNotice = 0.0
     private var gestureUntil = 0.0
@@ -85,11 +86,18 @@ import QuartzCore
         let now = ProcessInfo.processInfo.systemUptime
         if frame.kind != .observe { lastNotice = now }
         switch frame.kind {
+        case .task:
+            physical = true
+            handoff.input()
+            startTimer()
+            tick()
         case .stop:
             stop()
         case .observe:
             if let window = frame.window { observe(window) }
         case .begin:
+            // A directed operation never moves the global pointer.
+            if taskScoped && frame.global != true { return }
             generation = frame.generation
             visualState.begin()
             activeSince = now
@@ -106,7 +114,7 @@ import QuartzCore
             button = frame.button ?? "left"
             dragging = false
             clearFeedback()
-            if physical, role != nil {
+            if physical, taskScoped || role != nil {
                 set(Target(window: nil, point: AgentPointerCursor.mouseLocation), generation: generation, pulses: 0)
             }
         case .aim, .move:
@@ -175,7 +183,7 @@ import QuartzCore
         held: Bool = false
     ) {
         guard held || (self.generation == generation && active) else { return }
-        if self.target?.window?.id != target.window?.id || self.target?.window?.pid != target.window?.pid {
+        if !taskScoped && (self.target?.window?.id != target.window?.id || self.target?.window?.pid != target.window?.pid) {
             panel?.orderOut(nil)
             appearance?.cancelFeedback()
         }
@@ -219,6 +227,11 @@ import QuartzCore
         visualState.finish(at: ProcessInfo.processInfo.systemUptime)
         dragging = false
         updateAppearance()
+        if taskScoped {
+            role = nil
+            if !success { clearFeedback() }
+            return
+        }
         // Failure cancels feedback, not the attempted position. Do not move
         // back to an older control or discard unresolved geometry.
         if !success { hide(); role = nil; clearFeedback() }
@@ -279,6 +292,16 @@ import QuartzCore
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
+        if taskScoped && physical {
+            // A desktop cursor belongs to the screen, never to a dismissed
+            // menu or the window that was under it at the previous click.
+            // The renderer exits on driver EOF, even if the task was cancelled.
+            guard handoff.update(at: now, holding: hold.owner != nil || active) else { return }
+            let point = AgentPointerCursor.mouseLocation
+            let frame = CGRect(origin: point, size: CGSize(width: 1, height: 1))
+            draw(Picture(frame: frame, point: point, level: 0, windowID: 0, pid: 0))
+            return
+        }
         // A dropped end can never pin a decoration forever, even after a lost last gesture.
         if (active || hold.owner != nil) && now - lastNotice >= 65 {
             stop()
@@ -432,7 +455,7 @@ import QuartzCore
         }
         lastPoint = picture.point
         appearance.moveTo(
-            position, animated: !newWindow && !movedWindow, appear: newWindow,
+            position, animated: !newWindow && !movedWindow, appear: newWindow && !taskScoped,
             scale: panel.screen?.backingScaleFactor ?? 2)
         let now = ProcessInfo.processInfo.systemUptime
         if let direction {

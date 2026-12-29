@@ -92,6 +92,61 @@ def _unwrap(block):
     return None
 
 
+class AnswerPreview:
+    """One-way preview of an unambiguous public answer. Never used to parse actions."""
+
+    def __init__(self):
+        self.prefix = ""
+        self.mode = "prefix"
+        self.newline = False
+
+    def feed(self, chunk):
+        if self.mode == "closed":
+            return ""
+        result = []
+        self.prefix += chunk
+        while self.prefix:
+            line, sep, tail = self.prefix.partition("\n")
+            if self.mode in ("prefix", "after_note"):
+                start = line.lstrip()
+                if not start:
+                    self.prefix = tail
+                    continue
+                if self.mode == "prefix" and re.match(r"^fact[ :：]", start):
+                    if not sep:
+                        break
+                    self.mode, self.prefix = "after_note", tail
+                    continue
+                done = re.match(r"^done(?:\s+|[:：]\s*)", start)
+                if not done and not (start == "done" and sep):
+                    if not sep and ("done".startswith(start) or "fact".startswith(start)):
+                        break
+                    self.mode, self.prefix = "closed", ""
+                    break
+                line = start[done.end():] if done else ""
+                self.mode = "first"
+            if self.mode in ("first", "line"):
+                line = line.lstrip()
+                # Hold E / EN / END across chunk boundaries until the terminator is certain.
+                if self.mode == "line" and line and "END".startswith(line.rstrip()):
+                    if not sep:
+                        break
+                    if line.rstrip() == "END":
+                        self.mode, self.prefix = "closed", ""
+                        break
+                if line:
+                    if self.newline:
+                        result.append("\n")
+                    self.mode = "body"
+            if line:
+                result.append(line)
+                self.newline = True
+            if sep:
+                self.mode = "line"
+            self.prefix = tail
+        return "".join(result)
+
+
 def output_lines(output):
     # Unlike str.splitlines(), LF never splits a literal Unicode separator.
     lines = [s.strip() for s in output.split("\n") if s.strip()]

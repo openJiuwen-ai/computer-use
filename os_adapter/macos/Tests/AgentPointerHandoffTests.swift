@@ -2,6 +2,17 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class AgentPointerHandoffTests: XCTestCase {
+    func testTaskCoversPlanningAndLongGapsButEndsOnStop() {
+        var state = AgentPointerVisibility(task: true)
+        state.input(at: 0)
+        XCTAssertEqual(state.mode(at: 120, holding: false), .agent)
+        XCTAssertTrue(state.motion(source: 0, driver: 51, at: 121))
+        XCTAssertEqual(state.mode(at: 121.1, holding: false), .user)
+        XCTAssertEqual(state.mode(at: 122.1, holding: false), .agent)
+        state.cancel()
+        XCTAssertEqual(state.mode(at: 123, holding: false), .idle)
+    }
+
     func testOnlyLatestInputCanAcquireAfterThePreviousPanelRetires() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data().write(to: file)

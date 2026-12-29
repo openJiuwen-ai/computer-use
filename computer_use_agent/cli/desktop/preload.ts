@@ -6,7 +6,7 @@ import type { Dropdown } from "./dropdown";
 // Keep the original grab point even when the window moves under the pointer.
 window.addEventListener("pointerdown", (down) => {
   if (!down.isTrusted || down.button !== 0 || !down.isPrimary || !(down.target instanceof Element)) return;
-  const label = down.target.closest<HTMLElement>(".head .title, .strip .status");
+  const label = down.target.closest<HTMLElement>(".head .title, .strip .status, .brand, .activity-label");
   if (!label) return;
   const startX = window.screenX;
   const startY = window.screenY;

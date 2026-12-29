@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from computer_use_agent.async_agent.common import pack
-from computer_use_agent.async_agent.history import History
+from computer_use_agent.async_agent.history import History, message_cost
 from computer_use_agent.async_agent.react import SYSTEM
 from computer_use_agent.async_agent.wire import View
 
@@ -41,13 +41,15 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
         await self.h.prepare(self.next, summarize, self.log)
         self.assertEqual(len(self.h.messages), 10)
         self.add(9600)
+        self.assertIsNone(await self.h.prepare(self.next, summarize, self.log))
+        self.add(10000)
         tail = self.h.messages[4:]
         waiter = asyncio.create_task(self.h.prepare(self.next, summarize, self.log))
         await asyncio.sleep(0)
         self.assertFalse(waiter.done())
         ready.set()
         self.assertTrue(await waiter)
-        self.assertEqual(self.h.through, 9600)
+        self.assertEqual(self.h.through, 10000)
         self.assertEqual(self.h.messages, tail)
         self.h.files.retain.assert_called_once_with(tail)
         self.assertIn("earlier evidence", pack(self.h.memo))
@@ -55,6 +57,41 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
             [c.args[0] for c in self.log.call_args_list],
             ["compact_start", "compact_wait", "compact_apply"],
         )
+
+    async def test_background_at_256k_and_wait_at_512k_including_incoming(self):
+        self.h = History()
+        self.add(199213)
+        ready = asyncio.Event()
+
+        async def summarize(_):
+            await ready.wait()
+            return "earlier"
+
+        def prepare(size):
+            extra = size - self.h.ends[-1] - message_cost({"content": ""})
+            return self.h.prepare({"content": "a" * extra}, summarize, self.log)
+
+        await asyncio.wait_for(prepare(262143), 1)
+        self.assertIsNone(self.h.pending)
+        await asyncio.wait_for(prepare(262144), 1)
+        self.log.assert_called_once_with("compact_start", pairs=1, estimated=262144)
+        pending = self.h.pending
+        self.assertIsNotNone(pending)
+        await asyncio.wait_for(prepare(524287), 1)
+        self.assertIs(self.h.pending, pending)
+        waiter = asyncio.create_task(prepare(524288))
+        await asyncio.sleep(0)
+        self.assertFalse(waiter.done())
+        ready.set()
+        self.assertTrue(await waiter)
+        self.log.assert_any_call("compact_wait", estimated=524288)
+
+    async def test_larger_wait_threshold_keeps_256k_start(self):
+        self.h = History(1024 * 1024)
+        self.add(262144)
+        await self.h.prepare(self.next, lambda _: asyncio.sleep(0, result="summary"), self.log)
+        self.assertIsNotNone(self.h.pending)
+        await self.h.close_turn(self.log)
 
     async def test_cancel_or_error_leaves_complete_history(self):
         self.add(9100)
@@ -70,7 +107,7 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
         async def failed(_):
             raise ValueError("service failure")
 
-        self.add(9720)
+        self.add(10000)
         before = pack(self.h.messages)
         with self.assertRaisesRegex(ValueError, "service failure"):
             await self.h.prepare(self.next, failed, self.log)

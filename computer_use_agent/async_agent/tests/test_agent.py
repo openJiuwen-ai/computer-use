@@ -62,6 +62,19 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 AsyncAgent(**kw)
 
+    async def test_pointer_lifetime_matches_desktop_turn_only(self):
+        self.mock(lambda req: stream("done ok"))
+        for platform in ("darwin", "win32"):
+            for scope in ("desktop", "window"):
+                options = {} if scope == "desktop" else {"app": "editor", "title": "draft"}
+                factory = MagicMock(return_value=Screen())
+                with self.subTest(platform=platform, scope=scope), patch(MODULE + ".sys.platform", platform):
+                    agent = AsyncAgent(scope=scope, api_key="test", runtime_factory=factory, **options)
+                    await agent.run("check")
+                    await agent.aclose()
+                    factory.assert_called_once()
+                    self.assertEqual(factory.call_args.kwargs.get("task_pointer", False), scope == "desktop")
+
     async def test_custom_chat_completions_both_decisions_use_inline_hybrid(self):
         requests = []
 
@@ -106,10 +119,13 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         ):
             __main__.main()
             argv.extend(["--base-url", "https://example.org/v1", "--model", "lab/vlm"])
+            argv.extend(["--compact-wait-tokens", "90000"])
             __main__.main()
         default, custom = (call.kwargs for call in create.call_args_list)
         self.assertEqual(resolve_provider(default["provider"]), PROVIDERS["deepseek"])
         self.assertIsNone(default["api_key"])
+        self.assertEqual(default["compact_wait_tokens"], 524288)
+        self.assertEqual(custom["compact_wait_tokens"], 90000)
         self.assertEqual(custom["model"], "lab/vlm")
         self.assertEqual(custom["base_url"], "https://example.org/v1")
         self.assertEqual(custom["api_key"], "custom-only")
@@ -252,7 +268,7 @@ class Entry(unittest.IsolatedAsyncioTestCase):
 
     def test_default_serial_context_and_reset(self):
         agent = AsyncAgent(scope="desktop", api_key="offline")
-        self.assertEqual(agent.history.limit, 256 * 1024)
+        self.assertEqual(agent.history.limit, 512 * 1024)
         self.assertEqual(next(agent.history.window_ids), 1)
         self.assertEqual(next(agent.history.window_ids), 2)
         agent.reset()
@@ -454,6 +470,7 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             result = await AsyncAgent(scope="desktop", api_key="offline").run("select")
         self.assertEqual(result["issued"], 0)
         self.assertIn("ctrl+a", calls[0]["messages"][0]["content"])
+        self.assertIn("盘符路径", calls[0]["messages"][0]["content"])
         self.assertIn("not delivered", pack(calls[1]["messages"][-1]))
 
     async def test_stop_after_dispatch_retains_receipt_and_does_not_send_tail(self):
@@ -582,8 +599,9 @@ class Entry(unittest.IsolatedAsyncioTestCase):
 
         screen = Screen()
         self.mock(answer, screen)
-        agent = AsyncAgent(scope="desktop", api_key="offline")
-        agent.history.limit = 100000
+        agent = AsyncAgent(scope="desktop", api_key="offline", compact_wait_tokens=100000)
+        agent.reset()
+        self.assertEqual(agent.history.limit, 100000)
         self.assertEqual((await agent.run("try"))["answer"], "ok")
         self.assertTrue(summary.is_set())
         self.assertIn("earlier_history", pack(calls[-1]))

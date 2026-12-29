@@ -235,7 +235,8 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
             "error": code, "attempt": 1 if entered else None, "dispatch": dispatch, "cleanup": cleanup,
             "stop": progress.stop_reason if progress is not None else None, "remaining": (),
         },)
-    return result
+    # Success is frozen by the session result constructor. Errors escape directly.
+    return freeze_result(result) if error is not None else result
 
 
 async def global_receipt(port, scope, intent, remaining):

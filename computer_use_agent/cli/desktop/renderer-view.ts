@@ -105,7 +105,7 @@ function stopButton() {
 }
 function submitButton(phrase = false) {
   const disabled = !phrase && (deferText() || !editor.value.trim() || !!settings.switching || !settings.configured);
-  if (!dev && disabled && !editor.value.trim()) return "";
+  if (!dev && !livePanel() && disabled && !editor.value.trim()) return "";
   return button(
     phrase ? "finish_voice" : "submit",
     symbolPath("send", 18),
@@ -119,7 +119,7 @@ function inputControls() {
   const showSend = speaking || !running() || (dev ? !isRealtime() : settings.asyncAgent);
   return {
     mic: micButton(),
-    stop: running() ? stopButton() : "",
+    stop: !livePanel() && running() ? stopButton() : "",
     send: showSend ? submitButton(speaking) : "",
   };
 }
@@ -137,6 +137,13 @@ function foldedMiniStatusView(task: PanelTask) {
 }
 
 function inputHint() {
+  if (livePanel()) {
+    if (voiceState.speaking) return "正在听写…";
+    if (voiceState.active) return "正在听，请说话…";
+    if (voiceState.preparing || voiceState.downloading) return "正在准备听写…";
+    if (running()) return "补充要求，或继续提问…";
+    return visibleTask() ? "继续提问…" : "想让我做些什么？";
+  }
   if (!dev) {
     if (settings.asyncAgent && running()) return "补充指令…";
     if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
@@ -219,7 +226,7 @@ function environment() {
     missing.length ? "warn" : "",
   );
   const diagnostics = settings.asyncAgent && macOrWindows
-    ? button("diagnostics", "诊断日志" + down, "诊断日志")
+    ? button("diagnostics", "运行日志" + down, "运行日志")
     : "";
   return `<div class="row env">${trigger}${gap}${diagnostics}${permissions}</div>`;
 }
@@ -296,30 +303,70 @@ function developerStrip() {
       ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
   return macOrWindows ? content : closeButton + content;
 }
-function passiveStatus() {
-  const task = visibleTask();
-  const step = task?.running && task.progress ? task.progress : "正在准备…";
-  const hint = bridge.windows ? "托盘菜单可停止或退出" : "菜单栏「停止」 · 连按两次 Esc 停止";
-  return `<div class="row">${spinner}<span class="grow ellipsis">${escapeText(step)}</span>
-    <span class="mono muted" data-clock></span></div>
-    <div class="muted">${hint}</div>
-    ${settings.diagnostics ? '<div class="warn">● 诊断记录中</div>' : ""}
-    ${task?.missingAX ? '<div class="warn">本轮有观察仅含截图</div>' : ""}`;
+const panelClose = icon("close", "close", "关闭悬浮窗并停止任务");
+
+function footer() {
+  const model = settings.current;
+  const name = model.id === "deepseek" && model.model === "deepseek-flash" ? "DeepSeek Flash"
+    : model.id === "bailian" ? "Qwen4 35B" : model.model || modelName(model);
+  return `<div class="brand">
+    <svg width="17" height="17" viewBox="220 170 800 910" aria-hidden="true">
+      <path fill="#3b7af3" d="M382 704l57 81 295 171 29 57-152 63-231-141Z"/>
+      <path fill="#1857c7" d="M611 1076l123-120 29 57Z"/>
+      <path fill="#8561ec" d="M228 407l208-123-47 248v406L226 835Z"/>
+      <path fill="#b08bff" d="M228 407l131 98-132 132Z"/>
+      <path fill="#987efa" d="M228 407l209-124 195 75-274 148Z"/>
+      <path fill="#1683df" d="M804 388l209 15 1 363-174-90V514Z"/>
+      <path fill="#1bcddd" d="M436 284l192-110 385 229v168L530 313Z"/>
+      <path fill="#6ae4f1" d="M436 284l192-110-98 139Z"/>
+      <path fill="#17b5da" d="M895 509l118-106v168Z"/>
+      <path fill="#08bac8" d="M648 662l367 135-164 88-62 118Z"/>
+      <path fill="#37dce1" d="M648 662l367 135-153 48Z"/>
+      <path fill="#008eaf" d="M862 845l153-48-164 88Z"/>
+    </svg><span>openJiuwen <b>CUA</b></span></div>` + gap +
+    button("model", '<span class="ellipsis">' + escapeText(name) + "</span>" + symbolPath("down", 13),
+      modelName(model), "choose", !!sessionRestriction()) + divider +
+    icon("commands", "more", "更多操作") + panelClose;
+}
+
+function clockLabel(t: number) {
+  return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+}
+
+function activityLabel(task: PanelTask) {
+  return task.stopping ? "正在停止" : ui.editing ? "等待输入结束" : task.progress || "观察中";
+}
+
+function activity(task?: PanelTask) {
+  if (!task && !ui.folded) return "";
+  const busy = task?.running;
+  const label = !task ? "openJiuwen CUA" : busy ? ""
+    : task.outcome === "stopped" ? "已停止" : task.warning ? "未完成" : "已完成";
+  const signal = busy ? bars() : task ? symbolPath(task.warning ? "alert" : "check", 15) : "";
+  const actions = busy
+    ? button("resume_desktop", "继续", "保留草稿，继续执行") +
+      button("interrupt", symbolPath("stop", 15), "停止任务", "halt")
+    : task?.reply && !ui.folded ? icon("copy", "copy", "复制回复") +
+      icon("collapseReply", task.collapsed ? "down" : "up", task.collapsed ? "展开回复" : "收起回复") : "";
+  return '<div class="row activity">' + signal + '<span class="activity-label grow" role="status">' + label +
+    '</span><span data-clock></span>' + actions + (ui.folded ? expandButton + panelClose : "") + '</div>';
+}
+
+// Never interpret model-produced HTML, links or scripts. Stream text, format only the confirmed reply.
+function formattedReply(value: string) {
+  return escapeText(value).replace(/^#{1,6} (.+)$/gm, "<strong>$1</strong>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/^[-*] /gm, "• ");
 }
 
 function releaseTask() {
   const task = visibleTask();
+  if (livePanel()) return activity(task);
   if (task?.running) {
     if (ui.folded) return "";
     const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
     const step = task.progress || task.phase;
     return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
-  }
-  if (task?.reply && settings.asyncAgent && !ui.folded) {
-    const style = task.warning ? "warn" : "accent-ink";
-    return `<div class="task"><div class="row progress"><span class="${style}">${task.phase}</span>${gap}
-      ${icon("copy", "copy", "复制回复")}${icon("clear", "close", "收起回复")}</div>
-      <div class="reply" role="status">${escapeText(task.reply)}</div></div>`;
   }
   if (task?.outcome === "needs_input") {
     if (ui.folded) return foldedMiniStatusView(task);
@@ -338,6 +385,7 @@ function sessionRestriction() {
 }
 
 function popup() {
+  const mod = macOS ? "⌘" : "Ctrl+";
   const item = (action: string, key: SymbolName, title: string, hint = "", disabled = false) =>
     button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title, "", disabled);
   const option = (action: string, label: string, hint = "", selected = false, disabled = false) =>
@@ -352,6 +400,15 @@ function popup() {
     body = "";
   switch (ui.menu) {
     case "commands": {
+      if (livePanel()) {
+        const restriction = sessionRestriction();
+        return '<div class="pop commands" role="group" aria-label="更多操作">' +
+          item("new", "new", "新建会话", mod + "N", !!restriction) +
+          item("settings", "model", "设置", "›") +
+          item("diagnostics", "term", "运行日志", "›") +
+          item("fold", "fold", "收起浮窗") + "<hr>" +
+          item("close", "close", running() ? "停止并退出" : "退出") + "</div>";
+      }
       if (macOrWindows && dev) return "";
       const restriction = dev || macOrWindows ? "" : sessionRestriction();
       const newSession = macOrWindows ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
@@ -361,22 +418,36 @@ function popup() {
         : item("model", "model", "模型", modelName(settings.current)) +
           item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "");
       const diagnostics = settings.asyncAgent
-        ? item("diagnostics", "term", "诊断日志", settings.diagnostics ? "开启" : "关闭")
+        ? item("diagnostics", "term", "运行日志")
         : "";
       return `<div class="pop commands" role="group" aria-label="更多操作">
         ${dev ? "" : issueView()}
         ${newSession}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
         ${extra}${diagnostics}${prefs}</div>`;
     }
+    case "settings":
+      title = "设置";
+      body = item("model", "model", "模型与 API Key", "›") +
+        item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "") +
+        item("prefs", "mic", "语音与隐私", mod + ",") +
+        item("appearance", "screen", "外观", "›") +
+        item("about", "alert", "关于 openJiuwen CUA");
+      break;
+    case "appearance":
+      title = "外观";
+      body = ["跟随系统", "浅色", "深色"].map((name, i) => option("theme-" + i, name, "", themeChoice === i)).join("");
+      break;
+    case "about":
+      title = "openJiuwen CUA";
+      body = note("使用截图和无障碍树观察桌面，通过全局键鼠执行任务。") +
+        note(bridge.windows ? "任务期间可通过托盘停止。" : "任务期间可通过菜单栏或连按两次 Esc 停止。");
+      break;
     case "diagnostics": {
-      title = "诊断日志";
+      title = "运行日志";
       const restriction = sessionRestriction();
-      const on = settings.diagnostics;
-      body = note("仅保存在本机，包含对话、截图、无障碍树、模型请求、操作回执和耗时。可能包含敏感信息，请在分享前检查。");
-      body += note("仅对当前诊断会话生效。新建普通会话、切换模型或退出后关闭，已存日志保留。");
+      body = note("本机自动记录模型原始输出、耗时、用量和操作结果。输出可能包含敏感内容，分享前请检查。");
       if (restriction) body += note(restriction);
-      body += "<hr>" + item("toggleDiagnostics", "new", on ? "关闭并新建会话" : "开启并新建会话", "", !!restriction || !settings.configured);
-      if (on) body += item("export_diagnostics", "down", "导出本会话 ZIP", "", !!restriction);
+      body += "<hr>" + item("export_diagnostics", "down", "导出本会话 ZIP", "", !!restriction);
       body += item("open_diagnostics", "right", "打开日志目录", "", !!restriction);
       break;
     }
@@ -422,7 +493,7 @@ function popup() {
       else if (macOS) body += option("guide", "打开授权引导", symbolPath("right", 14));
       break;
     case "prefs":
-      if (macOrWindows) return "";
+      if (macOrWindows && !livePanel()) return "";
       title = "隐私说明";
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。");

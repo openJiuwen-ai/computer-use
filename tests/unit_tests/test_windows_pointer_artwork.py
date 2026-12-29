@@ -20,7 +20,7 @@ using ComputerUse.Windows;
 
 static class RenderProbe
 {
-    static void Render(string path, float scale, Point orientation, bool arrow, double elapsed)
+    static void Render(string path, float scale, Point orientation, bool arrow, double elapsed, bool task = false)
     {
         int center = (int)Math.Ceiling(AgentPointerArtwork.Bounds.Right * scale);
         using (var image = new Bitmap(center * 2, center * 2, PixelFormat.Format32bppPArgb))
@@ -28,7 +28,7 @@ static class RenderProbe
         {
             graphics.TranslateTransform(center, center);
             graphics.ScaleTransform(scale, scale);
-            AgentPointerArtwork.Draw(graphics, orientation, arrow, elapsed, 1, false, false);
+            AgentPointerArtwork.Draw(graphics, orientation, arrow, elapsed, 1, false, false, task);
             image.Save(path, ImageFormat.Png);
         }
     }
@@ -63,6 +63,8 @@ static class RenderProbe
             Render(path + "-corner.png", scale, inward, hidden, 1);
             Render(path + "-ring.png", scale, normal, shown, .1);
             Render(path + "-idle.png", scale, normal, shown, 1);
+            Render(path + "-task.png", scale, normal, shown, 120, true);
+            Render(path + "-hidden.png", scale, normal, hidden, 120, true);
         }
     }
 }
@@ -99,6 +101,12 @@ def test_virtual_pointer_rendering_and_system_cursor_handoff(tmp_path):
         scale = percent / 100 * 1.17
         with Image.open(tmp_path / f"{percent}-idle.png") as idle:
             assert idle.getbbox() is None
+        with Image.open(tmp_path / f"{percent}-task.png") as marker:
+            center = marker.width // 2
+            assert marker.getbbox() is not None
+            assert marker.getpixel((center, center))[3] == 0
+        with Image.open(tmp_path / f"{percent}-hidden.png") as arrow, Image.open(tmp_path / f"{percent}.png") as original:
+            assert arrow.tobytes() == original.tobytes()
         with Image.open(tmp_path / f"{percent}-ring.png") as ring:
             center = ring.width // 2
             assert ring.getpixel((center, center))[3] == 0

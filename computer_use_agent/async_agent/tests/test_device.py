@@ -15,7 +15,7 @@ from computer_use_agent.async_agent.commands import read_action
 from computer_use_agent.async_agent.common import PROVIDERS
 from computer_use_agent.async_agent.device import Device
 from computer_use_agent.async_agent.journal import Journal
-from computer_use_agent.async_agent.replies import history_content, output_lines
+from computer_use_agent.async_agent.replies import AnswerPreview, history_content, output_lines
 from computer_use_agent.async_agent.stability import HISTORY, LIMIT, QUIET, SIZE, TRANSITION, UNCHANGED, Stability
 from computer_use_agent.async_agent.targets import bounds, scroll_step
 from computer_use_agent.async_agent.windows import UnknownWindow, Windows
@@ -36,6 +36,25 @@ def dsml(op, arg, value):
 
 
 class TestReplies(unittest.TestCase):
+    def test_answer_preview_only_streams_the_public_reply(self):
+        for message, expected in (
+            ("done Hello\n世界\nEND\nextra", "Hello\n世界"),
+            ("fact HIGH private\ndone：Hello\n世界\nEND", "Hello\n世界"),
+            ("done ENDing", "ENDing"),
+            ("think ask", ""), ("click 7\ndone hidden", ""), ('type "done"', ""),
+            ("fact secret\nclick 1", ""), ("fact secret\nkey ctrl+v", ""), ("doneish", ""),
+        ):
+            for chunks in ([message], list(message), *([message[:i], message[i:]] for i in range(len(message)))):
+                with self.subTest(chunks=chunks):
+                    preview = AnswerPreview()
+                    self.assertEqual("".join(preview.feed(part) for part in chunks), expected)
+        preview = AnswerPreview()
+        self.assertEqual(preview.feed("do"), "")
+        self.assertEqual(preview.feed("ne 开"), "开")
+        self.assertEqual(preview.feed("始\nEN"), "始")
+        self.assertEqual(preview.feed("D\n"), "")
+        self.assertEqual(preview.feed("done private"), "")
+
     def test_duplicate_coordinate_wrapper_is_one_action_only_on_agreement(self):
         raw = (
             "click_xy 40 10<tool_call>\n<function=click_xy>\n<parameter=40, 10}\n"
@@ -350,6 +369,65 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stability["reads"], 0)
         self.assertGreater(stability["frames"], 1)
         self.assertTrue(stability["local"])
+
+    async def test_sdk_failure_keeps_trace_serializable_without_replaying_input(self):
+        from computer_use.realtime_interface import Receipt
+
+        for failure, expected in (
+            (RuntimeError("private"), "RuntimeError"),
+            ({"type": "timeout", "values": [True, 5, None, object()]},
+             {"type": "timeout", "values": [True, 5, None, "object"]}),
+            ({"code": "not_found", "attempts": [1]}, {"code": "not_found", "attempts": [1]}),
+        ):
+            with self.subTest(expected=expected):
+                now = time.perf_counter_ns()
+                frame = self.device.current
+                reply = Receipt(
+                    "click 1", frame.view.id, now, now, now, "error", "original error",
+                    code="execution_failed", effect="partial", failure=failure,
+                )
+                with patch.object(self.port, "execute", return_value=reply) as send:
+                    await self.device.execute("fast", 5, frame, [reply.request, "key enter"])
+                send.assert_called_once()
+                events = json.loads(json.dumps(self.trace.log["events"], allow_nan=False))
+                self.assertEqual([e for e in events if e["kind"] == "sdk_error"][-1]["failure"], expected)
+                error, tail = self.receipts()[-2:]
+                self.assertEqual((error["reason"], tail["status"]), ("original error", "not sent"))
+
+    async def test_legacy_and_incomplete_impacts_preserve_failure_and_do_not_replay(self):
+        from computer_use.realtime_interface import Receipt
+
+        actual = {
+            "effects": [{"stage": "input", "state": "invoked", "transport": "clipboard"}],
+            "clipboard_restoration": "restored",
+        }
+        invalid = dict(actual, clipboard_restoration=object())
+        for i, impact in enumerate((
+            {"attempts": [{"actual": actual}]}, {"attempts": [None]}, "invalid", {"attempts": [{"actual": invalid}]}
+        )):
+            with self.subTest(impact=impact):
+                now = time.perf_counter_ns()
+                frame = self.device.current
+                reply = Receipt(
+                    'type "X"', frame.view.id, now, now, now, "error", "original error",
+                    code="execution_failed", effect="partial", impact=impact,
+                )
+                with patch.object(self.port, "execute", return_value=reply) as send:
+                    await self.device.execute("fast", 5, frame, [reply.request, "key enter"])
+                send.assert_called_once()
+                error, tail = self.receipts()[-2:]
+                self.assertEqual((error["code"], error["effect"], error["reason"]),
+                                 ("execution_failed", "partial", "original error"))
+                self.assertEqual(tail["status"], "not sent")
+                self.assertEqual(self.device.issued, i + 1)
+                self.assertIsNot(frame, self.device.current)
+                if i == 0:
+                    self.assertEqual(error["clipboard_restoration"], ["restored"])
+                    self.assertEqual(error["input_transports"], ["clipboard"])
+                else:
+                    self.assertNotIn("input_transports", error)
+                    self.assertEqual(self.trace.log["events"][-1]["kind"], "capture")
+                    self.assertTrue(any(e["kind"] == "receipt_error" for e in self.trace.log["events"]))
 
     async def test_uncertain_effect_stays_in_the_receipt_without_replay(self):
         from computer_use.realtime_interface import Receipt

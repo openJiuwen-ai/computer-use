@@ -220,7 +220,7 @@ def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
         callback("observation_error", code="missing_ax", actor="observer")
         callback("submitted", request="type 秘密")
         assert events[-1]["missingAX"]
-        assert "type" in events[-1]["text"] and "秘密" not in str(events)
+        assert events[-1]["phase"] == "acting" and "秘密" not in str(events)
         session.submit(None)
         await session.worker
         assert events[-1]["id"] == "3" and events[-1]["outcome"] == "stopped"
@@ -292,6 +292,45 @@ def test_provider_http_error_shows_code_without_body(monkeypatch):
         await session.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("category", "label"),
+    [("internal", "内部错误"), ("permission", "权限"), ("device", "桌面不可用"), ("network", "网络")],
+)
+def test_unhandled_error_keeps_failure_stage_but_no_secrets(tmp_path, monkeypatch, category, label):
+    import httpx
+    from computer_use import ComputerUseError
+
+    from computer_use_agent.cli import desktop_activity
+
+    monkeypatch.setattr(desktop_activity, "activity_root", lambda: tmp_path)
+    events = []
+    panel = AsyncSession(events.append, "deepseek", "")
+
+    async def fail(_goal):
+        panel.event("submitted", call=5, frame=38, command={"op": "type", "text": "private"})
+        if category == "internal":
+            raise AttributeError("private")
+        if category == "network":
+            raise httpx.ConnectError("private")
+        code = "permission_required" if category == "permission" else "desktop_unavailable"
+        raise ComputerUseError({"code": code, "effect": "unknown", "target": "Computer", "detail": "private"})
+
+    async def run():
+        panel.agent = Mock(run=fail, aclose=AsyncMock())
+        panel.submit("private")
+        await panel.worker
+        await panel.close()
+
+    asyncio.run(run())
+    assert label in events[-1]["text"]
+    log = (panel.activity.folder / "1.json").read_text(encoding="utf-8")
+    assert "private" not in log + str(events)
+    failure = json.loads(log)["failure"]
+    assert failure["category"] == category
+    assert failure["frames"][-1].endswith(" fail")
+    assert (failure["stage"], failure["op"], failure["call"], failure["frame"]) == ("execute", "type", 5, 38)
 
 
 def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns(tmp_path, monkeypatch):
@@ -570,6 +609,32 @@ def test_desktop_overlay_identity_belongs_to_child_and_reaches_packaged_driver(m
             pytest.fail("invalid identity")
 
 
+def test_overlay_startup_ignores_empty_lines_only(monkeypatch):
+    import os
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(live, "desktop_command", lambda **kw: ["electron"])
+    key = "COMPUTER_USE_WINDOWS_PASSIVE_WINDOW"
+    monkeypatch.delenv(key, raising=False)
+
+    async def start(lines):
+        child = Mock(pid=123, returncode=0, wait=AsyncMock())
+        child.stdout = asyncio.StreamReader()
+        child.stdout.feed_data(lines)
+        child.stdout.feed_eof()
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+        async with live._panel_channel(async_agent=True) as (stream, _):
+            assert os.environ[key] == "123:456"
+            assert await stream.readline() == b"next\n"
+        assert key not in os.environ
+
+    asyncio.run(start(b'\r\n{"window":456}\nnext\n'))
+    with pytest.raises(RuntimeError):
+        asyncio.run(start(b"\r\n"))
+    with pytest.raises(json.JSONDecodeError):
+        asyncio.run(start(b'wrong\n{"window":456}\nnext\n'))
+
+
 def test_high_waits_for_real_reasoning_before_showing_thinking():
     events = []
     panel = AsyncSession(events.append, "deepseek", "")
@@ -577,7 +642,7 @@ def test_high_waits_for_real_reasoning_before_showing_thinking():
     panel.event("model_progress", actor="supervisor", phase="reasoning")
     panel.event("model_progress", actor="think", phase="reasoning")
     panel.event("model_progress", actor="think", phase="text")
-    assert [e["text"] for e in events] == ["等待模型响应…", "深入思考…", "正在生成回复…"]
+    assert [e["phase"] for e in events] == ["waiting", "thinking"]
 
 
 def test_keyboard_stop_is_only_two_separate_presses():
@@ -590,3 +655,138 @@ def test_keyboard_stop_is_only_two_separate_presses():
     assert pressed([(True, 0), (True, 0.1), (False, 0.2), (True, 0.3)]) == []
     assert pressed([(False, 0), (True, 0.1), (True, 0.2), (False, 0.3), (True, 0.7)]) == []
     assert pressed([(False, 0), (True, 0.1), (False, 0.2), (True, 0.4)]) == [0.4]
+
+
+def test_no_preview_from_old_revision_or_monitor():
+    events = []
+    panel = AsyncSession(events.append, "deepseek", "")
+    panel.event("request", actor="think", call=42)
+    panel.event("answer_delta", actor="supervisor", call=41, text="secret")
+    panel.event("answer_delta", actor="think", call=42, text="public")
+    assert events[-1]["type"] == "answer_delta"
+    panel.revision += 1
+    panel.event("answer_delta", actor="think", call=42, text="obsolete")
+    panel.event("fact", actor="think", text="secret")
+    assert [e["text"] for e in events if e["type"] == "answer_delta"] == ["public"]
+    assert "secret" not in str(events)
+
+
+def test_only_one_input_grant_per_batch_and_no_stale_resume():
+    from computer_use_agent.cli.desktop_activity import DesktopInput
+
+    messages = []
+    owner = DesktopInput(messages.append)
+    owner.offer()
+    owner.acquire()
+    claim = messages[-1]["claim"]
+    owner.receive({"claim": claim, "editing": True})
+    assert owner.editing and not owner.ready.is_set()
+    owner.acquire()
+    owner.receive({"claim": claim, "editing": False})
+    owner.acquire()
+    assert owner.ready.is_set()
+    assert [m["owner"] for m in messages] == ["user", "device"]
+    owner.offer()
+    owner.acquire()
+    owner.receive({"claim": claim, "editing": False})
+    assert not owner.ready.is_set()
+    owner.receive({"claim": messages[-1]["claim"], "editing": False})
+    assert owner.ready.is_set()
+
+
+def test_queries_skip_focus_and_first_write_claims_once(monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_MACOS_PASSIVE_WINDOW", "123:456")
+    messages = []
+    panel = AsyncSession(messages.append, "deepseek", "")
+    panel.event("request", actor="fast", call=4)
+    for op in ("list_windows", "list_apps"):
+        panel.event("submitted", actor="fast", command={"op": op}, call=4)
+        assert panel.input_owner.ready.is_set()
+    assert [m["owner"] for m in messages if "owner" in m] == ["user"]
+    panel.event("submitted", actor="fast", command={"op": "key"}, call=4)
+    assert not panel.input_owner.ready.is_set()
+    owner = panel.input_owner
+    owner.receive({"claim": owner.claim, "editing": True, "reason": "typing"})
+    owner.receive({"claim": owner.claim, "editing": False, "reason": "idle"})
+    panel.event("submitted", actor="fast", command={"op": "type"}, call=4)
+    assert [m["owner"] for m in messages if "owner" in m] == ["user", "device"]
+    assert owner.ready.is_set()
+    handoff, = panel.activity.handoffs
+    assert handoff["call"] == 4 and handoff["held"] == "typing" and handoff["release"] == "idle"
+    assert handoff["wait_ms"] >= 0
+
+
+def test_windows_text_route_logged_without_path(monkeypatch):
+    from computer_use_agent.cli import desktop_activity
+
+    activity = desktop_activity.Activity("probe", "offline")
+    monkeypatch.setattr(desktop_activity.sys, "platform", "win32")
+    for path in (r"D:\private\name.txt", r"Dprivate\name.txt", "D:\temp\name.txt"):
+        activity.observe(None, "receipt", {
+            "command": {"op": "type", "text": path}, "status": "dispatched", "text_channel": "type_text",
+        })
+    assert [row["drive_path"] for row in activity.inputs] == [True, False, False]
+    assert [row["control_chars"] for row in activity.inputs] == [False, False, True]
+    assert activity.inputs[0]["text_channel"] == "type_text"
+    assert "private" not in json.dumps(activity.inputs)
+
+
+def test_panel_compaction_setting_survives_model_save_and_reset(tmp_path, monkeypatch):
+    from computer_use_agent.cli import config
+
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(config, "config_path", lambda: path)
+    path.write_text('{"async_agent": {"compact_wait_tokens": 196608}}')
+    models = AsyncModels()
+    key = models.save(connection(apiKey="offline"))
+    models.set_default(key)
+
+    async def verify():
+        restored = AsyncModels()
+        async with restored.open(Mock(), value=restored.catalog.ordinary(key)) as panel:
+            assert panel.agent.history.limit == 196608
+            panel.agent.reset()
+            assert panel.agent.history.limit == 196608
+
+    asyncio.run(verify())
+
+
+def test_activity_keeps_raw_model_output_without_prompts_or_screens(tmp_path, monkeypatch):
+    from computer_use_agent.cli import desktop_activity
+
+    monkeypatch.setattr(desktop_activity, "activity_root", lambda: tmp_path)
+    panel = AsyncSession(lambda data: None, "deepseek", "")
+    panel.agent = Mock()
+    raw = 'fact 原文\r\nclick: 2\ntype "第一行\n第二行"  \n'
+    panel.agent.journal.trace.log = {
+        "context_limit": 524288,
+        "calls": [
+            {"actor": "think", "ttft_ms": 120, "text": raw, "history_content": "rewritten",
+             "body": "private", "reasoning_content": "private", "finish": "stop",
+             "image_usage": {"history_files": 4, "history_inline": 0, "extra": "private"}},
+            {"actor": "fast", "text": "click ", "error": "CancelledError"},
+        ],
+        "events": [
+            {"kind": "capture", "at": 20, "image": "private", "tree": "private"},
+            {"kind": "compact_wait", "at": 25, "estimated": 524290},
+        ],
+    }
+    panel.event("receipt", command={"op": "type", "text": "private"}, status="ok")
+
+    async def finish():
+        panel.activity.finish(1, "answered", panel.event)
+        await panel.activity.flush()
+
+    asyncio.run(finish())
+    path = tmp_path / panel.conversation / "1.json"
+    text = path.read_text(encoding="utf-8")
+    assert "private" not in text
+    record = json.loads(text)
+    assert record["calls"][0]["ttft_ms"] == 120
+    assert record["compact_wait_tokens"] == 524288
+    assert record["calls"][0]["raw_output"] == raw
+    assert record["calls"][0]["image_usage"] == {"history_files": 4, "history_inline": 0}
+    assert record["calls"][1]["raw_output"] == "click "
+    assert record["calls"][1]["error"] == "CancelledError"
+    assert record["events"] == [{"kind": "capture", "at": 20}, {"kind": "compact_wait", "at": 25, "estimated": 524290}]
+    assert record["inputs"][0]["op"] == "type"

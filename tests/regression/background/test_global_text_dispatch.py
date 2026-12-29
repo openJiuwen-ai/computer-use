@@ -124,6 +124,9 @@ def test_global_scope_cleanup_preserves_the_exact_returned_step(
 
         error = caught.value
         attempt, = error.impact["attempts"]
+        assert error.impact.attempts[0].dispatch == dispatch
+        with pytest.raises(TypeError):
+            attempt["dispatch"] = "dispatched"
         assert calls == ["begin", "execute", "finish"]
         assert attempt["dispatch"] == dispatch
         assert attempt["cleanup"] == unit_cleanup

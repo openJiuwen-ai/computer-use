@@ -21,7 +21,7 @@ SYSTEM = {
 每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
-key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样{type_verb}。
+key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样{type_verb}。{path_hint}
 {open_command}
 wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
 只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
@@ -44,7 +44,9 @@ PLATFORM = {
 def system_prompt(*, desktop, selection):
     mac_desktop = desktop and sys.platform == "darwin"
     control = SYSTEM["content"].format(
-        open_command=windows.CONTROL if desktop else "", type_verb="粘贴" if mac_desktop else "输入"
+        open_command=windows.CONTROL if desktop else "",
+        type_verb="粘贴" if mac_desktop else "输入",
+        path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。" if sys.platform == "win32" else "",
     )
     lines = [
         PLATFORM.get(sys.platform, ""),

@@ -10,7 +10,33 @@ const toast = element("toast");
 let toastTimer = 0;
 let lastSize = "";
 let submitted = "";
-let passive = false;
+let themeChoice = Number(localStorage.getItem("appearance")) || 0;
+const answer = element("answer");
+const loupe = document.querySelector<SVGElement>(".search")!;
+let frame = 0;
+function scheduleRender() {
+  if (!frame) frame = requestAnimationFrame(() => { frame = 0; render(); });
+}
+function showAnswer() {
+  const task = visibleTask();
+  const visible = task && !ui.folded && !ui.menu && !task.collapsed;
+  const text = visible ? task.reply || task.partial : "";
+  const follow = answer.hidden || answer.scrollTop + answer.clientHeight >= answer.scrollHeight - 3;
+  answer.hidden = !text;
+  if (task?.reply && text) {
+    update(answer, formattedReply(text));
+  } else {
+    markup.delete(answer);
+    if (!text) {
+      if (answer.firstChild) answer.replaceChildren();
+    } else {
+      const node = answer.firstChild;
+      if (node instanceof Text && text.startsWith(node.data)) node.appendData(text.slice(node.length));
+      else answer.textContent = text;
+    }
+  }
+  if (follow) answer.scrollTop = answer.scrollHeight;
+}
 function tell(text: string) {
   window.clearTimeout(toastTimer);
   toast.textContent = text;
@@ -39,10 +65,13 @@ function update(target: HTMLElement, html: string) {
   }
 }
 function tick() {
-  if ((!dev && !passive) || !activeTask || activeTask.dismissed) return;
+  if ((!dev && !livePanel()) || !activeTask || activeTask.dismissed) return;
   const clock = rootPanel.querySelector("[data-clock]");
   const duration = rootPanel.querySelector("[data-duration]");
-  if (clock) clock.textContent = timeLabel(activeTask.elapsed);
+  if (clock) {
+    const time = livePanel() ? clockLabel(activeTask.elapsed) : timeLabel(activeTask.elapsed);
+    if (clock.textContent !== time) clock.textContent = time;
+  }
   if (duration) duration.textContent = activeTask.elapsed.toFixed(1) + "s";
   const axis = rootPanel.querySelector<HTMLElement>("[data-axis]");
   const steps = activeTask.timings;
@@ -71,15 +100,15 @@ function tick() {
 }
 const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
-  const width = ui.folded && !passive && !dev && !macOrWindows ? 246 : panelWidth;
+  const width = livePanel() ? (ui.folded ? 268 : 364) : ui.folded && !dev && !macOrWindows ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
-  if (!passive && !element("editor").hidden) {
-    editor.style.height = "21px";
-    if (editor.value) editor.style.height = Math.min(63, Math.max(21, editor.scrollHeight)) + "px";
+  if (!element("editor").hidden && !modelSetup.page) {
+    editor.style.height = livePanel() ? "34px" : "21px";
+    if (editor.value) editor.style.height = Math.min(livePanel() ? 112 : 63, Math.max(livePanel() ? 34 : 21, editor.scrollHeight)) + "px";
   }
-  let height = Math.round(rootPanel.getBoundingClientRect().height);
+  let height = rootPanel.offsetHeight;
   const pop = document.querySelector<HTMLElement>(".pop");
-  if (!passive && pop) {
+  if (!livePanel() && pop) {
     if (!dev || running()) pop.style.top = height + "px";
     height = Math.max(height, pop.offsetTop + pop.offsetHeight + 9);
   }
@@ -100,7 +129,8 @@ let dropdown: import("./dropdown").Dropdown | undefined;
 let menuOpener = "";
 function renderMenu() {
   const html = popup();
-  if (!bridge.dropdown) return update(element("menu"), html);
+  // Keep the live overlay and its menus within the same capture-excluded window.
+  if (livePanel() || !bridge.dropdown) return update(element("menu"), html);
   // Permissions can open directly from the panel or as a submenu of More.
   const selector = "[data-act=commands], [data-act=model], [data-act=perms], [data-act=result], [data-act=diagnostics]";
   let trigger: HTMLElement | undefined;
@@ -126,18 +156,13 @@ function renderMenu() {
   bridge.dropdown(dropdown);
 }
 function render() {
-  if (passive) {
-    rootPanel.className = "panel release passive";
-    update(element("passive"), passiveStatus());
-    tick();
-    fitWindow();
-    return;
-  }
-  update(element("passive"), "");
+  const glass = livePanel();
+  document.documentElement.dataset.appearance = ["system", "light", "dark"][themeChoice];
+  loupe.toggleAttribute("hidden", !glass);
   const managing = !!modelSetup.page;
   if (managing) ui.folded = false;
-  rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
-  headerBar.hidden = ui.folded;
+  rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}${glass ? " glass" : ""}`;
+  headerBar.hidden = ui.folded || (glass && !managing);
   element("modelSettings").hidden = !managing;
   for (const section of ["environment", "issue", "scope", "content", "foot", "debug"]) element(section).hidden = managing;
   if (managing) {
@@ -153,34 +178,38 @@ function render() {
   }
   update(element("environment"), dev && !ui.folded ? environment() : "");
   update(element("issue"), (dev || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
-  const missingAX = visibleTask()?.missingAX;
-  const scope = settings.asyncAgent && (settings.diagnostics || (!ui.folded && (!running() || missingAX)));
-  const logStatus = settings.incompleteLog ? "日志不完整" : "● 诊断记录中";
-  update(
-    element("scope"),
-    scope
-      ? `<div class="row">${settings.diagnostics ? `<span class="warn">${logStatus}</span>` : ""}
-        ${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : settings.diagnostics ? "全局键鼠" : "全局键鼠 · 截图与无障碍树"}
-        ${dev && !ui.folded ? "" : button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
-      : "",
-  );
+  const task = visibleTask();
+  const missingAX = task?.missingAX;
+  const scope = settings.asyncAgent && !ui.folded && (settings.incompleteLog || missingAX);
+  update(element("scope"), scope ? '<span class="warn">' + (missingAX ? "本轮有观察缺少无障碍树 " : "") +
+    (settings.incompleteLog ? "日志未完整保存" : "") + '</span>' : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
-  update(element("miniClose"), mini && !macOrWindows ? closeButton : "");
-  update(element("miniExpand"), mini ? expandButton : "");
+  update(element("miniClose"), mini && !glass && !macOrWindows ? closeButton : "");
+  update(element("miniExpand"), mini && !glass ? expandButton : "");
+  const row = element("task");
   update(
-    element("task"),
+    row,
     dev ? (ui.folded ? `<div class="row strip">${developerStrip()}</div>` : developerTask()) : releaseTask(),
   );
-  const hideInput = mini && visibleTask()?.outcome === "needs_input";
-  element("editor").hidden = dev ? ui.folded : hideInput;
+  // Keep the wave, its animation timeline and the clock mounted across phases.
+  if (glass && task?.running) {
+    const label = row.querySelector(".activity-label")!;
+    const text = activityLabel(task);
+    if (label.textContent !== text) label.textContent = text;
+    row.querySelector<HTMLButtonElement>('[data-act="resume_desktop"]')!.hidden = !ui.editing || task.stopping;
+    row.querySelector<HTMLButtonElement>('[data-act="interrupt"]')!.disabled = task.stopping;
+  }
+  const hideInput = mini && task?.outcome === "needs_input";
+  element("editor").hidden = dev ? ui.folded : glass ? mini : hideInput;
   element("editor").className = dev ? "compose" : "field";
   editor.placeholder = inputHint();
   element("controls").className = dev ? "row controls" : "";
   renderControls();
-  update(element("foot"), dev && !ui.folded ? developerFooter() : "");
+  update(element("foot"), dev && !ui.folded ? developerFooter() : glass && !mini ? footer() : "");
   update(element("debug"), dev && !ui.folded && ui.debug ? debugView() : "");
   renderMenu();
+  if (glass) showAnswer();
   tick();
   fitWindow();
 }
@@ -189,7 +218,7 @@ function checkPermissions(guide = false) {
   settings.checking = crypto.randomUUID();
   bridge.send({ action: guide ? "open_permission_guide" : "check_permissions", request: settings.checking });
 }
-function selectModel(model?: ModelChoice, diagnostics = false) {
+function selectModel(model?: ModelChoice) {
   if (settings.switching || modelSetup.page) return;
   const restriction = sessionRestriction();
   if (restriction) {
@@ -199,7 +228,7 @@ function selectModel(model?: ModelChoice, diagnostics = false) {
   if (model && model.id === settings.current.id) return;
   const request = crypto.randomUUID();
   settings.switching = request;
-  if (!model) bridge.send({ action: "new_session", request, diagnostics });
+  if (!model) bridge.send({ action: "new_session", request });
   else if (settings.catalog) bridge.send({ action: "switch_model", modelId: model.id, request });
   else bridge.send({ action: "switch_mode", mode: model.mode, request });
 }
@@ -217,6 +246,9 @@ function act(action: string) {
     return render();
   }
   switch (action) {
+    case "appearance":
+    case "about":
+    case "settings":
     case "commands":
     case "diagnostics":
     case "model":
@@ -226,15 +258,20 @@ function act(action: string) {
       ui.menu = previous === action ? "" : action;
       break;
     case "back":
+      if (livePanel() && ["appearance", "about", "perms", "prefs"].includes(previous)) ui.menu = "settings";
+      else if (livePanel() && ["settings", "diagnostics"].includes(previous)) ui.menu = "commands";
+      break;
+    case "collapseReply":
+      if (activeTask) activeTask.collapsed = !activeTask.collapsed;
+      break;
+    case "resume_desktop":
+      bridge.send({ action });
       break;
     case "fold":
       ui.folded = !ui.folded;
       break;
     case "new":
       selectModel();
-      break;
-    case "toggleDiagnostics":
-      selectModel(undefined, !settings.diagnostics);
       break;
     case "open_diagnostics":
     case "export_diagnostics":
@@ -291,6 +328,10 @@ function act(action: string) {
       bridge.send({ action });
       break;
     default:
+      if (action.startsWith("theme-")) {
+        themeChoice = Number(action.slice(6));
+        localStorage.setItem("appearance", String(themeChoice));
+      }
       if (action.startsWith("model-")) selectModel(settings.models[Number(action.slice(6))]);
       if (action.startsWith("tab-")) ui.tab = Number(action.slice(4));
       if (action.startsWith("round-")) {
@@ -354,13 +395,21 @@ function voiceUpdate(event: PanelEvent) {
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
-    case "passive":
-      passive = message.active === true;
-      if (passive && ui.menu) {
-        ui.menu = "";
-        renderMenu();
-      }
+    case "editing":
+      ui.editing = message.active === true;
       break;
+    case "edit":
+      ui.folded = false;
+      ui.menu = "";
+      render();
+      editor.focus();
+      return;
+    case "answer_delta":
+      if (activeTask && message.id === activeTask.id) {
+        activeTask.receive(message);
+        scheduleRender();
+      }
+      return;
     case "diagnostics":
       if (message.incomplete) settings.incompleteLog = true;
       tell(asText(message.text));
@@ -387,15 +436,18 @@ function receive(message: PanelEvent) {
     case "model_result":
       modelResult(message);
       break;
-    case "started":
+    case "started": {
+      const started = livePanel() && activeTask?.running ? activeTask.start : undefined;
       clearTask();
       ui.menu = "";
       activeTask = new PanelTask(asText(message.id), message);
+      if (started !== undefined) activeTask.start = started;
       if (message.kind === "text") {
         if (submitted === editor.value) editor.value = "";
         submitted = "";
       }
       break;
+    }
     case "config":
       configurePanel(message);
       break;
@@ -411,7 +463,8 @@ function receive(message: PanelEvent) {
         activeTask.receive(message);
       } else return;
   }
-  render();
+  if (livePanel() && message.type === "status" && message.busy) scheduleRender();
+  else render();
 }
 function configurePanel(message: PanelEvent) {
   configure(message);
@@ -429,7 +482,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("dblclick", (event) => {
   if (!(event.target instanceof Element) || event.target.closest("button,textarea")) return;
-  if (event.target.closest(".head,.strip,.mini")) act("fold");
+  if (event.target.closest(".head,.strip,.mini,.brand,.activity-label")) act("fold");
 });
 document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
@@ -445,9 +498,9 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   let action = "";
-  if (event.key === "Escape") action = ui.menu && bridge.dropdown ? "back" : "interrupt";
+  if (event.key === "Escape") action = ui.menu ? "back" : "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
-  else if (!macOrWindows && mod && event.key === ",") action = "prefs";
+  else if ((!macOrWindows || livePanel()) && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
     action = voiceState.speaking && mod ? "finish_voice" : "submit";
   if (action) {
@@ -455,7 +508,15 @@ document.addEventListener("keydown", (event) => {
     if (!event.repeat) act(action);
   }
 });
-editor.addEventListener("input", () => {
+// Send only activity, never the draft or IME candidate text.
+function editorActivity(composing: boolean) {
+  if (livePanel() && running()) bridge.send({ action: "editor_activity", composing });
+}
+editor.addEventListener("compositionstart", () => editorActivity(true));
+editor.addEventListener("compositionend", () => editorActivity(false));
+editor.addEventListener("input", (event) => {
+  editorActivity(event instanceof InputEvent && event.isComposing);
+  if (ui.menu) { ui.menu = ""; return render(); }
   renderControls();
   fitWindow();
 });

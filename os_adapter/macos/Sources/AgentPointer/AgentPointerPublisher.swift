@@ -8,7 +8,7 @@ typealias AgentPointerSurface = NativePointerActivity.Window
 
 /// The only wire type. No user content, keypresses, application handles or operation tokens.
 struct AgentPointerFrame: Codable, Sendable {
-    enum Kind: String, Codable { case begin, observe, aim, move, down, held, ended, finish, stop }
+    enum Kind: String, Codable { case task, begin, observe, aim, move, down, held, ended, finish, stop }
     let kind: Kind
     let generation: UInt64
     var window: AgentPointerSurface?
@@ -55,6 +55,8 @@ struct AgentPointerPublisher {
 
     mutating func frame(_ event: NativePointerActivity.Event, now: TimeInterval) -> AgentPointerFrame? {
         switch event {
+        case .task:
+            return .init(kind: .task, generation: 0)
         case .observation(let line):
             autoreleasepool { index.update(line, roles: roles, now: now) }
             return nil
@@ -126,8 +128,8 @@ struct AgentPointerPublisher {
             guard let frame = publisher.frame(event, now: ProcessInfo.processInfo.systemUptime),
                 var data = try? encoder.encode(frame), data.count < PIPE_BUF else { continue }
             if !started {
-                // A read-only SDK connection has no pointer to display.
-                guard frame.kind == .begin else { continue }
+                // Ordinary read-only SDK connections never start a renderer.
+                guard frame.kind == .task || frame.kind == .begin else { continue }
                 do { try process.run() } catch { return }
                 started = true
                 if let identity = NativeProcessIdentity.read(process.processIdentifier) {

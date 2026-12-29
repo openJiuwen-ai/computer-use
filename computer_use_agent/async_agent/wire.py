@@ -10,6 +10,7 @@ import httpx
 from .common import ModelTimeout, digest, pack
 from .history import SUMMARY_LIMIT
 from .pictures import image_usage
+from .replies import AnswerPreview
 
 # A streaming provider can keep the socket alive indefinitely without producing a token.
 OUTPUT_IDLE_SECONDS = 35
@@ -206,6 +207,7 @@ class Trace:
         )
         calls.append(meta)
         pieces = []
+        preview = AnswerPreview() if view.actor in {"think", "fast"} else None
         try:
             loop = asyncio.get_running_loop()
             async with asyncio.timeout(OUTPUT_IDLE_SECONDS) as deadline:
@@ -252,6 +254,8 @@ class Trace:
                                 if not pieces:
                                     journal.model_progress(view.actor, "text")
                                 pieces.append(text)
+                                if preview is not None:
+                                    journal.answer_delta(view.actor, cid, preview.feed(text))
                                 meta.setdefault("first_text", t)
                                 meta["text_chunks"] += 1
                                 meta["last_delta"] = t

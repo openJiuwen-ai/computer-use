@@ -25,10 +25,12 @@ namespace ComputerUse.Windows
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
         static readonly string passiveWindow = Environment.GetEnvironmentVariable("COMPUTER_USE_WINDOWS_PASSIVE_WINDOW");
         readonly Action<bool> handoff;
+        readonly bool excluded;
         int captures;
         bool visible;
+        internal bool Visible { get { return visible; } }
         volatile bool stopped;
-        internal DesktopDecorationWindow(string title, Action<bool> handoff = null)
+        internal DesktopDecorationWindow(string title, Action<bool> handoff = null, bool taskMarker = false)
         {
             this.handoff = handoff;
             CreateHandle(new CreateParams {
@@ -37,6 +39,16 @@ namespace ComputerUse.Windows
                 ExStyle = handoff == null ? 0x080800a0 : 0x08080080 // NOACTIVATE, LAYERED, TOOLWINDOW
             });
             SetProp(Handle, Property, magic);
+            if (taskMarker)
+            {
+                // Older Windows versions can degrade exclusion to a black box.
+                // Keep the existing pause-around-capture fallback in that case.
+                const uint excludeFromCapture = 0x11;
+                uint affinity;
+                excluded = SetWindowDisplayAffinity(Handle, excludeFromCapture)
+                    && GetWindowDisplayAffinity(Handle, out affinity) && affinity == excludeFromCapture;
+                if (!excluded) SetWindowDisplayAffinity(Handle, 0);
+            }
         }
 
         internal static bool IsDecoration(IntPtr handle)
@@ -69,6 +81,11 @@ namespace ComputerUse.Windows
         {
             if ((uint)message.Msg == captureMessage)
             {
+                if (excluded)
+                {
+                    message.Result = new IntPtr(2);
+                    return;
+                }
                 if (handoff != null)
                 {
                     // A visible takeover affordance must remain available throughout a read.
@@ -242,7 +259,7 @@ namespace ComputerUse.Windows
         }
 
         // Hide only confirmed decorations that do not opt into OS exclusion.
-        // The pointer keeps normal affinity for external demo recordings.
+        // Transient click feedback keeps normal affinity for demo recordings.
         internal static IDisposable IsolateCaptures()
         {
             var paused = new List<IntPtr>();
@@ -251,7 +268,8 @@ namespace ComputerUse.Windows
                 if (IsPointer(handle))
                 {
                     UIntPtr result;
-                    if (Native.SendMessageTimeoutRaw(handle, captureMessage, new IntPtr(1), IntPtr.Zero, 3, 250, out result) != IntPtr.Zero)
+                    if (Native.SendMessageTimeoutRaw(handle, captureMessage, new IntPtr(1), IntPtr.Zero, 3, 250, out result) != IntPtr.Zero
+                        && result.ToUInt64() != 2)
                         paused.Add(handle);
                 }
 
@@ -336,6 +354,10 @@ namespace ComputerUse.Windows
         static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")]
         static extern IntPtr GetDC(IntPtr handle);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
+        [DllImport("user32.dll")]
+        static extern bool GetWindowDisplayAffinity(IntPtr handle, out uint affinity);
         [DllImport("user32.dll")]
         static extern int ReleaseDC(IntPtr handle, IntPtr dc);
         [DllImport("gdi32.dll")]
