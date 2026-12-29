@@ -58,6 +58,27 @@ import XCTest
         return sample
     }
 
+    func testDesktopCanConfirmFramesWithoutAWindowOwner() async throws {
+        let key = FrameStreamTarget.Key(process: nil, id: 1, kind: "desktop", width: 48, height: 32, crop: nil)
+        let target = FrameStreamTarget(key: key, filter: SCContentFilter(), frame: mapping.frame)
+        let name = "cua" + UUID().uuidString.prefix(18)
+        let sample = try makeSampleBuffer(info: [
+            .status: SCFrameStatus.complete.rawValue, .displayTime: UInt64(100),
+            .contentRect: rect.dictionaryRepresentation, .contentScale: 0.25, .scaleFactor: 2.0,
+        ])
+        let producer = try FrameStreamProducer(target: target, name: String(name), fps: 30)
+        let source = SCStream(filter: target.filter, configuration: SCStreamConfiguration(), delegate: nil)
+        producer.stream(source, didOutputSampleBuffer: sample, of: .screen)
+        do {
+            let confirmed = try await producer.confirm(after: FrameStreamProducer.nanoseconds(100))
+            XCTAssertTrue(confirmed)
+        } catch {
+            await producer.stop()
+            throw error
+        }
+        await producer.stop()
+    }
+
     func testSynchronizedProducerSharesEncodedFramesAndRetiresInvalidGeometry() async throws {
         let process = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
         let key = FrameStreamTarget.Key(process: process, id: mapping.id, kind: "window", width: 48, height: 32, crop: nil)

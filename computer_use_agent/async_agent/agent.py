@@ -12,11 +12,13 @@ from uuid import uuid4
 from computer_use.realtime_interface import Runtime
 
 from . import POLICY
-from .archive import Archive
-from .common import PROVIDERS, client, error
+from .archive import Archive, failure_details
+from .common import client, error, resolve_provider
 from .history import History
 from .journal import Journal
+from .pictures import ScreenFiles
 from .react import Serial
+from .stability import SIZE
 
 
 async def _run_until_stopped(session, stop):
@@ -46,7 +48,9 @@ class AsyncAgent:
         app: str | None = None,
         title: str = "",
         observation: str = "hybrid",
-        provider: str = "deepseek",
+        provider: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
         api_key: str | None = None,
         log_dir: str | Path | None = None,
         on_event: Callable | None = None,
@@ -59,12 +63,10 @@ class AsyncAgent:
             raise ValueError("Use window scope to select an app and title.")
         if observation != "hybrid":
             raise ValueError("Serial requires both the AX tree and a screenshot (hybrid).")
-        if provider not in PROVIDERS:
-            raise ValueError("Choose deepseek or bailian.")
-        self._provider = PROVIDERS[provider]
+        self._provider = resolve_provider(provider, base_url=base_url, model=model)
         self._scope = scope
         self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
-        if scope == "desktop" and sys.platform == "win32":
+        if scope == "desktop" and sys.platform in {"darwin", "win32"}:
             self._device["allow_image_fallback"] = True
         self._cancelled = threading.Event()
         self._api_key = api_key
@@ -72,15 +74,23 @@ class AsyncAgent:
         self._on_event = on_event
         self._stop = None
         self._session = None
+        self.files = ScreenFiles(self._provider, api_key)
         self.reset()
 
     def reset(self) -> None:
         """Start a new conversation without deleting any previous archives."""
         if self._stop is not None:
             raise RuntimeError("Finish the current turn before resetting.")
-        self.journal = Journal()
-        self.history = History()
+        self.files.reset()
+        self.journal = Journal(self._notify)
+        self.history = History(files=self.files)
         self.log_path = self._log_dir / uuid4().hex if self._log_dir is not None else None
+
+    async def aclose(self) -> None:
+        """After the last turn, drain best-effort cleanup of this conversation's remote screenshots."""
+        if self._stop is not None:
+            raise RuntimeError("Stop and await the current turn before closing.")
+        await self.files.close()
 
     @property
     def accepting(self) -> bool:
@@ -102,7 +112,11 @@ class AsyncAgent:
         if kind == "closing":
             self._session = None
         elif self._on_event:
-            self._on_event(kind, **data)
+            try:
+                self._on_event(kind, **data)
+            except Exception as exc:  # noqa: BLE001 - a disconnected panel cannot invalidate an SDK receipt
+                if self.journal.trace:
+                    self.journal.trace.event("notify_error", topic=kind, error=type(exc).__name__)
 
     async def run(self, goal: str) -> dict:
         """Run one task in this conversation and return its final answer and timings."""
@@ -119,11 +133,7 @@ class AsyncAgent:
             self._session = self._stop = self.journal.trace = None
 
     async def _turn(self, http, goal):
-        folder = None
-        if self.log_path:
-            folder = self.log_path / str(self.journal.turn + 1)
-            folder.mkdir(mode=0o700, parents=True, exist_ok=False)
-        port = Runtime("hybrid", **self._device)
+        port = Runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
         session = self._session = Serial(
             port,
             http,
@@ -137,8 +147,15 @@ class AsyncAgent:
         )
         trace = session.t
         trace.log["policy"] = POLICY
-        if folder:
-            trace.archive = Archive(folder, trace.log)
+        if self.log_path:
+            folder = self.log_path / str(self.journal.turn)
+            try:
+                self.log_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                folder.mkdir(mode=0o700)
+                trace.log.update(platform=sys.platform, conversation=self.log_path.name)
+                trace.archive = Archive(folder, trace.log)
+            except OSError as exc:
+                self._notify("diagnostic_error", error=type(exc).__name__)
         try:
             opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
             try:
@@ -154,8 +171,14 @@ class AsyncAgent:
                 await asyncio.to_thread(port.close)
         except BaseException as exc:
             result = {"status": "error", "reason": error(exc), "issued": session.issued, "elapsed": trace.now()}
+            if trace.archive:
+                trace.log["failure"] = failure_details(exc)
             self.journal.add("runtime", "error", **result)
             raise
         finally:
-            if folder:
-                await trace.archive.close(result)
+            if trace.archive:
+                try:
+                    await trace.archive.close(result)
+                except (OSError, TypeError, ValueError) as exc:
+                    # Diagnostic storage must not replace the original result or trigger a replay.
+                    self._notify("diagnostic_error", error=type(exc).__name__)

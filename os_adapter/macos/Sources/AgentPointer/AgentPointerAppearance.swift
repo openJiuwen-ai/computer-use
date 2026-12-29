@@ -2,7 +2,6 @@
 
 import AppKit
 import QuartzCore
-import ImageIO
 
 /// Rasterized by Core Animation at the current screen scale from generated SVG
 /// drawing commands. The artwork remains independent of motion and input.
@@ -19,7 +18,6 @@ private final class AgentPointerArtworkLayer: CALayer {
     private let entrance = CALayer()
     private let glyph = CALayer()
     private let symbol = CALayer()
-    private let folder: URL?
     private let roles: AgentPointerRoles?
     private var images = [String: CGImage]()
     private(set) var visibleRole: String?
@@ -36,7 +34,6 @@ private final class AgentPointerArtworkLayer: CALayer {
     private var reducedMotion = false
 
     init(folder: URL? = AgentPointerRoles.folder) {
-        self.folder = folder
         roles = .load(from: folder)
         // Motion layers keep their origin at the hotspot. Only the artwork has
         // finite bounds, positioned so its SVG origin shares the same hotspot.
@@ -57,6 +54,10 @@ private final class AgentPointerArtworkLayer: CALayer {
             shape.fillColor = nil
             shape.lineWidth = Style.rippleWidth
             shape.opacity = 0
+            shape.shadowColor = CGColor(srgbRed: 0.89, green: 0.97, blue: 1, alpha: 1)
+            shape.shadowOffset = .zero
+            shape.shadowRadius = 0.6
+            shape.shadowOpacity = 0.86
         }
         ring.path = Self.circle(Style.rippleToRadius)
         repeatRing.path = ring.path
@@ -64,10 +65,8 @@ private final class AgentPointerArtworkLayer: CALayer {
         held.path = Self.circle(Style.feedbackRingRadius + 2)
         accent.lineCap = .round
         accent.lineJoin = .round
-        accent.shadowColor = CGColor(gray: 0, alpha: 0.7)
-        accent.shadowOffset = .zero
-        accent.shadowOpacity = 0.65
-        accent.shadowRadius = 0.8
+        accent.strokeColor = CGColor(srgbRed: 0.24, green: 0.41, blue: 0.5, alpha: 1)
+        accent.lineWidth = 1.22
         glyph.addSublayer(body)
         glyph.addSublayer(flash)
         entrance.addSublayer(ring)
@@ -76,6 +75,7 @@ private final class AgentPointerArtworkLayer: CALayer {
         entrance.addSublayer(accent)
         layer.addSublayer(entrance)
         symbol.isHidden = true
+        symbol.minificationFilter = .trilinear
         layer.addSublayer(symbol)
     }
 
@@ -88,11 +88,9 @@ private final class AgentPointerArtworkLayer: CALayer {
         visibleRole = nil
         symbol.isHidden = true
         entrance.isHidden = false
-        guard let role, let tip = roles?.glyphs[role], tip.count == 2,
-            let file = folder?.appendingPathComponent("glyphs").appendingPathComponent(role + ".png")
-        else { return }
-        if images[role] == nil, let source = CGImageSourceCreateWithURL(file as CFURL, nil) {
-            images[role] = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        guard let role, let tip = roles?.glyphs[role], tip.count == 2 else { return }
+        if images[role] == nil {
+            images[role] = AgentPointerGlyphs.image(role: role, tip: CGPoint(x: tip[0], y: tip[1]))
         }
         guard let image = images[role] else { return }
         symbol.contents = image
@@ -108,6 +106,23 @@ private final class AgentPointerArtworkLayer: CALayer {
             spin.repeatCount = .infinity
             symbol.add(spin, forKey: "spin")
         }
+    }
+
+    /// Directed AX actions leave the user's physical pointer alone. A ripple
+    /// can mark the target without introducing another arrow or I-beam.
+    func showPointer(_ enabled: Bool, role: String?) {
+        show(enabled && role != "hover" ? role : nil)
+        glyph.isHidden = !enabled
+    }
+
+    func orientArrow(_ transform: CGAffineTransform) {
+        guard body.affineTransform() != transform else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body.position = CGPoint(x: -Style.hotspot.x, y: Style.hotspot.y - Style.size.height).applying(transform)
+        body.setAffineTransform(transform)
+        flash.setAffineTransform(transform)
+        CATransaction.commit()
     }
 
     func setReducedMotion(_ value: Bool) {

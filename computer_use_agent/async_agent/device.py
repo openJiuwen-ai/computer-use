@@ -2,10 +2,20 @@
 
 import asyncio
 import base64
-import re
+import sys
 from dataclasses import dataclass
+from itertools import count
 
 from computer_use.realtime_interface import Observation
+
+from .commands import decode
+from .targets import scroll_step
+from .wait import settle
+from .windows import Windows
+
+
+def desktop_handles(port):
+    return getattr(port, "scope", "desktop") == "desktop"
 
 
 @dataclass(frozen=True)
@@ -14,10 +24,17 @@ class Frame:
     view: Observation
     image: str
     observed_ms: float
+    windows: Windows | None = None
+
+    def state(self, previous=None):
+        state = self.view.state(after=previous.view) if previous else self.view.state()
+        return self.windows.project(self.view, state) if self.windows else state
 
 
 class Device:
-    def __init__(self, port, journal, cancelled):
+    def __init__(self, port, journal, cancelled, *, window_ids=None):
+        self.cfg = port
+        self.windows = Windows(window_ids or count(1)) if desktop_handles(port) else None
         self.port, self.journal, self.cancelled = port, journal, cancelled
         self.current = None
         self.issued = 0
@@ -34,15 +51,25 @@ class Device:
             raise
         now = trace.now()
         state = view.state()
-        missing = not state.get("tree", "").strip() and state.get("accessibility") != "unavailable"
-        if not view.image or not view.image.jpeg or missing:
-            self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
-            raise RuntimeError("Incomplete Hybrid capture")
+        unavailable = state.get("accessibility") == "unavailable"
         for issue in view.issues:
             self.journal.add("observer", "observation_error", reason=issue)
+        # A real App.read report can describe a temporary gap. Do not
+        # silently turn a failed macOS read with no report into image mode.
+        image_only = unavailable and sys.platform == "win32"
+        missing_tree = not state.get("tree", "").strip() and not image_only
+        if not view.image or not view.image.jpeg or missing_tree:
+            self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
+            raise RuntimeError("Incomplete Hybrid capture")
+        if unavailable:
+            self.journal.add(
+                "observer", "observation_error", code="missing_ax", reason="当前观察缺少无障碍树，仅有截图。"
+            )
+        if self.windows:
+            state = self.windows.project(view, state)
         event = self.journal.add("observer", "observation", **state)
         encoded = base64.b64encode(view.image.jpeg).decode("ascii")
-        self.current = Frame(event.seq, view, encoded, now)
+        self.current = Frame(event.seq, view, encoded, now, self.windows)
         pixels = view.image.frame
         trace.event(
             "capture",
@@ -50,10 +77,11 @@ class Device:
             observed_ms=now,
             read_ms=round(now - start, 3),
             sdk_frame=view.id,
+            hybrid=not unavailable,
             confirmed_at=pixels.confirmed_at if pixels else None,
         )
 
-    def _record(self, actor, call, frame, receipt):
+    def _record(self, actor, call, frame, raw, command, receipt):
         t = self.journal.trace
         if receipt.dispatch_ns is not None and receipt.effect != "none":
             self.issued += 1
@@ -62,34 +90,52 @@ class Device:
                 "dispatch",
                 frame=frame.seq,
                 call=call,
-                request=receipt.request,
+                request=raw,
+                command=command,
                 dispatch=self.last_dispatch,
                 end=(receipt.finished_ns - t.zero) / 1e6,
                 prepare_ms=(receipt.dispatch_ns - receipt.started_ns) / 1e6,
+                sdk_request=receipt.request,
             )
-        data = dict(receipt.feedback, call=call, frame=frame.seq, request=receipt.request, status=receipt.status)
+        data = dict(receipt.feedback, call=call, frame=frame.seq, request=raw, command=command, status=receipt.status)
+        if receipt.impact:
+            actual = [attempt.actual for attempt in receipt.impact.attempts if attempt.actual]
+            effects = (e for step in actual for e in step.effects)
+            data["input_transports"] = sorted(
+                {e.transport for e in effects if e.stage == "input" and e.state == "invoked"}
+            )
+            if command["op"] in {"type", "paste"}:
+                data["clipboard_restoration"] = [step.clipboard_restoration for step in actual]
         if not receipt.ok:
             data.update(code=receipt.code, reason=receipt.detail, effect=receipt.effect or "unknown")
             if receipt.dispatch_ns is not None and receipt.effect == "none":
-                t.event("rejected", frame=frame.seq, call=call, request=receipt.request, code=receipt.code)
+                t.event("rejected", frame=frame.seq, call=call, request=raw, command=command, code=receipt.code)
+        if self.windows and data.get("result") and command["op"] == "list_windows":
+            data["result"] = self.windows.directory(data["result"], call)
+            data["usage"] = "窗口切换写 open 后接对应的完整 W 引用。"
+        elif command["op"] == "list_windows" and command.get("query") and receipt.ok:
+            data["usage"] = "本次只查询了匹配 query 的窗口。要列出全部可见窗口，单独一行写 list_windows。"
+        if self.windows and data.get("activation"):
+            binding = dict(data["activation"])
+            t.event("window_binding", call=call, command=command, activation=binding.copy())
+            binding.pop("windowRef", None)
+            if "handle" in command:
+                binding["windowRef"] = command["handle"]
+            if binding.get("candidates"):
+                binding["candidates"] = self.windows.directory(binding["candidates"], call)
+            data["activation"] = binding
+        if "image_xy" in data:
+            if data.get("semantic") and receipt.ok:
+                data["image_xy_source"] = "AX 中心估计。本次直接激活控件，无鼠标落点。"
+            else:
+                ref = command.get("ref")
+                source = (
+                    "决策帧的请求点"
+                    if isinstance(ref, dict) and "pixel" in ref
+                    else "决策帧的 AX 中心估计，控件未必可见"
+                )
+                data["image_xy_source"] = source + "，不代表实际命中。用最新截图核对目标与效果。"
         self.journal.add(actor, "receipt", **data)
-
-    async def _wait(self, actor, call, frame, line, ms):
-        trace = self.journal.trace
-        anchor = frame.observed_ms if self.last_dispatch is None else self.last_dispatch
-        remaining = max(0, anchor + ms - trace.now())
-        await asyncio.sleep(remaining / 1000)
-        self.journal.add(
-            actor,
-            "receipt",
-            call=call,
-            frame=frame.seq,
-            request=line,
-            status="waited",
-            requested_ms=ms,
-            anchor_ms=anchor,
-            remaining_ms=round(remaining, 3),
-        )
 
     async def execute(self, actor, call, frame, lines):
         failed = False
@@ -108,21 +154,82 @@ class Device:
                     reason="Earlier command in this batch failed",
                 )
                 continue
-            match = re.fullmatch(r"wait\s+(?:ms=)?([0-9]+)", line)
-            if match:
-                await self._wait(actor, call, frame, line, int(match[1]))
+            command = None
+            try:
+                command, sdk_line = decode(line, self.port)
+                if command["op"] == "wait":
+                    await self._wait(actor, call, frame, line, command)
+                    continue
+                if "handle" in command:
+                    if self.windows is None:
+                        raise ValueError("No window directory in the current scope")
+                    sdk_line = self.windows.resolve(command["handle"], frame.view, call)
+                if isinstance(command.get("ref"), str):
+                    ref = await asyncio.to_thread(frame.view.resolve_label, command["ref"])
+                    sdk_line = f"{command['op']} {ref}"
+                    if "button" in command:
+                        sdk_line += f" {command['button']}"
+                    if "direction" in command:
+                        sdk_line += f" {command['direction']}"
+                    if "pages" in command:
+                        sdk_line += f" pages={command['pages']}"
+                    command["resolved"] = ref
+                if command["op"] == "scroll" and "pages" not in command and desktop_handles(self.port):
+                    command = scroll_step(frame.view, command)
+                    sdk_line += f" pages={command['pages']}"
+            except Exception as exc:  # noqa: BLE001 - no input sent during parsing or binding
+                self.journal.add(
+                    actor,
+                    "receipt",
+                    frame=frame.seq,
+                    call=call,
+                    request=line,
+                    command=command,
+                    status="error",
+                    effect="none",
+                    code=getattr(exc, "code", "syntax"),
+                    reason=str(exc),
+                )
+                failed = True
                 continue
-            self.journal.add(actor, "submitted", call=call, request=line, frame=frame.seq)
+            self.journal.add(actor, "submitted", call=call, request=line, command=command, frame=frame.seq)
             task = asyncio.create_task(
-                asyncio.to_thread(self.port.execute, line, frame=frame.view, cancel=self.cancelled)
+                asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=self.cancelled)
             )
             try:
                 receipt = await asyncio.shield(task)
             except asyncio.CancelledError:
                 # A submitted call may still have an effect. Retain its real receipt.
                 self.cancelled.set()
-                self._record(actor, call, frame, await task)
+                self._record(actor, call, frame, line, command, await task)
                 raise
-            self._record(actor, call, frame, receipt)
+            self._record(actor, call, frame, line, command, receipt)
             failed = not receipt.ok
         await self.refresh()
+
+    async def _wait(self, actor, call, frame, line, command):
+        if "ms" in command:
+            anchor = frame.observed_ms if self.last_dispatch is None else self.last_dispatch
+            began = self.journal.trace.now()
+            remaining = max(0, anchor + command["ms"] - began)
+            await asyncio.sleep(remaining / 1000)
+            details = {
+                "requested_ms": command["ms"],
+                "anchor_ms": anchor,
+                "remaining_ms": round(remaining, 3),
+                "started_ms": began,
+                "slept_ms": round(self.journal.trace.now() - began, 3),
+            }
+        else:
+            details = await settle(self, call, frame)
+        self.journal.add(
+            actor,
+            "receipt",
+            call=call,
+            frame=frame.seq,
+            request=line,
+            command=command,
+            status="waited",
+            usage="每批操作后自动返回新观察。只为查看结果，结束本批即可，不要例行追加等待。等待界面稳定用 wait，固定时间用 wait 毫秒数。",
+            **details,
+        )

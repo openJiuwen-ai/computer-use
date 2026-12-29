@@ -37,6 +37,7 @@ def _frame(size):
 def test_windows_thumbnail_matches_full_rgb_and_jpeg_exactly(monkeypatch, size, side):
     frame = _frame(size)
     expected = Image.frombytes("RGB", size, frame.pixels, "raw", "BGRX")
+    thumb = expected.resize((96, 54), Image.Resampling.BOX).tobytes()
     expected.thumbnail((side, side), Image.Resampling.LANCZOS, reducing_gap=1.5 if max(size) >= 4800 else 2.0)
     buffer = BytesIO()
     expected.save(buffer, "JPEG", quality=85, subsampling=0)
@@ -58,10 +59,11 @@ def test_windows_thumbnail_matches_full_rgb_and_jpeg_exactly(monkeypatch, size, 
     monkeypatch.setattr(Image.Image, "save", checked_save)
     camera = Mock()
     camera.watch.return_value.latest.return_value = frame
-    screen = desktop.Screen(camera, side)
+    screen = desktop.Screen(camera, side, thumbnail_size=(96, 54))
     try:
         shot = screen.read(10)
         assert shot.jpeg == buffer.getvalue()
+        assert shot.thumbnail_rgb == thumb
         assert shot.source == size and (shot.width, shot.height) == expected.size
         assert shot.frame == replace(frame, pixels=b"")
         assert threading.get_ident() in threads and len(threads) > 1

@@ -739,7 +739,7 @@ test("Windows switches workers and preserves realtime frame order during foregro
   port.send({ action: "listen", capture: "normal", realtime: false });
   const ordinary = "computer_use_agent.cli.windows_voice";
   assert.deepEqual(workers.map(proc => proc.args.at(-1)), [ordinary, "computer_use_agent.voice.native", ordinary]);
-  for (const worker of workers) assert.deepEqual(worker.args.slice(0, 5), ["-I", "-u", "-X", "utf8", "-m"]);
+  for (const worker of workers) assert.deepEqual(worker.args.slice(0, 6), ["-I", "-B", "-u", "-X", "utf8", "-m"]);
   port.close();
   for (const worker of workers) worker.emit("exit");
 });
@@ -776,4 +776,80 @@ test("both panels deliver dictation to the agent and show the submitted task on 
       }
     }
   }
+});
+
+test("recording requires an explicit new desktop conversation, never a renderer-supplied path", () => {
+  const host = [];
+  const bridge = new Bridge({host: msg => host.push(msg), native() {}, view() {}, releaseFocus() {}}, false);
+  bridge.host({type: "status", asyncAgent: true, configured: true});
+  bridge.command({action: "new_session", request: "on", diagnostics: true, logDir: "/ignored"});
+  assert.equal(host.at(-1).diagnostics, true);
+  assert.equal(host.at(-1).logDir, undefined);
+  bridge.host({type:"session", request:"on", success:true, generation:"a", diagnostics:true});
+  bridge.command({action:"export_diagnostics", file:"/ignored"});
+  assert.deepEqual(host.at(-1), {action:"export_diagnostics", generation:"a"});
+  bridge.command({action:"new_session", request:"off"});
+  assert.ok(!host.at(-1).diagnostics);
+  const mic = setup();
+  mic.bridge.host({type:"status", asyncAgent:true, configured:true});
+  mic.bridge.command({action:"new_session", request:"busy", diagnostics:true});
+  assert.ok(!mic.host.some(m => m.diagnostics));
+});
+
+test("custom model connection settings travel only to the desktop host", () => {
+  const host = [], view = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native() {}, releaseFocus() {},
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: false });
+  const custom = { action: "configure_model", modelId: "custom", apiKey: "custom-key", request: "apply",
+    baseUrl: "https://example.org/v1", model: "lab/vlm" };
+  bridge.command({ ...custom, unrelated: true });
+  assert.deepEqual(host, [{ ...custom, generation: undefined }]);
+  assert.doesNotMatch(JSON.stringify(view), /custom-key|example\.org/);
+});
+
+test("the desktop agent keeps the API key out of commands, UI events and native capture", async () => {
+  const host = [], view = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: false });
+  bridge.command({ action: "configure_model", modelId: "bailian", apiKey: "bad key", request: "invalid" });
+  assert.equal(host.pop().request, "invalid");
+  bridge.host({ type: "mode", request: "invalid", success: false });
+  const setup = { action: "configure_model", modelId: "bailian", apiKey: "only-host", request: "init" };
+  bridge.command(setup);
+  assert.deepEqual(host, [{ ...setup, generation: undefined }]);
+  bridge.host({ type: "mode", asyncAgent: true, request: "init", success: true, generation: "new", mode: "normal" });
+  bridge.command({ action: "mic" });
+  const capture = native.at(-1).capture;
+  const speech = (text, final) => bridge.native({ type: "transcript", capture, utterance: "1", text, final });
+  await speech("输入旧文字。", false);
+  await speech("输入旧文字。", false);
+  await bridge.native({ type: "pause", capture, quietMs: 380 });
+  assert.equal(host.filter(f => f.type === "speech").length, 0);
+  await speech("输入新文字。", true);
+  await speech("输入新文字。", true);
+  assert.deepEqual(host.filter(f => f.type === "speech").map(f => f.text), ["输入新文字。"]);
+  assert.equal(host.at(-1).start, true);
+  assert.equal(host.at(-1).generation, "new");
+  bridge.command({ action: "submit", text: "继续" });
+  assert.equal(host.at(-1).type, "text");
+  assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
+});
+
+test("desktop HUD becomes passive before submission and restores input after the final response", () => {
+  const events = [];
+  const bridge = new Bridge({
+    host: m => events.push(m.type), view() {}, native() {}, releaseFocus() {},
+    passive: flag => events.push(flag),
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: true });
+  bridge.command({ action: "submit", text: "inspect" });
+  assert.deepEqual(events, [true, "text"]);
+  bridge.host({ type: "status", busy: false, id: "999" });
+  assert.deepEqual(events, [true, "text"]);
+  bridge.host({ type: "status", busy: false, id: "1" });
+  assert.deepEqual(events, [true, "text", false]);
 });

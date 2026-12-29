@@ -156,7 +156,41 @@ def scoped_tree(text, meta):
     return f"Window scope. Reported input: {state}." + marker + body
 
 
-FOCUS = re.compile(r"(?m)^[ \t]*(\d+) text (?:area|field) \(reports focus\)")
+_GRID = r"(?:Row \d+(?: \(column unknown\))?: )?(?:Column \d+: |\(column unknown\) )?"
+_CELL = r"(?:^[ \t]*| \| )" + _GRID
+_LABEL = re.compile(_CELL + r"(?:[^\W\d_][\w -]*: )?(\d+) (?=\S)", re.MULTILINE)
+_WINDOW = re.compile(_CELL + r"(?:Region: )?(\d+) (?:window|dialog)\b", re.MULTILINE)
+FOCUS = re.compile(_CELL + r"(\d+) text (?:area|field) \(reports focus\)", re.MULTILINE)
+
+
+def labels(item):
+    values = (item.get(key) for key in ("name", "description", "control_value.value"))
+    return tuple(dict.fromkeys(str(value) for value in values if value is not None and value != ""))
+
+
+def resolve_label(capture, text):
+    """Only unique, exact matches. A quoted number is a label, not an AX ID."""
+    if not isinstance(text, str) or not text:
+        raise ValueError("Expected a nonempty label")
+    matches = []
+    for ref in dict.fromkeys(map(int, _LABEL.findall(capture.text))):
+        item = fields(capture, ref)
+        if text in labels(item):
+            matches.append(ref)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one AX element labelled {text!r}, found {len(matches)}")
+    return matches[0]
+
+
+def window_bounds(capture, native):
+    for ref in _WINDOW.findall(capture.text):
+        item = fields(capture, int(ref))
+        if native is not None and item.get("window") != native:
+            continue
+        if item.get("role") in ("window", "dialog"):
+            rect = _bounds(item)
+            return tuple(map(round, rect)) if rect else None
+    return None
 
 
 def details(obs, ref):
@@ -174,11 +208,63 @@ def details(obs, ref):
     values = {}
     pattern = r'^\t"(role|control_value.value|states.focused|text\.(?:unit|selections))"( status)?: (.+)$'
     for key, status, raw in re.findall(pattern, text, re.MULTILINE):
+        if key + status in values:
+            raise ValueError("ambiguous captured field")
         values[key + status] = json.loads(raw)
     return (source["session"], source["node"]), values
 
 
-def position(text, span):
+def _focused_value(tree, ref, old):
+    """Require that the entire captured value was displayed in the focused row."""
+    value = old.get("control_value.value")
+    if (
+        old.get("states.focused") is not True
+        or old.get("role") not in ("text_area", "text_field")
+        or old.get("control_value.value status")
+    ):
+        return None
+    if not isinstance(value, str) or value.rstrip().endswith(("…", "...", "[truncated]")):
+        return None
+    match = FOCUS.search(tree)
+    if not match or match[1] != str(ref) or FOCUS.search(tree, match.end()):
+        return None
+    if len(re.findall(_CELL + rf"(?:Region: )?{ref} ", tree, re.MULTILINE)) != 1:
+        return None
+    row = tree[match.end():].partition("\n")[0]
+    prefix, _, raw = row.partition("Value: ")
+    if not raw or not (prefix == " " or prefix.endswith(", ")):
+        return None
+    if raw.startswith('"'):
+        try:
+            visible, end = json.JSONDecoder().raw_decode(raw)
+        except ValueError:
+            return None
+        if visible != value:
+            return None
+    else:
+        if not raw.startswith(value):
+            return None
+        end = len(value)
+    suffix = rf"(?:, Enabled: (?:\?|true|false))?(?: \| {_GRID}\d+ \S.*)?"
+    if re.fullmatch(suffix, raw[end:]):
+        return value
+    return None
+
+
+def literal_target(capture, literal):
+    refs = FOCUS.findall(capture.text) if capture is not None else []
+    if len(refs) != 1:
+        raise ValueError("Expected one focused text control in this observation")
+    ref = int(refs[0])
+    _, old = details(capture, ref)
+    value = _focused_value(capture.text, ref, old)
+    index = value.find(literal) if value and literal else -1
+    if index < 0 or index != value.rfind(literal):
+        raise ValueError("Expected one exact occurrence in the focused control's complete visible value")
+    return ref, value
+
+
+def position(text, span, *, literal=False):
     encoded = text.encode("utf-16-le")
     a, b = span["start"], span["end"]
     if any(isinstance(n, bool) or not isinstance(n, int) for n in (a, b)):
@@ -190,7 +276,13 @@ def position(text, span):
         before = encoded[: 2 * i].decode("utf-16-le")
         return [before.count("\n") + 1, len(before.rpartition("\n")[2]) + 1]
 
-    return {"插入点[行,列]": point(a)} if a == b else {"选区[行,列]，终点不含": [point(a), point(b)]}
+    if a == b:
+        return {"插入点[行,列]": point(a)}
+    hint = {"选区[行,列]，终点不含": [point(a), point(b)]}
+    if literal:
+        start, end = 2 * a, 2 * b
+        hint["已选原文"] = encoded[start:end].decode("utf-16-le")
+    return hint
 
 
 def _position(capture, app, ref):
@@ -210,7 +302,13 @@ def _position(capture, app, ref):
     spans = new.get("text.selections", [])
     if new.get("text.unit") != "utf16_code_unit" or new.get("text.selections status") or len(spans) != 1:
         return None
-    return {"编号": ref, **position(value, spans[0])}
+    literal = (
+        old.get("text.selections", spans) == spans
+        and not new.get("control_value.value status")
+        and not new.get("text.unit status")
+        and _focused_value(capture.text, ref, old) == value
+    )
+    return {"编号": ref, **position(value, spans[0], literal=literal)}
 
 
 def selection(capture, app):
@@ -223,16 +321,23 @@ def selection(capture, app):
         return None
 
 
-def image_point(attributes, image):
+def _bounds(attributes):
     box = attributes.get("geometry.bounds") or {}
     if box.get("space") not in ("macos:screen", "windows:screen") or box.get("valid") is False:
         return None
     rect = [box.get(k) for k in ("x", "y", "width", "height")]
     if not all(isinstance(n, (float, int)) and math.isfinite(n) for n in rect):
         return None
-    x, y, w, h = rect
-    if w <= 0 or h <= 0:
+    if rect[2] <= 0 or rect[3] <= 0:
         return None
+    return rect
+
+
+def image_point(attributes, image):
+    rect = _bounds(attributes)
+    if rect is None:
+        return None
+    x, y, w, h = rect
     frame = image.frame
     center = (x + w / 2, y + h / 2)
     axes = zip(center, frame.origin, frame.scale, (image.width, image.height), image.source, strict=True)

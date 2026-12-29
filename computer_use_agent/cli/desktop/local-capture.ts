@@ -22,6 +22,7 @@ export class LocalCapture {
   constructor(
     readonly id: string,
     private dev = false,
+    private finalOnly = false,
   ) {}
 
   private mark(kind: string, text = "", reason = "", version = 0) {
@@ -89,6 +90,10 @@ export class LocalCapture {
     if (!final && !pause) {
       this.activity();
       this.mark("partial", text);
+    }
+    if (this.finalOnly && !final) {
+      if (!pause) this.draft = text;
+      return;
     }
     const change = pause ? this.phrase.pause(this.quietMs) : this.phrase.advance(text, final, this.quietMs);
     if (!pause || change.event) this.draft = change.draft;

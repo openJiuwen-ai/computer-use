@@ -6,6 +6,15 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class SharedFrameStreamTests: XCTestCase {
+    func testDistinctDesktopFiltersUseDistinctProducers() {
+        let plain = FrameStreamTarget.Key(process: nil, id: 1, kind: "desktop", width: 48, height: 32, crop: nil)
+        var first = plain
+        first.passiveWindow = "123:4"
+        var second = first
+        second.passiveWindow = "456:4"
+        XCTAssertEqual(Set([plain, first, second, first]).count, 3)
+    }
+
     func testStopUnknownSubscriptionIsIdempotentWithoutRecordingPermission() async throws {
         let peer = CaptureServiceSession { _ in }
         let request = ["action": "stop", "subscription": "abandoned"]

@@ -17,11 +17,28 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, environment, developerStrip, developerTask, timingShares, permissionItems, " +
+      "deferText, editor, voiceState, heading, environment, passiveStatus, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
   );
 }
+
+test("diagnostics show recording scope and privacy before opt-in and export only in the active session", () => {
+  const { configure, ui, popup } = panel(false);
+  ui.menu = "commands";
+  assert.doesNotMatch(popup(), /诊断日志/);
+  configure({type:"status", asyncAgent:true, configured:true});
+  assert.match(popup(), /诊断日志/);
+  ui.menu = "diagnostics";
+  assert.match(popup(), /截图、无障碍树/);
+  assert.match(popup(), /开启并新建会话/);
+  assert.doesNotMatch(popup(), /导出本会话/);
+  configure({type:"session", asyncAgent:true, configured:true, diagnostics:true});
+  assert.match(popup(), /关闭并新建会话/);
+  assert.match(popup(), /导出本会话 ZIP/);
+  configure({type:"mode", asyncAgent:true, configured:true});
+  assert.doesNotMatch(popup(), /导出本会话/);
+});
 
 test("live timing shares follow the active call and freeze when it ends", () => {
   const { timingShares } = panel();
@@ -588,5 +605,40 @@ test("release shows the submitted task and current step while keeping drafts and
     task.receive({ type: "done", outcome: "needs_input", text: "选哪个文件？" });
     assert.match(releaseTask(), /选哪个文件？/);
     assert.equal(editor.value, "留着手写草稿");
+  }
+});
+
+test("the desktop agent shows replies and allows a typed supplement alongside Stop", () => {
+  const ui = panel(false, true);
+  ui.configure({
+    type: "status", asyncAgent: true, configured: true, modelId: "deepseek",
+    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal", ready: true}],
+  });
+  const task = new ui.PanelTask("1", { kind: "text", text: "开始" });
+  ui.setTask(task);
+  ui.editor.value = "继续";
+  assert.equal(ui.deferText(), false);
+  assert.match(ui.inputControls(), /data-act="stop"/);
+  assert.match(ui.inputControls(), /data-act="submit"/);
+  task.receive({ type: "status", busy: true, step: true, text: "正在执行 click" });
+  assert.match(ui.releaseTask(), /正在执行 click/);
+  task.receive({ type: "status", busy: false, outcome: "answered", text: "<a>回答" });
+  assert.match(ui.releaseTask(), /&lt;a&gt;回答/);
+  assert.doesNotMatch(ui.releaseTask(), /<a>/);
+  assert.match(ui.releaseTask(), /data-act="copy"/);
+});
+
+test("a click-through task advertises real stop routes without fake controls", () => {
+  for (const windows of [false, true]) {
+    const { passiveStatus, configure, PanelTask, setTask } = panel(false, false, windows);
+    configure({ type: "status", asyncAgent: true, configured: true, diagnostics: true });
+    const task = new PanelTask("1", { kind: "text", text: "ask" });
+    setTask(task);
+    task.receive({ type: "status", busy: true, step: true, text: "等待模型响应… <private>" });
+    const html = passiveStatus();
+    assert.match(html, /等待模型响应… &lt;private&gt;/);
+    assert.match(html, windows ? /托盘/ : /菜单栏.*停止.*Esc/);
+    assert.match(html, /诊断记录中/);
+    assert.doesNotMatch(html, /<button|<textarea|data-act=/);
   }
 });

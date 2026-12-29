@@ -19,7 +19,7 @@ from computer_use.interaction.read.acquisition.facts.model import (
 from computer_use.interaction.read.acquisition.facts.passes import collect_native_facts
 from computer_use.native.contracts import Binding
 from computer_use.native.lifecycle import OperationLease
-from computer_use.native.queries import write_result_observation
+from computer_use.native.queries import foreground_tree, write_result_observation
 
 ROOT = Binding("session", "app", "window", "surface", "root")
 
@@ -190,7 +190,7 @@ def test_desktop_window_root_checks_subscription_in_one_input_epoch(port, root_l
     with tree_cache.desktop_observation(epoch) as live:
         tree_cache.record_batch(None, first)
         assert live.sampled_at is not None and not live.verified
-    with tree_cache.desktop_observation(epoch) as sample:
+    with foreground_tree(), tree_cache.desktop_observation(epoch) as sample:
         assert collect(port, visible).reply is first.reply
         assert sample.verified
         assert sample.sampled_at is None

@@ -45,3 +45,56 @@ def test_rebuild_does_not_reuse_a_different_electron_version(tmp_path):
     desktop_build._reuse_electron(stage, cache)
 
     assert not (target / "dist").exists()
+
+
+def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_path):
+    import pytest
+
+    monkeypatch.setenv("JIUWEN_CUA_DESKTOP_ROOT", str(tmp_path))
+    monkeypatch.setattr(desktop_build, "_prepare", lambda: pytest.fail("npm"))
+    monkeypatch.setattr(desktop_build, "panel_executable", lambda: pytest.fail("swiftc"))
+    for platform, executable in [
+        ("win32", "electron/electron.exe"),
+        ("darwin", "Electron.app/Contents/MacOS/Electron"),
+    ]:
+        monkeypatch.setattr(desktop_build.sys, "platform", platform)
+        with pytest.raises(desktop_build.DesktopBuildError):
+            desktop_build.desktop_command()
+        for name in (
+            "ui/package.json",
+            "ui/dist/main.js",
+            "ui/index.html",
+            "ui/panel.css",
+            "Panel.app/Contents/MacOS/JiuwenCUA",
+            executable,
+        ):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        command = desktop_build.desktop_command()
+        assert command[:2] == [str(tmp_path / executable), str(tmp_path / "ui")]
+        assert "--native" in command
+        if platform == "darwin":
+            assert str(tmp_path / "Panel.app") in command
+
+
+def test_swiftpm_build_and_product_path_share_the_packaging_architecture(tmp_path, monkeypatch):
+    from computer_use_native_tools import native, pointer
+
+    calls = []
+
+    def swift(tool, args, *unused):
+        assert tool == "swift"
+        calls.append(args)
+        return str(tmp_path)
+
+    monkeypatch.setattr(native.sys, "platform", "darwin")
+    monkeypatch.setattr(native.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(native, "run", swift)
+    monkeypatch.setattr(native, "_bundle_macos_driver", lambda root, binary: binary)
+    monkeypatch.setattr(pointer, "generate_pointer_assets", lambda **kw: None)
+    assert native.build_mac_os(root=tmp_path) == tmp_path / "computer-use-driver"
+    assert calls == [
+        ["build", "-c", "release", "--arch", "x86_64"],
+        ["build", "-c", "release", "--arch", "x86_64", "--show-bin-path"],
+    ]

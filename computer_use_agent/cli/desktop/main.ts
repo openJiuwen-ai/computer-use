@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,6 +10,7 @@ import { nativePort, windowsVoicePort } from "./native";
 const dev = process.argv.includes("--dev");
 const mac = process.platform === "darwin";
 const windows = process.platform === "win32";
+const overlay = (mac || windows) && process.argv.includes("--async-panel");
 const wayland = process.platform === "linux" && !!process.env.WAYLAND_DISPLAY;
 app.setName("openJiuwen CUA");
 app.commandLine.appendSwitch("disable-background-networking");
@@ -51,6 +52,48 @@ function launch() {
     },
   });
   if (!mac) win.removeMenu();
+  if (overlay) {
+    const window = windows
+      ? Number(win.getNativeWindowHandle().readBigUInt64LE())
+      : Number(win.getMediaSourceId().split(":")[1]);
+    process.stdout.write(JSON.stringify({ window }) + "\n");
+  }
+  let tray: Tray | undefined;
+  let editing = false;
+  function passive(active: boolean) {
+    if (!overlay || win.isDestroyed()) return;
+    if (active === !!tray && !editing) return;
+    editing = false;
+    win.setIgnoreMouseEvents(active);
+    view({ type: "passive", active });
+    if (windows) win.setContentProtection(active);
+    if (!active) {
+      tray?.destroy();
+      tray = undefined;
+      return;
+    }
+    if (tray) return;
+    // A click-through HUD still needs an entry for supplements and Stop.
+    const icon = nativeImage.createFromBitmap(Buffer.alloc(12 * 12 * 4, 255), { width: 12, height: 12 });
+    if (mac) icon.setTemplateImage(true);
+    tray = new Tray(icon);
+    if (mac) tray.setTitle("停止");
+    tray.setToolTip("openJiuwen CUA · 停止任务、补充指令或退出");
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: "停止任务", click: () => bridge.command({ action: "interrupt" }) },
+      { label: "补充指令…", click: () => {
+        if (!tray) return;
+        editing = true;
+        win.setIgnoreMouseEvents(false);
+        view({ type: "passive", active: false });
+        win.show();
+        win.focus();
+      } },
+      { type: "separator" },
+      { label: "停止并退出", click: () => win.close() },
+    ]));
+  }
+  win.on("blur", () => { if (editing) passive(true); });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
@@ -71,9 +114,11 @@ function launch() {
   const bridge: Bridge = new Bridge(
     {
       view,
+      passive,
       host: (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
       native: (frame) => native?.send(frame),
       releaseFocus() {
+        if (editing) passive(true);
         if (win.isFocused()) {
           if (wayland) win.blur();
           else {
@@ -100,7 +145,14 @@ function launch() {
     } catch {
       return;
     }
-    if (message && typeof message.type === "string") bridge.host(message);
+    // Only the Python host selects a local diagnostic file. Renderer commands never carry paths.
+    if (message?.type === "diagnostics" && typeof message.file === "string") {
+      shell.showItemInFolder(message.file);
+    } else if (message?.type === "diagnostics" && typeof message.folder === "string") {
+      void shell.openPath(message.folder).then((error) => {
+        if (error) view({ type: "diagnostics", text: "无法打开日志目录。" });
+      });
+    } else if (message && typeof message.type === "string") bridge.host(message);
   });
   input.on("close", () => app.quit());
   process.stdout.on("error", () => app.quit());
@@ -134,8 +186,10 @@ function launch() {
   let closing = false;
   win.once("close", () => {
     closing = true;
+    if (tray) bridge.command({ action: "interrupt" });
   });
   win.on("closed", () => {
+    tray?.destroy();
     native?.close();
     input.close();
     app.quit();

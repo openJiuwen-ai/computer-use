@@ -1,6 +1,34 @@
 # 异步桌面 Agent
 
-`computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B。
+`computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B 或自定义视觉模型。
+
+## Serial P 的维护入口
+
+本目录承接实时桌面助手的 Serial P 正式实现，以 2026 年 12 月 28 日 23 时运行的版本为迁移基准。悬浮窗、命令行和 Python 入口共用 [AsyncAgent](agent.py) 和同一个 [Serial 循环](react.py)。后续直接在本目录维护，运行和打包均无需研究仓或实验调度器。
+
+macOS 全局桌面沿用该版本的模型提示、切档协议和 SDK 观察格式。SDK 已提供树或变化报告时，直接交给模型，保留当轮编号。Windows 和限定窗口模式按平台能力提供可用命令。
+
+## 桌面助手
+
+安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。从「模型与 API Key」选择预设或「自定义 · OpenAI 兼容」。自定义服务填写 Base URL 和模型 ID，按需输入密钥。切换服务会开启新会话。语音听写使用本地识别终稿。
+
+下次启动会恢复最近一次成功选择的模型。浮窗在现有 `~/.computer-use/agent/config.yaml` 中维护独立的 `async_agent` 配置。只有旧版 `config.json` 时会沿用它。手填的 API Key 以明文保存在本机，macOS 保存时仅允许文件所有者读写。不要分享配置文件。环境变量提供的预设密钥只在未保存该预设时使用，切换模型不会将它们写入文件。自定义服务的地址、模型和密钥整组替换，免认证服务可以留空。需要移除时，退出应用后删除对应的 `async_agent.models` 条目。
+
+执行中浮窗只显示状态和计时，点击会到达下方应用。macOS 可在半秒内连续按两次实体 Esc 停止任务，按键仍可能到达前台应用。打开 macOS 菜单栏「停止」或 Windows 托盘菜单，可以选「停止任务」「停止并退出」或「补充指令…」。macOS 按本次浮窗的进程号和窗口号从单次桌面截图、实时流与可见窗口目录中排除该窗口，浮窗下方的内容仍会发给模型。Windows 使用系统的窗口捕获保护。首次准备听写模型需要联网下载约 240 MB，文字入口可独立使用。
+
+请求发出后先显示「等待模型响应」，收到推理或正文后才更新状态。连续 35 秒没有推理或正文会提示超时。流式保活和空数据不延长等待，持续有输出的推理不限制总时长。未完成的回复不会派发动作，也不会自动重放。已派发的操作仍可能生效，请核对后再继续。
+
+从源码启动需要 Python 3.11–3.13、Node.js 22.12+ 和平台构建环境。使用 `uv sync --python 3.12 --no-dev --extra desktop`，随后执行 `uv run --no-sync computer-use-build` 和 `uv run --no-sync openjiuwen-cua --async-agent`。发行包的用户无需准备这些工具。详见[桌面出包](../../PACKAGING.md#桌面助手安装包)。
+
+### 可选诊断日志
+
+默认关闭。先配置模型，在任务结束并关麦后，打开悬浮窗的「更多操作 → 诊断日志 → 开启并新建会话」。浮窗显示「诊断记录中」后再发任务。开启时使用新会话，之前的对话不会补录。当前会话的追问继续记录。
+
+在「诊断日志」中点「导出本会话 ZIP」，会在文件管理器中定位压缩包。它只包含当前会话已经写完的轮次，包含正常结束、用户停止和已捕获异常的记录。重复导出会更新同一个 ZIP。开启普通新会话、切换模型或退出后停止记录。之前的文件可通过「打开日志目录」查看和删除。
+
+日志保存在用户主目录的 `.computer-use/diagnostics/async-agent/<会话 ID>/<轮次>/session.json.gz`。每轮包含公开对话、截图和无障碍树、模型请求与公开回复、Token 用量和缓存统计（按服务返回）、首 Token 时延、动作回执、时间线和结果。异常附带出错位置。进程被强制结束或磁盘写入失败时，未完成的轮次可能无法导出。
+
+**日志可能包含屏幕和输入中的敏感信息。** 诊断功能仅在本机保存文件，不会自动上传日志。它不记录 HTTP 认证头、隐藏推理原文或原始麦克风音频。请在分享前检查内容，使用后按需删除日志和导出的 ZIP。
 
 ## 安装与运行
 
@@ -13,7 +41,9 @@ uv run --no-sync computer-use-build
 uv run --no-sync computer-use-permissions
 ```
 
-用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。模型须支持图片输入，无需单独的文件上传接口。
+用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。所有模型均接收截图。DeepSeek 预设第一次使用某张图时直接内联，同时异步上传。后续请求优先复用 `file_id`。上传失败保留内联，文件申请一小时有效期，重置和关闭时尝试删除本次上传。设置 `CUA_DEEPSEEK_IMAGES=inline` 可关闭文件上传。百炼预设和自定义服务始终内联。
+
+**自定义服务**需支持 OpenAI 兼容的 Chat Completions、内联图片（`image_url` 数据 URL）和 SSE 流式文本输出。地址可填写 API 根路径（如 `https://example.org/v1`）或完整的 `/chat/completions` 端点。请只使用可信服务，远程连接建议使用 HTTPS。自定义模式保留助手的快慢决策流程，推理强度由服务自身配置，不发送预设的专用推理参数。命令行仅从 `CUA_CUSTOM_API_KEY` 读取自定义密钥。使用无需认证的本地服务时请留空。
 
 ```sh
 # macOS 可从 SDK 窗口目录选择一个应用和精确标题
@@ -24,6 +54,9 @@ uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agen
 
 # 百炼单次任务
 uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agent --desktop --provider bailian --task '描述当前前台窗口的可见内容。'
+
+# 自定义服务，请替换为实际服务地址和模型 ID
+uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agent --desktop --base-url http://localhost:8000/v1 --model my-vision-model
 ```
 
 默认进入交互式会话。运行中输入文本或 `/ask 问题`，后续决策会读到新消息。任务结束后发送新消息可沿用上下文。`/stop` 停止当前任务，`/new` 在空闲时清空历史，`/quit` 停止并退出。已交给操作系统的输入可能继续完成。
@@ -42,26 +75,32 @@ from computer_use_agent.async_agent import AsyncAgent
 
 async def main():
     agent = AsyncAgent(scope="desktop")
-    result = await agent.run("说明当前前台窗口中可见的内容。")
-    return result["answer"]
+    try:
+        result = await agent.run("说明当前前台窗口中可见的内容。")
+        return result["answer"]
+    finally:
+        await agent.aclose()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+在 Python 中，自定义服务可用 `AsyncAgent(scope="desktop", base_url="http://localhost:8000/v1", model="my-vision-model")`。如需认证，显式传入 `api_key`。
+
 复用同一实例可继续对话。可选 `scope="window", app=应用名, title=精确标题`、`provider="bailian"`、`api_key=密钥` 和 `log_dir=目录`。用 `asyncio.create_task(agent.run(goal))` 启动，`agent.accepting` 为真时可调用 `agent.send(text)` 或 `agent.send(text, question=True)`。`agent.stop()` 后等待该任务结束。空闲时 `agent.reset()` 新建会话。`reported` 表示模型交付了答复，任务结果仍要查看实际界面或产物。
 
 ## 执行流程
 
-1. [观察和输入](device.py)使用同一个同步 `Runtime`，用工作线程避免阻塞事件循环。决策接收内联截图和前台无障碍树。Windows 使用精简的 UIA 树，部分离屏分支、重复容器文本和详细排版可能省略。只有树暂时不可用且截图有效时才交付带错误信息的纯图观察，不沿用旧编号。批内输入沿用同一决策帧，默认间隔 20 毫秒。失败时记录实际请求、错误和未发送的后续操作，不能确定效果的输入不自动重放。`issued` 统计进入 SDK 且未明确报告无效果的输入请求，实际结果以观察为准。
-2. [前台循环](react.py)从 High 起步，可以直接回答或操作。`fact` 记录已确认的信息，之后每行一条操作。收到完整、正常结束的回复后才派发。后续默认为 Fast，`think` 只交回 High，本次不会派发混写的操作。High 可用 `fact HIGH` 继续深入判断。`done` 返回用户答复。
+1. [观察和输入](device.py)使用同一个同步 `Runtime`，用工作线程避免阻塞事件循环。决策接收当前截图和前台无障碍树。Windows 使用精简的 UIA 树，部分离屏分支、重复容器文本和详细排版可能省略。macOS 全局桌面直接使用 SDK 返回的树。附属菜单读取失败时保留主窗口控件。整树缺失时保留 SDK 缺失报告和当前截图，显式标记缺失，不沿用旧编号。macOS 连报告都缺失时返回观察错误。批内输入沿用同一决策帧，默认间隔 20 毫秒。失败时记录实际请求、错误和未发送的后续操作，不能确定效果的输入不自动重放。`issued` 统计进入 SDK 且未明确报告无效果的输入请求，实际结果以观察为准。
+2. [前台循环](react.py)从 High 起步，可以直接回答或操作。`fact` 记录已确认的信息，之后每行一条操作。收到完整、正常结束的回复后才派发。操作后默认回到 Fast。Fast 单独写 `think 具体问题` 时，保留问题和交回回执，本轮不派发动作。High 需要在操作后继续判断时，首行写 `fact HIGH 笔记`，执行本批后由 High 读取新观察。`done` 返回用户答复。
 3. [后台复核](progress.py)从连续第二轮 Fast 开始，最多一个任务在途，两次启动至少间隔三秒。复核只能提出建议，前台在下一个决策边界读取已完成的结果。收到 `HELP` 或连续两批出错时升至 High。用户新消息使前台重新深入判断。
-4. [连续历史](history.py)只追加公开回复、真实反馈和新观察，切档不改写旧消息。按服务端用量校正估算，默认预算一百万 token。约 90% 时异步摘要已完成的旧前缀。约 95% 时等待摘要，失败保留原历史。后台调用没有设备操作权。
+4. [连续历史](history.py)只追加公开回复、真实反馈和新观察，切档不改写旧消息。按服务端用量校正估算，默认预算 262,144 token。约 90% 时异步摘要已完成的旧前缀。约 95% 时等待摘要，失败保留原历史。后台调用没有设备操作权。
+5. 窗口目录和前台统一使用带应用与标题的 `Wn` 引用。控件激活和坐标点击分别处理，反馈区分派发与已确认效果。桌面模式支持整栏替换，macOS 桌面还支持按原文选择。普通批次完成后重新观察，单独的 `wait` 只用截图检测稳定性，显式毫秒等待仍按指定时长执行。可无歧义纠正的输出按规范写入公开历史，原始输出保留在可选归档中。
 
-## 与旧入口的差异
+## 其他入口
 
-此目录只保留单会话 Serial 路线。旧版 Dynamic、单独 Fast 档位与协议参数、纯 AX 运行、独立只读问答、文件上传及旧格式回放工具均已移除。命令行名称和 `AsyncAgent.run` 入口延续使用。其他目录下的 `computer-use-agent`、`openjiuwen-cua` 和语音面板不受影响。
+完整 `live` 安装仍支持 `openjiuwen-cua --legacy` 和 `--realtime`。已有传统模型或受限操作配置的用户继续使用原路径。独立桌面模式使用全局键鼠，启动时显式选择 `--async-agent`。
 
 ## 离线验证
 

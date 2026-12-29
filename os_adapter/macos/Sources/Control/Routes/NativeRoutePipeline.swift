@@ -29,6 +29,7 @@ import ApplicationServices
         case .receiverContext(let receiverContract):
             return try BuildNativeReceiverRoutePass.run(context, receiverContract: receiverContract)
         case .pointerFocus(let target): return try BuildNativePointerFocusRoutePass.run(context, target: target)
+        case .literalSelection: return try NativeLiteralSelection.route(context)
         case .documentText(let expected): return try NativeDocumentTextEdit.route(context, expected: expected)
         case .selectedText(let editContract):
             return try BuildNativeSelectedTextRoutePass.run(context, editContract: editContract)

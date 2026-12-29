@@ -32,7 +32,8 @@ const escapeText = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const valueOfMetric = (n?: number) => (n === undefined ? "—" : String(n));
 const running = () => !!activeTask?.running;
-const deferText = () => (running() && (!dev || isRealtime())) || (isRealtime() && voiceState.remaining > 0);
+const deferText = () =>
+  (!settings.asyncAgent && running() && (!dev || isRealtime())) || (isRealtime() && voiceState.remaining > 0);
 const timeLabel = (elapsed: number) =>
   `${String(Math.floor(elapsed / 60)).padStart(2, "0")}:${((Math.floor(elapsed * 10) % 600) / 10).toFixed(1).padStart(4, "0")}`;
 function symbolPath(k: SymbolName, size = 16, style = "") {
@@ -120,7 +121,7 @@ function inputControls() {
       (running() ? stopButton() : "") +
       (voiceState.speaking ? submitButton(true) : running() && isRealtime() ? "" : submitButton())
     );
-  return micButton() + (running() ? stopButton() : submitButton());
+  return micButton() + (running() ? stopButton() + (settings.asyncAgent ? submitButton() : "") : submitButton());
 }
 function foldedMiniStatus(task: PanelTask) {
   if (!ui.folded || task.running) return "";
@@ -137,6 +138,7 @@ function foldedMiniStatusView(task: PanelTask) {
 
 function inputHint() {
   if (!dev) {
+    if (settings.asyncAgent && running()) return "补充指令…";
     if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
     const task = visibleTask();
     if (
@@ -282,6 +284,17 @@ function developerStrip() {
       <div class="desc ellipsis">${escapeText(description)}</div></div>
       ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`);
 }
+function passiveStatus() {
+  const task = visibleTask();
+  const step = task?.running && task.progress ? task.progress : "正在准备…";
+  const hint = bridge.windows ? "托盘菜单可停止或退出" : "菜单栏「停止」 · 连按两次 Esc 停止";
+  return `<div class="row">${spinner}<span class="grow ellipsis">${escapeText(step)}</span>
+    <span class="mono muted" data-clock></span></div>
+    <div class="muted">${hint}</div>
+    ${settings.diagnostics ? '<div class="warn">● 诊断记录中</div>' : ""}
+    ${task?.missingAX ? '<div class="warn">本轮有观察仅含截图</div>' : ""}`;
+}
+
 function releaseTask() {
   const task = visibleTask();
   if (task?.running) {
@@ -289,6 +302,12 @@ function releaseTask() {
     const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
     const step = task.progress || task.phase;
     return `<div class="task">${said}<div class="row progress"><span class="status accent-ink">${spinner}<span class="step ellipsis" title="${escapeText(step)}">${escapeText(step)}</span></span></div></div>`;
+  }
+  if (task?.reply && settings.asyncAgent && !ui.folded) {
+    const style = task.warning ? "warn" : "accent-ink";
+    return `<div class="task"><div class="row progress"><span class="${style}">${task.phase}</span>${gap}
+      ${icon("copy", "copy", "复制回复")}${icon("clear", "close", "收起回复")}</div>
+      <div class="reply" role="status">${escapeText(task.reply)}</div></div>`;
   }
   if (task?.outcome === "needs_input") {
     if (ui.folded) return foldedMiniStatusView(task);
@@ -329,7 +348,20 @@ function popup() {
       return `<div class="pop commands" role="group" aria-label="更多操作">
         ${dev ? "" : issueView()}
         ${item("new", "new", "新会话", restriction || mod + "N", !!restriction)}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
-        ${extra}${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
+        ${extra}${settings.asyncAgent ? item("diagnostics", "term", "诊断日志", settings.diagnostics ? "开启" : "关闭") : ""}
+        ${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
+    }
+    case "diagnostics": {
+      title = "诊断日志";
+      const restriction = sessionRestriction();
+      const on = settings.diagnostics;
+      body = note("仅保存在本机，包含对话、截图、无障碍树、模型请求、操作回执和耗时。可能包含敏感信息，请在分享前检查。");
+      body += note("仅对当前诊断会话生效。新建普通会话、切换模型或退出后关闭，已存日志保留。");
+      if (restriction) body += note(restriction);
+      body += "<hr>" + item("toggleDiagnostics", "new", on ? "关闭并新建会话" : "开启并新建会话", "", !!restriction || !settings.configured);
+      if (on) body += item("export_diagnostics", "down", "导出本会话 ZIP", "", !!restriction);
+      body += item("open_diagnostics", "right", "打开日志目录", "", !!restriction);
+      break;
     }
     case "model": {
       title = "选择模型";
@@ -343,6 +375,7 @@ function popup() {
           return option("model-" + j, label, "", settings.current.id === m.id);
         })
         .join("");
+      if (settings.asyncAgent) body += item("setup", "model", "模型与 API Key…", "", !!sessionRestriction());
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     }
@@ -371,7 +404,7 @@ function popup() {
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       if (voiceEnabled()) {
         body += note(
-          (isRealtime()
+          (isRealtime() || settings.asyncAgent
             ? "停顿约 1.2 秒自动发送。"
             : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
             "任务进行中可继续补充，结束后再听 5 秒。",

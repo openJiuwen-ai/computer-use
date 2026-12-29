@@ -88,7 +88,7 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
   function start(streamAudio: boolean) {
     realtime = streamAudio;
     const worker = realtime ? "computer_use_agent.voice.native" : "computer_use_agent.cli.windows_voice";
-    const proc = spawn(python, ["-I", "-u", "-X", "utf8", "-m", worker], {
+    const proc = spawn(python, ["-I", "-B", "-u", "-X", "utf8", "-m", worker], {
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });

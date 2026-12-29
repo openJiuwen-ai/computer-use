@@ -173,7 +173,10 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         | pointer
         | keyboard,
         "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag", "watch"} | pointer | keyboard,
-        "Element": {"state_in", "target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
+        "Element": {
+            "state_in", "target", "read", "read_text", "click", "activate", "scroll", "select_text",
+            "focus", "open_menu", "perform_action",
+        }
         | keyboard,
         "Observation": {"read_details"},
         "Frame": {"screen_point", "render"},

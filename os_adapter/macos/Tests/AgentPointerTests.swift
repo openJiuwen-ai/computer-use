@@ -7,6 +7,63 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class AgentPointerTests: XCTestCase {
+    func testArrowAndRoleArtFitPaddedCanvasWithoutMovingHotspot() throws {
+        let span = AgentPointerAssets.path().boundingBoxOfPath.width * AgentPointerAssets.displayScale
+        XCTAssertTrue((16...20).contains(span))
+        let surface = CGRect(x: -100, y: 45, width: 100, height: 18)
+        let canvas = AgentPointerGeometry.canvas(surface)
+        let roles = try XCTUnwrap(AgentPointerRoles.load(from: folder))
+        let nose = AgentPointerAssets.hotspot
+        let ratio = 56 / AgentPointerAssets.size.width
+        for tip in Array(roles.glyphs.values) + [[nose.x * ratio, nose.y * ratio]] {
+            let side = AgentPointerAssets.size.width * AgentPointerAssets.displayScale
+            for x in [surface.minX, surface.maxX] {
+                for y in [surface.minY, surface.maxY] {
+                    let art = CGRect(x: x - tip[0] * side / 56, y: y - tip[1] * side / 56, width: side, height: side)
+                    XCTAssertTrue(canvas.contains(art))
+                }
+            }
+        }
+    }
+
+    @MainActor func testSemanticFeedbackHasNoDuplicateArrowOrRole() throws {
+        let view = AgentPointerAppearance(folder: folder)
+        view.showPointer(true, role: "text")
+        XCTAssertEqual(view.visibleRole, "text")
+        view.showPointer(false, role: "text")
+        XCTAssertNil(view.visibleRole)
+        let glyph = try XCTUnwrap(view.layer.sublayers?.first?.sublayers?.first { !($0 is CAShapeLayer) })
+        XCTAssertTrue(glyph.isHidden)
+        view.showPointer(true, role: "hover")
+        XCTAssertFalse(glyph.isHidden)
+        XCTAssertNil(view.visibleRole)
+    }
+
+    @MainActor func testScreenEdgesAndDisplaySeamsKeepArrowTipFixed() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let near = CGPoint(x: 1279, y: 1)
+        let edge = AgentPointerGeometry.orientation(at: near, screens: [screen])
+        XCTAssertEqual(edge, CGAffineTransform(scaleX: -1, y: -1))
+        let joint = AgentPointerGeometry.orientation(at: CGPoint(x: 1279, y: 60),
+            screens: [screen, screen.offsetBy(dx: 1280, dy: 0)])
+        XCTAssertEqual(joint, .identity)
+        let host = CALayer()
+        let view = AgentPointerAppearance(folder: folder)
+        host.addSublayer(view.layer)
+        let layers = try XCTUnwrap(view.layer.sublayers?.first?.sublayers)
+        let body = try XCTUnwrap(layers.first { !($0 is CAShapeLayer) }?.sublayers?.first)
+        let tip = AgentPointerAssets.hotspot
+        let point = CGPoint(x: tip.x, y: body.bounds.height - tip.y)
+        for scale: CGFloat in [1, 2] {
+            for flip in [edge, joint] {
+                view.orientArrow(flip)
+                view.moveTo(near, animated: false, scale: scale)
+                XCTAssertEqual(body.convert(point, to: host).x, near.x, accuracy: 0.001)
+                XCTAssertEqual(body.convert(point, to: host).y, near.y, accuracy: 0.001)
+            }
+        }
+    }
+
     private var folder: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/agent-pointer")
@@ -285,7 +342,26 @@ final class AgentPointerTests: XCTestCase {
         }
     }
 
-    func testPaperAndTranslucentHaloAtBothDisplayScales() throws {
+    @MainActor func testEveryRoleHasDistinctArtworkAndClearMargins() throws {
+        let view = AgentPointerAppearance(folder: folder)
+        let mapping = try XCTUnwrap(AgentPointerRoles.load(from: folder))
+        var artwork = Set<Data>()
+        for role in mapping.glyphs.keys {
+            view.show(role)
+            let contents = try XCTUnwrap(view.layer.sublayers?.last?.contents)
+            let bitmap = contents as! CGImage
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 112, height: 112, bitsPerComponent: 8,
+                bytesPerRow: 448, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(bitmap, in: CGRect(x: 0, y: 0, width: 112, height: 112))
+            let rgba = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            let pixels = Data(bytes: rgba, count: 112 * 448)
+            XCTAssertTrue(artwork.insert(pixels).inserted, role)
+            XCTAssertLessThanOrEqual(rgba[56 * 448 + 16 * 4 + 3], 3, role)
+            XCTAssertGreaterThan(stride(from: 3, to: pixels.count, by: 4).filter { pixels[$0] > 180 }.count, 100, role)
+        }
+    }
+
+    func testArrowHasClearMarginsAtBothDisplayScales() throws {
         for scale in [1, 2] {
             let size = Int(ceil(AgentPointerAssets.size.width)) * scale
             let context = try XCTUnwrap(CGContext(
@@ -296,8 +372,7 @@ final class AgentPointerTests: XCTestCase {
             let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
             func alpha(_ x: Int, _ y: Int) -> UInt8 { pixels[(y * size + x) * scale * 4 + 3] }
             XCTAssertEqual(alpha(0, 0), 0)
-            XCTAssertGreaterThan(alpha(11, 25), 0)
-            XCTAssertLessThan(alpha(11, 25), 128)
+            XCTAssertLessThanOrEqual(alpha(11, 25), 3)
             XCTAssertEqual(alpha(25, 25), 255)
         }
     }

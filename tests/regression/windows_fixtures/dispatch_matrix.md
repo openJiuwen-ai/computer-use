@@ -62,7 +62,9 @@ The signatures below enumerate the public operations in `computer_use_engine/__i
 | Element.state_in(observation) | retained element | lookup in supplied capture | bind read | captured_element_state |
 | Element.read_text(cursor,length) | retained element | text ranges and pagination | bind read | windows_query_root |
 | Element.click(options,observe) | retained element | equivalent object, directed point, optional observation | bind prepare send observe cleanup | ../unit_tests/app_click_observation |
+| Element.activate(observe,pointer_first) | retained element | same click route without native activation support, preserve addressed or global scope | bind prepare send observe cleanup | ../unit_tests/foreground_input |
 | Element.scroll(direction,pages) | retained viewport | ScrollPattern, addressed wheel | bind prepare send cleanup | windows_bound_dispatch |
+| Element.select_text(text,expected_value,observe) | retained editor | requires nativeTextSelectionV1, unsupported on Windows with no keyboard fallback | bind prepare | ../unit_tests/text_selection |
 | Element.type_text(text,replace) | retained editor | selection insertion, whole value, directed editor keyboard | bind prepare send cleanup | windows_replacement_candidates |
 | Element.paste(text) | retained editor | addressed paste and chord | bind prepare send cleanup | windows_bound_dispatch |
 | Element.press_key(key) | retained control | addressed key sequence | bind prepare send cleanup | windows_bound_dispatch |

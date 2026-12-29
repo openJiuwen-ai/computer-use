@@ -1,6 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 const editor = document.querySelector("textarea")!;
+const provider = document.querySelector<HTMLSelectElement>("#provider")!;
+const apiKey = document.querySelector<HTMLInputElement>("#apiKey")!;
+const baseUrl = document.querySelector<HTMLInputElement>("#baseUrl")!;
+const customModel = document.querySelector<HTMLInputElement>("#customModel")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
 const element = (id: string) => document.getElementById(id)!;
@@ -8,6 +12,7 @@ const toast = element("toast");
 let toastTimer = 0;
 let lastSize = "";
 let submitted = "";
+let passive = false;
 function tell(text: string) {
   window.clearTimeout(toastTimer);
   toast.textContent = text;
@@ -36,7 +41,7 @@ function update(target: HTMLElement, html: string) {
   }
 }
 function tick() {
-  if (!dev || !activeTask || activeTask.dismissed) return;
+  if ((!dev && !passive) || !activeTask || activeTask.dismissed) return;
   const clock = rootPanel.querySelector("[data-clock]");
   const duration = rootPanel.querySelector("[data-duration]");
   if (clock) clock.textContent = timeLabel(activeTask.elapsed);
@@ -67,15 +72,15 @@ function tick() {
   }
 }
 function fitWindow() {
-  const width = dev ? 424 : ui.folded ? 246 : bridge.windows ? 380 : 300;
+  const width = dev ? 424 : ui.folded && !passive ? 246 : bridge.windows ? 380 : 300;
   rootPanel.style.width = width + "px";
-  if (!element("editor").hidden) {
+  if (!passive && !element("editor").hidden) {
     editor.style.height = "21px";
     if (editor.value) editor.style.height = Math.min(63, Math.max(21, editor.scrollHeight)) + "px";
   }
   let height = Math.round(rootPanel.getBoundingClientRect().height);
   const pop = document.querySelector<HTMLElement>(".pop");
-  if (pop) {
+  if (!passive && pop) {
     if (!dev || running()) pop.style.top = height + "px";
     height = Math.max(height, pop.offsetTop + pop.offsetHeight + 9);
   }
@@ -84,11 +89,42 @@ function fitWindow() {
   lastSize = size;
 }
 function render() {
+  if (passive) {
+    rootPanel.className = "panel release passive";
+    update(element("passive"), passiveStatus());
+    tick();
+    fitWindow();
+    return;
+  }
+  update(element("passive"), "");
+  const setup = !!ui.setup;
+  if (setup) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
   update(headerBar, heading);
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), dev && !ui.folded ? issueView() : "");
+  update(element("issue"), (dev || setup || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
+  element("credentials").hidden = !setup;
+  element("content").hidden = setup;
+  if (setup) {
+    update(provider, settings.models.map((m) => `<option value="${escapeText(m.id)}">${escapeText(modelName(m))}</option>`).join(""));
+    provider.value = ui.setup;
+    element("customFields").hidden = ui.setup !== "custom";
+    apiKey.placeholder = ui.setup === "custom" ? "服务无需认证时可留空" : "";
+    element("cancelKey").hidden = !settings.configured;
+    (element("applyKey") as HTMLButtonElement).disabled = !!settings.switching;
+  } else apiKey.value = "";
+  const missingAX = visibleTask()?.missingAX;
+  const scope = settings.asyncAgent && !setup && (settings.diagnostics || (!ui.folded && (!running() || missingAX)));
+  const logStatus = settings.incompleteLog ? "日志不完整" : "● 诊断记录中";
+  update(
+    element("scope"),
+    scope
+      ? `<div class="row">${settings.diagnostics ? `<span class="warn">${logStatus}</span>` : ""}
+        ${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : settings.diagnostics ? "全局键鼠" : "全局键鼠 · 截图与无障碍树"}
+        ${button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
+      : "",
+  );
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
   update(element("miniClose"), mini ? closeButton : "");
@@ -114,17 +150,21 @@ function checkPermissions(guide = false) {
   settings.checking = crypto.randomUUID();
   bridge.send({ action: guide ? "open_permission_guide" : "check_permissions", request: settings.checking });
 }
-function selectModel(model?: ModelChoice) {
-  if (settings.switching) return;
+function selectModel(model?: ModelChoice, diagnostics = false) {
+  if (settings.switching || ui.setup) return;
   const restriction = sessionRestriction();
   if (restriction) {
     if (dev) tell(restriction);
     return;
   }
+  if (model && settings.asyncAgent && !model.ready) {
+    ui.setup = model.id;
+    return;
+  }
   if (model && model.id === settings.current.id) return;
   const request = crypto.randomUUID();
   settings.switching = request;
-  if (!model) bridge.send({ action: "new_session", request });
+  if (!model) bridge.send({ action: "new_session", request, diagnostics });
   else if (settings.catalog) bridge.send({ action: "switch_model", modelId: model.id, request });
   else bridge.send({ action: "switch_mode", mode: model.mode, request });
 }
@@ -137,7 +177,29 @@ function act(action: string) {
   const previous = ui.menu;
   ui.menu = "";
   switch (action) {
+    case "setup":
+      if (!sessionRestriction() && !settings.switching) ui.setup = settings.current.id;
+      break;
+    case "cancelKey":
+      if (settings.configured && !settings.switching) ui.setup = "";
+      break;
+    case "applyKey": {
+      if (!ui.setup || settings.switching || sessionRestriction()) break;
+      const key = apiKey.value.trim();
+      const custom = ui.setup === "custom";
+      const base = baseUrl.value.trim(), model = customModel.value.trim();
+      if (custom && (!base || !model)) return tell("请填写服务地址和模型 ID");
+      if (!custom && !key) return tell("请输入 API Key");
+      settings.switching = crypto.randomUUID();
+      bridge.send({
+        action: "configure_model", request: settings.switching, modelId: ui.setup, apiKey: key,
+        ...(custom ? { baseUrl: base, model } : {}),
+      });
+      apiKey.value = "";
+      break;
+    }
     case "commands":
+    case "diagnostics":
     case "model":
     case "perms":
     case "prefs":
@@ -153,6 +215,13 @@ function act(action: string) {
       break;
     case "new":
       selectModel();
+      break;
+    case "toggleDiagnostics":
+      selectModel(undefined, !settings.diagnostics);
+      break;
+    case "open_diagnostics":
+    case "export_diagnostics":
+      bridge.send({ action });
       break;
     case "refresh":
     case "guide":
@@ -188,7 +257,7 @@ function act(action: string) {
       break;
     }
     case "submit":
-      if (!editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
+      if (ui.setup || !editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
       submitted = editor.value;
       bridge.send({ action, text: submitted.trim() });
       break;
@@ -224,8 +293,11 @@ function acknowledge(message: PanelEvent) {
   if (message.type === "mode") {
     drafts.set(settings.current.id, editor.value);
     configure(message);
+    if (message.saveWarning) settings.notice = asText(message.saveWarning);
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
+    settings.diagnostics = settings.asyncAgent && message.diagnostics === true;
+    settings.incompleteLog = false;
     settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
     if (dev) tell("已开启新会话");
   }
@@ -257,6 +329,13 @@ function voiceUpdate(event: PanelEvent) {
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
+    case "passive":
+      passive = message.active === true;
+      break;
+    case "diagnostics":
+      if (message.incomplete) settings.incompleteLog = true;
+      tell(asText(message.text));
+      break;
     case "fold":
       return act("fold");
     case "voice_model":
@@ -311,7 +390,9 @@ document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   const mod = event.metaKey || event.ctrlKey;
   let action = "";
-  if (event.key === "Escape") action = "interrupt";
+  if (ui.setup && event.key === "Enter" && event.target === apiKey) action = "applyKey";
+  else if (ui.setup && event.key === "Escape") action = "cancelKey";
+  else if (event.key === "Escape") action = "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
   else if (mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
@@ -320,6 +401,11 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     if (!event.repeat) act(action);
   }
+});
+provider.addEventListener("change", () => {
+  ui.setup = provider.value;
+  apiKey.value = "";
+  render();
 });
 editor.addEventListener("input", () => {
   update(element("controls"), inputControls());
@@ -333,6 +419,6 @@ if (bridge.windows) {
   element("content").append(element("miniClose"));
 }
 bridge.onEvent(receive);
-if (dev) window.setInterval(tick, 100);
+window.setInterval(tick, dev ? 100 : 500);
 checkPermissions();
 render();

@@ -9,6 +9,7 @@ function setup(t) {
   const children = [], native = [], bridge = [];
   t.mock.method(require("node:child_process"), "spawn", (python, args) => {
     assert.equal(python, "/panel/python");
+    assert.ok(args.includes("-B"));
     assert.equal(args.at(-1), "computer_use_agent.cli.mac_voice");
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), kill() { this.killed = true; },

@@ -98,9 +98,23 @@ import CoreGraphics
                     let finish = try end()
                     parameters = ["fromX": start.x, "fromY": start.y, "toX": finish.x, "toY": finish.y]
                 } else {
-                    _ = try NativePointerIntent(unit: "pointer_sequence", kind: kind, parameters: parameters,
-                                                foreground: false, element: true)
-                    let start = try await window.prepare(at: window.point(), receipt: receipt, check: check)
+                    let activation = parameters.removeValue(forKey: "preferPress")
+                    let pointer = try NativePointerIntent(unit: "pointer_sequence", kind: kind, parameters: parameters,
+                                                          foreground: false, element: true)
+                    if let activation {
+                        let preferPress = try boolean(activation, label: "preferPress")
+                        if try await window.pressIfOffered(pointer, preferPress: preferPress,
+                                                          receipt: receipt, check: check, onCall: recordDispatch) {
+                            posted()
+                            receipt.dispatch = "dispatched"
+                            receipt.detail = "AXPress dispatched to the original element."
+                            return
+                        }
+                    }
+                    let primary = pointer.kind == .click && pointer.start == nil
+                        && pointer.button == "left" && pointer.count == 1
+                    let start = try await window.prepare(at: window.point(), receipt: receipt, check: check,
+                                                         activation: primary)
                     parameters["x"] = start.x
                     parameters["y"] = start.y
                     if kind == "scroll", parameters["pages"] == nil { parameters["pages"] = 1 }
