@@ -36,7 +36,7 @@ def test_only_clean_desktop_launch_defaults_to_async(monkeypatch):
         live.main(["--async-agent", "--realtime"])
 
 
-def test_first_launch_accepts_only_built_in_providers_and_never_echoes_keys(monkeypatch):
+def test_first_launch_rejects_unknown_providers_and_never_echoes_keys(monkeypatch):
     agent = Mock(
         accepting=False, run=AsyncMock(return_value={"status": "reported", "answer": "完成"}), aclose=AsyncMock()
     )
@@ -171,3 +171,31 @@ def test_provider_http_error_shows_code_without_body(monkeypatch):
         await session.close()
 
     asyncio.run(run())
+
+
+def test_custom_model_setup_validates_and_replaces_the_whole_connection(monkeypatch):
+    from computer_use_agent.cli.models import SelectionError
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "preset-key")
+    catalog = AsyncModels()
+    assert not catalog.panel("custom")["configured"]
+    custom = {"modelId": "custom", "baseUrl": "https://example.org/v1", "model": "lab/vlm", "apiKey": "user-key"}
+    assert catalog.configure(custom) == "custom"
+    with pytest.raises(SelectionError):
+        catalog.configure(dict(custom, baseUrl="invalid"))
+    status = catalog.panel("custom")
+    assert status["configured"] and "lab/vlm" in json.dumps(status)
+    assert "user-key" not in json.dumps(status) and "example.org" not in json.dumps(status)
+
+    async def check():
+        async with catalog.open(Mock(), "custom") as session:
+            assert session.agent._provider.endpoint == "https://example.org/v1/chat/completions"
+            assert session.agent._api_key == "user-key"
+        catalog.configure(dict(custom, baseUrl="http://localhost:8080/v1", model="new", apiKey=""))
+        async with catalog.open(Mock(), "custom") as session:
+            assert session.agent._provider.model == "new"
+            assert not session.agent._api_key
+        async with catalog.open(Mock(), "deepseek") as session:
+            assert session.agent._api_key == "preset-key"
+
+    asyncio.run(check())

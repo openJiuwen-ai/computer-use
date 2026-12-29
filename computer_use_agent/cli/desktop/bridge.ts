@@ -216,7 +216,10 @@ export class Bridge {
         if (action === "configure_model") {
           if (!this.asyncAgent || typeof msg.apiKey !== "string" || msg.apiKey.length > 4096) return;
           this.switching = request;
-          this.write({ action, request, modelId: msg.modelId, apiKey: msg.apiKey });
+          this.write({
+            action, request, modelId: msg.modelId, apiKey: msg.apiKey,
+            ...(msg.modelId === "custom" ? { baseUrl: msg.baseUrl, model: msg.model } : {}),
+          });
           break;
         }
         this.switching = request;

@@ -1,10 +1,10 @@
 # 异步桌面 Agent
 
-`computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B。
+`computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B 或自定义视觉模型。
 
 ## 桌面助手
 
-安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。选择 DeepSeek 或百炼，临时密钥仅保留到退出程序。也可在启动前设置对应环境变量。文字可在执行中补充，语音听写使用本地识别终稿。按 Esc 停止并关麦。首次准备听写模型需要联网下载约 240 MB，文字入口可独立使用。
+安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。从「模型与 API Key」选择预设或「自定义 · OpenAI 兼容」。自定义服务填写 Base URL 和模型 ID，按需输入密钥。切换服务会开启新会话。手动输入的密钥仅保留到退出程序。预设也可在启动前设置对应环境变量。文字可在执行中补充，语音听写使用本地识别终稿。按 Esc 停止并关麦。首次准备听写模型需要联网下载约 240 MB，文字入口可独立使用。
 
 从源码启动需要 Python 3.11–3.13、Node.js 22.12+ 和平台构建环境。使用 `uv sync --python 3.12 --no-dev --extra desktop`，随后执行 `uv run --no-sync computer-use-build` 和 `uv run --no-sync openjiuwen-cua --async-agent`。发行包的用户无需准备这些工具。详见[桌面出包](../../PACKAGING.md#桌面助手安装包)。
 
@@ -19,7 +19,9 @@ uv run --no-sync computer-use-build
 uv run --no-sync computer-use-permissions
 ```
 
-用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。两种模型均接收截图。DeepSeek 第一次使用某张图时直接内联，同时异步上传。后续请求优先复用 `file_id`。上传失败保留内联，文件申请一小时有效期，重置和关闭时尝试删除本次上传。设置 `CUA_DEEPSEEK_IMAGES=inline` 可关闭文件上传。百炼始终内联。
+用环境变量 `DEEPSEEK_API_KEY` 提供 DeepSeek 密钥。选择百炼时使用 `DASHSCOPE_API_KEY`。同一会话固定使用一种服务。所有模型均接收截图。DeepSeek 预设第一次使用某张图时直接内联，同时异步上传。后续请求优先复用 `file_id`。上传失败保留内联，文件申请一小时有效期，重置和关闭时尝试删除本次上传。设置 `CUA_DEEPSEEK_IMAGES=inline` 可关闭文件上传。百炼预设和自定义服务始终内联。
+
+**自定义服务**需支持 OpenAI 兼容的 Chat Completions、内联图片（`image_url` 数据 URL）和 SSE 流式文本输出。地址可填写 API 根路径（如 `https://example.org/v1`）或完整的 `/chat/completions` 端点。请只使用可信服务，远程连接建议使用 HTTPS。自定义模式保留助手的快慢决策流程，推理强度由服务自身配置，不发送预设的专用推理参数。命令行仅从 `CUA_CUSTOM_API_KEY` 读取自定义密钥。使用无需认证的本地服务时请留空。
 
 ```sh
 # macOS 可从 SDK 窗口目录选择一个应用和精确标题
@@ -30,6 +32,9 @@ uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agen
 
 # 百炼单次任务
 uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agent --desktop --provider bailian --task '描述当前前台窗口的可见内容。'
+
+# 自定义服务，请替换为实际服务地址和模型 ID
+uv run --no-sync --with 'httpx>=0.27,<1' python -m computer_use_agent.async_agent --desktop --base-url http://localhost:8000/v1 --model my-vision-model
 ```
 
 默认进入交互式会话。运行中输入文本或 `/ask 问题`，后续决策会读到新消息。任务结束后发送新消息可沿用上下文。`/stop` 停止当前任务，`/new` 在空闲时清空历史，`/quit` 停止并退出。已交给操作系统的输入可能继续完成。
@@ -58,6 +63,8 @@ async def main():
 if __name__ == "__main__":
     asyncio.run(main())
 ```
+
+在 Python 中，自定义服务可用 `AsyncAgent(scope="desktop", base_url="http://localhost:8000/v1", model="my-vision-model")`。如需认证，显式传入 `api_key`。
 
 复用同一实例可继续对话。可选 `scope="window", app=应用名, title=精确标题`、`provider="bailian"`、`api_key=密钥` 和 `log_dir=目录`。用 `asyncio.create_task(agent.run(goal))` 启动，`agent.accepting` 为真时可调用 `agent.send(text)` 或 `agent.send(text, question=True)`。`agent.stop()` 后等待该任务结束。空闲时 `agent.reset()` 新建会话。`reported` 表示模型交付了答复，任务结果仍要查看实际界面或产物。
 

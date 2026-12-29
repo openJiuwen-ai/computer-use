@@ -7,7 +7,7 @@ import re
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from computer_use_agent.async_agent.common import PROVIDERS
+from computer_use_agent.async_agent.common import PROVIDERS, resolve_provider
 
 from .models import ModelCatalog, SelectionError
 from .panel_input import SpeechInput
@@ -15,7 +15,7 @@ from .panel_session import _STOPPED, _UNCONFIRMED
 
 
 class AsyncModels(ModelCatalog):
-    """Use only built-in endpoints. Credentials remain local to this process."""
+    """Keep connection details in the host process and publish only display names and readiness."""
 
     def __init__(self):
         labels = {"deepseek": "DeepSeek", "bailian": "百炼"}
@@ -23,14 +23,19 @@ class AsyncModels(ModelCatalog):
             name: {"model": spec.model, "label": f"{labels.get(name, name)} · {spec.model}"}
             for name, spec in PROVIDERS.items()
         }
+        entries["custom"] = {"model": "", "label": "自定义 · OpenAI 兼容"}
+        self._custom = {}
         self._keys = {name: os.getenv(spec.key_env, "").strip() for name, spec in PROVIDERS.items()}
         super().__init__(entries, next((name for name, key in self._keys.items() if key), "deepseek"), {})
+
+    def _ready(self, name):
+        return bool(self._custom if name == "custom" else self._keys[name])
 
     def panel(self, selected):
         fields = super().panel(selected)
         for item in fields["models"]:
-            item["ready"] = bool(self._keys[item["id"]])
-        return dict(fields, asyncAgent=True, configured=bool(self._keys[selected]), globalInput=True)
+            item["ready"] = self._ready(item["id"])
+        return dict(fields, asyncAgent=True, configured=self._ready(selected), globalInput=True)
 
     def configure(self, event):
         provider, key = event.get("modelId"), event.get("apiKey")
@@ -38,18 +43,27 @@ class AsyncModels(ModelCatalog):
             raise SelectionError("请选择已有的桌面模型。")
         if (
             not isinstance(key, str)
-            or not 0 < len(key) <= 4096
+            or (not key and provider != "custom")
+            or len(key) > 4096
             or not key.isascii()
             or not key.isprintable()
             or " " in key
         ):
             raise SelectionError("请输入有效的 API Key。")
+        if provider == "custom":
+            try:
+                spec = resolve_provider(provider, base_url=event.get("baseUrl"), model=event.get("model"))
+            except ValueError as exc:
+                raise SelectionError(str(exc)) from exc
+            self._custom.update(base_url=spec.endpoint, model=spec.model)
+            self.entries[provider].update(model=spec.model, label=f"自定义 · {spec.model}")
         self._keys[provider] = key
         return provider
 
     @asynccontextmanager
     async def open(self, send, key):
-        session = AsyncSession(send, key, self._keys[key])
+        connection = self._custom if key == "custom" else {}
+        session = AsyncSession(send, key, self._keys.get(key), **connection)
         try:
             yield session
         finally:
@@ -61,7 +75,7 @@ class AsyncSession:
 
     scope_hint = "桌面助手 · 全局键鼠开启"
 
-    def __init__(self, publish, provider, key):
+    def __init__(self, publish, provider, key, *, base_url=None, model=None):
         self.publish = publish
         self.conversation = uuid4().hex
         self.revision = 0
@@ -71,11 +85,17 @@ class AsyncSession:
         self.closed = self.stopping = False
         self.missing_ax = False
         self.agent = None
-        if key:
+        if key or base_url:
             from computer_use_agent.async_agent import AsyncAgent
 
             self.agent = AsyncAgent(
-                scope="desktop", observation="hybrid", provider=provider, api_key=key, on_event=self.event
+                scope="desktop",
+                observation="hybrid",
+                provider=provider,
+                api_key=key,
+                base_url=base_url,
+                model=model,
+                on_event=self.event,
             )
 
     @property

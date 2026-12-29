@@ -141,7 +141,7 @@ On macOS, only one global input connection can display the arrow at a time. Movi
 
 ### openJiuwen CUA floating panel
 
-The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose DeepSeek Flash or Qwen4 35B A3B on Bailian and enter a key for the current session. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
+The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose a preset (DeepSeek Flash or Bailian Qwen4 35B A3B) or enter the base URL, model ID and optional API key of a vision model that supports streaming Chat Completions. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
 
 For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. The full `live` installation preserves existing legacy configurations and accepts `--legacy`. Without a legacy configuration it defaults to Async Agent.
 

@@ -351,7 +351,7 @@ function popup() {
           return option("model-" + j, label, "", settings.current.id === m.id);
         })
         .join("");
-      if (settings.asyncAgent) body += item("setup", "model", "设置 API Key…", "", !!sessionRestriction());
+      if (settings.asyncAgent) body += item("setup", "model", "模型与 API Key…", "", !!sessionRestriction());
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     }

@@ -3,6 +3,8 @@
 const editor = document.querySelector("textarea")!;
 const provider = document.querySelector<HTMLSelectElement>("#provider")!;
 const apiKey = document.querySelector<HTMLInputElement>("#apiKey")!;
+const baseUrl = document.querySelector<HTMLInputElement>("#baseUrl")!;
+const customModel = document.querySelector<HTMLInputElement>("#customModel")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
 const element = (id: string) => document.getElementById(id)!;
@@ -98,6 +100,8 @@ function render() {
   if (setup) {
     update(provider, settings.models.map((m) => `<option value="${escapeText(m.id)}">${escapeText(modelName(m))}</option>`).join(""));
     provider.value = ui.setup;
+    element("customFields").hidden = ui.setup !== "custom";
+    apiKey.placeholder = ui.setup === "custom" ? "服务无需认证时可留空" : "";
     element("cancelKey").hidden = !settings.configured;
     (element("applyKey") as HTMLButtonElement).disabled = !!settings.switching;
   } else apiKey.value = "";
@@ -171,9 +175,15 @@ function act(action: string) {
     case "applyKey": {
       if (!ui.setup || settings.switching || sessionRestriction()) break;
       const key = apiKey.value.trim();
-      if (!key) return tell("请输入 API Key");
+      const custom = ui.setup === "custom";
+      const base = baseUrl.value.trim(), model = customModel.value.trim();
+      if (custom && (!base || !model)) return tell("请填写服务地址和模型 ID");
+      if (!custom && !key) return tell("请输入 API Key");
       settings.switching = crypto.randomUUID();
-      bridge.send({ action: "configure_model", request: settings.switching, modelId: ui.setup, apiKey: key });
+      bridge.send({
+        action: "configure_model", request: settings.switching, modelId: ui.setup, apiKey: key,
+        ...(custom ? { baseUrl: base, model } : {}),
+      });
       apiKey.value = "";
       break;
     }
@@ -366,6 +376,7 @@ document.addEventListener("keydown", (event) => {
 provider.addEventListener("change", () => {
   ui.setup = provider.value;
   apiKey.value = "";
+  render();
 });
 editor.addEventListener("input", () => {
   update(element("controls"), inputControls());

@@ -141,7 +141,7 @@ macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 和 Windows 的 [桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。选 DeepSeek Flash 或百炼 Qwen4 35B A3B，输入本次启动使用的 API Key 即可。执行中可以补充，Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
+macOS 和 Windows 的 [桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。可选 DeepSeek Flash 和百炼 Qwen4 35B A3B 预设，或选择「自定义」，填写支持流式 Chat Completions 的视觉模型服务地址、模型 ID 和所需密钥。执行中可以补充，Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
 
 源码使用 `--extra desktop` 安装精简依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。完整 `live` 安装会保留已配置的传统入口，也可传入 `--legacy`。无旧配置时默认进入桌面助手。
 

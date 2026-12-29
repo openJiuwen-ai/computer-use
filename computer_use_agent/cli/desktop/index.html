@@ -19,6 +19,12 @@
         <section id="credentials" hidden>
           <label for="provider">桌面助手模型</label>
           <select id="provider"></select>
+          <div id="customFields" hidden>
+            <label for="baseUrl">服务地址（Base URL）</label>
+            <input id="baseUrl" type="url" autocomplete="off" maxlength="2048" spellcheck="false" placeholder="https://example.org/v1">
+            <label for="customModel">模型 ID</label>
+            <input id="customModel" autocomplete="off" maxlength="512" spellcheck="false" placeholder="支持图片和流式输出的模型">
+          </div>
           <label for="apiKey">API Key</label>
           <input id="apiKey" type="password" autocomplete="off" maxlength="4096" spellcheck="false">
           <p class="note">密钥仅在本次应用运行期间有效。助手会向所选模型发送指令、桌面截图和无障碍信息，并能使用全局键鼠。</p>

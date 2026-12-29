@@ -13,7 +13,7 @@ class Provider:
     name: str
     endpoint: str
     model: str
-    key_env: str
+    key_env: str | None = None
 
 
 PROVIDERS = {
@@ -27,6 +27,35 @@ PROVIDERS = {
         "DASHSCOPE_API_KEY",
     ),
 }
+
+
+def resolve_provider(name=None, *, base_url=None, model=None):
+    """Presets own their credentials and request extensions, even for look-alike model IDs."""
+    if name is None:
+        name = "deepseek" if base_url is None and model is None else "custom"
+    if name in PROVIDERS and base_url is None and model is None:
+        return PROVIDERS[name]
+    if name != "custom":
+        raise ValueError("Use a preset or choose custom with base_url and model.")
+    if not isinstance(model, str) or not model.strip() or not model.isprintable():
+        raise ValueError("请输入模型 ID。")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("请输入模型服务的 Base URL。")
+    try:
+        url = httpx.URL(base_url.strip().rstrip("/"))
+    except httpx.InvalidURL:
+        raise ValueError("模型服务地址无效。") from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.host
+        or url.userinfo
+        or any(char in base_url.strip() for char in ("?", "#", "\\", " "))
+    ):
+        raise ValueError("请使用不含凭据、查询参数和片段的 HTTP(S) 地址。")
+    endpoint = str(url)
+    if not endpoint.endswith("/chat/completions"):
+        endpoint += "/chat/completions"
+    return Provider("custom", endpoint, model.strip())
 
 
 def pack(data):
@@ -44,11 +73,13 @@ def error(exc):
 
 
 def client(provider, api_key=None):
-    token = (api_key or os.getenv(provider.key_env) or "").strip()
-    if not token:
+    token = (api_key or "").strip()
+    if not token and provider.key_env:
+        token = os.getenv(provider.key_env, "").strip()
+    if provider.key_env and not token:
         raise ValueError(f"Set {provider.key_env} or pass api_key to AsyncAgent.")
     return httpx.AsyncClient(
-        headers={"Authorization": "Bearer " + token},
+        headers={"Authorization": "Bearer " + token} if token else {},
         timeout=httpx.Timeout(35, connect=8),
         trust_env=False,
         follow_redirects=False,

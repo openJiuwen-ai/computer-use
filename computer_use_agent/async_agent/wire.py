@@ -101,19 +101,15 @@ def check_chunk(chunk, finished):
 
 
 def completion(provider, actor, messages):
-    body = {
-        "model": provider.model,
-        "messages": messages,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-        "stop": ["\nEND"],
-    }
+    body = {"model": provider.model, "messages": messages, "stream": True}
+    if provider.name in {"deepseek", "bailian"}:
+        body.update(stream_options={"include_usage": True}, stop=["\nEND"])
     fast = actor == "fast"
     if provider.name == "deepseek":
         body["thinking"] = {"type": "disabled" if fast else "enabled"}
         if not fast:
             body["reasoning_effort"] = "high"
-    else:
+    elif provider.name == "bailian":
         body["reasoning_effort"] = "none" if fast else "high"
     if actor == "summary":
         body["max_tokens"] = SUMMARY_LIMIT

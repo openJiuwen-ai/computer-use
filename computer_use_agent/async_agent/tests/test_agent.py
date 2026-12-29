@@ -20,6 +20,7 @@ from fixtures_async import Screen, response, stream
 
 from computer_use_agent.async_agent import AsyncAgent, __main__
 from computer_use_agent.async_agent.common import PROVIDERS, digest, pack
+from computer_use_agent.async_agent.common import client as model_client
 from computer_use_agent.async_agent.history import SUMMARY
 from computer_use_agent.async_agent.progress import PROOF
 
@@ -48,11 +49,73 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             {"scope": "window"},
             {"scope": "desktop", "app": "A"},
             {"scope": "desktop", "provider": "other"},
+            {"scope": "desktop", "provider": "custom"},
+            {"scope": "desktop", "base_url": "https://example.org/v1"},
+            {"scope": "desktop", "model": "vision"},
+            {"scope": "desktop", "base_url": "file:///local", "model": "vision"},
+            {"scope": "desktop", "base_url": "https://key@example.org", "model": "vision"},
+            {"scope": "desktop", "base_url": "https://example.org?token=key", "model": "vision"},
+            {"scope": "desktop", "provider": "deepseek", "base_url": "https://example.org", "model": "vision"},
             {"scope": "desktop", "observation": "ax"},
             {"scope": "desktop", "observation": "image"},
         ):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 AsyncAgent(**kw)
+
+    async def test_custom_chat_completions_both_decisions_use_inline_hybrid(self):
+        requests = []
+
+        def answer(req):
+            requests.append(req)
+            return stream("fact choose West\nclick 2" if len(requests) == 1 else "done West")
+
+        screen = Screen()
+        self.mock(answer, screen, inline=False)
+        agent = AsyncAgent(scope="desktop", base_url="https://example.org/ai/v1/", model="lab/vlm", api_key="test")
+        self.assertEqual((await agent.run("choose West"))["answer"], "West")
+        await agent.aclose()
+        self.assertEqual(screen.sent, ["click 2"])
+        self.assertEqual(len(requests), 2)
+        for req in requests:
+            self.assertEqual(str(req.url), "https://example.org/ai/v1/chat/completions")
+            body = json.loads(req.content)
+            self.assertEqual(set(body), {"model", "messages", "stream"})
+            self.assertEqual(body["model"], "lab/vlm")
+            self.assertTrue(body["stream"])
+            current = pack(body["messages"][-1])
+            self.assertIn("button West", current)
+            self.assertIn("data:image/jpeg;base64,", current)
+
+    async def test_custom_local_endpoint_does_not_inherit_keys(self):
+        url = "http://127.0.0.1:8080/v1/chat/completions"
+        agent = AsyncAgent(scope="desktop", provider="custom", base_url=url, model="local-vl")
+        self.assertEqual(agent._provider.endpoint, url)
+        with patch.dict(os.environ, {p.key_env: "preset-key" for p in PROVIDERS.values()}):
+            async with model_client(agent._provider) as http:
+                self.assertNotIn("authorization", http.headers)
+            async with model_client(agent._provider, "my-key") as http:
+                self.assertEqual(http.headers["authorization"], "Bearer my-key")
+        await agent.aclose()
+
+    def test_cli_uses_custom_key_only_with_a_custom_endpoint(self):
+        seen = []
+
+        async def capture(agent, task):
+            seen.append((agent._provider, agent._api_key))
+            await agent.aclose()
+
+        argv = ["async_agent", "--desktop"]
+        with (
+            patch("sys.argv", argv),
+            patch.dict(os.environ, CUA_CUSTOM_API_KEY="custom-only"),
+            patch.object(__main__, "run", capture),
+        ):
+            __main__.main()
+            argv.extend(["--base-url", "https://example.org/v1", "--model", "lab/vlm"])
+            __main__.main()
+        self.assertEqual(seen[0], (PROVIDERS["deepseek"], None))
+        self.assertEqual(seen[1][0].model, "lab/vlm")
+        self.assertEqual(seen[1][1], "custom-only")
 
     def test_cli_reports_an_unavailable_tree_separately_from_the_answer(self):
         with patch("sys.stderr", io.StringIO()) as warnings, patch("sys.stdout", io.StringIO()) as answers:

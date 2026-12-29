@@ -778,6 +778,19 @@ test("both panels deliver dictation to the agent and show the submitted task on 
   }
 });
 
+test("custom model connection settings travel only to the desktop host", () => {
+  const host = [], view = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native() {}, releaseFocus() {},
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: false });
+  const custom = { action: "configure_model", modelId: "custom", apiKey: "custom-key", request: "apply",
+    baseUrl: "https://example.org/v1", model: "lab/vlm" };
+  bridge.command({ ...custom, unrelated: true });
+  assert.deepEqual(host, [{ ...custom, generation: undefined }]);
+  assert.doesNotMatch(JSON.stringify(view), /custom-key|example\.org/);
+});
+
 test("the desktop agent keeps the API key out of commands, UI events and native capture", async () => {
   const host = [], view = [], native = [];
   const bridge = new Bridge({

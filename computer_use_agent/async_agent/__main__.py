@@ -118,9 +118,9 @@ def main():
     scope.add_argument("--desktop", action="store_true", help="允许全桌面前台操作及跨应用切换")
     scope.add_argument("--app", help="指定应用，仅操作与 --title 匹配的窗口")
     parser.add_argument("--title", default="", help="精确窗口标题")
-    parser.add_argument(
-        "--provider", choices=tuple(PROVIDERS), default="deepseek", help="模型服务，默认 DeepSeek Flash"
-    )
+    parser.add_argument("--provider", choices=(*PROVIDERS, "custom"), help="模型预设，提供自定义地址时自动选择 custom")
+    parser.add_argument("--base-url", help="兼容 Chat Completions 的服务地址，例如 http://localhost:8000/v1")
+    parser.add_argument("--model", help="自定义视觉模型 ID，配合 --base-url 使用，密钥可通过 CUA_CUSTOM_API_KEY 提供")
     parser.add_argument("--observation", choices=("hybrid",), default="hybrid")
     parser.add_argument("--task", help="执行单个任务后退出")
     parser.add_argument("--log-dir", type=Path, help="可选，保存包含观察、截图和模型请求的本地日志")
@@ -132,6 +132,9 @@ def main():
             title=args.title,
             observation=args.observation,
             provider=args.provider,
+            base_url=args.base_url,
+            model=args.model,
+            api_key=os.getenv("CUA_CUSTOM_API_KEY") if args.base_url else None,
             log_dir=args.log_dir,
             on_event=notify,
         )

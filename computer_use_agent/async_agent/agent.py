@@ -13,7 +13,7 @@ from computer_use.realtime_interface import Runtime
 
 from . import POLICY
 from .archive import Archive
-from .common import PROVIDERS, client, error
+from .common import client, error, resolve_provider
 from .history import History
 from .journal import Journal
 from .pictures import ScreenFiles
@@ -48,7 +48,9 @@ class AsyncAgent:
         app: str | None = None,
         title: str = "",
         observation: str = "hybrid",
-        provider: str = "deepseek",
+        provider: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
         api_key: str | None = None,
         log_dir: str | Path | None = None,
         on_event: Callable | None = None,
@@ -61,9 +63,7 @@ class AsyncAgent:
             raise ValueError("Use window scope to select an app and title.")
         if observation != "hybrid":
             raise ValueError("Serial requires both the AX tree and a screenshot (hybrid).")
-        if provider not in PROVIDERS:
-            raise ValueError("Choose deepseek or bailian.")
-        self._provider = PROVIDERS[provider]
+        self._provider = resolve_provider(provider, base_url=base_url, model=model)
         self._scope = scope
         self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
         if scope == "desktop" and sys.platform == "win32":
