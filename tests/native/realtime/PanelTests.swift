@@ -95,6 +95,9 @@ import Foundation
 @main struct PanelTests {
     @MainActor static func main() async {
         checkDecoderFailure()
+        checkLocalPositions()
+        await checkBackgroundAtBoundaries()
+        await checkLocalBackground()
         await checkShortPause()
         await checkDrainAndReopen()
         await checkScopedCancel()
@@ -133,6 +136,55 @@ import Foundation
         precondition(messages.count == previous && mic.chunk == nil)
     }
 
+    @MainActor static func checkLocalPositions() {
+        let mic = TestMicrophone()
+        var frames = [[String: Any]]()
+        let voice = VoiceCapture(microphone: mic) { frames.append($0) }
+        voice.start("normal", realtime: false)
+        mic.feed(0, count: 8)
+        mic.feed(1, count: 2)
+        let id = frames.last!["phrase"] as! String
+        // Only five chunks survived pre-roll. A partial chunk must advance the clock too.
+        mic.chunk?(Data(count: 1600), 0)
+        mic.feed(0, count: 2)
+        let pause = frames.last!
+        precondition(pause["quietMs"] as? Int == 250)
+        precondition(pause["endSample"] as? Int == 12000, "Pause needs a phrase-relative sample position")
+        let utterance = pause["utterance"] as! String
+        voice.decoded(["phrase": id, "text": "继续", "final": false, "endSample": 10240])
+        precondition(frames.last?["endSample"] as? Int == 10240)
+        voice.decoded(["phrase": id, "progress": true, "endSample": 12000])
+        precondition(frames.last?["type"] as? String == "progress")
+        precondition(frames.last?["endSample"] as? Int == 12000 && frames.last?["utterance"] as? String == utterance)
+        mic.feed(1)
+        precondition(frames.last?["quietMs"] as? Int == 0 && frames.last?["endSample"] as? Int == 13600)
+        voice.decoded(["phrase": id, "turnEnd": "继续", "endSample": 12000])
+        precondition(frames.last?["type"] as? String == "transcript" && frames.last?["text"] as? String == "继续")
+        precondition(frames.last?["endSample"] as? Int == 12000)
+        precondition(frames.last?["final"] as? Bool == true && frames.last?["utterance"] as? String == utterance)
+        voice.decoded(["phrase": id, "text": "停止", "final": false, "endSample": 13600])
+        let second = frames.last!["utterance"] as! String
+        precondition(frames.last?["text"] as? String == "停止" && !second.isEmpty && second != utterance)
+        voice.decoded(["phrase": id, "progress": true, "endSample": 13600])
+        precondition(frames.last?["type"] as? String == "progress" && frames.last?["utterance"] as? String == second)
+        voice.finish()
+        voice.decoded(["phrase": id, "skipped": "请重说本句。", "selectionFailed": true])
+        precondition(frames.last?["selectionFailed"] as? Bool == true)
+        precondition(frames.last?["type"] as? String == "skipped" && frames.last?["error"] as? String == "请重说本句。")
+        mic.feed(2, count: 2)
+        let next = frames.last!["phrase"] as! String
+        precondition(next != id)
+        voice.decoded(["phrase": id, "progress": true, "endSample": 13600])
+        precondition(frames.last?["type"] as? String == "decode")
+        mic.feed(0, count: 2)
+        precondition(frames.last?["endSample"] as? Int == 6400)
+        voice.finish()
+        voice.decoded(["phrase": next, "text": "下一句", "final": true, "endSample": 6400])
+        precondition(frames.last?["utterance"] as? String != utterance)
+        precondition(frames.last?["text"] as? String == "下一句" && frames.last?["endSample"] as? Int == 6400)
+        voice.stop()
+    }
+
     @MainActor static func checkDecoderFailure() {
         let mic = TestMicrophone()
         var frames = [[String: Any]]()
@@ -152,6 +204,57 @@ import Foundation
         mic.feed(3, count: 2)
         precondition(frames.last?["type"] as? String == "decode")
         voice.stop()
+    }
+
+    @MainActor static func checkBackgroundAtBoundaries() async {
+        let test = TestDictation()
+        let room = Data(repeating: 1, count: 3200)
+        await test.listen("quiet")
+        for _ in 0..<6 { test.mic.chunk?(room, 0.013) }
+        precondition(test.events("quiet") == ["ready"] && test.phrases.isEmpty, "Quiet background started dictation")
+        test.control("drain", "quiet")
+        precondition(test.events("quiet") == ["ready", "drained"] && test.phrases.isEmpty)
+
+        await test.listen("normal")
+        test.mic.feed(2, count: 2)
+        test.control("finish", "normal")
+        test.mic.chunk?(room, 0.013)
+        test.control("finish", "normal")
+        test.mic.feed(3)
+        test.phrases[0].report(.transcript("第一句", final: true))
+        precondition(test.phrases.count == 1, "Quiet audio crossed a queued phrase boundary")
+        test.control("drain", "normal")
+        precondition(test.phrases.count == 2 && test.phrases[1].finishes == 1)
+        precondition(test.phrases[1].pcm == Data(repeating: 3, count: 3200))
+        test.capture.stop()
+    }
+
+    @MainActor static func checkLocalBackground() async {
+        let test = TestDictation()
+        let room = Data(repeating: 1, count: 3200)
+        await test.listen("room")
+        for _ in 0..<8 { test.mic.chunk?(room, 0.0125) }
+        test.mic.feed(2)
+        for _ in 0..<6 { test.mic.chunk?(room, 0.0125) }
+        precondition(test.events("room") == ["ready"] && test.phrases.isEmpty, "Background amplified one tap")
+        for _ in 0..<2 { test.mic.chunk?(room, 0.025) }
+        precondition(test.events("room") == ["ready", "activity"] && test.phrases.count == 1)
+        let phrase = test.phrases[0]
+        for _ in 0..<4 { test.mic.chunk?(room, 0.0125) }
+        let resumed = Data(repeating: 3, count: 3200)
+        test.mic.chunk?(resumed, 0.02)
+        precondition(phrase.pcm.suffix(3200) == resumed && test.messages.last?["quietMs"] as? Int == 0)
+        let before = phrase.pcm.count
+        for _ in 0..<12 { test.mic.chunk?(room, 0.0125) }
+        precondition(phrase.finishes == 1, "Background prevented end of speech")
+        precondition(
+            phrase.pcm.dropFirst(before) == room + room + Data(count: 10 * room.count),
+            "Keep the tail and silence background after the short pause without shifting the clock"
+        )
+        phrase.report(.transcript("取消", final: true))
+        for _ in 0..<6 { test.mic.chunk?(room, 0.0125) }
+        test.control("drain", "room")
+        precondition(test.phrases.count == 1 && test.events("room").last == "drained")
     }
 
     @MainActor static func checkShortPause() async {

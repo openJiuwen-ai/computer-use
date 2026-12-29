@@ -12,6 +12,20 @@
   tests/unit_tests/test_live_desktop_cases.py tests/unit_tests/test_live_lab.py
 ```
 
+## Mac 普通模式语音回放
+
+[mac_replay.py](mac_replay.py) 用本地 WAV 替代麦克风，串联当前工作树的 Swift 语音检测、Python 本机听写和桌面端 TypeScript Bridge。在宿主入口记录语音消息，不启动 Agent 或操作桌面。
+
+在 macOS 仓库根目录运行，需要 Xcode 命令行工具、Node.js 及可编辑安装了当前项目和 live 依赖的虚拟环境。首次缺少桌面依赖时运行 `npm ci --ignore-scripts --prefix computer_use_agent/cli/desktop`。验证多人选声前运行 `.venv/bin/openjiuwen-cua --prepare-speakers` 准备可选模型。
+
+```zsh
+.venv/bin/python tests/manual/live/mac_replay.py solo.wav overlap.wav > replay.jsonl
+```
+
+每个文件建议只放一句话，使用 16 kHz 单声道 PCM16 WAV。工具按实际节奏每 100 毫秒送入一块音频，末尾追加 1.5 秒静音。多份文件共用同一听写进程。
+
+每个文件输出一行 JSON。查看 `notice` 确认是否退回普通听写，对照 `events` 中的停顿和转写与 `host` 中的每次提交及修订。两者的 `atMs` 均从音频起点计算，排除模型加载。以 10 毫秒内归一化均方根音量达到 0.01 的首尾帧估算发声边界。`firstTextMs` 和 `firstSubmitMs` 从起声算到首次出字和首次提交（`update` 或 `final`），`finalDelayMs` 从末声算到最后一次 `final`。缺少相应事件或边界时为 `null`。结果包含转写文本，分享前请检查隐私。
+
 ## 实机范围
 
 实机会调用模型并操作当前登录的 macOS 桌面，可能切换前台、移动鼠标、写入文件。请使用隔离测试环境、受信任的模型服务和测试账号，确保屏幕已解锁，测试期间不并行操作同一桌面。任务指令和观察结果可能包含窗口内容或截图。准备和验收时另建的 SDK 会话禁用全局输入，Agent 自身仍遵循模型与工具配置。
