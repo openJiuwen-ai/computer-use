@@ -33,6 +33,8 @@ def _terminal(text):
 class Session:
     """Keep one conversation and at most one running tool producer across updates."""
 
+    input_type = SpeechInput
+
     def __init__(
         self, agent, publish, *, report=None, trace=None, stream_text=True, require_completion=False
     ):
@@ -49,8 +51,10 @@ class Session:
         self.closed = False
         self.unconfirmed = False
         self.revision = 0
+        # A typed supplement may advance the panel id without replacing the running turn.
+        self._task_revision = 0
         self.recovery = None
-        self.inputs = SpeechInput()
+        self.inputs = self.input_type()
         self._answer = None
         self._continues = 0
 
@@ -68,7 +72,7 @@ class Session:
         if event.get("start") is True:
             if event.get("id") != str(self.revision + 1) or event.get("event") not in ("update", "final"):
                 return
-            inputs = SpeechInput()
+            inputs = self.input_type()
             if not inputs.receive(event):
                 return
             guards = event.get("guards", [])
@@ -112,10 +116,11 @@ class Session:
         if self.trace:
             self.trace.reset()
         self.revision += 1
+        self._task_revision = self.revision
         self._answer = None
         self._continues = 0
         self.inputs.release()
-        self.inputs = inputs or SpeechInput(text or "")
+        self.inputs = inputs or self.input_type(text or "")
         self.pending = self.revision, text
         if self.current and not self.current.done() and not self.current.cancelling():
             self.signal.set()
@@ -137,7 +142,7 @@ class Session:
             self._continues += 1
         elif self.stream_text and self._answer and self._answer != "WAIT":
             text += f"\n上次结果（仅供核对）：{self._answer}"
-        return self.revision, text
+        return self._task_revision, text
 
     def _continues_task(self):
         return (
@@ -182,7 +187,7 @@ class Session:
                     result = self.recovery or _UNCONFIRMED
                 finally:
                     self.current = None
-            if revision == self.revision and not self.closed:
+            if revision == self._task_revision and not self.closed:
                 self._answer = result.strip()
 
     async def run(self, text, revision=None):
@@ -202,7 +207,7 @@ class Session:
         answer = ""
         async with aclosing(self.agent.stream({"query": text, "conversation_id": self.conversation})) as chunks:
             async for chunk in chunks:
-                if self.closed or (revision is not None and self.revision != revision):
+                if self.closed or (revision is not None and self._task_revision != revision):
                     break
                 payload = getattr(chunk, "payload", None)
                 if not isinstance(payload, dict):
@@ -219,7 +224,7 @@ class Session:
                 elif chunk.type == "answer":
                     answer = content
         result = answer or ("".join(fragments) if self.stream_text else "")
-        current_result = result and revision == self.revision
+        current_result = result and revision == self._task_revision
         if self.trace and current_result and self.trace.round == start_round:
             self.trace.response(start_round + 1, result, ())
         self.unconfirmed = not result

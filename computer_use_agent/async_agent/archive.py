@@ -24,11 +24,11 @@ def failure_details(exc):
 
 
 class Archive:
-    def __init__(self, folder, log):
+    def __init__(self, folder, log, *, executor=None):
         self.folder, self.log = folder, log
         self.pending = queue.SimpleQueue()
         self.seen = set()
-        self.worker = asyncio.get_running_loop().run_in_executor(None, self._write)
+        self.worker = asyncio.get_running_loop().run_in_executor(executor, self._write)
 
     def screen(self, checksum, image):
         # A follow-up may send only a server file ID. Keep the decision image
@@ -36,6 +36,9 @@ class Archive:
         if not self.worker.done() and checksum not in self.seen:
             self.seen.add(checksum)
             self.pending.put(("screen", checksum, image))
+
+    def request(self, meta, body):
+        """Managed archives may checkpoint public requests before the first reply."""
 
     def seal(self, meta, body):
         # The transport discards hidden reasoning before we see the record.

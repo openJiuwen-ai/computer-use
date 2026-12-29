@@ -78,8 +78,8 @@ def test_shared_model_keeps_first_launch_mode_and_respects_explicit_selection(mo
     full = ModelStore(config.config_path(), ModelCatalog.parse(config.read()))
     full.save(connection(modelId=key, protocol="responses"))
     assert live.main([]) == 0
-    assert not launch.await_args.args[0].async_agent
-    assert not AsyncModels().catalog
+    assert launch.await_args.args[0].async_agent
+    assert AsyncModels().catalog.protocol(key) == "responses"
 
 
 def test_desktop_uses_chat_client_fields_and_excludes_implicit_responses():
@@ -105,6 +105,9 @@ def test_desktop_uses_chat_client_fields_and_excludes_implicit_responses():
 
 @pytest.mark.parametrize("auth_mode, expected", [("none", ""), ("api_key", "fixture")])
 def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monkeypatch, auth_mode, expected):
+    from computer_use_agent.cli import model_probe
+
+    monkeypatch.setattr(model_probe, "sample", lambda *_: ["红", "蓝"])
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     client = {"auth_mode": auth_mode, "custom_headers": {"X-Route": "full-only"}}
@@ -117,7 +120,7 @@ def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monke
 
     async def send(self, request):
         requests.append(request)
-        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"红蓝"},"finish_reason":"stop"}]}\n\n')
 
     async def run():
         async with desktop.open(Mock(), value=desktop.catalog.ordinary("lab")) as session:
@@ -143,8 +146,8 @@ def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
 
     async def commands():
         assert sent[-1]["asyncAgent"] and not sent[-1]["configured"]
-        assert sent[-1]["manageModels"] and sent[-1]["chatOnly"] and not sent[-1]["models"]
-        for invalid in ({"modelId": "another"}, {"apiKey": "invalid secret"}, {"protocol": "responses"}):
+        assert sent[-1]["manageModels"] and not sent[-1]["chatOnly"] and not sent[-1]["models"]
+        for invalid in ({"modelId": "another"}, {"apiKey": "invalid secret"}, {"protocol": "realtime"}):
             yield connection(request="a", **invalid)
             assert not sent[-1]["success"]
             create.assert_not_called()

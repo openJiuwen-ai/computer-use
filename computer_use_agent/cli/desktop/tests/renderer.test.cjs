@@ -17,13 +17,13 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
     editor: { value: "" },
     ...globals,
   });
-  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
+  for (const file of ["host-strings", "locale", "renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
       "inputControls: () => Object.values(inputControls()).join(''), " +
-      "deferText, editor, voiceState, voiceCaption, heading, environment, formattedReply, footer, developerStrip, " +
+      "deferText, editor, voiceState, voiceCaption, heading:panelHeading(), environment, formattedReply, footer, developerStrip, " +
       "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
       "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
@@ -51,7 +51,7 @@ test("desktop assistant keeps diagnostics reachable alongside native menus in bo
       assert.deepEqual(actions(popup()), dev ? [] : ["new", "settings", "diagnostics", "fold", "close"]);
       if (!dev) {
         ui.menu = "settings";
-        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "about"]);
+        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "language", "about"]);
       }
       if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
       ui.menu = "diagnostics";
@@ -361,8 +361,8 @@ test("only the chat-only desktop host constrains the editor protocol", () => {
     configure({ asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, chatOnly });
     modelAction("addModel");
     assert.equal(protocol.disabled, chatOnly);
-    assert.equal(protocol.value, "chat_completions");
-    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
+    assert.equal(protocol.value, chatOnly ? "chat_completions" : "auto");
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, true]);
     assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
   }
 });
@@ -1055,4 +1055,16 @@ test("a queued task resumes after stopping without a terminal status between tur
     assert.equal(task.partial, "new");
     assert.equal(p.activityLabel(task), "生成回复中");
   }
+});
+
+test("an idle desktop can switch execution scope without losing a language or rewriting a model name", () => {
+  const p = panel(false, true, false, {navigator: {platform:"MacIntel",language:"en-US"}});
+  p.configure({type:"status", asyncAgent:true, configured:true, models:[{id:"test",model:"思考中"}],modelId:"test"});
+  assert.match(p.footer(), /data-act="execution"/);
+  assert.match(p.footer(), /思考中/);
+  p.ui.menu="execution";
+  assert.match(p.popup(), /Background/);
+  p.ui.menu="diagnostics";
+  assert.match(p.popup(), /Export/);
+  assert.doesNotMatch(p.popup(), /导出/);
 });

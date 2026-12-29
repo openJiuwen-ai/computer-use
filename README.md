@@ -141,19 +141,19 @@ The desktop assistant shows a pointer from the first desktop observation through
 
 ### openJiuwen CUA floating panel
 
-The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose a preset (DeepSeek Flash or Bailian Qwen4 35B A3B) or add a custom vision model that supports streaming Chat Completions. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
+The [macOS and Windows installers](PACKAGING.md#桌面助手安装包) open the [desktop panel](computer_use_agent/async_agent/README.md). Foreground mode uses Serial P and global input. Select **Front → Background** while idle to run the original Agent with window controls and global input disabled. The modes retain separate chats. Both may send screenshots, accessibility data and history to the chosen service. Drag empty panel edges to move it. Choose **More → Settings → Language** to switch between Chinese and English.
 
-For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. With the full `live` installation, `openjiuwen-cua` uses the traditional Agent if you already have a legacy configuration. Otherwise it opens Async Agent. For Responses or Realtime, follow the `--legacy` instructions below.
+For both modes, install with `--extra desktop --extra agent`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. Follow the `--legacy` instructions below for Realtime.
 
-**Set up your first model.** If you launch the panel without a configured model, it opens **配置首个模型**. Select the provider, confirm the Base URL and model name, and enter an API key if required. An optional alias appears in menus. Requests use the model name. Async Agent uses Chat Completions. The traditional panel also supports Responses and Realtime.
+**Set up your first model.** If you launch the panel without a configured model, it opens **配置首个模型**. Select the provider, confirm the Base URL and model name, and enter an API key if required. An optional alias appears in menus. Requests use the model name. The panel detects [supported protocols and model features](computer_use_agent/async_agent/PROVIDERS.md) locally. Foreground supports streaming Chat Completions, Responses, Anthropic Messages and Gemini. Background supports Chat Completions and Responses.
 
-Optionally click **测试连接**. Standard mode sends a generated solid-color image and a text prompt to check for a streaming reply. Realtime opens a WebSocket and waits for session confirmation. Neither test captures your desktop or microphone. Service charges may apply. Click **保存并使用** to start a session. The first model added to an empty catalog becomes the default.
+Optionally click **测试连接**. The desktop panel sends synthetic color tiles to test vision and streaming. It also checks reasoning options and file references when applicable. Realtime opens a WebSocket and waits for session confirmation. Neither test captures your desktop or microphone. Service charges may apply. Click **保存并使用** to start a session. The first model added to an empty catalog becomes the default.
 
-**Switch and manage models.** While idle with the microphone off, open **更多操作 → 模型** in the default view or click the model name in the developer view. Select a model or choose **添加模型** to add one. A successful switch starts a fresh session and restores that model’s draft. Failure preserves the previous session. Under **管理模型**, edit models, delete inactive ones or choose **设为默认** for the next launch.
+**Switch and manage models.** While idle with the microphone off, click the model name. Select a model or choose **添加模型** to add one. A successful switch starts a fresh session and restores that model’s draft. Failure preserves the previous session. Under **管理模型**, edit models, delete inactive ones or choose **设为默认** for the next launch.
 
 **Shared models.** Both panels use the top-level `models` catalog in `~/.computer-use/agent/config.yaml` and fall back to an existing `config.json`. New API keys go into your system credential store. Both panels use the same Chat Completions entries and key references, so edits and deletions affect both. Each mode retains its own desktop permissions.
 
-Only the full panel shows Responses and Realtime. If either is the default, Async Agent selects an available Chat Completions model and preserves the full panel’s default. If none is available, Async Agent prompts you to add one and keeps your other models.
+**Local diagnostics** may contain screen content. See [retention and export](computer_use_agent/async_agent/DIAGNOSTICS.md). Summaries, details and images expire after 30, 7 and 3 days respectively. Use **More → Activity logs** to export a summary or explicitly include the remaining details.
 
 #### Traditional Agent and native realtime mode
 

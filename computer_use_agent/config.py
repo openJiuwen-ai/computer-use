@@ -90,12 +90,16 @@ class AgentConfig:
             raise ValueError("max_iterations and context_window must be positive")
 
     def mcp_config(self) -> McpConfig:
-        if self.browser and self.mcp is None:
+        if self.mcp is not None:
+            return self.mcp
+        from computer_use.native.driver_exec import interpreter_flags
+
+        server = (*interpreter_flags(), "-m", "computer_use_mcp")
+        if self.browser:
             return McpConfig(
                 command=sys.executable,
                 args=(
-                    "-m",
-                    "computer_use_mcp",
+                    *server,
                     "--browser-headless" if self.browser_headless else "--browser",
                     *(("--browser-chooser-cancel",) if self.browser_chooser_cancel else ()),
                     "--browser-timeout-ms",
@@ -104,11 +108,10 @@ class AgentConfig:
                     *(("--browser-executable", self.browser_executable) if self.browser_executable else ()),
                 ),
             )
-        return self.mcp or McpConfig(
+        return McpConfig(
             command=sys.executable,
             args=(
-                "-m",
-                "computer_use_mcp",
+                *server,
                 "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
                 *(("--input-mode", self.input_mode) if self.input_mode != "default" else ()),
             ),

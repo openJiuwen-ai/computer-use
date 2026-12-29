@@ -1084,3 +1084,25 @@ test("desktop HUD becomes passive before submission and restores input after the
   bridge.host({ type: "status", busy: false, id: "1" });
   assert.deepEqual(events, [true, "text", false]);
 });
+
+test("execution switches keep the panel counter and background never takes the pointer", () => {
+  const host = [], view = [], passive = [];
+  let focusReleases = 0;
+  const b = new Bridge({host: m => host.push(m), view: m => view.push(m), passive: a => passive.push(a),
+    native() {}, releaseFocus() { focusReleases++; }}, false);
+  b.host({type: "status", configured: true, asyncAgent: true});
+  b.command({action: "model_capabilities", protocol:"auto", model:"sample", baseUrl:"http://localhost", apiKey:"hidden"});
+  assert.equal(host.at(-1)?.action, "model_capabilities");
+  assert.equal(host.at(-1).apiKey, undefined);
+  b.command({action: "submit", text:"first"});
+  b.command({action:"switch_execution", request:"busy", executionMode:"background"});
+  assert.equal(view.at(-1).success, false);
+  b.host({type:"status", id:"1", busy:false});
+  b.command({action:"switch_execution", request:"ok", executionMode:"background"});
+  assert.equal(host.at(-1).executionMode, "background");
+  b.host({type:"execution", request:"ok", success:true, executionMode:"background"});
+  b.command({action:"submit", text:"second"});
+  assert.equal(view.at(-1).id,"2");
+  assert.deepEqual(passive,[true,false]);
+  assert.equal(focusReleases,1);
+});

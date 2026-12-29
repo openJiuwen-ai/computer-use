@@ -32,9 +32,9 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         # Chat-only fixtures. File projection is tested with a separate transport.
         self.enterContext(patch.dict(os.environ))
         if inline:
-            os.environ["CUA_DEEPSEEK_IMAGES"] = "inline"
+            os.environ["CUA_SCREEN_IMAGES"] = "inline"
         else:
-            os.environ.pop("CUA_DEEPSEEK_IMAGES", None)
+            os.environ.pop("CUA_SCREEN_IMAGES", None)
 
         def connect(provider, key):
             return httpx.AsyncClient(transport=httpx.MockTransport(answer), headers={"Authorization": "Bearer " + key})

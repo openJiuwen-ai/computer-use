@@ -3,8 +3,17 @@
 const editor = document.querySelector("textarea")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
-headerBar.innerHTML = heading;
-const newSessionButton = headerBar.querySelector<HTMLButtonElement>("[data-act=new]");
+const refreshLabels = staticLabels();
+let newSessionButton: HTMLButtonElement | null;
+function setLanguage(index: number) {
+  languageIndex = index;
+  localStorage.setItem("language", String(index));
+  document.documentElement.lang = isEnglish() ? "en" : "zh-CN";
+  headerBar.innerHTML = panelHeading();
+  newSessionButton = headerBar.querySelector<HTMLButtonElement>("[data-act=new]");
+  refreshLabels();
+  bridge.send({action:"language", language:document.documentElement.lang});
+}
 const element = (id: string) => document.getElementById(id)!;
 const toast = element("toast");
 let toastTimer = 0;
@@ -111,7 +120,7 @@ function tick() {
 }
 const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
-  const width = livePanel() ? (ui.folded ? 268 : 364) : ui.folded && !dev && !macOrWindows ? 246 : panelWidth;
+  const width = livePanel() ? (ui.folded ? 300 : 364) : ui.folded && !dev && !macOrWindows ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
   if (!element("editor").hidden && !modelSetup.page) {
     editor.style.height = livePanel() ? "34px" : "21px";
@@ -183,21 +192,22 @@ function render() {
     return;
   }
   if (newSessionButton) {
-    const restriction = settings.switching ? "正在开启会话" : sessionRestriction();
+    const restriction = settings.switching ? t("正在开启会话") : sessionRestriction();
     newSessionButton.disabled = !!restriction;
-    newSessionButton.title = `新会话（${restriction || (bridge.windows ? "Ctrl+N" : "⌘N")}）`;
+    newSessionButton.title = t("新会话") + " (" + (restriction || (bridge.windows ? "Ctrl+N" : "⌘N")) + ")";
   }
   update(element("environment"), dev && !ui.folded ? environment() : "");
   update(element("issue"), (dev || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
   const task = visibleTask();
   const missingAX = task?.missingAX;
-  const scope = settings.asyncAgent && !ui.folded && (settings.incompleteLog || missingAX);
-  update(element("scope"), scope ? '<span class="warn">' + (missingAX ? "本轮有观察缺少无障碍树 " : "") +
-    (settings.incompleteLog ? "日志未完整保存" : "") + '</span>' : "");
+  const slow = task?.running && task.uploadSlow;
+  const scope = settings.asyncAgent && !ui.folded && (settings.incompleteLog || missingAX || slow);
+  update(element("scope"), scope ? '<span class="warn">' + (missingAX ? t("本轮有观察缺少无障碍树 ") : "") +
+    (slow ? t("图片连接较慢 ") : "") + (settings.incompleteLog ? t("日志未完整保存") : "") + '</span>' : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
-  update(element("miniClose"), mini && !glass && !macOrWindows ? closeButton : "");
-  update(element("miniExpand"), mini && !glass ? expandButton : "");
+  update(element("miniClose"), mini && !glass && !macOrWindows ? closeButton() : "");
+  update(element("miniExpand"), mini && !glass ? expandButton() : "");
   const row = element("task");
   update(
     row,
@@ -245,9 +255,9 @@ function selectModel(model?: ModelChoice) {
   else bridge.send({ action: "switch_mode", mode: model.mode, request });
 }
 function copyText(text: string) {
-  if (!text) return tell("暂无可复制内容");
+  if (!text) return tell(t("暂无可复制内容"));
   bridge.copy(text);
-  tell("已复制");
+  tell(t("已复制"));
 }
 function act(action: string) {
   const previous = ui.menu;
@@ -258,6 +268,9 @@ function act(action: string) {
     return render();
   }
   switch (action) {
+    case "language":
+    case "execution":
+    case "details":
     case "appearance":
     case "about":
     case "settings":
@@ -268,9 +281,11 @@ function act(action: string) {
     case "prefs":
     case "result":
       ui.menu = previous === action ? "" : action;
+      if (ui.menu === "diagnostics") requestLogs("stats");
       break;
     case "back":
-      if (livePanel() && ["appearance", "about", "perms", "prefs"].includes(previous)) ui.menu = "settings";
+      if (previous === "details") ui.menu = "diagnostics";
+      else if (livePanel() && ["language", "appearance", "about", "perms", "prefs"].includes(previous)) ui.menu = "settings";
       else if (livePanel() && ["settings", "diagnostics"].includes(previous)) ui.menu = "commands";
       break;
     case "collapseReply":
@@ -340,6 +355,18 @@ function act(action: string) {
       bridge.send({ action });
       break;
     default:
+      if (action.startsWith("run-") && !sessionRestriction() && !settings.switching) {
+        const executionMode = action.slice(4);
+        if (settings.execution !== executionMode) {
+          settings.switching = crypto.randomUUID();
+          bridge.send({action:"switch_execution", request:settings.switching, executionMode});
+        }
+      }
+      if (action.startsWith("logs-")) {
+        ui.menu = "diagnostics";
+        requestLogs(action.slice(5));
+      }
+      if (action.startsWith("lang-")) setLanguage(Number(action.slice(5)));
       if (action.startsWith("theme-")) {
         themeChoice = Number(action.slice(6));
         localStorage.setItem("appearance", String(themeChoice));
@@ -354,21 +381,42 @@ function act(action: string) {
   render();
 }
 
+const panels = new Map<string, {task?: PanelTask, draft: string, incomplete: boolean}>();
+
+function requestLogs(op: string) {
+  if (settings.logPending) return;
+  settings.logPending = op;
+  bridge.send({action:"activity_logs", op});
+}
+
 function acknowledge(message: PanelEvent) {
   if (!settings.switching || message.request !== settings.switching) return;
   settings.switching = "";
   if (!message.success) {
     if (modelSetup.pending) {
       modelSetup.pending = "";
-      modelFeedback(asText(message.text) || "未能保存模型", true);
+      modelFeedback(hostText(message.text) || t("未能保存模型"), true);
       return;
     }
-    settings.notice = asText(message.text) || "未能开启会话";
+    settings.notice = hostText(message.text) || t("未能开启会话");
+    return;
+  }
+  if (message.type === "execution") {
+    panels.set(settings.execution, {task:activeTask, draft:editor.value, incomplete:settings.incompleteLog});
+    settings.execution = asText(message.executionMode);
+    const prior = panels.get(settings.execution);
+    clearTask();
+    activeTask = prior?.task;
+    editor.value = prior?.draft ?? "";
+    settings.incompleteLog = prior?.incomplete ?? false;
+    settings.globalInput = message.globalInput;
+    settings.conversation = asText(message.conversation);
     return;
   }
   clearTask();
   submitted = "";
   if (message.type === "mode") {
+    panels.clear();
     if (modelSetup.page) closeModelSettings();
     drafts.set(settings.current.id, editor.value);
     configure(message);
@@ -377,7 +425,7 @@ function acknowledge(message: PanelEvent) {
     settings.diagnostics = settings.asyncAgent && message.diagnostics === true;
     settings.incompleteLog = false;
     settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
-    if (dev) tell("已开启新会话");
+    if (dev) tell(t("已开启新会话"));
   }
 }
 let countdown = 0;
@@ -388,7 +436,7 @@ function voiceUpdate(event: PanelEvent) {
   voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
   voiceState.speaking = voiceState.active && event.speaking === true;
   voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
-  voiceState.preparationText = asText(event.preparationText);
+  voiceState.preparationText = hostText(event.preparationText);
   window.clearInterval(countdown);
   if (dev && voiceState.remaining > 1) {
     // Countdown is presentation only. The host alone closes the microphone.
@@ -401,7 +449,7 @@ function voiceUpdate(event: PanelEvent) {
   const text = asText(event.text);
   voiceState.transcript = voiceState.active ? text : "";
   if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
-  settings.notice = asText(event.error);
+  settings.notice = hostText(event.error);
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
@@ -422,14 +470,14 @@ function receive(message: PanelEvent) {
       return;
     case "diagnostics":
       if (message.incomplete) settings.incompleteLog = true;
-      tell(asText(message.text));
+      tell(hostText(message.text));
       break;
     case "fold":
       return act("fold");
     case "voice_model":
       voiceState.downloading = message.downloading === true;
-      voiceState.modelNotice = asText(message.notice);
-      if (message.error) settings.notice = asText(message.error);
+      voiceState.modelNotice = hostText(message.notice);
+      if (message.error) settings.notice = hostText(message.error);
       break;
     case "voice":
       voiceUpdate(message);
@@ -439,6 +487,17 @@ function receive(message: PanelEvent) {
       if (message.request) settings.checking = "";
       settings.permissions = message;
       break;
+    case "model_caps":
+      if (modelSetup.page !== "form" || message.request !== modelSetup.request) return;
+      element("capabilityHint").textContent = capabilityText(message.capabilities as PanelEvent);
+      fitWindow();
+      return;
+    case "log_result":
+      settings.logPending = "";
+      if (message.stats) settings.logStats = message.stats as PanelEvent;
+      if (message.text) tell(hostText(message.text));
+      break;
+    case "execution":
     case "mode":
     case "session":
       acknowledge(message);
@@ -464,7 +523,7 @@ function receive(message: PanelEvent) {
     default:
       if (message.type === "status" && !message.id) configurePanel(message);
       else if (message.type === "error" && !message.id) {
-        settings.notice = asText(message.text);
+        settings.notice = hostText(message.text);
         submitted = "";
       } else if (activeTask && message.id === activeTask.id) {
         if (message.type === "error" && message.restoreDraft && activeTask.question) {
@@ -540,6 +599,7 @@ if (bridge.dropdown) {
     if (ui.menu) act(action);
   });
 }
+setLanguage(languageIndex);
 bindModelForm();
 bridge.onEvent(receive);
 window.setInterval(tick, dev ? 100 : 500);
