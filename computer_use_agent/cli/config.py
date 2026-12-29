@@ -4,11 +4,14 @@
 
 import json
 import os
-import tempfile
 from importlib.resources import files
 from pathlib import Path
 
 from .models import ModelCatalog, SelectionError
+
+
+class MissingModel(ValueError):
+    """The configuration is readable, but no model has been selected."""
 
 
 def config_path() -> Path:
@@ -46,52 +49,38 @@ def _parse_yaml(text: str, path: Path | str):
 
 def _document(path: Path | None = None):
     selected = path or config_path()
-    value = {}
-    if path is not None or selected.exists():
-        text = selected.read_text(encoding="utf-8")
-        value = _parse_yaml(text, selected) if _is_yaml(selected) else json.loads(text)
+    if path is None and not selected.exists():
+        return {}
+    return parse_document(selected, selected.read_text(encoding="utf-8"))
+
+
+def parse_document(path: Path, text: str) -> dict:
+    if not text.strip():
+        return {}
+    value = _parse_yaml(text, path) if _is_yaml(path) else json.loads(text)
     if not isinstance(value, dict):
         raise TypeError("Agent configuration must be a mapping.")
     return value
 
 
+def serialize_document(path: Path, document: dict) -> str:
+    if _is_yaml(path):
+        import yaml
+
+        return yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+    return json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+
+
 def read(path: Path | None = None):
-    # A legacy client must never inherit another endpoint's credentials.
+    # Both agents use the root models. Desktop launch preferences are host-only.
     value = _document(path)
     value.pop("async_agent", None)
     return value
 
 
-def desktop_settings():
-    return _document().get("async_agent", {})
-
-
-def save_desktop_model(name, connection):
-    """Update just the panel section. Never replace a broken or unreadable config."""
-    path = config_path().resolve()
-    data = _document(path) if path.exists() else {}
-    panel = data.setdefault("async_agent", {})
-    if not isinstance(panel, dict) or not isinstance(panel.get("models", {}), dict):
-        raise TypeError("Invalid desktop settings")
-    panel["default_model"] = name
-    if connection is not None:
-        panel.setdefault("models", {})[name] = connection
-    if _is_yaml(path):
-        import yaml
-
-        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
-    else:
-        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    pending = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
-            pending = Path(out.name)
-            out.write(text)
-        pending.replace(path)
-    finally:
-        if pending is not None:
-            pending.unlink(missing_ok=True)
+def desktop_by_default():
+    preferences = _document().get("async_agent")
+    return isinstance(preferences, dict) and preferences.get("start_by_default") is True
 
 
 def load(path: Path | None = None, *, overrides=None, model_id=None):
@@ -116,7 +105,7 @@ def load(path: Path | None = None, *, overrides=None, model_id=None):
             value[key] = content
     value.update(supplied)
     if not str(value.get("model", "")).strip():
-        raise ValueError(f"Set model in {path or config_path()}, pass --model, or set MODEL_NAME.")
+        raise MissingModel(f"Set model in {path or config_path()}, pass --model, or set MODEL_NAME.")
     return value
 
 

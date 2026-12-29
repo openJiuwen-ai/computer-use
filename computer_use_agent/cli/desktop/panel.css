@@ -3,22 +3,44 @@
   box-sizing: border-box;
 }
 :root {
-  --glass: rgb(250 252 255 / 70%);
-  --field: rgb(255 255 255 / 52%);
-  --menu: rgb(250 252 255 / 87%);
-  --edge: #ffffff9e;
-  --ink: #273344;
-  --muted: #3b4b60;
-  --quiet: #415168;
-  --line: #27385126;
+  --glass: light-dark(#fafcff, #202020);
+  --field: light-dark(white, #2b2b2b);
+  --menu-solid: light-dark(#fafcff, #242424);
+  --menu: var(--menu-solid);
+  --edge: light-dark(#ffffff9e, #ffffff1f);
+  --ink: light-dark(#273344, #f3f3f3);
+  --muted: light-dark(#3b4b60, #c6c6c6);
+  --quiet: light-dark(#415168, #b5b5b5);
+  --line: light-dark(#27385126, #ffffff1f);
   --accent: #0088ff;
-  --accent-ink: #0063b6;
-  --red: #a42229;
-  --amber: #773b00;
-  --hover: #2037670c;
-  --blur: blur(20px);
+  --accent-ink: light-dark(#0063b6, #8ec8ff);
+  --stop-bg: light-dark(#fff0f0d9, #ffffffeb);
+  --stop-ink: light-dark(#a42229, #1a1a1a);
+  --amber: light-dark(#773b00, #ffc47a);
+  --hover: light-dark(#2037670c, #ffffff14);
+  --pressed: light-dark(#2037671a, #ffffff24);
+  --model-bar: light-dark(#237acb, #64b2ff);
+  --tool-bar: light-dark(#078577, #53cbb6);
+  --blur: none;
   color-scheme: light;
   --mono: "SF Mono", Menlo, monospace;
+}
+/* Follow the system on the content only, keeping the window's outer canvas transparent. */
+:is(.macos, .windows) body {
+  color-scheme: light dark;
+}
+@media (prefers-reduced-transparency: no-preference) {
+  :root:not([data-material="solid"]) {
+    --glass: light-dark(rgb(250 252 255 / 85%), rgb(39 39 39 / 94%));
+    --field: light-dark(rgb(255 255 255 / 52%), rgb(255 255 255 / 8%));
+    --menu: light-dark(rgb(250 252 255 / 87%), rgb(45 45 45 / 97%));
+  }
+  :is(.macos, .windows)[data-material="translucent"] .panel {
+    --glass: light-dark(rgb(247 249 252 / 96%), rgb(39 39 39 / 94%));
+  }
+  :root:not([data-material]) {
+    --blur: blur(20px);
+  }
 }
 body {
   margin: 0;
@@ -64,10 +86,10 @@ select:focus-visible {
 }
 button:hover {
   background: var(--hover);
-  color: #142039;
+  color: light-dark(#142039, white);
 }
 button:active {
-  background: #2037671a;
+  background: var(--pressed);
 }
 button:disabled {
   opacity: 0.44;
@@ -233,13 +255,13 @@ hr {
   align-items: center;
   gap: 8px;
   background: var(--field);
-  border: 1px solid #435d7f30;
+  border: 1px solid light-dark(#435d7f30, var(--line));
   margin: 0 12px;
   padding: 4px 9px 4px 11px;
   border-radius: 14px;
   box-shadow:
     0 1px 3px #28395409,
-    inset 0 1px #ffffff96;
+    inset 0 1px light-dark(#ffffff96, #ffffff08);
 }
 .compose:focus-within {
   border-color: #0088ff9e;
@@ -256,9 +278,6 @@ textarea {
   font-size: 14px;
   height: 21px;
   max-height: 63px;
-}
-textarea::placeholder {
-  color: #536176;
 }
 .controls {
   gap: 6px;
@@ -280,7 +299,7 @@ textarea::placeholder {
   background: #43597910;
 }
 .developer button.mic {
-  color: var(--accent);
+  color: light-dark(var(--accent), var(--accent-ink));
   background: #0088ff21;
 }
 .developer button.mic.live {
@@ -288,9 +307,9 @@ textarea::placeholder {
   color: white;
 }
 .developer button.stop {
-  background: #fff0f0d9;
+  background: var(--stop-bg);
   box-shadow: inset 0 0 0 1px #a8121814;
-  color: var(--red);
+  color: var(--stop-ink);
   border: 1px solid #ba222214;
   padding: 0 10px;
   height: 32px;
@@ -549,7 +568,7 @@ textarea::placeholder {
   width: 23px;
   min-height: 23px;
   height: 23px;
-  background: #2037670b;
+  background: var(--hover);
 }
 .turnNav .which {
   font-weight: 550;
@@ -589,8 +608,8 @@ textarea::placeholder {
   font: 12px/1.55 var(--mono);
   border-radius: 7px;
   padding: 7px 9px;
-  background: #263f6610;
-  color: #25364d;
+  background: light-dark(#263f6610, var(--hover));
+  color: light-dark(#25364d, var(--ink));
 }
 .orig.agent {
   font:
@@ -652,7 +671,7 @@ textarea::placeholder {
   letter-spacing: 0.4px;
   color: var(--muted);
   padding: 1px 3px;
-  border: 1px solid #27385132;
+  border: 1px solid light-dark(#27385132, var(--line));
   border-radius: 4px;
 }
 button.windowClose {
@@ -686,13 +705,8 @@ button.windowClose {
 .windowClose:active span {
   background: #e64d47;
 }
-.windows .panel .head {
-  grid-template-columns: 1fr auto auto;
-  gap: 4px;
-  padding-inline: 15px 8px;
-}
 .windows .head .title {
-  justify-self: start;
+  grid-column: 2;
   font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
 }
 .winClose {
@@ -713,12 +727,21 @@ button.windowClose {
   justify-self: end;
   color: var(--muted);
 }
+.headActions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 3px;
+}
 .head .icon .i {
   width: 18px;
   height: 18px;
 }
 .strip {
   padding-left: 9px;
+}
+:is(.macos, .windows) .strip {
+  padding-left: 19px;
 }
 .pop.commands {
   top: 35px;
@@ -762,7 +785,7 @@ button.windowClose {
 }
 button.mic:not(.live):hover,
 .turnNav button:not(:disabled):hover {
-  background: #20376719;
+  background: var(--pressed);
 }
 .tabs button:hover,
 .foot button:hover {
@@ -791,46 +814,20 @@ button.mic:not(.live):hover,
 .release.panel {
   border-radius: 21px;
 }
+:is(.macos, .windows) .panel {
+  border-color: transparent;
+  box-shadow: none;
+}
 .release .head {
   padding: 5px 10px 0;
   height: 34px;
 }
 .release .head .title {
   letter-spacing: -0.16px;
-  color: #354356;
+  color: light-dark(#354356, var(--ink));
 }
 .body {
   padding: 4px 10px 10px;
-}
-#credentials {
-  padding: 6px 16px 14px;
-}
-#credentials label {
-  display: block;
-  margin-bottom: 5px;
-  font-weight: 550;
-}
-#credentials input,
-#credentials select {
-  width: 100%;
-  height: 34px;
-  margin-bottom: 10px;
-  padding: 4px 8px;
-  background: var(--field);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-#credentials .note {
-  margin: 0 0 10px;
-}
-#credentials button {
-  flex: 1;
-  min-height: 30px;
-}
-#applyKey {
-  color: white;
-  background: var(--accent-ink);
 }
 #scope:not(:empty) {
   padding: 2px 16px 3px;
@@ -858,7 +855,7 @@ button.mic:not(.live):hover,
   border-radius: 15px;
   background: var(--field);
   box-shadow:
-    inset 0 0 0 1px #2a507021,
+    inset 0 0 0 1px light-dark(#2a507021, #ffffff1a),
     0 1px 3px #18375808;
 }
 .field:focus-within {
@@ -875,7 +872,7 @@ button.mic:not(.live):hover,
   scrollbar-width: thin;
 }
 textarea::placeholder {
-  color: #536176;
+  color: light-dark(#536176, var(--quiet));
   opacity: 1;
 }
 .round {
@@ -926,9 +923,9 @@ textarea::placeholder {
   animation-duration: 0.42s;
 }
 .round.stop {
-  background: #fff0f0d9;
+  background: var(--stop-bg);
   box-shadow: inset 0 0 0 1px #a8121814;
-  color: var(--red);
+  color: var(--stop-ink);
 }
 .round.stop.labeled {
   width: auto;
@@ -940,16 +937,16 @@ textarea::placeholder {
 }
 .developer button.stop:hover,
 .round.stop:hover {
-  background: #ffdfde;
-  color: #a3282b;
+  background: light-dark(#ffdfde, white);
+  color: light-dark(#a3282b, var(--stop-ink));
 }
 .mute {
   color: var(--muted);
-  box-shadow: inset 0 0 0 1px #263f611a;
+  box-shadow: inset 0 0 0 1px light-dark(#263f611a, var(--line));
   background: transparent;
 }
 .mute:hover {
-  color: #303f53;
+  color: light-dark(#303f53, white);
   background: var(--hover);
 }
 .issue {
@@ -974,6 +971,10 @@ textarea::placeholder {
   cursor: grab;
   touch-action: none;
 }
+:is(.macos, .windows) .mini {
+  /* Align the text with the expanded editor's body and field insets. */
+  padding-left: 20px;
+}
 .mini .grow {
   min-width: 0;
 }
@@ -990,7 +991,7 @@ textarea::placeholder {
 .mini .field:focus-within {
   box-shadow: none;
 }
-.mini:has(.field:focus-within) {
+html:not(.macos, .windows) .mini:has(.field:focus-within) {
   border-radius: 28px;
   box-shadow: inset 0 0 0 1px #0088ff60;
 }
@@ -1106,24 +1107,6 @@ textarea,
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
-[data-material="translucent"] {
-  --glass: rgb(250 252 255 / 85%);
-  --blur: none;
-}
-[data-material="solid"] {
-  --glass: #fafcff;
-  --field: white;
-  --menu: #fafcff;
-  --blur: none;
-}
-@media (prefers-reduced-transparency: reduce) {
-  :root {
-    --glass: #fafcff;
-    --field: white;
-    --menu: #fafcff;
-    --blur: none;
-  }
-}
 .panel {
   display: flow-root;
 }
@@ -1197,73 +1180,48 @@ textarea,
 .pop .option small {
   white-space: nowrap;
 }
+.panel button[aria-expanded="true"] {
+  background: light-dark(#34517416, var(--hover));
+  color: var(--accent-ink);
+}
+.dropdown {
+  overflow: auto;
+  scrollbar-width: none;
+}
+.dropdown .pop {
+  position: static;
+  width: 276px;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 0.5px #2638502b;
+}
+.dropdown .pop.commands {
+  width: 220px;
+  padding: 5px;
+}
+.dropdown .commands button {
+  border-radius: 6px;
+  height: 30px;
+}
+.dropdown .commands :is([data-act="model"], [data-act="perms"], [data-act="diagnostics"])::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-top: 1.5px solid;
+  border-right: 1.5px solid;
+  transform: rotate(45deg);
+  margin-right: 3px;
+  opacity: 0.65;
+}
+.dropdown .commands button:is(:hover, :focus-visible):enabled {
+  background: #0063b6;
+  color: white;
+  outline: none;
+}
+.dropdown .commands button:is(:hover, :focus-visible) .shortcut {
+  opacity: 0.9;
+}
 textarea {
   user-select: text;
-}
-/* Windows command bar uses a dark capsule with a visible mic and labeled stop. */
-.windows .release.panel,
-.windows .release .pop,
-.windows .toast {
-  --glass: rgb(39 39 39 / 94%);
-  --field: rgb(255 255 255 / 8%);
-  --menu: rgb(45 45 45 / 97%);
-  --edge: rgb(255 255 255 / 12%);
-  --ink: #f3f3f3;
-  --muted: #c6c6c6;
-  --quiet: #b5b5b5;
-  --line: rgb(255 255 255 / 12%);
-  --hover: rgb(255 255 255 / 8%);
-  --accent-ink: #8ec8ff;
-  --amber: #ffc47a;
-  color-scheme: dark;
-  font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-}
-.windows .release.panel {
-  border-radius: 28px;
-  box-shadow:
-    inset 0 0 0 1px rgb(255 255 255 / 10%),
-    0 10px 28px rgb(0 0 0 / 28%);
-}
-.windows .release .head .title,
-.windows .release textarea {
-  color: var(--ink);
-}
-.windows .release textarea::placeholder,
-.windows .release .muted {
-  color: #a3a3a3;
-}
-.windows .release button:hover {
-  color: #fff;
-}
-.windows .release .winClose {
-  color: #d0d0d0;
-}
-.windows .release .field {
-  background: var(--field);
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%);
-}
-.windows .release .round.listening {
-  color: #d6ebff;
-  background: rgb(0 136 255 / 22%);
-}
-.windows .release .round.stop {
-  background: rgb(255 255 255 / 92%);
-  color: #1a1a1a;
-  box-shadow: none;
-}
-.windows .release .round.stop:hover {
-  background: #fff;
-  color: #1a1a1a;
-}
-.windows .release .round.stop .i {
-  color: #1a1a1a;
-}
-html.windows[data-material="solid"] .release.panel,
-html.windows[data-material="solid"] .release .pop,
-html.windows[data-material="solid"] .toast {
-  --glass: #202020;
-  --field: #2b2b2b;
-  --menu: #242424;
 }
 #miniClose,
 #miniExpand,
@@ -1320,10 +1278,10 @@ html.windows[data-material="solid"] .toast {
   height: 10px;
   border-radius: 3px;
   background: #617e9b12;
-  color: #237acb;
+  color: var(--model-bar);
 }
 .timingRow.tool svg {
-  color: #078577;
+  color: var(--tool-bar);
 }
 .timingRow rect {
   fill: currentColor;
@@ -1360,10 +1318,10 @@ html.windows[data-material="solid"] .toast {
   height: 7px;
   margin-right: 4px;
   border-radius: 2px;
-  background: #237acb;
+  background: var(--model-bar);
 }
 .timingLegend > span:last-child::before {
-  background: #078577;
+  background: var(--tool-bar);
 }
 .timingRow.speechPoint,
 .timingRow.speechPoint svg {
@@ -1371,4 +1329,154 @@ html.windows[data-material="solid"] .toast {
 }
 .log .last {
   overflow-wrap: anywhere;
+}
+
+/* Model setup stays inside the panel so that only the main renderer owns form data. */
+.panel:has(#modelSettings:not([hidden])) .head button:not([data-act="close"]) {
+  display: none;
+}
+#modelSettings {
+  padding: 12px 17px 16px;
+  font-size: 12px;
+}
+.modelHeading {
+  margin-bottom: 12px;
+}
+.modelHeading h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+#modelSettings fieldset {
+  display: grid;
+  gap: 11px;
+  border: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.modelColumns {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  gap: 10px;
+}
+#modelForm label {
+  color: var(--muted);
+  min-width: 0;
+}
+#modelForm :where(input:not([type="checkbox"]), select) {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  height: 33px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  user-select: text;
+}
+#modelForm label:has(> select) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 5px;
+}
+#modelForm select {
+  grid-area: 2 / 1;
+  appearance: none;
+  margin-top: 0;
+  padding-inline-end: 28px;
+}
+/* Chromium draws the option list on a separate surface from the translucent panel. */
+#modelForm select option {
+  color: var(--ink);
+  background-color: var(--menu-solid);
+}
+#modelForm select + svg {
+  grid-area: 2 / 1;
+  place-self: center end;
+  margin-inline-end: 8px;
+  pointer-events: none;
+}
+#modelForm select[disabled] {
+  cursor: default;
+  padding-inline-end: 9px;
+}
+#modelForm select[disabled] + svg {
+  display: none;
+}
+#modelForm :is(input, select):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+#modelForm input::placeholder {
+  color: var(--quiet);
+  opacity: 0.8;
+}
+#clearKeyLabel {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+#clearKey {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.modelNote {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#modelStatus:not(:empty) {
+  margin-top: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#modelSettings button {
+  padding: 0 8px;
+  color: var(--accent-ink);
+}
+#modelSettings button.danger {
+  color: light-dark(#a42229, #ffaaa5);
+}
+.modelActions button,
+#modelList > button {
+  flex: 1;
+  height: 34px;
+  font-weight: 550;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+#modelSettings button.primary {
+  background: #006bc9;
+  color: white;
+  border-color: transparent;
+}
+#modelSettings button.primary:hover {
+  background: #005fb5;
+}
+#modelRows {
+  display: grid;
+  gap: 8px;
+  max-height: 345px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+#modelRows section {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px 10px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+}
+#modelRows .row:last-child {
+  justify-content: flex-end;
+  gap: 0;
 }

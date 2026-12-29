@@ -6,7 +6,9 @@ interface Window {
     dev: boolean;
     windows: boolean;
     voice: boolean;
-    material: "glass" | "translucent" | "solid";
+    material: "translucent" | "solid";
+    dropdown?(menu?: import("./dropdown").Dropdown): void;
+    onMenuAction(callback: (action: string) => void): void;
     send(message: PanelEvent): void;
     onEvent(handler: (message: PanelEvent) => void): void;
     resize(width: number, height: number): void;
@@ -21,7 +23,12 @@ interface ModelChoice {
   label?: string;
   model?: string;
   protocol?: string;
-  ready?: boolean;
+  provider?: string;
+  region?: string;
+  workspaceId?: string;
+  baseUrl?: string;
+  hasKey?: boolean;
+  editable?: boolean;
 }
 interface ToolCall {
   id: string;
@@ -54,6 +61,9 @@ const settings = {
   diagnostics: false,
   incompleteLog: false,
   catalog: false,
+  manageModels: false,
+  chatOnly: false,
+  defaultModel: "",
   models: [] as ModelChoice[],
   current: { id: "", mode: "normal" } as ModelChoice,
   globalInput: undefined as unknown,
@@ -76,7 +86,7 @@ const voiceState = {
   transcript: "",
   remaining: 0,
 };
-const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "", setup: "" };
+const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "" };
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
@@ -87,17 +97,20 @@ function configure(event: PanelEvent) {
   settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
   settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
-  settings.catalog = Array.isArray(event.models) && event.models.length > 0;
+  settings.manageModels = event.manageModels === true;
+  settings.chatOnly = event.chatOnly === true;
+  settings.defaultModel = asText(event.defaultModel);
+  settings.catalog = Array.isArray(event.models) && (settings.manageModels || event.models.length > 0);
   settings.models = settings.catalog
     ? (event.models as ModelChoice[])
     : [
         { id: "normal", mode: "normal", model: asText(event.model), label: asText(event.model) || "对话模型" },
         { id: "realtime", mode: "realtime", label: asText(event.profile) || "语音对话模型" },
       ];
-  settings.current = settings.models.find((m) => m.id === (event.modelId ?? mode)) ?? { id: mode, mode };
+  const id = asText(event.modelId ?? mode);
+  settings.current = settings.models.find((m) => m.id === id) ?? { id, mode };
   settings.globalInput = event.globalInput;
   settings.configured = event.configured !== false;
-  ui.setup = settings.asyncAgent && !settings.configured ? settings.current.id : "";
   settings.configError = asText(event.configError);
   settings.conversation = asText(event.conversation) || asText(event.sessionId) || asText(event.generation);
 }

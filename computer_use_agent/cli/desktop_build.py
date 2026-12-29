@@ -109,7 +109,8 @@ def desktop_command(*, dev=False, realtime=False):
         home = Path(packaged)
         root = home / "ui"
         binary = home / "electron/electron.exe"
-        required = [root / name for name in ("dist/main.js", "index.html", "package.json", "panel.css")]
+        assets = ("dist/main.js", "index.html", "dropdown.html", "package.json", "panel.css")
+        required = [root / name for name in assets]
         if sys.platform == "darwin":
             binary = home / "Electron.app/Contents/MacOS/Electron"
             native = home / "Panel.app"
