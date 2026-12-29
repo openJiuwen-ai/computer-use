@@ -12,7 +12,7 @@ from uuid import uuid4
 from computer_use.realtime_interface import Runtime
 
 from . import POLICY
-from .archive import Archive
+from .archive import Archive, failure_details
 from .common import client, error, resolve_provider
 from .history import History
 from .journal import Journal
@@ -133,10 +133,6 @@ class AsyncAgent:
             self._session = self._stop = self.journal.trace = None
 
     async def _turn(self, http, goal):
-        folder = None
-        if self.log_path:
-            folder = self.log_path / str(self.journal.turn + 1)
-            folder.mkdir(mode=0o700, parents=True, exist_ok=False)
         port = Runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
         session = self._session = Serial(
             port,
@@ -151,8 +147,15 @@ class AsyncAgent:
         )
         trace = session.t
         trace.log["policy"] = POLICY
-        if folder:
-            trace.archive = Archive(folder, trace.log)
+        if self.log_path:
+            folder = self.log_path / str(self.journal.turn)
+            try:
+                self.log_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                folder.mkdir(mode=0o700)
+                trace.log.update(platform=sys.platform, conversation=self.log_path.name)
+                trace.archive = Archive(folder, trace.log)
+            except OSError as exc:
+                self._notify("diagnostic_error", error=type(exc).__name__)
         try:
             opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
             try:
@@ -168,8 +171,14 @@ class AsyncAgent:
                 await asyncio.to_thread(port.close)
         except BaseException as exc:
             result = {"status": "error", "reason": error(exc), "issued": session.issued, "elapsed": trace.now()}
+            if trace.archive:
+                trace.log["failure"] = failure_details(exc)
             self.journal.add("runtime", "error", **result)
             raise
         finally:
-            if folder:
-                await trace.archive.close(result)
+            if trace.archive:
+                try:
+                    await trace.archive.close(result)
+                except (OSError, TypeError, ValueError) as exc:
+                    # Diagnostic storage must not replace the original result or trigger a replay.
+                    self._notify("diagnostic_error", error=type(exc).__name__)

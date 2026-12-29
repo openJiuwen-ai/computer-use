@@ -136,6 +136,33 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             __main__.main()
             self.assertEqual(output.buffer.getvalue().decode().strip(), "完成 ✅")
 
+    async def test_failure_archive_includes_http_context_without_private_data(self):
+        self.mock(
+            lambda req: httpx.Response(400, json={"error": {"code": "bad_input", "message": "PRIVATE"}}), Screen()
+        )
+        folder = self.enterContext(TemporaryDirectory())
+        agent = AsyncAgent(scope="desktop", log_dir=folder, api_key="OFFLINE-SECRET")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
+            await agent.run("choose West")
+        turn = json.loads(gzip.decompress((agent.log_path / "1/session.json.gz").read_bytes()))
+        self.assertEqual(turn["result"]["status"], "error")
+        self.assertEqual(turn["calls"][0]["status"], 400)
+        self.assertEqual(turn["calls"][0]["code"], "bad_input")
+        self.assertTrue(turn["screens"])
+        self.assertEqual(turn["observation"], "hybrid")
+        self.assertIn("wire.py", pack(turn["failure"]))
+        self.assertNotIn("OFFLINE-SECRET", pack(turn))
+        self.assertNotIn("PRIVATE", pack(turn))
+
+    async def test_archive_write_failure_does_not_replace_task_result(self):
+        self.mock(lambda req: stream("done West"), Screen())
+        folder = self.enterContext(TemporaryDirectory())
+        events = []
+        agent = AsyncAgent(scope="desktop", log_dir=folder, api_key="offline", on_event=lambda k, **d: events.append(k))
+        with patch(MODULE + ".Archive._finish", side_effect=OSError("disk full")):
+            self.assertEqual((await agent.run("choose West"))["answer"], "West")
+        self.assertIn("diagnostic_error", events)
+
     async def test_model_wire_history_and_archive(self):
         replies = ["fact choose West\nclick 2", "think：check", "done West", "done confirmed"]
         requests = []

@@ -18,7 +18,10 @@ def write(text):
 
 
 def notify(kind, **data):
-    if kind == "accepted":
+    if kind == "diagnostic_error":
+        sys.stderr.write(f"本轮诊断日志未能完整保存（{data['error']}）。\n")
+        sys.stderr.flush()
+    elif kind == "accepted":
         write("已收到")
     elif kind == "observation_error" and data.get("code") == "missing_ax":
         sys.stderr.write(data["reason"] + "\n")

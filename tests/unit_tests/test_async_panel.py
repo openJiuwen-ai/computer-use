@@ -4,6 +4,7 @@
 import asyncio
 import json
 import sys
+import zipfile
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
@@ -171,6 +172,60 @@ def test_provider_http_error_shows_code_without_body(monkeypatch):
         await session.close()
 
     asyncio.run(run())
+
+
+def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    models = AsyncModels()
+    sent = []
+    root = tmp_path / ".computer-use" / "diagnostics" / "async-agent"
+
+    async def commands():
+        assert not root.exists()
+        yield {"action": "new_session", "request": "on", "diagnostics": True, "logDir": "/ignored"}
+        assert sent[-1]["success"] and sent[-1]["diagnostics"]
+        generation = sent[-1]["generation"]
+        yield {"action": "export_diagnostics", "generation": "stale"}
+        assert sent[-1]["request"] == "on"
+        yield {"action": "export_diagnostics", "generation": generation}
+        assert sent[-1]["type"] == "diagnostics" and not sent[-1].get("file")
+        # Use actual session paths but no desktop or network calls.
+        folder = opened[-1].agent.log_path
+        assert folder.parent == root
+        for part in ("1", "2", "3"):
+            (folder / part).mkdir(parents=True)
+        (folder / "1/session.json.gz").write_bytes(b"first")
+        (folder / "2/session.json.gz").write_bytes(b"second")
+        (folder / "3/session.json.gz.partial").write_bytes(b"private")
+        (folder / "private.txt").write_bytes(b"not a turn")
+        yield {"action": "export_diagnostics", "generation": generation}
+        with zipfile.ZipFile(sent[-1]["file"]) as bundle:
+            assert sorted(bundle.namelist()) == ["1/session.json.gz", "2/session.json.gz"]
+            assert bundle.read("2/session.json.gz") == b"second"
+        yield {"action": "new_session", "generation": generation, "request": "off"}
+        assert sent[-1]["success"] and not sent[-1]["diagnostics"]
+        assert opened[-1].agent.log_path is None
+        yield {"action": "export_diagnostics", "generation": sent[-1]["generation"]}
+        assert not sent[-1].get("file")
+
+    async def lines():
+        async for event in commands():
+            yield json.dumps(event).encode() + b"\n"
+
+    opened = []
+
+    @asynccontextmanager
+    async def start(*args, **kwargs):
+        async with models.open(*args, **kwargs) as session:
+            opened.append(session)
+            yield session
+
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), catalog=models, normal=start))
+    assert opened[0].agent.log_path is None
+    assert "test-only" not in str(sent)
 
 
 def test_custom_model_setup_validates_and_replaces_the_whole_connection(monkeypatch):

@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen } from "electron";
+import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, screen, shell } from "electron";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -100,7 +100,14 @@ function launch() {
     } catch {
       return;
     }
-    if (message && typeof message.type === "string") bridge.host(message);
+    // Only the Python host selects a local diagnostic file. Renderer commands never carry paths.
+    if (message?.type === "diagnostics" && typeof message.file === "string") {
+      shell.showItemInFolder(message.file);
+    } else if (message?.type === "diagnostics" && typeof message.folder === "string") {
+      void shell.openPath(message.folder).then((error) => {
+        if (error) view({ type: "diagnostics", text: "无法打开日志目录。" });
+      });
+    } else if (message && typeof message.type === "string") bridge.host(message);
   });
   input.on("close", () => app.quit());
   process.stdout.on("error", () => app.quit());

@@ -106,11 +106,13 @@ function render() {
     (element("applyKey") as HTMLButtonElement).disabled = !!settings.switching;
   } else apiKey.value = "";
   const missingAX = visibleTask()?.missingAX;
-  const scope = settings.asyncAgent && !setup && !ui.folded && (!running() || missingAX);
+  const scope = settings.asyncAgent && !setup && (settings.diagnostics || (!ui.folded && (!running() || missingAX)));
+  const logStatus = settings.incompleteLog ? "日志不完整" : "● 诊断记录中";
   update(
     element("scope"),
     scope
-      ? `<div class="row">${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : "全局键鼠 · 截图与无障碍树"}
+      ? `<div class="row">${settings.diagnostics ? `<span class="warn">${logStatus}</span>` : ""}
+        ${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : settings.diagnostics ? "全局键鼠" : "全局键鼠 · 截图与无障碍树"}
         ${button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
       : "",
   );
@@ -139,7 +141,7 @@ function checkPermissions(guide = false) {
   settings.checking = crypto.randomUUID();
   bridge.send({ action: guide ? "open_permission_guide" : "check_permissions", request: settings.checking });
 }
-function selectModel(model?: ModelChoice) {
+function selectModel(model?: ModelChoice, diagnostics = false) {
   if (settings.switching || ui.setup) return;
   const restriction = sessionRestriction();
   if (restriction) {
@@ -153,7 +155,7 @@ function selectModel(model?: ModelChoice) {
   if (model && model.id === settings.current.id) return;
   const request = crypto.randomUUID();
   settings.switching = request;
-  if (!model) bridge.send({ action: "new_session", request });
+  if (!model) bridge.send({ action: "new_session", request, diagnostics });
   else if (settings.catalog) bridge.send({ action: "switch_model", modelId: model.id, request });
   else bridge.send({ action: "switch_mode", mode: model.mode, request });
 }
@@ -188,6 +190,7 @@ function act(action: string) {
       break;
     }
     case "commands":
+    case "diagnostics":
     case "model":
     case "perms":
     case "prefs":
@@ -203,6 +206,13 @@ function act(action: string) {
       break;
     case "new":
       selectModel();
+      break;
+    case "toggleDiagnostics":
+      selectModel(undefined, !settings.diagnostics);
+      break;
+    case "open_diagnostics":
+    case "export_diagnostics":
+      bridge.send({ action });
       break;
     case "refresh":
     case "guide":
@@ -276,6 +286,8 @@ function acknowledge(message: PanelEvent) {
     configure(message);
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
+    settings.diagnostics = settings.asyncAgent && message.diagnostics === true;
+    settings.incompleteLog = false;
     settings.conversation = asText(message.conversation) || asText(message.sessionId) || asText(message.generation);
     if (dev) tell("已开启新会话");
   }
@@ -307,6 +319,10 @@ function voiceUpdate(event: PanelEvent) {
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
+    case "diagnostics":
+      if (message.incomplete) settings.incompleteLog = true;
+      tell(asText(message.text));
+      break;
     case "fold":
       return act("fold");
     case "voice_model":

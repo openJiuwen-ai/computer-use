@@ -337,7 +337,20 @@ function popup() {
       return `<div class="pop commands" role="group" aria-label="更多操作">
         ${dev ? "" : issueView()}
         ${item("new", "new", "新会话", restriction || mod + "N", !!restriction)}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
-        ${extra}${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
+        ${extra}${settings.asyncAgent ? item("diagnostics", "term", "诊断日志", settings.diagnostics ? "开启" : "关闭") : ""}
+        ${item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",")}</div>`;
+    }
+    case "diagnostics": {
+      title = "诊断日志";
+      const restriction = sessionRestriction();
+      const on = settings.diagnostics;
+      body = note("仅保存在本机，包含对话、截图、无障碍树、模型请求、操作回执和耗时。可能包含敏感信息，请在分享前检查。");
+      body += note("仅对当前诊断会话生效。新建普通会话、切换模型或退出后关闭，已存日志保留。");
+      if (restriction) body += note(restriction);
+      body += "<hr>" + item("toggleDiagnostics", "new", on ? "关闭并新建会话" : "开启并新建会话", "", !!restriction || !settings.configured);
+      if (on) body += item("export_diagnostics", "down", "导出本会话 ZIP", "", !!restriction);
+      body += item("open_diagnostics", "right", "打开日志目录", "", !!restriction);
+      break;
     }
     case "model": {
       title = "选择模型";

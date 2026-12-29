@@ -51,6 +51,8 @@ const dev = bridge.dev;
 const drafts = new Map<string, string>();
 const settings = {
   asyncAgent: false,
+  diagnostics: false,
+  incompleteLog: false,
   catalog: false,
   models: [] as ModelChoice[],
   current: { id: "", mode: "normal" } as ModelChoice,
@@ -72,6 +74,8 @@ const modelName = (model: ModelChoice) => model.label?.trim() || model.model || 
 
 function configure(event: PanelEvent) {
   settings.asyncAgent = event.asyncAgent === true;
+  settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
+  settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
   settings.catalog = Array.isArray(event.models) && event.models.length > 0;
   settings.models = settings.catalog

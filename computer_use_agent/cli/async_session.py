@@ -4,7 +4,10 @@
 import asyncio
 import os
 import re
+import tempfile
+import zipfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from computer_use_agent.async_agent.common import PROVIDERS, resolve_provider
@@ -12,6 +15,32 @@ from computer_use_agent.async_agent.common import PROVIDERS, resolve_provider
 from .models import ModelCatalog, SelectionError
 from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED
+
+
+def _diagnostic_root():
+    return Path.home() / ".computer-use" / "diagnostics" / "async-agent"
+
+
+def _export_conversation(folder):
+    # Each finalized turn is already compressed. Never sweep in other conversations or partial writes.
+    turns = [
+        p
+        for p in folder.glob("*/session.json.gz")
+        if p.parent.name.isdecimal() and not p.parent.is_symlink() and not p.is_symlink() and p.is_file()
+    ]
+    if not turns:
+        return None
+    target = folder.parent / f"async-{folder.name}.zip"
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, "w") as bundle:
+            for turn in sorted(turns, key=lambda p: int(p.parent.name)):
+                bundle.write(turn, turn.relative_to(folder))
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return target
 
 
 class AsyncModels(ModelCatalog):
@@ -61,9 +90,9 @@ class AsyncModels(ModelCatalog):
         return provider
 
     @asynccontextmanager
-    async def open(self, send, key):
+    async def open(self, send, key, *, diagnostics=False):
         connection = self._custom if key == "custom" else {}
-        session = AsyncSession(send, key, self._keys.get(key), **connection)
+        session = AsyncSession(send, key, self._keys.get(key), diagnostics=diagnostics, **connection)
         try:
             yield session
         finally:
@@ -75,7 +104,7 @@ class AsyncSession:
 
     scope_hint = "桌面助手 · 全局键鼠开启"
 
-    def __init__(self, publish, provider, key, *, base_url=None, model=None):
+    def __init__(self, publish, provider, key, *, base_url=None, model=None, diagnostics=False):
         self.publish = publish
         self.conversation = uuid4().hex
         self.revision = 0
@@ -84,6 +113,7 @@ class AsyncSession:
         self.worker = None
         self.closed = self.stopping = False
         self.missing_ax = False
+        self.diagnostics = diagnostics
         self.agent = None
         if key or base_url:
             from computer_use_agent.async_agent import AsyncAgent
@@ -95,8 +125,25 @@ class AsyncSession:
                 api_key=key,
                 base_url=base_url,
                 model=model,
+                log_dir=_diagnostic_root() if diagnostics else None,
                 on_event=self.event,
             )
+
+    async def diagnostic_action(self, action):
+        if self.busy:
+            return self.publish({"type": "diagnostics", "text": "请在任务结束后查看日志。"})
+        try:
+            if action == "open_diagnostics":
+                root = _diagnostic_root()
+                if root.is_dir():
+                    return self.publish({"type": "diagnostics", "folder": str(root)})
+            elif self.diagnostics and self.agent:
+                path = await asyncio.to_thread(_export_conversation, self.agent.log_path)
+                if path:
+                    return self.publish({"type": "diagnostics", "file": str(path)})
+            self.publish({"type": "diagnostics", "text": "暂无已保存的诊断日志。"})
+        except OSError:
+            self.publish({"type": "diagnostics", "text": "无法访问诊断日志，请检查磁盘空间和目录权限。"})
 
     @property
     def busy(self):
@@ -117,6 +164,11 @@ class AsyncSession:
             )
 
     def event(self, kind, **data):
+        if kind == "diagnostic_error":
+            self.publish(
+                {"type": "diagnostics", "incomplete": True, "text": "本轮日志未完整保存，请检查磁盘空间和目录权限。"}
+            )
+            return
         if self.stopping or data.get("actor") in {"supervisor", "summary"}:
             return
         if kind == "observation_error" and data.get("code") == "missing_ax":

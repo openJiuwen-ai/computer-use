@@ -195,6 +195,10 @@ export class Bridge {
   command(msg: Frame) {
     const { action, request } = msg;
     switch (action) {
+      case "open_diagnostics":
+      case "export_diagnostics":
+        if (this.asyncAgent && !this.switching && !this.busy) this.write({ action });
+        break;
       case "check_permissions":
       case "open_permission_guide":
         this.ports.native({ action: "permissions" });
@@ -223,7 +227,10 @@ export class Bridge {
           break;
         }
         this.switching = request;
-        this.write({ action, request, mode: msg.mode, modelId: msg.modelId });
+        this.write({
+          action, request, mode: msg.mode, modelId: msg.modelId,
+          ...(action === "new_session" && this.asyncAgent && msg.diagnostics === true ? { diagnostics: true } : {}),
+        });
         break;
       case "submit":
         if (typeof msg.text !== "string" || !msg.text.trim()) return;

@@ -5,8 +5,22 @@ import gzip
 import queue
 import shutil
 import tempfile
+import traceback
+from pathlib import Path
 
 from .common import pack
+
+
+def failure_details(exc):
+    """Capture the failing stage without serializing exception locals, HTTP headers or private responses."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    result = {
+        "type": type(exc).__name__,
+        "frames": [f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames],
+    }
+    if isinstance(exc, BaseExceptionGroup):
+        result["errors"] = [failure_details(child) for child in exc.exceptions]
+    return result
 
 
 class Archive:
@@ -19,13 +33,14 @@ class Archive:
     def screen(self, checksum, image):
         # A follow-up may send only a server file ID. Keep the decision image
         # independently inspectable after the conversation's files expire.
-        if checksum not in self.seen:
+        if not self.worker.done() and checksum not in self.seen:
             self.seen.add(checksum)
             self.pending.put(("screen", checksum, image))
 
     def seal(self, meta, body):
         # The transport discards hidden reasoning before we see the record.
-        self.pending.put(("call", meta.copy(), body))
+        if not self.worker.done():
+            self.pending.put(("call", meta.copy(), body))
 
     async def close(self, result):
         self.pending.put(None)

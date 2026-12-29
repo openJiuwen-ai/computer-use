@@ -368,7 +368,7 @@ async def serve(
     active = None
     ordinary_settings = None
 
-    async def open_model(stack, key, send):
+    async def open_model(stack, key, send, *, diagnostics=False):
         nonlocal ordinary_settings
         if modes.get(key) == "normal":
             if normal is None:
@@ -378,6 +378,8 @@ async def serve(
                 return await stack.enter_async_context(
                     _ordinary(ordinary_settings, send, **({"dev": True} if dev else {}))
                 )
+            if diagnostics:
+                return await stack.enter_async_context(normal(send, key, diagnostics=True))
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
@@ -450,6 +452,9 @@ async def serve(
                 continue
             if event.get("generation") != generation:
                 continue
+            if event.get("action") in ("export_diagnostics", "open_diagnostics") and fields.get("asyncAgent"):
+                await active.diagnostic_action(event["action"])
+                continue
             if event.get("action") in ("switch_model", "switch_mode", "new_session", "configure_model"):
                 # Always acknowledge the request so the panel can leave its pending state on failure.
                 key = _selection(event, selected, modes, catalog)
@@ -463,9 +468,11 @@ async def serve(
                 if key is None:
                     ready, reason = None, "请选择列表中的其他模型。"
                 elif fresh and not configured:
-                    ready, reason = None, active.config_error
+                    ready, reason = None, getattr(active, "config_error", None) or "请先配置模型。"
                 else:
-                    ready, reason = await _switch(key, active, open_model, write)
+                    record = fresh and fields.get("asyncAgent") and event.get("diagnostics") is True
+                    opener = partial(open_model, diagnostics=True) if record else open_model
+                    ready, reason = await _switch(key, active, opener, write)
                 if ready:
                     previous = stack
                     active, generation, stack = ready
@@ -478,6 +485,7 @@ async def serve(
                     send(
                         {
                             "type": "session",
+                            "diagnostics": getattr(active, "diagnostics", False),
                             "success": bool(ready),
                             "request": event.get("request"),
                             "text": reason,

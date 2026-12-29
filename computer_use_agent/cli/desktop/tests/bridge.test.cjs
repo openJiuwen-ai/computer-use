@@ -778,6 +778,24 @@ test("both panels deliver dictation to the agent and show the submitted task on 
   }
 });
 
+test("recording requires an explicit new desktop conversation, never a renderer-supplied path", () => {
+  const host = [];
+  const bridge = new Bridge({host: msg => host.push(msg), native() {}, view() {}, releaseFocus() {}}, false);
+  bridge.host({type: "status", asyncAgent: true, configured: true});
+  bridge.command({action: "new_session", request: "on", diagnostics: true, logDir: "/ignored"});
+  assert.equal(host.at(-1).diagnostics, true);
+  assert.equal(host.at(-1).logDir, undefined);
+  bridge.host({type:"session", request:"on", success:true, generation:"a", diagnostics:true});
+  bridge.command({action:"export_diagnostics", file:"/ignored"});
+  assert.deepEqual(host.at(-1), {action:"export_diagnostics", generation:"a"});
+  bridge.command({action:"new_session", request:"off"});
+  assert.ok(!host.at(-1).diagnostics);
+  const mic = setup();
+  mic.bridge.host({type:"status", asyncAgent:true, configured:true});
+  mic.bridge.command({action:"new_session", request:"busy", diagnostics:true});
+  assert.ok(!mic.host.some(m => m.diagnostics));
+});
+
 test("custom model connection settings travel only to the desktop host", () => {
   const host = [], view = [];
   const bridge = new Bridge({

@@ -23,6 +23,23 @@ function panel(dev = true, voice = false, windows = false) {
   );
 }
 
+test("diagnostics show recording scope and privacy before opt-in and export only in the active session", () => {
+  const { configure, ui, popup } = panel(false);
+  ui.menu = "commands";
+  assert.doesNotMatch(popup(), /诊断日志/);
+  configure({type:"status", asyncAgent:true, configured:true});
+  assert.match(popup(), /诊断日志/);
+  ui.menu = "diagnostics";
+  assert.match(popup(), /截图、无障碍树/);
+  assert.match(popup(), /开启并新建会话/);
+  assert.doesNotMatch(popup(), /导出本会话/);
+  configure({type:"session", asyncAgent:true, configured:true, diagnostics:true});
+  assert.match(popup(), /关闭并新建会话/);
+  assert.match(popup(), /导出本会话 ZIP/);
+  configure({type:"mode", asyncAgent:true, configured:true});
+  assert.doesNotMatch(popup(), /导出本会话/);
+});
+
 test("live timing shares follow the active call and freeze when it ends", () => {
   const { timingShares } = panel();
   const tool = { start: 800, call: { id: "a", name: "read" } };
