@@ -107,7 +107,7 @@ def test_desktop_uses_chat_client_fields_and_excludes_implicit_responses():
 def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monkeypatch, auth_mode, expected):
     from computer_use_agent.cli import model_probe
 
-    monkeypatch.setattr(model_probe, "sample", lambda *_: ["红", "蓝"])
+    monkeypatch.setattr(model_probe, "sample", lambda *_: [("红", "red"), ("蓝", "blue")])
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     client = {"auth_mode": auth_mode, "custom_headers": {"X-Route": "full-only"}}

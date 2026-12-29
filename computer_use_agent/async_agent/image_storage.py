@@ -15,7 +15,7 @@ FILES = {
     "openai": "https://api.openai.com/v1/files",
     "ark": "https://ark.cn-beijing.volces.com/api/v3/files",
     "anthropic": "https://api.anthropic.com/v1/files",
-    "gemini": GEMINI + "/v1beta/files",
+    "gemini": f"{GEMINI}/v1beta/files",
 }
 
 # DashScope signs a private form for the selected model and region. The policy
@@ -78,7 +78,7 @@ async def _dashscope(http, provider, raw, attempt):
 
 
 async def _gemini(http, raw, attempt):
-    start = GEMINI + "/upload/v1beta/files"
+    start = f"{GEMINI}/upload/v1beta/files"
     response = await http.post(
         start,
         json={"file": {"display_name": "screen.jpeg"}},

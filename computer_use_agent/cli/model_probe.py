@@ -139,9 +139,9 @@ async def _realtime(settings):
 def _tiles():
     # The answer varies with each request and appears only in the generated pixels.
     palette = {"红": "red", "绿": "lime", "蓝": "blue", "黄": "yellow", "白": "white", "黑": "black"}
-    left, right = sample(list(palette), 2)
-    image = Image.new("RGB", (128, 128), palette[left])
-    image.paste(palette[right], (64, 0, 128, 128))
+    (left, left_color), (right, right_color) = sample(list(palette.items()), 2)
+    image = Image.new("RGB", (128, 128), left_color)
+    image.paste(right_color, (64, 0, 128, 128))
     data = io.BytesIO()
     image.save(data, "JPEG")
     return data.getvalue(), left + right

@@ -37,9 +37,6 @@ class Archive:
             self.seen.add(checksum)
             self.pending.put(("screen", checksum, image))
 
-    def request(self, meta, body):
-        """Managed archives may checkpoint public requests before the first reply."""
-
     def seal(self, meta, body):
         # The transport discards hidden reasoning before we see the record.
         if not self.worker.done():

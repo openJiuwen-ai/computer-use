@@ -186,7 +186,7 @@ class Trace:
         request = self.http.build_request("POST", self.provider.endpoint, content=wire, headers=headers)
         meta.update(request=digest(wire), request_bytes=len(wire), image_usage=images)
         meta.setdefault("start", self.now())
-        if self.archive:
+        if hasattr(self.archive, "request"):
             self.archive.request(meta, wire)
         return request, wire
 
