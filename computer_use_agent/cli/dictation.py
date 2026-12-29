@@ -45,12 +45,12 @@ def load_recognizer():
 
 
 def _load_selector():
-    from computer_use_agent.voice.model import speaker_models
-
-    path, cam = speaker_models()
-    if path is None:
-        return None
     try:
+        from computer_use_agent.voice.model import speaker_models
+
+        path, cam = speaker_models()
+        if path is None:
+            return None
         from computer_use_agent.voice.speaker import SpeakerSelector
 
         return SpeakerSelector(path, cam)

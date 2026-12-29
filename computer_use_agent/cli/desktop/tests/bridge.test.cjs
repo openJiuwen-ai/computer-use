@@ -701,6 +701,22 @@ test("stale progress cannot restart a cancelled phrase or clear an explanation f
   assert.ok(!("selectionFailed" in host[1]));
 });
 
+test("a speaker change closes only the old utterance on the same capture", async () => {
+  const { host, audio } = setup();
+  // Swift converts turnEnd to a final at the speaker boundary, which can precede the latest preview.
+  await audio("transcript", { utterance: "a", text: "取消把文件", endSample: 21120 });
+  const first = { utterance: "a", text: "取消。", final: true, endSample: 16000 };
+  await audio("transcript", first);
+  await audio("transcript", { utterance: "b", text: "把文件保存", endSample: 31360 });
+  await audio("transcript", first);
+  await audio("progress", { utterance: "b", endSample: 36480 });
+  await audio("transcript", { utterance: "b", text: "把文件保存到桌面。", final: true, endSample: 60800 });
+  assert.deepEqual(host.map(m => [m.utterance, m.seq, m.event, m.text]), [
+    ["a", 1, "final", "取消。"],
+    ["b", 1, "final", "把文件保存到桌面。"],
+  ]);
+});
+
 test("switching tracks resets the draft without losing a submitted prefix or correction", async () => {
   const { host, audio } = setup();
   const send = (text, endSample, fields) => audio("transcript", { utterance: "u", text, endSample, ...fields });

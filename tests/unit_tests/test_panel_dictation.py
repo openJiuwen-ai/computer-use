@@ -7,6 +7,27 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.mark.parametrize("failure", ["missing_helper", "lookup_error"])
+def test_speaker_model_lookup_failure_keeps_ordinary_dictation(monkeypatch, failure):
+    from computer_use_agent.cli import dictation
+    from computer_use_agent.voice import model
+
+    recognizer = Mock()
+    recognizer.transcribe.return_value = "打开日历。"
+    events = []
+    monkeypatch.setattr(dictation, "LocalDictation", Mock(return_value=recognizer))
+    monkeypatch.setattr(dictation, "send_event", events.append)
+    if failure == "missing_helper":
+        monkeypatch.delattr(model, "speaker_models")
+    else:
+        monkeypatch.setattr(model, "speaker_models", Mock(side_effect=RuntimeError("lookup failed")))
+
+    models = dictation.load_recognizer()
+    assert models.selector is None
+    assert "仍可使用普通听写" in events[-1]["notice"]
+    assert dictation.Decoder(models, 16000).feed(bytes(640), final=True) == "打开日历。"
+
+
 @pytest.mark.parametrize("rate", [16000, 44100, 48000])
 def test_partial_decodes_use_cumulative_audio_on_the_device_clock(rate):
     from computer_use_agent.cli.dictation import Decoder

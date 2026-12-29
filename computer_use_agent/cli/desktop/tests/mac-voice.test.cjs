@@ -52,6 +52,19 @@ test("Mac warmup never opens a cancelled mic and only local PCM reaches SenseVoi
   assert.equal(children.length, 1);
 });
 
+test("Mac sends turnEnd and the next speaker on the same decoder phrase back to Swift", (t) => {
+  const { port, children, native, bridge } = setup(t);
+  port.send({ action: "warm" });
+  children[0].emitFrame({ ready: true });
+  const frames = [
+    { phrase: "p", turnEnd: "取消。", endSample: 16000 },
+    { phrase: "p", text: "把文件保存到桌面。", final: true, endSample: 60800 },
+  ];
+  for (const frame of frames) children[0].emitFrame(frame);
+  assert.deepEqual(native, frames.map(frame => ({ action: "decoded", ...frame })));
+  assert.deepEqual(bridge, []);
+});
+
 test("Mac missing model, crash and retry leave the native helper usable", (t) => {
   const { port, children, native, bridge } = setup(t);
   port.send({ action: "listen", capture: "a" });
