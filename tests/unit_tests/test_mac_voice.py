@@ -16,10 +16,11 @@ def test_mac_panel_uses_installed_python_for_sensevoice(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     assert desktop_build.desktop_command()[-4:] == ["--native", "CUA.app", "--voice-python", sys.executable]
     project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    live = project["optional-dependencies"]["live"]
+    extras = project["optional-dependencies"]
+    assert "openjiuwen-computeruse[agent,desktop]" in extras["live"]
     for package in ("sherpa-onnx", "numpy"):
-        assert any(item.startswith(package) and "darwin" in item for item in live)
-    assert not any(item.startswith(("sounddevice", "webrtcvad")) and "darwin" in item for item in live)
+        assert any(item.startswith(package) and "darwin" in item for item in extras["desktop"])
+    assert not any(item.startswith(("sounddevice", "webrtcvad")) and "darwin" in item for item in extras["desktop"])
 
 
 def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():

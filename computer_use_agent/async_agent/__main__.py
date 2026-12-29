@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import io
+import logging
 import os
 import sys
 import threading
@@ -11,6 +12,8 @@ from pathlib import Path
 from .agent import AsyncAgent
 from .common import PROVIDERS, error
 
+logger = logging.getLogger(__name__)
+
 
 def write(text):
     sys.stdout.write(str(text) + "\n")
@@ -18,8 +21,12 @@ def write(text):
 
 
 def notify(kind, **data):
-    if kind == "accepted":
+    if kind == "diagnostic_error":
+        logger.warning("本轮诊断日志未能完整保存（%s）。", data["error"])
+    elif kind == "accepted":
         write("已收到")
+    elif kind == "observation_error" and data.get("code") == "missing_ax":
+        logger.warning("%s", data["reason"])
 
 
 def input_lines(loop, queue):
@@ -92,6 +99,19 @@ async def conversation(agent):
             await asyncio.gather(turn, return_exceptions=True)
 
 
+async def run(agent, task):
+    try:
+        if task is None:
+            await conversation(agent)
+        else:
+            result = await agent.run(task)
+            write(result.get("answer") or result)
+            if agent.log_path:
+                write(f"会话日志目录 {agent.log_path}")
+    finally:
+        await agent.aclose()
+
+
 def main():
     # Windows pipes can inherit a legacy code page even with a Unicode console.
     windows_pipe = sys.platform == "win32" and isinstance(sys.stdout, io.TextIOWrapper) and not sys.stdout.isatty()
@@ -102,9 +122,9 @@ def main():
     scope.add_argument("--desktop", action="store_true", help="允许全桌面前台操作及跨应用切换")
     scope.add_argument("--app", help="指定应用，仅操作与 --title 匹配的窗口")
     parser.add_argument("--title", default="", help="精确窗口标题")
-    parser.add_argument(
-        "--provider", choices=tuple(PROVIDERS), default="deepseek", help="模型服务，默认 DeepSeek Flash"
-    )
+    parser.add_argument("--provider", choices=(*PROVIDERS, "custom"), help="模型预设，提供自定义地址时自动选择 custom")
+    parser.add_argument("--base-url", help="兼容 Chat Completions 的服务地址，例如 http://localhost:8000/v1")
+    parser.add_argument("--model", help="自定义视觉模型 ID，配合 --base-url 使用，密钥可通过 CUA_CUSTOM_API_KEY 提供")
     parser.add_argument("--observation", choices=("hybrid",), default="hybrid")
     parser.add_argument("--task", help="执行单个任务后退出")
     parser.add_argument("--log-dir", type=Path, help="可选，保存包含观察、截图和模型请求的本地日志")
@@ -116,16 +136,13 @@ def main():
             title=args.title,
             observation=args.observation,
             provider=args.provider,
+            base_url=args.base_url,
+            model=args.model,
+            api_key=os.getenv("CUA_CUSTOM_API_KEY") if args.base_url else None,
             log_dir=args.log_dir,
             on_event=notify,
         )
-        if args.task is None:
-            asyncio.run(conversation(agent))
-        else:
-            result = asyncio.run(agent.run(args.task))
-            write(result.get("answer") or result)
-            if agent.log_path:
-                write(f"会话日志目录 {agent.log_path}")
+        asyncio.run(run(agent, args.task))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as exc:  # noqa: BLE001 - report a failed turn at the CLI boundary

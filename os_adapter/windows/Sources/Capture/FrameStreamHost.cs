@@ -74,10 +74,24 @@ namespace ComputerUse.Windows
                 request["kind"] = "region";
             }
             var exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "computer-use-capture.exe");
-            worker = new NativeChildProcess("--frame-stream", exe);
-            worker.Send(request);
-            string ready = worker.Poll(4000);
-            if (ready == null || !ready.StartsWith("ready ", StringComparison.Ordinal))
+            string ready = StartWorker(exe, request);
+            if (ready == null && kind == "desktop" && Equals(request["kind"], "desktop")
+                && !request.ContainsKey("handle"))
+            {
+                // WGC session creation can block inside the compositor. Never let
+                // two producers own one ring or expand a window/region request.
+                if (!worker.Stop())
+                {
+                    Stop();
+                    throw new Failure("observation_unavailable", "desktop capture worker did not exit");
+                }
+                Stop();
+                if (!Native.Interactive())
+                    throw Failure.DesktopUnavailable("capture requires the unlocked interactive desktop");
+                request["screenCopy"] = true;
+                ready = StartWorker(exe, request);
+            }
+            if (ready == null)
             {
                 Stop();
                 throw new Failure("observation_unavailable", "frame stream did not start");
@@ -90,6 +104,18 @@ namespace ComputerUse.Windows
                 "height", int.Parse(parts[2]),
                 "fps", fps);
             return started;
+        }
+
+        string StartWorker(string exe, Dictionary<string, object> request)
+        {
+            worker = new NativeChildProcess("--frame-stream", exe);
+            try
+            {
+                worker.Send(request);
+                string ready = worker.Poll(4000);
+                return ready != null && ready.StartsWith("ready ", StringComparison.Ordinal) ? ready : null;
+            }
+            catch (IOException) { return null; } // The isolated capture worker exited before its first frame.
         }
 
         internal void Stop()

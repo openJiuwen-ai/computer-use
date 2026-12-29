@@ -102,14 +102,30 @@ def _prepare():
 
 
 def desktop_command(*, dev=False, realtime=False):
-    root, binary = _prepare()
+    # Never try to repair an incomplete installer by downloading a compiler or Electron.
+    packaged = os.environ.get("JIUWEN_CUA_DESKTOP_ROOT")
+    native = None
+    if packaged:
+        home = Path(packaged)
+        root = home / "ui"
+        binary = home / "electron/electron.exe"
+        required = [root / name for name in ("dist/main.js", "index.html", "package.json", "panel.css")]
+        if sys.platform == "darwin":
+            binary = home / "Electron.app/Contents/MacOS/Electron"
+            native = home / "Panel.app"
+            required.append(native / "Contents/MacOS/JiuwenCUA")
+        if not home.is_absolute() or not all(path.is_file() for path in [binary, *required]):
+            raise DesktopBuildError("桌面助手安装不完整，请重新安装。")
+    else:
+        root, binary = _prepare()
     command = [os.fspath(binary), os.fspath(root)]
     if dev:
         command.append("--dev")
     if realtime:
         command.append("--realtime")
     if sys.platform == "darwin":
-        command.extend(["--native", os.fspath(panel_executable().parents[2]), "--voice-python", sys.executable])
+        native_path = os.fspath(native or panel_executable().parents[2])
+        command.extend(["--native", native_path, "--voice-python", sys.executable])
     elif sys.platform == "win32":
         command.extend(["--native", sys.executable])
     return command

@@ -167,7 +167,10 @@ context = obj(
         currentReceiver=current_receiver.optional(),
     )
 )
-intent_kinds = ("click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag", "launch")
+intent_kinds = (
+    "click", "focus", "selectText", "insert", "replace", "paste", "key",
+    "openMenu", "action", "scroll", "drag", "launch",
+)
 intents = enum(*intent_kinds)
 pending_conditions = ("receiver", "selection", "geometry", "foreground", "enabled")
 preparation_modes = ("background", "foreground")
@@ -310,7 +313,7 @@ input_impact = obj(
 unit_contracts = {
     "native_action": ({"object"}, {"click", "openMenu", "action"}),
     "native_selection": ({"object"}, {"click"}),
-    "native_text_edit": ({"object", "editor"}, {"insert", "replace"}),
+    "native_text_edit": ({"object", "editor"}, {"insert", "replace", "selectText"}),
     # Whole-property replacement does not promise ordinary editor callbacks.
     "native_value_replace": ({"object"}, {"replace"}),
     "key_sequence": ({"keyboard"}, {"insert", "replace", "key"}),

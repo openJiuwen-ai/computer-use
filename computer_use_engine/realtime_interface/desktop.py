@@ -25,12 +25,23 @@ from . import evidence
 from .catalogue import Catalogue
 from .protocol import Action
 
-_MISSING = re.compile(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", re.MULTILINE)
+_MISSING = re.compile(r"^Tree: (?:unavailable|not requested)\b", re.MULTILINE)
+_SURFACE_AX = re.compile(r"^AX: (collected|included in host tree|unavailable)\b", re.MULTILINE)
 _IMAGE_FALLBACK_CODES = {"observation_unavailable", "observation_incomplete", "stale_target"}
+_POINTER_FIRST = {"button", "link", "static_text"}
+_ACTIVATE = _POINTER_FIRST | {"menu_button", "popup_button", "combo_box", "combobox", "list_item", "option"}
 
 
 class _MissingTree(ValueError):
     """No actionable tree. An opted-in desktop can still supply its own pixels."""
+
+
+def _missing_tree(text: str) -> bool:
+    # The tree heading describes the whole read. Each AX status describes
+    # just one surface: a menu can disappear while the document is intact.
+    if not text.strip() or _MISSING.search(text):
+        return True
+    return set(_SURFACE_AX.findall(text)) == {"unavailable"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +52,7 @@ class Screenshot:
     frame: Frame | None = field(repr=False)  # Metadata only. No full-resolution pixel buffer.
     anchor: object | None = field(default=None, repr=False)
     source: tuple[int, int] | None = None
+    thumbnail_rgb: bytes | None = field(default=None, repr=False)
 
     def point(self, x: int, y: int) -> tuple[float, float]:
         if not (0 <= x < self.width and 0 <= y < self.height):
@@ -67,6 +79,31 @@ class Observation:
     _native: object | None = field(default=None, repr=False)
     _member: bool = False
     _platform: str | None = None
+
+    @property
+    def window_refs(self) -> tuple[int, ...]:
+        """Window references actually published in this observation's tree."""
+        return self._windows
+
+    @property
+    def window_bounds(self) -> tuple[int, int, int, int] | None:
+        """Optional screen geometry from the retained window, never a live lookup."""
+        if self._capture is None:
+            return None
+        try:
+            return evidence.window_bounds(self._capture, self._native)
+        except (LookupError, ValueError, TypeError, ComputerUseError):
+            return None
+
+    def resolve_label(self, text: str) -> int:
+        """Return one exact label match among published element references."""
+        if self._capture is None:
+            raise ValueError("No AX tree in this observation")
+        return evidence.resolve_label(self._capture, text)
+
+    def literal_target(self, text: str) -> tuple[int, str]:
+        """Resolve a unique selection in the text visible in this observation."""
+        return evidence.literal_target(self._capture, text)
 
     def state(self, *, after: Observation | None = None) -> dict:
         """Optionally compare with the last observation retained by this consumer."""
@@ -116,23 +153,31 @@ class Observation:
         self._capture.read_details(element=ref, length=1)
         return self._app.element(ref)
 
-    def element_feedback(self, ref: int, *, implicit_click: bool) -> dict:
+    def element_feedback(self, ref: int, *, implicit_click: bool, activate_controls: bool = False) -> dict:
         """Use retained geometry and window identity from the decision frame."""
         try:
             details = evidence.fields(self._capture, ref)
         except (LookupError, ValueError, TypeError, ComputerUseError):
             details = {}
         role = details.get("role")
-        feedback = {"role": role}
+        feedback = {"role": role, "target": {"role": role, "label": evidence.labels(details)}}
+        if self.image.anchor is not None:
+            feedback["image_xy_status"] = "AX center cannot be mapped to this window crop."
+            return feedback
         point = evidence.image_point(details, self.image)
         if point:
             feedback["image_xy"] = point
+        else:
+            feedback["image_xy_status"] = "AX center unavailable or outside the decision image."
         inline = role == "menu_item" and self._native is not None and details.get("window") == self._native
         space = (details.get("geometry.bounds") or {}).get("space")
         mac = self._platform == "macos" or (not self._platform and space == "macos:screen")
         pressable = role in {"checkbox", "check_box"} or inline
-        if mac and implicit_click and pressable:
-            feedback["semantic"] = True
+        if mac and implicit_click:
+            if pressable:
+                feedback["semantic"] = True
+            elif activate_controls and role in _ACTIVATE:
+                feedback["pointer_first"] = role in _POINTER_FIRST
         return feedback
 
 
@@ -163,9 +208,12 @@ def _patch_preserves_structure(old, new):
 class Screen:
     """A native latest-frame ring. A confirmation can advance even on an unchanged display."""
 
-    def __init__(self, computer: Computer, max_side: int):
+    FPS = 30
+
+    def __init__(self, computer: Computer, max_side: int, thumbnail_size=None):
         self.computer = computer
         self.max_side = max_side
+        self.thumbnail_size = thumbnail_size
         self.stream = None
         self.previous = None
         self._resize_pool = None
@@ -183,7 +231,7 @@ class Screen:
 
     def start(self):
         if self.stream is None:
-            self.stream = self.computer.watch(fps=30)
+            self.stream = self.computer.watch(fps=self.FPS)
 
     def _latest(self, floor):
         previous = self.previous.frame if self.previous else None
@@ -206,7 +254,7 @@ class Screen:
             frame = self.stream.latest(timeout=2)
         return frame
 
-    def read(self, floor: float) -> Screenshot:
+    def latest(self, floor: float) -> Frame:
         try:
             self.start()
             frame = self._latest(floor)
@@ -220,7 +268,12 @@ class Screen:
         except Exception:
             self.close()
             raise
-        metadata = replace(frame, pixels=b"")
+        return frame
+
+    def read(self, floor: float) -> Screenshot:
+        frame = self.latest(floor)
+        # The stream's content key also owns the immutable full-size pixel buffer.
+        metadata = replace(frame, pixels=b"", _content_key=None, _renderer=None)
         if (
             self.previous is not None
             and self.previous.frame.frame_id == frame.frame_id
@@ -233,11 +286,11 @@ class Screen:
         if sys.platform == "win32" and frame.kind == "desktop" and resize:
             if self._resize_pool is None:
                 self._resize_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="thumbnail")
-            image = _resize_bgrx(frame.pixels, source, self.max_side, self._resize_pool)
-            self.previous = _jpeg(image, source, metadata)
+            image, thumbnail = _resize_bgrx(frame.pixels, source, self.max_side, self._resize_pool, self.thumbnail_size)
+            self.previous = _jpeg(image, source, metadata, thumbnail=thumbnail)
         else:
             image = Image.frombytes("RGB", source, frame.pixels, "raw", "BGRX")
-            self.previous = encode(image, self.max_side, metadata)
+            self.previous = encode(image, self.max_side, metadata, thumbnail_size=self.thumbnail_size)
         return self.previous
 
 
@@ -247,29 +300,35 @@ def _thumbnail(image, max_side, *, streamed):
     return image
 
 
-def _resize_bgrx(pixels, source, max_side, pool):
+def _resize_bgrx(pixels, source, max_side, pool, thumbnail_size):
     # Map the immutable BGRX bytes without a full-size RGB copy. Lanczos treats
     # channels independently, so every task uses the original sampling grid.
     packed = Image.frombuffer("RGBX", source, pixels, "raw", "RGBX", 0, 1)
 
     def channel(index):
-        return _thumbnail(packed.getchannel(index), max_side, streamed=True)
+        plane = packed.getchannel(index)
+        # Stability and the model must sample the same original pixels, before JPEG rescaling.
+        sample = plane.resize(thumbnail_size, Image.Resampling.BOX) if thumbnail_size else None
+        return _thumbnail(plane, max_side, streamed=True), sample
 
     red = pool.submit(channel, 2)
     green = pool.submit(channel, 1)
     blue = channel(0)
-    return Image.merge("RGB", (red.result(), green.result(), blue))
+    channels, samples = zip(red.result(), green.result(), blue, strict=True)
+    thumbnail = Image.merge("RGB", samples).tobytes() if thumbnail_size else None
+    return Image.merge("RGB", channels), thumbnail
 
 
-def encode(image, max_side, frame=None, anchor=None):
+def encode(image, max_side, frame=None, anchor=None, *, thumbnail_size=None):
     source = image.size
-    return _jpeg(_thumbnail(image, max_side, streamed=frame is not None), source, frame, anchor)
+    thumbnail = image.resize(thumbnail_size, Image.Resampling.BOX).tobytes() if thumbnail_size else None
+    return _jpeg(_thumbnail(image, max_side, streamed=frame is not None), source, frame, anchor, thumbnail)
 
 
-def _jpeg(image, source, frame, anchor=None):
+def _jpeg(image, source, frame, anchor=None, thumbnail=None):
     buffer = BytesIO()
     image.save(buffer, "JPEG", quality=85, subsampling=0)
-    return Screenshot(buffer.getvalue(), image.width, image.height, frame, anchor, source)
+    return Screenshot(buffer.getvalue(), image.width, image.height, frame, anchor, source, thumbnail)
 
 
 def _compact(text: str) -> str:
@@ -287,13 +346,15 @@ class Desktop:
 
     def __init__(
         self, mode: str, max_side: int, *, app=None, title=None, prefer_diff=False,
-        allow_image_fallback=False, on_demand=False,
+        allow_image_fallback=False, on_demand=False, thumbnail_size=None, activate_controls=False,
     ):
         self._image_fallback = allow_image_fallback and not app and mode == "hybrid"
         self._full = not prefer_diff
         self._scope = None
         self._name = app
         self.max_side = max_side
+        self._thumbnail_size = thumbnail_size
+        self._activate_controls = activate_controls
         self._mode = mode
         self._last_input = 0.0
         self._lock = Lock()
@@ -325,7 +386,7 @@ class Desktop:
                 share = sys.platform == "win32" and on_demand and mode == "hybrid"
                 if share:
                     self._desktop_epoch = object()
-                self.screen = Screen(self.writer if share else connect(), max_side)
+                self.screen = Screen(self.writer if share else connect(), max_side, thumbnail_size)
             self._encoder = (
                 stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame"))
                 if self.screen
@@ -383,7 +444,11 @@ class Desktop:
             with tree_cache.desktop_observation(self._desktop_epoch, on_sample) as observation:
                 capture = app.read(view="tree", full=self._full, visual="never", **scope)
             self._verified = observation is not None and observation.verified
-            if not capture.text.strip() or _MISSING.search(capture.text):
+            if _missing_tree(capture.text):
+                if self._image_fallback and capture.text.strip():
+                    # Preserve the SDK's status report, never the previous
+                    # capture's elements. No action or second input is issued.
+                    return None, capture, time.time()
                 raise _MissingTree("Missing AX tree in SDK observation")
             # A frame confirmed while rendering the live UIA reply is fresh.
             # With multiple batches or no evidence, wait for read return.
@@ -414,16 +479,27 @@ class Desktop:
             issues.append(str(exc))
         return self._foreground_tree(on_sample)
 
-    def _window_pair(self):
+    def _window_pair(self, *, pixels_only=False):
         with self._lock, display_read_results(lambda _: None):
             ref = self._scope.window_ref
             app = self.ax.app(self._scope.app_id)
-            capture = app.read(window=ref, view="both", full=self._full, visual="never")
+            capture = app.read(window=ref, view="image" if pixels_only else "both", full=self._full, visual="never")
             if not capture.screenshot:
                 raise ValueError("Missing selected-window screenshot")
             anchor = app.point((0, 0), window=ref)
         with Image.open(BytesIO(capture.screenshot)) as image:
-            return app, capture, encode(image.convert("RGB"), self.max_side, anchor=anchor)
+            return app, capture, encode(
+                image.convert("RGB"), self.max_side, anchor=anchor, thumbnail_size=self._thumbnail_size
+            )
+
+    def latest_image(self, floor):
+        if self._scope:
+            return self._window_pair(pixels_only=True)[2]
+        if self.screen is None:
+            raise ValueError("This runtime did not request images")
+        # A quiet producer can hold the same frame beyond a polling interval.
+        # Ask it for a new confirmation before treating the screen as stable.
+        return self.screen.latest(max(floor, time.time() - 1 / self.screen.FPS))
 
     def _paired_read(self, floor, issues, *, overlap):
         # On a likely cache hit, encode immediately. Otherwise wait for the
@@ -511,12 +587,16 @@ class Desktop:
             app, capture, _ = self._read_ax(issues)
         else:
             image = self.screen.read(floor)
-        if self._scope and (not capture.text.strip() or _MISSING.search(capture.text)):
+        if self._scope and _missing_tree(capture.text):
             raise ValueError("Missing AX tree in SDK observation")
+        report = ""
+        if app is None and capture is not None:
+            report, capture = capture.text, None
+            issues.append("Missing AX tree in SDK observation")
         with display_read_results(lambda _: None):
             meta = evidence.directory(capture) if capture and self._mode == "hybrid" else {}
         current = evidence.current_window(meta)
-        tree = capture.text if capture else ""
+        tree = capture.text if capture else report
         if self._scope:
             tree = evidence.scoped_tree(tree, meta)
         state = {
@@ -526,7 +606,7 @@ class Desktop:
         }
         if capture is None and self._image_fallback:
             state.update(app="", accessibility="unavailable")
-        if capture and not self._scope and "reports focus" in tree:
+        if capture and "reports focus" in tree:
             with self._lock, display_read_results(lambda _: None):
                 hint = evidence.selection(capture, app)
             if hint:
@@ -564,7 +644,7 @@ class Desktop:
         """Resolve without dispatching. Keep the original SDK session through its input."""
         with ExitStack() as stack:
             stack.enter_context(display_read_results(lambda _: None))
-            if self._scope or action.ref is not None or action.op == "open":
+            if self._scope or action.ref is not None or action.op in {"open", "select"}:
                 stack.enter_context(self._lock)
             feedback = {}
             yield self._prepare(action, frame, feedback), feedback
@@ -613,14 +693,28 @@ class Desktop:
         if op == "key":
             fn = writer.type_text if action.text in {"+", "*", "(", ")"} else writer.press_key
             return partial(fn, action.text, **scope)
+        if op == "select":
+            ref, value = frame.literal_target(action.text)
+            element = frame.resolve_element(ref)
+            feedback.update(binding="AX element", ref=ref)
+            return partial(element.select_text, action.text, expected_value=value, observe=False)
         if action.ref is not None:
             writer = self.ax
             element = frame.resolve_element(action.ref)
             feedback["binding"] = "AX element"
-            if frame.image and not self._scope:
-                feedback.update(frame.element_feedback(action.ref, implicit_click=op == "click" and not action.button))
+            if op == "replace":
+                return partial(element.type_text, action.text, replace=True)
+            if frame.image:
+                feedback.update(frame.element_feedback(
+                    action.ref, implicit_click=op == "click" and not action.button,
+                    activate_controls=self._activate_controls,
+                ))
                 if feedback.get("semantic"):
+                    feedback["method"] = "AXPress"
                     return partial(element.perform_action, "AXPress")
+                if "pointer_first" in feedback:
+                    feedback["method"] = "Element.activate"
+                    return partial(element.activate, observe=False, pointer_first=feedback["pointer_first"])
             destination = {"target": element}
         else:
             image = frame.image

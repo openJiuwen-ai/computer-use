@@ -34,7 +34,7 @@ export function macVoicePort(
   }
 
   function start() {
-    const child = spawn(python, ["-I", "-u", "-X", "utf8", "-m", "computer_use_agent.cli.mac_voice"], {
+    const child = spawn(python, ["-I", "-B", "-u", "-X", "utf8", "-m", "computer_use_agent.cli.mac_voice"], {
       stdio: ["pipe", "pipe", "ignore"],
     });
     function fail(error: string) {

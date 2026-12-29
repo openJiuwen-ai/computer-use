@@ -32,7 +32,12 @@ import AppKit
             guard !access.sharing.pickerOnly else {
                 throw DriverError("use the selected window's picker-authorized observation", code: .unsupportedOperation)
             }
-            if action == "start" { try FrameStreamTarget.bind(&params, directory: access.directory) }
+            if action == "start" {
+                try FrameStreamTarget.bind(&params, directory: access.directory)
+                // The shared capture service can outlive this driver. Bind the
+                // trusted host identity to this subscription, just as for a still.
+                params["passiveWindow"] = NativeDesktopDecoration.hostWindow.map { "\($0.owner):\($0.number)" }
+            }
             guard CGPreflightScreenCaptureAccess() else {
                 throw DriverError("screen capture access is unavailable", code: .desktopUnavailable,
                                   captureAccessUnavailable: true)

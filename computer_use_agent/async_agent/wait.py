@@ -1,0 +1,105 @@
+"""Sample only for an explicit wait. Intermediate observations never enter the transcript."""
+
+import asyncio
+import time
+from io import BytesIO
+
+from PIL import Image
+
+from .stability import LIMIT, SIZE, Stability
+
+
+def thumbnail(image):
+    if getattr(image, "thumbnail_rgb", None):
+        return Image.frombytes("RGB", SIZE, image.thumbnail_rgb)
+    if getattr(image, "pixels", None):
+        raw = Image.frombytes("RGB", (image.width, image.height), image.pixels, "raw", "BGRX")
+        return raw.resize(SIZE, Image.Resampling.BOX)
+    with Image.open(BytesIO(image.jpeg)) as original:
+        return original.convert("RGB").resize(SIZE, Image.Resampling.BOX)
+
+
+def sample(port, last):
+    image = port.latest_image()
+    stamp = getattr(image, "confirmed_at", None)
+    if stamp is not None and stamp == last:
+        return stamp, None
+    return stamp, thumbnail(image)
+
+
+async def monitor(port, state, clock):
+    stamp = None
+    while not state.result(clock()):
+        start = clock()
+        stamp, rgb = await asyncio.to_thread(sample, port, stamp)
+        now = clock()
+        if rgb is not None:
+            confirmed = now if stamp is None else now - (time.time() - stamp) * 1000
+            state.image(rgb, confirmed, now)
+            if state.result(now):
+                return
+        period = 60 if stamp is None else 30
+        await asyncio.sleep(max(0.005, (period - clock() + start) / 1000))
+
+
+def local_input(cmd):
+    op = cmd["op"]
+    if op == "type":
+        return not any(c in cmd["text"] for c in "\r\n")
+    return (
+        op in {"scroll", "select"}
+        or op == "key"
+        and cmd["key"].lower()
+        in {
+            "page_up",
+            "page_down",
+            "cmd+a",
+            "ctrl+a",
+            "super+a",
+            "meta+a",
+        }
+    )
+
+
+async def settle(actions, call, frame):
+    trace = actions.journal.trace
+    began = trace.now()
+    # A standalone wait includes time since the observation. A new input in
+    # this batch invalidates that older clock, even when the image is unchanged.
+    anchor = frame.observed_ms if frame.observed_ms is not None else began
+    last = next((e for e in reversed(trace.log["events"]) if e["kind"] == "dispatch"), None)
+    if last is not None:
+        anchor = max(anchor, last["end"])
+    # A standalone wait, a click or any mixed navigation batch keeps the
+    # loading timer. Never infer the current action from an older turn.
+    batch = [e["command"] for e in trace.log["events"] if e["kind"] == "dispatch" and e["call"] == call]
+    local = bool(batch) and all(map(local_input, batch))
+    state = Stability(anchor, local=local)
+    if frame.view.image is not None:
+        state.image(thumbnail(frame.view.image), anchor - 1, anchor - 1)
+    timeout = max(0.0, (anchor + LIMIT - trace.now()) / 1000)
+    if timeout:
+        try:
+            await asyncio.wait_for(monitor(actions.port, state, trace.now), timeout)
+        except TimeoutError:
+            if trace.now() < anchor + LIMIT:
+                raise
+    end = trace.now()
+    reason = state.result(end) or "unknown"
+    trace.event(
+        "stability",
+        call=call,
+        frame=frame.seq,
+        anchor_ms=anchor,
+        began_ms=began,
+        elapsed_ms=end - began,
+        result=reason,
+        local=local,
+        displaced=state.displaced,
+        frames=state.frames,
+        reads=0,
+        changed_ms=state.changed,
+        motion_ms=state.motion,
+        confirmed_ms=state.confirmed,
+    )
+    return {"result": reason, "elapsed_ms": round(end - began), "anchor_ms": anchor}

@@ -135,9 +135,17 @@ with Computer() as computer:
 
 macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动前，将 `COMPUTER_USE_MACOS_PASSIVE_WINDOW` 设为 `进程号:窗口号`（十进制 PID 和 AppKit 的 `windowNumber`）。仅该窗口从桌面截图、窗口目录和遮挡判断中排除。宿主须保证它在执行时不接收键鼠输入，窗口身份变更后重新启动驱动。此设置不改变实际输入的接收者。
 
-macOS 上的霜青纸飞机光标会显示点击、拖动和滚动反馈。执行全局指针操作且标记已绘制时，驱动会尝试临时隐藏系统指针。移动鼠标或触控板即可让系统指针重新出现。停止移动至少一秒后，下一次全局操作才可再次隐藏它。若无法监听移动或系统不支持后台隐藏，系统指针保持可见。设置 `COMPUTER_USE_POINTER=0` 可同时关闭光标反馈和临时隐藏。
+「冰羽」用同一套颜色标记点击、拖动和滚动。桌面指针主体宽约 17 个逻辑点。绘制区域在四边保留余量，靠近屏幕边缘时箭头可向内翻转，点击位置保持不变。
+
+在 macOS 上，全局输入的多个连接共用一个显示权。用户移动鼠标或触控板、任务结束或无法隐藏系统指针时，助手撤下箭头。用户停手一秒后，下一次全局操作可重新接管。Windows 保留可见的系统指针并显示操作反馈，系统指针隐藏时才绘制冰羽箭头。设置 `COMPUTER_USE_POINTER=0` 可关闭指针反馈。
 
 ### openJiuwen CUA 悬浮窗
+
+macOS 和 Windows 的 [桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。可选 DeepSeek Flash 和百炼 Qwen4 35B A3B 预设，或选择「自定义」，填写支持流式 Chat Completions 的视觉模型服务地址、模型 ID 和所需密钥。执行中可以补充，Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
+
+源码使用 `--extra desktop` 安装精简依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。完整 `live` 安装会保留已配置的传统入口，也可传入 `--legacy`。无旧配置时默认进入桌面助手。
+
+#### 传统 Agent 与原生实时模式
 
 macOS 13+、Windows 和 Linux 共用 Electron + TypeScript 前端和 Python Agent。三端支持文字任务，Windows 和 macOS 普通模式支持在本机听写普通话和中英混说。准备 Python 3.11～3.13、Node.js 22.12+ 和 npm，macOS 还需要 Xcode 命令行工具。已有配置时跳过初始化。
 

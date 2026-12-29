@@ -1,6 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 using System;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -93,7 +95,11 @@ namespace ComputerUse.Windows
                 int regionY = p.ContainsKey("y") ? Convert.ToInt32(p["y"]) : 0;
                 int regionW = p.ContainsKey("width") ? Convert.ToInt32(p["width"]) : 0;
                 int regionH = p.ContainsKey("height") ? Convert.ToInt32(p["height"]) : 0;
+                bool screenCopy = kind == "desktop" && handle == IntPtr.Zero && regionW == 0 && regionH == 0
+                    && p.ContainsKey("screenCopy") && Equals(p["screenCopy"], true);
                 GraphicsCaptureItem item;
+                IntPtr monitor = IntPtr.Zero;
+                var area = Rectangle.Empty;
                 double originX = 0, originY = 0;
                 uint pid = 0;
                 ulong windowId = 0;
@@ -110,21 +116,24 @@ namespace ComputerUse.Windows
                 }
                 else
                 {
-                    IntPtr monitor = MonitorFromWindow(GetDesktopWindow(), 1);
+                    monitor = MonitorFromWindow(GetDesktopWindow(), 1);
                     var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
                     if (!GetMonitorInfo(monitor, ref info)) return 1;
+                    area = info.Monitor.Value;
                     originX = info.Monitor.Left;
                     originY = info.Monitor.Top;
-                    item = MonitorItem(monitor);
+                    item = screenCopy ? null : MonitorItem(monitor);
                 }
-                var size = item.Size;
-                int cropX = 0, cropY = 0, width = size.Width, height = size.Height;
+                var size = screenCopy ? default(global::Windows.Graphics.SizeInt32) : item.Size;
+                int cropX = 0, cropY = 0;
+                int width = screenCopy ? area.Width : size.Width;
+                int height = screenCopy ? area.Height : size.Height;
                 if (regionW > 0 && regionH > 0)
                 {
                     cropX = Math.Max(0, regionX);
                     cropY = Math.Max(0, regionY);
-                    width = Math.Min(regionW, size.Width - cropX);
-                    height = Math.Min(regionH, size.Height - cropY);
+                    width = Math.Min(regionW, width - cropX);
+                    height = Math.Min(regionH, height - cropY);
                     originX += cropX;
                     originY += cropY;
                     if (width < 1 || height < 1) return 1;
@@ -133,9 +142,6 @@ namespace ComputerUse.Windows
                 int stride = checked(width * 4);
                 int slotBytes = checked(SlotMeta + stride * height);
                 long bytes = HeaderSize + (long)slotBytes * slots;
-                file = MemoryMappedFile.CreateOrOpen(name, bytes);
-                view = file.CreateViewAccessor(0, bytes);
-                WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                 int stopped = 0;
                 long requested = 0;
                 var wake = new FrameWake();
@@ -162,6 +168,13 @@ namespace ComputerUse.Windows
                 waiter.IsBackground = true;
                 waiter.Start();
 
+                if (screenCopy)
+                {
+                    file = MemoryMappedFile.CreateNew(name, bytes);
+                    view = file.CreateViewAccessor(0, bytes);
+                    WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
+                    return CopyDesktop(view, monitor, area, fps, slots, slotBytes, ref stopped, ref requested);
+                }
                 var format = DirectXPixelFormat.B8G8R8A8UIntNormalized;
                 byte[] previous = null;
                 var pixels = new byte[stride * height];
@@ -173,6 +186,11 @@ namespace ComputerUse.Windows
                 {
                     pool.FrameArrived += (sender, args) => wake.Signal();
                     StartFrames(session);
+                    // A blocked WGC startup can outlive termination of this process.
+                    // Leave the subscription name free for the replacement producer.
+                    file = MemoryMappedFile.CreateOrOpen(name, bytes);
+                    view = file.CreateViewAccessor(0, bytes);
+                    WriteHeader(view, width, height, stride, slots, kind, windowId, pid, originX, originY, slotBytes);
                     var warmup = Stopwatch.StartNew();
                     long next = Stopwatch.GetTimestamp();
                     bool ready = false;
@@ -261,6 +279,76 @@ namespace ComputerUse.Windows
             }
         }
 
+        static bool SameDesktop(IntPtr monitor, Rectangle area)
+        {
+            var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            return MonitorFromWindow(GetDesktopWindow(), 1) == monitor &&
+                GetMonitorInfo(monitor, ref info) && info.Monitor.Value == area;
+        }
+
+        // Use the SDK desktop screenshot transport on the same physical
+        // monitor as WGC. Publish only complete, freshly copied pixels.
+        static int CopyDesktop(MemoryMappedViewAccessor view, IntPtr monitor, Rectangle area,
+                               int fps, int slots, int slotBytes, ref int stopped, ref long requested)
+        {
+            int stride = checked(area.Width * 4);
+            byte[] previous = null;
+            var pixels = new byte[checked(stride * area.Height)];
+            ulong seq = 0;
+            long next = 0, last = 0;
+            long interval = Stopwatch.Frequency / Math.Max(1, fps);
+            while (Volatile.Read(ref stopped) == 0)
+            {
+                long now = Stopwatch.GetTimestamp();
+                if (now < next && Interlocked.Read(ref requested) <= last)
+                {
+                    Thread.Sleep(1);
+                    continue;
+                }
+                if (!SameDesktop(monitor, area))
+                {
+                    view.Write(76, 3u);
+                    return 0;
+                }
+                // Timestamp the start of the copy, never its completion. A
+                // checkpoint crossed by the copy still needs a later sample.
+                last = QpcNanoseconds(now);
+                long stamp = FrameUtc(last);
+                var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+                try
+                {
+                    using (var image = new Bitmap(area.Width, area.Height, stride,
+                        PixelFormat.Format32bppRgb, pinned.AddrOfPinnedObject()))
+                    using (var graphics = Graphics.FromImage(image))
+                        graphics.CopyFromScreen(area.Location, Point.Empty, area.Size);
+                }
+                finally { pinned.Free(); }
+                if (!SameDesktop(monitor, area))
+                {
+                    view.Write(76, 3u);
+                    return 0;
+                }
+                next = now + interval;
+                var dirty = Dirty(previous, pixels, area.Width, area.Height, stride);
+                if (dirty == null)
+                {
+                    Confirm(view, seq, stamp, last, false);
+                    continue;
+                }
+                Publish(view, slots, slotBytes, ++seq, stamp, last, dirty, pixels);
+                var spare = previous;
+                previous = pixels;
+                pixels = spare ?? new byte[pixels.Length];
+                if (seq == 1)
+                {
+                    Console.WriteLine("ready " + area.Width + " " + area.Height);
+                    Console.Out.Flush();
+                }
+            }
+            view.Write(76, 1u);
+            return 0;
+        }
+
         static void WriteHeader(
             MemoryMappedViewAccessor view, int width, int height, int stride, int slots, string kind,
             ulong windowId, uint pid, double originX, double originY, int slotBytes)
@@ -293,10 +381,14 @@ namespace ComputerUse.Windows
             // readback, comparison or publication time to it admits old pixels.
             long utc;
             GetSystemTimePreciseAsFileTime(out utc);
-            var now = Stopwatch.GetTimestamp();
-            var qpcNs = now / Stopwatch.Frequency * 1000000000L +
-                        now % Stopwatch.Frequency * 1000000000L / Stopwatch.Frequency;
+            var qpcNs = QpcNanoseconds(Stopwatch.GetTimestamp());
             return (utc - 116444736000000000L) * 100 - (qpcNs - captured);
+        }
+
+        static long QpcNanoseconds(long ticks)
+        {
+            return ticks / Stopwatch.Frequency * 1000000000L +
+                ticks % Stopwatch.Frequency * 1000000000L / Stopwatch.Frequency;
         }
 
         static void StartFrames(GraphicsCaptureSession session)

@@ -36,7 +36,8 @@ class Event:
 class Journal:
     """Conversation lifetime. Only public data enters this append-only sequence."""
 
-    def __init__(self):
+    def __init__(self, notify=None):
+        self._notify = notify
         self._start = time.monotonic_ns()
         self._events: list[Event] = []
         self.turn = 0
@@ -65,7 +66,15 @@ class Journal:
         if self.trace is not None:
             self.trace.log["journal"].append(event.public())
             self.trace.event("published", seq=event.seq, actor=actor, topic=kind)
+        # Keep large observations, private provider data and model internals off the UI channel.
+        if self._notify and kind in {"request", "response", "fact", "submitted", "receipt", "observation_error"}:
+            self._notify(kind, actor=actor, **event.value)
         return event
+
+    def model_progress(self, actor, phase):
+        # Status only. Do not change the transcript or the sequence used for decisions.
+        if self._notify:
+            self._notify("model_progress", actor=actor, phase=phase)
 
     def events(self, through, after=0):
         if not 0 <= after <= through <= self.cut:

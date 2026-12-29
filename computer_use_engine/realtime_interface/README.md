@@ -44,6 +44,10 @@ def step(desktop, generate_commands):
 
 指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。使用该窗口同一次 `App.read(view="both")` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。仅此模式可用 `focus_window` 重新聚焦。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
 
+调用 `latest_image()` 可以在两次决策间单独检查界面变化。桌面模式返回主屏原始帧及确认时间，指定窗口模式返回该窗口的截图。采样不读取前台无障碍树，不推进观察历史，也不替换动作绑定。可选参数 `thumbnail_size=(384, 216)` 在压缩 JPEG 前生成固定尺寸的 RGB 缩略图，保存在 `Screenshot.thumbnail_rgb`。
+
+`observation.window_refs` 只包含本次观察公开的窗口编号。`observation.window_bounds` 提供原窗口在屏幕上的 `(x, y, 宽, 高)`，无可靠数据时为 `None`。`observation.resolve_label("文本")` 在本次树中按名称、描述或值精确定位唯一控件，歧义时报告错误。
+
 ## 动作协议
 
 | 指令 | 含义 |
@@ -57,10 +61,14 @@ def step(desktop, generate_commands):
 | `key enter`、`key ctrl+a`、`key cmd+a` | 向当前系统键盘焦点发送单键或组合键，修饰键按当前平台选择 |
 | `type 北京站`、`type "第一行\n第二行"` | 输入普通文本或 JSON 字符串。含换行、制表符、直引号、双空格、双连字符或连续三点时用 SDK 粘贴 |
 | `paste "文本"` | 显式使用 SDK 剪贴板输入 |
+| `replace 42 "新值"` | 用原绑定控件的全文替换能力输入单行文本，保留首尾空格 |
+| `select "原文"` | 支持该能力的 macOS 驱动在当前聚焦编辑器中选中唯一匹配的原文。完整值必须在决策观察中可见且仍未改变。重复、截断或无法确认时不改用按键重试 |
 | `open "应用名"` | 通过 SDK 请求该应用的前台窗口。用后续观察确认实际效果 |
 | `list_apps`、`list_windows` | 可加查询词。`receipt.feedback["result"]` 返回当前目录 |
 | `open window=3` | 使用当前观察中的窗口编号，在读连接上置前 |
 | `open "@window:3"` | 使用本次目录查询返回的窗口引用，在写连接上置前。两套编号独立 |
+
+`Runtime(activate_controls=True)` 允许 macOS 桌面模式按控件类型选择激活方式。按钮、链接和静态文字优先使用全局鼠标，原生驱动确认同窗口遮挡时可选用原控件的 AXPress。下拉菜单等优先使用原生激活。每次只派发一种操作，显式鼠标命令仍走鼠标路径。
 
 指针命令可显式使用 `click_xy`、`double_xy`、`right_click_xy`、`scroll_xy`。坐标保持交付图片的像素尺度。滚动量也可写成 `pages=0.5`。文本需要保留首尾空格或包含双引号时建议用 JSON 字符串。
 
@@ -69,7 +77,8 @@ def step(desktop, generate_commands):
 - `Runtime("ax")` 通过 SDK 的窗口目录识别前台应用。Windows 根据活动窗口句柄区分同一应用的多个窗口，读取精简 UIA 树，可能省略离屏分支、重复容器文本和详细排版。编号先在原观察内核对，再在原应用会话中以 SDK 的绑定元素执行。前台模式下 SDK 可置前所选窗口。
 - `Runtime("image")` 只读取主显示器的实时截图。默认原生帧流 30 FPS，JPEG 长边上限 `max_side=1600`，不放大小图。相同原生帧复用编码。坐标通过原帧的尺寸、原点和缩放换算。
 - `Runtime("hybrid")` 为默认模式。树或输入发生变化时，画面必须在本次树读取后得到确认。输入之后首次读到的树没变化时，并行复读前台树和选择截图。如果树已变更，重新检查画面时间。默认任一通道缺失时 `observe` 报错。两个来源的采样有时间差，无法保证界面已稳定。
-- Windows 桌面 Agent 显式启用 `allow_image_fallback=True`。前台树缺失或读取暂时不可用时，观察中保留截图和 `issues`，`state()["accessibility"]` 为 `"unavailable"`，此时只能使用截图像素定位。缺少截图、权限错误或存在未确定的准备效果时仍会报错。
+- `AX:` 表示单个界面的采集状态。附属界面暂时消失时保留主窗口的有效树和原始诊断。
+- 桌面 Agent 在 macOS 和 Windows 上启用 `allow_image_fallback=True`。前台树缺失或读取暂时不可用时，观察中保留截图和 `issues`，`state()["accessibility"]` 为 `"unavailable"`，保留当次 SDK 返回的缺失报告，不提供旧元素引用。macOS Agent 需要当次报告和截图，Windows 允许明确标记的纯图观察。缺少截图、权限错误或存在未确定的准备效果时仍会报错。
 - 后台采样目标间隔 `interval=0.18` 秒。默认相邻设备请求在上一条回执后至少间隔 `action_gap=0.05` 秒，可设为零。普通菜单项点击后只给下一次输入补足 330 毫秒。连续采样时输入回执会唤醒采样线程，批内下一条动作无需等待完整的新观察。AX 读取和引用点击共用同一 SDK 会话，访问该会话时会互斥。
 - `observe()` 返回覆盖最近回执的最新样本，必要时等待。`after=frame` 或 `after=receipt` 要求采样开始于指定对象完成之后。跨越回执的旧采样标记为 `crossed`，重新采样。截图还会核对原生确认时间，落后时先等新确认，再尝试重建帧流一次。确认可以来自未变化的像素，不能推断应用已经完成业务操作。
 - `frames_since(frame.id)` 无阻塞返回期间保留的观察，默认 `frame_history=8`。即使缓存淘汰，调用者手中的原观察依然可在同一实例中使用。

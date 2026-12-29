@@ -1,5 +1,47 @@
 // System pointer visibility belongs exclusively to the disposable renderer.
 import AppKit
+import notify
+
+/// AX and screen-point input can come from different drivers. The last
+/// input gets the next turn. An exclusive nonblocking lock on an existing
+/// read-only asset also covers the interval before the old panel retires.
+final class AgentPointerLease {
+    private let path: String?
+    private let owner: UInt64
+    private var token: Int32 = -1
+    private var lock: Int32 = -1
+
+    init(path: String?, owner: UInt64 = UInt64(getpid())) {
+        self.path = path
+        self.owner = owner
+        let name = "user.uid.\(getuid()).computer-use.pointer.\(path ?? "")"
+        if notify_register_check(name, &token) != 0 { token = -1 }
+    }
+
+    func request() {
+        if token >= 0 { notify_set_state(token, owner) }
+    }
+
+    var current: Bool {
+        var latest: UInt64 = 0
+        return token < 0 || notify_get_state(token, &latest) != 0 || latest == owner
+    }
+
+    func acquire() -> Bool {
+        guard current, let path else { return false }
+        if lock < 0 { lock = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_EXLOCK) }
+        return lock >= 0
+    }
+
+    func release() {
+        if lock >= 0 { close(lock); lock = -1 }
+    }
+
+    deinit {
+        release()
+        if token >= 0 { notify_cancel(token) }
+    }
+}
 
 /// Only a fresh global input can hide the pointer. Repainting an idle marker
 /// or finishing a previous request must never take it back from the user.
@@ -35,6 +77,8 @@ struct AgentPointerVisibility {
     private var visibility = AgentPointerVisibility()
     private var tap: CFMachPort?
     private var ownsHide = false
+    private let lease = AgentPointerLease(path: AgentPointerRoles.folder?.appendingPathComponent("roles.json").path)
+    var retirePanel: (() -> Void)?
     private init() {}
 
     // Quartz accepts a background hide without changing the visible pointer.
@@ -54,7 +98,9 @@ struct AgentPointerVisibility {
         guard supported else { return }
         if tap == nil { startListening() }
         guard let tap, CGEvent.tapIsEnabled(tap: tap) else { stop(); return }
-        visibility.input(at: ProcessInfo.processInfo.systemUptime)
+        let now = ProcessInfo.processInfo.systemUptime
+        visibility.input(at: now)
+        if visibility.mode(at: now, holding: false) == .agent { lease.request() }
     }
 
     // Listen only for motion, including movement with a button held. No
@@ -88,20 +134,30 @@ struct AgentPointerVisibility {
         }
     }
 
-    func update(at now: TimeInterval, holding: Bool, painted: Bool = false) {
-        guard let tap else { restore(); return }
-        guard CGEvent.tapIsEnabled(tap: tap) else { stop(); return }
+    /// A prepared panel can be ordered in only after the system cursor
+    /// was successfully hidden. Idle paints can never renew this interval.
+    func update(at now: TimeInterval, holding: Bool, ready: Bool = false) -> Bool {
+        guard let tap, CGEvent.tapIsEnabled(tap: tap), lease.current else { stop(); return false }
         switch visibility.mode(at: now, holding: holding) {
         case .idle: stop()
         case .user: restore()
         case .agent:
-            if painted && !ownsHide { ownsHide = CGDisplayHideCursor(CGMainDisplayID()) == .success }
+            if !ready { return true }
+            guard lease.acquire() else { return false }
+            if !ownsHide { ownsHide = CGDisplayHideCursor(CGMainDisplayID()) == .success }
+            if !ownsHide { stop() }
+            return ownsHide
         }
+        return false
     }
 
     func restore() {
-        guard ownsHide else { return }
-        if CGDisplayShowCursor(CGMainDisplayID()) == .success { ownsHide = false }
+        if ownsHide {
+            retirePanel?()
+            guard CGDisplayShowCursor(CGMainDisplayID()) == .success else { return }
+            ownsHide = false
+        }
+        lease.release()
     }
 
     func stop() {

@@ -135,9 +135,17 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 With the macOS parent driver, a host can set `COMPUTER_USE_MACOS_PASSIVE_WINDOW` to `pid:windowNumber` before driver launch. Only that exact window is excluded from desktop captures, window listings and occlusion checks. The host must keep this panel click-through and non-key during operation and restart the driver if the identity changes. Actual input routing is unchanged.
 
-On macOS the Frostwing paper plane shows click, drag and scroll feedback. During global pointer input, the renderer can temporarily hide the system cursor once it has drawn the marker. Moving the mouse or trackpad restores the cursor immediately. Only a new global action after at least one second without user movement can hide it again. The cursor stays visible if motion monitoring or background hiding is unavailable. Set `COMPUTER_USE_POINTER=0` to disable both visual feedback and temporary hiding.
+Glacial Wing marks clicks, drags and scrolling. The arrow body spans about 17 logical points. Extra drawing space protects the artwork at window edges. The arrow can turn inward near screen edges without shifting the click target.
+
+On macOS, only one global input connection can display the arrow at a time. Moving the mouse or trackpad, ending the task or losing the ability to hide the system cursor retires the arrow. A new global input can take over after a second without user movement. Windows keeps the visible system cursor with action feedback and only draws the Glacial Wing arrow when the system cursor is hidden. Set `COMPUTER_USE_POINTER=0` to turn off pointer feedback.
 
 ### openJiuwen CUA floating panel
+
+The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose a preset (DeepSeek Flash or Bailian Qwen4 35B A3B) or enter the base URL, model ID and optional API key of a vision model that supports streaming Chat Completions. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
+
+For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. The full `live` installation preserves existing legacy configurations and accepts `--legacy`. Without a legacy configuration it defaults to Async Agent.
+
+#### Traditional Agent and native realtime mode
 
 macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device dictation for Mandarin and mixed Chinese-English speech in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
 

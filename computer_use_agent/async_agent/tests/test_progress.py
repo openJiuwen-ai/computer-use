@@ -99,6 +99,34 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("new request", str(main[3]["messages"][-1]))
         self.assertNotIn("obsolete", str(main[3]["messages"]))
 
+    async def test_serial_p_preserves_the_reason_for_handoff_and_the_high_note(self):
+        async def unexpected():
+            self.fail("no background work expected")
+
+        script = ["fact result\nkey tab", "think check totals", "fact HIGH recheck\nkey enter", "done ok"]
+        levels, main, checks, sent = await self.play(script, unexpected)
+        self.assertEqual(levels, [True, False, True, True])
+        self.assertEqual(sent, ["key tab", "key enter"])
+        self.assertFalse(checks)
+        replies = [m["content"] for m in main[-1]["messages"] if m["role"] == "assistant"]
+        self.assertEqual(replies, script[:-1])
+        self.assertIn("handed_back", str(main[2]["messages"][-1]))
+        prompts = [json.loads(request["messages"][-1]["content"][-1]["text"])["本轮"] for request in main]
+        self.assertIn("无法判断单独写 think 加问题", prompts[1])
+        self.assertIn("首行以 fact HIGH 开头", prompts[2])
+        self.assertNotIn("命令之后另写一行 HIGH", str(main))
+
+    async def test_bare_high_does_not_change_effort_or_erase_the_reply(self):
+        async def monitor():
+            return stream("OK")
+
+        script = ["key tab", "HIGH", "done ok"]
+        levels, main, _, sent = await self.play(script, monitor)
+        self.assertEqual(levels, [True, False, False])
+        self.assertEqual(sent, ["key tab"])
+        self.assertEqual(main[2]["messages"][-2]["content"], "HIGH")
+        self.assertIn("syntax", str(main[2]["messages"][-1]))
+
     async def test_count_batches_and_do_not_execute_mixed_handoffs(self):
         async def unexpected():
             self.fail("no background work expected")

@@ -413,6 +413,127 @@ def captured(text, role="button", native=12, *, screenshot=None, member=True):
 
 
 class HybridTests(unittest.TestCase):
+    def test_desktop_pixel_poll_preserves_decision_frame_and_skips_ax(self):
+        with rig(interval=None, thumbnail_size=(3, 2)) as (rt, _, reader, camera), rt:
+            obs = rt.observe(timeout=2)
+            self.assertEqual(rt.scope, "desktop")
+            self.assertEqual(obs.image.thumbnail_rgb, bytes([255, 0, 0]) * 6)
+            self.assertFalse(obs.image.frame.pixels)
+            stream = camera.watch.return_value
+            stream.latest.side_effect = [
+                replace(pixels(1, confirmed=time.time() - 1), confirmed_monotonic_ns=10),
+                pixels(2),
+            ]
+            stream.checkpoint.return_value = 20
+            self.assertEqual(rt.latest_image().frame_id, "2")
+            stream.latest.assert_called_with(confirmed_after=20, timeout=0.25)
+            self.assertEqual(rt.frames_since(), (obs,))
+            reader.app.return_value.read.assert_called_once()
+
+    def test_implicit_activations_choose_one_transport_and_explicit_mouse_stays_mouse(self):
+        for role, pointer_first in (("button", True), ("link", True), ("popup_button", False)):
+            with self.subTest(role=role), rig(interval=None, activate_controls=True) as (rt, _, reader, _), rt:
+                app = reader.app.return_value
+                app.read.return_value = captured("1 control", role)
+                element = app.element.return_value
+                sent = SimpleNamespace(stage="input", state="invoked", mechanism="AXPress")
+                attempt = SimpleNamespace(actual=SimpleNamespace(effects=[sent]))
+                element.activate.return_value = SimpleNamespace(
+                    status="dispatched", detail="", impact=SimpleNamespace(attempts=[attempt])
+                )
+                obs = rt.observe(timeout=2)
+                receipt = rt.execute("click 1", frame=obs)
+                self.assertTrue(receipt.ok)
+                self.assertTrue(receipt.feedback["semantic"])
+                element.activate.assert_called_once_with(observe=False, pointer_first=pointer_first)
+                element.activate.side_effect = ValueError("unknown result")
+                failed = rt.execute("click 1", frame=obs)
+                self.assertFalse(failed.ok)
+                self.assertIsNone(failed.feedback["semantic"])
+                reader.click.assert_not_called()
+                self.assertTrue(rt.execute("click 1 left", frame=obs).ok)
+                reader.click.assert_called_once_with(ClickOption(), target=element)
+                self.assertEqual(element.activate.call_count, 2)
+
+    def test_replace_and_fractional_scroll_use_original_element(self):
+        with rig(interval=None) as (rt, writer, reader, _), rt:
+            app = reader.app.return_value
+            app.read.return_value = captured("1 text field", "text_field")
+            element = app.element.return_value
+            element.type_text.return_value = SENT
+            obs = rt.observe(timeout=2)
+            for value in ("", "  Hello  "):
+                self.assertTrue(rt.execute("replace 1 " + json.dumps(value), frame=obs).ok)
+                element.type_text.assert_called_with(value, replace=True)
+            writer.type_text.assert_not_called()
+            self.assertTrue(rt.execute("scroll 1 down pages=2e-2", frame=obs).ok)
+            reader.scroll.assert_called_once_with("down", target=element, pages=.02)
+            for bad in ('replace 0 "abc"', "replace 1 7", 'select ""', 'select "x" "y"'):
+                self.assertIsNone(rt.execute(bad, frame=obs).dispatch_ns)
+
+    def test_original_window_and_label_bindings_are_verified_against_the_decision_capture(self):
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            app = reader.app.return_value
+            tree = 'Window 3: "Draft"; window=3\nTree: full\n1 window Draft\n2 button 85 | 3 button Try'
+            cap = captured(tree)
+            read = cap.read_details
+
+            def details(*, element=None, length):
+                page = read(element=element, length=length)
+                if element == 1:
+                    page.text = page.text.replace('"button"', '"window"')
+                elif element in (2, 3):
+                    page.text += '\t"name": ' + json.dumps("85" if element == 2 else "Try")
+                return page
+
+            cap.read_details = details
+            app.read.return_value = cap
+            obs = rt.observe(timeout=2)
+            self.assertEqual(obs.window_refs, (3,))
+            self.assertEqual(obs.window_bounds, (-7, 11, 2, 2))
+            self.assertEqual(obs.resolve_label("85"), 2)
+            target = rt.execute("click 2", frame=obs).feedback["target"]
+            self.assertEqual(target, {"role": "button", "label": ("85",)})
+            with self.assertRaises(ValueError):
+                obs.resolve_label("8")
+            app.read.assert_called_once()
+
+    def test_select_only_unique_visible_focused_literal_and_report_verified_selection(self):
+        value = "👋X\nABC👋"
+        tree = "Row 1: Column 2: 3 text area (reports focus) Value: " + json.dumps(value)
+        records = [
+            "Source: " + json.dumps({"session": 1, "node": 42}),
+            '\t"role": "text_area"',
+            '\t"states.focused": true',
+            '\t"control_value.value": ' + json.dumps(value),
+            '\t"text.unit": "utf16_code_unit"',
+            '\t"text.selections": [{"start":2,"end":5}]',
+        ]
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            app = reader.app.return_value
+            cap = app.read.return_value
+            cap.text = tree
+            page = SimpleNamespace(text="\n".join(records), next=None)
+            cap.read_details.return_value = page
+            element = app.element.return_value
+            element.select_text.return_value = SENT
+            current = element.read.return_value
+            current.text = "Element 3: text area"
+            current.read_details.return_value = page
+            obs = rt.observe(timeout=2)
+            self.assertEqual(obs.state()["文本位置"]["已选原文"], "X\nA")
+            self.assertTrue(rt.execute(r'select "X\nA"', frame=obs).ok)
+            element.select_text.assert_called_once_with("X\nA", expected_value=value, observe=False)
+            for literal in ("👋", "missing"):
+                self.assertIsNone(rt.execute("select " + json.dumps(literal), frame=obs).dispatch_ns)
+            app.read.return_value = SimpleNamespace(
+                text='3 text area (reports focus) Value: "👋…" ', read_details=cap.read_details
+            )
+            partial = rt.observe(after=obs, timeout=2)
+            self.assertNotIn("已选原文", partial.state()["文本位置"])
+            self.assertIsNone(rt.execute('select "ABC"', frame=partial).dispatch_ns)
+            self.assertEqual(element.select_text.call_count, 1)
+
     def test_windows_rebuilt_tree_encodes_once_without_a_cache_candidate(self):
         with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
             reader.app.return_value.read.return_value = captured("A")
@@ -791,6 +912,10 @@ class HybridTests(unittest.TestCase):
             app.point.return_value.at.assert_called_once_with((20, 20))
             self.assertIs(reader.click.call_args.kwargs["target"], app.point.return_value.at.return_value)
             app.read.assert_called_once_with(window=3, view="both", full=True, visual="never")
+            self.assertEqual(rt.scope, "window")
+            self.assertEqual(rt.latest_image().source, (80, 60))
+            app.read.assert_called_with(window=3, view="image", full=True, visual="never")
+            self.assertEqual(rt.frames_since(), (obs,))
             self.assertFalse(rt.execute("open B", frame=obs).ok)
             self.assertFalse(rt.execute("list_windows", frame=obs).ok)
 
@@ -841,6 +966,20 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(selection(cap, app), {"编号": 3, "选区[行,列]，终点不含": [[1, 2], [2, 2]]})
         now.read_details.return_value = details(43)
         self.assertIsNone(selection(cap, app))
+
+    def test_unavailable_secondary_surface_keeps_the_live_tree(self):
+        text = (
+            "Window 3\nTree: full\nAX: collected; Image: not requested.\n0 button West\n"
+            "Menu source 9\nAX: unavailable; Image: not requested.\ntree: stale_target"
+        )
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            reader.app.return_value.read.return_value = captured(text)
+            frame = rt.observe(timeout=2)
+            self.assertEqual(frame.state()["tree"], text)
+            self.assertTrue(frame.image.jpeg)
+            self.assertTrue(rt.execute("click 0", frame=frame).ok)
+            reader.click.assert_called_once()
+            reader.app.return_value.read.assert_called_once()
 
     def test_sdk_unavailable_caption_is_not_a_tree(self):
         with rig(interval=None) as (rt, _, reader, _):

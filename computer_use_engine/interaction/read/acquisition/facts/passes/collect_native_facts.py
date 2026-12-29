@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.acquisition.facts import tree_cache
 from computer_use.interaction.read.acquisition.facts.model import QUERY, CollectedFacts, FactProfile
-from computer_use.native.queries import reading_write_result
+from computer_use.native.queries import reading_foreground_tree, reading_write_result
 from computer_use.pipeline import Contract, Pass
 from computer_use.session.operations import current_operation_budget
 
@@ -54,6 +54,10 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
             not all(stamp.get(k) for k in ("session", "token", "incarnation"))
             or stamp["session"] != getattr(target, "session", stamp["session"])
         ):
+            return None
+        # App generations alone miss viewport changes. A Windows desktop lease
+        # also checks the native subscription within the current input epoch.
+        if reading_foreground_tree.get() and desktop is None:
             return None
         return tree_cache.CacheKey(
             session=stamp["session"],

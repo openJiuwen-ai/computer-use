@@ -83,8 +83,10 @@ def test_windows_voice_uses_the_installed_interpreter(monkeypatch):
 
 def test_voice_dependencies_belong_to_the_windows_panel():
     project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    assert "openjiuwen-computeruse[agent,desktop]" in extras["live"]
     for package in ("sherpa-onnx", "sounddevice", "webrtcvad-wheels", "numpy"):
-        assert any(item.startswith(package) and "win32" in item for item in project["optional-dependencies"]["live"])
+        assert any(item.startswith(package) and "win32" in item for item in extras["desktop"])
         assert not any(item.startswith(package) for item in project["dependencies"])
 
 

@@ -292,7 +292,17 @@ import ApplicationServices
             plan, originalAddressedElement: originalAddressedElement, requestedText: requestedText, access: access)
         if let proof = textFacts?.geckoProvider { op.retainGeckoTextProvider(proof) }
         let valueContract = selectableTextValueContract(textFacts, target: binding.wire, operation: op)
-        if queryScope.optionalFocusRowUnavailable {
+        if op.intent == "selectText" {
+            guard originalAddressedElement, plan.within.isEmpty else {
+                throw DriverError("selectText requires the original element", code: .invalidRequest)
+            }
+            let unit = try access.units.selectedTextUnit(unitTarget, actuator: nil, receiver: nil)
+            enabled = AXAccess.enabled(unit.element)
+            foreground = BackgroundTarget(unit.application).isForeground
+            nativeRole = AXAccess.read(unit.element, kAXRoleAttribute).value as? String
+            let writable = AXAccess.writable(unit.element, kAXSelectedTextRangeAttribute).value
+            try declare(.literalSelection, supported: writable != false)
+        } else if queryScope.optionalFocusRowUnavailable {
             let original = access.scopes.retainedForegroundSource(binding.wire)
             enabled = original?.element.flatMap(AXAccess.enabled)
             foreground = original.map { BackgroundTarget($0.application).isForeground } ?? false

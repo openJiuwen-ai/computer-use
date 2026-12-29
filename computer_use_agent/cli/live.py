@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Text and native dictation clients for the standard ComputerUseAgent."""
+"""Desktop panel for AsyncAgent, the traditional Agent and native realtime models."""
 
 import argparse
 import asyncio
@@ -10,10 +10,12 @@ import sys
 from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
+    contextmanager,
     redirect_stderr,
     redirect_stdout,
     suppress,
 )
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -137,9 +139,34 @@ async def _normal_command(session, event):
         await session.receive(event)
 
 
+@contextmanager
+def _panel_identity(pid, line):
+    # Only Electron's main process can announce its native ID. Never accept
+    # an owner from renderer commands, a title match or a persisted setting.
+    frame = json.loads(line)
+    window = frame.get("window") if isinstance(frame, dict) else None
+    system = "MACOS" if sys.platform == "darwin" else "WINDOWS"
+    bits = 32 if system == "MACOS" else 64
+    if isinstance(window, bool) or not isinstance(window, int) or not 0 < window < 2**bits:
+        raise RuntimeError("无法确认悬浮窗编号。")
+    key = f"COMPUTER_USE_{system}_PASSIVE_WINDOW"
+    old = os.environ.get(key)
+    os.environ[key] = f"{pid}:{window}"
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
 @asynccontextmanager
-async def _panel_channel(*, realtime=False, dev=False):
+async def _panel_channel(*, realtime=False, dev=False, async_agent=False):
     command = await asyncio.to_thread(desktop_command, dev=dev, realtime=realtime)
+    overlay = async_agent and sys.platform in {"darwin", "win32"}
+    if overlay:
+        command = [*command, "--async-panel"]
     child = await asyncio.create_subprocess_exec(
         *command,
         env=child_environment(),
@@ -150,7 +177,11 @@ async def _panel_channel(*, realtime=False, dev=False):
     )
     try:
         # StreamWriter buffers in the event loop. The command stream stays independent of large replies.
-        yield child.stdout, child.stdin.write
+        async with AsyncExitStack() as resources:
+            if overlay:
+                first = await asyncio.wait_for(child.stdout.readline(), 20)
+                resources.enter_context(_panel_identity(child.pid, first))
+            yield child.stdout, child.stdin.write
     finally:
         child.stdin.close()
         try:
@@ -190,7 +221,6 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
     async with create_agent(
         model, config=config, completion_timeout=settings.get("model_timeout", 600), **extra
     ) as agent:
-
         compact = command_only and not dev
 
         def publish(text, busy, step=False):
@@ -262,7 +292,7 @@ def _driver_permissions(guide):
     flags = {key: status[key] for key in ("accessibility", "screenCapture", "input")}
     if not all(isinstance(value, bool) for value in flags.values()):
         raise ValueError("Invalid driver permission response")
-    if sys.platform == "darwin" and Path(status.get("executable") or "").match(MACOS_PARENT_DRIVER):
+    if sys.platform == "darwin" and Path(status.get("executable") or "").match(str(MACOS_PARENT_DRIVER)):
         if guide and not all(flags.values()):
             pane = "Privacy_ScreenCapture" if flags["accessibility"] and flags["input"] else "Privacy_Accessibility"
             subprocess.run(
@@ -369,8 +399,10 @@ async def serve(
     active = None
     ordinary_settings = None
 
-    async def open_model(stack, key, send):
+    async def open_model(stack, key, send, *, diagnostics=False, draft=None):
         nonlocal ordinary_settings
+        if draft is not None:
+            return await stack.enter_async_context(draft.open(send, key))
         if modes.get(key) == "normal":
             if normal is None:
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
@@ -379,6 +411,8 @@ async def serve(
                 return await stack.enter_async_context(
                     _ordinary(ordinary_settings, send, **({"dev": True} if dev else {}))
                 )
+            if diagnostics:
+                return await stack.enter_async_context(normal(send, key, diagnostics=True))
             context = normal(send, key) if catalog else normal(send)
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
@@ -433,8 +467,8 @@ async def serve(
                 except ImportError:
                     pass
         active = await open_model(stack, selected, send)
-        configured = mode == "normal" or not active.config_error
         fields = panel_fields()
+        configured = fields.get("configured", True) if mode == "normal" else not active.config_error
         if mode != "normal":
             send(
                 {
@@ -451,27 +485,49 @@ async def serve(
                 continue
             if event.get("generation") != generation:
                 continue
-            if event.get("action") in ("switch_model", "switch_mode", "new_session"):
+            if event.get("action") in ("export_diagnostics", "open_diagnostics") and fields.get("asyncAgent"):
+                await active.diagnostic_action(event["action"])
+                continue
+            if event.get("action") in ("switch_model", "switch_mode", "new_session", "configure_model"):
                 # Always acknowledge the request so the panel can leave its pending state on failure.
                 key = _selection(event, selected, modes, catalog)
                 fresh = event["action"] == "new_session"
+                draft = None
+                if event["action"] == "configure_model" and not active.busy and hasattr(catalog, "configure"):
+                    try:
+                        draft = deepcopy(catalog)
+                        key = draft.configure(event)
+                    except SelectionError as exc:
+                        send({"type": "mode", "success": False, "request": event.get("request"), "text": str(exc)})
+                        continue
                 if key is None:
                     ready, reason = None, "请选择列表中的其他模型。"
                 elif fresh and not configured:
-                    ready, reason = None, active.config_error
+                    ready, reason = None, getattr(active, "config_error", None) or "请先配置模型。"
                 else:
-                    ready, reason = await _switch(key, active, open_model, write)
+                    record = fresh and fields.get("asyncAgent") and event.get("diagnostics") is True
+                    opener = partial(open_model, diagnostics=record, draft=draft)
+                    ready, reason = await _switch(key, active, opener, write)
                 if ready:
+                    if draft is not None:
+                        catalog, normal = draft, draft.open
                     previous = stack
                     active, generation, stack = ready
                     await previous.aclose()
                     selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
                     fields = panel_fields()
+                    configured = fields.get("configured", True)
+                    if not fresh and fields.get("asyncAgent"):
+                        try:
+                            catalog.remember(key, configured=event["action"] == "configure_model")
+                        except SelectionError as error:
+                            fields["saveWarning"] = str(error)
                 if fresh:
                     send(
                         {
                             "type": "session",
+                            "diagnostics": getattr(active, "diagnostics", False),
                             "success": bool(ready),
                             "request": event.get("request"),
                             "text": reason,
@@ -512,6 +568,8 @@ def _preload_ordinary_agent():
 
 
 def _scope_hint(active, mode, restricted):
+    if getattr(active, "scope_hint", None):
+        return active.scope_hint
     if mode == "realtime":
         return (
             "仅观察 · 未共享窗口"
@@ -534,6 +592,13 @@ async def launch(args, settings):
     realtime = bool(catalog and catalog.mode(selected) == "realtime")
 
     extra = {"dev": True} if getattr(args, "dev", False) and args.text is None else {}
+    if getattr(args, "async_agent", False):
+        from .async_session import AsyncModels
+
+        models = AsyncModels()
+        async with _panel_channel(async_agent=True, **extra) as (reader, write):
+            await serve(reader, write, catalog=models, normal=models.open, **extra)
+        return None
 
     def normal(send, key=None):
         options = {"command_only": False} if args.text is not None else extra
@@ -616,9 +681,12 @@ def _select_model(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="openJiuwen CUA · 文字和本机听写共用 ComputerUseAgent。指令和任务观察将发送给模型。",
+        description="openJiuwen CUA · 文字和本机听写操作桌面。指令和任务观察将发送给模型。",
         allow_abbrev=False,
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面助手，启用全局键鼠及无障碍树和截图")
+    mode.add_argument("--legacy", action="store_true", help="使用原版 ComputerUseAgent 悬浮窗")
     parser.add_argument(
         "--realtime",
         action="store_true",
@@ -646,12 +714,25 @@ def main(argv=None):
         parser.error("请提供非空指令")
     if args.voice and args.text is not None:
         parser.error("语音模式和 --text 不能同时使用")
+    traditional = any((args.config, args.model_id, args.realtime, args.realtime_config, args.voice, args.text))
+    if args.async_agent and traditional:
+        parser.error("--async-agent 仅用于独立桌面悬浮窗，不能与传统或实时入口参数混用。")
     error = "请检查 Agent 模型配置或 QWEN_BASE_URL、QWEN_API_KEY。"
     try:
-        args.catalog = _select_model(args)
+        args.catalog = None if args.async_agent else _select_model(args)
         if args.realtime and not args.catalog and not args.voice:
             return _realtime_panel(args.realtime_config, **({"dev": True} if args.dev else {}))
-        settings = None if args.catalog else settings_for(args)
+        settings = None
+        if not args.catalog and not args.async_agent:
+            try:
+                settings = settings_for(args)
+            except ValueError:
+                # Never broaden a legacy desktop permission or send a custom endpoint's credentials elsewhere.
+                if traditional or args.legacy:
+                    raise
+                if read() or os.getenv("QWEN_BASE_URL"):
+                    raise
+                args.async_agent = True
         error = "启动或执行失败，请检查推理服务、驱动及桌面权限。" + _UNCONFIRMED
         # The framework may print unfiltered request details. Only the terminal answer goes to stdout.
         # The optional voice console is itself the terminal, so its prompts must stay visible.

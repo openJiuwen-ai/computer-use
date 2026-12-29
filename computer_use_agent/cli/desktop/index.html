@@ -13,9 +13,28 @@
   <body>
     <main>
       <section class="panel">
+        <div id="passive" role="status"></div>
         <header class="head"></header>
         <div id="environment"></div>
         <div id="issue" role="alert"></div>
+        <section id="credentials" hidden>
+          <label for="provider">桌面助手模型</label>
+          <select id="provider"></select>
+          <div id="customFields" hidden>
+            <label for="baseUrl">服务地址（Base URL）</label>
+            <input id="baseUrl" type="url" autocomplete="off" maxlength="2048" spellcheck="false" placeholder="https://example.org/v1">
+            <label for="customModel">模型 ID</label>
+            <input id="customModel" autocomplete="off" maxlength="512" spellcheck="false" placeholder="支持图片和流式输出的模型">
+          </div>
+          <label for="apiKey">API Key</label>
+          <input id="apiKey" type="password" autocomplete="off" maxlength="4096" spellcheck="false">
+          <p class="note">连接信息和 API Key 将明文保存到本机配置文件。助手可操作全局键鼠，并向所选模型发送指令、截图和无障碍信息。</p>
+          <div class="row">
+            <button id="cancelKey" data-act="cancelKey">取消</button>
+            <button id="applyKey" data-act="applyKey">开启新会话</button>
+          </div>
+        </section>
+        <div id="scope"></div>
         <div id="content">
           <div id="miniClose"></div>
           <div id="task"></div>

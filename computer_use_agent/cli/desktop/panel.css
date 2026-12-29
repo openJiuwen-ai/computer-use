@@ -765,6 +765,22 @@ button.mic:not(.live):hover,
 .foot button:hover {
   color: var(--accent-ink);
 }
+/* While the SDK owns the mouse, only show controls that are available outside the overlay. */
+.panel.passive > :not(#passive), #passive:empty {
+  display: none !important;
+}
+#passive {
+  padding: 11px 16px;
+  color: var(--accent-ink);
+}
+#passive > div + div {
+  margin-top: 5px;
+  font-size: 11px;
+}
+#passive .row {
+  gap: 8px;
+  font-weight: 550;
+}
 /* Compact release layout */
 [hidden] {
   display: none !important;
@@ -782,6 +798,50 @@ button.mic:not(.live):hover,
 }
 .body {
   padding: 4px 10px 10px;
+}
+#credentials {
+  padding: 6px 16px 14px;
+}
+#credentials label {
+  display: block;
+  margin-bottom: 5px;
+  font-weight: 550;
+}
+#credentials input,
+#credentials select {
+  width: 100%;
+  height: 34px;
+  margin-bottom: 10px;
+  padding: 4px 8px;
+  background: var(--field);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#credentials .note {
+  margin: 0 0 10px;
+}
+#credentials button {
+  flex: 1;
+  min-height: 30px;
+}
+#applyKey {
+  color: white;
+  background: var(--accent-ink);
+}
+#scope:not(:empty) {
+  padding: 2px 16px 3px;
+  color: var(--muted);
+  font-size: 11px;
+}
+#scope .row {
+  justify-content: space-between;
+}
+.release .task .reply {
+  user-select: text;
+  white-space: pre-wrap;
+  max-height: 166px;
+  scrollbar-width: thin;
 }
 .row {
   min-width: 0;

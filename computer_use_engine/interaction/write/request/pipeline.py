@@ -84,7 +84,9 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
         tree_cache.forget_target(plan.target)
 
         async def dispatch(target):
-            if foreground_enabled(self.controller) and request.owner is not None and isinstance(target, Binding):
+            # An addressed literal selection has no foreground keyboard equivalent.
+            foreground = intent.kind != "selectText" and foreground_enabled(self.controller)
+            if foreground and request.owner is not None and isinstance(target, Binding):
                 port = self.controller.port
                 if self.borrowed:
                     return await foreground_write(port, target, intent, plan.remaining)

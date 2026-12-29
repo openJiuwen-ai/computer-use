@@ -81,6 +81,17 @@ def parse(line: str) -> Action:
     name, arg = parts[0].lower(), parts[1]
     if name == "open":
         return _open(arg.strip())
+    if name in {"select", "replace"}:
+        ref = None
+        if name == "replace":
+            match = re.fullmatch(r"([1-9][0-9]*)[ \t]+(.+)", arg)
+            if not match:
+                raise ValueError('Expected replace ID "value"')
+            ref, arg = int(match[1]), match[2]
+        text = json.loads(arg)
+        if not isinstance(text, str) or (name == "select" and not text):
+            raise ValueError(f"Expected a JSON string for {name}")
+        return Action(name, ref=ref, text=text)
     if name in {"type", "paste"}:
         text = json.loads(arg) if arg.lstrip().startswith('"') else arg
         if not isinstance(text, str) or not text:

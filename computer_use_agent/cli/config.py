@@ -4,6 +4,7 @@
 
 import json
 import os
+import tempfile
 from importlib.resources import files
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def _parse_yaml(text: str, path: Path | str):
         raise ValueError(f"Invalid YAML configuration at {location}") from None
 
 
-def read(path: Path | None = None):
+def _document(path: Path | None = None):
     selected = path or config_path()
     value = {}
     if path is not None or selected.exists():
@@ -52,6 +53,45 @@ def read(path: Path | None = None):
     if not isinstance(value, dict):
         raise TypeError("Agent configuration must be a mapping.")
     return value
+
+
+def read(path: Path | None = None):
+    # A legacy client must never inherit another endpoint's credentials.
+    value = _document(path)
+    value.pop("async_agent", None)
+    return value
+
+
+def desktop_settings():
+    return _document().get("async_agent", {})
+
+
+def save_desktop_model(name, connection):
+    """Update just the panel section. Never replace a broken or unreadable config."""
+    path = config_path().resolve()
+    data = _document(path) if path.exists() else {}
+    panel = data.setdefault("async_agent", {})
+    if not isinstance(panel, dict) or not isinstance(panel.get("models", {}), dict):
+        raise TypeError("Invalid desktop settings")
+    panel["default_model"] = name
+    if connection is not None:
+        panel.setdefault("models", {})[name] = connection
+    if _is_yaml(path):
+        import yaml
+
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    else:
+        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
+            pending = Path(out.name)
+            out.write(text)
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def load(path: Path | None = None, *, overrides=None, model_id=None):

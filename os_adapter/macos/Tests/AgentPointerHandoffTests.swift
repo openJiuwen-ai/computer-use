@@ -2,6 +2,23 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class AgentPointerHandoffTests: XCTestCase {
+    func testOnlyLatestInputCanAcquireAfterThePreviousPanelRetires() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let ax = AgentPointerLease(path: file.path, owner: 11)
+        let screen = AgentPointerLease(path: file.path, owner: 22)
+        ax.request()
+        XCTAssertTrue(ax.acquire())
+        screen.request()
+        XCTAssertFalse(ax.current)
+        XCTAssertFalse(screen.acquire())
+        ax.release()
+        XCTAssertFalse(ax.acquire())
+        XCTAssertTrue(screen.acquire())
+        screen.release()
+    }
+
     func testOnlyGlobalInputRequestsAnIntervalAndConsecutiveCommandsExtendIt() {
         var state = AgentPointerVisibility()
         XCTAssertEqual(state.mode(at: 0, holding: true), .idle)

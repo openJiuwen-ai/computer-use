@@ -331,6 +331,7 @@ async def watch(
 ):
     if not is_exact_type(fps, int) or not 1 <= fps <= 60:
         raise local_failure("fps must be an integer from 1 to 60")
+    desktop = kind == "desktop"
     if region is not None:
         if not _valid_region(region):
             raise local_failure("region must be (x, y, width, height) in pixels")
@@ -367,12 +368,17 @@ async def watch(
             raise local_failure("legacy driver already has a different active watch", "unsupported_operation")
         for previous, owned in tuple(active.items()):
             await owned.close(previous)
+    # Desktop and cropped desktop use the same shared macOS producer.
+    # Never require native confirmations on an untimed legacy stream.
+    max_age_ns = None
+    if desktop and shared and getattr(transport, "platform", None) == "macos":
+        max_age_ns = max(125_000_000, 1_000_000_000 // fps)
     ring, renderer = await lease.start(timeout_ms)
     try:
         stream = FrameStream(
             ring, lambda: lease.stop(stream), renderer=renderer, validate=lease.validate,
             renew=lease.renew if shared and spec["native"] else None,
-            confirm=lease.confirm if lease.timed else None, monotonic=lease.timed,
+            confirm=lease.confirm if lease.timed else None, monotonic=lease.timed, max_age_ns=max_age_ns,
         )
     except Exception:
         ring.close()
