@@ -7,9 +7,12 @@ from dataclasses import dataclass
 
 import httpx
 
-from .common import digest, pack
+from .common import ModelTimeout, digest, pack
 from .history import SUMMARY_LIMIT
 from .pictures import image_usage
+
+# A streaming provider can keep the socket alive indefinitely without producing a token.
+OUTPUT_IDLE_SECONDS = 35
 
 
 @dataclass
@@ -204,52 +207,67 @@ class Trace:
         calls.append(meta)
         pieces = []
         try:
-            response = await self._headers(request, meta)
-            try:
-                meta.update(status=response.status_code, headers=self.now())
-                if response.status_code != 200:
-                    try:
-                        meta["code"] = json.loads(await response.aread())["error"]["code"]
-                    except (ValueError, KeyError, TypeError):
-                        pass
-                    raise RuntimeError(f"HTTP {response.status_code} {meta.get('code')}")
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
-                    if not raw:
-                        continue
-                    t = self.now()
-                    meta.setdefault("first_sse", t)
-                    chunk = json.loads(raw)
-                    check_chunk(chunk, meta.get("finish"))
-                    if chunk.get("usage"):
-                        meta.update(usage=chunk["usage"], usage_at=t)
-                    if chunk.get("model"):
-                        meta["model"] = chunk["model"]
-                    for choice in chunk.get("choices", []):
-                        delta = choice.get("delta") or {}
-                        if delta.get("reasoning_content"):
-                            meta.setdefault("first_reason", t)
-                            meta["reasoning_chunks"] += 1
-                            meta["last_delta"] = t
-                        text = delta.get("content")
-                        if text:
-                            pieces.append(text)
-                            meta.setdefault("first_text", t)
-                            meta["text_chunks"] += 1
-                            meta["last_delta"] = t
-                        end = choice.get("finish_reason")
-                        if end:
-                            meta["finish"] = end
-            finally:
-                await response.aclose()
+            loop = asyncio.get_running_loop()
+            async with asyncio.timeout(OUTPUT_IDLE_SECONDS) as deadline:
+                response = await self._headers(request, meta)
+                try:
+                    meta.update(status=response.status_code, headers=self.now())
+                    if response.status_code != 200:
+                        try:
+                            meta["code"] = json.loads(await response.aread())["error"]["code"]
+                        except (ValueError, KeyError, TypeError):
+                            pass
+                        raise RuntimeError(f"HTTP {response.status_code} {meta.get('code')}")
+                    async for line in response.aiter_lines():
+                        if line.startswith(":"):
+                            meta["sse_comments"] = meta.get("sse_comments", 0) + 1
+                            meta["last_comment"] = self.now()
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        if not raw:
+                            continue
+                        t = self.now()
+                        meta.setdefault("first_sse", t)
+                        chunk = json.loads(raw)
+                        check_chunk(chunk, meta.get("finish"))
+                        if chunk.get("usage"):
+                            meta.update(usage=chunk["usage"], usage_at=t)
+                        if chunk.get("model"):
+                            meta["model"] = chunk["model"]
+                        for choice in chunk.get("choices", []):
+                            delta = choice.get("delta") or {}
+                            if delta.get("reasoning_content") or delta.get("content"):
+                                deadline.reschedule(loop.time() + OUTPUT_IDLE_SECONDS)
+                            if delta.get("reasoning_content"):
+                                if "last_delta" not in meta:
+                                    journal.model_progress(view.actor, "reasoning")
+                                meta.setdefault("first_reason", t)
+                                meta["reasoning_chunks"] += 1
+                                meta["last_delta"] = t
+                            text = delta.get("content")
+                            if text:
+                                if not pieces:
+                                    journal.model_progress(view.actor, "text")
+                                pieces.append(text)
+                                meta.setdefault("first_text", t)
+                                meta["text_chunks"] += 1
+                                meta["last_delta"] = t
+                            end = choice.get("finish_reason")
+                            if end:
+                                meta["finish"] = end
+                finally:
+                    await response.aclose()
             if meta.get("finish") != "stop":
                 raise RuntimeError(f"Incomplete response ({meta.get('finish')})")
             journal.add(view.actor, "response", **link)
             return meta
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            phase = "stream" if "last_delta" in meta else "first_output" if "headers" in meta else "headers"
+            meta.update(error="ModelTimeout", timeout_phase=phase, timeout_seconds=OUTPUT_IDLE_SECONDS)
+            raise ModelTimeout(phase) from exc
         except BaseException as exc:
             meta["error"] = type(exc).__name__
             raise

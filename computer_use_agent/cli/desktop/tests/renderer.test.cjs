@@ -17,7 +17,7 @@ function panel(dev = true, voice = false, windows = false) {
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
-      "deferText, editor, voiceState, heading, environment, developerStrip, developerTask, timingShares, permissionItems, " +
+      "deferText, editor, voiceState, heading, environment, passiveStatus, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
   );
@@ -626,4 +626,19 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.releaseTask(), /&lt;a&gt;回答/);
   assert.doesNotMatch(ui.releaseTask(), /<a>/);
   assert.match(ui.releaseTask(), /data-act="copy"/);
+});
+
+test("a click-through task advertises real stop routes without fake controls", () => {
+  for (const windows of [false, true]) {
+    const { passiveStatus, configure, PanelTask, setTask } = panel(false, false, windows);
+    configure({ type: "status", asyncAgent: true, configured: true, diagnostics: true });
+    const task = new PanelTask("1", { kind: "text", text: "ask" });
+    setTask(task);
+    task.receive({ type: "status", busy: true, step: true, text: "等待模型响应… <private>" });
+    const html = passiveStatus();
+    assert.match(html, /等待模型响应… &lt;private&gt;/);
+    assert.match(html, windows ? /托盘/ : /菜单栏.*停止.*Esc/);
+    assert.match(html, /诊断记录中/);
+    assert.doesNotMatch(html, /<button|<textarea|data-act=/);
+  }
 });

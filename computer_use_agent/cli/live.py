@@ -10,10 +10,12 @@ import sys
 from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
+    contextmanager,
     redirect_stderr,
     redirect_stdout,
     suppress,
 )
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -137,9 +139,33 @@ async def _normal_command(session, event):
         await session.receive(event)
 
 
+@contextmanager
+def _panel_identity(pid, line):
+    # Only Electron's main process can announce its native ID. Never accept
+    # an owner from renderer commands, a title match or a persisted setting.
+    frame = json.loads(line)
+    window = frame.get("window") if isinstance(frame, dict) else None
+    system = "MACOS" if sys.platform == "darwin" else "WINDOWS"
+    if type(window) is not int or not 0 < window < 2 ** (32 if system == "MACOS" else 64):
+        raise RuntimeError("无法确认悬浮窗编号。")
+    key = f"COMPUTER_USE_{system}_PASSIVE_WINDOW"
+    old = os.environ.get(key)
+    os.environ[key] = f"{pid}:{window}"
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
 @asynccontextmanager
-async def _panel_channel(*, realtime=False, dev=False):
+async def _panel_channel(*, realtime=False, dev=False, async_agent=False):
     command = await asyncio.to_thread(desktop_command, dev=dev, realtime=realtime)
+    overlay = async_agent and sys.platform in {"darwin", "win32"}
+    if overlay:
+        command = [*command, "--async-panel"]
     child = await asyncio.create_subprocess_exec(
         *command,
         env=child_environment(),
@@ -150,7 +176,11 @@ async def _panel_channel(*, realtime=False, dev=False):
     )
     try:
         # StreamWriter buffers in the event loop. The command stream stays independent of large replies.
-        yield child.stdout, child.stdin.write
+        async with AsyncExitStack() as resources:
+            if overlay:
+                first = await asyncio.wait_for(child.stdout.readline(), 20)
+                resources.enter_context(_panel_identity(child.pid, first))
+            yield child.stdout, child.stdin.write
     finally:
         child.stdin.close()
         try:
@@ -368,8 +398,10 @@ async def serve(
     active = None
     ordinary_settings = None
 
-    async def open_model(stack, key, send, *, diagnostics=False):
+    async def open_model(stack, key, send, *, diagnostics=False, draft=None):
         nonlocal ordinary_settings
+        if draft is not None:
+            return await stack.enter_async_context(draft.open(send, key))
         if modes.get(key) == "normal":
             if normal is None:
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
@@ -459,9 +491,11 @@ async def serve(
                 # Always acknowledge the request so the panel can leave its pending state on failure.
                 key = _selection(event, selected, modes, catalog)
                 fresh = event["action"] == "new_session"
+                draft = None
                 if event["action"] == "configure_model" and not active.busy and hasattr(catalog, "configure"):
                     try:
-                        key = catalog.configure(event)
+                        draft = deepcopy(catalog)
+                        key = draft.configure(event)
                     except SelectionError as exc:
                         send({"type": "mode", "success": False, "request": event.get("request"), "text": str(exc)})
                         continue
@@ -471,9 +505,11 @@ async def serve(
                     ready, reason = None, getattr(active, "config_error", None) or "请先配置模型。"
                 else:
                     record = fresh and fields.get("asyncAgent") and event.get("diagnostics") is True
-                    opener = partial(open_model, diagnostics=True) if record else open_model
+                    opener = partial(open_model, diagnostics=record, draft=draft)
                     ready, reason = await _switch(key, active, opener, write)
                 if ready:
+                    if draft is not None:
+                        catalog, normal = draft, draft.open
                     previous = stack
                     active, generation, stack = ready
                     await previous.aclose()
@@ -481,6 +517,11 @@ async def serve(
                     send = partial(_send, write, generation)
                     fields = panel_fields()
                     configured = fields.get("configured", True)
+                    if not fresh and fields.get("asyncAgent"):
+                        try:
+                            catalog.remember(key, configured=event["action"] == "configure_model")
+                        except SelectionError as error:
+                            fields["saveWarning"] = str(error)
                 if fresh:
                     send(
                         {
@@ -554,7 +595,7 @@ async def launch(args, settings):
         from .async_session import AsyncModels
 
         models = AsyncModels()
-        async with _panel_channel(**extra) as (reader, write):
+        async with _panel_channel(async_agent=True, **extra) as (reader, write):
             await serve(reader, write, catalog=models, normal=models.open, **extra)
         return None
 

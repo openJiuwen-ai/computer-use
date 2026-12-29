@@ -12,6 +12,7 @@ const toast = element("toast");
 let toastTimer = 0;
 let lastSize = "";
 let submitted = "";
+let passive = false;
 function tell(text: string) {
   window.clearTimeout(toastTimer);
   toast.textContent = text;
@@ -40,7 +41,7 @@ function update(target: HTMLElement, html: string) {
   }
 }
 function tick() {
-  if (!dev || !activeTask || activeTask.dismissed) return;
+  if ((!dev && !passive) || !activeTask || activeTask.dismissed) return;
   const clock = rootPanel.querySelector("[data-clock]");
   const duration = rootPanel.querySelector("[data-duration]");
   if (clock) clock.textContent = timeLabel(activeTask.elapsed);
@@ -71,15 +72,15 @@ function tick() {
   }
 }
 function fitWindow() {
-  const width = dev ? 424 : ui.folded ? 246 : bridge.windows ? 380 : 300;
+  const width = dev ? 424 : ui.folded && !passive ? 246 : bridge.windows ? 380 : 300;
   rootPanel.style.width = width + "px";
-  if (!element("editor").hidden) {
+  if (!passive && !element("editor").hidden) {
     editor.style.height = "21px";
     if (editor.value) editor.style.height = Math.min(63, Math.max(21, editor.scrollHeight)) + "px";
   }
   let height = Math.round(rootPanel.getBoundingClientRect().height);
   const pop = document.querySelector<HTMLElement>(".pop");
-  if (pop) {
+  if (!passive && pop) {
     if (!dev || running()) pop.style.top = height + "px";
     height = Math.max(height, pop.offsetTop + pop.offsetHeight + 9);
   }
@@ -88,6 +89,14 @@ function fitWindow() {
   lastSize = size;
 }
 function render() {
+  if (passive) {
+    rootPanel.className = "panel release passive";
+    update(element("passive"), passiveStatus());
+    tick();
+    fitWindow();
+    return;
+  }
+  update(element("passive"), "");
   const setup = !!ui.setup;
   if (setup) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
@@ -284,6 +293,7 @@ function acknowledge(message: PanelEvent) {
   if (message.type === "mode") {
     drafts.set(settings.current.id, editor.value);
     configure(message);
+    if (message.saveWarning) settings.notice = asText(message.saveWarning);
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
     settings.diagnostics = settings.asyncAgent && message.diagnostics === true;
@@ -319,6 +329,9 @@ function voiceUpdate(event: PanelEvent) {
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
+    case "passive":
+      passive = message.active === true;
+      break;
     case "diagnostics":
       if (message.incomplete) settings.incompleteLog = true;
       tell(asText(message.text));
@@ -406,6 +419,6 @@ if (bridge.windows) {
   element("content").append(element("miniClose"));
 }
 bridge.onEvent(receive);
-if (dev) window.setInterval(tick, 100);
+window.setInterval(tick, dev ? 100 : 500);
 checkPermissions();
 render();

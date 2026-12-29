@@ -4,17 +4,52 @@
 import asyncio
 import os
 import re
+import sys
 import tempfile
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from computer_use_agent.async_agent.common import PROVIDERS, resolve_provider
+from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, resolve_provider
 
+from . import config
 from .models import ModelCatalog, SelectionError
 from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED
+
+
+def _double_escape(initial):
+    down, last = initial, None
+
+    def sample(pressed, now):
+        nonlocal down, last
+        if down == pressed:
+            return False
+        down = pressed
+        if not pressed:
+            return False
+        double = last is not None and now - last <= 0.5
+        last = None if double else now
+        return double
+
+    return sample
+
+
+async def _watch_escape(stop):
+    # Read only the physical Esc state, never consume the key or react to the SDK's private source.
+    import ctypes
+
+    key = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics").CGEventSourceKeyState
+    key.argtypes = (ctypes.c_int32, ctypes.c_uint16)
+    key.restype = ctypes.c_bool
+    sample = _double_escape(key(1, 53))  # kCGEventSourceStateHIDSystemState, kVK_Escape
+    loop = asyncio.get_running_loop()
+    while True:
+        await asyncio.sleep(0.01)
+        if sample(key(1, 53), loop.time()):
+            stop()
+            return
 
 
 def _diagnostic_root():
@@ -44,7 +79,7 @@ def _export_conversation(folder):
 
 
 class AsyncModels(ModelCatalog):
-    """Keep connection details in the host process and publish only display names and readiness."""
+    """Keep credentials on the Python side of the panel connection."""
 
     def __init__(self):
         labels = {"deepseek": "DeepSeek", "bailian": "百炼"}
@@ -55,7 +90,24 @@ class AsyncModels(ModelCatalog):
         entries["custom"] = {"model": "", "label": "自定义 · OpenAI 兼容"}
         self._custom = {}
         self._keys = {name: os.getenv(spec.key_env, "").strip() for name, spec in PROVIDERS.items()}
-        super().__init__(entries, next((name for name, key in self._keys.items() if key), "deepseek"), {})
+        try:
+            saved = config.desktop_settings()
+        except (OSError, ValueError, TypeError, ImportError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        connections = saved.get("models")
+        if isinstance(connections, dict):
+            for name, item in connections.items():
+                if name not in entries or not isinstance(item, dict):
+                    continue
+                try:
+                    self._configure(entries, name, item.get("api_key", ""), item.get("api_base"), item.get("model"))
+                except SelectionError:
+                    continue
+        selected = saved.get("default_model")
+        if not isinstance(selected, str) or selected not in entries or not self._ready(selected):
+            selected = next((name for name in entries if self._ready(name)), "deepseek")
+        super().__init__(entries, selected, {})
 
     def _ready(self, name):
         return bool(self._custom if name == "custom" else self._keys[name])
@@ -68,7 +120,10 @@ class AsyncModels(ModelCatalog):
 
     def configure(self, event):
         provider, key = event.get("modelId"), event.get("apiKey")
-        if not isinstance(provider, str) or provider not in self.entries:
+        return self._configure(self.entries, provider, key, event.get("baseUrl"), event.get("model"))
+
+    def _configure(self, entries, provider, key, base_url, model):
+        if not isinstance(provider, str) or provider not in entries:
             raise SelectionError("请选择已有的桌面模型。")
         if (
             not isinstance(key, str)
@@ -81,13 +136,25 @@ class AsyncModels(ModelCatalog):
             raise SelectionError("请输入有效的 API Key。")
         if provider == "custom":
             try:
-                spec = resolve_provider(provider, base_url=event.get("baseUrl"), model=event.get("model"))
+                spec = resolve_provider(provider, base_url=base_url, model=model)
             except ValueError as exc:
                 raise SelectionError(str(exc)) from exc
             self._custom.update(base_url=spec.endpoint, model=spec.model)
-            self.entries[provider].update(model=spec.model, label=f"自定义 · {spec.model}")
+            entries[provider].update(model=spec.model, label=f"自定义 · {spec.model}")
         self._keys[provider] = key
         return provider
+
+    def remember(self, name, *, configured):
+        # A switch must not copy a credential supplied by the environment.
+        connection = None
+        if configured:
+            connection = {"api_key": self._keys[name]}
+            if name == "custom":
+                connection.update(api_base=self._custom["base_url"], model=self._custom["model"])
+        try:
+            config.save_desktop_model(name, connection)
+        except (OSError, ValueError, TypeError, ImportError) as error:
+            raise SelectionError("当前连接仅本次有效。无法保存模型，请检查本机配置文件及写入权限。") from error
 
     @asynccontextmanager
     async def open(self, send, key, *, diagnostics=False):
@@ -175,7 +242,9 @@ class AsyncSession:
             self.missing_ax = True
             self.status("本次观察仅有截图…")
         elif kind == "request":
-            self.status("深入思考…" if data.get("actor") == "think" else "查看画面…")
+            self.status("等待模型响应…")
+        elif kind == "model_progress":
+            self.status("深入思考…" if data["phase"] == "reasoning" else "正在生成回复…")
         elif kind == "fact":
             self.status(str(data.get("text", ""))[:160])
         elif kind == "submitted":
@@ -185,16 +254,19 @@ class AsyncSession:
         elif kind == "receipt" and data.get("status") == "error":
             self.status("操作未确认，正在核对…")
 
+    def _stop(self):
+        self.pending.clear()
+        self.inputs = SpeechInput()
+        self.stopping = True
+        if self.agent:
+            self.agent.stop()
+        if not self.busy:
+            self.status(_STOPPED, "stopped")
+
     def submit(self, text):
         self.revision += 1
         if text is None:
-            self.pending.clear()
-            self.inputs = SpeechInput()
-            self.stopping = True
-            if self.agent:
-                self.agent.stop()
-            if not self.busy:
-                self.status(_STOPPED, "stopped")
+            self._stop()
             return
         self._append(text)
 
@@ -230,17 +302,31 @@ class AsyncSession:
             goal = "\n".join(self.pending)
             self.pending.clear()
             self.status("正在查看桌面…")
+            shortcut = None
+            if sys.platform == "darwin" and os.getenv("COMPUTER_USE_MACOS_PASSIVE_WINDOW"):
+                shortcut = asyncio.create_task(_watch_escape(self._stop))
             try:
                 result = await self.agent.run(goal)
                 answer, outcome = result.get("answer"), "answered"
                 if result.get("status") == "stopped":
                     answer, outcome = _STOPPED, "stopped"
+            except ModelTimeout as exc:
+                reason = {
+                    "headers": "连接模型服务超时。",
+                    "first_output": "模型服务已连接，等待首次输出超时。",
+                    "stream": "模型输出中断，等待后续内容超时。",
+                }[str(exc)]
+                answer, outcome = reason + "本次请求未执行操作，可稍后继续。", "error"
             except Exception as exc:  # noqa: BLE001 - only a numeric status may cross the UI boundary
                 http = re.match(r"HTTP ([1-5]\d{2})\b", str(exc))
                 summary = f"模型服务返回 HTTP {http[1]}。" if http else "请检查网络和桌面权限。"
                 if http and http[1] in {"401", "403"}:
                     summary += "请在「更多操作 → 模型」中检查 API Key。"
                 answer, outcome = summary + _UNCONFIRMED, "error"
+            finally:
+                if shortcut:
+                    shortcut.cancel()
+                    await asyncio.gather(shortcut, return_exceptions=True)
             if not self.pending:
                 self.status(answer or _UNCONFIRMED, outcome if answer else "unverified")
 

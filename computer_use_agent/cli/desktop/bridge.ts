@@ -9,6 +9,7 @@ export interface Ports {
   view: Send;
   native: Send;
   releaseFocus(): void;
+  passive?(active: boolean): void;
   foreground(): Promise<Frame>;
 }
 
@@ -21,7 +22,13 @@ export class Bridge {
   private taskStart = 0;
   private pending = 0;
   private stopping = false;
-  private busy = false;
+  private running = false;
+  private get busy() { return this.running; }
+  private set busy(active: boolean) {
+    if (active === this.running) return;
+    this.running = active;
+    if (this.asyncAgent) this.ports.passive?.(active);
+  }
   private capture = "";
   private preparing = false;
   private preparationText = "";

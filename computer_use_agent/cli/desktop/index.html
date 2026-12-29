@@ -13,6 +13,7 @@
   <body>
     <main>
       <section class="panel">
+        <div id="passive" role="status"></div>
         <header class="head"></header>
         <div id="environment"></div>
         <div id="issue" role="alert"></div>
@@ -27,7 +28,7 @@
           </div>
           <label for="apiKey">API Key</label>
           <input id="apiKey" type="password" autocomplete="off" maxlength="4096" spellcheck="false">
-          <p class="note">密钥仅在本次应用运行期间有效。助手会向所选模型发送指令、桌面截图和无障碍信息，并能使用全局键鼠。</p>
+          <p class="note">连接信息和 API Key 将明文保存到本机配置文件。助手可操作全局键鼠，并向所选模型发送指令、截图和无障碍信息。</p>
           <div class="row">
             <button id="cancelKey" data-act="cancelKey">取消</button>
             <button id="applyKey" data-act="applyKey">开启新会话</button>

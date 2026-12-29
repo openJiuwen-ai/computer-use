@@ -79,6 +79,8 @@ def test_first_launch_rejects_unknown_providers_and_never_echoes_keys(monkeypatc
         detached.setattr(sys, "stderr", None)
         assert live.main(["--async-agent"]) == 0
     assert create.call_count == agent.aclose.await_count == 2
+    assert AsyncModels().default == "bailian"
+    assert AsyncModels().panel("bailian")["configured"]
     for call in create.call_args_list:
         assert call.kwargs["provider"] == "bailian" and call.kwargs["api_key"] == "secret"
         assert call.kwargs["scope"] == "desktop" and call.kwargs["observation"] == "hybrid"
@@ -254,3 +256,98 @@ def test_custom_model_setup_validates_and_replaces_the_whole_connection(monkeypa
             assert session.agent._api_key == "preset-key"
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("suffix", [".yaml", ".json"])
+def test_restart_restores_saved_connections_and_preserves_legacy(tmp_path, monkeypatch, suffix):
+    from computer_use_agent.cli import config
+
+    path = tmp_path / ("config" + suffix)
+    monkeypatch.setattr(config, "config_path", lambda: path)
+    legacy = {"model": "legacy", "api_key": "unrelated", "allow_global_input": False}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "from-env")
+    panel = AsyncModels()
+    panel.configure({"modelId": "deepseek", "apiKey": "saved-secret"})
+    panel.remember("deepseek", configured=True)
+    panel.configure({"modelId": "custom", "model": "lab", "baseUrl": "http://localhost:8012/v1", "apiKey": ""})
+    panel.remember("custom", configured=True)
+    assert "from-env" not in path.read_text()
+    assert config.read() == legacy
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o077 == 0
+    restored = AsyncModels()
+    assert restored.default == "custom"
+    assert restored.panel("custom")["configured"]
+    assert restored._custom == {"model": "lab", "base_url": "http://localhost:8012/v1/chat/completions"}
+    assert "saved-secret" not in json.dumps(restored.panel("deepseek"))
+    assert restored._keys["deepseek"] == "saved-secret"
+    restored.remember("deepseek", configured=False)
+    assert AsyncModels().default == "deepseek"
+
+
+def test_model_settings_do_not_overwrite_an_invalid_document(monkeypatch, tmp_path):
+    from computer_use_agent.cli import config
+    from computer_use_agent.cli.models import SelectionError
+
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(config, "config_path", lambda: path)
+    path.write_text('{"private": broken')
+    panel = AsyncModels()
+    panel.configure({"modelId": "deepseek", "apiKey": "secret"})
+    with pytest.raises(SelectionError, match="保存"):
+        panel.remember("deepseek", configured=True)
+    assert path.read_text() == '{"private": broken'
+
+
+def test_failed_model_switch_does_not_save_an_unopened_connection(monkeypatch):
+    from computer_use_agent.cli import config
+
+    monkeypatch.setitem(vars(async_agent), "AsyncAgent", Mock(side_effect=RuntimeError("private")))
+    sent = []
+    catalog = AsyncModels()
+
+    async def commands():
+        yield b'{"action":"configure_model","request":"1","modelId":"deepseek","apiKey":"test"}\n'
+
+    asyncio.run(live.serve(commands(), lambda data: sent.append(json.loads(data)), catalog=catalog, normal=catalog.open))
+    assert sent[-1]["success"] is False
+    assert not config.config_path().exists()
+    assert not catalog.panel("deepseek")["configured"]
+
+
+def test_desktop_overlay_identity_belongs_to_child_and_reaches_packaged_driver(monkeypatch):
+    from computer_use.native import macos_app
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    key = "COMPUTER_USE_MACOS_PASSIVE_WINDOW"
+    monkeypatch.delenv(key, raising=False)
+    with live._panel_identity(456, b'{"window":123,"pid":999}'):
+        args = macos_app._launch("/test.app")
+        assert args[args.index("--env") + 1] == key + "=456:123"
+    assert "--env" not in macos_app._launch("/test.app")
+    for bad in (b'{"window":0}', b'{"window":true}', b'{"window":"42"}'):
+        with pytest.raises(RuntimeError), live._panel_identity(456, bad):
+            pytest.fail("invalid identity")
+
+
+def test_high_waits_for_real_reasoning_before_showing_thinking():
+    events = []
+    panel = AsyncSession(events.append, "deepseek", "")
+    panel.event("request", actor="think")
+    panel.event("model_progress", actor="supervisor", phase="reasoning")
+    panel.event("model_progress", actor="think", phase="reasoning")
+    panel.event("model_progress", actor="think", phase="text")
+    assert [e["text"] for e in events] == ["等待模型响应…", "深入思考…", "正在生成回复…"]
+
+
+def test_keyboard_stop_is_only_two_separate_presses():
+    from computer_use_agent.cli.async_session import _double_escape
+
+    def pressed(samples):
+        sample = _double_escape(samples[0][0])
+        return [now for down, now in samples[1:] if sample(down, now)]
+
+    assert pressed([(True, 0), (True, 0.1), (False, 0.2), (True, 0.3)]) == []
+    assert pressed([(False, 0), (True, 0.1), (True, 0.2), (False, 0.3), (True, 0.7)]) == []
+    assert pressed([(False, 0), (True, 0.1), (False, 0.2), (True, 0.4)]) == [0.4]

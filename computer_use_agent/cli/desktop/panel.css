@@ -765,6 +765,22 @@ button.mic:not(.live):hover,
 .foot button:hover {
   color: var(--accent-ink);
 }
+/* While the SDK owns the mouse, only show controls that are available outside the overlay. */
+.panel.passive > :not(#passive), #passive:empty {
+  display: none !important;
+}
+#passive {
+  padding: 11px 16px;
+  color: var(--accent-ink);
+}
+#passive > div + div {
+  margin-top: 5px;
+  font-size: 11px;
+}
+#passive .row {
+  gap: 8px;
+  font-weight: 550;
+}
 /* Compact release layout */
 [hidden] {
   display: none !important;

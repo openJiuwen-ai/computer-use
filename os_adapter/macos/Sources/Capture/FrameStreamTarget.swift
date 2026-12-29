@@ -13,6 +13,8 @@ struct FrameStreamTarget {
         let width: Int
         let height: Int
         let crop: CGRect?
+        // Different display filters cannot share the same producer.
+        var passiveWindow: String? = nil
     }
 
     let key: Key
@@ -69,6 +71,7 @@ struct FrameStreamTarget {
     }
 
     @MainActor static func resolve(_ params: [String: Any]) async throws -> Self {
+        let passive = params["passiveWindow"] as? String
         let selector = params["selector"] as? String ?? ""
         let title = params["title"] as? String ?? ""
         let identity = try exact(params)
@@ -84,7 +87,8 @@ struct FrameStreamTarget {
         if kind == "desktop" || (kind == "region" && identity == nil && selector.isEmpty && title.isEmpty) {
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
             else { throw DriverError("desktop display unavailable", code: .desktopUnavailable) }
-            filter = DesktopCapture.displayFilter(display, in: content, host: NativeDesktopDecoration.hostWindow)
+            filter = DesktopCapture.displayFilter(
+                display, in: content, host: passive.flatMap(NativeDesktopDecoration.PassiveWindow.init))
             frame = display.frame
             id = display.displayID
             owner = nil
@@ -122,7 +126,8 @@ struct FrameStreamTarget {
         let width = Int((frame.width * scale).rounded(.up))
         let height = Int((frame.height * scale).rounded(.up))
         let crop = try region(params["region"], width: width, height: height)
-        return Self(key: Key(process: owner, id: id, kind: kind, width: width, height: height, crop: crop),
+        return Self(key: Key(process: owner, id: id, kind: kind, width: width, height: height, crop: crop,
+                             passiveWindow: owner == nil ? passive : nil),
                     filter: filter, frame: frame)
     }
 

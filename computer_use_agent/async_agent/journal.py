@@ -71,6 +71,11 @@ class Journal:
             self._notify(kind, actor=actor, **event.value)
         return event
 
+    def model_progress(self, actor, phase):
+        # Status only. Do not change the transcript or the sequence used for decisions.
+        if self._notify:
+            self._notify("model_progress", actor=actor, phase=phase)
+
     def events(self, through, after=0):
         if not 0 <= after <= through <= self.cut:
             raise ValueError("Invalid journal interval")

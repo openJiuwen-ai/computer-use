@@ -284,6 +284,17 @@ function developerStrip() {
       <div class="desc ellipsis">${escapeText(description)}</div></div>
       ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`);
 }
+function passiveStatus() {
+  const task = visibleTask();
+  const step = task?.running && task.progress ? task.progress : "正在准备…";
+  const hint = bridge.windows ? "托盘菜单可停止或退出" : "菜单栏「停止」 · 连按两次 Esc 停止";
+  return `<div class="row">${spinner}<span class="grow ellipsis">${escapeText(step)}</span>
+    <span class="mono muted" data-clock></span></div>
+    <div class="muted">${hint}</div>
+    ${settings.diagnostics ? '<div class="warn">● 诊断记录中</div>' : ""}
+    ${task?.missingAX ? '<div class="warn">本轮有观察仅含截图</div>' : ""}`;
+}
+
 function releaseTask() {
   const task = visibleTask();
   if (task?.running) {

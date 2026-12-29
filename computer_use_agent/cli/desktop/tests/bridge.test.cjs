@@ -838,3 +838,18 @@ test("the desktop agent keeps the API key out of commands, UI events and native 
   assert.equal(host.at(-1).type, "text");
   assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
 });
+
+test("desktop HUD becomes passive before submission and restores input after the final response", () => {
+  const events = [];
+  const bridge = new Bridge({
+    host: m => events.push(m.type), view() {}, native() {}, releaseFocus() {},
+    passive: flag => events.push(flag),
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, configured: true });
+  bridge.command({ action: "submit", text: "inspect" });
+  assert.deepEqual(events, [true, "text"]);
+  bridge.host({ type: "status", busy: false, id: "999" });
+  assert.deepEqual(events, [true, "text"]);
+  bridge.host({ type: "status", busy: false, id: "1" });
+  assert.deepEqual(events, [true, "text", false]);
+});

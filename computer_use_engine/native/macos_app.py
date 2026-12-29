@@ -17,7 +17,13 @@ _SOL_LOCAL, _LOCAL_PEERPID = 0, 2
 
 
 def _launch(bundle):
-    return ["/usr/bin/open", "-n", "-g", "-a", str(Path(bundle).resolve())]
+    # LaunchServices starts the signed app outside the parent's environment.
+    # Pass only the host's exact HUD identity to the new driver instance.
+    command = ["/usr/bin/open", "-n", "-g"]
+    key = "COMPUTER_USE_MACOS_PASSIVE_WINDOW"
+    if value := os.environ.get(key):
+        command.extend(["--env", f"{key}={value}"])
+    return [*command, "-a", str(Path(bundle).resolve())]
 
 
 def prepare_window_sharing(computer, windows, *, timeout=120):

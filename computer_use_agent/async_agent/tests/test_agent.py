@@ -628,3 +628,40 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[1][: len(requests[0])], requests[0])
         self.assertIn("未派发", pack(requests[1][-1]))
         self.assertFalse(screen.sent)
+
+    async def test_keepalive_does_not_extend_model_progress_deadline(self):
+        class Idle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b": keep-alive\n\n"
+                yield b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                for _ in range(25):
+                    await asyncio.sleep(0.01)
+                    yield b": keep-alive\n\n"
+
+        screen = Screen()
+        answer = MagicMock(return_value=httpx.Response(200, stream=Idle()))
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        with (
+            patch("computer_use_agent.async_agent.wire.OUTPUT_IDLE_SECONDS", 0.08),
+            self.assertRaisesRegex(TimeoutError, "first_output"),
+        ):
+            await agent.run("read")
+        self.assertEqual(answer.call_count, 1)
+        self.assertFalse(screen.sent)
+
+    async def test_stream_progress_is_not_a_total_limit_or_a_reasoning_leak(self):
+        class Active(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(5):
+                    await asyncio.sleep(0.03)
+                    yield b'data: {"choices":[{"delta":{"reasoning_content":"private"}}]}\n\n'
+                yield stream("done OK").content
+
+        events = []
+        self.mock(lambda req: httpx.Response(200, stream=Active()), Screen())
+        agent = AsyncAgent(scope="desktop", api_key="offline", on_event=lambda kind, **kw: events.append((kind, kw)))
+        with patch("computer_use_agent.async_agent.wire.OUTPUT_IDLE_SECONDS", 0.1):
+            self.assertEqual((await agent.run("read"))["answer"], "OK")
+        self.assertEqual([data["phase"] for kind, data in events if kind == "model_progress"], ["reasoning", "text"])
+        self.assertNotIn("private", str(events))

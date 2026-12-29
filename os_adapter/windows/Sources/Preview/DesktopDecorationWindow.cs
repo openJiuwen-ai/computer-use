@@ -23,6 +23,7 @@ namespace ComputerUse.Windows
         static readonly IntPtr magic = new IntPtr(0x435541);
         static readonly uint captureMessage = RegisterWindowMessage("ComputerUse.AgentPointer.capture.v1");
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+        static readonly string passiveWindow = Environment.GetEnvironmentVariable("COMPUTER_USE_WINDOWS_PASSIVE_WINDOW");
         readonly Action<bool> handoff;
         int captures;
         bool visible;
@@ -39,6 +40,14 @@ namespace ComputerUse.Windows
         }
 
         internal static bool IsDecoration(IntPtr handle)
+        {
+            // The Electron host handles capture exclusion itself. Do not send
+            // the driver's private pointer messages to the panel.
+            return (passiveWindow != null && passiveWindow == Native.PID(handle) + ":" + handle.ToInt64())
+                || IsPointer(handle);
+        }
+
+        static bool IsPointer(IntPtr handle)
         {
             try
             {
@@ -239,7 +248,7 @@ namespace ComputerUse.Windows
             var paused = new List<IntPtr>();
             Native.EnumWindows((handle, unused) =>
             {
-                if (IsDecoration(handle))
+                if (IsPointer(handle))
                 {
                     UIntPtr result;
                     if (Native.SendMessageTimeoutRaw(handle, captureMessage, new IntPtr(1), IntPtr.Zero, 3, 250, out result) != IntPtr.Zero)
@@ -273,7 +282,7 @@ namespace ComputerUse.Windows
                 if (paused == null)
                     return;
                 foreach (var handle in paused)
-                    if (IsDecoration(handle))
+                    if (IsPointer(handle))
                     {
                         UIntPtr result;
                         Native.SendMessageTimeoutRaw(handle, captureMessage, IntPtr.Zero, IntPtr.Zero, 3, 250, out result);

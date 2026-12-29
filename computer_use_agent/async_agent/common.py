@@ -8,6 +8,10 @@ from dataclasses import dataclass
 import httpx
 
 
+class ModelTimeout(TimeoutError):
+    """The model stopped making observable progress. No unconfirmed decision can dispatch."""
+
+
 @dataclass(frozen=True)
 class Provider:
     name: str
