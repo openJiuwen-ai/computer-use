@@ -264,6 +264,9 @@ textarea::placeholder {
   gap: 6px;
   flex: none;
 }
+#controls > span {
+  display: contents;
+}
 .controls button {
   font-size: 12px;
   font-weight: 500;

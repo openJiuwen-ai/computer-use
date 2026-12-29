@@ -16,7 +16,8 @@ function panel(dev = true, voice = false, windows = false) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
-    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
+    "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
+      "inputControls: () => Object.values(inputControls()).join(''), " +
       "deferText, editor, voiceState, heading, environment, passiveStatus, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
     context,
@@ -576,6 +577,20 @@ test("first-run download uses the release mic spinner and keeps details in More"
   assert.match(popup(), /正在下载听写模型 42%/);
   assert.doesNotMatch(inputControls(), /class="wave"/);
   assert.match(inputControls(), /data-act="mic"/);
+});
+
+test("a missing optional voice model leaves normal dictation available and stays out of realtime", () => {
+  for (const windows of [false, true]) {
+    const { voiceState, popup, ui, inputControls, configure } = panel(false, true, windows);
+    configure({ mode: "normal" });
+    ui.menu = "commands";
+    voiceState.modelNotice = "未安装多人语音模型，仍可使用普通听写。";
+    assert.match(popup(), /未安装多人语音模型/);
+    assert.match(inputControls(), /开启本机听写/);
+    assert.doesNotMatch(inputControls(), /正在下载|disabled/);
+    configure({ mode: "realtime" });
+    assert.doesNotMatch(popup(), /未安装多人语音模型/);
+  }
 });
 
 test("developer captions replace corrected clauses and keep other phrases", () => {

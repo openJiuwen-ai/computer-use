@@ -18,7 +18,7 @@ def test_mac_panel_uses_installed_python_for_sensevoice(monkeypatch):
     project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extras = project["optional-dependencies"]
     assert "openjiuwen-computeruse[agent,desktop]" in extras["live"]
-    for package in ("sherpa-onnx", "numpy"):
+    for package in ("sherpa-onnx", "numpy", "onnxruntime"):
         assert any(item.startswith(package) and "darwin" in item for item in extras["desktop"])
     assert not any(item.startswith(("sounddevice", "webrtcvad")) and "darwin" in item for item in extras["desktop"])
 
@@ -27,6 +27,9 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
     from computer_use_agent.cli.mac_voice import recognize
 
     class FakeDecoder:
+        turn_end = None
+        reset_hypothesis = failed = False
+
         def __init__(self):
             self.audio = b""
 
@@ -35,6 +38,7 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
 
         def feed(self, audio, *, final=False, pause=False):
             self.audio += audio
+            self.end_sample = len(self.audio) // 2
             return self.audio.decode() if final else "打开"
 
     def chunk(key, text):
@@ -50,10 +54,10 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
         {"phrase": "b", "final": True},
     ]
     assert list(recognize(messages, FakeDecoder())) == [
-        {"phrase": "a", "text": "打开", "final": False},
-        {"phrase": "b", "text": "打开", "final": False},
-        {"phrase": "b", "text": "打开", "final": False},
-        {"phrase": "b", "text": "打开日历", "final": True},
+        {"phrase": "a", "text": "打开", "final": False, "endSample": 3},
+        {"phrase": "b", "text": "打开", "final": False, "endSample": 3},
+        {"phrase": "b", "text": "打开", "final": False, "endSample": 6},
+        {"phrase": "b", "text": "打开日历", "final": True, "endSample": 6},
     ]
 
 

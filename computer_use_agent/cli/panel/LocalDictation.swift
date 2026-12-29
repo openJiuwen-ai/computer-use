@@ -94,10 +94,27 @@ import Foundation
     }
 
     func receive(_ frame: [String: Any]) {
-        guard let phrase = active, frame["phrase"] as? String == phrase.id,
-              let text = frame["text"] as? String, let final = frame["final"] as? Bool else { return }
+        guard let phrase = active, frame["phrase"] as? String == phrase.id else { return }
+        if let message = frame["skipped"] as? String {
+            active = nil
+            phrase.report(.skipped(message, selectionFailed: frame["selectionFailed"] as? Bool == true))
+            return
+        }
+        let endSample = frame["endSample"] as? Int
+        let reset = frame["resetHypothesis"] as? Bool == true
+        if let words = frame["turnEnd"] as? String, let endSample {
+            // Speaker change within a single native capture. The decoder and
+            // its sample clock stay active until the actual end of the phrase.
+            phrase.report(.turnEnd(words, endSample: endSample))
+            return
+        }
+        if frame["progress"] as? Bool == true, let endSample {
+            phrase.report(.progress(endSample: endSample, resetHypothesis: reset))
+            return
+        }
+        guard let text = frame["text"] as? String, let final = frame["final"] as? Bool else { return }
         if final { active = nil }
-        phrase.report(.transcript(text, final: final))
+        phrase.report(.transcript(text, final: final, endSample: endSample, resetHypothesis: reset))
     }
 
     @MainActor private final class Phrase: SpeechPhrase {
@@ -129,9 +146,12 @@ struct SpeechPause {
     private var background: Float = 0
     private var lastPartial = ""
     private var voiced = 0
+    private var onsetPeak: Float = 0
     private(set) var quiet = 0
     private(set) var samples = 0
     private(set) var heardSpeech = false
+    var audible: Bool { voiced > 0 }
+    var belowFloor: Bool { previous < floor }
     var sustainedVoice: Bool { voiced >= 3200 }
     var atLimit: Bool { samples >= 60 * 16000 }
 
@@ -146,19 +166,28 @@ struct SpeechPause {
         return max(floor, min(0.03, sustained * ratio))
     }
 
-    mutating func accept(samples count: Int, rms: Float, nativeActivity: Bool = false) -> Bool {
+    mutating func accept(
+        samples count: Int, rms: Float, nativeActivity: Bool = false, minimumOnset: Float = 0
+    ) -> Bool {
         samples += count
+        // Two low chunks give a room-level estimate. A single soft syllable can still
+        // precede speech, but steady noise cannot extend a tap or mask a pause.
+        if previous < minimumOnset && rms < minimumOnset {
+            floor = max(floor, min(previous, rms) * 1.25)
+        }
         if rms >= threshold(nativeActivity: nativeActivity) {
             voiced += count
+            onsetPeak = max(onsetPeak, rms)
             quiet = 0
             background = 0
-            if sustainedVoice {
+            if sustainedVoice && (heardSpeech || onsetPeak >= minimumOnset) {
                 heardSpeech = true
                 sustained = max(sustained, min(previous, rms))
             }
         } else {
             quiet += count
             voiced = 0
+            onsetPeak = 0
             background += (rms - background) * Float(count) / Float(quiet)
             if !heardSpeech && quiet >= 3200 { floor = min(floor, max(Self.minimum, background * 1.25)) }
         }
@@ -189,6 +218,8 @@ struct SpeechPause {
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
+    // Require one chunk at -37 dBFS in a continuous 200 ms onset. Keep softer syllables on either side.
+    private static let minimumOnset: Float = pow(10, -37.0 / 20)
     private let report: (DictationEvent) -> Void
     private let open: Open
     private var phrase: SpeechPhrase?
@@ -245,9 +276,8 @@ struct SpeechPause {
         // A reopened mic must report speech on its own clock even when recognition is queued.
         // Never replay activity notifications from stored PCM.
         if !activity.heardSpeech {
-            let audible = level >= activity.threshold
-            _ = activity.accept(samples: data.count / 2, rms: level)
-            report(.activity(capturedAt, audible: audible, confirmed: activity.heardSpeech))
+            _ = activity.accept(samples: data.count / 2, rms: level, minimumOnset: Self.minimumOnset)
+            report(.activity(capturedAt, audible: activity.audible, confirmed: activity.heardSpeech))
             guard !closed else { return }
         }
         if blocked || finishing {
@@ -272,7 +302,7 @@ struct SpeechPause {
 
     private func process(_ data: Data, level: Float) {
         let previousQuiet = pause.quiet
-        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
+        let shouldFinish = pause.accept(samples: data.count / 2, rms: level, minimumOnset: Self.minimumOnset)
         if phrase == nil {
             leadIn.append((data, level))
             if leadIn.count > 5 { leadIn.removeFirst() }
@@ -288,17 +318,21 @@ struct SpeechPause {
         let shortPause = pause.heardSpeech && !shouldFinish && [3200, 6400].contains {
             previousQuiet < $0 && quiet >= $0
         }
-        do { try phrase?.append(data, pause: shortPause) } catch {
+        // Keep 200 ms of tail. Room noise beyond it can look like another speaker
+        // to the decoder. Preserve the sample clock and resume on the first syllable.
+        let muteBackground = pause.heardSpeech && previousQuiet >= 3200 && pause.belowFloor
+        let pcm = muteBackground ? Data(count: data.count) : data
+        do { try phrase?.append(pcm, pause: shortPause) } catch {
             fail("无法处理麦克风音频。")
             return
         }
-        // Use the same 16 kHz PCM clock as endpointing. A short pause is only
-        // a hint for the current transcript, never a request to end audio.
+        // The phrase clock is reset before replaying pre-roll, so it also covers
+        // partial taps and matches the sample count received by the decoder.
         if pause.heardSpeech {
             if previousQuiet >= 3200 && quiet == 0 {
-                report(.pause(0))
+                report(.pause(0, endSample: pause.samples))
             } else if shortPause || shouldFinish {
-                report(.pause(quiet / 16))
+                report(.pause(quiet / 16, endSample: pause.samples))
             }
         }
         if shouldFinish { finishPhrase() }
@@ -320,7 +354,7 @@ struct SpeechPause {
     }
 
     private var hasAudio: Bool {
-        phrase != nil || leadIn.contains { $0.1 >= pause.threshold }
+        phrase != nil || leadIn.contains { $0.1 >= max(pause.threshold, Self.minimumOnset) }
     }
 
     private func finishPhrase() {
@@ -345,14 +379,15 @@ struct SpeechPause {
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, final: true):
+        case .transcript(let text, true, _, _):
             if text.isEmpty { complete(.skipped("没有听清，请再说一次。")) }
-            else { complete(.transcript(text, final: true)) }
-        case .transcript(let text, final: false):
+            else { complete(event) }
+        case .transcript(let text, false, _, _):
             let previousQuiet = pause.quiet
             pause.notePartial(text)
-            if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0)) }
-            report(.transcript(text, final: false))
+            if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0, endSample: pause.samples)) }
+            report(event)
+        case .skipped: complete(event)
         case .failure(let message): skip(message)
         default: report(event)
         }
@@ -391,7 +426,12 @@ struct SpeechPause {
         while !finishing && !closed && !pending.isEmpty {
             switch pending.removeFirst() {
             case .audio(let data, let level): process(data, level: level)
-            case .boundary: if hasAudio { finishPhrase() }
+            case .boundary:
+                if hasAudio { finishPhrase() }
+                else {
+                    leadIn.removeAll()
+                    pause.reset()
+                }
             }
         }
         guard draining, !finishing, !closed else { return }
