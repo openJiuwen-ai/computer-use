@@ -87,7 +87,7 @@ class Progress:
                 decision="think" if ask else "done" if text.endswith("OK") else "invalid",
             )
             return text if ask else None
-        except Exception as exc:  # noqa: BLE001 - a failed read-only review must not block the foreground
+        except Exception as exc:  # noqa: BLE001 - a failed review must not block the foreground
             self.t.event("review_error", frame=view.frame.seq, error=type(exc).__name__)
             return None
 
@@ -138,9 +138,6 @@ class Progress:
             state["本轮"] = BRIEF + self.grammar
             self.fast += 1
         part["text"] = pack(state)
-        if self.fast < 2 or self.task is not None:
-            return
-        now = self.t.now()
-        if self.last is None or now - self.last >= 3000:
-            self.last = now
+        if self.fast >= 2 and self.task is None and (self.last is None or self.t.now() - self.last >= 3000):
+            self.last = self.t.now()
             self.task = asyncio.create_task(self.check(view))

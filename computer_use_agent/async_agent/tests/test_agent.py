@@ -328,11 +328,11 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("replace" in fast, desktop)
                 self.assertEqual("list_windows" in fast, desktop)
 
-    def windows_clients(self):
-        clients = [MagicMock() for _ in range(2)]
+    def desktop_clients(self, platform):
+        clients = [MagicMock() for _ in range(2 if platform == "win32" else 3)]
         for client in clients:
             client.__enter__.return_value = client
-        writer, reader = clients
+        writer, reader = clients[:2]
         reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
         reader.list_windows.return_value.windows = [SimpleNamespace(app_is_foreground=True, app_id=2)]
         sent = SimpleNamespace(status="dispatched", detail="", impact=None, observation_status="available")
@@ -342,18 +342,72 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             now = time.time()
             return Frame("1", now, now, True, "desktop", 0, 0, 8, 4, (0, 0), (2, 2), (), bytes(128))
 
-        writer.watch.return_value.latest.side_effect = latest
-        self.enterContext(patch("sys.platform", "win32"))
+        camera = writer if platform == "win32" else clients[2]
+        camera.watch.return_value.latest.side_effect = latest
+        self.enterContext(patch("sys.platform", platform))
         self.enterContext(
             patch(
                 "computer_use.realtime_interface.desktop.Computer",
                 side_effect=[*clients, AssertionError("cold writer")],
             )
         )
-        return clients
+        return writer, reader
+
+    async def test_macos_desktop_preserves_the_sdk_tree_across_effort_changes(self):
+        writer, reader = self.desktop_clients("darwin")
+        tree = "Window 1\nTree: full\nAX: collected; Image: not requested.\n7 button West"
+        reader.app.return_value.read.return_value = SimpleNamespace(text=tree)
+        messages = []
+
+        def answer(request):
+            messages.append(json.loads(request.content)["messages"])
+            return stream("fact ready\nkey tab" if len(messages) == 1 else "done ok")
+
+        self.mock(answer)
+        result = await AsyncAgent(scope="desktop", api_key="offline").run("inspect")
+        self.assertEqual(result["answer"], "ok")
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[1][: len(messages[0])], messages[0])
+        self.assertEqual(messages[0][0]["content"].splitlines()[0], "当前操作系统是 macOS。")
+        for sent in messages:
+            parts = sent[-1]["content"]
+            self.assertEqual(parts[-2]["type"], "image_url")
+            self.assertEqual(json.loads(parts[-1]["text"])["界面"]["tree"], tree)
+        writer.press_key.assert_called_once()
+
+    async def test_macos_reports_partial_and_missing_surfaces_then_recovers_without_replaying(self):
+        writer, reader = self.desktop_clients("darwin")
+        first = "Window 1\nTree: full\nAX: collected; Image: not requested.\n7 button West"
+        partial = first + "\nMenu source 8\nAX: unavailable; Image: not requested."
+        gap = "Window 1\nTree: unavailable\nAX: unavailable; Image: not requested."
+        frames = [first, partial, gap, first]
+        reader.app.return_value.read.side_effect = [SimpleNamespace(text=text) for text in frames]
+        observations = []
+
+        def answer(request):
+            parts = json.loads(request.content)["messages"][-1]["content"]
+            self.assertEqual(sum(p["type"] == "image_url" for p in parts), 1)
+            observations.append(json.loads(parts[-1]["text"])["界面"])
+            return stream(["click_xy 3 2", "think verify", "wait 1", "done ok"][len(observations) - 1])
+
+        self.mock(answer)
+        result = await AsyncAgent(scope="desktop", api_key="offline").run("inspect")
+        self.assertEqual(result["answer"], "ok")
+        self.assertEqual([v["tree"] for v in observations], frames)
+        self.assertEqual([v.get("accessibility") for v in observations], [None, None, "unavailable", None])
+        writer.click.assert_called_once()
+        self.assertEqual(result["issued"], 1)
+
+    async def test_macos_empty_read_is_not_a_status_report(self):
+        writer, reader = self.desktop_clients("darwin")
+        reader.app.return_value.read.return_value = SimpleNamespace(text="")
+        self.mock(lambda req: self.fail("no AX report for this frame"))
+        with self.assertRaisesRegex(RuntimeError, "Incomplete Hybrid"):
+            await AsyncAgent(scope="desktop", api_key="offline").run("inspect")
+        writer.click.assert_not_called()
 
     async def test_windows_on_demand_capture_warms_writer_and_keeps_separate_element_bindings(self):
-        writer, reader = self.windows_clients()
+        writer, reader = self.desktop_clients("win32")
         capture = reader.app.return_value.read.return_value
         capture.text = "Window 1\nTree: full\n2 button West"
         capture.read_details.return_value = SimpleNamespace(text='Details\nSource: {}\n\t"role": "button"', next=None)
@@ -465,7 +519,7 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             await agent.run("task")
 
     async def test_windows_image_fallback_and_recovered_tree_reach_model(self):
-        writer, reader = self.windows_clients()
+        writer, reader = self.desktop_clients("win32")
         reader.app.return_value.read.side_effect = (
             SimpleNamespace(text="Window 1\nTree: unavailable"),
             SimpleNamespace(text="Window 1\nTree: full\n7 button Back"),
@@ -486,7 +540,8 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         )
         result = await agent.run("choose")
         self.assertTrue(any(kind == "observation_error" and d.get("code") == "missing_ax" for kind, d in events))
-        self.assertEqual((views[0]["accessibility"], views[0]["tree"]), ("unavailable", ""))
+        self.assertEqual(views[0]["accessibility"], "unavailable")
+        self.assertEqual(views[0]["tree"], "Window 1\nTree: unavailable")
         self.assertIn("7 button Back", views[1]["tree"])
         self.assertNotIn("accessibility", views[1])
         self.assertEqual(result["issued"], 1)

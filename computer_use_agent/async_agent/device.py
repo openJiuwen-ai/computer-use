@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import sys
 from dataclasses import dataclass
 from itertools import count
 
@@ -51,15 +52,18 @@ class Device:
         now = trace.now()
         state = view.state()
         unavailable = state.get("accessibility") == "unavailable"
-        if not view.image or not view.image.jpeg or (not state.get("tree", "").strip() and not unavailable):
+        for issue in view.issues:
+            self.journal.add("observer", "observation_error", reason=issue)
+        # A real App.read report can describe a temporary gap. Do not
+        # silently turn a failed macOS read with no report into image mode.
+        image_only = unavailable and sys.platform == "win32"
+        if not view.image or not view.image.jpeg or (not state.get("tree", "").strip() and not image_only):
             self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
             raise RuntimeError("Incomplete Hybrid capture")
         if unavailable:
             self.journal.add(
                 "observer", "observation_error", code="missing_ax", reason="当前观察缺少无障碍树，仅有截图。"
             )
-        for issue in view.issues:
-            self.journal.add("observer", "observation_error", reason=issue)
         if self.windows:
             state = self.windows.project(view, state)
         event = self.journal.add("observer", "observation", **state)

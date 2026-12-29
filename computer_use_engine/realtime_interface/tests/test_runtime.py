@@ -815,6 +815,20 @@ class HybridTests(unittest.TestCase):
         now.read_details.return_value = details(43)
         self.assertIsNone(selection(cap, app))
 
+    def test_unavailable_secondary_surface_keeps_the_live_tree(self):
+        text = (
+            "Window 3\nTree: full\nAX: collected; Image: not requested.\n0 button West\n"
+            "Menu source 9\nAX: unavailable; Image: not requested.\ntree: stale_target"
+        )
+        with rig(interval=None) as (rt, _, reader, _), rt:
+            reader.app.return_value.read.return_value = captured(text)
+            frame = rt.observe(timeout=2)
+            self.assertEqual(frame.state()["tree"], text)
+            self.assertTrue(frame.image.jpeg)
+            self.assertTrue(rt.execute("click 0", frame=frame).ok)
+            reader.click.assert_called_once()
+            reader.app.return_value.read.assert_called_once()
+
     def test_sdk_unavailable_caption_is_not_a_tree(self):
         with rig(interval=None) as (rt, _, reader, _):
             reader.app.return_value.read.return_value = captured("Window 1\nTree: unavailable")

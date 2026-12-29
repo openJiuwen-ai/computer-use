@@ -24,7 +24,8 @@ from . import evidence
 from .catalogue import Catalogue
 from .protocol import Action
 
-_MISSING = re.compile(r"^(?:Tree: (?:unavailable|not requested)|AX: unavailable)", re.MULTILINE)
+_MISSING = re.compile(r"^Tree: (?:unavailable|not requested)\b", re.MULTILINE)
+_SURFACE_AX = re.compile(r"^AX: (collected|included in host tree|unavailable)\b", re.MULTILINE)
 _IMAGE_FALLBACK_CODES = {"observation_unavailable", "observation_incomplete", "stale_target"}
 _POINTER_FIRST = {"button", "link", "static_text"}
 _ACTIVATE = _POINTER_FIRST | {"menu_button", "popup_button", "combo_box", "combobox", "list_item", "option"}
@@ -32,6 +33,14 @@ _ACTIVATE = _POINTER_FIRST | {"menu_button", "popup_button", "combo_box", "combo
 
 class _MissingTree(ValueError):
     """No actionable tree. An opted-in desktop can still supply its own pixels."""
+
+
+def _missing_tree(text: str) -> bool:
+    # The tree heading describes the whole read. Each AX status describes
+    # just one surface: a menu can disappear while the document is intact.
+    if not text.strip() or _MISSING.search(text):
+        return True
+    return set(_SURFACE_AX.findall(text)) == {"unavailable"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,7 +370,11 @@ class Desktop:
             app, ref = self._foreground()
             scope = {"window": ref} if ref is not None else {}
             capture = app.read(view="tree", full=self._full, visual="never", **scope)
-            if not capture.text.strip() or _MISSING.search(capture.text):
+            if _missing_tree(capture.text):
+                if self._image_fallback and capture.text.strip():
+                    # Preserve the SDK's status report, never the previous
+                    # capture's elements. No action or second input is issued.
+                    return None, capture, time.time()
                 raise _MissingTree("Missing AX tree in SDK observation")
             return app, capture, time.time()
 
@@ -457,12 +470,16 @@ class Desktop:
             app, capture, _ = self._read_ax(issues)
         else:
             image = self.screen.read(floor)
-        if self._scope and (not capture.text.strip() or _MISSING.search(capture.text)):
+        if self._scope and _missing_tree(capture.text):
             raise ValueError("Missing AX tree in SDK observation")
+        report = ""
+        if app is None and capture is not None:
+            report, capture = capture.text, None
+            issues.append("Missing AX tree in SDK observation")
         with display_read_results(lambda _: None):
             meta = evidence.directory(capture) if capture and self._mode == "hybrid" else {}
         current = evidence.current_window(meta)
-        tree = capture.text if capture else ""
+        tree = capture.text if capture else report
         if self._scope:
             tree = evidence.scoped_tree(tree, meta)
         state = {

@@ -1,4 +1,4 @@
-"""Serial ReAct. One public transcript regardless of thinking effort."""
+"""Serial P. High and Fast operate on one chronological public transcript."""
 
 import asyncio
 import re
@@ -21,7 +21,7 @@ SYSTEM = {
 每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
-key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样输入。
+key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样{type_verb}。
 {open_command}
 wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
 只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
@@ -35,24 +35,27 @@ scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指�
 }
 
 PLATFORM = {
-    "darwin": "当前操作系统是 macOS。Command 键写 cmd，Control 键写 ctrl。",
+    "darwin": "当前操作系统是 macOS。",
     "win32": "当前操作系统是 Windows。按 Windows 习惯使用快捷键，如 key ctrl+a、key alt+tab、key win+e。",
     "linux": "当前操作系统是 Linux。",
 }
 
 
 def system_prompt(*, desktop, selection):
+    mac_desktop = desktop and sys.platform == "darwin"
+    control = SYSTEM["content"].format(
+        open_command=windows.CONTROL if desktop else "", type_verb="粘贴" if mac_desktop else "输入"
+    )
     lines = [
         PLATFORM.get(sys.platform, ""),
-        SYSTEM["content"].format(open_command=windows.CONTROL if desktop else ""),
+        control,
     ]
     if desktop:
         lines.append('整栏改写用 replace 编号 "单行新值"，指定控件并替换全部内容。type 在当前焦点输入。')
         if sys.platform == "win32":
             lines.append('open "应用名" 使用开始菜单名称。无障碍信息不可用时只根据当前截图定位。')
-    lines.append(
-        "树显示 unchanged 或 patch 时沿用该窗口上次未变的编号。已选原文就是当前选区。要替换它直接 type，重新点击会改变选区。"
-    )
+    guide = "" if mac_desktop else "树显示 unchanged 或 patch 时沿用该窗口上次未变的编号。"
+    lines.append(guide + "已选原文就是当前选区。要替换它直接 type，重新点击会改变选区。")
     if selection:
         lines.append(operand.CONTROL)
     return {"role": "system", "content": "\n".join(filter(None, lines))}
@@ -114,6 +117,7 @@ class Serial:
         journal.add("user", "user", text=goal)
         self.device = Device(port, journal, cancelled, window_ids=history.window_ids)
         desktop, selection = desktop_handles(port), operand.supported(port)
+        self.native_tree = desktop and sys.platform == "darwin"
         self.system = system_prompt(desktop=desktop, selection=selection)
         self.previous = None
         self.progress = Progress(self.t, journal, desktop=desktop, selection=selection)
@@ -140,7 +144,8 @@ class Serial:
         frame, cut = self.device.current, self.j.cut
         events = self.j.events(cut, self.history.through)
         deep = deep or any(e.kind in {"user", "question"} for e in events)
-        current = observation(frame, events, deep, None if full else self.previous)
+        # macOS desktop already receives the SDK tree relative to its native baseline.
+        current = observation(frame, events, deep, None if full or self.native_tree else self.previous)
         return View(
             "think" if deep else "fast",
             cut,
@@ -175,10 +180,9 @@ class Serial:
         view = self.snapshot(deep)
         if await self.history.prepare(view.messages[-1], self.summarize, self.t.event):
             await self.device.refresh()
-            # The summary may have removed the full base of a chain of patches.
             view = self.snapshot(deep, full=True)
         events = self.j.events(view.cut, self.history.through)
-        # Geometry is diagnostic only. The chosen target still belongs to the decision frame.
+        # Geometry is diagnostic. A click outside an AX window can be intentional.
         position = evidence(view.frame, self.previous, (e.value for e in events if e.kind == "receipt"))
         if position:
             self.t.event("target_evidence", frame=view.frame.seq, evidence=position)
@@ -221,6 +225,7 @@ class Serial:
             lines = output_lines(output)
             content = history_content(output, lines, self.device.cfg)
             if content != output:
+                call["history_content"] = content
                 self.t.event("history_correction", call=cid, history_content=content)
             self.history.commit(view, content, call.get("prompt_tokens"))
             if lines and lines[0].startswith("fact "):
