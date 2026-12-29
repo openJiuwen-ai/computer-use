@@ -4,6 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
+import { attachDropdown } from "./dropdown";
 import { macVoicePort } from "./mac-voice";
 import { nativePort, windowsVoicePort } from "./native";
 
@@ -19,9 +20,10 @@ function launch() {
   const width = dev ? 424 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
-  // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
-  const material = opaque ? "solid" : mac ? "glass" : "translucent";
-  const transparent = windows || !opaque;
+  // Native vibrancy fills the corners outside the release panel's CSS outline.
+  // Keep those pixels transparent even when the panel itself must be solid.
+  const material = opaque ? "solid" : mac && dev ? "glass" : "translucent";
+  const transparent = windows || (mac && !dev) || !opaque;
   const win = new BrowserWindow({
     title: "openJiuwen CUA",
     width,
@@ -38,7 +40,7 @@ function launch() {
     fullscreenable: false,
     backgroundColor: transparent ? "#00000000" : "#fafcff",
     ...(mac
-      ? { type: "panel", vibrancy: opaque ? undefined : ("popover" as const), visualEffectState: "active" as const }
+      ? { type: "panel", vibrancy: material === "glass" ? "popover" : undefined, visualEffectState: "active" }
       : {}),
     webPreferences: {
       preload: join(__dirname, "preload.js"),
@@ -54,6 +56,7 @@ function launch() {
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  if (mac && !dev) attachDropdown(win, opaque);
   const queued: Frame[] = [];
   let listening = false;
   function view(frame: Frame) {

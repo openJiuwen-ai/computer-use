@@ -3,6 +3,8 @@
 const editor = document.querySelector("textarea")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
+headerBar.innerHTML = heading;
+const newSessionButton = headerBar.querySelector<HTMLButtonElement>("[data-act=new]");
 const element = (id: string) => document.getElementById(id)!;
 const toast = element("toast");
 let toastTimer = 0;
@@ -66,8 +68,9 @@ function tick() {
     });
   }
 }
+const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
-  const width = dev ? 424 : ui.folded ? 246 : bridge.windows ? 380 : 300;
+  const width = ui.folded && !dev && !macOS ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
   if (!element("editor").hidden) {
     editor.style.height = "21px";
@@ -83,15 +86,33 @@ function fitWindow() {
   if (lastSize !== size) bridge.resize(width, height);
   lastSize = size;
 }
+let dropdownContent: string | undefined;
+function renderMenu() {
+  const html = popup();
+  if (!bridge.dropdown) return update(element("menu"), html);
+  if (html === dropdownContent) return;
+  const trigger = headerBar.querySelector<HTMLElement>("[data-act=commands]")!;
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", String(!!html));
+  const wasOpen = !!dropdownContent;
+  dropdownContent = html;
+  if (!html && !wasOpen) return;
+  const rect = (ui.folded ? rootPanel : trigger).getBoundingClientRect();
+  bridge.dropdown(html, rect.right, rect.top, rect.bottom);
+}
 function render() {
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
-  update(headerBar, heading);
+  if (newSessionButton) {
+    const restriction = settings.switching ? "正在开启会话" : sessionRestriction();
+    newSessionButton.disabled = !!restriction;
+    newSessionButton.title = restriction ? `新会话（${restriction}）` : "新会话（⌘N）";
+  }
   update(element("environment"), dev && !ui.folded ? environment() : "");
   update(element("issue"), dev && !ui.folded ? issueView() : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
-  update(element("miniClose"), mini ? closeButton : "");
+  update(element("miniClose"), mini && !macOS ? closeButton : "");
   update(element("miniExpand"), mini ? expandButton : "");
   update(
     element("task"),
@@ -105,7 +126,7 @@ function render() {
   update(element("controls"), element("editor").hidden ? "" : inputControls());
   update(element("foot"), dev && !ui.folded ? developerFooter() : "");
   update(element("debug"), dev && !ui.folded && ui.debug ? debugView() : "");
-  update(element("menu"), popup());
+  renderMenu();
   tick();
   fitWindow();
 }
@@ -311,9 +332,9 @@ document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   const mod = event.metaKey || event.ctrlKey;
   let action = "";
-  if (event.key === "Escape") action = "interrupt";
+  if (event.key === "Escape") action = ui.menu && bridge.dropdown ? "back" : "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
-  else if (mod && event.key === ",") action = "prefs";
+  else if (!macRelease && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
     action = voiceState.speaking && mod ? "finish_voice" : "submit";
   if (action) {
@@ -326,11 +347,17 @@ editor.addEventListener("input", () => {
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;
+if (macOS) document.documentElement.classList.add("macos");
 // A clarification can grow downward without moving the editor or its microphone.
 if (!dev) element("editor").after(element("task"));
 if (bridge.windows) {
   document.documentElement.classList.add("windows");
   element("content").append(element("miniClose"));
+}
+if (bridge.dropdown) {
+  bridge.onMenuAction((action) => {
+    if (ui.menu) act(action);
+  });
 }
 bridge.onEvent(receive);
 if (dev) window.setInterval(tick, 100);

@@ -710,6 +710,11 @@ button.windowClose {
   justify-self: end;
   color: var(--muted);
 }
+.headActions {
+  display: flex;
+  justify-self: end;
+  gap: 3px;
+}
 .head .icon .i {
   width: 18px;
   height: 18px;
@@ -771,6 +776,13 @@ button.mic:not(.live):hover,
 }
 .release.panel {
   border-radius: 21px;
+}
+.macos .release.panel {
+  border-color: transparent;
+  box-shadow: none;
+}
+.macos[data-material="translucent"] .release.panel {
+  --glass: rgb(247 249 252 / 96%);
 }
 .release .head {
   padding: 5px 10px 0;
@@ -911,6 +923,10 @@ textarea::placeholder {
   cursor: grab;
   touch-action: none;
 }
+.macos .mini {
+  /* Align the text with the expanded editor's body and field insets. */
+  padding-left: 20px;
+}
 .mini .grow {
   min-width: 0;
 }
@@ -927,7 +943,7 @@ textarea::placeholder {
 .mini .field:focus-within {
   box-shadow: none;
 }
-.mini:has(.field:focus-within) {
+html:not(.macos) .mini:has(.field:focus-within) {
   border-radius: 28px;
   box-shadow: inset 0 0 0 1px #0088ff60;
 }
@@ -1133,6 +1149,46 @@ textarea,
 }
 .pop .option small {
   white-space: nowrap;
+}
+.head [data-act="commands"][aria-expanded="true"] {
+  background: #34517416;
+  color: var(--accent-ink);
+}
+.dropdown {
+  overflow: auto;
+  scrollbar-width: none;
+}
+.dropdown .pop {
+  position: static;
+  width: 276px;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 0.5px #2638502b;
+}
+.dropdown .pop.commands {
+  width: 220px;
+  padding: 5px;
+}
+.dropdown .commands button {
+  border-radius: 6px;
+  height: 30px;
+}
+.dropdown .commands :is([data-act="model"], [data-act="perms"])::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-top: 1.5px solid;
+  border-right: 1.5px solid;
+  transform: rotate(45deg);
+  margin-right: 3px;
+  opacity: 0.65;
+}
+.dropdown .commands button:is(:hover, :focus-visible):enabled {
+  background: var(--accent-ink);
+  color: white;
+  outline: none;
+}
+.dropdown .commands button:is(:hover, :focus-visible) .shortcut {
+  opacity: 0.9;
 }
 textarea {
   user-select: text;

@@ -6,9 +6,12 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 function panel(dev = true, voice = false, windows = false) {
+  let platform = "Linux x86_64";
+  if (windows) platform = "Win32";
+  else if (voice) platform = "MacIntel";
   const context = vm.createContext({
     window: { panel: { dev, voice, windows } },
-    navigator: { platform: windows ? "Win32" : "MacIntel" },
+    navigator: { platform },
     performance,
     editor: { value: "" },
   });
@@ -92,6 +95,42 @@ test("missing boundaries never become completed durations", () => {
   assert.doesNotMatch(debugView(), /进行中/);
 });
 
+test("macOS counts only the two desktop grants in the guide, even with the microphone denied", () => {
+  for (const dev of [false, true]) {
+    const { settings, ui, popup, environment } = panel(dev, true);
+    settings.permissions = { accessibility: true, input: true, screenCapture: true, microphone: false };
+    ui.menu = "perms";
+    const html = popup();
+    assert.match(html, /辅助功能.*已授权.*屏幕录制.*已授权.*打开授权引导/s);
+    assert.doesNotMatch(html, /键鼠输入|麦克风|语音权限/);
+    assert.match(environment(), /权限 2\/2/);
+    ui.menu = "commands";
+    assert.doesNotMatch(popup(), /需授权/);
+  }
+});
+
+test("macOS reports limited event posting under Accessibility without counting it twice", () => {
+  const { settings, ui, popup, environment } = panel(true, true);
+  ui.menu = "perms";
+  settings.permissions = { accessibility: true, input: false, screenCapture: true };
+  assert.match(popup(), /辅助功能.*无法模拟点击和按键/s);
+  assert.match(environment(), /辅助功能受限/);
+  settings.permissions.accessibility = false;
+  assert.match(environment(), /缺少辅助功能/);
+  assert.doesNotMatch(environment(), /等 2 项/);
+  settings.permissions = { accessibility: true, screenCapture: true };
+  assert.match(environment(), /权限未知/);
+});
+
+test("Linux continues to show input availability separately from accessibility", () => {
+  const { settings, ui, popup, environment } = panel();
+  settings.permissions = { ready: true, accessibility: true, input: false, screenCapture: true };
+  ui.menu = "perms";
+  assert.match(popup(), /键鼠输入.*未授权/s);
+  assert.match(environment(), /缺少键鼠输入/);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
 test("Windows offers both microphone modes without macOS permissions", () => {
   const ui = panel(false, true, true);
   ui.configure({ mode: "normal" });
@@ -105,6 +144,16 @@ test("Windows offers both microphone modes without macOS permissions", () => {
   assert.match(ui.inputControls(), /开启麦克风/);
 });
 
+test("macOS release puts New Session immediately before More and keeps only three menu commands", () => {
+  const { heading, ui, popup } = panel(false, true);
+  const actions = html => Array.from(html.matchAll(/data-act="([^"]+)"/g), m => m[1]);
+  assert.deepEqual(actions(heading), ["close", "new", "commands"]);
+  assert.match(heading, /data-act="new"[^>]*aria-label="新会话"/);
+  ui.menu = "commands";
+  assert.deepEqual(actions(popup()), ["fold", "model", "perms"]);
+  assert.doesNotMatch(popup(), /新会话|语音与隐私/);
+});
+
 test("close follows other controls only on Windows in both views", () => {
   for (const dev of [false, true]) {
     for (const [voice, windows] of [
@@ -114,7 +163,8 @@ test("close follows other controls only on Windows in both views", () => {
     ]) {
       const { heading, developerStrip } = panel(dev, voice, windows);
       const actions = (html) => Array.from(html.matchAll(/data-act="([^"]+)"/g), (m) => m[1]);
-      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
+      const buttons = !dev && voice && !windows ? ["new", "commands"] : ["commands"];
+      assert.deepEqual(actions(heading), windows ? [...buttons, "close"] : ["close", ...buttons]);
       if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
     }
   }
@@ -520,8 +570,8 @@ test("release puts device and configuration errors in More alongside permission 
   }
 });
 
-test("release explains unavailable session actions in the menu only while blocked", () => {
-  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true);
+test("Windows release explains unavailable session actions in the menu only while blocked", () => {
+  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true, true);
   ui.menu = "commands";
   const task = new PanelTask("1", { kind: "voice" });
   setTask(task);

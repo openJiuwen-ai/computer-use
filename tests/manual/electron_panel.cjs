@@ -7,11 +7,12 @@ const dev = process.argv.includes("--dev"),
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const report = { dev };
 app.on("browser-window-created", (_, win) => {
+  if (win.getParentWindow()) return;
   win.webContents.once("did-finish-load", async () => {
     const run = (str) => win.webContents.executeJavaScript(str);
-    const until = async (str) => {
+    const until = async (str, evaluate = run) => {
       for (let i = 0; i < 150; i++) {
-        if (await run(str)) return;
+        if (await evaluate(str)) return;
         await wait(80);
       }
       throw Error("timeout " + str);
@@ -22,20 +23,47 @@ app.on("browser-window-created", (_, win) => {
           JSON.stringify(text) +
           ';editor.dispatchEvent(new Event("input"));document.querySelector("[data-act=submit]").click()',
       );
+    const macRelease = process.platform === "darwin" && !dev;
     const checkFrame = async (folded) => {
       const windows = process.platform === "win32";
       const foldedBar = dev ? ".strip" : ".mini";
       const bar = folded ? foldedBar : ".head";
       const bounds = (selector) => run(`document.querySelector("${bar} ${selector}").getBoundingClientRect().toJSON()`);
-      const close = await bounds("[data-act=close]");
       const adjacent = await bounds(folded ? "[data-act=fold]" : "[data-act=commands]");
+      if (macRelease) {
+        assert(win.hasShadow());
+        assert.notEqual(await run("bridge.material"), "glass", "native glass fills the transparent corners");
+        assert.equal(await run("getComputedStyle(rootPanel).boxShadow"), "none");
+        assert.equal(await run("getComputedStyle(rootPanel).borderTopColor"), "rgba(0, 0, 0, 0)");
+        if (folded) {
+          assert.deepEqual(
+            { width: win.getSize()[0], close: await run('!!document.querySelector(".mini [data-act=close]")') },
+            { width: report.size[0], close: false },
+          );
+          const mic = await bounds("[data-act=mic]");
+          assert.ok(mic.right <= adjacent.left && adjacent.width > 0 && adjacent.right <= report.size[0]);
+          await run("editor.focus()");
+          assert(await run('editor.closest(".mini").matches(":focus-within")'));
+          assert.equal(await run('getComputedStyle(editor.closest(".mini")).boxShadow'), "none");
+          await run("editor.blur()");
+        }
+      }
       const image = await win.capturePage();
       fs.writeFileSync(result + (folded ? "-folded.png" : ".png"), image.toPNG());
+      if (macRelease && folded) return;
+      const close = await bounds("[data-act=close]");
       if (windows) {
         assert.ok(adjacent.right <= close.left && close.right <= win.getSize()[0]);
         if (!folded) assert.ok((await bounds(".title")).right <= adjacent.left);
       } else {
         assert.ok(close.right <= adjacent.left);
+        if (macRelease) {
+          const title = await bounds(".title");
+          const session = await bounds("[data-act=new]");
+          assert.ok(Math.abs(title.left + title.right - win.getSize()[0]) <= 1);
+          assert.ok(title.right < session.left && session.right <= adjacent.left);
+          assert.equal(session.y, adjacent.y);
+        }
       }
     };
     const checkDrag = async (selector, buttonModifier = true) => {
@@ -64,7 +92,8 @@ app.on("browser-window-created", (_, win) => {
       await wait(300);
       report.size = win.getSize();
       report.focus = win.isFocused();
-      report.transparent = process.platform === "win32" || (await run("bridge.material !== 'solid'"));
+      report.transparent = process.platform === "win32" || (process.platform === "darwin" && !dev) ||
+        (await run("bridge.material !== 'solid'"));
       const releaseWidth = process.platform === "win32" ? 380 : 300;
       assert.equal(report.size[0], dev ? 424 : releaseWidth);
       assert.equal(app.getName(), "openJiuwen CUA");
@@ -73,12 +102,57 @@ app.on("browser-window-created", (_, win) => {
       if (process.platform === "darwin") assert(!report.focus);
       const voice = process.platform === "darwin" || process.platform === "win32";
       assert.equal(await run('!!document.querySelector("[data-act=mic]")'), voice);
-      if (process.platform === "darwin") {
-        // Use the same simulated permission state for snapshots regardless of the test machine's grants.
-        await run('receive({...settings.permissions, request: "", microphone: true})');
-        await until('permissionSummary().label === "权限 4/4"');
-      }
       await checkFrame(false);
+      if (process.platform === "darwin") {
+        assert.equal(await run("permissionSummary().label"), "权限 2/2");
+        let menu = run;
+        if (dev) await run('act("perms")');
+        else {
+          const panel = win.getBounds();
+          const trigger = await run('document.querySelector("[data-act=commands]").getBoundingClientRect().toJSON()');
+          await run('document.dispatchEvent(new KeyboardEvent("keydown", {key:",", metaKey:true}))');
+          assert.equal(await run("ui.menu"), "");
+          await run('document.querySelector("[data-act=commands]").click()');
+          for (let i = 0; i < 50 && !win.getChildWindows().some(child => child.isVisible()); i++) await wait(40);
+          assert.deepEqual(win.getBounds(), panel, "opening More must not enlarge or move the panel");
+          const dropdown = win.getChildWindows().find(child => child.isVisible());
+          assert(dropdown, "More should open a separate dropdown");
+          const bounds = dropdown.getBounds();
+          assert.ok(Math.abs(bounds.x + bounds.width - panel.x - trigger.right) <= 1);
+          assert.ok(bounds.y >= panel.y + trigger.bottom && bounds.y < panel.y + trigger.bottom + 8);
+          menu = str => dropdown.webContents.executeJavaScript(str);
+          await wait(100);
+          fs.writeFileSync(result + "-dropdown.png", (await dropdown.capturePage()).toPNG());
+          const key = keyCode => dropdown.webContents.sendInputEvent({ type: "keyDown", keyCode });
+          key("Down");
+          await until('document.activeElement.dataset.act === "fold"', menu);
+          key("Escape");
+          await until('!ui.menu');
+          for (let i = 0; i < 50 && dropdown.isVisible(); i++) await wait(40);
+          assert(!dropdown.isVisible());
+          assert.deepEqual(win.getBounds(), panel);
+          const area = require("electron").screen.getDisplayMatching(panel).workArea;
+          win.setPosition(panel.x, area.y + area.height - panel.height - 8);
+          const lowPanel = win.getBounds();
+          await run('document.querySelector("[data-act=commands]").click()');
+          await until('!!document.querySelector(".head [aria-expanded=true]")');
+          for (let i = 0; i < 50 && !dropdown.isVisible(); i++) await wait(40);
+          assert(dropdown.isVisible());
+          assert.deepEqual(win.getBounds(), lowPanel);
+          const above = dropdown.getBounds();
+          assert.ok(above.y + above.height <= lowPanel.y + trigger.top);
+          win.setPosition(panel.x, panel.y);
+          await menu('document.querySelector("[data-act=perms]").click()');
+          await until('!!document.querySelector("#menu .kv")', menu);
+        }
+        const labels = await menu(
+          'Array.from(document.querySelectorAll("#menu .kv span:first-child"), el => el.textContent)',
+        );
+        assert.deepEqual(labels, ["辅助功能", "屏幕录制"]);
+        await menu('document.querySelector("[data-act=back]").click()');
+        await until(`!ui.menu && innerHeight === ${report.size[1]}`);
+        assert.deepEqual(win.getSize(), report.size);
+      }
       await checkDrag(".head .title");
       if (process.platform === "darwin") await checkDrag(".head .title", false);
       if (dev) {
@@ -88,12 +162,20 @@ app.on("browser-window-created", (_, win) => {
         await until('ui.menu === "model" && !!document.querySelector("#menu .pop")');
         await run('act("back")');
       }
+      const expanded = win.getBounds();
+      const textLeft = () => run("editor.getBoundingClientRect().left");
+      const editorLeft = await textLeft();
       await run('act("fold")');
       await wait(180);
       await checkFrame(true);
+      if (macRelease) {
+        assert.equal(win.getBounds().x, expanded.x);
+        assert.equal(await textLeft(), editorLeft);
+      }
       if (dev) await checkDrag(".strip .status");
-      await run('act("fold")');
+      await run('document.querySelector("[data-act=fold]").click()');
       await wait(180);
+      if (macRelease) assert.deepEqual(win.getBounds(), expanded);
       if (!dev && voice) {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
@@ -103,6 +185,10 @@ app.on("browser-window-created", (_, win) => {
         const checkVoice = async (fields) => {
           await run(`receive(${JSON.stringify({ type: "voice", active: true, text: "听写内容", ...fields })})`);
           await wait(140);
+          if (process.platform === "darwin") {
+            assert(await run('document.querySelector(".head [data-act=new]").disabled'));
+            assert.match(await run('document.querySelector(".head [data-act=new]").title'), /请先关麦/);
+          }
           assert.deepEqual(win.getSize(), report.size);
           const listening = await micBounds();
           assert.equal(listening.height, initial.height);
@@ -174,8 +260,12 @@ app.on("browser-window-created", (_, win) => {
       await until('activeTask?.id==="3" && activeTask.running');
       await wait(280);
       if (!dev) {
-        assert.deepEqual(win.getSize(), report.size);
-        assert.equal(await run('document.querySelector("#task").innerText'), "");
+        const [width, height] = win.getSize();
+        if (process.platform === "darwin") assert(await run('document.querySelector(".head [data-act=new]").disabled'));
+        assert.equal(width, report.size[0]);
+        assert.ok(height > report.size[1]);
+        assert.equal(await run('document.querySelector("#task .question").innerText'), "你好");
+        assert(await run('document.querySelector("#task .progress .step").innerText.trim()'));
         assert(await run('editor.offsetHeight > 0 && !!editor.parentElement.querySelector("[data-act=stop]")'));
         const stopBounds = await buttonBounds("stop");
         assert.equal(stopBounds.right, sendBounds.right);
@@ -200,7 +290,11 @@ app.on("browser-window-created", (_, win) => {
         await run('act("fold")');
       }
       report.stop = true;
-      await run('act("fold");act("new")');
+      await run('act("fold")');
+      if (process.platform === "darwin" && !dev) {
+        assert(await run('!document.querySelector(".head [data-act=new]").disabled'));
+        await run('document.querySelector(".head [data-act=new]").click()');
+      } else await run('act("new")');
       await until("!settings.switching && !activeTask");
       report.newSession = true;
     } catch (e) {

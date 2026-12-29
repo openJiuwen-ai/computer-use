@@ -155,7 +155,6 @@ export function windowsVoicePort(python: string, receive: (frame: Frame) => Prom
     proc.once("exit", () => clearTimeout(force));
   }
   function send(frame: Frame) {
-    if (frame.action === "permissions") return;
     if (frame.action === "unload") return close();
     if (frame.action === "warm" || frame.action === "listen") {
       const streamAudio = frame.realtime === true;

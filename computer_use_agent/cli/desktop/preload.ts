@@ -30,8 +30,16 @@ window.addEventListener("pointerdown", (down) => {
   window.addEventListener("blur", () => drag.abort(), options);
 });
 
+const dev = process.argv.includes("--cua-dev");
 contextBridge.exposeInMainWorld("panel", {
-  dev: process.argv.includes("--cua-dev"),
+  dev,
+  dropdown: process.platform === "darwin" && !dev
+    ? (html: string, right: number, top: number, bottom: number) =>
+        ipcRenderer.send("dropdown", html, right, top, bottom)
+    : undefined,
+  onMenuAction: (callback: (action: string) => void) => {
+    ipcRenderer.on("menu-action", (_event, action) => callback(action));
+  },
   windows: process.platform === "win32",
   voice: process.platform === "darwin" || process.platform === "win32",
   material: process.argv.find((value) => value.startsWith("--material="))?.split("=")[1],

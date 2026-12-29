@@ -1,7 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import AppKit
-import AVFoundation
 
 /// Launch Services owns the microphone grants. Only the Electron main process speaks to this helper.
 @main @MainActor final class NativeAdapter {
@@ -67,7 +66,6 @@ import AVFoundation
         NSWorkspace.shared.notificationCenter.addObserver(
             service, selector: #selector(remember), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         service.remember()
-        service.permissions()
         DispatchQueue.global(qos: .userInitiated).async {
             guard let stream = fdopen(dup(fd), "r") else { exit(1) }
             var line: UnsafeMutablePointer<CChar>?
@@ -93,13 +91,8 @@ import AVFoundation
         if let data = panelFrame(event) { output.send(data) }
     }
 
-    private func permissions() {
-        send(["type": "permissions", "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized])
-    }
-
     private func receive(_ frame: [String: Any]) {
         switch frame["action"] as? String {
-        case "permissions": permissions()
         case "front":
             guard let request = frame["request"] as? String else { return }
             foreground.resolve { [weak self] result in

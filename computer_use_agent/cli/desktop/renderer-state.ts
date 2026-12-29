@@ -7,6 +7,8 @@ interface Window {
     windows: boolean;
     voice: boolean;
     material: "glass" | "translucent" | "solid";
+    dropdown?(html: string, right: number, top: number, bottom: number): void;
+    onMenuAction(callback: (action: string) => void): void;
     send(message: PanelEvent): void;
     onEvent(handler: (message: PanelEvent) => void): void;
     resize(width: number, height: number): void;
