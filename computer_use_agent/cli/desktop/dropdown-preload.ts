@@ -4,6 +4,7 @@ import { ipcRenderer } from "electron";
 let revision = 0;
 document.addEventListener("DOMContentLoaded", () => {
   const root = document.documentElement;
+  if (process.platform === "darwin") root.classList.add("macos");
   if (process.platform === "win32") root.classList.add("windows");
   if (process.argv.includes("--material=solid")) root.dataset.material = "solid";
 });

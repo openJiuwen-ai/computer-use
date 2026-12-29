@@ -13,7 +13,6 @@ export interface Dropdown {
 // Keep the panel's bounds stable even when a menu must open above its trigger.
 export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
   const mac = process.platform === "darwin";
-  const transparent = !mac || !opaque;
   const owner = panel.webContents;
   let menu: BrowserWindow | undefined;
   let menuSize: Electron.Size | undefined;
@@ -51,7 +50,8 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
     const child = new BrowserWindow({
       parent: panel, show: false, frame: false, resizable: false,
       fullscreenable: false, skipTaskbar: true, hasShadow: mac,
-      transparent, backgroundColor: transparent ? "#00000000" : "#fafcff",
+      // CSS paints the solid menu too. Keep the rounded corners clear in both themes.
+      transparent: true, backgroundColor: "#00000000",
       ...(mac ? { type: "panel", vibrancy: opaque ? undefined : "menu", visualEffectState: "active" } as const : {}),
       webPreferences: {
         preload: join(__dirname, "dropdown-preload.js"),

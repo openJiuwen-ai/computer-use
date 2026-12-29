@@ -73,8 +73,9 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
         assert len(server.requests) == 4
         if result["transparent"]:
             suffixes = [".png", "-folded.png"]
-            if sys.platform == "win32":
-                suffixes.extend(["-light.png", "-dark.png", "-light-dropdown.png", "-dark-dropdown.png"])
+            if sys.platform in {"darwin", "win32"}:
+                for theme in ("light", "dark"):
+                    suffixes.extend([f"-{theme}.png", f"-{theme}-folded.png", f"-{theme}-dropdown.png"])
             for suffix in suffixes:
                 with Image.open(str(report) + suffix) as snapshot:
                     alpha = snapshot.getchannel("A")

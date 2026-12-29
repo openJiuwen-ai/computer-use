@@ -24,8 +24,8 @@
   color-scheme: light;
   --mono: "SF Mono", Menlo, monospace;
 }
-/* Let Windows choose the application colors while keeping the outer canvas transparent. */
-.windows body {
+/* Follow the system on the content only, keeping the window's outer canvas transparent. */
+:is(.macos, .windows) body {
   color-scheme: light dark;
 }
 @media (prefers-reduced-transparency: no-preference) {
