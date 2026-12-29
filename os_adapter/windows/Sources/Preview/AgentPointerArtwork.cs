@@ -69,10 +69,20 @@ namespace ComputerUse.Windows
         }
 
         internal static void Draw(Graphics graphics, Point direction, bool arrow, double elapsed,
-                                  int count, bool reduced, bool drag)
+            int count, bool reduced, bool drag, bool task = false)
         {
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            // Leave the real Windows arrow/I-beam and its hotspot unobstructed.
+            if (task && !arrow)
+            {
+                using (var edge = new Pen(Color.FromArgb(175, Color.White), 2.6f))
+                using (var ice = new Pen(Color.FromArgb(225, AgentPointerAssets.RippleColor), 1.4f))
+                {
+                    graphics.DrawEllipse(edge, -9, -9, 18, 18);
+                    graphics.DrawEllipse(ice, -9, -9, 18, 18);
+                }
+            }
             Ring(graphics, elapsed, reduced);
             if (count == 2 && !reduced)
                 Ring(graphics, elapsed - AgentPointerAssets.PressDoubleDuration / 2, false);

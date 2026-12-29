@@ -82,13 +82,27 @@ namespace ComputerUse.Windows
             return (int)Native.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Native.INPUT)), globalInputAllowed);
         }
 
-        sealed class Sequence : INativeKeyboardSequence
+        sealed class Sequence : INativeKeyboardSequence, INativeFocusedInsert
         {
             readonly Receiver original;
             internal Sequence(Receiver receiver, Request r)
             {
                 original = receiver;
                 Validate(r);
+            }
+
+            public bool TryInsert(string text, NativeWriteOperation operation, Request request,
+                                  Dictionary<string, object> result)
+            {
+                if (original.Focus == IntPtr.Zero) return false;
+                return new NativeFocusedEdit(original.Focus, ValidateEdit).TryInsert(text, operation, request, result);
+            }
+
+            void ValidateEdit(Request request)
+            {
+                Validate(request);
+                if (original.Window != Native.GetForegroundWindow() || original.Focus != Native.Focus(original.Window))
+                    throw new Failure("input_unavailable", "The initial desktop edit no longer has focus.");
             }
 
             public void Validate(Request r)

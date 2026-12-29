@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .agent import AsyncAgent
 from .common import PROVIDERS, error
+from .history import DEFAULT_COMPACT_WAIT_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +128,10 @@ def main():
     parser.add_argument("--model", help="自定义视觉模型 ID，配合 --base-url 使用，密钥可通过 CUA_CUSTOM_API_KEY 提供")
     parser.add_argument("--observation", choices=("hybrid",), default="hybrid")
     parser.add_argument("--task", help="执行单个任务后退出")
+    parser.add_argument(
+        "--compact-wait-tokens", type=int, default=DEFAULT_COMPACT_WAIT_TOKENS,
+        help="等待历史压缩的 token 阈值，默认 %(default)s，后台在 256K 启动。阈值不超过 256K 时在其 90%% 启动",
+    )
     parser.add_argument("--log-dir", type=Path, help="可选，保存包含观察、截图和模型请求的本地日志")
     args = parser.parse_args()
     try:
@@ -138,6 +143,7 @@ def main():
             provider=args.provider,
             base_url=args.base_url,
             model=args.model,
+            compact_wait_tokens=args.compact_wait_tokens,
             api_key=os.getenv("CUA_CUSTOM_API_KEY") if args.base_url else None,
             log_dir=args.log_dir,
             on_event=notify,

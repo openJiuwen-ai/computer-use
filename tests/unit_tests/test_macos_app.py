@@ -13,10 +13,17 @@ from computer_use.paths import native_driver
 from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
 
 
+def test_task_pointer_is_scoped_to_its_driver(tmp_path):
+    bundle = tmp_path / "Driver.app"
+    for mode in ("task", "follow", "0"):
+        assert f"COMPUTER_USE_POINTER={mode}" in macos_app._launch(bundle, pointer=mode)
+    assert not any(arg.startswith("COMPUTER_USE_POINTER=") for arg in macos_app._launch(bundle))
+
+
 @pytest.mark.skipif(os.name != "posix", reason="The macOS launcher uses Unix sockets and pipes.")
 def test_macos_launcher_failure_preserves_diagnostics(monkeypatch, tmp_path):
     command = "import sys; print('could not open test app', file=sys.stderr); sys.exit(1)"
-    monkeypatch.setattr(macos_app, "_launch", lambda bundle: [sys.executable, "-c", command])
+    monkeypatch.setattr(macos_app, "_launch", lambda bundle, **kw: [sys.executable, "-c", command])
 
     async def run():
         async with asyncio.timeout(5):
@@ -28,7 +35,7 @@ def test_macos_launcher_failure_preserves_diagnostics(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="The macOS launcher uses Unix sockets and pipes.")
 def test_cancelling_macos_launch_reaps_launcher(monkeypatch, tmp_path):
-    monkeypatch.setattr(macos_app, "_launch", lambda bundle: [sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(macos_app, "_launch", lambda bundle, **kw: [sys.executable, "-c", "import time; time.sleep(30)"])
     create_subprocess = asyncio.create_subprocess_exec
 
     async def run():

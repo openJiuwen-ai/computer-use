@@ -184,6 +184,7 @@ export class Bridge {
     this.queuedText = "";
     if (!this.busy || this.stopping) return;
     this.stopping = true;
+    if (this.asyncAgent) this.ports.view({ type: "stopping", id: this.token });
     if (this.realtime) {
       this.write({ action: "cancel", id: this.token });
       this.busy = false;
@@ -497,6 +498,7 @@ export class Bridge {
     }
     if (msg.type === "trace" && !this.dev) return;
     if (msg.id) {
+      if (msg.type === "answer_delta" && (!this.busy || this.stopping)) return;
       if (!this.realtime && this.stopping) {
         if (msg.id !== String(this.revision)) return;
         this.linked = false;

@@ -14,7 +14,6 @@
   <body>
     <main>
       <section class="panel">
-        <div id="passive" role="status"></div>
         <header class="head"></header>
         <section id="modelSettings" hidden aria-labelledby="modelTitle">
           <div class="row modelHeading">
@@ -88,6 +87,7 @@
           <div id="miniClose"></div>
           <div id="task"></div>
           <div id="editor">
+            <svg class="search" viewBox="0 0 24 24" hidden aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><path d="M15.5 15.5 22 22"/></svg>
             <textarea rows="1" aria-label="任务输入"></textarea>
             <div id="controls">
               <span id="micControl"></span>
@@ -96,6 +96,7 @@
             </div>
           </div>
           <div id="miniExpand"></div>
+          <div id="answer" role="region" aria-label="助手回复" hidden></div>
         </div>
         <div id="foot"></div>
         <div id="debug"></div>

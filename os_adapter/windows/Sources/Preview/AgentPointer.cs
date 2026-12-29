@@ -37,6 +37,7 @@ namespace ComputerUse.Windows
         bool active, dragging, selectionAimed;
         volatile bool stopping;
         volatile DesktopDecorationWindow overlay;
+        volatile DesktopDecorationWindow taskMarker;
         internal AgentPointer()
         {
             if (!enabled)
@@ -417,14 +418,57 @@ namespace ComputerUse.Windows
             }
         }
 
+        static void Paint(DesktopDecorationWindow window, IntPtr owner, PointF tip, bool arrow,
+                          byte alpha, double elapsed, int count, bool reduced, bool drag, bool task = false)
+        {
+            // Only physical desktop edges constrain the artwork.
+            // Window bounds describe the target, not a clip region.
+            float scale = DesktopDecorationWindow.Scale(tip) * (float)AgentPointerAssets.DisplayScale;
+            var direction = arrow ? AgentPointerArtwork.Orientation(tip, scale,
+                Screen.AllScreens.Select(screen => screen.Bounds).ToArray()) : new Point(1, 1);
+            var bounds = AgentPointerArtwork.Bounds;
+            var position = new Point((int)Math.Floor(tip.X + bounds.Left * scale),
+                                     (int)Math.Floor(tip.Y + bounds.Top * scale));
+            int width = (int)Math.Ceiling(tip.X + bounds.Right * scale - position.X);
+            int height = (int)Math.Ceiling(tip.Y + bounds.Bottom * scale - position.Y);
+            using (var image = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
+            using (var graphics = Graphics.FromImage(image))
+            {
+                graphics.TranslateTransform(tip.X - position.X, tip.Y - position.Y);
+                graphics.ScaleTransform(scale, scale);
+                AgentPointerArtwork.Draw(graphics, direction, arrow, elapsed, count, reduced, drag, task);
+                window.Present(image, position, alpha, owner);
+            }
+        }
+
+        // Keep one task marker on the actual cursor. It never inherits the
+        // last click target and does no bitmap work while the cursor is still.
+        static void UpdateMarker(DesktopDecorationWindow window, ref CursorInfo previous)
+        {
+            var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
+            if (!GetCursorInfo(ref cursor) || (cursor.Flags & 2) != 0)
+            {
+                window.Hide();
+                return;
+            }
+            if (window.Visible && cursor.Flags == previous.Flags && cursor.Position == previous.Position) return;
+            Paint(window, IntPtr.Zero, cursor.Position, cursor.Flags == 0, 255, double.PositiveInfinity, 0, false, false, true);
+            previous = cursor;
+        }
+
         void RenderLoop()
         {
             DesktopDecorationWindow window = null;
+            DesktopDecorationWindow marker = null;
             System.Windows.Forms.Timer timer = null;
             try
             {
                 window = new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle);
                 overlay = window;
+                string mode = Environment.GetEnvironmentVariable("COMPUTER_USE_POINTER");
+                if (mode == "task")
+                    taskMarker = marker = new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle, taskMarker: true);
+                var previousCursor = new CursorInfo();
                 var clock = new AgentPointerVisualState();
                 bool initialized = false, wasActive = false;
                 long seenVersion = -1, seenActivity = 0, seenPulse = 0;
@@ -449,6 +493,7 @@ namespace ComputerUse.Windows
 
                     try
                     {
+                        if (marker != null) UpdateMarker(marker, ref previousCursor);
                         Window next;
                         PointF? nextOffset;
                         long revision, action, feedback;
@@ -522,7 +567,8 @@ namespace ComputerUse.Windows
                         // Directed input leaves the user's cursor alone. For
                         // physical input only fill in for a hidden OS cursor.
                         var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
-                        bool hidden = current == null && GetCursorInfo(ref cursor) && cursor.Flags == 0;
+                        bool hidden = marker == null && mode != "follow" && current == null
+                            && GetCursorInfo(ref cursor) && cursor.Flags == 0;
                         bool arrow = clock.Arrow(revision, hidden, cursor.Position, goal);
                         double elapsed = pressedAt > 0 ? now - pressedAt : double.PositiveInfinity;
                         bool ring = AgentPointerArtwork.Ripple(elapsed, count, reduced);
@@ -537,28 +583,13 @@ namespace ComputerUse.Windows
                             var t = reduced ? 1 : AgentPointerVisualState.Ease(Fraction(now, movedAt, moveDuration));
                             tip = Interpolate(from, goal, t);
                         }
-                        // Only physical desktop edges constrain the artwork.
-                        // Window bounds describe the target, not a clip region.
-                        float scale = DesktopDecorationWindow.Scale(tip) * (float)AgentPointerAssets.DisplayScale;
-                        var direction = arrow ? AgentPointerArtwork.Orientation(tip, scale,
-                            Screen.AllScreens.Select(screen => screen.Bounds).ToArray()) : new Point(1, 1);
-                        var bounds = AgentPointerArtwork.Bounds;
-                        var position = new Point((int)Math.Floor(tip.X + bounds.Left * scale),
-                                                 (int)Math.Floor(tip.Y + bounds.Top * scale));
-                        int width = (int)Math.Ceiling(tip.X + bounds.Right * scale - position.X);
-                        int height = (int)Math.Ceiling(tip.Y + bounds.Bottom * scale - position.Y);
-                        using (var image = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
-                        using (var graphics = Graphics.FromImage(image))
-                        {
-                            graphics.TranslateTransform(tip.X - position.X, tip.Y - position.Y);
-                            graphics.ScaleTransform(scale, scale);
-                            AgentPointerArtwork.Draw(graphics, direction, arrow, elapsed, count, reduced, drag);
-                            window.Present(image, position, (byte)Math.Round(255 * opacity * (reduced ? 1 : Fraction(now, appearedAt, AgentPointerAssets.Appear))), current == null ? IntPtr.Zero : current.Handle);
-                        }
+                        var alpha = (byte)Math.Round(255 * opacity * (reduced ? 1 : Fraction(now, appearedAt, AgentPointerAssets.Appear)));
+                        Paint(window, current == null ? IntPtr.Zero : current.Handle, tip, arrow, alpha, elapsed, count, reduced, drag);
                     }
                     catch
                     {
                         window.Hide();
+                        if (marker != null) marker.Hide();
                     } // Display failure cannot change input or observation results.
                 };
                 timer.Start();
@@ -574,6 +605,9 @@ namespace ComputerUse.Windows
                     timer.Dispose();
                 if (window != null)
                     window.Dispose();
+                if (marker != null)
+                    marker.Dispose();
+                taskMarker = null;
                 overlay = null;
             }
         }
@@ -591,6 +625,9 @@ namespace ComputerUse.Windows
         public void Dispose()
         {
             stopping = true;
+            var marker = taskMarker;
+            if (marker != null)
+                marker.Shutdown();
             var window = overlay;
             if (window != null)
                 window.Shutdown();

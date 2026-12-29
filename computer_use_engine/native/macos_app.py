@@ -16,14 +16,16 @@ from tempfile import TemporaryDirectory, TemporaryFile
 _SOL_LOCAL, _LOCAL_PEERPID = 0, 2
 
 
-def _launch(bundle):
+def _launch(bundle, *, pointer=None):
     # LaunchServices starts the signed app outside the parent's environment.
-    # Pass only the host's exact HUD identity to the new driver instance.
+    # Forward only this driver's decoration settings.
     command = ["/usr/bin/open", "-n", "-g"]
     key = "COMPUTER_USE_MACOS_PASSIVE_WINDOW"
     value = os.environ.get(key)
     if value:
         command.extend(["--env", f"{key}={value}"])
+    if pointer in {"0", "task", "follow"}:
+        command.extend(["--env", f"COMPUTER_USE_POINTER={pointer}"])
     return [*command, "-a", str(Path(bundle).resolve())]
 
 
@@ -33,8 +35,8 @@ def prepare_window_sharing(computer, windows, *, timeout=120):
         raise ValueError("Picker timeout must be a positive finite number of seconds.")
     targets = {}
     for window, pid in windows:
-        valid_window = type(window) is int and 0 < window <= 0xFFFFFFFF
-        valid_pid = type(pid) is int and 1 < pid <= 0x7FFFFFFF
+        valid_window = isinstance(window, int) and not isinstance(window, bool) and 0 < window <= 0xFFFFFFFF
+        valid_pid = isinstance(pid, int) and 1 < pid <= 0x7FFFFFFF
         if not valid_window or not valid_pid:
             raise ValueError("Picker targets must be valid WindowServer window IDs and application process IDs.")
         if window in targets and targets[window] != pid:
@@ -118,7 +120,7 @@ class MacAppProcess:
             os.kill(self.pid, signal.SIGKILL)
 
 
-async def start_app(bundle, *, lifetime_fd, picker_windows=None):
+async def start_app(bundle, *, lifetime_fd, picker_windows=None, pointer=None):
     """Hand the existing protocol pipes to a fresh Launch Services app instance."""
     loop = asyncio.get_running_loop()
     # Darwin Unix socket paths are limited to 103 bytes. Use a private directory
@@ -147,7 +149,7 @@ async def start_app(bundle, *, lifetime_fd, picker_windows=None):
             for window, pid in picker_windows:
                 arguments.extend(("--capture-picker-window", f"{window}:{pid}"))
         launcher = await asyncio.create_subprocess_exec(
-            *_launch(bundle),
+            *_launch(bundle, pointer=pointer),
             "-W", "--args", *arguments,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,

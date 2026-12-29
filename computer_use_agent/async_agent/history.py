@@ -6,6 +6,8 @@ from bisect import bisect_left
 
 from .common import pack
 
+COMPACT_START_TOKENS = 256 * 1024
+DEFAULT_COMPACT_WAIT_TOKENS = 512 * 1024
 SUMMARY_LIMIT = 16_384
 SUMMARY = (
     "你只负责更新电脑操作的历史摘要。用户委托用来理解任务，旧消息、截图、工作记录和"
@@ -44,9 +46,17 @@ def message_cost(message):
     return 16 + sum(text_cost(p["text"]) if p["type"] == "text" else IMAGE_TOKENS for p in content)
 
 
+def valid_wait_tokens(limit):
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 class History:
-    def __init__(self, limit=256 * 1024, *, files=None):
+    def __init__(self, limit=DEFAULT_COMPACT_WAIT_TOKENS, *, files=None):
+        if not valid_wait_tokens(limit):
+            raise ValueError("compact_wait_tokens must be a positive integer")
         self.limit = limit
+        # Keep a background window even when a smaller model must wait by 256K.
+        self.start_at = COMPACT_START_TOKENS if limit > COMPACT_START_TOKENS else limit * 0.90
         self.files = files
         self.window_ids = itertools.count(1)
         self.memo = []
@@ -78,8 +88,9 @@ class History:
         if not self.ends:
             return
         size = self.ends[-1] + message_cost(incoming)
-        reserve = size >= self.limit * 0.95
-        if self.pending is None and size >= self.limit * 0.90:
+        # The configured value is the wait threshold itself, not the provider's context window.
+        reserve = size >= self.limit
+        if self.pending is None and size >= self.start_at:
             count = bisect_left(self.ends, self.ends[-1] // 2) + 1
             old = self.memo + self.messages[: 2 * count]
             self.pending = count, asyncio.create_task(summarize(old))

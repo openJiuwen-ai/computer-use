@@ -14,7 +14,7 @@ from computer_use.realtime_interface import Runtime
 from . import POLICY
 from .archive import Archive, failure_details
 from .common import client, error, resolve_provider
-from .history import History
+from .history import DEFAULT_COMPACT_WAIT_TOKENS, History
 from .journal import Journal
 from .pictures import ScreenFiles
 from .react import Serial
@@ -52,8 +52,10 @@ class AsyncAgent:
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
+        compact_wait_tokens: int = DEFAULT_COMPACT_WAIT_TOKENS,
         log_dir: str | Path | None = None,
         on_event: Callable | None = None,
+        runtime_factory: Callable | None = None,
     ):
         if scope not in {"window", "desktop"}:
             raise ValueError("Choose window or desktop scope.")
@@ -68,10 +70,13 @@ class AsyncAgent:
         self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
         if scope == "desktop" and sys.platform in {"darwin", "win32"}:
             self._device["allow_image_fallback"] = True
+            self._device["task_pointer"] = True
         self._cancelled = threading.Event()
         self._api_key = api_key
+        self._compact_wait_tokens = compact_wait_tokens
         self._log_dir = Path(log_dir) if log_dir is not None else None
         self._on_event = on_event
+        self._runtime = runtime_factory or Runtime
         self._stop = None
         self._session = None
         self.files = ScreenFiles(self._provider, api_key)
@@ -83,7 +88,7 @@ class AsyncAgent:
             raise RuntimeError("Finish the current turn before resetting.")
         self.files.reset()
         self.journal = Journal(self._notify)
-        self.history = History(files=self.files)
+        self.history = History(self._compact_wait_tokens, files=self.files)
         self.log_path = self._log_dir / uuid4().hex if self._log_dir is not None else None
 
     async def aclose(self) -> None:
@@ -133,7 +138,7 @@ class AsyncAgent:
             self._session = self._stop = self.journal.trace = None
 
     async def _turn(self, http, goal):
-        port = Runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
+        port = self._runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
         session = self._session = Serial(
             port,
             http,
