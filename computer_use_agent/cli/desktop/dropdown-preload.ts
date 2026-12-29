@@ -2,9 +2,11 @@
 import { ipcRenderer } from "electron";
 
 let revision = 0;
-if (process.argv.includes("--material=solid")) {
-  document.addEventListener("DOMContentLoaded", () => { document.documentElement.dataset.material = "solid"; });
-}
+document.addEventListener("DOMContentLoaded", () => {
+  const root = document.documentElement;
+  if (process.platform === "win32") root.classList.add("windows");
+  if (process.argv.includes("--material=solid")) root.dataset.material = "solid";
+});
 
 function select(action: string) {
   ipcRenderer.send("menu-action", revision, action);

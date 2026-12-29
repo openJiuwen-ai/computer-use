@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-const { app } = require("electron"),
+const { app, nativeTheme } = require("electron"),
   fs = require("node:fs"),
   assert = require("node:assert/strict");
 const dev = process.argv.includes("--dev"),
@@ -59,6 +59,16 @@ app.on("browser-window-created", (_, win) => {
       assert(!dropdown.isVisible());
       assert(await run('!document.querySelector("[aria-expanded=true]")'));
     };
+    const checkTheme = async (evaluate, selector, dark) => {
+      const [ink, surface] = await evaluate(`(() => {
+        const style = getComputedStyle(document.querySelector("${selector}"));
+        return [style.color, style.backgroundColor];
+      })()`);
+      const isDark = color => color.match(/\d+/g).slice(0, 3).every(value => Number(value) < 128);
+      assert.notEqual(surface, "rgba(0, 0, 0, 0)");
+      assert.equal(isDark(surface), dark, `${selector} background: ${surface}`);
+      assert.equal(isDark(ink), !dark, `${selector} foreground: ${ink}`);
+    };
     const checkFrame = async (folded) => {
       const foldedBar = dev ? ".strip" : ".mini";
       const bar = folded ? foldedBar : ".head";
@@ -66,7 +76,8 @@ app.on("browser-window-created", (_, win) => {
       const adjacent = await bounds(folded || (separateMenus && dev) ? "[data-act=fold]" : "[data-act=commands]");
       if (separateMenus) {
         if (mac) assert(win.hasShadow());
-        assert.equal(await run("getComputedStyle(rootPanel).colorScheme"), "light");
+        assert.equal(nativeTheme.themeSource, "system");
+        await checkTheme(run, ".panel", windows && nativeTheme.shouldUseDarkColors);
         assert.notEqual(await run("bridge.material"), "glass", "native glass fills the transparent corners");
         assert.equal(await run("getComputedStyle(rootPanel).boxShadow"), "none");
         assert.equal(await run("getComputedStyle(rootPanel).borderTopColor"), "rgba(0, 0, 0, 0)");
@@ -151,6 +162,25 @@ app.on("browser-window-created", (_, win) => {
         fs.writeFileSync(result + "-dropdown.png", (await dropdown.capturePage()).toPNG());
         assert(await menu("document.documentElement.clientWidth === innerWidth"), "unexpected vertical scrollbar");
         assert(await menu("document.documentElement.clientHeight === innerHeight"), "unexpected horizontal scrollbar");
+        if (windows) {
+          for (const theme of ["light", "dark", "system"]) {
+            nativeTheme.themeSource = theme;
+            const dark = theme === "system" ? nativeTheme.shouldUseDarkColors : theme === "dark";
+            const applied = `matchMedia("(prefers-color-scheme: dark)").matches === ${dark}`;
+            await until(applied);
+            await until(applied, menu);
+            await checkTheme(run, ".panel", dark);
+            await checkTheme(menu, ".pop", dark);
+            assert.deepEqual(win.getBounds(), panel);
+            assert.deepEqual(dropdown.getBounds(), below);
+            if (theme !== "system") {
+              // Buttons transition independently of the panel background.
+              await wait(180);
+              fs.writeFileSync(result + `-${theme}.png`, (await win.capturePage()).toPNG());
+              fs.writeFileSync(result + `-${theme}-dropdown.png`, (await dropdown.capturePage()).toPNG());
+            }
+          }
+        }
         const key = keyCode => dropdown.webContents.sendInputEvent({ type: "keyDown", keyCode });
         key("Down");
         await until(`document.activeElement.dataset.act === "${dev ? "back" : "fold"}"`, menu);
