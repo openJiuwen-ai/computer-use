@@ -2,6 +2,10 @@
 import { ipcRenderer } from "electron";
 
 let revision = 0;
+if (process.argv.includes("--material=solid")) {
+  document.addEventListener("DOMContentLoaded", () => { document.documentElement.dataset.material = "solid"; });
+}
+
 function select(action: string) {
   ipcRenderer.send("menu-action", revision, action);
 }
@@ -17,7 +21,9 @@ ipcRenderer.on("menu-content", (_event, id, html) => {
     pop.setAttribute("role", "menu");
     for (const button of pop.querySelectorAll("button")) button.setAttribute("role", "menuitem");
   }
-  ipcRenderer.send("menu-size", id, pop.offsetWidth, pop.offsetHeight);
+  // Rounding a fractional line height down can trigger both Windows scrollbars.
+  const { width, height } = pop.getBoundingClientRect();
+  ipcRenderer.send("menu-size", id, Math.ceil(width), Math.ceil(height));
   if (focused) {
     const buttons = Array.from(pop.querySelectorAll<HTMLButtonElement>("button:enabled"));
     buttons.find(button => button.dataset.act === focused)?.focus();

@@ -34,7 +34,7 @@ window.addEventListener("pointerdown", (down) => {
 const dev = process.argv.includes("--cua-dev");
 contextBridge.exposeInMainWorld("panel", {
   dev,
-  dropdown: process.platform === "darwin"
+  dropdown: process.platform === "darwin" || process.platform === "win32"
     ? (menu?: Dropdown) => ipcRenderer.send("dropdown", menu)
     : undefined,
   onMenuAction: (callback: (action: string) => void) => {

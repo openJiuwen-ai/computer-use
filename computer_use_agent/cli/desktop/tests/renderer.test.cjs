@@ -173,28 +173,51 @@ test("macOS developer header exposes New Session and Fold directly, keeping the 
   }
 });
 
-test("macOS developer status strip omits Close and keeps task controls", () => {
-  const { developerStrip, PanelTask, setTask, ui } = panel(true, true);
-  ui.folded = true;
-  assert.deepEqual(actions(developerStrip()), ["mic", "fold"]);
-  setTask(new PanelTask("1", { kind: "text", text: "打开日历" }));
-  assert.deepEqual(actions(developerStrip()), ["mic", "stop", "fold"]);
-  assert.match(developerStrip(), /data-clock/);
+test("macOS and Windows developer status strips omit Close and keep task controls", () => {
+  for (const windows of [false, true]) {
+    const { developerStrip, PanelTask, setTask, ui } = panel(true, true, windows);
+    ui.folded = true;
+    assert.deepEqual(actions(developerStrip()), ["mic", "fold"]);
+    setTask(new PanelTask("1", { kind: "text", text: "打开日历" }));
+    assert.deepEqual(actions(developerStrip()), ["mic", "stop", "fold"]);
+    assert.match(developerStrip(), /data-clock/);
+  }
 });
 
-test("Linux and Windows retain More and the platform-specific close position in both views", () => {
+test("Windows puts New Session in the header and keeps Close on the right", () => {
   for (const dev of [false, true]) {
-    for (const [voice, windows] of [
-      [false, false],
-      [false, true],
-      [true, true],
-    ]) {
-      const { heading, developerStrip, ui, popup } = panel(dev, voice, windows);
-      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
-      if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
-      ui.menu = "commands";
-      assert.match(popup(), /data-act="new".*data-act="prefs"/s);
+    for (const voice of [false, true]) {
+      const { heading } = panel(dev, voice, true);
+      assert.deepEqual(actions(heading), ["new", dev ? "fold" : "commands", "close"]);
     }
+  }
+});
+
+test("Windows removes privacy settings and only offers More in the release view", () => {
+  for (const dev of [false, true]) {
+    const { ui, popup } = panel(dev, true, true);
+    ui.menu = "commands";
+    assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms"]);
+    ui.menu = "prefs";
+    assert.equal(popup(), "");
+  }
+});
+
+test("Windows permissions keep desktop readiness and microphone guidance", () => {
+  const { settings, ui, popup } = panel(false, true, true);
+  settings.permissions = { ready: true, desktopState: "active" };
+  ui.menu = "perms";
+  assert.match(popup(), /桌面.*就绪.*桌面状态.*active.*Windows 麦克风隐私设置/s);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
+test("Linux retains More, privacy and a left-side Close in both views", () => {
+  for (const dev of [false, true]) {
+    const { heading, developerStrip, ui, popup } = panel(dev);
+    assert.deepEqual(actions(heading), ["close", "commands"]);
+    if (dev) assert.equal(actions(developerStrip())[0], "close");
+    ui.menu = "commands";
+    assert.match(popup(), /data-act="new".*data-act="prefs"/s);
   }
 });
 
@@ -598,13 +621,13 @@ test("release puts device and configuration errors in More alongside permission 
   }
 });
 
-test("Windows release explains unavailable session actions in the menu only while blocked", () => {
+test("Windows release explains session restrictions in the model menu while blocked", () => {
   const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true, true);
-  ui.menu = "commands";
+  ui.menu = "model";
   const task = new PanelTask("1", { kind: "voice" });
   setTask(task);
   voiceState.active = true;
-  assert.match(popup(), /data-act="new"[^>]*disabled[^]*请先停止并关麦/);
+  assert.match(popup(), /请先停止并关麦/);
   task.receive({ type: "done", outcome: "completed" });
   assert.match(popup(), /请先关麦/);
   voiceState.active = false;

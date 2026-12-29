@@ -65,16 +65,15 @@ const closeButton = button(
   "关闭悬浮窗并停止任务",
   bridge.windows ? "winClose" : "windowClose",
 );
-const withClose = (content: string) => (bridge.windows ? content + closeButton : closeButton + content);
 const expandButton = icon("fold", "down", "展开悬浮窗");
 const macOS = navigator.platform.startsWith("Mac");
-const headerAction = macOS && dev ? icon("fold", "fold", "收为状态条") : icon("commands", "more", "更多操作");
-const headerActions = macOS
-  ? `<div class="headActions">${icon("new", "new", "新会话")}${headerAction}</div>`
+const macOrWindows = macOS || bridge.windows;
+const headerAction = macOrWindows && dev ? icon("fold", "fold", "收为状态条") : icon("commands", "more", "更多操作");
+const headerActions = macOrWindows
+  ? `<div class="headActions">${icon("new", "new", "新会话")}${headerAction}${bridge.windows ? closeButton : ""}</div>`
   : headerAction;
-const heading = withClose(
-  `<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${headerActions}`,
-);
+const heading = `${bridge.windows ? "" : closeButton}
+  <div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${headerActions}`;
 
 function micButton() {
   if (!voiceEnabled()) return "";
@@ -290,7 +289,7 @@ function developerStrip() {
       <span class="ellipsis">${escapeText(modelName(settings.current))}</span>${task ? '<span class="mono muted" data-clock></span>' : ""}</div>
       <div class="desc ellipsis">${escapeText(description)}</div></div>
       ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
-  return macOS ? content : withClose(content);
+  return macOrWindows ? content : closeButton + content;
 }
 function releaseTask() {
   const task = visibleTask();
@@ -330,12 +329,10 @@ function popup() {
     body = "";
   switch (ui.menu) {
     case "commands": {
-      if (macOS && dev) return "";
-      const restriction = dev ? "" : sessionRestriction();
-      const newSession = macOS ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
-      const prefs = macOS
-        ? ""
-        : item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", "Ctrl+,");
+      if (macOrWindows && dev) return "";
+      const restriction = dev || macOrWindows ? "" : sessionRestriction();
+      const newSession = macOrWindows ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
+      const prefs = macOrWindows ? "" : item("prefs", "shield", "隐私说明…", "Ctrl+,");
       const extra = dev
         ? ""
         : item("model", "model", "模型", modelName(settings.current)) +
@@ -381,25 +378,10 @@ function popup() {
       else if (macOS) body += option("guide", "打开授权引导", symbolPath("right", 14));
       break;
     case "prefs":
-      if (macOS) return "";
-      title = voiceEnabled() ? "语音与隐私" : "隐私说明";
+      if (macOrWindows) return "";
+      title = "隐私说明";
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
-      if (voiceEnabled()) {
-        body += note(
-          (isRealtime()
-            ? "停顿约 1.2 秒自动发送。"
-            : "连续两次识别一致的分句可提前提交，停顿约 1.2 秒定稿。") +
-            "任务进行中可继续补充，结束后再听 5 秒。",
-        );
-        body += note(
-          isRealtime()
-            ? "检测到人声后上传原始语音。附近的人声也可能被发送。"
-            : "普通话和中英混说在本机转写，原始音频留在本机。附近的人声也可能被转写并发送。",
-        );
-        if (!isRealtime() || bridge.windows)
-          body += note("首次使用会把本机语音模型下载到用户目录，之后直接复用。文字输入不受影响。");
-      }
-      body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务" + (voiceEnabled() ? "并关麦。" : "。"));
+      body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。");
       break;
     case "result":
       title = "本次结果";

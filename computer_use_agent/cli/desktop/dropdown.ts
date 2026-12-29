@@ -10,11 +10,13 @@ export interface Dropdown {
   alignLeft: boolean;
 }
 
-// Vibrancy covers the entire native window. Keep the dropdown in its own bounds
-// so opening it leaves both the panel and the desktop around the menu untouched.
+// Keep the panel's bounds stable even when a menu must open above its trigger.
 export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
+  const mac = process.platform === "darwin";
+  const transparent = !mac || !opaque;
   const owner = panel.webContents;
   let menu: BrowserWindow | undefined;
+  let menuSize: Electron.Size | undefined;
   let ready: Promise<void>;
   let revision = 0;
   let anchor: Dropdown | undefined;
@@ -30,17 +32,34 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
     });
   }
 
+  function positionMenu() {
+    if (!anchor || !menu || !menuSize) return;
+    const p = panel.getBounds();
+    const area = screen.getDisplayMatching(p).workArea;
+    const below = p.y + anchor.bottom + 4;
+    const above = p.y + anchor.top - 4;
+    const bottom = area.y + area.height;
+    const down = below + menuSize.height <= bottom || bottom - below >= above - area.y;
+    const width = Math.min(menuSize.width, area.width);
+    const height = Math.min(menuSize.height, down ? bottom - below : above - area.y);
+    const start = p.x + anchor.x - (anchor.alignLeft ? 0 : width);
+    const x = Math.max(area.x, Math.min(start, area.x + area.width - width));
+    menu.setBounds({ x, y: down ? below : above - height, width, height });
+  }
+
   function createMenu() {
     const child = new BrowserWindow({
-      parent: panel, type: "panel", show: false, frame: false, resizable: false,
-      fullscreenable: false, skipTaskbar: true, hasShadow: true,
-      transparent: !opaque, backgroundColor: opaque ? "#fafcff" : "#00000000",
-      vibrancy: opaque ? undefined : "menu", visualEffectState: "active",
+      parent: panel, show: false, frame: false, resizable: false,
+      fullscreenable: false, skipTaskbar: true, hasShadow: mac,
+      transparent, backgroundColor: transparent ? "#00000000" : "#fafcff",
+      ...(mac ? { type: "panel", vibrancy: opaque ? undefined : "menu", visualEffectState: "active" } as const : {}),
       webPreferences: {
         preload: join(__dirname, "dropdown-preload.js"),
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: false,
+        additionalArguments: opaque ? ["--material=solid"] : [],
       },
     });
+    if (!mac) child.removeMenu();
     child.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     child.webContents.on("will-navigate", event => event.preventDefault());
     child.webContents.ipc.on("menu-action", (_event, id, action) => {
@@ -48,17 +67,8 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
     });
     child.webContents.ipc.on("menu-size", (_event, id, width, height) => {
       if (!anchor || id !== revision) return;
-      const p = panel.getBounds();
-      const area = screen.getDisplayMatching(p).workArea;
-      const below = p.y + anchor.bottom + 4;
-      const above = p.y + anchor.top - 4;
-      const bottom = area.y + area.height;
-      const down = below + height <= bottom || bottom - below >= above - area.y;
-      width = Math.min(width, area.width);
-      height = Math.min(height, down ? bottom - below : above - area.y);
-      const start = p.x + anchor.x - (anchor.alignLeft ? 0 : width);
-      const x = Math.max(area.x, Math.min(start, area.x + area.width - width));
-      child.setBounds({ x, y: down ? below : above - height, width, height });
+      menuSize = { width, height };
+      positionMenu();
       if (!child.isVisible()) child.show();
       else if (panel.isFocused()) child.focus();
     });
@@ -72,6 +82,8 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
   }
 
   panel.on("blur", dismissOutside);
+  // Windows keeps owned windows at their original screen position during a drag.
+  if (!mac) panel.on("move", positionMenu);
   // The panel's renderer can disappear before its child emits "closed".
   owner.once("destroyed", () => {
     anchor = undefined;
@@ -81,7 +93,10 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
   owner.ipc.on("dropdown", async (_event, next?: Dropdown) => {
     const id = ++revision;
     anchor = next;
+    menuSize = undefined;
     if (!next) {
+      // Hiding a focused child on Windows can activate an unrelated application.
+      if (!mac && menu?.isFocused()) panel.focus();
       menu?.hide();
       return;
     }

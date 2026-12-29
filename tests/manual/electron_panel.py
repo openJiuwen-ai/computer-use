@@ -4,6 +4,7 @@
 import asyncio
 import json
 import runpy
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,9 +52,12 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
     server.on_delta = delay
     monkeypatch.setattr(live, "desktop_command", window)
     monkeypatch.setattr(live, "build", lambda settings, *, workspace: build(settings, workspace=tmp_path))
-    monkeypatch.setattr(
-        live, "_driver_permissions", lambda guide: {"input": True, "screenCapture": True, "accessibility": True}
+    permissions = (
+        {"ready": True, "desktopState": "available"}
+        if sys.platform == "win32"
+        else {"input": True, "screenCapture": True, "accessibility": True}
     )
+    monkeypatch.setattr(live, "_driver_permissions", lambda guide: permissions)
     settings = {
         "api_key": "test-only",
         "api_base": server.api_base,

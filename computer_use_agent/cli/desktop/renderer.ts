@@ -70,7 +70,7 @@ function tick() {
 }
 const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
-  const width = ui.folded && !dev && !macOS ? 246 : panelWidth;
+  const width = ui.folded && !dev && !macOrWindows ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
   if (!element("editor").hidden) {
     editor.style.height = "21px";
@@ -120,13 +120,13 @@ function render() {
   if (newSessionButton) {
     const restriction = settings.switching ? "正在开启会话" : sessionRestriction();
     newSessionButton.disabled = !!restriction;
-    newSessionButton.title = restriction ? `新会话（${restriction}）` : "新会话（⌘N）";
+    newSessionButton.title = `新会话（${restriction || (bridge.windows ? "Ctrl+N" : "⌘N")}）`;
   }
   update(element("environment"), dev && !ui.folded ? environment() : "");
   update(element("issue"), dev && !ui.folded ? issueView() : "");
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
-  update(element("miniClose"), mini && !macOS ? closeButton : "");
+  update(element("miniClose"), mini && !macOrWindows ? closeButton : "");
   update(element("miniExpand"), mini ? expandButton : "");
   update(
     element("task"),
@@ -348,7 +348,7 @@ document.addEventListener("keydown", (event) => {
   let action = "";
   if (event.key === "Escape") action = ui.menu && bridge.dropdown ? "back" : "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
-  else if (!macOS && mod && event.key === ",") action = "prefs";
+  else if (!macOrWindows && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
     action = voiceState.speaking && mod ? "finish_voice" : "submit";
   if (action) {
@@ -364,10 +364,7 @@ document.documentElement.dataset.material = bridge.material;
 if (macOS) document.documentElement.classList.add("macos");
 // A clarification can grow downward without moving the editor or its microphone.
 if (!dev) element("editor").after(element("task"));
-if (bridge.windows) {
-  document.documentElement.classList.add("windows");
-  element("content").append(element("miniClose"));
-}
+if (bridge.windows) document.documentElement.classList.add("windows");
 if (bridge.dropdown) {
   bridge.onMenuAction((action) => {
     if (ui.menu) act(action);

@@ -55,7 +55,7 @@ function launch() {
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
   contents.on("will-navigate", (event) => event.preventDefault());
   contents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
-  if (mac) attachDropdown(win, opaque);
+  if (mac || windows) attachDropdown(win, opaque);
   const queued: Frame[] = [];
   let listening = false;
   function view(frame: Frame) {
