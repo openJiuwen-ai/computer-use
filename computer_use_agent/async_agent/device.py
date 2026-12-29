@@ -21,7 +21,11 @@ def _input_evidence(impact, op):
     def field(record, name):
         return record[name] if isinstance(record, Mapping) else getattr(record, name)
 
-    actual = [step for item in field(impact, "attempts") if (step := field(item, "actual")) is not None]
+    actual = []
+    for item in field(impact, "attempts"):
+        step = field(item, "actual")
+        if step is not None:
+            actual.append(step)
     effects = (event for step in actual for event in field(step, "effects"))
     transports = {
         field(event, "transport") for event in effects

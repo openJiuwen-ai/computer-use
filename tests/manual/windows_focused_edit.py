@@ -3,6 +3,7 @@
 
 import ctypes
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -81,7 +82,9 @@ def exercise():
                 (failed,) = desktop.execute_batch(["type " + "q" * 80, "type unintended"], frame=frame)
                 assert failed.status == "error" and failed.code == "execution_unknown", failed
                 assert failed.effect != "none" and "observed 48" in failed.detail, failed
-                sys.stdout.write("PASS verified, selected range, truncated edit, skipped remaining input\n")
+                logging.getLogger(__name__).info(
+                    "PASS verified, selected range, truncated edit, skipped remaining input"
+                )
         finally:
             child.terminate()
 
@@ -90,4 +93,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 2:
         fixture(sys.argv[1])
     else:
+        logging.basicConfig(level=logging.INFO)
         exercise()

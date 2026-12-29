@@ -15,7 +15,7 @@ from uuid import uuid4
 import httpx
 
 from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, resolve_provider
-from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS
+from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS, valid_wait_tokens
 
 from . import config
 from .desktop_activity import Activity, DesktopInput, activity_root
@@ -93,12 +93,13 @@ def _diagnostic_root():
 
 def _export_conversation(folder, *, activity=False):
     # Each finalized turn is already compressed. Never sweep in other conversations or partial writes.
-    turns = [
-        p
-        for p in folder.glob("*.json" if activity else "*/session.json.gz")
-        if (p.stem if activity else p.parent.name).isdecimal()
-        and not p.parent.is_symlink() and not p.is_symlink() and p.is_file()
-    ]
+    turns = []
+    for path in folder.glob("*.json" if activity else "*/session.json.gz"):
+        number = path.stem if activity else path.parent.name
+        if not number.isdecimal() or path.is_symlink() or path.parent.is_symlink():
+            continue
+        if path.is_file():
+            turns.append(path)
     if not turns:
         return None
     target = folder.parent / f"async-{folder.name}.zip"
@@ -132,8 +133,10 @@ class AsyncModels(ModelCatalog):
             saved = {}
         saved = saved if isinstance(saved, dict) else {}
         limit = saved.get("compact_wait_tokens", DEFAULT_COMPACT_WAIT_TOKENS)
-        if type(limit) is not int or limit <= 0:
-            warnings.warn("Ignoring invalid async_agent.compact_wait_tokens, expected a positive integer.", stacklevel=2)
+        if not valid_wait_tokens(limit):
+            warnings.warn(
+                "Ignoring invalid async_agent.compact_wait_tokens, expected a positive integer.", stacklevel=2
+            )
             limit = DEFAULT_COMPACT_WAIT_TOKENS
         self.compact_wait_tokens = limit
         connections = saved.get("models")

@@ -62,6 +62,19 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 AsyncAgent(**kw)
 
+    async def test_pointer_lifetime_matches_desktop_turn_only(self):
+        self.mock(lambda req: stream("done ok"))
+        for platform in ("darwin", "win32"):
+            for scope in ("desktop", "window"):
+                options = {} if scope == "desktop" else {"app": "editor", "title": "draft"}
+                factory = MagicMock(return_value=Screen())
+                with self.subTest(platform=platform, scope=scope), patch(MODULE + ".sys.platform", platform):
+                    agent = AsyncAgent(scope=scope, api_key="test", runtime_factory=factory, **options)
+                    await agent.run("check")
+                    await agent.aclose()
+                    factory.assert_called_once()
+                    self.assertEqual(factory.call_args.kwargs.get("task_pointer", False), scope == "desktop")
+
     async def test_custom_chat_completions_both_decisions_use_inline_hybrid(self):
         requests = []
 
@@ -105,7 +118,8 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             patch.object(__main__, "AsyncAgent", wraps=AsyncAgent) as create,
         ):
             __main__.main()
-            argv.extend(["--base-url", "https://example.org/v1", "--model", "lab/vlm", "--compact-wait-tokens", "90000"])
+            argv.extend(["--base-url", "https://example.org/v1", "--model", "lab/vlm"])
+            argv.extend(["--compact-wait-tokens", "90000"])
             __main__.main()
         default, custom = (call.kwargs for call in create.call_args_list)
         self.assertEqual(resolve_provider(default["provider"]), PROVIDERS["deepseek"])

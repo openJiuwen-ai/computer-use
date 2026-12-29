@@ -24,7 +24,12 @@ def test_macos_launch_routes_picker_configuration_only_to_the_broker_child(
 ):
     output = tmp_path / "argv.json"
     command = "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))"
-    monkeypatch.setattr(macos_app, "_launch", lambda _bundle: [sys.executable, "-c", command, str(output)])
+
+    def launch(_bundle, *, pointer):
+        assert pointer is None
+        return [sys.executable, "-c", command, str(output)]
+
+    monkeypatch.setattr(macos_app, "_launch", launch)
 
     async def run():
         async with asyncio.timeout(5):
@@ -100,6 +105,7 @@ def test_explicit_picker_waits_for_current_driver_and_never_reopens_on_reconnect
     driver = tmp_path / "Driver.app" / "Contents" / "MacOS" / "driver"
     driver.parent.mkdir(parents=True)
     driver.touch()
+    monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
     monkeypatch.setattr(connection.sys, "platform", "darwin")
     monkeypatch.setattr(connection, "native_driver", lambda: {"command": str(driver)})
     monkeypatch.setattr(connection, "startup_provenance", lambda _: {})
@@ -141,7 +147,8 @@ def test_explicit_picker_waits_for_current_driver_and_never_reopens_on_reconnect
         launched = asyncio.Event()
         apps, modes = [], []
 
-        async def start(bundle, *, lifetime_fd, picker_windows):
+        async def start(bundle, *, lifetime_fd, picker_windows, pointer):
+            assert pointer is None
             assert bundle == driver.parents[2]
             modes.append(picker_windows)
             app = App(200 + len(apps))

@@ -35,8 +35,8 @@ def prepare_window_sharing(computer, windows, *, timeout=120):
         raise ValueError("Picker timeout must be a positive finite number of seconds.")
     targets = {}
     for window, pid in windows:
-        valid_window = type(window) is int and 0 < window <= 0xFFFFFFFF
-        valid_pid = type(pid) is int and 1 < pid <= 0x7FFFFFFF
+        valid_window = isinstance(window, int) and not isinstance(window, bool) and 0 < window <= 0xFFFFFFFF
+        valid_pid = isinstance(pid, int) and 1 < pid <= 0x7FFFFFFF
         if not valid_window or not valid_pid:
             raise ValueError("Picker targets must be valid WindowServer window IDs and application process IDs.")
         if window in targets and targets[window] != pid:

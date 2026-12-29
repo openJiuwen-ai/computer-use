@@ -21,6 +21,7 @@ class DesktopInput:
         self.publish = publish
         self.activity = activity
         self.handoff = None
+        self.requested = 0.0
         self.ready = threading.Event()
         self.ready.set()
         self.claim = ""
@@ -94,6 +95,11 @@ def _save(folder, revision, record):
 class Activity:
     """Local metrics and public model output. Never copy requests, headers or hidden reasoning."""
 
+    trace: dict | None
+    stage: str
+    current: dict
+    failure: dict | None
+
     def __init__(self, conversation, provider):
         self.folder = activity_root() / conversation
         self.provider = provider
@@ -155,8 +161,11 @@ class Activity:
                     c.get("image_usage", {}),
                     "current_bytes current_files history_files history_inline history_inline_bytes",
                 ),
-                **_metrics(c, "id frame status start ttft_ms headers_ms first_text_ms request_ms request_bytes "
-                           "prompt_tokens prompt_cache_hit_tokens prompt_cache_miss_tokens completion_tokens reasoning_tokens"),
+                **_metrics(
+                    c,
+                    "id frame status start ttft_ms headers_ms first_text_ms request_ms request_bytes "
+                    "prompt_tokens prompt_cache_hit_tokens prompt_cache_miss_tokens completion_tokens reasoning_tokens",
+                ),
             }
             for c in log.get("calls", ())
         ]

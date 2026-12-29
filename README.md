@@ -137,7 +137,7 @@ With the macOS parent driver, a host can set `COMPUTER_USE_MACOS_PASSIVE_WINDOW`
 
 Glacial Wing marks clicks, drags and scrolling. The arrow body spans about 17 logical points. Extra drawing space protects the artwork at window edges. The arrow can turn inward near screen edges without shifting the click target.
 
-On macOS, only one global input connection can display the arrow at a time. Moving the mouse or trackpad, ending the task or losing the ability to hide the system cursor retires the arrow. A new global input can take over after a second without user movement. Windows keeps the visible system cursor with action feedback and only draws the Glacial Wing arrow when the system cursor is hidden. Set `COMPUTER_USE_POINTER=0` to turn off pointer feedback.
+The desktop assistant shows a pointer from the first desktop observation through the end of the turn, including model waits and keyboard input. On macOS, input connections share a single arrow. Moving the mouse or trackpad restores the system cursor. After one second without movement, Glacial Wing resumes at the current position if the system cursor can be hidden safely. Windows draws a blue ring around the visible system cursor and shows the Glacial Wing arrow when Windows hides the cursor. Ordinary SDK sessions keep per-action feedback. Set `COMPUTER_USE_POINTER=0` to turn off pointer feedback.
 
 ### openJiuwen CUA floating panel
 

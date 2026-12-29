@@ -371,7 +371,8 @@ class Desktop:
 
             self.writer = connect()
             self.ax = connect() if mode != "image" else None
-            if task_pointer and not app and self.ax is not None and sys.platform in {"darwin", "win32"}:
+            task_overlay = task_pointer and not app and sys.platform in {"darwin", "win32"}
+            if task_overlay and self.ax is not None:
                 # The first AX read starts the indicator. The other input channel
                 # may publish actions, but must not start a second idle pointer.
                 # pylint: disable=protected-access

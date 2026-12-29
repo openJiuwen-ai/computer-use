@@ -44,7 +44,9 @@ def pixels(seq, *, origin=(-8.0, 10.0), confirmed=None):
 
 
 def connection():
-    client = MagicMock()
+    transport = SimpleNamespace()
+    client = MagicMock(_controller=SimpleNamespace(transport=transport))
+    client.transport = transport
     client.__enter__.return_value = client
     for method in ("click", "press_key", "paste", "type_text", "drag", "scroll"):
         getattr(client, method).return_value = SENT
@@ -212,12 +214,12 @@ class RuntimeTests(unittest.TestCase):
     def test_pointer_has_one_turn_owner_and_no_camera_owner(self):
         for platform in ("darwin", "win32"):
             with patch.object(sys, "platform", platform), rig(task_pointer=True) as (rt, writer, reader, camera), rt:
-                self.assertEqual(reader._controller.transport.pointer_mode, "task")
-                self.assertEqual(writer._controller.transport.pointer_mode, "follow")
-                self.assertNotIn("pointer_mode", vars(camera._controller.transport))
+                self.assertEqual(reader.transport.pointer_mode, "task")
+                self.assertEqual(writer.transport.pointer_mode, "follow")
+                self.assertNotIn("pointer_mode", vars(camera.transport))
         with rig() as (rt, writer, reader, _), rt:
             for client in (writer, reader):
-                self.assertNotIn("pointer_mode", vars(client._controller.transport))
+                self.assertNotIn("pointer_mode", vars(client.transport))
 
     @patch.object(sys, "platform", "win32")
     def test_windows_path_reaches_writer_once(self):
@@ -729,7 +731,8 @@ class HybridTests(unittest.TestCase):
             self.assertEqual(second.state()["tree"], "B")
             self.assertEqual(second.image.frame.frame_id, "11")
 
-    def test_windows_active_hwnd_overrides_first_sibling(self):
+    @staticmethod
+    def test_windows_active_hwnd_overrides_first_sibling():
         from computer_use.identity import FrozenRecord
         from computer_use.session.window_catalogue import retain_foreground_window
 

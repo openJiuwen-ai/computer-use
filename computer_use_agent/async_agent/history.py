@@ -46,9 +46,13 @@ def message_cost(message):
     return 16 + sum(text_cost(p["text"]) if p["type"] == "text" else IMAGE_TOKENS for p in content)
 
 
+def valid_wait_tokens(limit):
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+
+
 class History:
     def __init__(self, limit=DEFAULT_COMPACT_WAIT_TOKENS, *, files=None):
-        if type(limit) is not int or limit <= 0:
+        if not valid_wait_tokens(limit):
             raise ValueError("compact_wait_tokens must be a positive integer")
         self.limit = limit
         # Keep a background window even when a smaller model must wait by 256K.
