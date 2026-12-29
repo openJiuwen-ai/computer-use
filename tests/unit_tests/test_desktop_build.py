@@ -1,7 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Panel rebuilds reuse a matching Electron runtime instead of downloading it again."""
+"""Desktop runtime reuse and installer packaging."""
 
 import json
+import plistlib
 from pathlib import Path
 
 from computer_use_agent.cli import desktop_build
@@ -82,6 +83,29 @@ def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_pat
         with pytest.raises(desktop_build.DesktopBuildError):
             desktop_build.desktop_command()
         dropdown.touch()
+
+
+def test_macos_installer_signs_only_desktop_and_panel_for_audio_input(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import desktop_macos
+
+    app = tmp_path / "openJiuwen CUA.app"
+    home = app / "Contents/Resources"
+    home.mkdir(parents=True)
+    signatures = {}
+
+    def capture_signature(*args):
+        if "--sign" not in args:
+            return
+        path = args[-1]
+        plist = args[args.index("--entitlements") + 1] if "--entitlements" in args else None
+        signatures[path] = plistlib.loads(plist.read_bytes()) if plist else {}
+
+    monkeypatch.setattr(desktop_macos, "run", capture_signature)
+    desktop_macos.sign_app(app, tmp_path, "test-identity")
+
+    audio = {path for path, rights in signatures.items() if rights.get("com.apple.security.device.audio-input") is True}
+    assert audio == {app, home / "Panel.app"}
 
 
 def test_swiftpm_build_and_product_path_share_the_packaging_architecture(tmp_path, monkeypatch):
