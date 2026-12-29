@@ -5,23 +5,26 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-function panel(dev = true, voice = false, windows = false) {
+function panel(dev = true, voice = false, windows = false, globals = {}) {
   let platform = "Linux x86_64";
   if (windows) platform = "Win32";
   else if (voice) platform = "MacIntel";
   const context = vm.createContext({
     window: { panel: { dev, voice, windows } },
     navigator: { platform },
+    URL,
     performance,
     editor: { value: "" },
+    ...globals,
   });
-  for (const file of ["renderer-state", "renderer-view", "renderer-debug"]) {
+  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, inputControls, " +
       "deferText, editor, voiceState, heading, environment, passiveStatus, developerStrip, developerTask, timingShares, permissionItems, " +
-      "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
+      "audioStatus, issueView, popup, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
+      "modelAction, modelResult, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -47,14 +50,14 @@ test("desktop assistant keeps diagnostics reachable alongside native menus in bo
   for (const windows of [false, true]) {
     for (const dev of [false, true]) {
       const { configure, environment, popup, ui } = panel(dev, true, windows);
-      configure({ type: "status", asyncAgent: true, configured: true });
+      configure({ type: "status", asyncAgent: true, manageModels: true, configured: true });
       ui.menu = "commands";
       assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms", "diagnostics"]);
       if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
       ui.menu = "diagnostics";
       assert.match(popup(), /开启并新建会话/);
       ui.menu = "model";
-      assert.match(popup(), /模型与 API Key/);
+      assert.match(popup(), /管理模型/);
     }
   }
 });
@@ -306,6 +309,145 @@ test("use label when available and preserve legacy model names", () => {
   assert.equal(modelName(settings.current), "A");
   configure({ models, modelId: "b" });
   assert.equal(modelName(settings.current), "b-1");
+});
+
+test("a first-run panel offers a model form instead of placeholder models", () => {
+  for (const dev of [true, false]) {
+    const { configure, settings, ui, popup } = panel(dev, true, true);
+    configure({ configured: false, manageModels: true, models: [], modelId: "" });
+    assert.equal(settings.models.length, 0);
+    assert.equal(settings.current.id, "");
+    ui.menu = "model";
+    assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
+    configure({ configured: true, models: [{ id: "basic", mode: "normal", model: "vision" }] });
+    assert.deepEqual(actions(popup()), ["back", "model-0"]);
+  }
+});
+
+test("the model editor has unique controls across panel modes", () => {
+  const page = readFileSync(path.join(__dirname, "../index.html"), "utf8");
+  const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("the desktop assistant uses a single setup path for the selected catalog", () => {
+  const { configure, ui, popup } = panel(false, true, true);
+  const models = [{ id: "demo", mode: "normal", model: "example" }];
+  const event = { asyncAgent: true, manageModels: true, configured: true, models, modelId: "demo" };
+  ui.menu = "model";
+  configure(event);
+  assert.deepEqual(actions(popup()), ["back", "model-0", "addModel", "manageModels"]);
+  configure({ ...event, configured: false, models: [], modelId: "" });
+  assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
+});
+
+test("only the chat-only desktop host constrains the editor protocol", () => {
+  const controls = new Map();
+  function element(id) {
+    if (!controls.has(id)) controls.set(id, { value: "", options: [], selectedOptions: [] });
+    return controls.get(id);
+  }
+  const protocol = element("protocol");
+  protocol.options = ["chat_completions", "responses", "realtime"].map(value => ({ value }));
+  const { configure, modelAction } = panel(false, true, true, { element, document: { getElementById: element } });
+  for (const chatOnly of [true, false]) {
+    configure({ asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, chatOnly });
+    modelAction("addModel");
+    assert.equal(protocol.disabled, chatOnly);
+    assert.equal(protocol.value, "chat_completions");
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
+    assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
+  }
+});
+
+test("model management keeps active, default and editable choices independent", () => {
+  const { configure, modelListView } = panel();
+  const models = [
+    { id: "a", label: "<Work>", model: "vision", mode: "normal", protocol: "chat_completions", editable: true },
+    { id: "b", label: "语音", model: "voice", mode: "realtime", protocol: "realtime", editable: true },
+  ];
+  configure({ models, modelId: "a", defaultModel: "b", manageModels: true });
+  const html = modelListView();
+  assert.match(html, /&lt;Work&gt;/);
+  assert.doesNotMatch(html, /<Work>/);
+  assert.deepEqual(actions(html), ["edit-0", "default-0", "edit-1", "delete-1"]);
+  assert.doesNotMatch(html, /请在配置文件中编辑/);
+  assert.match(html, /当前.*默认/s);
+  assert.match(modelListView("b"), /data-act="confirmDelete-1"/);
+  assert.doesNotMatch(modelListView("b"), /桌面助手和完整模式/);
+  configure({ models, modelId: "b", defaultModel: "b", manageModels: true });
+  assert.match(modelListView("a"), /桌面助手和完整模式.*密钥/);
+});
+
+test("editing a URL requires a replacement key or explicit key removal", () => {
+  const { modelEntryError } = panel();
+  const original = { id: "saved", baseUrl: "https://gateway.example/v1", hasKey: true };
+  const fields = { model: "demo", baseUrl: original.baseUrl, apiKey: "", clearKey: false };
+  assert.equal(modelEntryError(fields, original), "");
+  fields.baseUrl = "https://another.example/v1";
+  assert.match(modelEntryError(fields, original), /API Key/);
+  assert.equal(modelEntryError({ ...fields, apiKey: "new-key" }, original), "");
+  assert.equal(modelEntryError({ ...fields, clearKey: true }, original), "");
+  assert.equal(modelEntryError(fields), "");
+  assert.match(modelEntryError({ ...fields, baseUrl: "not a URL" }), /地址/);
+  assert.match(modelEntryError({ ...fields, model: "" }), /模型/);
+});
+
+test("Realtime accepts WebSockets, including local services, and derives the workspace URL for Bailian", () => {
+  const { modelEntryError } = panel();
+  const fields = { model: "voice", protocol: "realtime", provider: "openai" };
+  assert.equal(modelEntryError({ ...fields, baseUrl: "wss://gateway.example/v1/realtime" }), "");
+  assert.equal(modelEntryError({ ...fields, baseUrl: "ws://127.0.0.1:8123/realtime" }), "");
+  assert.match(modelEntryError({ ...fields, baseUrl: "ws://gateway.example" }), /wss:/);
+  assert.match(modelEntryError({ ...fields, baseUrl: "https://gateway.example" }), /wss:/);
+  const { workspaceEndpoint } = panel();
+  assert.equal(workspaceEndpoint("team", "cn-beijing"), "wss://team.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime");
+  assert.equal(workspaceEndpoint("", "cn-beijing"), "");
+  assert.equal(workspaceEndpoint("other.example/path", "cn-beijing"), "");
+  const implicit = { ...fields, baseUrl: "", hasKey: true };
+  assert.equal(modelEntryError(implicit, implicit), "");
+  assert.match(modelEntryError({ ...implicit, provider: "dashscope" }, implicit), /API Key/);
+});
+
+test("editing custom, preset and Realtime models retains the appropriate provider", () => {
+  const { modelProvider } = panel();
+  assert.equal(modelProvider({ provider: "OpenAI", baseUrl: "http://localhost:8888/v1" }), "custom");
+  assert.equal(modelProvider({ provider: "OpenAI", baseUrl: "https://api.deepseek.com/beta" }), "deepseek");
+  assert.equal(modelProvider({ provider: "openai", protocol: "realtime", baseUrl: "ws://localhost" }), "openai");
+});
+
+test("first-run form ignores late probes and retains the password only for the current draft", () => {
+  const controls = new Map();
+  function element(id) {
+    if (!controls.has(id)) controls.set(id, { value: "", options: [], selectedOptions: [] });
+    return controls.get(id);
+  }
+  const sent = [];
+  const { configure, modelAction, modelResult } = panel(false, true, true, {
+    crypto: require("node:crypto"),
+    element,
+    document: { getElementById: element },
+    window: { panel: { windows: true, send: event => sent.push(event) } },
+  });
+  const empty = { manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
+  configure(empty);
+  modelAction("addModel");
+  assert.equal(element("modelStatus").textContent, "");
+  element("baseUrl").value = "https://example.org/v1";
+  element("modelName").value = "demo";
+  element("modelLabel").value = "演示";
+  element("apiKey").value = "temporary";
+  modelAction("testModel");
+  assert.equal(sent[0].action, "test_model");
+  assert.equal(sent[0].label, "演示");
+  modelResult({ request: "old", success: true, text: "stale" });
+  assert.match(element("modelStatus").textContent, /正在测试/);
+  modelResult({ request: sent[0].request, success: true, text: "已连接" });
+  assert.equal(element("modelStatus").textContent, "已连接");
+  assert.equal(element("apiKey").value, "temporary");
+  modelAction("saveModel");
+  assert.equal(sent[1].action, "save_model");
+  assert.equal(sent[1].apiKey, "temporary");
 });
 
 test("model controls show names without mode labels and keep both choices selectable", () => {
@@ -729,7 +871,7 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   const ui = panel(false, true);
   ui.configure({
     type: "status", asyncAgent: true, configured: true, modelId: "deepseek",
-    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal", ready: true}],
+    models: [{id: "deepseek", model: "deepseek-flash", mode: "normal"}],
   });
   const task = new ui.PanelTask("1", { kind: "text", text: "开始" });
   ui.setTask(task);

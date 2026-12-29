@@ -97,13 +97,17 @@ class WebSocketSession(ABC):
         # Websocket DEBUG traces include headers and media payloads.
         logger = logging.getLogger(__name__ + ".transport")
         logger.setLevel(logging.WARNING)
-        self._ws = await connect(
+        connection = connect(
             self.url,
             logger=logger,
-            additional_headers={"Authorization": f"Bearer {self._key}"},
+            additional_headers={"Authorization": f"Bearer {self._key}"} if self._key else {},
             open_timeout=self._timeout,
             compression=None,
         )
+        # A redirect must not forward this model's bearer token to a different endpoint.
+        if hasattr(connection, "process_redirect"):
+            connection.process_redirect = lambda error: error
+        self._ws = await connection
         try:
             await self._wait("session.created")
             await self._send("session.update", session=self._options)

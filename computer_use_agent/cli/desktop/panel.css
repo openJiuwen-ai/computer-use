@@ -5,7 +5,8 @@
 :root {
   --glass: light-dark(#fafcff, #202020);
   --field: light-dark(white, #2b2b2b);
-  --menu: light-dark(#fafcff, #242424);
+  --menu-solid: light-dark(#fafcff, #242424);
+  --menu: var(--menu-solid);
   --edge: light-dark(#ffffff9e, #ffffff1f);
   --ink: light-dark(#273344, #f3f3f3);
   --muted: light-dark(#3b4b60, #c6c6c6);
@@ -825,36 +826,6 @@ button.mic:not(.live):hover,
 .body {
   padding: 4px 10px 10px;
 }
-#credentials {
-  padding: 6px 16px 14px;
-}
-#credentials label {
-  display: block;
-  margin-bottom: 5px;
-  font-weight: 550;
-}
-#credentials input,
-#credentials select {
-  width: 100%;
-  height: 34px;
-  margin-bottom: 10px;
-  padding: 4px 8px;
-  background: var(--field);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-#credentials .note {
-  margin: 0 0 10px;
-}
-#credentials button {
-  flex: 1;
-  min-height: 30px;
-}
-#applyKey {
-  color: light-dark(white, #1a1a1a);
-  background: var(--accent-ink);
-}
 #scope:not(:empty) {
   padding: 2px 16px 3px;
   color: var(--muted);
@@ -1355,4 +1326,154 @@ textarea {
 }
 .log .last {
   overflow-wrap: anywhere;
+}
+
+/* Model setup stays inside the panel so that only the main renderer owns form data. */
+.panel:has(#modelSettings:not([hidden])) .head button:not([data-act="close"]) {
+  display: none;
+}
+#modelSettings {
+  padding: 12px 17px 16px;
+  font-size: 12px;
+}
+.modelHeading {
+  margin-bottom: 12px;
+}
+.modelHeading h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+#modelSettings fieldset {
+  display: grid;
+  gap: 11px;
+  border: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.modelColumns {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  gap: 10px;
+}
+#modelForm label {
+  color: var(--muted);
+  min-width: 0;
+}
+#modelForm :where(input:not([type="checkbox"]), select) {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  height: 33px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  user-select: text;
+}
+#modelForm label:has(> select) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 5px;
+}
+#modelForm select {
+  grid-area: 2 / 1;
+  appearance: none;
+  margin-top: 0;
+  padding-inline-end: 28px;
+}
+/* Chromium draws the option list on a separate surface from the translucent panel. */
+#modelForm select option {
+  color: var(--ink);
+  background-color: var(--menu-solid);
+}
+#modelForm select + svg {
+  grid-area: 2 / 1;
+  place-self: center end;
+  margin-inline-end: 8px;
+  pointer-events: none;
+}
+#modelForm select[disabled] {
+  cursor: default;
+  padding-inline-end: 9px;
+}
+#modelForm select[disabled] + svg {
+  display: none;
+}
+#modelForm :is(input, select):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+#modelForm input::placeholder {
+  color: var(--quiet);
+  opacity: 0.8;
+}
+#clearKeyLabel {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+#clearKey {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.modelNote {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#modelStatus:not(:empty) {
+  margin-top: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#modelSettings button {
+  padding: 0 8px;
+  color: var(--accent-ink);
+}
+#modelSettings button.danger {
+  color: light-dark(#a42229, #ffaaa5);
+}
+.modelActions button,
+#modelList > button {
+  flex: 1;
+  height: 34px;
+  font-weight: 550;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+#modelSettings button.primary {
+  background: #006bc9;
+  color: white;
+  border-color: transparent;
+}
+#modelSettings button.primary:hover {
+  background: #005fb5;
+}
+#modelRows {
+  display: grid;
+  gap: 8px;
+  max-height: 345px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+#modelRows section {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px 10px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+}
+#modelRows .row:last-child {
+  justify-content: flex-end;
+  gap: 0;
 }

@@ -397,17 +397,19 @@ app.on("browser-window-created", (_, win) => {
       report.newSession = true;
       if (separateMenus) {
         // Exercise the desktop assistant layout without starting a desktop task or entering a real key.
-        await run("settings.asyncAgent = true; render()");
+        await run("Object.assign(settings, { asyncAgent: true, manageModels: true, chatOnly: true }); render()");
         await wait(180);
         const dropdown = await openDropdown(dev ? "diagnostics" : "perms");
         await run('receive({type:"passive", active:true})');
         await waitClosed(dropdown);
-        await run('receive({type:"passive", active:false}); act("setup")');
-        assert(await run("!element('credentials').hidden"));
+        await run('receive({type:"passive", active:false}); act("addModel")');
+        assert(await run('!element("modelSettings").hidden && !element("modelForm").hidden && element("scope").hidden'));
+        assert(await run('element("protocol").disabled && element("protocol").value === "chat_completions"'));
+        assert(await run('element("modelHint").textContent.includes("全局键鼠")'));
         await escapePanel();
-        assert(await run("element('credentials').hidden"));
+        assert(await run('element("modelSettings").hidden && !element("scope").hidden'));
         assert(!commands.includes("interrupt"));
-        await run("settings.asyncAgent = false; render()");
+        await run("Object.assign(settings, { asyncAgent: false, manageModels: false, chatOnly: false }); render()");
         await escapePanel();
         await wait(100);
         assert(commands.includes("interrupt"), "Esc with no menu must still interrupt");

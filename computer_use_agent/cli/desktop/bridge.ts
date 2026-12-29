@@ -210,32 +210,34 @@ export class Bridge {
         break;
       case "switch_mode":
       case "switch_model":
-      case "configure_model":
       case "new_session":
+      case "save_model":
+      case "test_model":
+      case "default_model":
+      case "delete_model": {
+        const management = action === "test_model" || action === "default_model" || action === "delete_model";
+        const type = management ? "model_result" : action === "new_session" ? "session" : "mode";
         if (this.busy || this.capture || this.recordings.size || this.switching || typeof request !== "string") {
-          this.ports.view({
-            type: action === "new_session" ? "session" : "mode",
-            request,
-            success: false,
-            text: "请等待任务结束并关麦。",
-          });
+          this.ports.view({ type, request, success: false, text: "请等待任务结束并关麦。" });
           return;
         }
-        if (action === "configure_model") {
-          if (!this.asyncAgent || typeof msg.apiKey !== "string" || msg.apiKey.length > 4096) return;
-          this.switching = request;
-          this.write({
-            action, request, modelId: msg.modelId, apiKey: msg.apiKey,
-            ...(msg.modelId === "custom" ? { baseUrl: msg.baseUrl, model: msg.model } : {}),
-          });
-          break;
+        const frame: Frame = { action, request, modelId: msg.modelId };
+        if (action === "save_model" || action === "test_model") {
+          for (const field of ["label", "baseUrl", "model", "protocol", "apiKey", "clearKey", "provider", "region", "workspaceId"]) {
+            if (field in msg) frame[field] = msg[field];
+          }
+        } else if (!management) {
+          frame.mode = msg.mode;
+          if (action === "new_session" && this.asyncAgent && msg.diagnostics === true) frame.diagnostics = true;
+        }
+        if (Buffer.byteLength(JSON.stringify(frame)) > 65000) {
+          this.ports.view({ type, request, success: false, text: "模型配置过长，请缩短后重试。" });
+          return;
         }
         this.switching = request;
-        this.write({
-          action, request, mode: msg.mode, modelId: msg.modelId,
-          ...(action === "new_session" && this.asyncAgent && msg.diagnostics === true ? { diagnostics: true } : {}),
-        });
+        this.write(frame);
         break;
+      }
       case "submit":
         if (typeof msg.text !== "string" || !msg.text.trim()) return;
         if (Buffer.byteLength(JSON.stringify(msg)) > 65000) {
@@ -455,6 +457,11 @@ export class Bridge {
     }
     this.parts = [];
     if (msg.type === "permissions") return this.ports.view(msg);
+    if (msg.type === "model_result") {
+      if (!this.switching || msg.request !== this.switching || msg.generation !== this.generation) return;
+      this.switching = undefined;
+      return this.ports.view(msg);
+    }
     if (msg.type === "mode" || msg.type === "session") {
       if (!this.switching || msg.request !== this.switching) return;
       this.switching = undefined;
@@ -476,6 +483,15 @@ export class Bridge {
     if (msg.generation !== this.generation) return;
     if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id))
       this.asyncAgent = msg.asyncAgent === true;
+    if (msg.type === "status" && !msg.id && msg.configured === false) {
+      // The user may have submitted while the host was still constructing its first client.
+      if (this.capture || this.recordings.size) this.mute();
+      if (this.busy) {
+        this.ports.view({ type: "error", id: this.token, text: msg.configError, restoreDraft: true });
+        this.busy = this.linked = this.stopping = false;
+        this.token = "";
+      }
+    }
     if (msg.type === "trace" && !this.dev) return;
     if (msg.id) {
       if (!this.realtime && this.stopping) {

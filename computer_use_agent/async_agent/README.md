@@ -10,9 +10,13 @@ macOS 全局桌面沿用该版本的模型提示、切档协议和 SDK 观察格
 
 ## 桌面助手
 
-安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。从「模型与 API Key」选择预设或「自定义 · OpenAI 兼容」。自定义服务填写 Base URL 和模型 ID，按需输入密钥。切换服务会开启新会话。语音听写使用本地识别终稿。
+安装包使用同一个 `AsyncAgent` 和 [Electron 悬浮窗](../cli/desktop)。桌面助手使用流式 Chat Completions，语音听写使用本地识别终稿。首次启动时如无可用模型，悬浮窗会打开配置页。选择 DeepSeek、百炼或自定义服务，确认服务地址（Base URL）和模型名，按需填写 API Key。菜单可显示自定义别名，请求使用模型名。
 
-下次启动会恢复最近一次成功选择的模型。浮窗在现有 `~/.computer-use/agent/config.yaml` 中维护独立的 `async_agent` 配置。只有旧版 `config.json` 时会沿用它。手填的 API Key 以明文保存在本机，macOS 保存时仅允许文件所有者读写。不要分享配置文件。环境变量提供的预设密钥只在未保存该预设时使用，切换模型不会将它们写入文件。自定义服务的地址、模型和密钥整组替换，免认证服务可以留空。需要移除时，退出应用后删除对应的 `async_agent.models` 条目。
+点击「测试连接」可用生成的纯色图片和文字检查流式回复。测试不采集桌面或麦克风，可能产生服务费用。点「保存并使用」开启会话。空闲且关麦后，正式版从「更多操作 → 模型」添加或切换模型，开发版点击模型名。在「管理模型」中可编辑模型、删除非当前模型，或用「设为默认」选择下次启动项。
+
+桌面助手与完整模式共用 `~/.computer-use/agent/config.yaml` 顶层 `models` 中的 Chat Completions 模型。只有旧版 `config.json` 时会沿用它。新填的 API Key 存入系统凭据库，两种模式共用该条目的 `api_key_ref`。在任一模式下编辑或删除共享条目都会影响另一模式。预设还可从 `DEEPSEEK_API_KEY` 或 `DASHSCOPE_API_KEY` 环境变量读取密钥，切换模型时不会把变量值写入文件。
+
+桌面助手只显示 Chat Completions。若完整模式默认使用 Responses 或 Realtime，桌面助手会选择可用的 Chat Completions 模型，保留完整模式的默认项。没有可用的 Chat Completions 模型时，面板会提示配置，原有模型继续保留。两种模式的操作权限各自生效，桌面助手使用全局键鼠。
 
 执行中浮窗只显示状态和计时，点击会到达下方应用。macOS 可在半秒内连续按两次实体 Esc 停止任务，按键仍可能到达前台应用。打开 macOS 菜单栏「停止」或 Windows 托盘菜单，可以选「停止任务」「停止并退出」或「补充指令…」。macOS 按本次浮窗的进程号和窗口号从单次桌面截图、实时流与可见窗口目录中排除该窗口，浮窗下方的内容仍会发给模型。Windows 使用系统的窗口捕获保护。首次准备听写模型需要联网下载约 240 MB，文字入口可独立使用。
 
@@ -100,7 +104,7 @@ if __name__ == "__main__":
 
 ## 其他入口
 
-完整 `live` 安装仍支持 `openjiuwen-cua --legacy` 和 `--realtime`。已有传统模型或受限操作配置的用户继续使用原路径。独立桌面模式使用全局键鼠，启动时显式选择 `--async-agent`。
+完整 `live` 安装下，`openjiuwen-cua` 沿用已有的传统模型或受限操作配置，无此配置时默认进入桌面助手。可显式选择 `--async-agent` 使用全局键鼠。需要 Responses 或 Realtime 时，用 `openjiuwen-cua --legacy` [配置模型](../../docs/realtime.md#在悬浮窗中配置模型)。已有实时模型时可加 `--realtime` 直接进入实时模式。
 
 ## 离线验证
 

@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 const paths = {
+  plus: "M12 4v16M4 12h16",
   tick: "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20M7.5 12l3 3 6-6",
   new: "M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6 M10 14l1-4 8-8 3 3-8 8z",
   close: "M5 5l14 14M19 5L5 19",
@@ -340,12 +341,13 @@ function sessionRestriction() {
 function popup() {
   const item = (action: string, key: SymbolName, title: string, hint = "", disabled = false) =>
     button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title, "", disabled);
-  const option = (action: string, label: string, hint = "", selected = false) =>
+  const option = (action: string, label: string, hint = "", selected = false, disabled = false) =>
     button(
       action,
       `${escapeText(label)}${gap}${hint ? `<small>${hint}</small>` : ""}${selected ? symbolPath("check", 14) : ""}`,
       label,
       selected ? "option on" : "option",
+      disabled,
     );
   let title = "",
     body = "";
@@ -388,10 +390,15 @@ function popup() {
         .map((m, j) => {
           const name = names[j];
           const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
-          return option("model-" + j, label, "", settings.current.id === m.id);
+          const hint = settings.defaultModel === m.id ? "默认" : "";
+          return option("model-" + j, label, hint, settings.current.id === m.id);
         })
         .join("");
-      if (settings.asyncAgent) body += item("setup", "model", "模型与 API Key…", "", !!sessionRestriction());
+      if (settings.manageModels) {
+        const disabled = !!sessionRestriction() || !!settings.switching;
+        body += "<hr>" + option("addModel", "添加模型", symbolPath("plus", 15), false, disabled) +
+          option("manageModels", "管理模型", symbolPath("model", 15), false, disabled);
+      }
       body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
       break;
     }

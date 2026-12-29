@@ -1,8 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""One startup snapshot. The panel selects an ID, never an endpoint or a credential."""
+"""The desktop and CLI share a catalog. Only the host resolves credential references."""
 
+import hashlib
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -19,9 +21,11 @@ _CONNECTION_KEYS = {
     "model",
     "label",
     "region",
+    "workspace_id",
     "api_base",
     "api_key",
     "api_key_env",
+    "api_key_ref",
     "model_client_config",
     "model_request_config",
 }
@@ -36,6 +40,28 @@ _MODEL_KEYS = _CONNECTION_KEYS | {
 
 def _name(value):
     return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
+def credential(action, key, entry, password=None):
+    """Bind each local credential to its model ID and connection, including the derived DashScope address."""
+    ref = entry.get("api_key_ref")
+    if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{32}", ref):
+        raise SelectionError("模型的系统凭据引用无效，请重新填写 API Key。")
+    scope = hashlib.sha256(f"{key}\0{entry.get('provider')}\0{entry.get('api_base')}".encode()).hexdigest()
+    service = f"openJiuwen CUA/{ref}/{scope}"
+    try:
+        import keyring
+
+        if action == "get":
+            return keyring.get_password(service, "api_key")
+        if action == "set":
+            return keyring.set_password(service, "api_key", password)
+        if action == "delete":
+            return keyring.delete_password(service, "api_key")
+    except Exception:
+        # System credential backends raise platform-specific errors containing private data.
+        raise SelectionError("无法访问系统凭据库，请检查权限和本机凭据服务。") from None
+    raise ValueError("Unknown credential operation")
 
 
 @dataclass(frozen=True)
@@ -73,6 +99,8 @@ class ModelCatalog:
             protocol = entry.get("protocol", "chat_completions")
             if not isinstance(protocol, str) or protocol not in _MODES:
                 raise SelectionError("protocol 仅支持 chat_completions、responses、realtime。")
+            if "api_key_ref" in entry and ("api_key" in entry or "api_key_env" in entry):
+                raise SelectionError("同一模型只能指定一种 API Key 来源。")
             if "max_calls" in entry and protocol != "realtime":
                 raise SelectionError("max_calls 仅适用于实时模型。")
             if entry.keys() - _MODEL_KEYS:
@@ -81,6 +109,15 @@ class ModelCatalog:
 
     def mode(self, key):
         return _MODES[self.entries[key].get("protocol", "chat_completions")]
+
+    def protocol(self, key):
+        entry = self.entries[key]
+        if "protocol" in entry:
+            return entry["protocol"]
+        client = entry.get("model_client_config")
+        if isinstance(client, dict) and client.get("api_mode") == "responses":
+            return "responses"
+        return "chat_completions"
 
     def select(self, model_id=None, *, mode=None):
         if model_id is not None:
@@ -105,23 +142,33 @@ class ModelCatalog:
                     "label": entry.get("label", entry["model"]),
                     "mode": self.mode(key),
                     "model": entry["model"],
-                    "protocol": entry.get("protocol", "chat_completions"),
+                    "protocol": self.protocol(key),
                 }
                 for key, entry in self.entries.items()
             ],
         }
 
-    def ordinary(self, key):
-        entry = self.entries[self.select(key, mode="normal")]
-        settings = {**self.common, **entry}
+    def _connection(self, key, mode):
+        key = self.select(key, mode=mode)
+        settings = self.entries[key].copy()
         settings.pop("label", None)
-        if "api_key_env" in settings:
+        if "api_key_ref" in settings:
+            secret = credential("get", key, settings)
+            if not secret:
+                raise SelectionError("找不到匹配的系统凭据，请重新填写 API Key。")
+            settings.pop("api_key_ref")
+            settings["api_key"] = secret
+        elif "api_key_env" in settings:
             name = settings.pop("api_key_env")
             if not _name(name) or not os.getenv(name):
                 raise SelectionError("请设置所选模型的 api_key_env 指定的环境变量。")
             settings["api_key"] = os.environ[name]
         return settings
 
+    def ordinary(self, key):
+        return {**self.common, **self._connection(key, "normal")}
+
     def realtime(self, key):
-        entry = self.entries[self.select(key, mode="realtime")]
-        return {k: v for k, v in entry.items() if k not in {"protocol", "label"}}
+        settings = self._connection(key, "realtime")
+        settings.pop("protocol")
+        return settings

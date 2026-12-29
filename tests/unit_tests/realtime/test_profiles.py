@@ -48,6 +48,45 @@ def bind_socket(monkeypatch):
     return connect, ws
 
 
+@pytest.mark.parametrize("provider", ["openai", "dashscope"])
+def test_panel_realtime_uses_the_selected_endpoint_and_credential(settings, monkeypatch, provider):
+    connect, _ = bind_socket(monkeypatch)
+    entry = {"provider": provider, "model": "voice/beta", "api_base": "wss://gateway.example/ws", "api_key": "mine"}
+    profile = profile_from_settings(entry)
+    assert "mine" not in repr(profile)
+
+    async def handshake():
+        async with profile.session():
+            pass
+
+    asyncio.run(handshake())
+    assert connect.await_args.args == ("wss://gateway.example/ws?model=voice%2Fbeta",)
+    assert connect.await_args.kwargs["additional_headers"] == {"Authorization": "Bearer mine"}
+
+
+def test_local_realtime_does_not_inherit_a_cloud_key(settings, monkeypatch):
+    connect, _ = bind_socket(monkeypatch)
+    profile = profile_from_settings({"provider": "openai", "api_base": "ws://127.0.0.1:9000/v1/realtime"})
+
+    async def handshake():
+        async with profile.session():
+            pass
+
+    asyncio.run(handshake())
+    assert not connect.await_args.kwargs["additional_headers"]
+    with pytest.raises(ProfileError):
+        profile_from_settings({"provider": "openai", "api_base": "wss://other.example/realtime"}).session()
+
+
+def test_dashscope_panel_workspace_address_and_region(settings):
+    entry = {"provider": "dashscope", "workspace_id": "team-2", "region": "ap-southeast-1", "api_key": "mine"}
+    assert (
+        profile_from_settings(entry)
+        .session()
+        .url.startswith("wss://team-2.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=")
+    )
+
+
 def test_default_compatibility_and_override_precedence(settings, monkeypatch):
     args = realtime.parse_args(["--task", "hi"])
     assert args.model == "qwen3.8-omni-flash-realtime"

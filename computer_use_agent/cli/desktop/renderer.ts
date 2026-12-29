@@ -1,10 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 const editor = document.querySelector("textarea")!;
-const provider = document.querySelector<HTMLSelectElement>("#provider")!;
-const apiKey = document.querySelector<HTMLInputElement>("#apiKey")!;
-const baseUrl = document.querySelector<HTMLInputElement>("#baseUrl")!;
-const customModel = document.querySelector<HTMLInputElement>("#customModel")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
 headerBar.innerHTML = heading;
@@ -129,29 +125,27 @@ function render() {
     return;
   }
   update(element("passive"), "");
-  const setup = !!ui.setup;
-  if (setup) ui.folded = false;
+  const managing = !!modelSetup.page;
+  if (managing) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
+  element("modelSettings").hidden = !managing;
+  for (const section of ["environment", "issue", "scope", "content", "foot", "debug"]) element(section).hidden = managing;
+  if (managing) {
+    renderMenu();
+    renderModelSettings();
+    fitWindow();
+    return;
+  }
   if (newSessionButton) {
     const restriction = settings.switching ? "正在开启会话" : sessionRestriction();
     newSessionButton.disabled = !!restriction;
     newSessionButton.title = `新会话（${restriction || (bridge.windows ? "Ctrl+N" : "⌘N")}）`;
   }
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), (dev || setup || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
-  element("credentials").hidden = !setup;
-  element("content").hidden = setup;
-  if (setup) {
-    update(provider, settings.models.map((m) => `<option value="${escapeText(m.id)}">${escapeText(modelName(m))}</option>`).join(""));
-    provider.value = ui.setup;
-    element("customFields").hidden = ui.setup !== "custom";
-    apiKey.placeholder = ui.setup === "custom" ? "服务无需认证时可留空" : "";
-    element("cancelKey").hidden = !settings.configured;
-    (element("applyKey") as HTMLButtonElement).disabled = !!settings.switching;
-  } else apiKey.value = "";
+  update(element("issue"), (dev || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
   const missingAX = visibleTask()?.missingAX;
-  const scope = settings.asyncAgent && !setup && (settings.diagnostics || (!ui.folded && (!running() || missingAX)));
+  const scope = settings.asyncAgent && (settings.diagnostics || (!ui.folded && (!running() || missingAX)));
   const logStatus = settings.incompleteLog ? "日志不完整" : "● 诊断记录中";
   update(
     element("scope"),
@@ -187,14 +181,10 @@ function checkPermissions(guide = false) {
   bridge.send({ action: guide ? "open_permission_guide" : "check_permissions", request: settings.checking });
 }
 function selectModel(model?: ModelChoice, diagnostics = false) {
-  if (settings.switching || ui.setup) return;
+  if (settings.switching || modelSetup.page) return;
   const restriction = sessionRestriction();
   if (restriction) {
     if (dev) tell(restriction);
-    return;
-  }
-  if (model && settings.asyncAgent && !model.ready) {
-    ui.setup = model.id;
     return;
   }
   if (model && model.id === settings.current.id) return;
@@ -212,28 +202,12 @@ function copyText(text: string) {
 function act(action: string) {
   const previous = ui.menu;
   ui.menu = "";
+  if (action === "close") return bridge.close();
+  if (modelSetup.page || action === "addModel" || action === "manageModels") {
+    modelAction(action);
+    return render();
+  }
   switch (action) {
-    case "setup":
-      if (!sessionRestriction() && !settings.switching) ui.setup = settings.current.id;
-      break;
-    case "cancelKey":
-      if (settings.configured && !settings.switching) ui.setup = "";
-      break;
-    case "applyKey": {
-      if (!ui.setup || settings.switching || sessionRestriction()) break;
-      const key = apiKey.value.trim();
-      const custom = ui.setup === "custom";
-      const base = baseUrl.value.trim(), model = customModel.value.trim();
-      if (custom && (!base || !model)) return tell("请填写服务地址和模型 ID");
-      if (!custom && !key) return tell("请输入 API Key");
-      settings.switching = crypto.randomUUID();
-      bridge.send({
-        action: "configure_model", request: settings.switching, modelId: ui.setup, apiKey: key,
-        ...(custom ? { baseUrl: base, model } : {}),
-      });
-      apiKey.value = "";
-      break;
-    }
     case "commands":
     case "diagnostics":
     case "model":
@@ -244,8 +218,6 @@ function act(action: string) {
       break;
     case "back":
       break;
-    case "close":
-      return bridge.close();
     case "fold":
       ui.folded = !ui.folded;
       break;
@@ -293,7 +265,7 @@ function act(action: string) {
       break;
     }
     case "submit":
-      if (ui.setup || !editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
+      if (!editor.value.trim() || submitted || settings.switching || !settings.configured || deferText()) break;
       submitted = editor.value;
       bridge.send({ action, text: submitted.trim() });
       break;
@@ -321,15 +293,20 @@ function acknowledge(message: PanelEvent) {
   if (!settings.switching || message.request !== settings.switching) return;
   settings.switching = "";
   if (!message.success) {
+    if (modelSetup.pending) {
+      modelSetup.pending = "";
+      modelFeedback(asText(message.text) || "未能保存模型", true);
+      return;
+    }
     settings.notice = asText(message.text) || "未能开启会话";
     return;
   }
   clearTask();
   submitted = "";
   if (message.type === "mode") {
+    if (modelSetup.page) closeModelSettings();
     drafts.set(settings.current.id, editor.value);
     configure(message);
-    if (message.saveWarning) settings.notice = asText(message.saveWarning);
     editor.value = drafts.get(settings.current.id) ?? "";
   } else {
     settings.diagnostics = settings.asyncAgent && message.diagnostics === true;
@@ -394,6 +371,9 @@ function receive(message: PanelEvent) {
     case "session":
       acknowledge(message);
       break;
+    case "model_result":
+      modelResult(message);
+      break;
     case "started":
       clearTask();
       ui.menu = "";
@@ -404,17 +384,27 @@ function receive(message: PanelEvent) {
       }
       break;
     case "config":
-      configure(message);
+      configurePanel(message);
       break;
     default:
-      if (message.type === "status" && !message.id) configure(message);
+      if (message.type === "status" && !message.id) configurePanel(message);
       else if (message.type === "error" && !message.id) {
         settings.notice = asText(message.text);
         submitted = "";
-      } else if (activeTask && message.id === activeTask.id) activeTask.receive(message);
-      else return;
+      } else if (activeTask && message.id === activeTask.id) {
+        if (message.type === "error" && message.restoreDraft && activeTask.question) {
+          editor.value = [activeTask.question, editor.value].filter(Boolean).join("\n");
+        }
+        activeTask.receive(message);
+      } else return;
   }
   render();
+}
+function configurePanel(message: PanelEvent) {
+  configure(message);
+  if (settings.manageModels && !settings.configured && !modelSetup.page) {
+    openModelForm(settings.current.editable ? settings.current : undefined);
+  }
 }
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
@@ -431,11 +421,18 @@ document.addEventListener("dblclick", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   const mod = event.metaKey || event.ctrlKey;
+  if (modelSetup.page) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (!event.repeat) act("cancelModel");
+    } else if (event.key === "Enter" && event.target === element("apiKey")) {
+      event.preventDefault();
+      if (!event.repeat) act("saveModel");
+    }
+    return;
+  }
   let action = "";
-  if (ui.setup && event.key === "Enter" && event.target === apiKey) action = "applyKey";
-  else if (event.key === "Escape" && ui.menu && bridge.dropdown) action = "back";
-  else if (ui.setup && event.key === "Escape") action = "cancelKey";
-  else if (event.key === "Escape") action = "interrupt";
+  if (event.key === "Escape") action = ui.menu && bridge.dropdown ? "back" : "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
   else if (!macOrWindows && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
@@ -444,11 +441,6 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     if (!event.repeat) act(action);
   }
-});
-provider.addEventListener("change", () => {
-  ui.setup = provider.value;
-  apiKey.value = "";
-  render();
 });
 editor.addEventListener("input", () => {
   update(element("controls"), inputControls());
@@ -464,6 +456,7 @@ if (bridge.dropdown) {
     if (ui.menu) act(action);
   });
 }
+bindModelForm();
 bridge.onEvent(receive);
 window.setInterval(tick, dev ? 100 : 500);
 checkPermissions();

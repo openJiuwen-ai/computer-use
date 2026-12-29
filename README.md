@@ -141,30 +141,33 @@ On macOS, only one global input connection can display the arrow at a time. Movi
 
 ### openJiuwen CUA floating panel
 
-The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose a preset (DeepSeek Flash or Bailian Qwen4 35B A3B) or enter the base URL, model ID and optional API key of a vision model that supports streaming Chat Completions. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
+The [desktop installers](PACKAGING.md#桌面助手安装包) for macOS and Windows open the [Async Agent](computer_use_agent/async_agent/README.md) panel. Choose a preset (DeepSeek Flash or Bailian Qwen4 35B A3B) or add a custom vision model that supports streaming Chat Completions. Send follow-ups during execution or press Esc to stop and mute. The first use of local dictation downloads a model. **This mode uses global input and sends desktop screenshots, accessibility data and conversation history to the selected provider.** Supervise it on a suitable desktop.
 
-For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. The full `live` installation preserves existing legacy configurations and accepts `--legacy`. Without a legacy configuration it defaults to Async Agent.
+For the lightweight source installation, use `--extra desktop`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. With the full `live` installation, `openjiuwen-cua` uses the traditional Agent if you already have a legacy configuration. Otherwise it opens Async Agent. For Responses or Realtime, follow the `--legacy` instructions below.
+
+**Set up your first model.** If you launch the panel without a configured model, it opens **配置首个模型**. Select the provider, confirm the Base URL and model name, and enter an API key if required. An optional alias appears in menus. Requests use the model name. Async Agent uses Chat Completions. The traditional panel also supports Responses and Realtime.
+
+Optionally click **测试连接**. Standard mode sends a generated solid-color image and a text prompt to check for a streaming reply. Realtime opens a WebSocket and waits for session confirmation. Neither test captures your desktop or microphone. Service charges may apply. Click **保存并使用** to start a session. The first model added to an empty catalog becomes the default.
+
+**Switch and manage models.** While idle with the microphone off, open **更多操作 → 模型** in the default view or click the model name in the developer view. Select a model or choose **添加模型** to add one. A successful switch starts a fresh session and restores that model’s draft. Failure preserves the previous session. Under **管理模型**, edit models, delete inactive ones or choose **设为默认** for the next launch.
+
+**Shared models.** Both panels use the top-level `models` catalog in `~/.computer-use/agent/config.yaml` and fall back to an existing `config.json`. New API keys go into your system credential store. Both panels use the same Chat Completions entries and key references, so edits and deletions affect both. Each mode retains its own desktop permissions.
+
+Only the full panel shows Responses and Realtime. If either is the default, Async Agent selects an available Chat Completions model and preserves the full panel’s default. If none is available, Async Agent prompts you to add one and keeps your other models.
 
 #### Traditional Agent and native realtime mode
 
-macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device dictation for Mandarin and mixed Chinese-English speech in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too. Skip initialization if you already have an Agent configuration.
+macOS 13+, Windows and Linux share an Electron and TypeScript interface and a Python Agent. All three support text tasks. Windows and macOS support on-device dictation for Mandarin and mixed Chinese-English speech in standard mode. Install Python 3.11–3.13, Node.js 22.12+ and npm. On macOS install the Xcode command line tools too.
 
 ```zsh
 uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
-uv run --no-sync computer-use-agent --init-config
+uv run --no-sync openjiuwen-cua --legacy
 ```
 
-The panel and CLI share `~/.computer-use/agent/config.yaml`. Set the model name and service URL in this file. Prefer the `API_KEY` environment variable for the key.
+Realtime supports OpenAI and Model Studio (百炼) WebSocket endpoints. For Model Studio, entering the region and workspace ID fills in the URL. See [Realtime model setup](docs/realtime.md#在悬浮窗中配置模型). To initialize a file from the command line, run `uv run --no-sync computer-use-agent --init-config`.
 
-Initialization preserves an existing `config.json`. Both entry points prefer `config.yaml` and read JSON only when the YAML file is absent.
-
-```zsh
-uv run --no-sync openjiuwen-cua
-uv run --no-sync openjiuwen-cua --dev
-```
-
-Choose one launch command. The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. While listening or running a task, the input stays clear of hints and status messages. Clarification questions appear below it. Open **更多操作** to check errors and permissions. Submitted instructions, speech transcripts, other replies, window sources and upload details stay hidden. Use `--dev` to inspect transcripts, existing public output, tool arguments, receipts, events and reported usage by round without extra model calls.
+The default compact view keeps the input visible and replaces Send with Stop during execution. You can draft the next task and send it after the current task ends. While listening or running a task, the input stays clear of hints and status messages. The panel shows the submitted task and current step. Clarification questions and blocked or unverified results appear near the input. Open **更多操作** to check permissions. Use `uv run --no-sync openjiuwen-cua --legacy --dev` to inspect transcripts, existing public output, tool arguments, receipts, events and reported usage by round without extra model calls.
 
 On Windows and macOS, the title bar offers **新会话** and **更多操作** in the default view, and **新会话** and **收为状态条** in the developer view. Menus open in separate windows next to their buttons. Press Esc to dismiss the menu and keep the task running.
 
@@ -177,8 +180,6 @@ On macOS and Windows, both panels, their collapsed status bars and their dropdow
 In **调试 → 耗时**, blue bars show model requests and green bars show tool calls. The legend updates each category’s cumulative duration and share of the combined call time as the task runs. Overlapping calls count separately. Click **最长** or a completed step to inspect the round in **轨迹**. Hover or copy to see time ranges and tool call IDs. Standard mode measures between Agent hooks. Realtime mode measures model requests through the full response and desktop dispatch through the local result. The chart starts when host tracing begins. The footer clock starts when the panel starts the task. Gaps are uninstrumented. Unfinished steps are excluded from the longest duration.
 
 To check driver status, open **更多操作 → 本机权限** in the default view or click the permission indicator in the developer view. Standard dictation on macOS only needs Microphone access. On Windows, allow desktop apps to access the microphone. Text input requires neither.
-
-**Switch models** through **更多操作 → 模型** in the default view or click the model name in the developer view. The menu displays `label`, falling back to `model`. In the [shared configuration](docs/examples/models.yaml), `default_model` selects the startup entry. The protocol is `chat_completions` or `responses` for standard mode and `realtime` for realtime mode. Use `--model-id voice` to choose a startup model. Switch while idle with the microphone off. Success starts a fresh session and restores the model’s draft. Failure preserves the previous session.
 
 **Dictation model on macOS and Windows.** The first standard-mode launch downloads and verifies SenseVoice Small (about 240 MB) for Mandarin and mixed Chinese-English speech in the background. Text input stays available. For [offline setup](docs/realtime.md#本机听写模型), run `openjiuwen-cua --import-voice DIR`. Recognition runs locally on the CPU without an API key. Agent warmup and task requests may incur charges.
 
@@ -193,8 +194,7 @@ To check driver status, open **更多操作 → 本机权限** in the default vi
 - Both the panel and `--text` can run scripts and work across applications within your Agent configuration and system permissions. Use a trusted model service. Set `allow_global_input: false` to disable global input. SDK calls such as `app.read(window=ref)` can still target a specific window.
 - Linux follows the existing SDK capabilities. X11 can use `xprop` to identify the active window. Wayland support is limited to accessibility.
 - Use `--config` with either entry point to select a `.yaml`, `.yml`, or `.json` file. For Model Studio, set `model` to `qwen4-35b-a3b`, configure your regional OpenAI-compatible `api_base` and supply `API_KEY` via the environment. Keep credentials out of the repository. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
-
-- Legacy flat configurations still support `API_KEY`, a separate `realtime.json` and the model menu. For multiple models, put each connection under `models` and use `api_key_env` to name the standard model’s credential variable. The legacy `QWEN_BASE_URL` and `QWEN_API_KEY` pair accepts loopback endpoints only.
+- For manual setup, put each connection under `models` and choose a startup entry with `default_model`. Each entry can specify a credential variable in `api_key_env`, a display name in `label` and a `protocol` of `chat_completions`, `responses` or `realtime`. Use `--model-id voice` to select a model from the [sample configuration](docs/examples/models.yaml) for a single launch. A separate `realtime.json` still works.
 
 In standard mode, raw audio stays local. Instructions, conversation history and tool observations, potentially including screenshots, go to the model provider. The panel and one-shot entry default to `continuous_observation`. You can set it explicitly in the Agent configuration. Local preview changes are hints. SDK reads still verify effects and work without a preview. Streaming shows progress while tool dispatch waits for a complete call.
 
@@ -203,7 +203,7 @@ In standard mode, raw audio stays local. Instructions, conversation history and 
 The example lets you switch between Qwen4, Qwen Omni and OpenAI Realtime. Model Studio uses `DASHSCOPE_API_KEY` and also needs `DASHSCOPE_WORKSPACE_ID` for realtime. OpenAI Realtime uses `OPENAI_REALTIME_API_KEY`. Only the selected account needs credentials.
 
 ```sh
-uv sync --python 3.12 --no-dev --extra live --extra realtime
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
 ```
 
