@@ -158,9 +158,10 @@ def _profile(provider):
     vendor, protocol = _vendor(url), provider.protocol
     vision, mode = _model(vendor, provider.model.lower().removeprefix("models/"))
     images = vendor if vision == "supported" and _file_endpoint(vendor, url) else "inline"
-    if protocol == "anthropic" and vendor not in ("anthropic", "deepseek"):
-        mode = None
-    if (protocol == "gemini" and vendor != "gemini") or (vendor == "anthropic" and protocol != "anthropic"):
+    foreign_messages = protocol == "anthropic" and vendor not in ("anthropic", "deepseek")
+    foreign_gemini = protocol == "gemini" and vendor != "gemini"
+    claude_compat = vendor == "anthropic" and protocol != "anthropic"
+    if foreign_messages or foreign_gemini or claude_compat:
         mode = None
     if mode == "switch" and (protocol == "responses" or vendor == "openrouter"):
         mode = "minimal" if vendor == "ark" else "none"

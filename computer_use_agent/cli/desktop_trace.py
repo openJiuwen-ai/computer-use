@@ -167,7 +167,7 @@ class DesktopTrace(Archive):
         elif isinstance(node, dict):
             for name, value in node.items():
                 if isinstance(value, str) and value.startswith(_IMAGE):
-                    node[name] = _IMAGE + self._image(value[len(_IMAGE) :])
+                    node[name] = _IMAGE + self._image(value.removeprefix(_IMAGE))
                 elif (
                     name == "data"
                     and node.get("media_type", node.get("mimeType", node.get("mime_type"))) == "image/jpeg"

@@ -13,7 +13,13 @@ class SelectionError(ValueError):
 
 
 MODE_MIGRATION = "请删除配置中的 interaction_mode。新版实时模型按服务能力处理语音，开启桌面操作后可提前执行明确的指令。"
-_MODES = {"chat_completions": "normal", "responses": "normal", "anthropic": "normal", "gemini": "normal", "realtime": "realtime"}
+_MODES = {
+    "chat_completions": "normal",
+    "responses": "normal",
+    "anthropic": "normal",
+    "gemini": "normal",
+    "realtime": "realtime",
+}
 _CONNECTION_KEYS = {
     "protocol",
     "max_calls",

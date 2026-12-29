@@ -61,7 +61,9 @@ def test_probe_checks_each_effort_and_cleans_up_its_own_receipt(monkeypatch, rej
             if reject == "upload":
                 return httpx.Response(403)
             data = req.content
-            raw = data[data.index(b"\xff\xd8") : data.index(b"\xff\xd9") + 2]
+            start = data.index(b"\xff\xd8")
+            end = data.index(b"\xff\xd9") + 2
+            raw = data[start:end]
             files.append(picture(raw))
             now = int(time())
             receipt = {

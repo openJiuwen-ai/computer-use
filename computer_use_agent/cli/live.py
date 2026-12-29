@@ -606,12 +606,9 @@ async def serve(
                 continue
             if desktop and action == "frontend_event":
                 data = event.get("data")
-                if (
-                    active
-                    and isinstance(event.get("kind"), str)
-                    and isinstance(data, dict)
-                    and not {"kind", "self"} & data.keys()
-                ):
+                if not active or not isinstance(event.get("kind"), str):
+                    continue
+                if isinstance(data, dict) and not {"kind", "self"} & data.keys():
                     active.frontend_event(event)
                 continue
             if desktop and action == "switch_execution":

@@ -159,7 +159,10 @@ class AsyncModels(ModelStore):
         base = value.get("api_base", client.get("api_base"))
         try:
             spec = resolve_provider(
-                "custom", base_url=base, model=value.get("model"), protocol=value.get("protocol", client.get("api_mode"))
+                "custom",
+                base_url=base,
+                model=value.get("model"),
+                protocol=value.get("protocol", client.get("api_mode")),
             )
         except ValueError as error:
             raise SelectionError(str(error)) from None

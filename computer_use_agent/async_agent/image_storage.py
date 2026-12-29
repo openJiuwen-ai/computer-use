@@ -51,12 +51,10 @@ async def _dashscope(http, provider, raw, attempt):
     )
     policy = _checked(response, attempt, "policy_status").json()["data"]
     folder = policy["upload_dir"].rstrip("/")
-    if (
-        policy["upload_host"].rstrip("/") != destination
-        or not re.fullmatch(r"dashscope-instant(?:/[a-zA-Z0-9_-]+)+", folder)
-        or policy["x_oss_object_acl"] != "private"
-        or policy["x_oss_forbid_overwrite"] != "true"
-    ):
+    trusted_path = policy["upload_host"].rstrip("/") == destination and re.fullmatch(
+        r"dashscope-instant(?:/[a-zA-Z0-9_-]+)+", folder
+    )
+    if not trusted_path or policy["x_oss_object_acl"] != "private" or policy["x_oss_forbid_overwrite"] != "true":
         raise ValueError("Untrusted temporary storage policy")
     name = uuid4().hex + ".jpeg"
     key = folder + "/" + name

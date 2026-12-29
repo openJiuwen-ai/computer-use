@@ -184,7 +184,7 @@ class AsyncAgent:
                 self._session = None
                 await asyncio.gather(opening, return_exceptions=True)
                 await asyncio.to_thread(port.close)
-                if trace.archive and self._archive_factory and not self.log_path and hasattr(port, "events_since"):
+                if hasattr(trace.archive, "runtime") and hasattr(port, "events_since"):
                     try:
                         trace.archive.runtime(port.events_since(), trace.zero)
                     except Exception as exc:  # noqa: BLE001 - preserve the original result on a logging failure

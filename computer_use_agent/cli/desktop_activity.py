@@ -124,6 +124,11 @@ class Activity:
     """Join host timing, public calls and receipts by conversation, turn, call and observation."""
 
     mode = "foreground"
+    trace: dict | None
+    writer: DesktopTrace | None
+    stage: str
+    current: dict
+    failure: dict | None
 
     def __init__(self, conversation, provider, *, secret="", model=None, protocol=None):
         self.folder = activity_root() / conversation

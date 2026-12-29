@@ -224,7 +224,8 @@ class Trace:
                 try:
                     images = meta["image_usage"]
                     referenced = images.get("current_files") or images.get("history_files")
-                    if files and referenced and (code := await file_rejection(response)):
+                    code = await file_rejection(response) if files and referenced else None
+                    if code:
                         await response.aclose()
                         meta["file_rejected"] = {
                             "status": response.status_code,

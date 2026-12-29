@@ -14,10 +14,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from computer_use.realtime_interface import Event
-from fixtures_async import Screen, stream
 
 from computer_use_agent.async_agent import AsyncAgent
 from computer_use_agent.async_agent.common import digest, pack
+from computer_use_agent.async_agent.tests.fixtures_async import Screen, stream
 from computer_use_agent.cli import desktop_activity as desktop
 
 
@@ -287,13 +287,13 @@ def test_wire_metadata_and_errors_are_redacted():
 
 
 def test_slow_archive_does_not_take_the_last_device_worker(monkeypatch):
+    import threading
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
 
     from computer_use_agent.cli.desktop_trace import DesktopTrace
 
-    writing = Event()
-    release = Event()
+    writing = threading.Event()
+    release = threading.Event()
     original = DesktopTrace._write
 
     def slow_write(writer):

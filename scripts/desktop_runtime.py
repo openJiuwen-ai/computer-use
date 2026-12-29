@@ -53,14 +53,19 @@ def install_packages(binary, site, wheel, *, arch=None):
         subprocess.run([binary, "-I", "-B", Path(__file__).resolve(), site], cwd=work, check=True)
 
 
-async def check_runtime(site):
-    """Check lazy startup and launch the bundled MCP server without a provider or desktop input."""
+def check_imports(site):
+    """Verify the launcher's isolated interpreter and lazy desktop imports."""
     import importlib
 
-    assert sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_user_site
+    if not (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_user_site):
+        raise RuntimeError("The desktop interpreter must run with -I -B and user site packages disabled.")
     for name in ("computer_use_agent.cli.live", "computer_use_agent.cli.async_session", "computer_use"):
-        assert Path(importlib.import_module(name).__file__).is_relative_to(site)
-    assert "openjiuwen" not in sys.modules and "mcp" not in sys.modules
+        source = Path(importlib.import_module(name).__file__)
+        if not source.is_relative_to(site):
+            raise RuntimeError(f"{name} loaded from {source} outside the bundled packages at {site}.")
+    eager = {"openjiuwen", "mcp"}.intersection(sys.modules)
+    if eager:
+        raise RuntimeError(f"Desktop startup imported background dependencies too early: {sorted(eager)}")
     for name in ("numpy", "sherpa_onnx", "onnxruntime", "httpx"):
         importlib.import_module(name)
     if sys.platform == "win32":
@@ -68,8 +73,16 @@ async def check_runtime(site):
 
         for name in ("sounddevice", "webrtcvad", "win32job"):
             importlib.import_module(name)
-        assert "pywin32_bootstrap" in sys.modules
-        assert installed_backend_unavailable_reason() is None, installed_backend_unavailable_reason()
+        if "pywin32_bootstrap" not in sys.modules:
+            raise RuntimeError("The embedded Windows interpreter did not load pywin32.pth.")
+        reason = installed_backend_unavailable_reason()
+        if reason is not None:
+            raise RuntimeError(f"The bundled Windows driver is unavailable: {reason}")
+
+
+async def check_runtime(site):
+    """Launch the bundled MCP server without a provider or desktop input."""
+    check_imports(site)
 
     from computer_use_agent import ComputerUseAgent
     from computer_use_agent.cli.config import build
@@ -80,14 +93,18 @@ async def check_runtime(site):
     )
     async with ComputerUseAgent(model, config=config) as agent:
         connection = agent.toolkit.connection
-        assert connection.config.args[:2] == ("-I", "-B")
+        if connection.config.args[:2] != ("-I", "-B"):
+            raise RuntimeError("The bundled MCP server must start with -I -B.")
         connection.config.env["COMPUTER_USE_LOG_DIR"] = str(Path.cwd() / "sdk")
         await connection.start()
         tools = await connection.session.list_tools()
-        assert {"computer_use", "computer_use_reset"} <= {tool.name for tool in tools.tools}
+        missing = {"computer_use", "computer_use_reset"}.difference(tool.name for tool in tools.tools)
+        if missing:
+            raise RuntimeError(f"The bundled MCP server is missing tools: {sorted(missing)}")
         code = "import sys\nprint(sys.flags.isolated, sys.flags.dont_write_bytecode)"
         result = await connection.call("computer_use", {"code": code})
-        assert not result.isError and result.content[0].text.strip() == "1 1", result.content
+        if result.isError or not result.content or getattr(result.content[0], "text", "").strip() != "1 1":
+            raise RuntimeError(f"MCP worker isolation check expected '1 1', received {result.content!r}")
 
 
 if __name__ == "__main__":
