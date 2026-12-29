@@ -209,6 +209,7 @@ class PanelTask {
   partial = "";
   progress = "";
   outcome = "";
+  lastVoice = "";
   private readonly instructions = new Map<string, string>();
   source = "";
   vision = "";
@@ -233,6 +234,7 @@ class PanelTask {
   private addInstruction(message: PanelEvent) {
     const text = asText(message.text);
     if (!text) return;
+    if (message.kind === "voice" || message.utterance) this.lastVoice = text;
     // Windows numbers phrases from one every time the microphone opens.
     const key = message.utterance ? JSON.stringify([message.capture, message.utterance]) : String(this.instructions.size);
     this.instructions.set(key, text);

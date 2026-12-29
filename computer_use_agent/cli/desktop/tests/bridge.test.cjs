@@ -1041,6 +1041,35 @@ test("the desktop agent keeps the API key out of commands, UI events and native 
   assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
 });
 
+test("live dictation previews drafts but sends only final phrases to the agent", async () => {
+  for (const windows of [false, true]) {
+    const host = [], view = [], native = [];
+    const bridge = new Bridge({
+      host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+    }, false, false, windows);
+    bridge.host({ type: "status", asyncAgent: true, configured: true });
+    bridge.command({ action: "mic" });
+    const capture = native.at(-1).capture;
+    await bridge.native({ type: "ready", capture });
+    const speech = (utterance, text, final = false) =>
+      bridge.native({ type: "transcript", capture, utterance, text, final });
+    await speech("1", "查日记");
+    assert.equal(view.at(-1).text, "查日记");
+    assert.equal(host.filter(m => m.type === "speech").length, 0);
+    await speech("1", "查日历", true);
+    assert.equal(view.at(-1).text, "");
+    await speech("2", "下周");
+    assert.equal(view.at(-1).text, "下周");
+    bridge.command({ action: "mic" });
+    await speech("2", "下周二", true);
+    await speech("2", "下周二", true);
+    assert.deepEqual(view.filter(m => m.type === "started" || m.type === "resumed").map(m => [m.type, m.text]),
+      [["started", "查日历"], ["resumed", "下周二"]]);
+    assert.deepEqual(host.filter(m => m.type === "speech").map(m => [m.event, m.text]),
+      [["final", "查日历"], ["final", "下周二"]]);
+  }
+});
+
 test("desktop HUD becomes passive before submission and restores input after the final response", () => {
   const events = [];
   const bridge = new Bridge({

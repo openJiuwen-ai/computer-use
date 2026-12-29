@@ -17,6 +17,17 @@ let frame = 0;
 function scheduleRender() {
   if (!frame) frame = requestAnimationFrame(() => { frame = 0; render(); });
 }
+function showVoiceCaption() {
+  const caption = element("voiceCaption");
+  const spoken = voiceCaption();
+  const draft = !!voiceState.transcript;
+  if (caption.textContent !== spoken || caption.classList.contains("listening") !== draft) {
+    caption.hidden = !spoken;
+    caption.textContent = spoken;
+    caption.classList.toggle("listening", draft);
+    caption.scrollTop = draft ? caption.scrollHeight : 0;
+  }
+}
 function showAnswer() {
   const task = visibleTask();
   const visible = task && !ui.folded && !ui.menu && !task.collapsed;
@@ -200,6 +211,7 @@ function render() {
     row.querySelector<HTMLButtonElement>('[data-act="resume_desktop"]')!.hidden = !ui.editing || task.stopping;
     row.querySelector<HTMLButtonElement>('[data-act="interrupt"]')!.disabled = task.stopping;
   }
+  showVoiceCaption();
   const hideInput = mini && task?.outcome === "needs_input";
   element("editor").hidden = dev ? ui.folded : glass ? mini : hideInput;
   element("editor").className = dev ? "compose" : "field";
@@ -386,11 +398,9 @@ function voiceUpdate(event: PanelEvent) {
       render();
     }, 1000);
   }
-  if (dev) {
-    const text = asText(event.text);
-    voiceState.transcript = voiceState.active ? text : "";
-    if (!voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
-  }
+  const text = asText(event.text);
+  voiceState.transcript = voiceState.active ? text : "";
+  if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
   settings.notice = asText(event.error);
 }
 function receive(message: PanelEvent) {

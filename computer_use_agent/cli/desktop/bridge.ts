@@ -364,7 +364,7 @@ export class Bridge {
       if (!this.busy && !this.recordings.size) this.linked = false;
     }
     if (active) {
-      this.text = this.dev ? recording.draft : "";
+      this.text = this.dev || this.asyncAgent ? recording.draft : "";
       this.speaking = recording.speaking;
       this.clearDeadline();
     }

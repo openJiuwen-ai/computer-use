@@ -23,7 +23,8 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
       "inputControls: () => Object.values(inputControls()).join(''), " +
-      "deferText, editor, voiceState, heading, environment, formattedReply, footer, developerStrip, developerTask, timingShares, permissionItems, " +
+      "deferText, editor, voiceState, voiceCaption, heading, environment, formattedReply, footer, developerStrip, " +
+      "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
       "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
     context,
@@ -984,6 +985,33 @@ test("the live panel displays only phases and provisional final answers", () => 
   t.receive({type:"answer_delta",text:"late"});
   assert.equal(t.partial,"");
   assert.equal(t.reply,"final");
+});
+
+test("the live caption follows just the latest voice instruction, independently of typing and answers", () => {
+  const p = panel(false, true);
+  p.configure({ type: "status", asyncAgent: true, configured: true });
+  p.editor.value = "保留草稿";
+  p.voiceState.transcript = "打开日";
+  assert.equal(p.voiceCaption(), "打开日");
+  const task = new p.PanelTask("1", { kind: "voice", text: "打开日历" });
+  p.setTask(task);
+  p.voiceState.transcript = "";
+  assert.equal(p.voiceCaption(), "打开日历");
+  p.voiceState.transcript = "改为";
+  assert.equal(p.voiceCaption(), "改为");
+  p.voiceState.transcript = "";
+  task.receive({ type: "resumed", capture: "mic", utterance: "2", text: "改为明天" });
+  task.receive({ type: "speech", accepted: true, text: "已收到" });
+  task.receive({ type: "answer_delta", text: "正在查询" });
+  assert.equal(p.voiceCaption(), "改为明天");
+  assert.equal(task.partial, "正在查询");
+  assert.equal(p.editor.value, "保留草稿");
+  p.ui.folded = true;
+  assert.equal(p.voiceCaption(), "");
+  p.ui.folded = false;
+  assert.equal(p.voiceCaption(), "改为明天");
+  p.setTask(new p.PanelTask("2", { kind: "text", text: "新的文字任务" }));
+  assert.equal(p.voiceCaption(), "");
 });
 
 test("phase changes and waiting for input reuse the same live activity markup", () => {

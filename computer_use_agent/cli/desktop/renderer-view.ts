@@ -333,6 +333,11 @@ function clockLabel(t: number) {
   return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(Math.floor(t % 60)).padStart(2, "0");
 }
 
+function voiceCaption() {
+  if (!livePanel() || ui.folded) return "";
+  return voiceState.transcript || visibleTask()?.lastVoice || "";
+}
+
 function activityLabel(task: PanelTask) {
   return task.stopping ? "正在停止" : ui.editing ? "等待输入结束" : task.progress || "观察中";
 }

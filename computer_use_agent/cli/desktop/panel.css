@@ -1399,6 +1399,11 @@ html[data-material=solid] .glass.panel.release { --surface: light-dark(#f7faff,#
 .glass .mini {display:block;padding:8px 0;}
 .glass .mini .activity {min-height:26px;padding:0 9px 0 16px;}
 .glass.folded {border-radius:24px;}
+.glass #voiceCaption {
+  margin:13px 18px 0; padding:0 0 0 9px; border-left:2px solid var(--accent-ink);
+  max-height:60px; font-size:14px; line-height:20px; color:var(--ink); scrollbar-width:thin;
+}
+.glass #voiceCaption.listening {color:var(--accent-ink);}
 .glass #answer {max-height:247px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;scrollbar-width:thin;user-select:text;padding:1px 18px 14px;line-height:1.6;font-size:14px;}
 .glass #answer code {font:12.5px var(--mono);background:var(--hover);padding:1px 3px;border-radius:4px;}
 .glass #menu .pop {
