@@ -351,6 +351,41 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(stability["frames"], 1)
         self.assertTrue(stability["local"])
 
+    async def test_legacy_and_incomplete_impacts_preserve_failure_and_do_not_replay(self):
+        from computer_use.realtime_interface import Receipt
+
+        actual = {
+            "effects": [{"stage": "input", "state": "invoked", "transport": "clipboard"}],
+            "clipboard_restoration": "restored",
+        }
+        invalid = dict(actual, clipboard_restoration=object())
+        for i, impact in enumerate((
+            {"attempts": [{"actual": actual}]}, {"attempts": [None]}, "invalid", {"attempts": [{"actual": invalid}]}
+        )):
+            with self.subTest(impact=impact):
+                now = time.perf_counter_ns()
+                frame = self.device.current
+                reply = Receipt(
+                    'type "X"', frame.view.id, now, now, now, "error", "original error",
+                    code="execution_failed", effect="partial", impact=impact,
+                )
+                with patch.object(self.port, "execute", return_value=reply) as send:
+                    await self.device.execute("fast", 5, frame, [reply.request, "key enter"])
+                send.assert_called_once()
+                error, tail = self.receipts()[-2:]
+                self.assertEqual((error["code"], error["effect"], error["reason"]),
+                                 ("execution_failed", "partial", "original error"))
+                self.assertEqual(tail["status"], "not sent")
+                self.assertEqual(self.device.issued, i + 1)
+                self.assertIsNot(frame, self.device.current)
+                if i == 0:
+                    self.assertEqual(error["clipboard_restoration"], ["restored"])
+                    self.assertEqual(error["input_transports"], ["clipboard"])
+                else:
+                    self.assertNotIn("input_transports", error)
+                    self.assertEqual(self.trace.log["events"][-1]["kind"], "capture")
+                    self.assertTrue(any(e["kind"] == "receipt_error" for e in self.trace.log["events"]))
+
     async def test_uncertain_effect_stays_in_the_receipt_without_replay(self):
         from computer_use.realtime_interface import Receipt
 

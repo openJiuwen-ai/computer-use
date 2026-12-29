@@ -126,6 +126,7 @@ class Connection:
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a bool")
         self.allow_global_input = allow_global_input
+        self.pointer_mode = None
         self.invalidate, self.driver = invalidate, driver
         self._child = self._pending = self._hello = self._handshake = self._retiring = None
         self._buffer: bytearray = bytearray()
@@ -249,6 +250,9 @@ class Connection:
         lifetime = 4 if os.environ.get("COMPUTER_USE_LIFETIME_FD") == "4" else -1
         bundle = sys.platform == "darwin" and default_path is not None and default_path.match("*.app/Contents/MacOS/*")
         picker_windows = self._picker_windows
+        pointer = "0" if os.environ.get("COMPUTER_USE_POINTER") == "0" else (
+            self.pointer_mode if self.allow_global_input else None
+        )
         if picker_windows is not None and not bundle:
             raise local_failure(
                 "Window picker setup requires the macOS app bundle.", "unsupported_operation", "connection"
@@ -264,6 +268,7 @@ class Connection:
                 async with asyncio.timeout_at(deadline / 1000 if deadline is not None else None):
                     self._child = await start_app(
                         default_path.parents[2], lifetime_fd=lifetime, picker_windows=picker_windows,
+                        pointer=pointer,
                     )
             except TimeoutError as error:
                 raise local_failure("Jiuwen CUA launch timed out", "execution_failed", "connection") from error
@@ -282,6 +287,8 @@ class Connection:
         release_guard = None
         try:
             env = dict(os.environ)
+            if pointer:
+                env["COMPUTER_USE_POINTER"] = pointer
             if windows:
                 if default_path is not None:
                     from computer_use.windows_guard import _prepare_driver

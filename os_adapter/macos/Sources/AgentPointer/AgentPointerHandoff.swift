@@ -43,12 +43,15 @@ final class AgentPointerLease {
     }
 }
 
-/// Only a fresh global input can hide the pointer. Repainting an idle marker
-/// or finishing a previous request must never take it back from the user.
+/// Only a desktop task owns the interval between operations. An ordinary
+/// SDK action must wait for fresh input after yielding to the user.
 struct AgentPointerVisibility {
     enum Mode { case idle, user, agent }
+    private let task: Bool
     private var lastInput: TimeInterval?
     private var userUntil: TimeInterval = 0
+
+    init(task: Bool = false) { self.task = task }
 
     mutating func input(at now: TimeInterval) {
         lastInput = now
@@ -62,6 +65,7 @@ struct AgentPointerVisibility {
 
     func mode(at now: TimeInterval, holding: Bool) -> Mode {
         guard let lastInput else { return .idle }
+        if task { return now < userUntil ? .user : .agent }
         // Compare the input time to the user's grace period, not the repaint time.
         // Keep listening briefly after a handoff to cover continuous user movement.
         if lastInput < userUntil { return now < max(userUntil, lastInput + 1) ? .user : .idle }
@@ -74,7 +78,7 @@ struct AgentPointerVisibility {
 @MainActor final class AgentPointerHandoff {
     static let shared = AgentPointerHandoff()
     private let driver = Int64(getppid())
-    private var visibility = AgentPointerVisibility()
+    private var visibility = AgentPointerVisibility(task: AgentPointer.taskScoped)
     private var tap: CFMachPort?
     private var ownsHide = false
     private let lease = AgentPointerLease(path: AgentPointerRoles.folder?.appendingPathComponent("roles.json").path)
@@ -100,7 +104,7 @@ struct AgentPointerVisibility {
         guard let tap, CGEvent.tapIsEnabled(tap: tap) else { stop(); return }
         let now = ProcessInfo.processInfo.systemUptime
         visibility.input(at: now)
-        if visibility.mode(at: now, holding: false) == .agent { lease.request() }
+        if AgentPointer.taskScoped || visibility.mode(at: now, holding: false) == .agent { lease.request() }
     }
 
     // Listen only for motion, including movement with a button held. No

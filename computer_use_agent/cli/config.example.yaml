@@ -18,6 +18,11 @@ max_iterations: 40
 context_window: 1000000
 model_timeout: 600
 
+# Serial desktop assistant only. Background compaction starts at 262144 tokens.
+# For wait thresholds at or below 262144, it starts at 90% of the configured threshold.
+# async_agent:
+#   compact_wait_tokens: 524288
+
 # Tool routing
 routing:
   enabled: true

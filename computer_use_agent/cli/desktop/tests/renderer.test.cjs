@@ -18,27 +18,21 @@ function panel(dev = true, voice = false, windows = false) {
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
       "inputControls: () => Object.values(inputControls()).join(''), " +
-      "deferText, editor, voiceState, heading, environment, passiveStatus, developerStrip, developerTask, timingShares, permissionItems, " +
-      "audioStatus, issueView, popup, setTask: t=>activeTask=t})",
+      "deferText, editor, voiceState, heading, environment, formattedReply, footer, developerStrip, developerTask, timingShares, permissionItems, " +
+      "audioStatus, issueView, popup, activityLabel, setTask: t=>activeTask=t})",
     context,
   );
 }
 
-test("diagnostics show recording scope and privacy before opt-in and export only in the active session", () => {
-  const { configure, ui, popup } = panel(false);
-  ui.menu = "commands";
-  assert.doesNotMatch(popup(), /诊断日志/);
+test("activity export does not require switching sessions or enabling full recording", () => {
+  const {configure,ui,popup}=panel(false);
   configure({type:"status", asyncAgent:true, configured:true});
-  assert.match(popup(), /诊断日志/);
-  ui.menu = "diagnostics";
-  assert.match(popup(), /截图、无障碍树/);
-  assert.match(popup(), /开启并新建会话/);
-  assert.doesNotMatch(popup(), /导出本会话/);
-  configure({type:"session", asyncAgent:true, configured:true, diagnostics:true});
-  assert.match(popup(), /关闭并新建会话/);
-  assert.match(popup(), /导出本会话 ZIP/);
-  configure({type:"mode", asyncAgent:true, configured:true});
-  assert.doesNotMatch(popup(), /导出本会话/);
+  ui.menu="commands";
+  assert.match(popup(),/运行日志/);
+  ui.menu="diagnostics";
+  assert.doesNotMatch(popup(),/toggleDiagnostics/);
+  assert.match(popup(),/导出本会话 ZIP/);
+  assert.match(popup(),/模型原始输出/);
 });
 
 test("live timing shares follow the active call and freeze when it ends", () => {
@@ -633,27 +627,65 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   ui.setTask(task);
   ui.editor.value = "继续";
   assert.equal(ui.deferText(), false);
-  assert.match(ui.inputControls(), /data-act="stop"/);
+  assert.match(ui.releaseTask(), /data-act="interrupt"/);
   assert.match(ui.inputControls(), /data-act="submit"/);
-  task.receive({ type: "status", busy: true, step: true, text: "正在执行 click" });
-  assert.match(ui.releaseTask(), /正在执行 click/);
+  task.receive({ type: "status", busy: true, step: true, phase: "acting", text: "正在执行 click" });
+  assert.equal(ui.activityLabel(task), "操作中");
   task.receive({ type: "status", busy: false, outcome: "answered", text: "<a>回答" });
-  assert.match(ui.releaseTask(), /&lt;a&gt;回答/);
+  assert.match(ui.formattedReply(task.reply), /&lt;a&gt;回答/);
   assert.doesNotMatch(ui.releaseTask(), /<a>/);
   assert.match(ui.releaseTask(), /data-act="copy"/);
 });
 
-test("a click-through task advertises real stop routes without fake controls", () => {
-  for (const windows of [false, true]) {
-    const { passiveStatus, configure, PanelTask, setTask } = panel(false, false, windows);
-    configure({ type: "status", asyncAgent: true, configured: true, diagnostics: true });
-    const task = new PanelTask("1", { kind: "text", text: "ask" });
-    setTask(task);
-    task.receive({ type: "status", busy: true, step: true, text: "等待模型响应… <private>" });
-    const html = passiveStatus();
-    assert.match(html, /等待模型响应… &lt;private&gt;/);
-    assert.match(html, windows ? /托盘/ : /菜单栏.*停止.*Esc/);
-    assert.match(html, /诊断记录中/);
-    assert.doesNotMatch(html, /<button|<textarea|data-act=/);
+test("the release panel keeps the composer and supports collapse while running", () => {
+  for (const win of [true,false]) {
+    const p=panel(false,true,win);
+    p.configure({type:"status",asyncAgent:true,configured:true});
+    p.setTask(new p.PanelTask("1",{kind:"text",text:"private"}));
+    assert.match(p.inputControls(),/submit/);
+    assert.match(p.footer(),/更多操作/);
+    assert.match(p.footer(),/data-act="commands".*data-act="close"/s);
+    assert.doesNotMatch(p.releaseTask(),/private/);
+    p.ui.folded=true;
+    assert.match(p.releaseTask(),/停止任务/);
+    assert.match(p.releaseTask(),/展开悬浮窗/);
+    assert.match(p.releaseTask(),/data-act="close"/);
   }
+});
+
+test("the live panel displays only phases and provisional final answers", () => {
+  const ui=panel(false, true);
+  ui.configure({type:"status",asyncAgent:true, configured:true});
+  const t=new ui.PanelTask("1",{kind:"text", text:"hello"});
+  ui.setTask(t);
+  t.receive({type:"status",busy:true,step:true,phase:"thinking",text:"secret"});
+  assert.doesNotMatch(ui.releaseTask(),/secret/);
+  assert.equal(ui.activityLabel(t), "思考中");
+  t.receive({type:"answer_delta",text:"<foo>"});
+  t.receive({type:"answer_delta",text:"OK"});
+  assert.equal(t.partial,"<foo>OK");
+  t.receive({type:"status",busy:false,outcome:"answered",text:"final"});
+  t.receive({type:"answer_delta",text:"late"});
+  assert.equal(t.partial,"");
+  assert.equal(t.reply,"final");
+});
+
+test("phase changes and waiting for input reuse the same live activity markup", () => {
+  const p = panel(false, true);
+  p.configure({ type: "status", asyncAgent: true, configured: true });
+  const task = new p.PanelTask("1", { kind: "text", text: "start" });
+  p.setTask(task);
+  const row = p.releaseTask();
+  assert.match(row, /class="wave"/);
+  for (const [phase, label] of [["thinking", "思考中"], ["acting", "操作中"], ["observing", "观察中"]]) {
+    task.receive({ type: "status", busy: true, step: true, phase });
+    assert.equal(p.activityLabel(task), label);
+    assert.equal(p.releaseTask(), row);
+  }
+  p.ui.editing = true;
+  assert.equal(p.activityLabel(task), "等待输入结束");
+  assert.equal(p.releaseTask(), row);
+  task.receive({ type: "stopping" });
+  assert.equal(p.activityLabel(task), "正在停止");
+  assert.equal(p.releaseTask(), row);
 });

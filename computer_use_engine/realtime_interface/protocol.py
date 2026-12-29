@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
@@ -66,6 +67,18 @@ def _open(arg):
     return Action("open", text=text.strip(), alternate=alt)
 
 
+def _text_argument(arg: str) -> str:
+    try:
+        return json.loads(arg)
+    except json.JSONDecodeError:
+        # Only recover a complete literal drive path with single separators.
+        # Never reinterpret valid JSON, mixed escaping or arbitrary quoted prose.
+        token = arg.rstrip()
+        if sys.platform == "win32" and re.fullmatch(r'"[a-zA-Z]:(?:\\[^\\/:*?"<>|\x00-\x1f]+)+\\?"', token):
+            return token[1:-1]
+        raise
+
+
 def parse(line: str) -> Action:
     """Parse one complete command. Embedded newlines must be JSON escaped."""
     if "\n" in line or "\r" in line:
@@ -88,12 +101,12 @@ def parse(line: str) -> Action:
             if not match:
                 raise ValueError('Expected replace ID "value"')
             ref, arg = int(match[1]), match[2]
-        text = json.loads(arg)
+        text = _text_argument(arg) if name == "replace" else json.loads(arg)
         if not isinstance(text, str) or (name == "select" and not text):
             raise ValueError(f"Expected a JSON string for {name}")
         return Action(name, ref=ref, text=text)
     if name in {"type", "paste"}:
-        text = json.loads(arg) if arg.lstrip().startswith('"') else arg
+        text = _text_argument(arg) if arg.lstrip().startswith('"') else arg
         if not isinstance(text, str) or not text:
             raise ValueError(f"Expected {name} followed by text or a JSON string")
         return Action(name, text=text)

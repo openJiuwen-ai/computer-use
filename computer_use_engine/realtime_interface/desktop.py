@@ -346,7 +346,7 @@ class Desktop:
 
     def __init__(
         self, mode: str, max_side: int, *, app=None, title=None, prefer_diff=False,
-        allow_image_fallback=False, on_demand=False, thumbnail_size=None, activate_controls=False,
+        allow_image_fallback=False, on_demand=False, thumbnail_size=None, activate_controls=False, task_pointer=False,
     ):
         self._image_fallback = allow_image_fallback and not app and mode == "hybrid"
         self._full = not prefer_diff
@@ -371,6 +371,12 @@ class Desktop:
 
             self.writer = connect()
             self.ax = connect() if mode != "image" else None
+            if task_pointer and not app and self.ax is not None and sys.platform in {"darwin", "win32"}:
+                # The first AX read starts the indicator. The other input channel
+                # may publish actions, but must not start a second idle pointer.
+                # pylint: disable=protected-access
+                self.ax._controller.transport.pointer_mode = "task"
+                self.writer._controller.transport.pointer_mode = "follow"
             self.catalogue = Catalogue(self.writer)
             if app:
                 matches = [w for w in self.ax.list_windows(app_name=app).windows if w.title == title]

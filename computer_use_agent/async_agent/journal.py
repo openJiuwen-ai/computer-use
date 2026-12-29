@@ -76,6 +76,10 @@ class Journal:
         if self._notify:
             self._notify("model_progress", actor=actor, phase=phase)
 
+    def answer_delta(self, actor, call, text):
+        if text and self._notify:
+            self._notify("answer_delta", actor=actor, call=call, text=text)
+
     def events(self, through, after=0):
         if not 0 <= after <= through <= self.cut:
             raise ValueError("Invalid journal interval")

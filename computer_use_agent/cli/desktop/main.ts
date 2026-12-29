@@ -4,6 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
+import { EditActivity } from "./editing";
 import { macVoicePort } from "./mac-voice";
 import { nativePort, windowsVoicePort } from "./native";
 
@@ -17,12 +18,12 @@ app.commandLine.appendSwitch("disable-background-networking");
 app.dock?.hide();
 
 function launch() {
-  const width = dev ? 424 : windows ? 380 : 300;
+  const width = dev ? 424 : overlay ? 364 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
   // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
   const material = opaque ? "solid" : mac ? "glass" : "translucent";
-  const transparent = windows || !opaque;
+  const transparent = overlay || windows || !opaque;
   const win = new BrowserWindow({
     title: "openJiuwen CUA",
     width,
@@ -59,21 +60,89 @@ function launch() {
     process.stdout.write(JSON.stringify({ window }) + "\n");
   }
   let tray: Tray | undefined;
-  let editing = false;
-  function passive(active: boolean) {
-    if (!overlay || win.isDestroyed()) return;
-    if (active === !!tray && !editing) return;
-    editing = false;
-    win.setIgnoreMouseEvents(active);
-    view({ type: "passive", active });
-    if (windows) win.setContentProtection(active);
-    if (!active) {
-      tray?.destroy();
-      tray = undefined;
+  let pending: Frame | undefined;
+  let passthrough = false;
+  let focusRequested = false;
+  let lastBlur = -Infinity;
+  const edits = new EditActivity(() => {
+    if (pending) releaseFocus("idle");
+  });
+  // The native window, not a render frame, acknowledges input ownership.
+  // The tray and capture exclusion stay alive throughout the entire task.
+  function releaseFocus(reason = "submit") {
+    if (win.isDestroyed()) return;
+    edits.reset();
+    const request = pending;
+    pending = undefined; // blur() can deliver the event synchronously.
+    if (win.isFocused()) {
+      lastBlur = performance.now();
+      if (overlay || wayland) win.blur();
+      else {
+        win.hide();
+        win.showInactive();
+      }
+    }
+    if (request) grant(request, reason);
+  }
+  function passthroughMode(on: boolean) {
+    if (passthrough === on) return;
+    passthrough = on;
+    win.setIgnoreMouseEvents(on);
+    if (windows) win.setFocusable(!on);
+  }
+  function acknowledge(message: Frame, editing: boolean, reason: string) {
+    process.stdout.write(JSON.stringify({
+      type: "desktop_input", generation: message.generation, claim: message.claim, editing, reason,
+    }) + "\n");
+  }
+  function grant(request: Frame, reason: string) {
+    if (win.isDestroyed()) return;
+    passthroughMode(true);
+    view({ type: "editing", active: false });
+    // AppKit can still swallow a click under the panel during the key-window transition.
+    // Count from the actual blur, never from the start of an unattended batch.
+    const remaining = mac ? 310 - (performance.now() - lastBlur) : 0;
+    if (remaining > 0) setTimeout(() => acknowledge(request, false, reason), remaining);
+    else acknowledge(request, false, reason);
+  }
+  function focusEditor() {
+    if (passthrough) {
+      focusRequested = true;
       return;
     }
-    if (tray) return;
-    // A click-through HUD still needs an entry for supplements and Stop.
+    focusRequested = false;
+    win.show();
+    win.focus();
+    view({ type: "edit" });
+  }
+  function owner(message: Frame) {
+    if (!tray || win.isDestroyed()) return;
+    if (message.owner === "user") {
+      passthroughMode(false);
+      if (focusRequested) focusEditor();
+    } else if (message.owner === "device") {
+      if (!win.isFocused()) return grant(message, "unfocused");
+      pending = message;
+      if (edits.active) {
+        acknowledge(message, true, "typing");
+        view({ type: "editing", active: true });
+      } else releaseFocus("focus_only");
+    }
+  }
+  function passive(active: boolean) {
+    if (!overlay || win.isDestroyed() || active === !!tray) return;
+    if (windows) win.setContentProtection(active);
+    if (!active) {
+      edits.reset();
+      pending = undefined;
+      passthroughMode(false);
+      view({ type: "editing", active: false });
+      tray?.destroy();
+      tray = undefined;
+      if (focusRequested) focusEditor();
+      return;
+    }
+    passthroughMode(true);
     const icon = nativeImage.createFromBitmap(Buffer.alloc(12 * 12 * 4, 255), { width: 12, height: 12 });
     if (mac) icon.setTemplateImage(true);
     tray = new Tray(icon);
@@ -81,19 +150,17 @@ function launch() {
     tray.setToolTip("openJiuwen CUA · 停止任务、补充指令或退出");
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: "停止任务", click: () => bridge.command({ action: "interrupt" }) },
-      { label: "补充指令…", click: () => {
-        if (!tray) return;
-        editing = true;
-        win.setIgnoreMouseEvents(false);
-        view({ type: "passive", active: false });
-        win.show();
-        win.focus();
-      } },
+      { label: "补充指令…", click: focusEditor },
       { type: "separator" },
       { label: "停止并退出", click: () => win.close() },
     ]));
   }
-  win.on("blur", () => { if (editing) passive(true); });
+  win.on("blur", () => {
+    lastBlur = performance.now();
+    edits.reset();
+    if (pending) grant(pending, "blur");
+    pending = undefined;
+  });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
@@ -117,16 +184,7 @@ function launch() {
       passive,
       host: (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
       native: (frame) => native?.send(frame),
-      releaseFocus() {
-        if (editing) passive(true);
-        if (win.isFocused()) {
-          if (wayland) win.blur();
-          else {
-            win.hide();
-            win.showInactive();
-          }
-        }
-      },
+      releaseFocus,
       foreground: async () => (native ? native.foreground() : {}),
     },
     dev,
@@ -146,7 +204,9 @@ function launch() {
       return;
     }
     // Only the Python host selects a local diagnostic file. Renderer commands never carry paths.
-    if (message?.type === "diagnostics" && typeof message.file === "string") {
+    if (overlay && message?.type === "desktop_input") {
+      owner(message);
+    } else if (message?.type === "diagnostics" && typeof message.file === "string") {
       shell.showItemInFolder(message.file);
     } else if (message?.type === "diagnostics" && typeof message.folder === "string") {
       void shell.openPath(message.folder).then((error) => {
@@ -162,6 +222,11 @@ function launch() {
     for (const frame of queued.splice(0)) view(frame);
   });
   ipcMain.on("command", (_event, msg: Frame) => {
+    if (msg.action === "editor_activity") {
+      if (tray && !passthrough && win.isFocused()) edits.update(msg.composing === true);
+      return;
+    }
+    if (msg.action === "resume_desktop") return releaseFocus("resume");
     if (msg.action === "mic" && !native) return;
     bridge.command(msg);
   });

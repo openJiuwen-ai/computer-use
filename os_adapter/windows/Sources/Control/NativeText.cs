@@ -57,6 +57,12 @@ namespace ComputerUse.Windows
         void Validate(Request request);
     }
 
+    // Only the live desktop receiver can offer this. False means no edit was sent.
+    internal interface INativeFocusedInsert
+    {
+        bool TryInsert(string text, NativeWriteOperation operation, Request request, Dictionary<string, object> result);
+    }
+
     internal sealed class NativeTextSelection
     {
         internal bool Empty, Full;
@@ -118,6 +124,11 @@ namespace ComputerUse.Windows
             // the editor. Directed characters do not borrow SendInput authority.
             if (!directedCharacters && (contract.Replacement || text.Length != 0))
                 keyboard.RequireGlobalInput();
+            var focused = sequence as INativeFocusedInsert;
+            if (focused != null && !contract.Replacement && Equals(operation.Intent["kind"], "insert") &&
+                text.Length > 0 && text.IndexOfAny(new[] { '\r', '\n' }) < 0 &&
+                focused.TryInsert(text, operation, r, result))
+                return;
             var dispatchSequence = sequence as INativeTypedTextDispatchSequence;
             Func<NativeKeyboardState> receiver = () =>
             {

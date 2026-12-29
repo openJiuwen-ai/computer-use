@@ -768,22 +768,6 @@ button.mic:not(.live):hover,
 .foot button:hover {
   color: var(--accent-ink);
 }
-/* While the SDK owns the mouse, only show controls that are available outside the overlay. */
-.panel.passive > :not(#passive), #passive:empty {
-  display: none !important;
-}
-#passive {
-  padding: 11px 16px;
-  color: var(--accent-ink);
-}
-#passive > div + div {
-  margin-top: 5px;
-  font-size: 11px;
-}
-#passive .row {
-  gap: 8px;
-  font-weight: 550;
-}
 /* Compact release layout */
 [hidden] {
   display: none !important;
@@ -1372,3 +1356,122 @@ html.windows[data-material="solid"] .toast {
 .log .last {
   overflow-wrap: anywhere;
 }
+
+/* Serial desktop — a single surface; menus participate in the window's measured height. */
+html[data-appearance=light] .panel.glass { color-scheme: light; }
+html[data-appearance=dark] .panel.glass { color-scheme: dark; }
+.panel.release.glass {
+  color-scheme: light dark;
+  --ink: light-dark(#202736, #f5f7ff);
+  --muted: light-dark(#455269, #c5cede);
+  --quiet: var(--muted);
+  --field: light-dark(#ffffff80, #ffffff12);
+  --line: light-dark(#25345223, #ebf2ff27);
+  --hover: light-dark(#24304a10, #eafbff16);
+  --accent-ink: light-dark(#0064be, #79baff);
+  --amber: light-dark(#884305, #ffd39c);
+  --red: light-dark(#b72c39, #ff8790);
+  --surface: light-dark(rgb(238 245 255 / 65%), rgb(27 32 47 / 73%));
+  --rim: light-dark(#ffffffcf, #e9f5ff57);
+  background: linear-gradient(165deg, light-dark(#ffffff52,#ffffff0f),transparent 63%), var(--surface);
+  backdrop-filter: blur(25px) saturate(142%);
+  color: var(--ink);
+  border: 0;
+  border-radius: 19px;
+  overflow: hidden;
+  box-shadow: inset 0 1px 1px var(--rim), inset 0 0 0 1px var(--line);
+  animation: summon 270ms cubic-bezier(.23,.74,.25,1);
+}
+html.windows .glass.panel.release { --surface: light-dark(#f3f7fff0, #171e2def); }
+html[data-material=solid] .glass.panel.release { --surface: light-dark(#f7faff,#1b2232); backdrop-filter:none; }
+.glass #content.body { padding:0; }
+.glass button:hover:enabled { color:var(--ink); background:var(--hover); }
+.glass button:focus-visible { outline-offset:-2px; }
+.glass #editor.field {
+  background:transparent;
+  box-shadow:none;
+  min-height:54px;
+  padding:10px 12px 10px 17px;
+  gap:6px;
+  align-items:flex-start;
+}
+.glass .search { width:20px; height:20px; margin:7px 3px 0 0; stroke:var(--muted); stroke-width:1.8; stroke-linecap:round; fill:none; flex:none; }
+.glass .field textarea {
+  flex:1;
+  width:0;
+  min-width:0;
+  resize:none;
+  margin:0;
+  padding:6px 0;
+  font-size:16px;
+  line-height:22px;
+  min-height:34px;
+  max-height:112px;
+  color:var(--ink);
+}
+.glass.release .field textarea::placeholder { color:var(--muted); }
+.glass .field .round { background:transparent; color:var(--muted); box-shadow:none; width:34px; height:34px; }
+.glass .field .round.listening { background:var(--hover); color:var(--accent-ink); width:auto; }
+.glass .field .round.send { background:#107be8; color:white; }
+.glass .field .round.send:enabled:hover { background:#086ccc; color:white; }
+.glass .field .round.send:disabled { opacity:.82; color:var(--muted); background:var(--line); }
+.glass #foot:not(:empty) {
+  display:flex;
+  align-items:center;
+  gap:6px;
+  position:relative;
+  height:30px;
+  padding:0 12px 1px 16px;
+  font-size:12px;
+  color:var(--muted);
+}
+.glass #foot:not(:empty)::before { content:""; position:absolute; height:1px; inset:0 15px auto; background:var(--line); }
+.glass .brand { display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:550;letter-spacing:-.14px;cursor:grab;touch-action:none;white-space:nowrap; }
+.glass #foot .icon, .glass .activity [data-act=close] { flex:none;width:24px;height:24px;border-radius:50%; }
+.glass :is(#foot,.activity) [data-act=close]:hover { color:var(--red);background:color-mix(in srgb,var(--red) 11%,transparent); }
+.glass .brand b {font-weight:400}
+.glass .choose {min-width:0; max-width:46%;padding:0 5px; gap:3px;}
+.glass .choose:disabled {opacity:.86}
+.glass .activity {padding:0 15px 7px 18px;min-height:33px;gap:8px;color:var(--muted);font-size:12.5px;}
+.glass .activity .wave {color:var(--accent-ink);width:18px;gap:2px;display:flex;align-items:center;height:16px;}
+.glass .activity .wave b {display:block; width:2px; border-radius:2px;background:currentColor;animation:signal 1.15s ease-in-out infinite alternate;}
+.glass .activity-label {cursor:grab;touch-action:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.glass [data-clock] {font-size:12px;font-variant-numeric:tabular-nums;}
+.glass button.halt {width:26px; height:26px; flex:none; color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent); border-radius:50%;}
+.glass .mini {display:block;padding:8px 0;}
+.glass .mini .activity {min-height:26px;padding:0 9px 0 16px;}
+.glass.folded {border-radius:24px;}
+.glass #answer {max-height:247px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;scrollbar-width:thin;user-select:text;padding:1px 18px 14px;line-height:1.6;font-size:14px;}
+.glass #answer code {font:12.5px var(--mono);background:var(--hover);padding:1px 3px;border-radius:4px;}
+.glass #credentials {padding-top:14px;}
+.glass #menu .pop {
+  position:static;
+  width:100%;
+  border:0;
+  border-top:1px solid var(--line);
+  padding:10px;
+  border-radius:0;
+  box-shadow:none;
+  background:transparent;
+  backdrop-filter:none;
+  color:inherit;
+  --hover:light-dark(#24304a10, #eafbff16);
+  --muted:light-dark(#455269, #c5cede);
+  color-scheme:inherit;
+}
+.glass #menu .pop button {min-height:34px;color:inherit;}
+.glass #menu .pop button:enabled:hover {background:var(--hover);}
+.glass #menu .pop .shortcut,.glass .note {color:var(--muted);}
+.glass .pop .title {font-weight:550;}
+.glass #menu .pop .option {white-space:normal;text-align:left;overflow-wrap:anywhere;}
+.glass #menu .commands button[data-act=close] {color:var(--red);}
+.glass .pop,.glass .activity,.glass #answer:not([hidden]) {animation:reveal 235ms cubic-bezier(.23,.86,.32,1);}
+@keyframes summon {from {opacity:0;transform:translateY(-5px) scale(.955)}70% {opacity:1;transform:scale(1.005)}to {transform:none}}
+@keyframes reveal {from {opacity:.25;transform:translateY(-3px)}to {opacity:1;transform:none}}
+@keyframes signal {from {transform:scaleY(.45)}to {transform:scaleY(1)}}
+@media (prefers-reduced-motion:reduce) { .panel.glass,.panel.glass * { animation:none!important; transition:none!important; } }
+.glass #menu .pop > button:not(.icon) {display:flex;width:100%;padding-inline:9px;gap:9px;font-size:13px;}
+.glass #menu .shortcut {font-size:13px;}
+.glass #menu .pop .title {display:flex;}
+.glass #applyKey {background:#096bcd;}
+.glass #editor textarea:focus-visible {outline:none;}

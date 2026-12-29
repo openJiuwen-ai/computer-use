@@ -136,7 +136,7 @@ async def _normal_command(session, event):
         session.submit(None)
     elif event.get("type") == "text" and isinstance(text, str) and text.strip():
         session.submit(text.strip())
-    elif event.get("type") in ("speech", "speech_gate"):
+    elif event.get("type") in ("speech", "speech_gate", "desktop_input"):
         await session.receive(event)
 
 
@@ -180,7 +180,13 @@ async def _panel_channel(*, realtime=False, dev=False, async_agent=False):
         # StreamWriter buffers in the event loop. The command stream stays independent of large replies.
         async with AsyncExitStack() as resources:
             if overlay:
-                first = await asyncio.wait_for(child.stdout.readline(), 20)
+                # Windows Electron can write a blank CRLF before announcing its native handle.
+                async with asyncio.timeout(20):
+                    first = await child.stdout.readline()
+                    while first in (b"\r\n", b"\n"):
+                        first = await child.stdout.readline()
+                if not first:
+                    raise RuntimeError("悬浮窗在返回窗口编号前退出。")
                 resources.enter_context(_panel_identity(child.pid, first))
             yield child.stdout, child.stdin.write
     finally:

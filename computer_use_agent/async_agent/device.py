@@ -3,15 +3,38 @@
 import asyncio
 import base64
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import count
 
 from computer_use.realtime_interface import Observation
 
+from .archive import failure_details
 from .commands import decode
 from .targets import scroll_step
 from .wait import settle
 from .windows import Windows
+
+
+def _input_evidence(impact, op):
+    # Older SDKs return nested mappings on failures. Public result objects also support attributes.
+    def field(record, name):
+        return record[name] if isinstance(record, Mapping) else getattr(record, name)
+
+    actual = [step for item in field(impact, "attempts") if (step := field(item, "actual")) is not None]
+    effects = (event for step in actual for event in field(step, "effects"))
+    transports = {
+        field(event, "transport") for event in effects
+        if field(event, "stage") == "input" and field(event, "state") == "invoked"
+    }
+    if not all(isinstance(name, str) for name in transports):
+        raise TypeError("Invalid input transport")
+    evidence = {"input_transports": sorted(transports)}
+    if op in {"type", "paste"}:
+        evidence["clipboard_restoration"] = [field(step, "clipboard_restoration") for step in actual]
+        if not all(isinstance(status, str) for status in evidence["clipboard_restoration"]):
+            raise TypeError("Invalid clipboard status")
+    return evidence
 
 
 def desktop_handles(port):
@@ -99,15 +122,15 @@ class Device:
             )
         data = dict(receipt.feedback, call=call, frame=frame.seq, request=raw, command=command, status=receipt.status)
         if receipt.impact:
-            actual = [attempt.actual for attempt in receipt.impact.attempts if attempt.actual]
-            effects = (e for step in actual for e in step.effects)
-            data["input_transports"] = sorted(
-                {e.transport for e in effects if e.stage == "input" and e.state == "invoked"}
-            )
-            if command["op"] in {"type", "paste"}:
-                data["clipboard_restoration"] = [step.clipboard_restoration for step in actual]
+            try:
+                data.update(_input_evidence(receipt.impact, command["op"]))
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                # Optional evidence must never turn a dispatched action into an exception or a retry.
+                t.event("receipt_error", call=call, frame=frame.seq, op=command["op"], failure=failure_details(exc))
         if not receipt.ok:
             data.update(code=receipt.code, reason=receipt.detail, effect=receipt.effect or "unknown")
+            if getattr(receipt, "failure", None):
+                t.event("sdk_error", call=call, frame=frame.seq, op=command["op"], failure=receipt.failure)
             if receipt.dispatch_ns is not None and receipt.effect == "none":
                 t.event("rejected", frame=frame.seq, call=call, request=raw, command=command, code=receipt.code)
         if self.windows and data.get("result") and command["op"] == "list_windows":

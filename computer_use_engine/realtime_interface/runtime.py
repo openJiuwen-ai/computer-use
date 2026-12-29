@@ -5,10 +5,12 @@ from __future__ import annotations
 import math
 import threading
 import time
+import traceback
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import chain
+from pathlib import Path
 
 from computer_use import ActionImpact, Frame
 
@@ -33,6 +35,7 @@ class Receipt:
     action_receipt: object | None = field(default=None, repr=False)
     feedback: dict = field(default_factory=dict, repr=False)
     _owner: object = field(default=None, repr=False)
+    failure: dict | None = field(default=None, repr=False, compare=False)
 
     def belongs_to(self, owner: object) -> bool:
         return self._owner is owner
@@ -70,6 +73,7 @@ class Runtime:
         prefer_diff: bool = False,
         allow_image_fallback: bool = False,
         activate_controls: bool = False,
+        task_pointer: bool = False,
         thumbnail_size: tuple[int, int] | None = None,
         action_gap: float = 0.05,
         max_side: int = 1600,
@@ -93,6 +97,7 @@ class Runtime:
             raise ValueError("Expected a positive thumbnail width and height")
         self._thumbnail_size = thumbnail_size
         self._activate_controls = activate_controls
+        self._task_pointer = task_pointer
         # A patch is only meaningful when the caller sees every observation.
         if prefer_diff and interval is not None:
             raise ValueError("SDK diffs require on-demand observation (interval=None)")
@@ -135,6 +140,7 @@ class Runtime:
                 on_demand=self._interval is None,
                 thumbnail_size=self._thumbnail_size,
                 activate_controls=self._activate_controls,
+                task_pointer=self._task_pointer,
             )
             self._thread = threading.Thread(target=self._sample, name="computer-use-observer", daemon=True)
             try:
@@ -212,18 +218,19 @@ class Runtime:
                 error = None
             except Exception as exc:  # noqa: BLE001 - publish failures to observers instead of losing the worker
                 frame = None
-                error = f"{type(exc).__name__}: {exc}"
+                error = exc
             with self._state:
                 if self._closed:
                     return
+                detail = f"{type(error).__name__}: {error}" if error is not None else ""
                 if epoch != self._epoch:
                     # The input crossed this sample. It cannot be the post-input observation.
-                    self._record("crossed", seq, started_ns=began, detail=error or "")
+                    self._record("crossed", seq, started_ns=began, detail=detail)
                     self._requested = True
                     continue
                 self._error = error
                 if frame is None:
-                    self._record("capture_error", seq, started_ns=began, detail=error)
+                    self._record("capture_error", seq, started_ns=began, detail=detail)
                 else:
                     self._published_epoch = epoch
                     self._frames.append(frame)
@@ -279,8 +286,8 @@ class Runtime:
             if not self._wait(ready, timeout):
                 raise TimeoutError("No matching desktop observation yet")
             self._active()
-            if self._error:
-                raise RuntimeError(self._error)
+            if self._error is not None:
+                raise RuntimeError(f"{type(self._error).__name__}: {self._error}") from self._error
             return self._frames[-1]
 
     def execute(self, line: str, *, frame: Observation, cancel: threading.Event | None = None) -> Receipt:
@@ -319,7 +326,7 @@ class Runtime:
                 started = self._record("request", frame.id, request=line).at_ns
             dispatch = None
             feedback = {}
-            effect = code = impact = action_receipt = None
+            effect = code = impact = action_receipt = failure = None
             try:
                 command = parse(line)
                 lookup = command.op in {"list_apps", "list_windows"}
@@ -352,6 +359,14 @@ class Runtime:
                             feedback["observation_error"] = str(reason)
             except Exception as error:  # noqa: BLE001 - a failed SDK call may have already sent input
                 status = "error"
+                # No exception text, source lines, arguments or live traceback references on the log channel.
+                failure = {
+                    "type": type(error).__name__,
+                    "frames": [
+                        f"{Path(f.f_code.co_filename).name}:{line} {f.f_code.co_name}"
+                        for f, line in traceback.walk_tb(error.__traceback__)
+                    ],
+                }
                 code = getattr(error, "code", type(error).__name__)
                 detail = str(error) or type(error).__name__
                 effect = getattr(error, "effect", "unknown" if dispatch else "none")
@@ -390,6 +405,7 @@ class Runtime:
                     action_receipt=action_receipt,
                     feedback=feedback,
                     _owner=self._owner,
+                    failure=failure,
                 )
                 self._record("receipt", frame.id, request=line, receipt=receipt)
                 self._epoch += 1

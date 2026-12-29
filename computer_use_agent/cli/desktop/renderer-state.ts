@@ -76,7 +76,12 @@ const voiceState = {
   transcript: "",
   remaining: 0,
 };
-const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "", setup: "" };
+const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "", setup: "", editing: false };
+const livePanel = () => !dev && settings.asyncAgent;
+const phases = new Map([
+  ["observing", "观察中"], ["waiting", "等待响应"], ["thinking", "思考中"],
+  ["acting", "操作中"], ["updated", "已收到补充"], ["answering", "生成回复中"],
+]);
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
@@ -176,7 +181,9 @@ const outcomes = new Map(
 );
 
 class PanelTask {
-  readonly start = performance.now();
+  start = performance.now();
+  collapsed = false;
+  stopping = false;
   readonly rounds: Round[] = [];
   readonly timings: Timing[] = [];
   lastTimingAt = 0;
@@ -311,6 +318,18 @@ class PanelTask {
 
   receive(message: PanelEvent) {
     const type = message.type;
+    if (livePanel() && type === "stopping") {
+      this.stopping = true;
+      this.progress = "正在停止";
+      return;
+    }
+    if (type === "answer_delta") {
+      if (livePanel() && this.running && !this.stopping) {
+        this.partial += asText(message.text);
+        this.progress = "生成回复中";
+      }
+      return;
+    }
     if (type === "trace" && message.kind === "cache") {
       if (dev) {
         const row = speechPoint({ kind: message.point, atMs: message.offsetMs ?? message.atMs, reason: message.reason });
@@ -330,6 +349,7 @@ class PanelTask {
     }
     const resumed = type === "resumed" || (type === "speech" && message.accepted === true);
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
+      if (livePanel()) this.partial = "";
       if (!this.running || type === "replanning") {
         this.partial = this.progress = "";
         this.calls = undefined;
@@ -360,7 +380,7 @@ class PanelTask {
     }
     if (dev && type === "text") this.partial += asText(message.text);
     if (type === "status" && message.busy && (dev || message.step === true)) {
-      const step = asText(message.text);
+      const step = livePanel() ? phases.get(asText(message.phase)) : asText(message.text);
       if (step) this.progress = step;
     }
     if (type === "speech" && message.accepted === false) settings.notice = asText(message.text);
@@ -377,7 +397,11 @@ class PanelTask {
       }
       this.outcome = type === "cancelled" || type === "error" ? type : asText(message.outcome);
       if (!dev && settings.asyncAgent) {
-        this.reply = asText(message.text);
+        this.reply = this.warning && this.partial
+          ? this.partial + "\n\n（回复未完成）" + asText(message.text)
+          : asText(message.text);
+        this.partial = "";
+        this.stopping = false;
         return;
       }
       if (!dev) {

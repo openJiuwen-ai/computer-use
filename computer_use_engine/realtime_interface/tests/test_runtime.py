@@ -82,6 +82,25 @@ def rig(mode="hybrid", **options):
 
 
 class ProtocolTests(unittest.TestCase):
+    @patch.object(sys, "platform", "win32")
+    def test_windows_literal_drive_paths(self):
+        for path in (r"D:\codes\async_cua_test.txt", r"C:\Users\Test A\新建 文档.txt", r"E:\tools\log.txt"):
+            for verb in ("type", "paste", "replace 17"):
+                with self.subTest(verb=verb, path=path):
+                    self.assertEqual(parse(f'{verb} "{path}"'), parse(verb + " " + json.dumps(path)))
+        # Valid JSON, including intentional escapes, retains its original meaning.
+        self.assertEqual(parse(r'type "a:\nline two"').text, "a:\nline two")
+        self.assertEqual(parse(r'type C:\temp\new.txt').text, r"C:\temp\new.txt")
+        self.assertEqual(parse(r'type "D:\\codes\\file.txt"').text, r"D:\codes\file.txt")
+        for bad in (r'type "x\codes"', r'type "D:\codes" key enter', r'type "D:\\codes\other"', r'type "D:\codes'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(bad)
+
+    @patch.object(sys, "platform", "darwin")
+    def test_other_platforms_still_require_json_escapes(self):
+        with self.assertRaises(ValueError):
+            parse(r'type "D:\codes\file.txt"')
+
     def test_default_page_count_is_float(self):
         self.assertIsInstance(Action("scroll", direction="down").pages, float)
         self.assertEqual(parse("scroll down"), Action("scroll", direction="down"))
@@ -190,6 +209,26 @@ class DesktopTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_pointer_has_one_turn_owner_and_no_camera_owner(self):
+        for platform in ("darwin", "win32"):
+            with patch.object(sys, "platform", platform), rig(task_pointer=True) as (rt, writer, reader, camera), rt:
+                self.assertEqual(reader._controller.transport.pointer_mode, "task")
+                self.assertEqual(writer._controller.transport.pointer_mode, "follow")
+                self.assertNotIn("pointer_mode", vars(camera._controller.transport))
+        with rig() as (rt, writer, reader, _), rt:
+            for client in (writer, reader):
+                self.assertNotIn("pointer_mode", vars(client._controller.transport))
+
+    @patch.object(sys, "platform", "win32")
+    def test_windows_path_reaches_writer_once(self):
+        with rig() as (rt, writer, _, _), rt:
+            frame = rt.observe(timeout=2)
+            typed, saved = rt.execute_batch([r'type "D:\codes\async_cua_test.txt"', "key enter"], frame=frame)
+            self.assertTrue(typed.ok and saved.ok)
+            writer.type_text.assert_called_once_with(r"D:\codes\async_cua_test.txt")
+            writer.paste.assert_not_called()
+            writer.press_key.assert_called_once_with("enter")
+
     def test_equal_clock_ticks_do_not_make_a_cached_sample_new(self):
         with (
             patch("time.monotonic_ns", return_value=1),
@@ -278,6 +317,9 @@ class RuntimeTests(unittest.TestCase):
                 ("transport", "lost connection", "partial", "3 events"),
             )
             self.assertEqual(failed.request, "key enter")
+            self.assertEqual(failed.failure["type"], "RuntimeError")
+            self.assertTrue(failed.failure["frames"])
+            self.assertNotIn("lost connection", str(failed.failure))
             writer.press_key.assert_called_once_with("enter")
             self.assertGreater(rt.observe(timeout=2).id, frame.id)
 
@@ -353,8 +395,9 @@ class RuntimeTests(unittest.TestCase):
             first = rt.observe(timeout=2)
             reader.list_windows.side_effect = RuntimeError("unavailable")
             r = rt.execute("key a", frame=first)
-            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            with self.assertRaisesRegex(RuntimeError, "unavailable") as caught:
                 rt.observe(after=r, timeout=2)
+            self.assertIs(caught.exception.__cause__, reader.list_windows.side_effect)
             self.assertEqual(rt.events_since()[-1].kind, "capture_error")
 
     def test_close_wakes_waiter_without_waiting_for_network(self):

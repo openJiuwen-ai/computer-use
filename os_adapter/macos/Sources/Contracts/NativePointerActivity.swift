@@ -14,6 +14,7 @@ import Foundation
     }
 
     enum Event: Sendable {
+        case task
         case observation(Data)
         case window(UInt64, Window)
         case begin(UInt64, kind: String, key: String?, global: Bool, button: String, count: Int, direction: String?)
