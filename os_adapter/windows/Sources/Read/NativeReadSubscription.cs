@@ -32,20 +32,23 @@ namespace ComputerUse.Windows
     internal sealed class NativeReadSubscription<T> : IDisposable where T : class
     {
         readonly object gate = new object();
-        readonly Func<NativeWindowRecord, T> attach;
+        readonly Func<NativeWindowRecord, bool, T> attach;
         readonly Action detach;
         Thread worker;
         NativeWindowRecord requested, completed;
+        bool requestedForeground, completedForeground;
         T current;
         bool closed;
 
-        internal NativeReadSubscription(Func<NativeWindowRecord, T> attach, Action detach)
+        internal NativeReadSubscription(Func<NativeWindowRecord, bool, T> attach, Action detach)
         {
             this.attach = attach;
             this.detach = detach;
         }
 
-        internal T Observe(NativeWindowRecord selected)
+        bool Ready { get { return requested == completed && requestedForeground == completedForeground; } }
+
+        internal T Observe(NativeWindowRecord selected, bool foreground = false)
         {
             lock (gate)
             {
@@ -60,15 +63,27 @@ namespace ComputerUse.Windows
                     worker.Start();
                 }
                 requested = selected;
+                requestedForeground = foreground;
+                // An early attach can lose a race with UIA startup. Retry
+                // only when a later foreground observation asks for it.
+                if (foreground && Ready && current == null) completed = null;
                 Monitor.Pulse(gate);
-                return completed == selected ? current : null;
+                return Ready ? current : null;
             }
         }
 
-        internal T Current(NativeWindowRecord selected)
+        internal T Current(NativeWindowRecord selected, Func<NativeWindowRecord, bool> foregroundPoll = null)
         {
+            T active;
             lock (gate)
-                return !closed && requested == selected && completed == selected ? current : null;
+            {
+                if (closed || requested != selected || !Ready) return null;
+                active = current;
+                if (active == null || !completedForeground || foregroundPoll == null) return active;
+            }
+            // Only a foreground observation sampled the desktop. Keep native
+            // queries outside the registration thread's lock.
+            return foregroundPoll(selected) ? active : null;
         }
 
         void Run()
@@ -78,7 +93,7 @@ namespace ComputerUse.Windows
                 bool attached;
                 lock (gate)
                 {
-                    while (!closed && completed == requested) Monitor.Wait(gate);
+                    while (!closed && Ready) Monitor.Wait(gate);
                     attached = current != null;
                     completed = null;
                     current = null;
@@ -86,15 +101,18 @@ namespace ComputerUse.Windows
                 if (attached) detach();
 
                 NativeWindowRecord next;
+                bool foreground;
                 lock (gate)
                 {
                     if (closed) return;
                     next = requested;
+                    foreground = requestedForeground;
                 }
-                var ready = attach(next);
+                var ready = attach(next, foreground);
                 lock (gate)
                 {
                     completed = next;
+                    completedForeground = foreground;
                     current = ready;
                 }
             }

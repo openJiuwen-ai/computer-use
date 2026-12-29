@@ -298,7 +298,7 @@ class FrameRing:
         struct.pack_into("<Q", self._mapping, 32, seq)
         return seq, True
 
-    def latest(self, *, after=None, confirmed_after=None):
+    def latest(self, *, after=None, confirmed_after=None, utc_floor=None):
         """Check metadata first; avoid copying unchanged or unconfirmed pixels."""
         header = self.header()
         if header["flags"] & FLAG_ENDED:
@@ -316,6 +316,10 @@ class FrameRing:
             header["confirmed"] != seq or header["confirmed_monotonic_ns"] < confirmed_after
         ):
             return None
+        if utc_floor is not None:
+            timed = header["confirmed"] == seq and header["confirmed_monotonic_ns"]
+            if not timed or header["confirmed_ns"] / 1_000_000_000 < utc_floor:
+                return None
         content = _content(self.name, seq)
         with content.lock:
             slot = read_slot(self._mapping, header, seq, content.pixels)

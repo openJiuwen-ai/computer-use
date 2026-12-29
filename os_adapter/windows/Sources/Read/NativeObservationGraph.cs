@@ -181,9 +181,11 @@ namespace ComputerUse.Windows
                 // Assembly-qualified Dictionary arguments repeat hundreds of
                 // bytes without adding any native fact to the typed fields.
                 type = type ?? "record";
-                data = Wire.Obj(
-                    "fields",
-                    record.Select(item => new object[] { item.Key, Value(item.Value, opaque: opaque) }).ToArray());
+                var fields = new object[record.Count][];
+                int next = 0;
+                foreach (var item in record)
+                    fields[next++] = new object[] { item.Key, Value(item.Value, opaque: opaque) };
+                data = Wire.Obj("fields", fields);
             }
             else if (value is double && (Double.IsNaN((double)value) || Double.IsInfinity((double)value)))
                 data = Wire.Obj("float", Double.IsNaN((double)value) ? "nan" : (double)value > 0 ? "inf" : "-inf");
@@ -221,8 +223,10 @@ namespace ComputerUse.Windows
                     } });
             }
 
-            var result = Wire.Obj("nativeType", type ?? (value == null ? "VARIANT.NULL" : value.GetType().FullName),
-                                  "data", data);
+            var result = new Dictionary<string, object>(3) {
+                { "nativeType", type ?? (value == null ? "VARIANT.NULL" : value.GetType().FullName) },
+                { "data", data }
+            };
             if (metadata != null && metadata.Length != 0)
                 result["metadata"] = metadata;
             return result;
@@ -230,9 +234,23 @@ namespace ComputerUse.Windows
 
         static bool HasGap(object value)
         {
-            var record = value as IDictionary<string, object>;
+            // Called only on Value's normalized containers. Avoid allocating
+            // enumerators and dictionary Values views for every scalar field.
+            var record = value as Dictionary<string, object>;
             if (record != null)
-                return record.ContainsKey("issue") || record.Values.Any(HasGap);
+            {
+                foreach (var field in record)
+                    if (field.Key == "issue" || HasGap(field.Value)) return true;
+                return false;
+            }
+            var items = value as object[];
+            if (items != null)
+            {
+                foreach (var item in items) if (HasGap(item)) return true;
+                return false;
+            }
+            var other = value as IDictionary<string, object>;
+            if (other != null) return other.ContainsKey("issue") || other.Values.Any(HasGap);
             return value is IEnumerable && !(value is string) && ((IEnumerable)value).Cast<object>().Any(HasGap);
         }
 
@@ -305,9 +323,11 @@ namespace ComputerUse.Windows
                 api = (string)nativeStatus["nativeReadSource"];
             string state =
                 nativeStatus != null && nativeStatus.ContainsKey("state") ? (string)nativeStatus["state"] : "value";
-            var result = Wire.Obj("key", new object[] { space, name }, "value",
-                                  hasPayload ? Value(payload, opaque: opaque) : null, "state",
-                                  hasPayload ? "value" : State(state));
+            var result = new Dictionary<string, object>(4) {
+                { "key", new object[] { space, name } },
+                { "value", hasPayload ? Value(payload, opaque: opaque) : null },
+                { "state", hasPayload ? "value" : State(state) }
+            };
             if (nativeStatus != null)
             {
                 object continuation = null;
@@ -373,14 +393,27 @@ namespace ComputerUse.Windows
         {
             if (depth > maximumDepth)
                 maximumDepth = depth;
-            var record = data as IDictionary<string, object>;
+            var record = data as Dictionary<string, object>;
             if (record != null)
             {
                 object id;
                 if (record.TryGetValue("ref", out id))
                     declare((string)id);
-                foreach (object value in record.Values)
-                    References(value, declare, depth + 1, ref maximumDepth);
+                foreach (var field in record)
+                    References(field.Value, declare, depth + 1, ref maximumDepth);
+            }
+            else if (data is object[])
+            {
+                foreach (object item in (object[])data)
+                    References(item, declare, depth + 1, ref maximumDepth);
+            }
+            else if (data is IDictionary<string, object>)
+            {
+                var other = (IDictionary<string, object>)data;
+                object id;
+                if (other.TryGetValue("ref", out id)) declare((string)id);
+                foreach (var item in other.Values)
+                    References(item, declare, depth + 1, ref maximumDepth);
             }
             else if (data is IEnumerable && !(data is string))
                 foreach (object item in (IEnumerable)data)
@@ -399,10 +432,88 @@ namespace ComputerUse.Windows
             return Encoding.UTF8.GetByteCount(Wire.Json(value));
         }
 
-        // One slot per field in this collection. Compare the current raw
-        // facts before constructing a typed property and its read metadata.
-        // Objects, annotations, ranges, arrays and provider values still go
-        // through their own encoders and resource admission every time.
+        // One collector owns this writer. Only join the known wire containers:
+        // Framework JSON still owns escaping, floating point and special values.
+        // Reuse quoted tokens within this observation, never a provider record.
+        internal sealed class RowEncoder
+        {
+            readonly System.Web.Script.Serialization.JavaScriptSerializer serializer = Wire.Serializer();
+            readonly Dictionary<string, string> quoted = new Dictionary<string, string>(StringComparer.Ordinal);
+            readonly Dictionary<int, string> markers = new Dictionary<int, string>();
+            readonly StringBuilder output = new StringBuilder(2048);
+
+            string Quote(string value)
+            {
+                if (value.Length > 128) return serializer.Serialize(value);
+                string encoded;
+                if (quoted.TryGetValue(value, out encoded)) return encoded;
+                encoded = serializer.Serialize(value);
+                if (quoted.Count < 1024) quoted.Add(value, encoded);
+                return encoded;
+            }
+
+            bool Append(object value, int depth)
+            {
+                // Delegate deep/cyclic input to the original whole-record
+                // serializer, with its own combined recursion and size checks.
+                if (depth >= 64 || output.Length > Wire.MaxJsonLength) return false;
+                if (value == null) output.Append("null");
+                else if (value is string) output.Append(Quote((string)value));
+                else if (value is bool) output.Append((bool)value ? "true" : "false");
+                else if (value is int) output.Append(((int)value).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                else if (value.GetType() == typeof(Dictionary<string, object>))
+                {
+                    var record = (Dictionary<string, object>)value;
+                    object index;
+                    if (record.Count == 1 && record.TryGetValue("property", out index) && index is int &&
+                        record.Comparer == EqualityComparer<string>.Default)
+                    {
+                        string fragment;
+                        if (!markers.TryGetValue((int)index, out fragment))
+                            markers.Add((int)index, fragment = serializer.Serialize(record));
+                        output.Append(fragment);
+                        return true;
+                    }
+                    output.Append('{');
+                    bool first = true;
+                    foreach (var field in record)
+                    {
+                        if (field.Key == "__type") return false;
+                        if (!first) output.Append(',');
+                        first = false;
+                        output.Append(Quote(field.Key)).Append(':');
+                        if (!Append(field.Value, depth + 1)) return false;
+                    }
+                    output.Append('}');
+                }
+                else if (value is object[] || value.GetType() == typeof(List<object>))
+                {
+                    var items = (IList<object>)value;
+                    output.Append('[');
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        if (i != 0) output.Append(',');
+                        if (!Append(items[i], depth + 1)) return false;
+                    }
+                    output.Append(']');
+                }
+                else if (value.GetType().IsPrimitive || value is decimal)
+                    output.Append(serializer.Serialize(value));
+                else return false;
+                return true;
+            }
+
+            internal string Encode(object record)
+            {
+                output.Clear();
+                return Append(record, 0) && output.Length <= Wire.MaxJsonLength
+                    ? output.ToString() : serializer.Serialize(record);
+            }
+        }
+
+        // Two recent samples cover alternating controls in the same collection.
+        // Only equal raw facts, including ordered field data, annotations and
+        // status, share a record. Native references still require admission.
         sealed class Projection
         {
             sealed class Slot
@@ -410,14 +521,34 @@ namespace ComputerUse.Windows
                 internal bool Present;
                 internal object Payload, Status;
                 internal Dictionary<string, object> Record;
+                internal Slot Alternate;
             }
 
+            Slot actionsSlot;
             readonly Dictionary<string, Slot> fields = new Dictionary<string, Slot>();
             readonly Dictionary<string, Slot> relations = new Dictionary<string, Slot>();
 
             static bool Same(object a, object b, bool edge = false)
             {
                 if (a == null || a is string || a is int || a is bool) return Equals(a, b);
+                var typed = a as NativeObservationValue;
+                if (typed != null)
+                {
+                    if (!(typed.Data is int || typed.Data is string || typed.Data is bool)) return false;
+                    var prior = b as NativeObservationValue;
+                    return prior != null && typed.Type == prior.Type && typed.Api == prior.Api &&
+                        Same(typed.Data, prior.Data) && Same(typed.Metadata, prior.Metadata);
+                }
+                if (a is object[] || a.GetType() == typeof(List<object>))
+                {
+                    if (b == null || a.GetType() != b.GetType()) return false;
+                    var left = (IList<object>)a;
+                    var previous = (IList<object>)b;
+                    if (left.Count != previous.Count) return false;
+                    for (int i = 0; i < left.Count; i++)
+                        if (!Same(left[i], previous[i])) return false;
+                    return true;
+                }
                 var x = a as Dictionary<string, object>;
                 var y = b as Dictionary<string, object>;
                 if (x == null || y == null || x.Count != y.Count) return false;
@@ -436,12 +567,34 @@ namespace ComputerUse.Windows
                                   Func<object, NativeObservationReference> opaque)
             {
                 Slot slot;
-                if (fields.TryGetValue(name, out slot) && present == slot.Present &&
-                    Same(payload, slot.Payload) && Same(status, slot.Status))
-                    return slot.Record;
+                fields.TryGetValue(name, out slot);
+                for (var candidate = slot; candidate != null; candidate = candidate.Alternate)
+                    if (present == candidate.Present && Same(payload, candidate.Payload) && Same(status, candidate.Status))
+                        return candidate.Record;
+                if (slot != null) slot.Alternate = null;
                 var record = Property(name, payload, present, status, opaque: opaque);
-                fields[name] = new Slot { Present = present, Payload = payload, Status = status, Record = record };
+                fields[name] = new Slot {
+                    Present = present, Payload = payload, Status = status, Record = record, Alternate = slot
+                };
                 return record;
+            }
+
+            internal object Actions(Dictionary<string, object> actions, Func<object, NativeObservationReference> opaque)
+            {
+                for (var slot = actionsSlot; slot != null; slot = slot.Alternate)
+                    if (Same(actions, slot.Payload)) return slot.Record;
+                var catalogue = Property("actions", actions["items"], true, null, "toolkit", opaque);
+                catalogue["read"] = Read(
+                    "IUIAutomation.GetSupportedPatterns", Equals(actions["state"], "complete"),
+                    actions.Where(p => p.Key != "items" && p.Key != "nativeStatus").Select(p => Pair(p.Key, p.Value)),
+                    Equals(actions["state"], "complete")
+                        ? null
+                        : new[] { Issue(Convert.ToString(actions["state"]),
+                                        actions.ContainsKey("detail") ? actions["detail"] as string : null, actions,
+                                        opaque: opaque) });
+                if (actionsSlot != null) actionsSlot.Alternate = null;
+                actionsSlot = new Slot { Payload = actions, Record = catalogue, Alternate = actionsSlot };
+                return catalogue;
             }
 
             internal object Edge(Dictionary<string, object> edge, Func<object, NativeObservationReference> opaque)
@@ -463,7 +616,8 @@ namespace ComputerUse.Windows
             internal object Value;
             internal int Bytes;
             internal long Savings;
-            internal readonly List<T> Owners = new List<T>();
+            internal T First;
+            internal List<T> Owners;
         }
 
         sealed class EvidencePool<T>
@@ -480,11 +634,14 @@ namespace ComputerUse.Windows
                 {
                     if (!entries.TryGetValue(value, out entry))
                     {
-                        entry = new SharedEvidence<T> { Value = value };
+                        entry = new SharedEvidence<T> { Value = value, First = owner };
                         entries.Add(value, entry);
+                        known.Add(value, entry);
+                        return;
                     }
                     known.Add(value, entry);
                 }
+                if (entry.Owners == null) entry.Owners = new List<T> { entry.First };
                 entry.Owners.Add(owner);
             }
 
@@ -494,7 +651,7 @@ namespace ComputerUse.Windows
                 var candidates = new List<SharedEvidence<T>>();
                 foreach (var entry in entries.Values)
                 {
-                    if (entry.Owners.Count < 2) continue;
+                    if (entry.Owners == null) continue;
                     // Reference-bearing records must remain inline so admission
                     // can charge the full dependency closure for every node.
                     bool reference = false;
@@ -537,8 +694,8 @@ namespace ComputerUse.Windows
             {
                 collect(node);
                 if (node["properties"] != null)
-                    foreach (var property in Wire.Array(node["properties"]).Select(Wire.Object))
-                        collect(property);
+                    foreach (var property in node["properties"] as IEnumerable<object> ?? Wire.Array(node["properties"]))
+                        collect(Wire.Object(property));
             }
             var values = new List<object>();
             foreach (var entry in repeated.Select(24))
@@ -595,6 +752,14 @@ namespace ComputerUse.Windows
             public int GetHashCode(object value)
             {
                 if (value == null) return 0;
+                if (value is Dictionary<string, object>)
+                {
+                    var map = (Dictionary<string, object>)value;
+                    int hash = map.Count;
+                    foreach (var pair in map)
+                        hash = unchecked(hash + StringComparer.Ordinal.GetHashCode(pair.Key) * 397 + GetHashCode(pair.Value));
+                    return hash;
+                }
                 var record = value as IDictionary<string, object>;
                 if (record != null)
                 {
@@ -606,7 +771,7 @@ namespace ComputerUse.Windows
                 var list = value as IList;
                 if (list == null) return value.GetHashCode();
                 int ordered = 17;
-                foreach (object item in list) ordered = unchecked(ordered * 31 + GetHashCode(item));
+                for (int i = 0; i < list.Count; i++) ordered = unchecked(ordered * 31 + GetHashCode(list[i]));
                 return ordered;
             }
         }
@@ -614,26 +779,26 @@ namespace ComputerUse.Windows
         internal static void CompactProperties(Dictionary<string, object> graph,
                                                  IEnumerable<Dictionary<string, object>> nodes)
         {
-            var rows = nodes.Where(n => n["properties"] != null).ToArray();
-            var repeated = new EvidencePool<Tuple<object[], int>>();
-            foreach (var node in rows)
+            var repeated = new EvidencePool<KeyValuePair<object[], int>>();
+            foreach (var node in nodes)
             {
+                if (node["properties"] == null) continue;
                 var properties = Wire.Array(node["properties"]);
                 node["properties"] = properties;
                 for (int i = 0; i < properties.Length; i++)
                 {
                     var property = properties[i] as Dictionary<string, object>;
                     if (property == null) continue;
-                    repeated.Collect(property, Tuple.Create(properties, i));
+                    repeated.Collect(property, new KeyValuePair<object[], int>(properties, i));
                 }
             }
             var pool = new List<object>();
             foreach (var entry in repeated.Select(20))
             {
-                int index = pool.Count;
+                var marker = Wire.Obj("property", pool.Count);
                 pool.Add(entry.Value);
                 foreach (var owner in entry.Owners)
-                    owner.Item1[owner.Item2] = Wire.Obj("property", index);
+                    owner.Key[owner.Value] = marker;
             }
             if (pool.Count != 0) graph["propertyPool"] = pool;
         }
@@ -646,7 +811,7 @@ namespace ComputerUse.Windows
             readonly Dictionary<string, object> graph;
             readonly string[] nodes;
             readonly bool shallow;
-            readonly Func<string, int, string> compact;
+            readonly Func<string, string, string> compact;
 
             internal Publication(Dictionary<string, object> graph, string[] nodes, bool shallow)
             {
@@ -658,7 +823,7 @@ namespace ComputerUse.Windows
             internal Dictionary<string, object> Graph { get { return graph; } }
             internal string[] Fragments { get { return shallow ? nodes : null; } }
 
-            internal Publication(Dictionary<string, object> graph, string[] nodes, Func<string, int, string> compact)
+            internal Publication(Dictionary<string, object> graph, string[] nodes, Func<string, string, string> compact)
                 : this(graph, nodes, true)
             {
                 this.compact = compact;
@@ -681,9 +846,13 @@ namespace ComputerUse.Windows
                 int length = shell.Length - 2 + nodes.Sum(node => node.Length) + Math.Max(0, nodes.Length - 1);
                 if (length > Wire.MaxJsonLength)
                     return Wire.Json(response);
+                if (compact != null && length <= WireBudget)
+                {
+                    var delta = compact(shell.Substring(0, start) + "\"nodes\":[", "]" + shell.Substring(end));
+                    if (delta != null) return delta;
+                }
                 var line = new StringBuilder(length);
                 line.Append(shell, 0, start).Append("\"nodes\":[");
-                int first = line.Length;
                 for (int i = 0; i < nodes.Length; i++)
                 {
                     if (i != 0)
@@ -691,7 +860,7 @@ namespace ComputerUse.Windows
                     line.Append(nodes[i]);
                 }
                 line.Append(']').Append(shell, end, shell.Length - end);
-                return compact == null ? line.ToString() : compact(line.ToString(), first);
+                return line.ToString();
             }
         }
 
@@ -706,10 +875,10 @@ namespace ComputerUse.Windows
                 internal readonly string Json;
                 internal readonly int Bytes, Depth;
 
-                internal EncodedNode(Dictionary<string, object> record, int depth)
+                internal EncodedNode(Dictionary<string, object> record, int depth, RowEncoder encoder)
                 {
                     Record = record;
-                    Json = Wire.Json(record);
+                    Json = encoder.Encode(record);
                     Bytes = Encoding.UTF8.GetByteCount(Json) + 1;
                     Depth = depth;
                 }
@@ -730,6 +899,7 @@ namespace ComputerUse.Windows
 
             readonly Dictionary<string, Dictionary<string, object>> source;
             readonly Dictionary<string, EncodedNode> kept = new Dictionary<string, EncodedNode>();
+            readonly RowEncoder encoder = new RowEncoder();
             int bytes;
 
             internal BoundedNodes(Dictionary<string, Dictionary<string, object>> source, int bytes)
@@ -808,7 +978,7 @@ namespace ComputerUse.Windows
                     kept.TryGetValue(entry.Id, out prior);
                     var fragment = prior != null && Object.ReferenceEquals(entry.Record, prior.Record)
                         ? prior
-                        : new EncodedNode(entry.Record, entry.Depth);
+                        : new EncodedNode(entry.Record, entry.Depth, encoder);
                     fragments.Add(new KeyValuePair<string, EncodedNode>(entry.Id, fragment));
                     added += fragment.Bytes - (prior == null ? 0 : prior.Bytes);
                     if (bytes + added > limit)
@@ -942,17 +1112,7 @@ namespace ComputerUse.Windows
                     properties.Add(projection.Field(field, payload, has, status, opaque));
                 }
 
-                var actions = Wire.Object(row["actions"]);
-                var catalogue = Property("actions", actions["items"], true, null, "toolkit", opaque);
-                catalogue["read"] = Read(
-                    "IUIAutomation.GetSupportedPatterns", Equals(actions["state"], "complete"),
-                    actions.Where(p => p.Key != "items" && p.Key != "nativeStatus").Select(p => Pair(p.Key, p.Value)),
-                    Equals(actions["state"], "complete")
-                        ? null
-                        : new[] { Issue(Convert.ToString(actions["state"]),
-                                        actions.ContainsKey("detail") ? actions["detail"] as string : null, actions,
-                                        opaque: opaque) });
-                properties.Add(catalogue);
+                properties.Add(projection.Actions(Wire.Object(row["actions"]), opaque));
                 declarations[id]["properties"] = properties;
                 declarations[id]["read"] =
                     Read("IUIAutomation.RawView", statuses.Count == 0,

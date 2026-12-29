@@ -22,7 +22,7 @@ namespace ComputerUse.Windows
     {
         internal static NativeReadChildRoute<T> Inspect<T>(Func<T> firstChild, Func<T[]> cachedChildren,
                                                           Action<Exception> failedFirst, Action<Exception> failedCache,
-                                                          bool preferSnapshot = false)
+                                                          bool preferSnapshot = false, Func<T> initial = null)
             where T : class
         {
             // Most controls are leaves. A successful Raw View query that has
@@ -35,7 +35,9 @@ namespace ComputerUse.Windows
             {
                 try
                 {
-                    if (firstChild() == null)
+                    // Only the first live query may overlap local field work.
+                    // A contradictory cache still needs a new sample below.
+                    if ((initial ?? firstChild)() == null)
                         return new NativeReadChildRoute<T>(false);
                 }
                 catch (Exception error) { failedFirst(error); }

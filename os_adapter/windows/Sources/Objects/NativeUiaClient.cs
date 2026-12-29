@@ -220,7 +220,7 @@ namespace ComputerUse.Windows
                 var box = (value as Array);
                 if (box == null || box.Length != 4)
                     throw new InvalidOperationException("Invalid UIA bounding rectangle");
-                var v = box.Cast<object>().Select(Convert.ToDouble).ToArray();
+                var v = box as double[] ?? box.Cast<object>().Select(Convert.ToDouble).ToArray();
                 return new Rect(v[0], v[1], v[2], v[3]);
             }
 
@@ -303,7 +303,7 @@ namespace ComputerUse.Windows
         internal int[] GetRuntimeId()
         {
             var value = UiaClient.Call(() => Native.GetRuntimeId());
-            return value == null ? new int[0] : value.Cast<object>().Select(Convert.ToInt32).ToArray();
+            return value == null ? new int[0] : value as int[] ?? value.Cast<object>().Select(Convert.ToInt32).ToArray();
         }
 
         internal object GetCurrentPropertyValue(AutomationProperty field, bool ignoreDefault = false)
