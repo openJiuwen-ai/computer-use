@@ -14,6 +14,8 @@ export class LocalCapture {
   private discarded = false;
   private recovering = false;
   private quietMs = 0;
+  private pauseEnd = 0;
+  private decodedEnd = 0;
   private points: { at: number; kind: string; text: string; reason: string; quietMs: number; version: number }[] = [];
   speaking = false;
   guarded = false;
@@ -61,6 +63,7 @@ export class LocalCapture {
     this.points = [];
     this.discarded = this.speaking;
     this.recovering = false;
+    this.quietMs = this.pauseEnd = this.decodedEnd = 0;
     this.draft = "";
   }
 
@@ -76,27 +79,44 @@ export class LocalCapture {
       this.seq = 0;
       this.phrase = new Dictation();
       this.recovering = false;
+      this.quietMs = this.pauseEnd = this.decodedEnd = 0;
       this.draft = "";
     }
+    // The capture clock can be ahead of the selected voice. Only apply a pause
+    // to a hypothesis that covers its audio, in samples from this phrase's start.
     const pause = msg.type === "pause";
+    const progress = msg.type === "progress";
+    const end = typeof msg.endSample === "number" ? msg.endSample : 0;
     if (pause) {
+      if (end && end < this.pauseEnd) return;
       this.quietMs = Number(msg.quietMs) || 0;
+      this.pauseEnd = end;
       this.mark("pause");
-      if (!this.quietMs || !this.utterance || this.quietMs >= 1200) return;
+      if (id && end) this.utterance = id;
+    } else if (progress || msg.type === "transcript") {
+      if (end && end < this.decodedEnd && !msg.final) return;
+      if (msg.resetHypothesis) {
+        this.phrase.resetHypothesis();
+        this.draft = "";
+      }
+      this.decodedEnd = end;
     }
-    const final = !pause && (msg.type !== "transcript" || msg.final === true);
+    const quiet = this.decodedEnd >= this.pauseEnd ? this.quietMs : 0;
+    const boundary = pause || progress;
+    if (boundary && (!quiet || !this.utterance || quiet >= 1200)) return;
+    const final = !boundary && (msg.type !== "transcript" || msg.final === true);
     if (!this.utterance) this.utterance = id || randomUUID();
     const text = String(msg.text || "");
-    if (!final && !pause) {
+    if (!final && !boundary) {
       this.activity();
       this.mark("partial", text);
     }
     if (this.finalOnly && !final) {
-      if (!pause) this.draft = text;
+      if (!boundary) this.draft = text;
       return;
     }
-    const change = pause ? this.phrase.pause(this.quietMs) : this.phrase.advance(text, final, this.quietMs);
-    if (!pause || change.event) this.draft = change.draft;
+    const change = boundary ? this.phrase.pause(quiet) : this.phrase.advance(text, final, quiet);
+    if (!boundary || change.event) this.draft = change.draft;
     const event = change.event ?? (final && this.guarded && this.speaking ? "failed" : undefined);
     let frame: Frame | undefined;
     if (event && !this.discarded) {
@@ -113,7 +133,7 @@ export class LocalCapture {
       this.release();
     }
     if (final) {
-      this.quietMs = 0;
+      this.quietMs = this.pauseEnd = this.decodedEnd = 0;
       this.speaking = this.discarded = false;
       if (frame?.event === "failed") {
         this.recovering = true;

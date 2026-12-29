@@ -50,6 +50,9 @@ These extras connect to a separately installed browser. The SDK does not redistr
 | Software | License | Provenance |
 |---|---|---|
 | sherpa-onnx and sherpa-onnx-core | Apache-2.0 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) |
+| ONNX Runtime | MIT | [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) |
+| Conv-TasNet Libri2Mix 16 kHz (separate download) | CC-BY-SA-4.0 | [Joris Cosentino, original weights](https://huggingface.co/JorisCos/ConvTasNet_Libri2Mix_sepclean_16k), [ONNX export](https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx) |
+| 3D-Speaker CAM++ Chinese 16 kHz (separate download) | [Apache-2.0](https://github.com/modelscope/3D-Speaker/blob/main/LICENSE) | [3D-Speaker](https://github.com/modelscope/3D-Speaker), [sherpa-onnx conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) |
 | SenseVoiceSmall INT8 (separate download) | [FunASR Model License v1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) | [FunAudioLLM / SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall), [sherpa-onnx conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) |
 | NumPy | BSD-3-Clause | [NumPy](https://github.com/numpy/numpy) |
 | sounddevice (Windows) | MIT | [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) |

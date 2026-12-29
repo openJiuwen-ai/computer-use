@@ -82,6 +82,13 @@ export class Dictation {
   private previous = "";
   reason = "";
 
+  // Hypotheses from different voice selections cannot confirm one another.
+  // Keep the submitted prefix, its revision and any outstanding correction.
+  resetHypothesis() {
+    this.hypothesis = undefined;
+    this.words = this.previous = "";
+  }
+
   // A silence notification is not another ASR hypothesis. It may advance a
   // stable phrase but must never validate a provisional rewrite.
   pause(quietMs: number): Change {

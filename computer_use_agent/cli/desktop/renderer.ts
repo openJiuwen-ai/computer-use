@@ -88,6 +88,15 @@ function fitWindow() {
   if (lastSize !== size) bridge.resize(width, height);
   lastSize = size;
 }
+function renderControls() {
+  // Replacing a pressed button between pointer down and up loses its click.
+  const controls = element("editor").hidden ? undefined : inputControls();
+  const mic = element("micControl");
+  update(mic, controls?.mic ?? "");
+  mic.querySelector(".listening")?.classList.toggle("speaking", voiceState.speaking);
+  update(element("stopControl"), controls?.stop ?? "");
+  update(element("sendControl"), controls?.send ?? "");
+}
 function render() {
   if (passive) {
     rootPanel.className = "panel release passive";
@@ -138,7 +147,7 @@ function render() {
   element("editor").className = dev ? "compose" : "field";
   editor.placeholder = inputHint();
   element("controls").className = dev ? "row controls" : "";
-  update(element("controls"), element("editor").hidden ? "" : inputControls());
+  renderControls();
   update(element("foot"), dev && !ui.folded ? developerFooter() : "");
   update(element("debug"), dev && !ui.folded && ui.debug ? debugView() : "");
   update(element("menu"), popup());
@@ -245,6 +254,9 @@ function act(action: string) {
     case "dismiss":
       settings.notice = settings.configError = "";
       break;
+    case "dismissModelNotice":
+      voiceState.modelNotice = "";
+      break;
     case "debug":
       ui.debug = !ui.debug;
       break;
@@ -340,6 +352,7 @@ function receive(message: PanelEvent) {
       return act("fold");
     case "voice_model":
       voiceState.downloading = message.downloading === true;
+      voiceState.modelNotice = asText(message.notice);
       if (message.error) settings.notice = asText(message.error);
       break;
     case "voice":
@@ -408,7 +421,7 @@ provider.addEventListener("change", () => {
   render();
 });
 editor.addEventListener("input", () => {
-  update(element("controls"), inputControls());
+  renderControls();
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;

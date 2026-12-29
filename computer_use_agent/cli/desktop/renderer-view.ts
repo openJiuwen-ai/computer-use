@@ -79,12 +79,7 @@ function micButton() {
   const on = voiceState.active;
   const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
   if (on && !dev && !voiceState.preparing) {
-    return button(
-      "mic",
-      symbolPath("mic", 16) + bars(),
-      offLabel,
-      voiceState.speaking ? "round listening speaking" : "round listening",
-    );
+    return button("mic", symbolPath("mic", 16) + bars(), offLabel, "round listening");
   }
   const style = dev ? (on ? "mic live" : "mic") : running() || editor.value.trim() ? "round mute" : "round";
   const label = on ? offLabel : isRealtime() ? "开启麦克风" : "开启本机听写";
@@ -115,13 +110,13 @@ function submitButton(phrase = false) {
   );
 }
 function inputControls() {
-  if (dev)
-    return (
-      micButton() +
-      (running() ? stopButton() : "") +
-      (voiceState.speaking ? submitButton(true) : running() && isRealtime() ? "" : submitButton())
-    );
-  return micButton() + (running() ? stopButton() + (settings.asyncAgent ? submitButton() : "") : submitButton());
+  const speaking = dev && voiceState.speaking;
+  const showSend = speaking || !running() || (dev ? !isRealtime() : settings.asyncAgent);
+  return {
+    mic: micButton(),
+    stop: running() ? stopButton() : "",
+    send: showSend ? submitButton(speaking) : "",
+  };
 }
 function foldedMiniStatus(task: PanelTask) {
   if (!ui.folded || task.running) return "";
@@ -224,9 +219,13 @@ function issueView() {
   const error = settings.notice || settings.configError;
   const task = dev ? undefined : visibleTask();
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
-  const text = error || (settings.switching ? "正在开启会话…" : warning);
+  let text = error || (settings.switching ? "正在开启会话…" : warning);
+  let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
+  if (!text && !isRealtime() && voiceEnabled()) {
+    text = voiceState.modelNotice;
+    action = "dismissModelNotice";
+  }
   if (!text) return "";
-  const action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
   return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${action ? icon(action, "close", "收起提示") : ""}</div>`;
 }
 function audioStatus() {

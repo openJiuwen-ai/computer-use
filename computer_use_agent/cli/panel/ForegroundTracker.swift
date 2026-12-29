@@ -5,11 +5,13 @@ import Foundation
 enum DictationEvent {
     case ready
     case activity(TimeInterval?, audible: Bool, confirmed: Bool)
-    case pause(Int)
+    case pause(Int, endSample: Int)
     case finishing
     case drained
-    case transcript(String, final: Bool)
-    case skipped(String)
+    case transcript(String, final: Bool, endSample: Int? = nil, resetHypothesis: Bool = false)
+    case turnEnd(String, endSample: Int)
+    case progress(endSample: Int, resetHypothesis: Bool)
+    case skipped(String, selectionFailed: Bool = false)
     case failure(String)
 }
 

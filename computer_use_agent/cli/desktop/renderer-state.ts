@@ -65,7 +65,17 @@ const settings = {
   configError: "",
   notice: "",
 };
-const voiceState = { downloading: false, active: false, preparing: false, preparationText: "", speaking: false, recordingFirst: false, transcript: "", remaining: 0 };
+const voiceState = {
+  downloading: false,
+  modelNotice: "",
+  active: false,
+  preparing: false,
+  preparationText: "",
+  speaking: false,
+  recordingFirst: false,
+  transcript: "",
+  remaining: 0,
+};
 const ui = { folded: false, debug: false, tab: 0, round: null as number | null, menu: "", setup: "" };
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";

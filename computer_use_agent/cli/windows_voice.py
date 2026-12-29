@@ -9,7 +9,9 @@ from importlib import import_module
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
-from .dictation import MODEL_ERROR, Decoder, load_recognizer, send_event
+from computer_use_agent.voice.pcm import source_to_samples
+
+from .dictation import MODEL_ERROR, SELECTION_ERROR, Decoder, load_recognizer, send_event
 
 FRAME_MS = 20
 FOLLOW_UP = 5
@@ -29,9 +31,15 @@ class Dictation:
         self.recent = deque(maxlen=12)
         self.phrase = 0
         self.frames = 0
+        self.source_samples = 0
         self.quiet = 0
         self.onset = None
         self.voiced = 0
+
+    @property
+    def check_level(self) -> bool:
+        # Two strong frames reject a single spike. The third VAD frame can already be softer.
+        return not self.frames and self.voiced < 2
 
     def accept(self, audio: bytes, speech: bool, at: float):
         if self.expired:
@@ -57,44 +65,111 @@ class Dictation:
             audio = b"".join(self.recent)
             self.recent.clear()
         self.frames += 1
+        # The first block includes pre-roll. Only the device clock measures a pause;
+        # inference may still be working on an earlier sample of the same phrase.
+        self.source_samples += len(audio) // 2
         previous = self.quiet
         self.quiet = 0 if speech else previous + 1
         pause = self.quiet * FRAME_MS in (200, 400)
         if pause or (previous * FRAME_MS >= 200 and speech):
-            self.emit({"type": "pause", "utterance": str(self.phrase), "quietMs": self.quiet * FRAME_MS})
+            self.emit(
+                {
+                    "type": "pause",
+                    "utterance": str(self.phrase),
+                    "quietMs": self.quiet * FRAME_MS,
+                    "endSample": source_to_samples(self.source_samples, self.decoder.rate),
+                }
+            )
         if self.quiet >= QUIET_FRAMES or self.frames >= MAX_FRAMES:
             self.finish(audio)
             return
+        self.preview(audio, pause=pause)
+
+    def preview(self, audio=b"", *, pause=False):
         text = self.decoder.feed(audio, pause=pause)
+        self._turn()
         if text is not None:
-            self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": False})
+            self._transcript(text, final=False)
+        elif self.decoder.progress_sample is not None:
+            self._progress(self.decoder.progress_sample)
+
+    def _turn(self):
+        if self.decoder.turn_end:
+            end, text = self.decoder.turn_end
+            self.emit(
+                {"type": "transcript", "utterance": str(self.phrase), "text": text, "final": True, "endSample": end}
+            )
+            self.phrase += 1
+            self.emit({"type": "activity", "utterance": str(self.phrase)})
+
+    def _transcript(self, text: str, *, final: bool):
+        self.emit(
+            {
+                "type": "transcript",
+                "utterance": str(self.phrase),
+                "text": text,
+                "final": final,
+                "endSample": self.decoder.end_sample,
+                **({"resetHypothesis": True} if self.decoder.reset_hypothesis else {}),
+            }
+        )
+
+    def _progress(self, end_sample: int):
+        self.emit({"type": "progress", "utterance": str(self.phrase), "endSample": end_sample})
 
     def finish(self, audio: bytes = b""):
         if not self.frames:
             return
         text = self.decoder.feed(audio, final=True)
-        self.frames = self.quiet = self.voiced = 0
+        self._turn()
+        self.frames = self.quiet = self.voiced = self.source_samples = 0
         self.onset = None
         if text:
-            self.emit({"type": "transcript", "utterance": str(self.phrase), "text": text, "final": True})
+            self._transcript(text, final=True)
         else:
-            self.emit({"type": "skipped", "utterance": str(self.phrase), "error": "没有听清，请再说一次。"})
+            error = SELECTION_ERROR if self.decoder.failed else "没有听清，请再说一次。"
+            self.emit(
+                {
+                    "type": "skipped",
+                    "utterance": str(self.phrase),
+                    "error": error,
+                    "selectionFailed": self.decoder.failed,
+                }
+            )
 
 
 def detector(rate):
+    """Require speech above the room floor to start a phrase. Keep soft continuations."""
     import numpy as np
     import webrtcvad
 
     vad = webrtcvad.Vad(2)
-    if rate in (8000, 16000, 32000, 48000):
-        return lambda audio: vad.is_speech(audio, rate)
-    # Only adapt the detector input. sherpa-onnx receives the original sample rate.
-    source = np.arange(round(rate * FRAME_MS / 1000))
-    target = np.arange(320) * (rate / 16000)
+    vad_rate = rate if rate in (8000, 16000, 32000, 48000) else 16000
+    if vad_rate != rate:
+        # The shared decoder separately resamples the continuous phrase for ASR.
+        source = np.arange(round(rate * FRAME_MS / 1000))
+        target = np.arange(320) * (rate / vad_rate)
 
-    def detect(audio):
-        samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
-        return vad.is_speech(samples.astype(np.int16).tobytes(), 16000)
+    background = deque(maxlen=1000 // FRAME_MS)
+    minimum = 10 ** (-36 / 20)  # -36 dBFS, measured on each 20 ms frame without DC offset.
+
+    def detect(audio, *, check_level):
+        if vad_rate != rate:
+            samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
+            audio = samples.astype(np.int16).tobytes()
+        speech = vad.is_speech(audio, vad_rate)
+        if not check_level:
+            return speech
+
+        level = float(np.std(np.frombuffer(audio, dtype=np.int16))) / 32768
+        if not speech:
+            background.append(level)
+            return False
+        if len(background) < 200 // FRAME_MS:
+            return level >= minimum
+        # The lower fifth ignores brief spikes. Cap the adjustment for noisy rooms.
+        floor = sorted(background)[len(background) // 5]
+        return level >= max(minimum, min(0.03, floor * 2.5))
 
     return detect
 
@@ -239,9 +314,16 @@ class Worker:
             stream.close()
 
     def step(self):
+        waiting = self.voice.decoder.timeout if self.voice and self.capture == self.requested else None
         try:
-            capture, at, msg = self.queue.get(timeout=0.2)
+            capture, at, msg = self.queue.get(timeout=min(0.2, waiting) if waiting is not None else 0.2)
         except Empty:
+            if waiting is not None and self.voice.decoder.timeout == 0 and self.requested == self.capture:
+                try:
+                    self.voice.preview()
+                except (ValueError, RuntimeError, OSError):
+                    self.fail("本机听写中断，请检查麦克风和语音组件后重新开麦。")
+                return
             if self.stream is not None and time.monotonic() - self.last_input > 2:
                 self.fail("麦克风已断开，请检查设备后重新开麦。")
             return
@@ -272,7 +354,8 @@ class Worker:
 
                     samples = np.frombuffer(msg, dtype=np.int16).reshape(-1, 2)
                     msg = samples.mean(axis=1).astype(np.int16).tobytes()
-                self.voice.accept(msg, self.detect(msg), at)
+                speech = self.detect(msg, check_level=self.voice.check_level)
+                self.voice.accept(msg, speech, at)
             elif msg["action"] == "finish":
                 self.voice.finish()
             elif msg["action"] == "deadline" and not self.voice.frames:

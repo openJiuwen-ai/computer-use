@@ -109,11 +109,28 @@ macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onn
 
 两种方式都按固定版本校验 SHA-256。面板和语音控制台共用 `~/.computer-use/voice/` 中校验通过的 SenseVoice Small 文件。
 
+### 普通模式多人选声
+
+在 macOS 或 Windows 上，执行一次 `uv run --extra live openjiuwen-cua --prepare-speakers`，然后重新启动普通模式面板。已有权重通过 SHA-256 校验后直接复用。缺少分离模型时面板提示选声不可用，仍可使用 SenseVoice 听写。开麦不会下载选声模型。
+
+离线安装可以把以下两个文件放在同一目录，保留原文件名，执行 `uv run --extra live openjiuwen-cua --import-voice DIR`。也可以和 SenseVoice 一起导入。权重约 48 MB，保存到 `~/.computer-use/voice/`。版本和文件校验值见 [voice/model.py](../computer_use_agent/voice/model.py)。
+
+- [convtasnet_16k.onnx](https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/resolve/main/convtasnet_16k.onnx) 将重叠的语音分成两路。
+- [3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx) 提供 CAM++ 说话人特征，辅助判断插话和短暂停顿后换人。缺少它时仍可按波形连续性和音量选声。
+
+两端都将音频整理为 16 kHz、单声道、16 位 PCM，每 20 毫秒一帧。Mac 收到一块 100 毫秒的音频后拆成五帧，底层回调的延迟不变。Windows 保留原设备采样率和声道兼容，双声道先混为单声道，按句连续重采样。Mac 使用音量检测，Windows 使用 WebRTC VAD 判断人声，并在起句时结合音量筛选。
+
+单人讲话时直接识别原声。检测到两组持续的基频和谐波时才尝试分离。有人插话时尽量延续当前说话人，同时开口时优先选有效音量较大的那路。两路接近时，首次选择可多听一小段，从首次受影响的解码机会起共用 320 毫秒预算。到期用已有候选，关麦不再等新音频。若分离失败且没有可用候选，面板会提示重说。识别、分句稳定和消息传递还需要时间。
+
+无需预录声纹，参考音频和说话人特征仅在本句处理期间使用。Agent 只收到选中一路的文字和原有分句事件。相近声线、极短的插话和三人同时说话仍可能串音。选声无法判断谁在对电脑下指令。实时模式沿用原有音频通路。
+
 ### Windows 本机听写
 
 Windows 实时模式在检测到人声后流式发送原始音频。首次在实时模式开麦时只准备 Silero 人声检测模型，无需下载听写模型。
 
 面板首次构建需要准备 npm 依赖和 Electron，随后可运行 `uv run --no-sync python tests/manual/live/windows_dictation.py` 离线体验开发窗口。预览仅回显文字。普通模式使用 sounddevice 录音、WebRTC VAD 检测人声。识别在本机完成，音频只在内存中处理。
+
+Windows 普通模式针对坐在电脑前说话的场景过滤较轻的背景声。连续 3 帧检测到人声，且前 2 帧音量都达到门槛时开始听写。安静时门槛为 −36 dBFS（每帧去除直流分量后的均方根值）。等待开口时，积累 200 毫秒非人声音频后，取最近最多 1 秒非人声帧的第 20 百分位音量，用其 2.5 倍调整门槛，最高约 −30.5 dBFS。触发时保留最近最多 240 毫秒的音频，句中和尾音沿用人声检测。音量受麦克风增益和环境影响，较响的远处人声仍可能触发听写。
 
 在 Windows 麦克风隐私设置中允许桌面应用访问，选择默认输入设备。点击麦克风，正式版出现声波或开发版显示「本机听写」后即可说话。开发版显示临时文字，停顿约 1.2 秒定稿，也可按 Ctrl+Enter 提前结束本句。每句最长约 60 秒。执行中可补充，任务结束后 5 秒内开口可继续追问。停止任务保留麦克风，Esc 停止任务并关麦。附近人声也可能触发任务。若设备断开，选好默认麦克风后重新开麦。
 
@@ -129,6 +146,8 @@ uv run --no-sync python tests/manual/live/windows_replay.py --release example.wa
 ### macOS 语音
 
 普通模式启动时在本机预加载 SenseVoice Small，切换到实时模式时释放。首次主动开麦时才请求麦克风权限，无需系统语音识别授权。启动、模型切换和文字任务都不会自动开麦。正式版开麦后保留输入框，麦克风按钮原位变成动态声波，点击声波即可关麦。开麦后持续监听，停顿约 1.2 秒定稿。检测到说话时可按 ⌘ Enter 提前发送本句，开发版也可点发送箭头。
+
+普通模式每 100 毫秒计算一次音量。自动起句要求连续 200 毫秒达到当前音量门槛，且至少一块达到 −37 dBFS。连续两块低于 −37 dBFS 时，用两块中较低音量的 1.25 倍调高底噪门槛。停顿的前 200 毫秒保留原声，之后低于底噪门槛的音频按原时长静音，减少背景声被当作下一位说话人的情况。关麦时，已开口的短句可以提前定稿。说话很轻可能漏听，较响的持续噪声仍可能触发听写。
 
 | 模式 | 发送内容 | 执行期间的补充 |
 | --- | --- | --- |

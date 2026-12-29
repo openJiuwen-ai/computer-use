@@ -103,6 +103,23 @@ import AVFoundation
         precondition(frames == 2400)
     }
 
+    static func verifyStopWithSubframeTail() throws {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+            let pcm = MicrophonePCM(format)
+        else { fatalError("Unsupported test format") }
+        // Stop after five complete 20 ms frames and before a sixth is available.
+        pcm.append(samples(format, 1600, 0.25), capturedAt: 2.0)
+        pcm.append(samples(format, 150, -0.5))
+        let full = try pcm.pop()
+        precondition(full?.0.count == 3200)
+        try pcm.finish()
+        guard let (tail, level) = try pcm.pop() else { fatalError("Stop lost the short final frame") }
+        precondition(tail.count == 300 && abs(level - 0.5) < 0.001)
+        precondition(pcm.capturedAt == 2.1)
+        let duplicate = try pcm.pop()
+        precondition(duplicate == nil)
+    }
+
     @MainActor static func verifyPermissionCancellation() async {
         var pending: [@Sendable (Bool) -> Void] = []
         let mic = Microphone(requestAccess: { pending.append($0) })
@@ -131,6 +148,7 @@ import AVFoundation
         await verifyPermissionCancellation()
         try verifyLiveFlush(singlePacket: false)
         try verifyLiveFlush(singlePacket: true)
+        try verifyStopWithSubframeTail()
         try verifyResampledFlush(rate: 48000, channels: 2)
         try verifyResampledFlush(rate: 44100, channels: 1)
         try verify(rate: 48000, channels: 2, value: -0.5)
