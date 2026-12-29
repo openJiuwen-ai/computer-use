@@ -5,8 +5,9 @@
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..realtime import dashscope_realtime, openai_realtime
 from . import config
@@ -17,10 +18,32 @@ class ProfileError(ValueError):
     """Safe to display in the panel. Never include file contents or service diagnostics."""
 
 
+def realtime_url(provider, base_url=None, workspace_id=None, region=None):
+    """The transport appends the selected model as a query parameter."""
+    if not base_url:
+        if provider == "openai":
+            return "wss://api.openai.com/v1/realtime"
+        workspace = workspace_id or os.getenv("DASHSCOPE_WORKSPACE_ID", "")
+        if not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", workspace):
+            raise ProfileError("请填写百炼工作空间 ID 或完整 WebSocket 地址。")
+        base_url = f"wss://{workspace}.{region or 'cn-beijing'}.maas.aliyuncs.com/api-ws/v1/realtime"
+    try:
+        address = urlsplit(base_url)
+        local = address.hostname in {"localhost", "127.0.0.1", "::1"}
+        if address.scheme != "wss" and not (local and address.scheme == "ws"):
+            raise ValueError
+        if not address.hostname or address.username is not None or address.port == 0:
+            raise ValueError
+        if any(c in base_url for c in ("?", "#", "\\")) or any(c.isspace() for c in base_url):
+            raise ValueError
+    except ValueError:
+        raise ProfileError("请填写完整的 wss:// 地址，本机也可使用 ws://，无需添加查询参数。") from None
+    return base_url
+
+
 def _dashscope(profile, **options):
     return dashscope_realtime.DashScopeRealtime(
-        workspace_id=os.getenv("DASHSCOPE_WORKSPACE_ID", ""),
-        api_key=os.getenv("DASHSCOPE_API_KEY", ""),
+        workspace_id=profile.workspace_id or os.getenv("DASHSCOPE_WORKSPACE_ID", ""),
         model=profile.model,
         region=profile.region,
         **options,
@@ -28,9 +51,7 @@ def _dashscope(profile, **options):
 
 
 def _openai(profile, **options):
-    return openai_realtime.OpenAIRealtime(
-        api_key=os.getenv("OPENAI_REALTIME_API_KEY", ""), model=profile.model, **options
-    )
+    return openai_realtime.OpenAIRealtime(model=profile.model, **options)
 
 
 @dataclass(frozen=True)
@@ -68,6 +89,9 @@ class RealtimeProfile:
     model: str
     region: str | None
     max_calls: int | None = None
+    api_base: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+    workspace_id: str | None = None
 
     @property
     def label(self):
@@ -79,8 +103,14 @@ class RealtimeProfile:
 
     def session(self, **options):
         adapter = ADAPTERS[self.provider]
+        key = self.api_key
+        if key is None and not self.api_base:
+            env = "OPENAI_REALTIME_API_KEY" if self.provider == "openai" else "DASHSCOPE_API_KEY"
+            key = os.getenv(env, "")
+        if self.api_base and not key and urlsplit(self.api_base).hostname not in {"127.0.0.1", "::1", "localhost"}:
+            raise ProfileError("请为该实时服务单独填写 API Key。")
         try:
-            return adapter.create(self, **options)
+            return adapter.create(self, api_key=key or "", endpoint=self.api_base, **options)
         except ValueError:
             raise ProfileError(f"请检查 {adapter.credentials}，然后重新启动。") from None
 
@@ -95,7 +125,10 @@ def _settings(path, unified, model_id):
             if unified is not None or model_id is not None:
                 raise ProfileError("请在 --config 中配置实时模型，旧文件请用 --realtime-config。")
         file = Path(legacy).expanduser() if legacy else config.config_path().with_name("realtime.json")
-        return config.read(file) if legacy or file.exists() else {}
+        data = config.read(file) if legacy or file.exists() else {}
+        if "api_key" in data:
+            raise ProfileError("请在模型管理中保存密钥，或使用实时服务的环境变量。")
+        return data
     except (ProfileError, SelectionError) as error:
         raise ProfileError(str(error)) from None
     except (OSError, RuntimeError, TypeError, ValueError):
@@ -109,16 +142,16 @@ def load_profile(path=None, *, unified=None, model_id=None, provider=None, model
 def profile_from_settings(settings, *, provider=None, model=None, region=None):
     if isinstance(settings, dict) and "interaction_mode" in settings:
         raise ProfileError(MODE_MIGRATION)
-    fields = {"provider", "model", "region", "max_calls"}
+    fields = {"provider", "model", "region", "max_calls", "api_base", "api_key", "workspace_id"}
     if not isinstance(settings, dict) or settings.keys() - fields:
-        raise ProfileError("实时配置仅支持 provider、model、region、max_calls，密钥请通过环境变量设置。")
+        raise ProfileError("实时配置含不支持的字段，请检查模型设置。")
     max_calls = None
     if "max_calls" in settings:
         settings = settings.copy()
         max_calls = settings.pop("max_calls")
         if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
             raise ProfileError("实时模型的 max_calls 须为正整数，省略时不限制工具调用次数。")
-    if not all(isinstance(item, str) and item.strip() for item in settings.values()):
+    if not all(isinstance(item, str) and (item.strip() or name == "api_key") for name, item in settings.items()):
         raise ProfileError("实时模型配置值须为非空字符串。")
     configured = settings.get("provider", "dashscope").lower()
     if provider is not None and provider != configured:
@@ -136,4 +169,10 @@ def profile_from_settings(settings, *, provider=None, model=None, region=None):
         region = settings.get("region", adapter.regions[0] if adapter.regions else None)
     if region is not None and region not in adapter.regions:
         raise ProfileError("当前实时模型服务不支持该 region，请检查地域配置。")
-    return RealtimeProfile(provider, model, region, max_calls)
+    workspace = settings.get("workspace_id")
+    if workspace and (provider != "dashscope" or not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", workspace)):
+        raise ProfileError("请检查百炼工作空间 ID。")
+    endpoint = settings.get("api_base")
+    if endpoint:
+        endpoint = realtime_url(provider, endpoint, workspace, region)
+    return RealtimeProfile(provider, model, region, max_calls, endpoint, settings.get("api_key"), workspace)

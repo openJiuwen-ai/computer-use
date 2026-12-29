@@ -69,6 +69,12 @@ sys.exit(int(sys.argv[1]))
     async def create(*args, **kwargs):
         yield agent
 
+    class FakeModelError(Exception):
+        pass
+
+    # Keep the fake model builder and its error type independent of the optional Agent package.
+    errors = SimpleNamespace(BaseError=FakeModelError)
+    monkeypatch.setitem(sys.modules, "openjiuwen.core.common.exception.errors", errors)
     # Replacing the module attribute via getattr would load the optional Agent before the fake is installed.
     monkeypatch.setitem(vars(computer_use_agent), "create_agent", create)
     monkeypatch.setattr(panel_trace, "ordinary_trace", lambda send: (panel_trace.Trace(send), Mock()))

@@ -1,10 +1,22 @@
 # 用实时模型观察窗口或调用桌面工具
 
-openJiuwen CUA 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共用 `~/.computer-use/agent/config.yaml`。在悬浮窗「更多操作」中点击「模型」或在开发版点击模型名，选择普通或实时模型。系统按所选条目的 `protocol` 决定语音和画面的发送方式。
+传统 Agent 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共用 `~/.computer-use/agent/config.yaml` 顶层的 `models`。系统按所选模型的 `protocol` 决定语音和画面的发送方式。
+
+[独立桌面助手](../computer_use_agent/async_agent/README.md#桌面助手)和完整模式共用 Chat Completions 模型及其密钥引用，桌面操作权限各自生效。Responses 和 Realtime 仅在完整模式中显示。完整模式默认使用这两种协议之一时，桌面助手会选用可用的 Chat Completions 模型，保留原默认项。缺少可用的 Chat Completions 模型时，桌面助手会提示配置，其他模型继续保留。
+
+## 在悬浮窗中配置模型
+
+安装完整的 `live` 依赖后，运行 `uv run --no-sync openjiuwen-cua --legacy`。尚未配置模型时，悬浮窗会打开「配置首个模型」。已有模型时，空闲且关麦后在正式版打开「更多操作 → 模型」，或在开发版点击模型名，选择「添加模型」。
+
+1. 选择服务商和协议，填写服务地址（Base URL）、模型名和所需的 API Key。别名选填。普通模式使用 Chat Completions 或 Responses，实时模式使用 Realtime，可选 OpenAI 或百炼。
+2. 可点「测试连接」。普通模式用生成的纯色图片和文字检查流式回复。实时模式建立 WebSocket 连接，等待服务确认会话配置。测试不采集桌面或麦克风，也不保存设置，可能产生服务费用。
+3. 点击「保存并使用」开启新会话。首个模型自动成为默认模型。随后可在「管理模型」中编辑模型、删除非当前模型，或点「设为默认」指定下次启动项。
+
+悬浮窗将新填的 API Key 存入系统凭据库，配置文件只记录对应的 `api_key_ref`。编辑同一服务时，密钥留空可沿用原值。更改服务地址后，请重新输入密钥或勾选「清除已存密钥」。
 
 ## 在一个文件中配置多个模型
 
-默认读取 `config.yaml`，没有该文件时沿用 `config.json`。可选择 [YAML 示例](examples/models.yaml) 或 [JSON 示例](examples/models.json)。可直接用 `--config` 指向示例文件，或把其中的模型清单写入自己的配置。已有桌面权限、MCP 和路由设置放在顶层。
+默认读取 `config.yaml`，没有该文件时沿用 `config.json`。可选择 [YAML 示例](examples/models.yaml) 或 [JSON 示例](examples/models.json)。悬浮窗会将改动写入 `--config` 指定的文件，建议先将示例复制到自己的配置目录再编辑。桌面权限、MCP 和路由设置放在顶层。
 
 ```sh
 uv run --no-sync openjiuwen-cua --config docs/examples/models.yaml
@@ -21,19 +33,19 @@ uv run --no-sync computer-use-realtime --config docs/examples/models.yaml --mode
 
 - `models` 的键是本地模型 ID。`provider` 决定服务，`model` 是请求使用的模型名，选填的 `label` 是菜单显示名。多个条目可以使用同一服务。单模型也可以直接在顶层写 `protocol` 和模型字段。
 - 悬浮窗按 `--model-id`、`default_model`、清单第一项的顺序选择。`--realtime` 和实时单次任务只选实时模型，`--text` 和普通命令行只选普通模型。默认项类型不符时取首个符合条件的模型。显式指定的 ID 有误、协议不支持或类型不符时会提示。
-- 普通模型在各自条目里配置 `api_base` 和 `api_key_env`。后者填环境变量名。清单不会沿用其他服务的 `MODEL_NAME`、`API_BASE` 或 `API_KEY` 覆盖设置。要切换地址和账号，请选择另一个模型 ID。
-- 悬浮窗启动时读取清单，修改文件或环境变量后需重启。选中模型只在本地检查配置和依赖，实际请求时才会验证服务端凭据。
+- 普通模型用 `api_base` 指定 HTTP 或 HTTPS 服务地址。普通和实时模型都可用 `api_key_env` 指定提供密钥的环境变量名。每个模型使用一种密钥来源。清单不会沿用其他服务的 `MODEL_NAME`、`API_BASE` 或 `API_KEY` 覆盖设置。
+- 悬浮窗内保存后可直接使用。手动修改文件或环境变量后需重启。切换模型时只检查本地配置和依赖，可在编辑页使用「测试连接」验证服务端凭据。
 
 ## 实时服务和凭据
 
-| `provider` | 默认模型 | 需要设置的环境变量 | 配置示例 |
+| `provider` | 默认模型 | 使用默认地址时可用的环境变量 | 配置示例 |
 | --- | --- | --- | --- |
 | `dashscope`（默认） | `qwen3.8-omni-flash-realtime` | `DASHSCOPE_WORKSPACE_ID`、`DASHSCOPE_API_KEY` | [百炼配置](examples/realtime-dashscope.json) |
 | `openai` | `gpt-realtime` | `OPENAI_REALTIME_API_KEY` | [OpenAI 配置](examples/realtime-openai.json) |
 
-只需配置选中服务的凭据。请用密钥管理工具注入环境变量。实时模型条目使用适配器规定的环境变量和服务地址，不接受密钥、自定义网址或桌面权限。实时模式不会读取普通模式的 `API_KEY`、`OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。可用模型与账号权限有关。共享画面需要模型支持图像输入，操作桌面还需要支持工具调用和结果回传。
+OpenAI 默认地址为 `wss://api.openai.com/v1/realtime`。百炼可通过工作空间 ID（`workspace_id`）和地域（`region`）生成地址，北京为 `cn-beijing`，新加坡为 `ap-southeast-1`。OpenAI 省略这两个字段。
 
-百炼默认地域为 `cn-beijing`，新加坡业务空间请将 `region` 改为 `ap-southeast-1`。OpenAI 实时模型不填 `region`。实际支持的模型以账号为准。
+两个服务都可用 `api_base` 指定完整的 `wss://` 地址，本机回环服务也支持 `ws://`。地址只填到路径，客户端自动添加模型参数。显式填写远程地址时，请在悬浮窗中保存该模型的 API Key，或在模型清单中指定 `api_key_env`。共享画面需要模型支持图像输入，操作桌面还需要支持工具调用和结果回传。
 
 ## 实时任务何时开始执行
 
@@ -44,7 +56,7 @@ uv run --no-sync computer-use-realtime --config docs/examples/models.yaml --mode
 以下命令使用[单模型示例](examples/realtime-incremental.yaml)。
 
 ```sh
-uv sync --python 3.12 --extra agent --extra realtime
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync openjiuwen-cua --config docs/examples/realtime-incremental.yaml
 uv run --no-sync computer-use-realtime --provider dashscope --audio task.wav --mode observe --metrics
 ```
@@ -82,18 +94,18 @@ uv run --no-sync computer-use-realtime --realtime-config docs/examples/realtime-
 macOS、Windows、Linux 共用 Electron + TypeScript 界面，Python 保留模型连接、凭据和桌面工具。先按[构建指南](build-from-source.md)准备平台依赖，安装 Node.js 22.12+ 和 npm。首次启动按锁文件构建，后续复用 `~/.computer-use/desktop/` 下的缓存。macOS 13+ 还会用 Xcode 命令行工具构建签名的原生组件。
 
 ```sh
-uv sync --python 3.12 --no-dev --extra realtime --extra live
+uv sync --python 3.12 --no-dev --extra live
 uv run --no-sync computer-use-build
-uv run --no-sync openjiuwen-cua --realtime
+uv run --no-sync openjiuwen-cua --legacy
 ```
 
-| 正式版 · `openjiuwen-cua` | 开发版 · `openjiuwen-cua --dev` |
+| 正式版 · `openjiuwen-cua --legacy` | 开发版 · `openjiuwen-cua --legacy --dev` |
 | --- | --- |
 | ![正式版输入框和麦克风](assets/jiuwen-cua-release.png) | ![开发版模型、权限和调试入口](assets/jiuwen-cua-dev.png) |
 
 上图为 macOS 测试窗口，使用本地测试模型和模拟权限状态。
 
-- 默认正式版。添加 `--dev` 打开开发版。省略 `--realtime` 使用配置中的默认模型。可组合 `--config`、`--model-id`。单次普通文字任务仍用 `--text`。
+- 默认正式版。添加 `--dev` 打开开发版。已配置实时模型后，可加 `--realtime` 直接进入实时模式。可组合 `--config`、`--model-id`。单次普通文字任务仍用 `--text`。
 - 正式版执行时保留输入框，发送按钮变为停止按钮。可编辑下一条草稿，回车不会打断当前任务。macOS 和 Windows 开麦时用声波表示收音。开麦或执行时隐藏输入提示。执行中显示已提交的任务和当前步骤，不回显尚未提交的听写文字。需要补充信息时，在输入框下方显示追问。任务未完成、受阻或结果未核实时，也在输入框附近显示该状态和已提交的任务。权限信息可在「更多操作」中查看。语音上传过程、窗口来源和调试信息保持隐藏。
 - 开发版可查看听写文字和执行步骤，「调试」提供轨迹、事件、音视频、会话和耗时五个页签。点击耗时瀑布图中已完成的步骤可查看对应轮次的轨迹。轨迹只展示实际收到的公开输出、调用参数和对应回执，省略二进制附件，不为显示另行请求模型。轨迹可能含敏感信息，复制前请检查。
 - 模型菜单优先显示配置的 `label`，缺省时显示 `model`。空闲且关麦后可切换，失败时保留原会话，成功后恢复该模型的草稿并开启新会话。也可选择「新会话」或按 ⌘N / Ctrl+N。双击标题收起或展开，关闭窗口会请求停止任务。
@@ -189,7 +201,7 @@ macOS 实时首句 12 秒未检测到人声会关麦，不上传缓存。每句�
 
 ## 运行一次观察
 
-在源码根目录按[构建指南](build-from-source.md)准备 Python 3.12 和平台依赖。在已配置实时模型环境变量的终端中执行以下命令。
+在源码根目录按[构建指南](build-from-source.md)准备 Python 3.12 和平台依赖。以下命令使用已配置的实时模型。已安装悬浮窗的用户可沿用 `--extra live` 环境，直接执行后两条命令。
 
 ```sh
 uv sync --python 3.12 --no-dev --extra realtime

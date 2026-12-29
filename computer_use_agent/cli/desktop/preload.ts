@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import { contextBridge, ipcRenderer } from "electron";
+import type { Dropdown } from "./dropdown";
 
 // Native app-region dragging consumes the double-click used to fold the panel.
 // Keep the original grab point even when the window moves under the pointer.
@@ -30,8 +31,15 @@ window.addEventListener("pointerdown", (down) => {
   window.addEventListener("blur", () => drag.abort(), options);
 });
 
+const dev = process.argv.includes("--cua-dev");
 contextBridge.exposeInMainWorld("panel", {
-  dev: process.argv.includes("--cua-dev"),
+  dev,
+  dropdown: process.platform === "darwin" || process.platform === "win32"
+    ? (menu?: Dropdown) => ipcRenderer.send("dropdown", menu)
+    : undefined,
+  onMenuAction: (callback: (action: string) => void) => {
+    ipcRenderer.on("menu-action", (_event, action) => callback(action));
+  },
   windows: process.platform === "win32",
   voice: process.platform === "darwin" || process.platform === "win32",
   material: process.argv.find((value) => value.startsWith("--material="))?.split("=")[1],

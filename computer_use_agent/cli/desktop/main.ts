@@ -4,6 +4,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
+import { attachDropdown } from "./dropdown";
 import { macVoicePort } from "./mac-voice";
 import { nativePort, windowsVoicePort } from "./native";
 
@@ -20,9 +21,10 @@ function launch() {
   const width = dev ? 424 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
-  // Windows acrylic fills the entire HWND, including the transparent corners outside the panel.
-  const material = opaque ? "solid" : mac ? "glass" : "translucent";
-  const transparent = windows || !opaque;
+  // Native vibrancy fills the corners outside the panel's CSS outline.
+  // Keep those pixels transparent even when the panel itself must be solid.
+  const material = opaque ? "solid" : "translucent";
+  const transparent = windows || mac || !opaque;
   const win = new BrowserWindow({
     title: "openJiuwen CUA",
     width,
@@ -38,9 +40,7 @@ function launch() {
     resizable: false,
     fullscreenable: false,
     backgroundColor: transparent ? "#00000000" : "#fafcff",
-    ...(mac
-      ? { type: "panel", vibrancy: opaque ? undefined : ("popover" as const), visualEffectState: "active" as const }
-      : {}),
+    ...(mac ? { type: "panel" } : {}),
     webPreferences: {
       preload: join(__dirname, "preload.js"),
       sandbox: true,
@@ -51,6 +51,7 @@ function launch() {
       additionalArguments: ["--material=" + material, ...(dev ? ["--cua-dev"] : [])],
     },
   });
+  const contents = win.webContents;
   if (!mac) win.removeMenu();
   if (overlay) {
     const window = windows
@@ -93,15 +94,19 @@ function launch() {
       { label: "停止并退出", click: () => win.close() },
     ]));
   }
-  win.on("blur", () => { if (editing) passive(true); });
-  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  win.webContents.on("will-navigate", (event) => event.preventDefault());
-  win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event) => event.preventDefault());
+  contents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  if (mac || windows) {
+    attachDropdown(win, opaque, () => {
+      if (editing) passive(true);
+    });
+  }
   const queued: Frame[] = [];
   let listening = false;
   function view(frame: Frame) {
     if (!listening) queued.push(frame);
-    else if (!win.isDestroyed()) win.webContents.send("event", frame);
+    else if (!contents.isDestroyed()) contents.send("event", frame);
   }
   const nativeIndex = process.argv.indexOf("--native");
   const realtime = process.argv.includes("--realtime");
@@ -194,7 +199,7 @@ function launch() {
     input.close();
     app.quit();
   });
-  win.webContents.on("render-process-gone", () => app.exit(1));
+  contents.on("render-process-gone", () => app.exit(1));
   void win.loadFile(join(__dirname, "../index.html")).catch(() => {
     // Host disconnect can cancel navigation after the renderer has sent its first request.
     if (!closing) app.exit(1);

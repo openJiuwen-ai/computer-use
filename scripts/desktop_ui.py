@@ -7,6 +7,12 @@ import shutil
 import subprocess
 
 
+def copy_ui(source, ui):
+    shutil.copytree(source / "dist", ui / "dist")
+    for name in ("index.html", "dropdown.html", "package.json", "panel.css"):
+        shutil.copy2(source / name, ui / name)
+
+
 def build_ui(home, cli, archive, work, platform):
     source = work / "desktop"
     shutil.copytree(cli / "desktop", source)
@@ -20,10 +26,7 @@ def build_ui(home, cli, archive, work, platform):
         check=True,
     )
     subprocess.run([node, "node_modules/typescript/bin/tsc"], cwd=source, check=True)
-    ui = home / "ui"
-    shutil.copytree(source / "dist", ui / "dist")
-    for name in ("index.html", "package.json", "panel.css"):
-        shutil.copy2(source / name, ui / name)
+    copy_ui(source, home / "ui")
 
     electron = source / "node_modules/electron"
     version = json.loads((electron / "package.json").read_bytes())["version"]

@@ -57,7 +57,9 @@ python3 scripts/macos_signing.py --team-id "${APPLE_TEAM_ID:?}" dist/macos-relea
 
 ## 桌面助手安装包
 
-两端从本次构建的本机 wheel 安装 `[desktop]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包都直接使用 `openjiuwen-cua --async-agent`，带 Python、驱动、语音解码库及界面运行时。无需终端、Node、编译器或预装的 Python。首次听写另行下载并校验 SenseVoice 模型。密钥在界面中输入，不在包内预置。
+两端从本次构建的本机 wheel 安装 `[desktop]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包都直接使用 `openjiuwen-cua --async-agent`，带 Python、驱动、语音解码库、`keyring` 和界面运行时。无需终端、Node、编译器或预装的 Python。首次听写另行下载并校验 SenseVoice 模型。
+
+[桌面助手](computer_use_agent/async_agent/README.md#桌面助手)与完整模式共用配置文件顶层 `models` 中的 Chat Completions 模型和系统凭据库中的 API Key。安装包只显示 Chat Completions 模型。缺少可用模型时，可在悬浮窗中配置并测试连接，完整模式的其他模型和默认项会保留。两种模式各自管理桌面操作权限。需要 Responses 或 Realtime 时，按[完整安装说明](README_CN.md#传统-agent-与原生实时模式)配置 `live` 并运行 `openjiuwen-cua --legacy`。
 
 在干净工作区按上面的步骤准备 wheel，使用 Python 3.12、Pillow、uv、Node.js 22.12+ 和 npm 运行构建。Electron 的平台归档与 [package.json](computer_use_agent/cli/desktop/package.json) 中的版本对应。运行脚本时使用完整 wheel 文件路径。同名输出已存在会退出。
 
